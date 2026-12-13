@@ -352,13 +352,17 @@ impl Page {
         let lines = contacts_x::detail_lines(&c, today);
         let emails = lines.iter().filter(|l| l.section == "EMAIL" && !l.value.trim().is_empty())
             .map(|l| (l.label.clone(), l.value.clone())).collect();
-        let preferred_email = c["emails"].as_object().into_iter().flat_map(|map| map.values())
+        let ranked = c["emails"].as_object().into_iter().flat_map(|map| map.values())
             .filter_map(|entry| {
                 let rank = entry["pref"].as_u64().filter(|rank| (1..=100).contains(rank))?;
                 let address = entry["address"].as_str().filter(|address| !address.trim().is_empty())?;
                 Some((rank, address))
-            })
-            .min_by_key(|(rank, _)| *rank).map(|(_, address)| address.to_owned());
+            });
+        let preferred_email = ranked.clone().map(|(rank, _)| rank).min().and_then(|best| {
+            let mut winners = ranked.filter(|(rank, _)| *rank == best);
+            let (_, address) = winners.next()?;
+            winners.next().is_none().then(|| address.to_owned())
+        });
         let photo_key = format!("{id}|{}", c["updated"].as_str().unwrap_or(""));
         if !self.photos.contains_key(&photo_key) {
             if let Some(r) = contacts_x::load_photo(None, &c) { self.photos.insert(photo_key.clone(), to_picture(&r)); }
@@ -2116,6 +2120,26 @@ mod saved_read_tests {
         contacts::install(vec![], vec![card]);
         page.refresh();
         assert_eq!(page.write_contact(Rect::default()), Act::Write(vec!["home@example.test".into()]));
+    }
+
+    #[test]
+    fn pr68_r6_7_tied_best_email_ranks_use_the_labelled_picker_in_either_order() {
+        let mut page = page();
+        let mut card = contacts::card("a").unwrap();
+        let work = json!({"address":"work@example.test","pref":1,"contexts":{"work":true}});
+        let home = json!({"address":"home@example.test","pref":1,"contexts":{"private":true}});
+        for (first, second) in [(&work, &home), (&home, &work)] {
+            card["emails"] = json!({"e1":first,"e2":second});
+            contacts::install(vec![], vec![card.clone()]);
+            page.refresh();
+            assert!(matches!(page.write_contact(Rect::default()), Act::Menu(_, entries)
+                if entries.len() == 2 && entries.iter().any(|item| item.label.starts_with("Work ·"))
+                    && entries.iter().any(|item| item.label.starts_with("Personal ·"))));
+        }
+        card["emails"]["e1"]["pref"] = json!(2);
+        contacts::install(vec![], vec![card]);
+        page.refresh();
+        assert_eq!(page.write_contact(Rect::default()), Act::Write(vec!["work@example.test".into()]));
     }
 
     #[test]

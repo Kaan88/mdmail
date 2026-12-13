@@ -3,7 +3,7 @@
 //! others have and it lacks; single fields only when it has none. The others are deleted
 //! and their group memberships move to the kept card.
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 fn fold(t: &str) -> String {
     // strip accents for the common Latin letters (NFKD without a Unicode table)
@@ -196,8 +196,8 @@ pub fn find_groups(cards: &[Value]) -> Vec<Vec<usize>> {
     groups.into_iter().map(|g| g.1).filter(|g| g.len() > 1).collect()
 }
 
-const MULTI: [&str; 17] = ["emails", "phones", "addresses", "onlineServices", "notes", "nicknames", "organizations", "titles", "anniversaries",
-    "personalInfo", "relatedTo", "cryptoKeys", "links", "directories", "preferredLanguages", "calendars", "schedulingAddresses"];
+const MULTI: [&str; 18] = ["emails", "phones", "addresses", "onlineServices", "notes", "nicknames", "organizations", "titles", "anniversaries",
+    "personalInfo", "relatedTo", "cryptoKeys", "links", "directories", "preferredLanguages", "calendars", "schedulingAddresses", "media"];
 const SINGLE: [&str; 3] = ["name", "language", "speakToAs"];
 
 /// Compare complete dial strings. Without a region, a national trunk prefix or
@@ -216,10 +216,14 @@ fn normalized_phone(number: &str) -> Option<String> {
 }
 
 fn folded(value: &str) -> String {
-    icu_casemap::CaseMapper::new().fold_string(value.trim()).into_owned()
+    let value = icu_casemap::CaseMapper::new().fold_string(value);
+    display_text(&value)
 }
 
-fn collapsed(value: &str) -> String { value.split_whitespace().collect::<Vec<_>>().join(" ") }
+fn display_text(value: &str) -> String {
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&value).into_owned()
+}
 
 fn text_at<'a>(entry: &'a Value, field: &str) -> Option<&'a str> {
     entry[field].as_str().map(str::trim).filter(|value| !value.is_empty())
@@ -228,89 +232,115 @@ fn text_at<'a>(entry: &'a Value, field: &str) -> Option<&'a str> {
 fn postal_part(part: &Value) -> Option<(&str, String)> {
     let kind = part["kind"].as_str()?;
     let value = text_at(part, "value")?;
-    Some((if kind == "extension" { "apartment" } else { kind }, folded(&collapsed(value))))
+    Some((if kind == "extension" { "apartment" } else { kind }, folded(value)))
 }
 
-fn postal_value(address: &Value) -> Value {
-    let mut values: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for (kind, value) in address["components"].as_array().into_iter().flatten().filter_map(postal_part) {
-        values.entry(kind).or_default().push(value);
+/// Fold only the scheme and host. Keep credentials, ports, paths, queries and
+/// fragments verbatim after text normalization so case-sensitive targets stay distinct.
+fn uri_identity(value: &str) -> String {
+    let value = display_text(value);
+    let Some((scheme, rest)) = value.split_once(':') else { return value; };
+    let mut bytes = scheme.bytes();
+    if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) {
+        return value;
     }
-    for (field, kind) in [("street", "name"), ("extendedAddress", "apartment"),
-        ("postOfficeBox", "postOfficeBox"), ("locality", "locality"), ("region", "region"),
-        ("postcode", "postcode"), ("country", "country")] {
-        if let Some(value) = text_at(address, field) {
-            let value = folded(&collapsed(value));
-            let parts = values.entry(kind).or_default();
-            if !parts.contains(&value) { parts.push(value); }
-        }
+    let scheme = scheme.to_ascii_lowercase();
+    if let Some(rest) = rest.strip_prefix("//") {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(end);
+        let (user, host) = authority.rsplit_once('@').map_or(("", authority), |(user, host)| {
+            (&authority[..user.len() + 1], host)
+        });
+        return format!("{scheme}://{user}{}{tail}", host.to_lowercase());
     }
-    if values.is_empty() {
-        return crate::vcard::formatted_address(address).map_or(Value::Null, |text| json!(folded(&collapsed(text))));
+    if scheme == "xmpp" {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (jid, tail) = rest.split_at(end);
+        let (local, host) = jid.rsplit_once('@').map_or(("", jid), |(local, host)| (&jid[..local.len() + 1], host));
+        return format!("{scheme}:{local}{}{tail}", host.to_lowercase());
     }
-    json!(values)
+    format!("{scheme}:{rest}")
 }
 
-/// Bucket entries by their visible value. Titles and organisations need one more
-/// comparison within the bucket because a reference or unit list may be absent.
+/// Imports can carry a bare handle in both fields. A URI with an actual destination
+/// can enrich that representation when the displayed service and handle match.
+fn account_uri(entry: &Value) -> Option<String> {
+    let uri = text_at(entry, "uri")?;
+    (Some(uri) != text_at(entry, "user") || uri.contains(':')).then(|| uri_identity(uri))
+}
+
+fn exact_identity(entry: &Value) -> Value {
+    let mut exact = entry.clone();
+    if let Some(values) = exact.as_object_mut() {
+        values.retain(|key, value| !matches!(key.as_str(), "pref" | "contexts" | "label" | "@type") && !value.is_null());
+    }
+    exact.sort_all_objects();
+    exact
+}
+
+/// Entries of the same field match on the card's normalized text. Optional
+/// qualifiers that can carry distinct data are checked again within that bucket.
 fn entry_value(field: &str, id: &str, entry: &Value) -> String {
     let text = |property| text_at(entry, property).unwrap_or("");
     let value = match field {
-        "emails" => json!(text("address").to_lowercase()),
+        "emails" => json!(display_text(&text("address").to_lowercase())),
         "phones" => {
             let number = text("number");
-            normalized_phone(number).map_or_else(|| json!(["raw", number]), |dial| json!(["dial", dial]))
+            normalized_phone(number).map_or_else(|| json!(["raw", display_text(number)]), |dial| json!(["dial", dial]))
         }
-        "addresses" => postal_value(entry),
-        "notes" => json!(collapsed(text("note"))),
-        "nicknames" | "organizations" => json!(folded(text("name"))),
-        // The card draws runs of whitespace in a title as a single space.
-        "titles" => json!([folded(&collapsed(text("name"))), text_at(entry, "kind").unwrap_or("title")]),
-        "onlineServices" => json!(folded(text_at(entry, "uri").or_else(|| text_at(entry, "user")).unwrap_or(""))),
+        "addresses" => json!(folded(&crate::contacts_x::address_display(entry))),
+        "notes" => json!(display_text(text("note"))),
+        "nicknames" => json!(folded(text("name"))),
+        "organizations" => json!(crate::contacts_x::organization_parts(entry).map(folded).collect::<Vec<_>>()),
+        "titles" => json!([folded(text("name")), text_at(entry, "kind").unwrap_or("title")]),
+        "onlineServices" => {
+            let display = crate::contacts_x::account_display_value(entry);
+            let account = if text_at(entry, "user").is_some() { display_text(display) } else { uri_identity(display) };
+            json!([folded(text("service")), account])
+        }
+        "links" => json!([text_at(entry, "kind").unwrap_or("url"), uri_identity(text("uri"))]),
+        "preferredLanguages" => json!(text("language").to_ascii_lowercase()),
+        "anniversaries" => json!([text("kind"), exact_identity(&entry["date"])]),
+        "media" => json!(text("kind")),
         // A related person's identity is the map key itself.
         "relatedTo" => json!(id),
-        _ => {
-            let mut exact = entry.clone();
-            if let Some(values) = exact.as_object_mut() {
-                values.retain(|key, value| !matches!(key.as_str(), "pref" | "contexts" | "label") && !value.is_null());
-            }
-            exact.sort_all_objects();
-            exact
-        }
+        _ => exact_identity(entry),
     };
     value.to_string()
 }
 
 fn unit_name(unit: &Value) -> String { folded(text_at(unit, "name").unwrap_or("")) }
 
-fn unit_names(entry: &Value) -> Vec<String> {
-    let mut units: Vec<_> = entry["units"].as_array().into_iter().flatten().map(unit_name).collect();
-    units.sort();
-    units
-}
-
-fn is_subset(smaller: &[String], larger: &[String]) -> bool {
-    let mut remaining = larger.iter();
-    smaller.iter().all(|item| remaining.any(|candidate| candidate == item))
-}
-
 fn compatible_entries(field: &str, existing: &Value, incoming: &Value) -> bool {
-    let compatible_optional = |key| match (text_at(existing, key), text_at(incoming, key)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
     match field {
-        "organizations" => {
-            let a = unit_names(existing);
-            let b = unit_names(incoming);
-            if a.len() <= b.len() { is_subset(&a, &b) } else { is_subset(&b, &a) }
-        }
         // Two identical titles can be held at different organisations.
-        "titles" => compatible_optional("organizationId"),
+        "titles" => match (text_at(existing, "organizationId"), text_at(incoming, "organizationId")) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        },
         "addresses" => match (text_at(existing, "countryCode"), text_at(incoming, "countryCode")) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
             _ => true,
         },
+        "onlineServices" => match (account_uri(existing), account_uri(incoming)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        },
+        "anniversaries" => {
+            let a = crate::contacts_x::anniversary_place(existing);
+            let b = crate::contacts_x::anniversary_place(incoming);
+            a.is_empty() || b.is_empty() || folded(&a) == folded(&b)
+        }
+        "media" => {
+            if let (Some(a), Some(b)) = (text_at(existing, "blobId"), text_at(incoming, "blobId")) {
+                return a == b;
+            }
+            match (text_at(existing, "uri"), text_at(incoming, "uri")) {
+                (Some(a), Some(b)) => uri_identity(a) == uri_identity(b),
+                _ => exact_identity(existing) == exact_identity(incoming),
+            }
+        }
         _ => true,
     }
 }
@@ -364,6 +394,16 @@ fn enrich_parts<K: PartialEq>(kept: &mut Value, incoming: &Value, identity: impl
 }
 
 fn merge_entry(field: &str, kept: &mut Value, incoming: &Value) {
+    let address_structure = |entry: &Value| {
+        (crate::contacts_x::has_street(entry), entry["components"].as_array().map_or(0, Vec::len))
+    };
+    let alternate;
+    let incoming = if field == "addresses" && address_structure(incoming) > address_structure(kept) {
+        alternate = std::mem::replace(kept, incoming.clone());
+        &alternate
+    } else {
+        incoming
+    };
     let structured = match field {
         "addresses" => {
             if incoming["components"].is_array() {
@@ -374,17 +414,16 @@ fn merge_entry(field: &str, kept: &mut Value, incoming: &Value) {
             Some("components")
         }
         "organizations" => {
-            if let Some(units) = incoming["units"].as_array() {
-                if kept["units"].as_array().is_none_or(|current| units.len() > current.len()) {
-                    let mut richer = incoming.clone();
-                    enrich_parts(&mut richer["units"], &kept["units"], unit_name);
-                    union_fields(&mut richer, kept, Some("units"));
-                    *kept = richer;
-                    return;
-                }
+            if incoming["units"].is_array() {
                 enrich_parts(&mut kept["units"], &incoming["units"], unit_name);
             }
             Some("units")
+        }
+        "onlineServices" => {
+            if account_uri(kept).is_none() && account_uri(incoming).is_some() {
+                kept["uri"] = incoming["uri"].clone();
+            }
+            None
         }
         _ => None,
     };
@@ -480,20 +519,12 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
         for key in SINGLE {
             if !has_value(&result[key]) && has_value(&other[key]) { result[key] = other[key].clone(); }
         }
-        let has_photo = entries(&result, "media").iter().any(|m| m["kind"] == "photo");
-        if !has_photo {
-            if let Some((k, m)) = other["media"].as_object().and_then(|o| o.iter().find(|(_, m)| m["kind"] == "photo")) {
-                if !result["media"].is_object() { result["media"] = json!({}); }
-                let nk = free_key(result["media"].as_object().unwrap(), k);
-                result["media"][nk] = m.clone();
-            }
-        }
     }
     if let Some(keywords) = result.get_mut("keywords").and_then(Value::as_object_mut) {
         crate::contacts::deduplicate_category_keys(keywords);
     }
     let mut patch = Map::new();
-    for key in MULTI.iter().chain(SINGLE.iter()).chain(["keywords", "media"].iter()) {
+    for key in MULTI.iter().chain(SINGLE.iter()).chain(["keywords"].iter()) {
         if result.get(*key) != keep.get(*key) { patch.insert(key.to_string(), result[*key].clone()); }
     }
     Some(MergePlan { keep, others, patch, result })
@@ -533,6 +564,169 @@ pub fn group_moves(groups: &[Value], keep: &Value, others: &[Value]) -> Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn in_both_orders(a: Value, b: Value, check: impl Fn(&Value)) {
+        let cards = [a, b];
+        for survivor in ["a", "b"] {
+            check(&plan_keeping(&cards, Some(survivor)).unwrap().result);
+        }
+    }
+
+    #[test]
+    fn pr68_r6_1_shared_locality_does_not_merge_different_displayed_streets() {
+        let address = |text: &str, context: &str| json!({"full":text,"contexts":{context:true},
+            "components":[{"kind":"locality","value":"London"}]});
+        let a = json!({"id":"a","addresses":{"r":address("27 Bishop Road, London","private")}});
+        let b = json!({"id":"b","addresses":{"r":address("91 Pond Lane, London","work"),
+            "copy": address("27  Bishop Road, London","work")}});
+        in_both_orders(a, b, |result| {
+            let addresses = entries(result, "addresses");
+            assert_eq!(addresses.len(), 2);
+            let bishop = addresses.iter().find(|a| a["full"].as_str().unwrap().contains("Bishop")).unwrap();
+            assert_eq!(bishop["contexts"], json!({"private":true,"work":true}));
+            assert!(addresses.iter().any(|a| a["full"] == "91 Pond Lane, London"));
+        });
+    }
+
+    #[test]
+    fn pr68_r6_2_accounts_keep_service_scope_and_case_sensitive_uri_parts() {
+        let a = json!({"id":"a","onlineServices":{
+            "account":{"service":"Telegram","user":"caseymonroe"},
+            "room":{"service":"Matrix","uri":"https://matrix.to/#/!RoomAbC:chat.example"},
+            "xmpp":{"uri":"xmpp:Casey@CHAT.example"}}});
+        let b = json!({"id":"b","onlineServices":{
+            "account":{"service":"Twitter","user":"caseymonroe"},
+            "room":{"service":"Matrix","uri":"https://matrix.to/#/!Roomabc:chat.example"},
+            "copy":{"service":"matrix","uri":"HTTPS://MATRIX.TO/#/!RoomAbC:chat.example","pref":1},
+            "xmpp":{"uri":"XMPP:Casey@chat.example"},
+            "xmppDistinct":{"uri":"xmpp:casey@chat.example"}}});
+        in_both_orders(a,b, |result| {
+            let services = entries(result,"onlineServices");
+            assert_eq!(services.len(), 6, "{services:?}");
+            assert!(services.iter().any(|s| s["service"] == "Twitter"));
+            assert!(services.iter().any(|s| s["service"] == "Telegram"));
+            assert!(services.iter().any(|s| s["pref"] == 1));
+            assert!(services.iter().any(|s| s["uri"].as_str().unwrap_or("").contains("!Roomabc")));
+        });
+    }
+
+    #[test]
+    fn pr68_r6_5_merge_unions_media_by_kind_and_resource() {
+        let a = json!({"id":"a","media":{
+            "photo":{"kind":"photo","uri":"https://example.org/alex.png"},
+            "alt":{"kind":"photo","blobId":"b-photo"}}});
+        let b = json!({"id":"b","media":{
+            "logo":{"kind":"logo","uri":"https://example.org/alex.png"},
+            "photo":{"kind":"photo","uri":"https://example.org/alex.png","mediaType":"image/png","blobId":"b-alex"},
+            "alt":{"kind":"photo","blobId":"b-photo","pref":2}}});
+        in_both_orders(a,b, |result| {
+            let media = entries(result, "media");
+            assert_eq!(media.len(), 3, "{media:?}");
+            assert!(media.iter().any(|m| m["kind"] == "logo"));
+            assert!(media.iter().any(|m| m["blobId"] == "b-photo" && m["pref"] == 2));
+            assert!(media.iter().any(|m| m["blobId"] == "b-alex" && m["mediaType"] == "image/png"));
+            let vcard = crate::vcard::generate(std::slice::from_ref(result));
+            assert!(vcard.contains("LOGO;VALUE=URI:https://example.org/alex.png"), "{vcard}");
+        });
+    }
+
+    #[test]
+    fn pr68_r6_8_identical_rendered_address_keeps_structure_and_metadata() {
+        let a = json!({"id":"a","addresses":{"a":{"full":"42 Maple Road","label":"Home",
+            "coordinates":"40.73,-73.99"}}});
+        let b = json!({"id":"b","addresses":{"a":{
+            "components":[{"kind":"name","value":"42 Maple Road"}],"timeZone":"America/New_York"},
+            "other":{"components":[{"kind":"name","value":"42 Maple Road"},{"kind":"apartment","value":"6"}]}}});
+        in_both_orders(a,b, |result| {
+            let list = entries(result,"addresses");
+            assert_eq!(list.len(),2,"{list:?}");
+            let address = list.iter().find(|a| a["coordinates"].is_string()).unwrap();
+            assert_eq!(address["components"][0]["value"], "42 Maple Road");
+            assert_eq!(address["label"], "Home");
+            assert_eq!(address["timeZone"], "America/New_York");
+        });
+    }
+
+    #[test]
+    fn pr68_r6_9_canonical_unicode_equivalence_does_not_remove_accents() {
+        let a = json!({"id":"a","notes":{"x":{"note":"Réunion à midi"}},"nicknames":{"x":{"name":"Renée"}},
+            "addresses":{"x":{"full":"12 rue de l’École"}},"titles":{"x":{"name":"Chargé de clientèle"}},
+            "organizations":{"x":{"name":"Café Méridien","units":[{"name":"Études"}]}}});
+        let b = json!({"id":"b","notes":{"x":{"note":"Re\u{301}union a\u{300} midi"}},
+            "nicknames":{"x":{"name":"Rene\u{301}e"},"accentless":{"name":"Renee"}},
+            "addresses":{"x":{"full":"12 rue de l’E\u{301}cole"}},"titles":{"x":{"name":"Charge\u{301} de cliente\u{300}le"}},
+            "organizations":{"x":{"name":"Cafe\u{301} Me\u{301}ridien","units":[{"name":"E\u{301}tudes"}]}}});
+        in_both_orders(a,b, |result| {
+            for field in ["notes","addresses","titles","organizations"] {
+                assert_eq!(entries(result,field).len(),1,"{field}: {}",result[field]);
+            }
+            assert_eq!(entries(result,"nicknames").len(),2);
+        });
+    }
+
+    #[test]
+    fn pr68_r6_10_same_visible_account_enriches_with_compatible_profile_uri() {
+        let a = json!({"id":"a","onlineServices":{"s":{"service":"Telegram","user":"louhart","pref":1}}});
+        let b = json!({"id":"b","onlineServices":{
+            "s":{"service":"Telegram","user":"louhart","uri":"https://t.me/louhart"},
+            "other":{"service":"Telegram","user":"someoneelse","uri":"https://t.me/someoneelse"}}});
+        in_both_orders(a, b, |result| {
+            let services = entries(result, "onlineServices");
+            assert_eq!(services.len(), 2, "{services:?}");
+            let louis = services.iter().find(|s| s["user"] == "louhart").unwrap();
+            assert_eq!(louis["uri"], "https://t.me/louhart");
+            assert_eq!(louis["pref"], 1);
+        });
+        in_both_orders(
+            json!({"id":"a","onlineServices":{"s":{"service":"Matrix","user":"Lou","uri":"https://matrix.to/#/!Room"}}}),
+            json!({"id":"b","onlineServices":{"s":{"service":"Matrix","user":"Lou","uri":"https://matrix.to/#/!room"}}}),
+            |result| assert_eq!(entries(result, "onlineServices").len(), 2),
+        );
+    }
+
+    #[test]
+    fn pr68_r6_11_anniversary_place_and_case_insensitive_web_and_language_parts() {
+        let birthday = json!({"kind":"birth","date":{"year":1980,"month":5,"day":8}});
+        let mut boston = birthday.clone();
+        boston["place"] = json!({"full":"Boston"});
+        let mut london = birthday.clone();
+        london["place"] = json!({"full":"London"});
+        let a = json!({"id":"a","anniversaries":{"b":birthday},"preferredLanguages":{"l":{"language":"en-US","pref":2}},
+            "links":{"l":{"uri":"HTTPS://EXAMPLE.org/A"},"user":{"uri":"https://Alice@example.org/A"}}});
+        let b = json!({"id":"b","anniversaries":{"b":boston,"other":london,
+            "wedding":{"kind":"wedding","date":{"year":1980,"month":5,"day":8}}},
+            "preferredLanguages":{"l":{"language":"EN-us","pref":1},"fr":{"language":"fr"}},
+            "links":{"l":{"uri":"https://example.org/A","pref":1},"other":{"uri":"https://example.org/a"},
+            "user":{"uri":"https://alice@EXAMPLE.org/A"}}});
+        in_both_orders(a,b, |result| {
+            let dates = entries(result,"anniversaries");
+            assert_eq!(dates.len(),3,"{dates:?}");
+            assert!(dates.iter().any(|a| a["place"]["full"] == "Boston"));
+            assert!(dates.iter().any(|a| a["place"]["full"] == "London"));
+            assert_eq!(entries(result,"preferredLanguages").len(),2);
+            assert_eq!(entries(result,"links").len(),4);
+        });
+    }
+
+    #[test]
+    fn pr68_r6_12_ordered_organisation_paths_remain_distinct_with_title_links() {
+        let a = json!({"id":"a","organizations":{"org":{"name":"Cedar","units":[{"name":"Design"},{"name":"Research"}]}},
+            "titles":{"t":{"name":"Lead","organizationId":"org"}}});
+        let b = json!({"id":"b","organizations":{
+            "org":{"name":"Cedar","units":[{"name":"Research"},{"name":"Design"}]},
+            "copy":{"name":"cedar","units":[{"name":"Design"},{"name":"Research"}],"label":"Copy"},
+            "parent":{"name":"Cedar","units":[{"name":"Design"}]}},
+            "titles":{"t":{"name":"Lead","organizationId":"org"},"copy":{"name":"Lead","organizationId":"copy"}}});
+        in_both_orders(a,b, |result| {
+            let orgs = entries(result,"organizations");
+            assert_eq!(orgs.len(),3,"{orgs:?}");
+            assert!(orgs.iter().any(|o| o["units"][0]["name"] == "Research"));
+            assert!(orgs.iter().any(|o| o["label"] == "Copy" && o["units"][1]["name"] == "Research"));
+            let titles = entries(result,"titles");
+            assert_eq!(titles.len(),2);
+            assert_ne!(titles[0]["organizationId"],titles[1]["organizationId"]);
+        });
+    }
 
     #[test]
     fn pr68_r5_1_merge_writes_best_preference_and_keeps_other_ranks() {
@@ -588,17 +782,17 @@ mod tests {
                                             {"kind":"apartment","value":"5"}]}},
             "notes":{"n":{"note":"Call after lunch"}},
             "nicknames":{"n":{"name":"Rivi"},"i":{"name":"Straße"}},
-            "organizations":{"o":{"name":"Birch Design","units":[{"name":"Research","sortAs":"1"}],"label":"Client"}},
+            "organizations":{"o":{"name":"Birch Design","units":[{"name":"North"},{"name":"Research","sortAs":"1"}],"label":"Client"}},
             "titles":{"t":{"name":"Studio Lead","organizationId":"o"}},
-            "onlineServices":{"s":{"uri":"xmpp:rivi@chat.example"},"user":{"user":"River"}}});
+            "onlineServices":{"s":{"uri":"xmpp:rivi@chat.example","service":"XMPP"},"user":{"user":"River","service":"Matrix"}}});
         let b = json!({"id":"b",
-            "addresses":{"a":{"components":[{"kind":"apartment","value":" 5 "},
-                {"kind":"name","value":"42  MAPLE ROAD","example":"retained"}],"timeZone":"America/New_York"}},
+            "addresses":{"a":{"components":[{"kind":"name","value":"42  MAPLE ROAD","example":"retained"},
+                {"kind":"apartment","value":" 5 "}],"timeZone":"America/New_York"}},
             "notes":{"n":{"note":" Call\n after lunch ","author":"River"}},
             "nicknames":{"n":{"name":"rivi ","pref":1},"i":{"name":"STRASSE"}},
             "organizations":{"other":{"name":"birch design","units":[{"name":"North"},{"name":"Research"}]}},
             "titles":{"t":{"name":"studio  Lead ","organizationId":"other"}},
-            "onlineServices":{"s":{"uri":"xmpp:rivi@CHAT.EXAMPLE","service":"XMPP"},"user":{"user":"river ","service":"Matrix"}}});
+            "onlineServices":{"s":{"uri":"xmpp:rivi@CHAT.EXAMPLE","service":"XMPP"},"user":{"user":"River ","service":"Matrix"}}});
         let c = json!({"id":"c",
             "addresses":{"a":{"components":[{"kind":"name","value":"42 Maple Road"},
                                             {"kind":"apartment","value":"6"}]}},

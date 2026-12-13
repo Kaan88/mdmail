@@ -581,6 +581,39 @@ fn line(section: &str, label: &str, value: &str, act: &str, tint: &str) -> CtLin
 
 fn ctx_label(c: &Value) -> &'static str { if c["work"] == true { "Work" } else if c["private"] == true { "Personal" } else { "" } }
 
+pub(crate) fn has_street(address: &Value) -> bool {
+    address["street"].as_str().is_some_and(|s| !s.trim().is_empty())
+        || address["components"].as_array().into_iter().flatten().any(|part| {
+            matches!(part["kind"].as_str(), Some("name" | "building" | "block" | "landmark"))
+                && part["value"].as_str().is_some_and(|s| !s.trim().is_empty())
+        })
+}
+
+/// The same effective address used by the detail card and duplicate merge.
+pub(crate) fn address_display(address: &Value) -> String {
+    if !has_street(address) {
+        if let Some(full) = crate::vcard::formatted_address(address) { return full.to_owned(); }
+    }
+    let (street, locality, region, postcode, country) = crate::vcard::address_detail_parts(address);
+    let city = [postcode, locality].into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join(" ");
+    [street, city, region, country].into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+pub(crate) fn account_display_value(entry: &Value) -> &str {
+    entry["user"].as_str().filter(|value| !value.trim().is_empty())
+        .or_else(|| entry["uri"].as_str()).unwrap_or("")
+}
+
+pub(crate) fn anniversary_place(entry: &Value) -> String {
+    let place = &entry["place"];
+    crate::vcard::formatted_address(place).map(str::to_owned).unwrap_or_else(|| address_display(place))
+}
+
+pub(crate) fn organization_parts(entry: &Value) -> impl Iterator<Item = &str> {
+    entry["name"].as_str().into_iter().chain(entry["units"].as_array().into_iter().flatten()
+        .filter_map(|unit| unit["name"].as_str())).filter(|name| !name.trim().is_empty())
+}
+
 pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
     let mut v = vec![];
     let lab = |e: &Value, dflt: &str| -> String {
@@ -594,17 +627,11 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
         v.push(line("PHONE", &l, p["number"].as_str().unwrap_or(""), "tel", ""));
     }
     for (_, a) in entries(c, "addresses") {
-        let (st, loc, reg, pc, co) = crate::vcard::address_detail_parts(&a);
-        let city = [pc.as_str(), loc.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join(" ");
-        let mut text = [st.as_str(), city.as_str(), reg.as_str(), co.as_str()].iter().filter(|x| !x.is_empty()).copied().collect::<Vec<_>>().join("\n");
-        if st.trim().is_empty() {
-            if let Some(full) = crate::vcard::formatted_address(&a) { text = full.to_owned(); }
-        }
-        v.push(line("ADDRESS", &lab(&a, "Address"), &text, "", ""));
+        v.push(line("ADDRESS", &lab(&a, "Address"), &address_display(&a), "", ""));
     }
     for (_, u) in entries(c, "links") { v.push(line("WEB", &lab(&u, "Website"), u["uri"].as_str().unwrap_or(""), "url", "")); }
     for (_, s) in entries(c, "onlineServices") {
-        let val = s["user"].as_str().or(s["uri"].as_str()).unwrap_or("");
+        let val = account_display_value(&s);
         let is_web = s["service"].is_null() && (val.starts_with("http://") || val.starts_with("https://"));
         let l = s["service"].as_str().map(String::from).or_else(|| s["label"].as_str().map(String::from)).unwrap_or_else(|| if is_web { "Website".into() } else { "Account".into() });
         v.push(line(if is_web { "WEB" } else { "MESSAGING & SOCIAL" }, &l, val, if is_web { "url" } else { "" }, ""));
@@ -612,7 +639,8 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
     for (_, a) in entries(c, "anniversaries") {
         let kind = DATE_KINDS.iter().find(|(k, _)| a["kind"] == *k).map(|x| x.1).unwrap_or("Date");
         let (mut text, next) = pretty_date(&a["date"], today);
-        if let Some(p) = a["place"]["full"].as_str().or(a["place"]["fullAddress"].as_str()) { text = if text.is_empty() { p.to_string() } else { format!("{text}, {p}") }; }
+        let place = anniversary_place(&a);
+        if !place.is_empty() { text = if text.is_empty() { place } else { format!("{text}, {place}") }; }
         let soon = a["kind"] != "death" && next.is_some_and(|n| n <= 14);
         v.push(line("DATES", kind, &text, "", if soon { "rose" } else { "" }));
     }
@@ -631,10 +659,8 @@ pub fn detail_lines(c: &Value, today: chrono::NaiveDate) -> Vec<CtLine> {
 pub fn subtitle(c: &Value) -> String {
     let title = entries(c, "titles").iter().find(|(_, t)| t["kind"].as_str().unwrap_or("title") == "title").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default();
     let role = entries(c, "titles").iter().find(|(_, t)| t["kind"] == "role").and_then(|(_, t)| t["name"].as_str().map(String::from)).unwrap_or_default();
-    let org = entries(c, "organizations").first().map(|(_, o)| {
-        let units: Vec<String> = o["units"].as_array().map(|u| u.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect()).unwrap_or_default();
-        [o["name"].as_str().unwrap_or("").to_string()].into_iter().chain(units).filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
-    }).unwrap_or_default();
+    let org = entries(c, "organizations").first().map(|(_, o)| organization_parts(o).collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
     [title, role, org].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
