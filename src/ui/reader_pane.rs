@@ -798,6 +798,8 @@ pub struct Reader {
     /// Where the scroll glides to (the window's animator moves it there), and where it was
     /// when the glide began.
     pub scroll_goal: Option<f32>,
+    /// A restored offset may be beyond the initial layout until the expanded pages have measured.
+    checks_scroll: Option<f64>,
     pub scroll_from: Option<f32>,
     /// The page's picture, drawn in the slot while the view is parked (a popup, a screenshot).
     pub still: Option<(u32, u32, Vec<u8>)>,
@@ -872,6 +874,7 @@ impl Reader {
             sel_card: None,
             reveal_new: None,
             scroll_goal: None,
+            checks_scroll: None,
             scroll_from: None,
             still: None,
             show_still: false,
@@ -924,6 +927,7 @@ impl Reader {
         self.sel_card = None;
         self.reveal_new = None;
         self.scroll_goal = None;
+        self.checks_scroll = None;
         self.scroll_from = None;
         self.geo.cards.clear();
         self.geo.card_bodies.clear();
@@ -1007,6 +1011,7 @@ impl Reader {
             self.set_body_text(text);
         }
         self.geo.lines_for = None;
+        self.checks_scroll = None;
         self.scroll.set_offset((0.0, 0.0));
     }
 
@@ -1104,6 +1109,12 @@ impl Reader {
 
     pub fn part_rect(&self, p: Part) -> Option<Rect> {
         self.geo.parts.iter().filter(|(part, _)| *part == p).find_map(|(_, r)| clip_to_view(*r, self.geo.view))
+    }
+
+    pub(super) fn card_details_probe(&self, id: &str) -> (bool, Option<[f32; 2]>) {
+        let at = self.detail_messages.iter().position(|saved| saved == id)
+            .and_then(|key| self.part_rect(Part::CardDetails(key)));
+        (self.recips_open.contains(id), at.map(|r| [r.cx(), r.cy()]))
     }
 
     pub fn attachment_tip(&self, part: Part) -> Option<&str> {
@@ -1252,6 +1263,7 @@ impl Reader {
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
+        self.checks_scroll = None;
         self.scroll.set_offset((0.0, f64::from(off)));
         self.drag(x, y);
         true
@@ -1308,6 +1320,7 @@ impl Reader {
         let Some((y, h)) = span else { return };
         let oy = self.scroll.offset().1 as f32;
         let off = tv::reveal(y, y + h, oy, self.geo.view.h, self.geo.content_h);
+        self.checks_scroll = None;
         self.anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
@@ -1321,6 +1334,7 @@ impl Reader {
     }
 
     pub(super) fn scroll_to(&mut self, offset: f64) {
+        self.checks_scroll = None;
         self.open_scroll = false;
         self.anchor = None;
         self.reveal_new = None;
@@ -1331,6 +1345,7 @@ impl Reader {
 
     /// The wheel scrolls the pane; a held card lets go.
     pub fn wheel(&mut self, dx: f32, dy: f32) -> bool {
+        self.checks_scroll = None;
         // the keyboard's ring does not follow a wheel: the action keys go back to the open message
         self.kb_focus = false;
         self.anchor = None;
@@ -1342,6 +1357,7 @@ impl Reader {
 
     /// A scroll key (arrows, pages, Home, End); a held card lets go.
     pub fn scroll_key(&mut self, name: mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
+        self.checks_scroll = None;
         self.anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
@@ -1350,6 +1366,13 @@ impl Reader {
     }
 
     // ---------------- the conversation ----------------
+
+    pub(super) fn check_scroll_offset(&self) -> f64 { self.checks_scroll.unwrap_or(self.scroll.offset().1) }
+
+    pub(super) fn restore_check_scroll(&mut self, offset: f64) {
+        self.open_scroll = false;
+        self.checks_scroll = Some(offset);
+    }
 
     /// How far card `i`'s row is in (a divider that unfolded lets its rows grow in): 0..1.
     pub fn row(&self, i: usize) -> f32 { self.row_frac.get(&i).copied().unwrap_or(1.0) }
@@ -1387,6 +1410,7 @@ impl Reader {
     /// Holds card `i` where it is in the view now: its header stays put while it opens or closes
     /// and while bodies above it load.
     pub fn anchor_card(&mut self, i: usize) {
+        self.checks_scroll = None;
         let oy = self.scroll.offset().1 as f32;
         if let Some(&(_, top, ..)) = self.geo.cards.iter().find(|(c, ..)| *c == i) { self.anchor = Some((i, top - oy)); }
     }
@@ -1394,6 +1418,7 @@ impl Reader {
     /// Scrolls the least that brings card `i`'s header into view (the keyboard went there), and
     /// holds it there.
     pub fn reveal_card(&mut self, i: usize) {
+        self.checks_scroll = None;
         let Some(&(_, top, head, _)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return };
         let oy = self.scroll.offset().1 as f32;
         let off = tv::reveal(top - 8.0, head + 8.0, oy, self.geo.view.h, self.geo.content_h);
@@ -2049,7 +2074,12 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         };
         rd.geo.cards.push((e.first(), t, head_end, t + h));
     }
-    if conv { settle_scroll(rd, view.h, content_h); }
+    if let Some(offset) = rd.checks_scroll.filter(|_| rd.reveal_new.is_none() && rd.scroll_goal.is_none()) {
+        rd.scroll.set_offset((0.0, offset));
+    } else if conv {
+        rd.checks_scroll = None;
+        settle_scroll(rd, view.h, content_h);
+    }
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
     // in from there, so the slot starts that much to the left
     // a page wider than that column (a fixed-width newsletter) takes the reader's full width

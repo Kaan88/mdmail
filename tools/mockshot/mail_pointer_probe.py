@@ -266,11 +266,15 @@ def run(exe, out, theme, phase, follow_up=False, round_three=False):
         send("pane right")
         send("reader-pref showRowActionButton off")
         hana = mail("-m3")
+        # Older comparison builds lack the geometry probe and use the original overflow slot.
+        controls = app.send(f"list-controls {hana['id']}")
+        overflow_x = (next(button["x"] for button in json.loads(controls)["buttons"] if button["action"] == "More")
+                      if controls.startswith("{") else hana["x"] + 89)
         point(hana, "hover")
-        point(hana, "hover", x=hana["x"] + 89)
+        point(hana, "hover", x=overflow_x)
         control = out / f"menu-control-{theme}.png"
         send(f"screenshot {control}")
-        point(hana, "click", x=hana["x"] + 89)
+        point(hana, "click", x=overflow_x)
         time.sleep(0.25)
         menu = shot("PR65-11", "-overflow")
         # The left-side popup should cover the rows directly beneath its button.

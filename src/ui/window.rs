@@ -248,6 +248,13 @@ impl Account {
     }
 }
 
+struct CheckedReader {
+    generation: u64,
+    id: String,
+    conversation: Option<super::thread_view::CardView>,
+    scroll: f64,
+}
+
 pub struct Shell {
     m: Metrics,
     #[cfg(target_os = "macos")]
@@ -328,8 +335,8 @@ pub struct Shell {
     avatar_over: Option<usize>,
     /// How many messages the demo's `arrive` made (their ids).
     arrived: usize,
-    /// The list generation and message shown before the check summary took over the reader.
-    checks_return: Option<(u64, String)>,
+    /// The reader view behind the check summary, scoped to this visit to the list.
+    checks_return: Option<CheckedReader>,
     menu: Option<winmenu::WinMenu>,
     /// The message body's own menu (`window/body_ctx.rs`).
     body: crate::ui::body_menu::BodyUi,
@@ -2132,7 +2139,9 @@ impl Shell {
     }
 
     fn selection_changed_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
-        if !self.mlist.checks() { self.checks_return = None; }
+        if !self.mlist.checks() && (mode != OpenMode::RestoreChecks || self.list_only()) {
+            self.checks_return = None;
+        }
         if self.list_only() { return; }
         // One check leaves the reader on the previously viewed message and the bulk target
         // on the checked row. Returning from the summary restores the same combination.
@@ -2147,13 +2156,26 @@ impl Shell {
         // several checked: the summary takes the reader; the message it showed is remembered
         if self.mlist.checks() {
             if let Some(id) = self.reader.guard.current() {
-                self.checks_return = Some((mail::list_generation(), id.to_owned()));
+                if self.reader.is_ready() || self.retained_check_reader() != Some(id) {
+                    self.checks_return = Some(CheckedReader {
+                        generation: mail::list_generation(),
+                        id: id.to_owned(),
+                        conversation: self.reader.conv.as_ref().map(super::thread_view::Conv::save_view),
+                        scroll: self.reader.check_scroll_offset(),
+                    });
+                }
             }
         }
         match self.mlist.single().map(|m| m.id.clone()) {
-            Some(id) if self.reader.guard.is_open(&id) => self.refresh_retained_header(),
+            Some(id) if self.reader.guard.is_open(&id) => {
+                if self.reader.is_ready() { self.checks_return = None; }
+                self.refresh_retained_header();
+            }
             Some(id) => self.open_selected_message(cx, &id, mode),
-            None => self.close_reader_for(cx, mode),
+            None => {
+                if !self.mlist.checks() { self.checks_return = None; }
+                self.close_reader_for(cx, mode);
+            }
         }
     }
 
@@ -3562,8 +3584,8 @@ impl Shell {
     }
 
     fn retained_check_reader(&self) -> Option<&str> {
-        let (generation, id) = self.checks_return.as_ref()?;
-        (*generation == mail::list_generation() && self.mlist.index_of(id).is_some()).then_some(id)
+        let saved = self.checks_return.as_ref()?;
+        (saved.generation == mail::list_generation() && self.mlist.index_of(&saved.id).is_some()).then_some(&saved.id)
     }
 
     /// When the last check goes away, return selection to the reader's row without scrolling it.
@@ -4116,7 +4138,7 @@ impl Shell {
             // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
             "undo" => self.undo_command(cx, rest),
             // the sidebar: its rows and rects, the confirm dialog's answer, the drag's state
-            "tree" | "list-rows" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
+            "tree" | "list-rows" | "list-controls" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
             // palette, sheet, centre: open (or close) the overlays, for the shots
             "palette" => { self.palette_toggle(cx); "ok".into() }
             "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }
@@ -5686,12 +5708,6 @@ impl App for Shell {
                     }
                 }
                 let t = self.target(cx, x, y);
-                if !matches!((self.hover, t), (
-                    Some(Target::ListRow(old) | Target::RowControl(old, _)),
-                    Some(Target::ListRow(new) | Target::RowControl(new, _))
-                ) if old == new) {
-                    self.mlist.clear_painted_left_actions();
-                }
                 // the pointer onto or off an avatar (same row): its check affordance comes or goes
                 let av = match t { Some(Target::ListRow(r)) if self.mlist.on_avatar(self.list_body(&f), r, x, y) => Some(r), _ => None };
                 if av != self.avatar_over {
@@ -5723,18 +5739,15 @@ impl App for Shell {
             }
             Event::PointerLeave => {
                 self.avatar_over = None;
-                self.mlist.clear_painted_left_actions();
                 let old = self.hover.take();
                 self.redraw_targets(cx, old, None);
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let mut t = self.target(cx, x, y);
-                use mlist::RowAction::{Archive, Delete, Spam};
-                if let Some(Target::RowControl(i, action @ (Archive | Delete | Spam))) = t {
-                    // A move and click can arrive together, before hover controls have painted.
-                    if self.mlist.row_rect(self.list_body(&f), i).is_some_and(|r| mlist::RowControls::load().compact_left(r, &self.m))
-                        && !self.mlist.left_action_was_painted(i, action, x, y)
-                    {
+                if let Some(Target::RowControl(i, action)) = t {
+                    // A move and press can arrive together. The click belongs to the row if the
+                    // proposed hover button wasn't visible yet. The code chip is always visible.
+                    if action != mlist::RowAction::CopyCode && !self.mlist.action_was_painted(i, action, x, y) {
                         t = Some(Target::ListRow(i));
                     }
                 }
@@ -6503,7 +6516,9 @@ mod tests {
         let mut sh = Shell::new(true);
         let first = mail::start_list(json!({"inMailbox": "inbox"}));
         sh.mlist.replace(vec![mail::Mail { id: "retained".into(), ..Default::default() }]);
-        sh.checks_return = Some((first.generation, "retained".into()));
+        sh.checks_return = Some(CheckedReader {
+            generation: first.generation, id: "retained".into(), conversation: None, scroll: 0.0,
+        });
         assert_eq!(sh.retained_check_reader(), Some("retained"));
 
         let second = mail::start_list(json!({"inMailbox": "archive"}));

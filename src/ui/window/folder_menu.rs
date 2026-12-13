@@ -1859,6 +1859,19 @@ impl Shell {
                 }).collect();
                 Value::Array(rows).to_string()
             }
+            "list-controls" if self.demo => {
+                let f = self.frame(cx);
+                let controls = mlist::RowControls::load();
+                let Some(index) = self.mlist.index_of(rest.trim()) else { return "no row".into(); };
+                let Some(rect) = self.mlist.row_rect(self.list_body(&f), index) else { return "no row".into(); };
+                let row = &self.mlist.rows[index];
+                use mlist::RowAction::*;
+                let buttons: Vec<_> = [Delete, Archive, Spam, More].into_iter().filter_map(|action| {
+                    let r = controls.rect_of(rect, &self.m, row, action)?;
+                    Some(json!({"action": format!("{action:?}"), "x": r.cx(), "y": r.cy()}))
+                }).collect();
+                json!({"buttons": buttons, "pressed": self.rx.pressed_row}).to_string()
+            }
             "fask" if self.demo && rest == "preview-empty-trash" => {
                 let Some(folder) = mail::role_id("trash") else { return "no Trash folder".into() };
                 self.ask_empty(cx, folder);

@@ -237,7 +237,7 @@ impl PointerDemo {
 
     fn send(&mut self, line: &str) {
         let answer = command(&mut self.io, line);
-        assert!(answer.starts_with("ok") || answer.starts_with("tab "), "{line}: {answer}");
+        assert!(answer.starts_with("ok") || answer.starts_with("tab ") || answer == "pane off", "{line}: {answer}");
     }
 
     fn state(&mut self, line: &str) -> Value {
@@ -265,6 +265,113 @@ impl PointerDemo {
     fn repaint(&mut self) {
         self.send(&format!("screenshot {}", self.scratch.0.join("frame.png").display()));
     }
+
+    fn density(&mut self, index: usize) {
+        self.send("settings tab appearance");
+        self.send(&format!("settings set density {index}"));
+        self.send("settings close");
+    }
+
+    fn actions(&mut self, corner: Option<usize>, persistent_more: bool) {
+        self.send("settings tab message_list");
+        self.send(&format!("settings set hoverActionsMode {}", usize::from(corner.is_some())));
+        if let Some(corner) = corner { self.send(&format!("settings set hoverActionsCorner {corner}")); }
+        self.send("settings close");
+        self.send(if persistent_more { "reader-pref showRowActionButton on" } else { "reader-pref showRowActionButton off" });
+    }
+
+    fn controls(&mut self) -> Value { self.state(&format!("list-controls {DELIA}")) }
+}
+
+#[test]
+fn pr65_13_entry_press_never_arms_an_unpainted_row_action() {
+    let mut test = PointerDemo::start();
+    // The wide list exposes Delete, Archive, and Spam at every density.
+    test.send("pane off");
+    test.send("settings tab message_list");
+    test.send("settings set hoverAction:spam on");
+    test.send("settings close");
+    let mut failures = Vec::new();
+    for density in 0..4 {
+        test.density(density);
+        for corner in [None, Some(0), Some(1), Some(2), Some(3)] {
+            for more in [false, true] {
+                test.actions(corner, more);
+                let controls = test.controls();
+                for action in ["Delete", "Archive", "Spam"] {
+                    let button = controls["buttons"].as_array().unwrap().iter()
+                        .find(|part| part["action"] == action).unwrap_or_else(|| panic!("{action}: {controls}"));
+                    let (x, y) = (button["x"].as_f64().unwrap(), button["y"].as_f64().unwrap());
+                    test.send("hover 15 85");
+                    test.repaint();
+                    test.send(&format!("down {x} {y}"));
+                    if !test.controls()["pressed"].is_null() {
+                        failures.push(format!("density={density} corner={corner:?} more={more} {action}"));
+                    }
+                    test.send("up 15 85");
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "entry presses armed unseen controls: {failures:?}");
+}
+
+#[test]
+fn pr65_16_delete_painted_for_keyboard_focus_accepts_the_first_click() {
+    let mut test = PointerDemo::start();
+    test.density(0);
+    test.actions(Some(1), true);
+    let (x, y, h) = test.row_coordinates(DELIA);
+    test.send(&format!("click {} {}", x + 155.0, y + h / 2.0));
+    test.send("hover 680 100");
+    for _ in 0..35 {
+        if test.state("shell")["focus"] == "RowActions" { break; }
+        test.send("key tab");
+    }
+    assert_eq!(test.state("shell")["focus"], "RowActions");
+    test.repaint();
+    let controls = test.controls();
+    let delete = controls["buttons"].as_array().unwrap().iter().find(|part| part["action"] == "Delete").unwrap();
+    test.send(&format!("click {} {}", delete["x"], delete["y"]));
+    assert!(!test.has_row(DELIA), "Delete was visibly painted for the focused row");
+}
+
+#[test]
+fn pr65_15_one_check_restores_thread_expansion_details_and_scroll() {
+    const THREAD: &str = "a0-inbox-m3";
+    let mut test = PointerDemo::start();
+    test.send("act read! a0-inbox-m4 a0-inbox-m5");
+    test.send(&format!("open {THREAD}"));
+    test.send("thread all");
+    std::thread::sleep(Duration::from_millis(400));
+    test.repaint();
+    test.send("wheel 1000 400 0 2000");
+    test.repaint();
+    let conv = test.state("reader")["conv"].clone();
+    let details = conv["cards"][0]["details"][1].as_array().expect("the first card's details link is visible");
+    test.send(&format!("click {} {}", details[0], details[1]));
+    test.send("wheel 1000 400 0 -380");
+    test.repaint();
+    test.avatar(DIGEST);
+    test.repaint();
+    let before = test.state("reader")["conv"].clone();
+    assert_eq!(before["cards"][0]["details"][0], true);
+    assert!(before["scroll"].as_f64().unwrap() > 100.0);
+
+    test.avatar(DELIA);
+    assert_eq!(test.state("shell")["reader"], "2 selected");
+    test.avatar(DELIA);
+    test.repaint();
+
+    let shell = test.state("shell");
+    assert_eq!(shell["reader_id"], THREAD);
+    assert_eq!(shell["selected"], json!([DIGEST]));
+    let after = test.state("reader")["conv"].clone();
+    let cards = |conv: &Value| conv["cards"].as_array().unwrap().iter()
+        .map(|card| (card["open"] == true, card["details"][0] == true)).collect::<Vec<_>>();
+    assert_eq!(cards(&after), cards(&before), "expanded cards and their details should survive the summary");
+    let offset_error = (after["scroll"].as_f64().unwrap() - before["scroll"].as_f64().unwrap()).abs();
+    assert!(offset_error <= 1.0, "scroll before {} after {}", before["scroll"], after["scroll"]);
 }
 
 #[test]
