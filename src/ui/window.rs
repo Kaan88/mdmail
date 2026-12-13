@@ -2612,6 +2612,7 @@ impl Shell {
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
         if let Some(t) = self.toast_at(x, y) { return Some(t); }
+        if self.hidden_approval_hit(x, y) { return None; }
         // the mail view's own buttons: only while that view is what is drawn
         let mail = self.view == RailItem::Mail && !self.signed_out();
         // the error pane: its buttons; the rail, sidebar and the rest stay live, the list and
@@ -5408,6 +5409,16 @@ impl App for Shell {
         if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        if self.hidden_approval_pointer(&event) {
+            self.tip_hide();
+            self.drop_hover(cx);
+            if matches!(event, Event::Press { .. }) {
+                self.go_armed = None;
+                self.ai_cancel_press();
+            }
+            self.after(cx);
+            return;
+        }
         // a page shown as a layer (Windows) has no window of its own: the pointer over it is its
         #[cfg(windows)]
         if self.page_pointer(cx, &event) { return; }

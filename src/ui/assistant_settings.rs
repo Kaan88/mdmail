@@ -14,6 +14,7 @@ use std::time::Duration;
 pub const SAVE: &str = "ai.save";
 /// The tab chooser's row.
 pub const TAB: &str = "ai.tab";
+pub(super) const MEMORY_SYNC: &str = "ai.memory.sync";
 pub const ADD: &str = "ai.add";
 pub const SELECT: &str = "ai.select.";
 pub const MAKE_DEFAULT: &str = "ai.default.";
@@ -254,7 +255,7 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     if view.all || view.tab == Tab::Memory {
         rows.push(row("section", "", "Memory", "", ""));
         rows.push(toggle("ai.memory", "Remember notes for later chats", "", s.memory));
-        rows.push(row("button", "ai.memory.sync", "Notes are stored on this device for the active account.",
+        rows.push(row("button", MEMORY_SYNC, "Notes are stored on this device for the active account.",
             "", "Device sync"));
     }
     rows

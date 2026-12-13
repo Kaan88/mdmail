@@ -994,7 +994,8 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn draw_hidden_approval(&self, p: &mut Painter, frame: &Frame) {
+    pub(super) fn draw_hidden_approval(&mut self, p: &mut Painter, frame: &Frame) {
+        self.ov.approval_notice = None;
         if !self.ai_open_intent() || self.ai.log.pending.is_none() || frame.assistant.w > 0.0 { return; }
         let room = frame.content;
         let w = (room.w - 24.0).min(340.0);
@@ -1007,9 +1008,39 @@ impl Shell {
         let help_h = p.paragraph_height(Face::Ui, small, w - 24.0, help);
         let height = title_h + help_h + 26.0;
         let notice = Rect::new(room.right() - w - 12.0, (room.bottom() - height - 12.0).max(room.y), w, height);
+        self.ov.approval_notice = Some(notice);
         p.frame(notice, self.m.radius, pal.popup, pal.popup_line);
         p.paragraph(Face::Semibold, text, notice.x + 12.0, notice.y + 10.0, w - 24.0, title, pal.text);
         p.paragraph(Face::Ui, small, notice.x + 12.0, notice.y + 14.0 + title_h, w - 24.0, help, pal.muted);
+    }
+
+    pub(super) fn hidden_approval_pointer(&mut self, event: &Event) -> bool {
+        // A press belongs to the notice until its release even if the pointer leaves the
+        // card, the window grows, or the approval is resolved in the meantime.
+        match *event {
+            Event::Release { button, .. } | Event::PressLost { button } => {
+                let captured = &mut self.ov.approval_notice_buttons;
+                let Some(i) = captured.iter().position(|held| *held == button) else { return false; };
+                captured.swap_remove(i);
+                return true;
+            }
+            Event::Focus(false) => {
+                self.ov.approval_notice_buttons.clear();
+                return false;
+            }
+            Event::PointerMove { .. } if !self.ov.approval_notice_buttons.is_empty() => return true,
+            _ => {}
+        }
+        let Some((x, y)) = popup::event_point(event, self.pointer) else { return false; };
+        if !self.hidden_approval_hit(x, y) || self.popups().owns(event) || self.toast_at(x, y).is_some() { return false; }
+        if let Event::Press { button, .. } = *event {
+            if !self.ov.approval_notice_buttons.contains(&button) { self.ov.approval_notice_buttons.push(button); }
+        }
+        true
+    }
+
+    pub(super) fn hidden_approval_hit(&self, x: f32, y: f32) -> bool {
+        self.ov.approval_notice.is_some_and(|r| r.contains(x, y)) && self.ai_open_intent() && self.ai.log.pending.is_some()
     }
 
     pub(super) fn ai_preview_changed(&mut self, next_row: Option<&str>) {

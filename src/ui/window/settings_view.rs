@@ -315,15 +315,29 @@ impl Shell {
         if !self.settings_page.as_ref().is_some_and(|p| {
             if then == SettingsLeave::Quit { p.has_unsaved() } else { p.has_unsaved_other_than_inline() }
         }) { return true; }
+        self.ask_to_save_settings(then);
+        false
+    }
+
+    fn ask_to_save_settings(&mut self, then: SettingsLeave) {
         if self.fm.ask.is_some() {
             // another question is open: say so rather than refuse without a word
             self.status = "Answer the open question first; your Settings changes are not saved yet.".as_warning();
-            return false;
+            return;
         }
         self.menu = None;
         self.ask_open(super::folder_menu::Ask::SaveEditor(super::folder_menu::EditorKind::Settings));
         self.fm.settings_leave = Some((then, self.settings_page.as_ref().and_then(|p| p.login.clone())));
-        false
+    }
+
+    pub(super) fn ask_replace_settings_editor(&mut self, editor: sp::InlineEditorTarget) {
+        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == editor.page()) else { return; };
+        self.ask_to_save_settings(SettingsLeave::Inline { editor, login: page.login.clone() });
+    }
+
+    fn inline_destination_current(&self, then: &SettingsLeave) -> bool {
+        let SettingsLeave::Inline { editor, login } = then else { return true; };
+        self.view == RailItem::Settings && self.settings_page.as_ref().is_some_and(|p| p.login == *login && p.tab_id() == editor.page())
     }
 
     /// The user's quit (the window's close, the tray's Quit): with unsaved Settings edits the
@@ -374,14 +388,23 @@ impl Shell {
         use crate::ui::confirm::SaveChoice;
         let Some((then, login)) = self.fm.settings_leave.take() else { return };
         // asked for another account's page: nothing of it is applied here
-        if self.settings_page.as_ref().is_none_or(|p| p.login != login) { return; }
+        if self.settings_page.as_ref().is_none_or(|p| p.login != login) || !self.inline_destination_current(&then) { return; }
         match choice {
             SaveChoice::Cancel => if then == SettingsLeave::Quit { self.settings_quit_stays(); },
             SaveChoice::Discard => {
-                if let Some(p) = self.settings_page.as_mut() { p.discard_unsaved(); }
+                if let Some(p) = self.settings_page.as_mut() {
+                    if matches!(then, SettingsLeave::Inline { .. }) { p.discard_inline_editor(); }
+                    else { p.discard_unsaved(); }
+                }
                 self.settings_continue(cx, then);
             }
-            SaveChoice::Save => match self.settings_save_unsaved(cx) {
+            SaveChoice::Save => match if matches!(then, SettingsLeave::Inline { .. }) {
+                self.settings_commit_typing();
+                self.fm.settings_write_failed = false;
+                let act = self.settings_page.as_mut().map_or(Act::None, Page::save_inline_editor);
+                self.settings_act(cx, act);
+                self.settings_inline_verdict()
+            } else { self.settings_save_unsaved(cx) } {
                 Some(true) => self.settings_continue(cx, then),
                 Some(false) => if then == SettingsLeave::Quit { self.settings_quit_stays(); },
                 // writes are on their way: it goes on when they are done
@@ -438,6 +461,15 @@ impl Shell {
     /// are still running.
     pub(super) fn settings_verdict(&mut self) -> Option<bool> {
         let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
+        self.settings_write_verdict(kept)
+    }
+
+    fn settings_inline_verdict(&mut self) -> Option<bool> {
+        let kept = self.settings_page.as_ref().is_some_and(Page::inline_editor_dirty);
+        self.settings_write_verdict(kept)
+    }
+
+    fn settings_write_verdict(&mut self, kept: bool) -> Option<bool> {
         if self.fm.settings_write_failed || kept {
             // the server's own refusal ("Not saved: …") says more than a summary: it stays
             let refused = self.fm.settings_write_failed && self.status.kind() == super::status::StatusKind::Error;
@@ -476,10 +508,14 @@ impl Shell {
         if self.fm.settings_writes > 0 { return None; }
         let after = self.fm.settings_after.take()?;
         // a leave goes on only from Settings: elsewhere, the user has moved on
-        if let super::folder_menu::AfterSave::Leave(then) = after {
+        if let super::folder_menu::AfterSave::Leave(then) = &after {
             if self.view != RailItem::Settings {
-                if then == SettingsLeave::Quit { self.settings_quit_stays(); }
+                if *then == SettingsLeave::Quit { self.settings_quit_stays(); }
                 return None;
+            }
+            if matches!(then, SettingsLeave::Inline { .. }) {
+                if !self.inline_destination_current(then) { return None; }
+                return Some((after, self.settings_inline_verdict() == Some(true)));
             }
         }
         Some((after, self.settings_verdict() == Some(true)))
@@ -490,6 +526,20 @@ impl Shell {
             SettingsLeave::Rail(i) => self.activate(cx, Target::Rail(i)),
             SettingsLeave::Close => { self.leave_settings(); if self.switch_view(RailItem::Mail) { cx.request_redraw_all(); } }
             SettingsLeave::Quit => self.quit(cx),
+            SettingsLeave::Inline { ref editor, .. } if self.inline_destination_current(&then) => {
+                use sp::InlineEditorTarget;
+                match editor {
+                    InlineEditorTarget::Contact(key) | InlineEditorTarget::Folder(key) => self.settings_button(cx, key),
+                    InlineEditorTarget::FolderRole { role, target } => self.folder_role_choice(cx, role.clone(), target.clone()),
+                    InlineEditorTarget::Calendar(kind, id) => {
+                        if let Some(page) = self.settings_page.as_mut() {
+                            let act = page.calendar_open(*kind, id);
+                            self.settings_act(cx, act);
+                        }
+                    }
+                }
+            }
+            SettingsLeave::Inline { .. } => {}
         }
     }
 
@@ -512,8 +562,7 @@ impl Shell {
     /// its old status and doing its initial setup.
     pub(super) fn leave_settings_notice(&mut self) -> Option<Status> {
         // a leave waiting on Save's writes is the user's no more: they went elsewhere themselves
-        if let Some(super::folder_menu::AfterSave::Leave(then)) = self.fm.settings_after {
-            self.fm.settings_after = None;
+        if let Some(super::folder_menu::AfterSave::Leave(then)) = self.fm.settings_after.take_if(|after| matches!(after, super::folder_menu::AfterSave::Leave(_))) {
             if then == SettingsLeave::Quit { self.settings_quit_stays(); }
         }
         let p = self.settings_page.as_mut()?;
@@ -810,6 +859,7 @@ impl Shell {
                     self.settings_server_job_for(job, None, None, None, Some(token));
                 }
             }
+            Act::ReplaceInline(editor) => self.ask_replace_settings_editor(editor),
         }
         self.settings_server_load();
         if local && self.status.is_empty() && self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out() {
@@ -1180,7 +1230,8 @@ impl Shell {
                 match result {
                     Ok(Some(write)) => self.contacts_settings_write(write),
                     Ok(None) => {}
-                    Err(e) => self.status = Status::warning(e),
+                    Err(sp::contacts::ActionError::Message(e)) => self.status = Status::warning(e),
+                    Err(sp::contacts::ActionError::ReplaceEditor) => self.ask_replace_settings_editor(sp::InlineEditorTarget::Contact(k.into())),
                 }
                 cx.request_redraw_all();
             }

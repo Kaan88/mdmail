@@ -86,8 +86,8 @@ struct Hit {
     action: Action,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Editor {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Editor {
     New,
     Edit,
     Color,
@@ -599,14 +599,33 @@ impl Page {
         Some(order_of(&cache.calendars))
     }
 
-    fn calendar_open(&mut self, editor: Editor, id: &str) -> Act {
+    pub(super) fn calendar_draft_dirty(&self) -> bool {
+        self.calendar.saving.is_none() && self.calendar.panel.as_ref().is_some_and(|p| p.draft != p.before)
+    }
+
+    pub(in crate::ui) fn calendar_open(&mut self, editor: Editor, id: &str) -> Act {
+        self.flush_deferred();
         if self.calendar_waits() {
             return Act::Say(self.wait_text().into());
         }
         if self.calendar.saving.is_some() {
             return Act::Redraw;
         }
-        if self.calendar.panel.is_some() {
+        let focus = || match editor {
+            Editor::New => NAME.into(),
+            Editor::Edit => format!("server.cal.rename:{id}"),
+            Editor::Reminders => "calendar.add-alert:0".into(),
+            Editor::Color => COLOR.into(),
+            Editor::Delete => SAVE.into(),
+        };
+        if let Some(panel) = &self.calendar.panel {
+            if panel.editor == editor && panel.id == id {
+                self.calendar.focus = Some(focus());
+                return Act::Redraw;
+            }
+            if self.calendar_draft_dirty() {
+                return Act::ReplaceInline(InlineEditorTarget::Calendar(editor, id.into()));
+            }
             return Act::Say("Save or cancel the open calendar editor first.".into());
         }
         let Some(cache) = &self.srv else {
@@ -634,18 +653,12 @@ impl Page {
         }
         self.calendar.error.clear();
         self.calendar.panel = Some(Panel::new(editor, id, epoch, before));
-        self.calendar.focus = Some(match editor {
-            Editor::New => NAME.into(),
-            Editor::Edit => format!("server.cal.rename:{id}"),
-            Editor::Reminders => "calendar.add-alert:0".into(),
-            Editor::Color => COLOR.into(),
-            Editor::Delete => SAVE.into(),
-        });
+        self.calendar.focus = Some(focus());
         self.load();
         Act::Redraw
     }
 
-    fn calendar_cancel_editor(&mut self) -> Act {
+    pub(super) fn calendar_cancel_editor(&mut self) -> Act {
         if self.calendar.saving.is_some() {
             return Act::Redraw;
         }
@@ -761,7 +774,7 @@ impl Page {
         None
     }
 
-    fn calendar_save(&mut self) -> Act {
+    pub(super) fn calendar_save(&mut self) -> Act {
         if self.calendar.saving.is_some() {
             return Act::Redraw;
         }
@@ -1405,6 +1418,19 @@ mod tests {
                 }])
             });
         (client, writes)
+    }
+
+    #[test]
+    fn pr70_2_repeat_new_calendar_refocuses_the_existing_editor() {
+        let mut page = page();
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Redraw);
+        page.calendar_apply(NAME, &FormValue::Text("Personal calendar".into()));
+        page.calendar.focus = None;
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Redraw);
+        assert_eq!(page.calendar.focus.as_deref(), Some(NAME));
+        assert_eq!(page.calendar.panel.as_ref().unwrap().draft["name"], "Personal calendar");
+        assert_eq!(page.calendar_open(Editor::Edit, "a"), Act::ReplaceInline(InlineEditorTarget::Calendar(Editor::Edit, "a".into())));
+        assert_eq!(page.calendar.panel.as_ref().unwrap().draft["name"], "Personal calendar");
     }
 
     #[test]

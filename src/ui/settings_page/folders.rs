@@ -113,20 +113,33 @@ impl Page {
         self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()).mailboxes.clone()).unwrap_or_default()
     }
 
-    pub(crate) fn folders_editor(&mut self, editor: Editor, focus: &str) {
-        if self.tab_id() != settings::page::FOLDERS || self.folders_view.saving.is_some() { return; }
+    /// False when replacing this editor needs the user's Save or Discard choice.
+    pub(crate) fn folders_editor(&mut self, editor: Editor, focus: &str) -> bool {
+        if self.tab_id() != settings::page::FOLDERS || self.folders_view.saving.is_some() { return true; }
+        let same = match (&self.folders_view.editor, &editor) {
+            (Some(Editor::NewFolder { anchor: old, .. }), Editor::NewFolder { anchor, .. }) => old == anchor,
+            (Some(Editor::RenameFolder { id: old, .. }), Editor::RenameFolder { id, .. })
+            | (Some(Editor::EditTag { id: old, .. }), Editor::EditTag { id, .. }) => old == id,
+            (Some(old), _) => old == &editor,
+            _ => false,
+        };
+        if !same && self.folder_draft_save().is_some() { return false; }
         if !self.query.is_empty() && !matches!(editor, Editor::Confirm { question: Question::Role { .. }, .. }) {
             self.find.field_mut().set_text("");
             self.search("");
             self.find_focus = false;
         }
-        self.folders_view.original = Some(editor.clone());
-        self.folders_view.original_tag = (self.tag_name.clone(), self.tag_colour.clone());
-        self.folders_view.field = Some(focus.into());
-        self.folders_view.editor = Some(editor);
-        self.folders_view.hex.clear();
+        if !same {
+            if matches!(editor, Editor::NewTag) { self.tag_name.clear(); }
+            self.folders_view.original = Some(editor.clone());
+            self.folders_view.original_tag = (self.tag_name.clone(), self.tag_colour.clone());
+            self.folders_view.field = Some(focus.into());
+            self.folders_view.editor = Some(editor);
+            self.folders_view.hex.clear();
+        }
         self.load();
         self.focus_folder_control(focus);
+        true
     }
 
     pub(super) fn folders_search_editor(&self, rows: &mut Vec<SettingRow>) {
@@ -692,6 +705,20 @@ mod tests {
             other.adopt_unsaved(reopened.take_unsaved());
             assert_eq!(other.folder_draft_save(), None);
         }
+    }
+
+    #[test]
+    fn pr70_2_folder_editor_refocus_and_replacement_keep_the_draft() {
+        let mut page = mailbox_page();
+        let new = || Editor::NewFolder { choices: vec![], anchor: "".into(), parent: "".into(), name: "".into() };
+        page.folders_editor(new(), NEW_NAME);
+        let i = page.row_by_key(settings::page::FOLDERS, NEW_NAME).unwrap();
+        page.apply(page.control_id(i), FormValue::Text("Receipts overseas".into()));
+        page.folders_editor(new(), NEW_NAME);
+        assert!(matches!(&page.folders_view.editor, Some(Editor::NewFolder { name, .. }) if name == "Receipts overseas"));
+        assert_eq!(page.folders_view.reveal.as_deref(), Some(NEW_NAME));
+        assert!(!page.folders_editor(Editor::NewTag, settings::TAG_NEW_NAME));
+        assert!(matches!(&page.folders_view.editor, Some(Editor::NewFolder { name, .. }) if name == "Receipts overseas"));
     }
 
     #[test]

@@ -84,6 +84,8 @@ pub(super) struct Overlays {
     pub pal: Option<PaletteHost>,
     pub sheet: Option<Sheet>,
     pub centre: Option<super::centre::Centre>,
+    pub approval_notice: Option<Rect>,
+    pub approval_notice_buttons: Vec<Button>,
     /// The sign-in form is the one "Add account" opened (Escape goes back).
     pub adding: bool,
 }

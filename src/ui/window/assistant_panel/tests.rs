@@ -1203,6 +1203,31 @@ fn an_unconfigured_assistant_is_closed_for_good_by_a_settings_refresh() {
 }
 
 #[test]
+fn pr70_1_compact_notice_owns_the_click_and_preserves_approval() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.ai.open = true;
+    let (event, reply) = approval_event("Send the update", tools::Approve {
+        report_after: false, html_links: None, name: "send_message", details: None,
+        confirm_label: None, always: true, danger: true,
+    });
+    shell.ai.event(event);
+    let frame = layout::frame(620.0, 620.0, &shell.m, &shell.side, &shell.list, Some(true));
+    let mut bmp = mdshared_text::Bitmap::new(620, 620);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    shell.draw_hidden_approval(&mut painter, &frame);
+    for clicks in [1, 2] {
+        assert!(shell.hidden_approval_pointer(&Event::Press { x: 390.0, y: 570.0, button: Button::Left, clicks }));
+        assert!(shell.hidden_approval_pointer(&Event::PointerMove { x: 250.0, y: 330.0 }));
+        assert!(shell.hidden_approval_pointer(&Event::Release { x: 250.0, y: 330.0, button: Button::Left }));
+    }
+    assert!(!shell.hidden_approval_pointer(&Event::Press { x: 250.0, y: 330.0, button: Button::Left, clicks: 1 }));
+    assert_eq!(shell.ai.log.pending, Some(0));
+    assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
 fn width_hiding_preserves_the_run_and_all_approval_replies() {
     let mut panel = Panel::default();
     panel.open = true;

@@ -112,11 +112,16 @@ pub enum Ask {
 pub enum EditorKind { Contact, Calendar, Settings }
 
 /// Where leaving Settings was going when it asked about unsaved edits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsLeave { Rail(crate::ui::layout::RailItem), Close, Quit }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsLeave {
+    Rail(crate::ui::layout::RailItem),
+    Close,
+    Quit,
+    Inline { editor: crate::ui::settings_page::InlineEditorTarget, login: Option<String> },
+}
 
 /// What waits for Settings' writes after Save: leaving, or the account change asked about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AfterSave { Leave(SettingsLeave), Account }
 
 impl Ask {
@@ -1088,7 +1093,9 @@ impl Shell {
             Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
                 "Unsaved changes to that contact will be lost.".into(), "Discard"),
             Ask::SaveEditor(EditorKind::Settings) => ("Save your changes to Settings?".into(),
-                if self.fm.settings_leave.is_some() { "Save or discard what you typed before leaving Settings." }
+                if matches!(self.fm.settings_leave, Some((SettingsLeave::Inline { .. }, _))) {
+                    "Save or discard your changes before opening another editor."
+                } else if self.fm.settings_leave.is_some() { "Save or discard what you typed before leaving Settings." }
                 else { "Save or discard what you typed in Settings before changing accounts." }.into(), "Save"),
             Ask::SaveEditor(editor) => (
                 match editor { EditorKind::Contact => "Save changes to this contact?", _ => "Save changes to this event?" }.into(),
