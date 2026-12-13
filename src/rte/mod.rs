@@ -40,7 +40,42 @@ pub(crate) mod work {
 thread_local! {
     static ED: RefCell<Editor> = RefCell::new(Editor::default());
     /// Decoded inline images by `image_key`: pixels, natural width and height.
-    static IMAGES: RefCell<HashMap<String, (Raster, u32, u32)>> = RefCell::new(HashMap::new());
+    static IMAGES: RefCell<ImageCache> = RefCell::new(ImageCache::default());
+}
+
+type DecodedImage = (Raster, u32, u32);
+const IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct ImageCache {
+    entries: HashMap<String, DecodedImage>,
+    recent: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+
+impl ImageCache {
+    fn get(&mut self, key: &str) -> Option<DecodedImage> {
+        let image = self.entries.get(key)?.clone();
+        self.recent.retain(|old| old != key);
+        self.recent.push_back(key.to_string());
+        Some(image)
+    }
+
+    fn insert(&mut self, key: String, image: DecodedImage) {
+        let size = image.0.as_raw().len();
+        if size > IMAGE_CACHE_BYTES { return; }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.0.as_raw().len();
+            self.recent.retain(|old| old != &key);
+        }
+        while self.bytes + size > IMAGE_CACHE_BYTES {
+            let oldest = self.recent.pop_front().unwrap();
+            self.bytes -= self.entries.remove(&oldest).unwrap().0.as_raw().len();
+        }
+        self.bytes += size;
+        self.recent.push_back(key.clone());
+        self.entries.insert(key, image);
+    }
 }
 
 // ---------------------------------------------------------------- document access
@@ -52,7 +87,6 @@ pub fn with<R>(f: impl FnOnce(&mut Editor) -> R) -> R { ED.with(|e| f(&mut e.bor
 /// autosave's quick fingerprint (`compose::cheap_key`) notices a change by the version, so a
 /// reset version left body-only typing unsaved until another field changed.
 pub fn set_doc(doc: Doc) {
-    for b in &doc.blocks { if let Kind::Image(img) = &b.kind { register_image(img); } }
     with(|e| { let v = e.version; e.load(doc); e.version = v.wrapping_add(1); e.set_caret(Pos::new(0, 0)); });
 }
 
@@ -245,20 +279,24 @@ fn decode_image(bytes: &[u8]) -> Option<(Raster, u32, u32)> {
 }
 
 pub fn register_image(img: &ImageData) {
+    decoded_image(img);
+}
+
+fn decoded_image(img: &ImageData) -> Option<DecodedImage> {
     let key = image_key(img);
-    if IMAGES.with(|m| m.borrow().contains_key(&key)) { return; }
-    if let Some(b) = &img.bytes {
-        if let Some(x) = decode_image(b) { IMAGES.with(|m| m.borrow_mut().insert(key, x)); }
-    }
+    if let Some(image) = IMAGES.with(|m| m.borrow_mut().get(&key)) { return Some(image); }
+    let image = decode_image(img.bytes.as_ref()?)?;
+    IMAGES.with(|m| m.borrow_mut().insert(key, image.clone()));
+    Some(image)
 }
 
 pub fn image_dims(img: &ImageData) -> Option<(u32, u32)> {
-    IMAGES.with(|m| m.borrow().get(&image_key(img)).map(|x| (x.1, x.2)))
+    decoded_image(img).map(|(_, w, h)| (w, h))
 }
 
 /// The decoded pixels of an image of the document, once known.
 pub fn image_pixels(img: &ImageData) -> Option<Raster> {
-    IMAGES.with(|m| m.borrow().get(&image_key(img)).map(|x| x.0.clone()))
+    decoded_image(img).map(|(raster, _, _)| raster)
 }
 
 /// Inline images of the document as (cid, blob id, mime, name, size); images still uploading have no blob id.
@@ -315,7 +353,7 @@ pub fn adopt_data_image(cid: &str, blob: &str, mime: &str, name: &str) {
                     let old = image_key(i);
                     i.cid = Some(cid.into()); i.blob_id = Some(blob.into()); i.mime = mime.into(); i.name = name.into();
                     let new = image_key(i);
-                    IMAGES.with(|m| { let mut m = m.borrow_mut(); if let Some(x) = m.get(&old).cloned() { m.insert(new, x); } });
+                    IMAGES.with(|m| { let mut m = m.borrow_mut(); if let Some(x) = m.get(&old) { m.insert(new, x); } });
                     return;
                 }
             }
@@ -368,13 +406,41 @@ pub(crate) fn clipboard_image(image: arboard::ImageData<'_>) -> Option<ImageData
     Some(cid_image(png, "image/png", "Clipboard image.png", Arc::new(rgba), w, h))
 }
 
-fn cid_image(bytes: Vec<u8>, mime: &str, name: &str, im: Raster, w: u32, h: u32) -> ImageData {
+pub(crate) fn clipboard_encoded_image(source: &ImageData) -> Option<ImageData> {
+    let bytes = source.bytes.as_ref()?;
+    if bytes.len() > crate::jmap::DEFAULT_MAX_UPLOAD { return None; }
+    let mime = image::guess_format(bytes).ok()?.to_mime_type();
+    let (pixels, w, h) = decode_image(bytes)?;
+    let name = if source.alt.is_empty() { "Clipboard image" } else { &source.alt };
+    let mut image = cid_image(bytes.clone(), mime, name, pixels, w, h);
+    if source.width > 0 { image.width = source.width; }
+    if source.height > 0 { image.height = source.height; }
+    Some(image)
+}
+
+fn cid_image(bytes: impl Into<Arc<Vec<u8>>>, mime: &str, name: &str, im: Raster, w: u32, h: u32) -> ImageData {
+    let bytes = bytes.into();
     let cid = new_cid();
     // large images are shown at most 600 px wide (the sent file keeps full resolution)
     let (dw, dh) = if w > 600 { (600, (h as f32 * 600.0 / w as f32) as u32) } else { (0, 0) };
-    let img = ImageData { src: String::new(), cid: Some(cid), blob_id: None, mime: mime.into(), name: name.into(), size: bytes.len(), width: dw, height: dh, bytes: Some(Arc::new(bytes)), alt: name.into() };
+    let img = ImageData { src: String::new(), cid: Some(cid), blob_id: None, mime: mime.into(), name: name.into(), size: bytes.len(), width: dw, height: dh, bytes: Some(bytes), alt: name.into() };
     IMAGES.with(|m| m.borrow_mut().insert(image_key(&img), (im, w, h)));
     img
+}
+
+#[test]
+fn pr69_9_decoded_clipboard_images_are_evicted() {
+    let (w, h) = (2048, 1024);
+    let old = clipboard_image(arboard::ImageData {
+        width: w as usize, height: h as usize, bytes: vec![0; (w * h * 4) as usize].into(),
+    }).unwrap();
+    let metadata = ImageData { bytes: None, ..old.clone() };
+    assert!(image_pixels(&metadata).is_some());
+    for _ in 0..9 {
+        cid_image(Vec::new(), "image/png", "next.png", Arc::new(image::RgbaImage::new(w, h)), w, h);
+    }
+    assert!(image_pixels(&metadata).is_none(), "the first decoded raster should have been evicted");
+    assert_eq!(image_pixels(&old).unwrap().dimensions(), (w, h), "the live draft can re-decode the PNG");
 }
 
 /// Whether a dropped file should be embedded rather than attached.

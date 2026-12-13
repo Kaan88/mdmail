@@ -223,6 +223,9 @@ impl Shell {
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let Some(s) = self.dock.slot(id) else { return };
         if s.comp.pending_clipboard_image(None) { return; }
+        if s.comp.unresolved_clipboard_images() {
+            return self.park_saved(cx, id, Err("Retry or remove the failed inline images before saving to the server.".into()), None);
+        }
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
         let mut o = s.out.clone();
         s.comp.saved_without_from = o.from.is_empty();
@@ -435,6 +438,7 @@ impl Shell {
                 k.body_dirty = true;
                 k.sync_body();
                 present = true;
+                if result.is_err() { self.dock.rec_key = 0; }
             }
         } else if let Some(slot) = self.dock.slots.iter_mut().find(|slot| slot.comp.gen == g) {
             if let Some(doc) = slot.comp.clipboard_image_result(cid, &result) {
@@ -743,7 +747,8 @@ impl Shell {
             return;
         };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
+        let mut e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
+        s.comp.keep_local_images(&mut e);
         if crate::recovery::put(e).is_ok() { self.dock.rec_slots.remove(&id); }
         else { self.dock.rec_slots.insert(id); }
     }
@@ -781,7 +786,8 @@ impl Shell {
         if k.busy == Some("Sending\u{2026}") { return; }
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
-        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
+        let mut entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
+        k.keep_local_images(&mut entry);
         k.recovery_failed = crate::recovery::put(entry).is_err();
         if !k.recovery_failed {
             self.dock.rec_written = Some(k.recovery.clone());
@@ -909,6 +915,7 @@ impl Shell {
             compose::commit_rich_document(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);
+            comp.restore_local_image_failures(&e);
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
             comp.read_receipt = e.read_receipt;

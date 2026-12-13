@@ -417,6 +417,53 @@ pub fn clipboard_text() -> Option<String> {
 fn set_clipboard(text: &str, private: bool) -> bool {
     #[cfg(windows)]
     {
+        let private_formats: [(&str, &[u8]); 3] = [
+            ("ExcludeClipboardContentFromMonitorProcessing", &[1, 0, 0, 0]),
+            ("CanIncludeInClipboardHistory", &[0; 4]), ("CanUploadToCloudClipboard", &[0; 4]),
+        ];
+        write_windows_clipboard(text, if private { &private_formats } else { &[] }, false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = private;
+        copy_text(text)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn clipboard_formats() -> (bool, bool, bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+    }
+    unsafe {
+        let available = |format| format != 0 && IsClipboardFormatAvailable(format) != 0;
+        (
+            available(13), // CF_UNICODETEXT
+            available(RegisterClipboardFormatW(utf16z("HTML Format").as_ptr())),
+            available(17) || available(RegisterClipboardFormatW(utf16z("PNG").as_ptr())), // CF_DIBV5
+        )
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn copy_clipboard_png(html: &str, plain: &str, png: &[u8]) -> bool {
+    const START: &str = "<html><body><!--StartFragment-->";
+    const END: &str = "<!--EndFragment--></body></html>";
+    fn header(html: usize, end: usize, start_frag: usize, end_frag: usize) -> String {
+        format!("Version:1.0\r\nStartHTML:{html:010}\r\nEndHTML:{end:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n")
+    }
+    let start_html = header(0, 0, 0, 0).len();
+    let start_frag = start_html + START.len();
+    let end_frag = start_frag + html.len();
+    let header = header(start_html, end_frag + END.len(), start_frag, end_frag);
+    let data = format!("{header}{START}{html}{END}\0");
+    write_windows_clipboard(plain, &[("PNG", png), ("HTML Format", data.as_bytes())], true)
+}
+
+#[cfg(windows)]
+fn write_windows_clipboard(text: &str, formats: &[(&str, &[u8])], require_formats: bool) -> bool {
         use std::ffi::c_void;
         #[link(name = "user32")]
         extern "system" {
@@ -460,20 +507,25 @@ fn set_clipboard(text: &str, private: bool) -> bool {
                 std::thread::sleep(std::time::Duration::from_millis(30));
             }
             if !opened { if !owner.is_null() { DestroyWindow(owner); } return false; }
-            EmptyClipboard();
+            if EmptyClipboard() == 0 {
+                CloseClipboard();
+                if !owner.is_null() { DestroyWindow(owner); }
+                return false;
+            }
             let wide: Vec<u8> = utf16z(text).iter().flat_map(|u| u.to_le_bytes()).collect();
             let mut ok = false;
             if let Some(h) = block(&wide) {
                 // the clipboard owns the block once it is set; on failure it is ours to free
                 if SetClipboardData(CF_UNICODETEXT, h).is_null() { GlobalFree(h); } else { ok = true; }
             }
-            if ok && private {
-                for (name, value) in [("ExcludeClipboardContentFromMonitorProcessing", 1u32), ("CanIncludeInClipboardHistory", 0), ("CanUploadToCloudClipboard", 0)] {
-                    let n: Vec<u16> = utf16z(name);
-                    let f = RegisterClipboardFormatW(n.as_ptr());
-                    if f == 0 { continue; }
-                    if let Some(h) = block(&value.to_le_bytes()) {
-                        if SetClipboardData(f, h).is_null() { GlobalFree(h); }
+            if ok {
+                for (name, bytes) in formats {
+                    let f = RegisterClipboardFormatW(utf16z(name).as_ptr());
+                    let written = f != 0 && block(bytes).is_some_and(|h| {
+                        if SetClipboardData(f, h).is_null() { GlobalFree(h); false } else { true }
+                    });
+                    if require_formats && !written {
+                        ok = false;
                     }
                 }
             }
@@ -481,12 +533,6 @@ fn set_clipboard(text: &str, private: bool) -> bool {
             if !owner.is_null() { DestroyWindow(owner); }
             ok
         }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = private;
-        copy_text(text)
-    }
 }
 
 /// The system's app theme: Some(true) for dark, None when it can't be told.

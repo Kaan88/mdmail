@@ -738,17 +738,20 @@ impl Shell {
         let images = k.inline_previews();
         if images.is_empty() { return; }
         let gen = k.gen;
+        let rich = k.rich_body_active();
         let c = client.clone();
         let reading = c.in_account(compose::draft_account().as_deref());
         std::thread::spawn(move || {
             for (cid, blob, mime) in images {
-                let Ok(bytes) = reading.download_capped(&reading.account, &blob, &mime, 12 * 1024 * 1024) else { continue };
-                let Some(bitmap) = inline_thumbnail(&bytes) else { continue };
+                let max = if rich { crate::jmap::DEFAULT_MAX_UPLOAD } else { 12 * 1024 * 1024 };
+                let Ok(bytes) = reading.download_capped(&reading.account, &blob, &mime, max) else { continue };
+                let bitmap = if rich { None } else { inline_thumbnail(&bytes) };
                 let client = c.clone();
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&client) { return; }
                     if let Some(k) = sh.composer.as_mut().filter(|k| k.gen == gen) {
-                        k.set_inline_preview(&cid, bitmap);
+                        if let Some(bitmap) = bitmap { k.set_inline_preview(&cid, bitmap); }
+                        else if rich { k.set_inline_preview_bytes(&cid, bytes); }
                         cx.request_redraw_all();
                     }
                 });
@@ -1070,7 +1073,16 @@ impl Shell {
         let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
         if self.composer.as_ref().is_some_and(composer::modal_open) { return self.warn_event(cx, event); }
         if let Event::Wheel { dy, .. } = *event {
-            if self.composer.as_mut().unwrap().scroll_list(self.pointer.0, self.pointer.1, dy) {
+            let c = self.composer.as_mut().unwrap();
+            let (x, y) = self.pointer;
+            if c.scroll_list(x, y, dy) {
+                self.pressed = None;
+                if c.over_suggestions(x, y) {
+                    self.hover = c.part_at(x, y).map(Target::Comp);
+                } else if let Some(p) = focused {
+                    let next = c.attachment_focus_after_scroll(p);
+                    if next != p { self.focus.focus(Fid::Comp(next)); }
+                }
                 cx.request_redraw(content);
                 return true;
             }
@@ -1214,7 +1226,7 @@ impl Shell {
                 // where it is (moving it would commit what is typed before the pick)
                 let to = match part {
                     Some(CPart::Chip(f, _) | CPart::ChipX(f, _)) => Some(CPart::Field(f)),
-                    Some(CPart::Sugg(_) | CPart::FindPrev | CPart::FindNext) => None,
+                    Some(CPart::SuggPopup | CPart::Sugg(_) | CPart::FindPrev | CPart::FindNext) => None,
                     p => p,
                 };
                 if let Some(p) = to { self.focus.focus(Fid::Comp(p)); self.focus.pointer_used(); }
@@ -1351,9 +1363,9 @@ impl Shell {
                     KeyName::Down if open => { k.step_sugg(true); true }
                     KeyName::Up if open => { k.step_sugg(false); true }
                     KeyName::Escape if open => { k.sugg = None; true }
-                    KeyName::Enter | KeyName::Tab if open && k.suggestions_visible() && k.highlight() >= 0 && !kp.mods.shift => {
-                        let h = k.highlight() as usize;
-                        k.take_sugg(h, src.as_deref())
+                    KeyName::Enter | KeyName::Tab if open && k.highlight() >= 0 && !kp.mods.shift => {
+                        if let Some(i) = k.visible_suggestion_pick() { k.take_sugg(i, src.as_deref()) }
+                        else { name == KeyName::Enter }
                     }
                     // Enter makes a chip of what is typed (Bulwark)
                     KeyName::Enter if !k.input(f).trim().is_empty() => {
@@ -1478,6 +1490,15 @@ impl Shell {
             CPart::ImagePrev | CPart::ImageNext => if let Some(k) = self.composer.as_mut() {
                 k.step_inline_image(part == CPart::ImageNext);
             },
+            CPart::ImageRetry | CPart::ImageRemoveFailed => {
+                if let Some(k) = self.composer.as_mut() {
+                    k.resolve_failed_clipboard_images(part == CPart::ImageRemoveFailed);
+                    k.sync_body();
+                    k.note.clear();
+                    self.focus.focus(Fid::Comp(CPart::Body));
+                }
+                if part == CPart::ImageRetry { self.upload_template_images(cx); }
+            }
             CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
             CPart::Options => self.options_menu(cx),
             CPart::FileIn => self.file_in_menu(cx),
@@ -1522,6 +1543,12 @@ impl Shell {
                             k.missing_files.clear();
                         }
                     }
+                    if w.kind == composer::WarnKind::InlineImages {
+                        if let Some(k) = self.composer.as_mut() {
+                            k.resolve_failed_clipboard_images(true);
+                            k.sync_body();
+                        }
+                    }
                     return self.compose_send(cx, w.at);
                 }
             }
@@ -1541,6 +1568,7 @@ impl Shell {
                 }
             }
             CPart::AttRemove(i) => {
+                if self.composer.as_ref().is_none_or(|k| k.rect(part).is_none()) { return; }
                 compose::remove_attachment(i as usize);
                 if let Some(k) = self.composer.as_mut() { k.note.clear(); }
             }
@@ -1549,6 +1577,7 @@ impl Shell {
                 k.chip_address = k.armed;
             },
             CPart::ChipX(f, i) => if let Some(k) = self.composer.as_mut() { k.remove_chip(f, i as usize); },
+            CPart::SuggPopup => {}
             CPart::Sugg(i) => if let Some(k) = self.composer.as_mut() {
                 let f = k.sugg.as_ref().map(|s| s.fld);
                 k.take_sugg(i as usize, src.as_deref());
@@ -1708,7 +1737,8 @@ impl Shell {
     pub(super) fn upload_template_images(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(gen) = self.composer.as_ref().map(|k| k.gen) else { return };
         let pending: Vec<_> = crate::rte::pending_inline_images().into_iter()
-            .filter(|(cid, ..)| !self.comp.template_uploads.contains(cid)).collect();
+            .filter(|(cid, ..)| !self.comp.template_uploads.contains(cid))
+            .filter(|(cid, ..)| self.composer.as_ref().is_none_or(|k| k.upload_inline_image(cid))).collect();
         if pending.is_empty() { return; }
         match &self.session {
             Session::Live { client } => {
@@ -2169,6 +2199,12 @@ impl Shell {
             self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
         }
+        if let Some(warn) = self.composer.as_ref().and_then(|k| k.clipboard_image_warning(at)) {
+            self.composer.as_mut().unwrap().warn = Some(warn);
+            self.menu = None;
+            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            return cx.request_redraw_all();
+        }
         // some of them could not be carried in: asked each time (Back to editing the default)
         if let Some(why) = self.composer.as_ref().and_then(|k| k.missing.clone()) {
             if let Some(k) = self.composer.as_mut() {
@@ -2621,13 +2657,12 @@ impl Shell {
         };
         // the bin's first press waits only so long
         if k.discard_armed.is_some_and(|(t, _)| t.elapsed() >= composer::DISCARD_ARM) && k.disarm() { cx.request_redraw_all(); }
-        if k.pending_clipboard_image(None) { return; }
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
         let sending = k.sending.is_some() || k.busy == Some("Sending\u{2026}")
             || matches!(self.fm.ask, Some(super::folder_menu::Ask::SendWithoutRecovery { .. }));
-        let due = crate::autosave::tick_due(key, sending) && compose::worth_autosaving(&f);
+        let due = !k.unresolved_clipboard_images() && crate::autosave::tick_due(key, sending) && compose::worth_autosaving(&f);
         // while the server lacks it, the text is kept on this machine too (`crate::recovery`)
         let was_failed = k.recovery_failed;
         self.recovery_tick(key, &f);
@@ -2640,14 +2675,18 @@ impl Shell {
         if self.compose_offline() { return cx.request_redraw_all(); }
         if close { self.suspend_writing(cx); }
         let Some(k) = self.composer.as_mut() else { return };
-        if k.pending_clipboard_image(None) {
-            self.status = "Wait for the pasted image to finish uploading.".as_info();
-            return cx.request_redraw_all();
-        }
+        let unresolved = k.unresolved_clipboard_images();
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);
         self.recovery_tick(key, &f);
+        if unresolved {
+            let why = "Retry or remove failed inline images before saving to the server.";
+            let local = self.composer.as_ref().is_some_and(|k| !k.recovery_failed);
+            if self.comp.quitting { self.quit_refused(cx, why); }
+            else if local { self.status = "Draft kept on this device while inline images need attention.".as_info(); }
+            return cx.request_redraw_all();
+        }
         match compose::save_step(close, key) {
             compose::SaveStep::Queued => {}
             compose::SaveStep::Nothing => self.composer_gone(cx, false),
@@ -3122,7 +3161,8 @@ impl Shell {
                 });
                 self.compose_draft(cx, &message);
                 if let Some((k, bitmap)) = self.composer.as_mut().zip(inline_thumbnail(png)) {
-                    k.set_inline_preview(cid, bitmap);
+                    if k.rich_body_active() { k.set_inline_preview_bytes(cid, png.to_vec()); }
+                    else { k.set_inline_preview(cid, bitmap); }
                 }
                 cx.request_redraw_all();
                 "ok".into()
