@@ -1,0 +1,731 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Composer: a window of its own</title>
+<!--
+  mdmail fixloop proposal (2026-12-13): a detachable composer.
+  "Pop out" on a reply's title row moves the draft into a window of its own, so another message can stay open
+  beside it; "Put back" docks it again under the message. It is one draft all along: in this page too the body is
+  a single editor that moves between the two windows, so the selection, the undo steps and the save time travel
+  for real (try it: type, select, pop out, Ctrl+Z).
+  Built on tokens.css, icons.css and kit.css. Everything this page adds is in the <style> below.
+  The "Today" pictures are the reviewer's screenshots (assets/fixloop/). All people and data are made up.
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+[hidden] { display: none !important; }
+
+/* ---- the page around the drawing: the mockup's own furniture, not mdmail ---- */
+.fxp { max-width: 2040px; margin: 0 auto; padding: 64px 28px 80px; display: flex; flex-direction: column; gap: 30px; }
+.fxs { display: flex; flex-direction: column; gap: 12px; }
+.fxs > h2 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: var(--text-title); font-weight: var(--weight-semibold); }
+.fxs > h2 .no { flex: none; width: 24px; height: 24px; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: var(--text-caption); display: grid; place-items: center; }
+.lede { margin: 0; max-width: 960px; color: var(--muted); }
+.lede b { color: var(--text); font-weight: var(--weight-semibold); }
+.fxcard { background: var(--card-fill); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 8px 20px; }
+.shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 16px; }
+.shots figure { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.shots img { display: block; width: 100%; height: auto; border: 1px solid var(--popup-line); border-radius: var(--sizes-radius); }
+.shots figcaption { font-size: var(--sizes-text-small); color: var(--muted); }
+.mk .fx-states { display: flex; gap: 4px; flex: none; }
+
+/* numbered marks that tie the drawing to the legend */
+.co { position: absolute; top: -9px; right: -9px; z-index: 6; width: 20px; height: 20px; border-radius: 10px; background: var(--text); color: var(--page);
+  font-size: 11px; font-weight: var(--weight-semibold); line-height: 20px; text-align: center; box-shadow: 0 0 0 2px var(--page); pointer-events: none; }
+.co.inl { position: static; flex: none; box-shadow: none; }
+.co.tl { right: auto; left: -9px; top: -5px; }
+.co.up { top: -20px; }
+.fxtog { margin-left: auto; height: 26px; padding: 0 12px; border-radius: var(--sizes-radius); border: 1px solid var(--edge-strong); background: var(--button-fill); color: var(--text); font: var(--sizes-text-small) var(--font-ui); cursor: pointer; }
+.fxtog:hover { background: var(--hover); }
+.fxtog[aria-pressed="true"] { background: var(--on); border-color: var(--accent); }
+.co-wrap { position: relative; display: inline-flex; flex: none; }
+.fxlegend { margin: 0; padding: 10px 20px; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: var(--sizes-text-menu); }
+.fxlegend li { display: flex; align-items: center; gap: 10px; }
+.fxlegend b { font-weight: var(--weight-semibold); }
+
+/* what the app holds for the draft (an instrument for this page, not a screen) */
+.fxctl { display: flex; align-items: center; gap: 8px 24px; flex-wrap: wrap; padding: 10px 16px; border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--text) 4%, var(--title)); box-shadow: inset 0 0 0 1px var(--line); }
+.fxctl .mt { flex: none; font-size: var(--text-label); font-weight: var(--weight-semibold); color: var(--muted); letter-spacing: .02em; text-transform: uppercase; }
+.fxctl .kv { display: inline-flex; gap: 6px; align-items: baseline; font-size: var(--sizes-text-small); }
+.fxctl .kv > b { color: var(--muted); font-weight: var(--weight-regular); }
+.fxctl .kv > span { color: var(--text); }
+.statehint { margin: 0; font-size: var(--sizes-text-menu); color: var(--muted); }
+.statehint b { color: var(--text); font-weight: var(--weight-semibold); }
+
+/* ---- the two windows ---- */
+.deskwrap { overflow-x: auto; padding: 4px 0 14px; }
+.desk { display: flex; align-items: flex-start; gap: 28px; width: max-content; margin: 0 auto; padding: 8px; }
+/* on a screen too narrow for both windows side by side at a readable size, they go one above the other */
+.desk.stacked { flex-wrap: wrap; justify-content: center; row-gap: 24px; min-width: 0; }
+[data-fx="inline"] #popWin, [data-fx="inline"] #ghost, [data-fx="pop"] #ghost { display: none; }
+[data-fx="closed"] #mainWin { display: none; }
+[data-fx="inline"] #paneRead, [data-fx="inline"] #dock { display: none; }
+[data-fx="pop"] #paneInline, [data-fx="closed"] #paneInline { display: none; }
+.main .content { flex-direction: column; }
+.fxrow { flex: 1; display: flex; min-height: 0; }
+.rscroll { flex: 1; min-height: 0; overflow: hidden; position: relative; }
+.rmsg { padding-bottom: 24px; }
+.ghost { order: -1; width: 560px; height: 380px; flex: none; align-self: center; display: grid; place-content: center; justify-items: center; gap: 6px; text-align: center;
+  border: 1.5px dashed var(--edge-strong); border-radius: var(--radius-window); background: color-mix(in srgb, var(--text) 3%, var(--title)); color: var(--muted); }
+.ghost b { font-size: var(--sizes-text-heading); color: var(--text); }
+
+/* the reply under the message, as today, with the new control */
+.ihead { padding: 10px 20px; flex: none; border-bottom: 1px solid var(--line); }
+.ccard { margin: 12px 16px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--page); flex: 1; min-height: 0;
+  display: flex; flex-direction: column; box-shadow: var(--shadow-popup); overflow: hidden; }
+.chead { flex: none; gap: 8px; padding: 6px 8px 6px 12px; border-bottom: 1px solid var(--line); }
+
+/* the composer's own window: a title row with the window's tab, then the composer */
+.win.pop { width: 640px; height: 640px; flex: none; }
+.popbar { gap: 10px; padding-left: 12px; }
+.popbar .tab { padding: 0 16px 0 32px; }
+.popbar .ttl { flex: 1; min-width: 0; color: var(--muted); font-size: var(--text-tab); }
+.popbody { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--page); }
+.win.flash { animation: fxring 1.1s ease-out; }
+@keyframes fxring { 0%, 40% { box-shadow: var(--shadow-window), 0 0 0 3px var(--accent); } 100% { box-shadow: var(--shadow-window), 0 0 0 1px var(--popup-line); } }
+
+/* the strip at the foot of the mail view while the draft is open in its own window */
+.fxdock { height: 40px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 12px; background: var(--page); border-top: 1px solid var(--line); }
+.fxchip { height: 28px; max-width: 360px; display: inline-flex; align-items: center; gap: 8px; padding: 0 5px 0 12px; border-radius: 14px; border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--text) 5%, var(--page)); cursor: default; }
+.fxchip:hover { background: var(--hover); }
+.fxchip > .ic { color: var(--muted); }
+.fxchip .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fxchip .note { flex: none; font-size: var(--sizes-text-small); color: var(--muted); white-space: nowrap; }
+.fxchip .x { width: 24px; height: 24px; border-radius: 12px; display: grid; place-items: center; color: var(--muted); }
+.fxchip .x:hover { background: var(--hover); color: var(--text); }
+
+/* the body: one editor that moves between the windows */
+.editor-slot { display: contents; }
+.editor[contenteditable] { outline: none; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--thumb) transparent; }
+.editor ::selection { background: var(--selection); color: #fff; }
+.editor.flash { animation: fxflash 1s ease-out; }
+@keyframes fxflash { 0%, 30% { background: color-mix(in srgb, var(--accent) 9%, var(--page)); } 100% { background: transparent; } }
+.qline { margin-top: 14px !important; }
+.qbody { max-width: 680px; margin: 2px 0 10px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
+.qbody p { margin-bottom: 6px; }
+.qpill { display: inline-flex; gap: 3px; padding: 4px 8px; border-radius: 10px; background: color-mix(in srgb, var(--text) 10%, var(--page)); cursor: default; vertical-align: middle; }
+.qpill:hover { background: color-mix(in srgb, var(--text) 18%, var(--page)); }
+.qpill i { width: 3px; height: 3px; border-radius: 50%; background: var(--muted); }
+
+/* the rest of the page */
+.try { margin: 0; padding: 6px 20px; list-style: none; display: flex; flex-direction: column; }
+.try li { display: flex; align-items: flex-start; gap: 12px; padding: 8px 0; font-size: var(--sizes-text-menu); }
+.try li + li { border-top: 1px solid var(--line); }
+.try .n { flex: none; width: 22px; height: 22px; border-radius: 11px; background: var(--on); color: var(--text); font-size: var(--text-caption); font-weight: var(--weight-semibold); display: grid; place-items: center; margin-top: 1px; }
+.try .st { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: var(--sizes-radius); background: var(--keycap-fill); border: 1px solid var(--keycap-edge); font-size: var(--sizes-text-small); white-space: nowrap; vertical-align: 1px; }
+.dec { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 12px; }
+.dq { padding: 12px 18px 6px; display: flex; flex-direction: column; }
+.dq h3 { margin: 0; font-size: var(--sizes-text-menu); font-weight: var(--weight-semibold); }
+.dq .why { margin: 2px 0 6px; color: var(--muted); font-size: var(--sizes-text-small); }
+.opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.opt .radio { margin-top: 3px; }
+.opt .t { flex: 1; min-width: 0; }
+.opt .l1 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.opt .l1 b { font-weight: var(--weight-semibold); }
+.rec { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-size: 10.5px; font-weight: var(--weight-semibold); letter-spacing: .02em; }
+.same { margin: 0; padding: 6px 20px; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 0 32px; }
+.same li { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; font-size: var(--sizes-text-menu); }
+.same li .ic { color: var(--success-ink); margin-top: 3px; }
+</style>
+</head>
+<body data-fx="pop">
+<div class="mk">
+  <a href="rd-index.html">&larr; Redesign</a>
+  <span class="mk-t">Composer: a window of its own</span>
+  <span class="mk-n">Today a reply opened out takes over the reading area. Pop out moves the draft into a window of its own, and it stays one draft.</span>
+  <span class="fx-states" id="states">
+    <button type="button" data-go="inline" aria-pressed="false">Under the message</button>
+    <button type="button" data-go="pop" aria-pressed="true">In its own window</button>
+    <button type="button" data-go="closed" aria-pressed="false">Main window closed</button>
+  </span>
+  <button type="button" id="mk-theme" aria-pressed="false">Dark</button>
+</div>
+
+<main class="fxp">
+
+<section class="fxs">
+  <h2><span class="no">1</span>Today</h2>
+  <p class="lede">A Reply All opened out takes over the reading area, so you cannot look at another message while you write. The only way round it is to set the reply aside and open it again afterwards.</p>
+  <div class="shots">
+    <figure>
+      <img src="assets/fixloop/reply-all-inline.png" width="1280" height="800" alt="A reply written under a message: the reading area is filled by the reply">
+      <figcaption>Reply all under the message. The reading area is taken.</figcaption>
+    </figure>
+    <figure>
+      <img src="assets/fixloop/reply-all-expanded.png" width="1280" height="800" alt="The same reply opened out over the whole content area, hiding the message list">
+      <figcaption>The same reply opened out. Now the message list is gone too.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">2</span>The proposal</h2>
+  <p class="lede"><b>Pop out</b> on the reply's title row moves the draft into a window of its own. The main window goes back to showing mail, so another message can stay open beside it. <b>Put back</b> returns the draft under the message. Nothing is copied: what you selected stays selected, Undo still works and the draft keeps saving. A new message has the same control.</p>
+
+  <div class="fxctl" id="meter" aria-label="What the app holds for the draft (an instrument of this page, not part of the screen)">
+    <span class="mt">The one draft (not part of the screen)</span>
+    <span class="kv"><b>Words</b><span id="mWords">0</span></span>
+    <span class="kv"><b>Undo</b><span id="mUndo">nothing to undo yet</span></span>
+    <span class="kv"><b>Saved</b><span id="mSaved">10:47</span></span>
+    <span class="kv"><b>Editable in</b><span id="mWhere">its own window</span></span>
+    <span class="kv"><b>Copies in Drafts</b><span>1</span></span>
+    <button type="button" class="fxtog" id="zoomTog" aria-pressed="false" title="Show the two windows at their real size, side by side (the page then scrolls sideways)">Full size</button>
+  </div>
+
+  <div class="deskwrap" id="deskwrap">
+    <div class="desk" id="desk">
+
+      <!-- the main window, unchanged in size: 1280 x 800 -->
+      <div class="win main" id="mainWin">
+        <header class="titlebar">
+          <span class="appmark"><i class="ic ic-mail"></i>mdmail</span>
+          <span class="field search"><i class="ic ic-search"></i><span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span>
+          <span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span>
+        </header>
+        <div class="winbody">
+          <nav class="rail">
+            <span class="rail-btn on" title="Mail"><i class="ic ic-mail s20"></i><span class="badge">12</span></span>
+            <span class="rail-btn" title="Calendar"><i class="ic ic-calendar s20"></i></span>
+            <span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span>
+            <span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span>
+            <span class="spacer"></span>
+            <span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i><span class="dot"></span></span>
+            <span class="rail-btn" title="Settings"><i class="ic ic-gear s20"></i></span>
+            <span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28">RA</span></span>
+          </nav>
+          <aside class="sidebar">
+            <div class="hstack" style="gap:6px;padding:4px 0 6px 2px"><span class="btn accent grow" style="justify-content:flex-start;padding:0 14px" title="Compose (c)"><i class="ic ic-edit"></i><span>Compose</span></span></div>
+            <div class="scroll">
+              <div class="row"><i class="ic ic-inbox"></i><span class="ell">Inbox</span><span class="count strong">12</span></div>
+              <div class="row"><i class="ic ic-star"></i><span class="ell">Starred</span></div>
+              <div class="row"><i class="ic ic-draft"></i><span class="ell">Drafts</span><span class="count">2</span><span class="co inl">5</span></div>
+              <div class="row"><i class="ic ic-send"></i><span class="ell">Sent</span></div>
+              <div class="row"><i class="ic ic-clock"></i><span class="ell">Scheduled</span><span class="count">1</span></div>
+              <div class="row"><i class="ic ic-archive"></i><span class="ell">Archive</span></div>
+              <div class="row"><i class="ic ic-spam"></i><span class="ell">Spam</span><span class="count">3</span></div>
+              <div class="row"><i class="ic ic-delete"></i><span class="ell">Trash</span></div>
+              <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Folders</span><span class="act"><span class="btn subtle xs icon"><i class="ic ic-plus s12"></i></span></span></div>
+              <div class="row"><i class="ic ic-down s12"></i><i class="ic ic-folder fc-folder"></i><span>Projects</span><span class="count">4</span></div>
+              <div class="row indent2"><i class="ic ic-folder fc-folder"></i><span>Q3 report</span></div>
+              <div class="row indent2"><i class="ic ic-folder fc-folder"></i><span>Offsite</span><span class="count">1</span></div>
+              <div class="row" style="padding-left:32px"><i class="ic ic-folder fc-folder"></i><span>Receipts</span></div>
+              <div class="row" style="padding-left:32px"><i class="ic ic-folder fc-folder"></i><span>Travel</span></div>
+              <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Tags</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-blue);margin:0 4px"></span><span>Work</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-red);margin:0 4px"></span><span>Urgent</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-green);margin:0 4px"></span><span>Receipts</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-purple);margin:0 4px"></span><span>Travel</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-teal);margin:0 4px"></span><span>News</span></div>
+              <div class="sbar"><i style="top:4%;height:46%"></i></div>
+            </div>
+            <div style="padding:10px 10px 0;display:flex;flex-direction:column;gap:6px">
+              <div class="hstack" style="justify-content:space-between;font-size:var(--text-caption);color:var(--muted)"><span>Storage</span><span>2.1 GB of 10 GB</span></div>
+              <div class="progress"><i style="width:21%"></i></div>
+            </div>
+          </aside>
+          <main class="content">
+            <div class="fxrow">
+              <div class="pane list">
+                <div class="pane-head">
+                  <span class="title" style="margin-right:8px">Inbox</span><span class="switch lit">All</span><span class="switch">Unread</span><span class="switch">Starred</span>
+                  <span class="grow"></span>
+                  <span class="btn subtle icon" title="Refresh"><i class="ic ic-reload"></i></span><span class="btn subtle icon" title="More"><i class="ic ic-more"></i></span>
+                </div>
+                <div class="mlist">
+                  <div class="dhead">Today</div>
+                  <div class="mrow unread" data-msg="ada"><span class="udot"></span><span class="av t1">AF</span><div class="body"><div class="l1"><span class="from">Ada Fernwood</span><i class="ic ic-clip"></i><i class="ic ic-star star"></i><span class="date">10:42</span></div><div class="l2"><span class="subj">Q3 planning: draft agenda for Thursday</span><span class="count">4</span></div><div class="l3"><span class="prev">Here is the draft agenda. I moved the budget review to the start so we can finish by 11.</span><span class="chip"><span class="tagdot" style="background:var(--tag-blue)"></span>Work</span></div></div></div>
+                  <div class="mrow unread" data-msg="delia"><span class="udot"></span><span class="av t2">DM</span><div class="body"><div class="l1"><span class="from">Delia Marsh</span><span class="date">09:15</span></div><div class="l2"><span class="subj">Re: Venue for the team offsite</span><span class="count">3</span></div><div class="l3"><span class="prev">The lake house has room for twelve and a kitchen. They hold the date until Friday.</span></div></div></div>
+                  <div class="mrow"><span class="udot"></span><span class="av t3">TE</span><div class="body"><div class="l1"><span class="from">The Example Digest</span><span class="date">08:01</span></div><div class="l2"><span class="subj">This week: twelve small tools worth a look</span></div><div class="l3"><span class="prev">A calendar that fits in a terminal, a font viewer and a tiny image tool.</span><span class="chip"><span class="tagdot" style="background:var(--tag-teal)"></span>News</span></div></div></div>
+                  <div class="mrow"><span class="udot"></span><span class="av t9">EB</span><div class="body"><div class="l1"><span class="from">Example Billing</span><i class="ic ic-clip"></i><span class="date">07:30</span></div><div class="l2"><span class="subj">Your invoice for November is ready</span></div><div class="l3"><span class="prev">Invoice INV-20481 for 14.00 EUR is attached. No action is needed.</span><span class="chip"><span class="tagdot" style="background:var(--tag-green)"></span>Receipts</span></div></div></div>
+                  <div class="dhead">Yesterday</div>
+                  <div class="mrow"><span class="udot"></span><span class="av t5">EB</span><div class="body"><div class="l1"><span class="from">Elio Brandt</span><i class="ic ic-clip"></i><i class="ic ic-star star"></i><span class="date">Yesterday</span></div><div class="l2"><span class="subj">Photos from Saturday</span></div><div class="l3"><span class="prev">Uploaded the good ones. The one by the bridge came out better than I thought.</span></div></div></div>
+                  <div class="mrow unread"><span class="udot"></span><span class="av t8">HI</span><div class="body"><div class="l1"><span class="from">Hana Ito</span><span class="date">Yesterday</span></div><div class="l2"><span class="subj">Contract review: two questions</span><span class="count">2</span></div><div class="l3"><span class="prev">Clause 4.2 still says thirty days. Was that on purpose, or did the edit get lost?</span><span class="chip"><span class="tagdot" style="background:var(--tag-blue)"></span>Work</span><span class="chip"><span class="tagdot" style="background:var(--tag-red)"></span>Urgent</span></div></div></div>
+                  <div class="dhead">Earlier this week</div>
+                  <div class="mrow"><span class="udot"></span><span class="av t6">ER</span><div class="body"><div class="l1"><span class="from">Example Rail</span><i class="ic ic-clip"></i><span class="date">Mon</span></div><div class="l2"><span class="subj">Your tickets: Wed 2 Dec, 07:48</span></div><div class="l3"><span class="prev">Coach 5, seat 41. Show this code at the gate. Changes are free until 06:00.</span><span class="chip"><span class="tagdot" style="background:var(--tag-purple)"></span>Travel</span></div></div></div>
+                  <div class="mrow"><span class="udot"></span><span class="av t7">GH</span><div class="body"><div class="l1"><span class="from">Gus Halloran</span><span class="date">Mon</span></div><div class="l2"><span class="subj">Book club, December pick</span></div><div class="l3"><span class="prev">Three votes for the lighthouse one. If nobody objects by Sunday that's it.</span></div></div></div>
+                  <div class="mrow"><span class="udot"></span><span class="av t6">LS</span><div class="body"><div class="l1"><span class="from">Lena Sorrel</span><span class="date">Sun</span></div><div class="l2"><span class="subj">Re: Server move checklist</span><span class="count">6</span></div><div class="l3"><span class="prev">Done with steps 1 to 6. DNS is the last one, I'll do it tonight after ten.</span></div></div></div>
+                  <div class="mrow"><span class="udot"></span><span class="av t10">IP</span><div class="body"><div class="l1"><span class="from">Ivo Petrak</span><span class="date">Sat</span></div><div class="l2"><span class="subj">Lunch on Wednesday?</span></div><div class="l3"><span class="prev">There's a new place by the station. They do soup and bread and not much else.</span></div></div></div>
+                  <div class="mrow"><span class="udot"></span><span class="av t2">JA</span><div class="body"><div class="l1"><span class="from">Juno Ashby</span><i class="ic ic-clip"></i><span class="date">Fri</span></div><div class="l2"><span class="subj">Slides for the workshop</span></div><div class="l3"><span class="prev">v3 attached. I cut the history part and kept the demo short.</span></div></div></div>
+                  <div class="mrow"><span class="udot"></span><span class="av t9">KM</span><div class="body"><div class="l1"><span class="from">Kit Morrow</span><span class="date">Fri</span></div><div class="l2"><span class="subj">Your parcel is on its way</span></div><div class="l3"><span class="prev">Expected Thursday between 9 and 13. Track it with the link below.</span></div></div></div>
+                  <div class="sbar"><i style="top:2%;height:38%"></i></div>
+                </div>
+              </div>
+              <div class="split"></div>
+
+              <!-- while the reply sits under the message -->
+              <div class="pane fill" id="paneInline">
+                <section class="reader">
+                  <div class="cmdbar">
+                    <span class="btn subtle lbl"><i class="ic ic-reply"></i><span>Reply</span></span>
+                    <span class="btn subtle icon" title="Reply all (a)"><i class="ic ic-reply-all"></i></span>
+                    <span class="btn subtle icon" title="Forward (f)"><i class="ic ic-fwd"></i></span>
+                    <span class="sep-v"></span>
+                    <span class="btn subtle icon" title="Archive (e)"><i class="ic ic-archive"></i></span>
+                    <span class="btn subtle icon" title="Delete (#)"><i class="ic ic-delete"></i></span>
+                    <span class="btn subtle icon" title="Report spam"><i class="ic ic-spam"></i></span>
+                    <span class="sep-v"></span>
+                    <span class="btn subtle lbl"><i class="ic ic-move-to"></i><span>Move</span><i class="ic ic-down chev"></i></span>
+                    <span class="btn subtle icon" title="Tag (l)"><i class="ic ic-tag"></i></span>
+                    <span class="btn subtle icon" title="Mark as unread"><i class="ic ic-unread"></i></span>
+                    <span class="btn subtle icon" title="Star (s)"><i class="ic ic-star"></i></span>
+                    <span class="grow"></span>
+                    <span class="btn subtle icon" title="Newer (k)"><i class="ic ic-up"></i></span>
+                    <span class="btn subtle icon" title="Older (j)"><i class="ic ic-down"></i></span>
+                    <span class="btn subtle icon" title="More actions"><i class="ic ic-more"></i></span>
+                  </div>
+                  <div class="split h"></div>
+                  <div style="flex:1;overflow:hidden;display:flex;flex-direction:column;position:relative">
+                    <div class="ihead hstack gap8">
+                      <span class="av t1 s24">AF</span>
+                      <span class="ell grow"><b>Ada Fernwood</b> <span class="muted">Here is the draft agenda. I moved the budget review to the start so we can...</span></span>
+                      <span class="muted small">13 Dec, 10:42</span>
+                    </div>
+                    <div class="ccard">
+                      <div class="chead hstack gap8">
+                        <i class="ic ic-reply-all muted"></i><b>Reply all</b><span class="grow"></span>
+                        <span class="co-wrap"><span class="btn subtle sm lbl" id="popOut" title="Open this draft in a window of its own"><i class="ic ic-external"></i><span>Pop out</span></span><span class="co">1</span></span>
+                        <span class="btn subtle sm icon" title="Close (the draft is kept)"><i class="ic ic-close"></i></span>
+                      </div>
+                      <div class="cfield"><span class="k">From</span><span class="grow"><span class="dropdown" style="border-color:transparent;background:none;padding-left:0;min-width:0"><span class="av t8 s16">R</span>&nbsp;Robin Ashgrove &lt;robin@example.com&gt;</span></span><span class="link small">Override</span></div>
+                      <div class="cfield"><span class="k">To</span><span class="grow"><span class="token" title="ada.fernwood@example.com"><span class="av t1 s16">A</span>Ada Fernwood</span></span><span class="link small">Cc</span><span class="link small">Bcc</span><span class="btn subtle sm icon" title="Add from contacts"><i class="ic ic-contacts"></i></span></div>
+                      <div class="cfield"><span class="k">Cc</span><span class="grow"><span class="token" title="basil@example.org"><span class="av t4 s16">B</span>Basil Quarry</span><span class="token" title="delia@example.org"><span class="av t2 s16">D</span>Delia Marsh</span></span></div>
+                      <div class="cfield"><span class="k">Subject</span><span class="grow" style="font-weight:600">Re: Q3 planning: draft agenda for Thursday</span><span class="btn subtle sm icon" title="Clear the subject"><i class="ic ic-close s12"></i></span></div>
+                      <div class="fmtbar">
+                        <span class="dropdown" style="width:84px">Body</span><span class="dropdown" style="width:52px">14</span><span class="sep-v"></span>
+                        <span class="btn subtle icon on"><i class="ic ic-bold"></i></span><span class="btn subtle icon"><i class="ic ic-italic"></i></span><span class="btn subtle icon"><i class="ic ic-underline"></i></span><span class="btn subtle icon"><i class="ic ic-strike"></i></span>
+                        <span class="sep-v"></span>
+                        <span class="btn subtle icon"><i class="ic ic-list-bullet"></i></span><span class="btn subtle icon"><i class="ic ic-list-num"></i></span><span class="btn subtle icon"><i class="ic ic-quote"></i></span><span class="btn subtle icon"><i class="ic ic-link"></i></span><span class="btn subtle icon"><i class="ic ic-image"></i></span><span class="btn subtle icon"><i class="ic ic-table"></i></span>
+                        <span class="sep-v"></span>
+                        <span class="btn subtle icon on" title="Spelling and grammar"><i class="ic ic-spell"></i></span><span class="btn subtle icon"><i class="ic ic-more"></i></span>
+                      </div>
+                      <div class="editor-slot" id="inlineSlot"></div>
+                      <div class="att-row">
+                        <div class="att sm"><span class="ficon bg-pdf"><i class="ic ic-pdf s14"></i></span><span>venue-quotes.pdf</span><span class="muted small">412 KB</span><span class="btn subtle xs icon"><i class="ic ic-close s10"></i></span></div>
+                        <div class="att sm"><span class="ficon bg-img"><i class="ic ic-image s14"></i></span><span>lake-house-2.jpg</span><div class="progress" style="flex:0 0 60px"><i style="width:64%"></i></div><span class="muted small">64%</span><span class="btn subtle xs icon"><i class="ic ic-close s10"></i></span></div>
+                      </div>
+                      <div class="compose-foot">
+                        <span class="splitbtn"><span class="btn accent"><i class="ic ic-send"></i><span>Send</span></span><span class="btn accent icon" title="Send later"><i class="ic ic-down s12"></i></span></span>
+                        <span style="width:8px"></span>
+                        <span class="btn subtle icon" title="Attach files"><i class="ic ic-clip"></i></span>
+                        <span class="btn subtle icon" title="Attach from Files"><i class="ic ic-folder"></i></span>
+                        <span class="btn subtle icon" title="Templates"><i class="ic ic-tpl"></i></span>
+                        <span class="btn subtle icon" title="Priority: Normal (click to change)"><i class="ic ic-flag"></i></span>
+                        <span class="btn subtle icon" title="Options: read receipt, delivery notification"><i class="ic ic-sliders"></i></span>
+                        <span class="btn subtle icon" title="File in folder: once sent, your message and the one you're answering go to this folder"><i class="ic ic-move-to"></i></span>
+                        <span class="btn subtle icon" title="Proofread spelling"><i class="ic ic-proof"></i></span>
+                        <span class="grow"></span>
+                        <span class="co-wrap"><span class="co tl up">2</span><span class="muted small" id="stInline">Draft saved 10:47</span></span>
+                        <span class="btn subtle icon" title="Discard the draft"><i class="ic ic-delete"></i></span>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <!-- while the draft is in its own window: the reading area is free again -->
+              <div class="pane fill" id="paneRead">
+                <section class="reader">
+                  <div class="cmdbar">
+                    <span class="btn subtle lbl"><i class="ic ic-reply"></i><span>Reply</span></span>
+                    <span class="btn subtle icon" title="Reply all (a)"><i class="ic ic-reply-all"></i></span>
+                    <span class="btn subtle icon" title="Forward (f)"><i class="ic ic-fwd"></i></span>
+                    <span class="sep-v"></span>
+                    <span class="btn subtle icon" title="Archive (e)"><i class="ic ic-archive"></i></span>
+                    <span class="btn subtle icon" title="Delete (#)"><i class="ic ic-delete"></i></span>
+                    <span class="btn subtle icon" title="Report spam"><i class="ic ic-spam"></i></span>
+                    <span class="sep-v"></span>
+                    <span class="btn subtle lbl"><i class="ic ic-move-to"></i><span>Move</span><i class="ic ic-down chev"></i></span>
+                    <span class="btn subtle icon" title="Tag (l)"><i class="ic ic-tag"></i></span>
+                    <span class="btn subtle icon" title="Mark as unread"><i class="ic ic-unread"></i></span>
+                    <span class="btn subtle icon" title="Star (s)"><i class="ic ic-star"></i></span>
+                    <span class="grow"></span>
+                    <span class="btn subtle icon" title="Newer (k)"><i class="ic ic-up"></i></span>
+                    <span class="btn subtle icon" title="Older (j)"><i class="ic ic-down"></i></span>
+                    <span class="btn subtle icon" title="More actions"><i class="ic ic-more"></i></span>
+                  </div>
+                  <div class="split h"></div>
+                  <div class="rscroll">
+                    <div class="rmsg" id="msg-ada" hidden>
+                      <div class="rhead">
+                        <h1 class="rsubj">Q3 planning: draft agenda for Thursday<span class="chip"><span class="tagdot" style="background:var(--tag-blue)"></span>Work</span></h1>
+                        <div class="rfrom">
+                          <span class="av t1 s40">AF</span>
+                          <div class="who"><div class="hstack gap8"><span class="n">Ada Fernwood</span><span class="a">&lt;ada.fernwood@example.com&gt;</span></div><div class="a">to me, Basil Quarry, Delia Marsh</div></div>
+                          <span class="when">Sun 13 Dec, 10:42</span>
+                          <span class="btn subtle icon on"><i class="ic ic-star s14"></i></span>
+                        </div>
+                      </div>
+                      <div class="rbody">
+                        <p>Hi Robin,</p>
+                        <p>Here is the draft agenda for Thursday. I moved the budget review to the start so we can finish by 11, and left twenty minutes at the end for the offsite plans.</p>
+                        <p>1. Budget review (Basil)<br>2. Hiring plan for Q1 (Delia)<br>3. Server move: what is left (Lena)<br>4. Offsite: venue and dates</p>
+                        <p>If anything is missing, add it to the file before Wednesday evening. The budget sheet is attached; the numbers in column F are still estimates.</p>
+                        <p>Thanks,<br>Ada</p>
+                        <p class="quoted small" style="max-width:560px">On Tue 24 Nov, Robin Ashgrove wrote:<br>Could you send the agenda a day or two early this time?</p>
+                      </div>
+                      <div class="hstack" style="padding:4px 24px 8px 76px;gap:8px"><i class="ic ic-clip s14 muted"></i><b>3 attachments</b><span class="muted small">1.4 MB</span><span class="grow"></span><span class="btn subtle sm lbl"><i class="ic ic-download"></i><span>Download all</span></span><span class="btn subtle sm lbl"><i class="ic ic-folder"></i><span>Save to Files</span></span></div>
+                      <div class="att-grid">
+                        <div class="att"><span class="ficon bg-pdf"><i class="ic ic-pdf s16"></i></span><div class="meta"><div class="n">Q3-agenda-draft.pdf</div><div class="s">182 KB</div></div><span class="btn subtle xs icon"><i class="ic ic-download s14"></i></span><span class="btn subtle xs icon"><i class="ic ic-more s14"></i></span></div>
+                        <div class="att"><span class="ficon bg-sheet"><i class="ic ic-sheet s16"></i></span><div class="meta"><div class="n">Budget-2026.xlsx</div><div class="s">64 KB</div></div><span class="btn subtle xs icon"><i class="ic ic-download s14"></i></span><span class="btn subtle xs icon"><i class="ic ic-more s14"></i></span></div>
+                        <div class="att"><span class="thumbimg pic"></span><div class="meta"><div class="n">lake-house.jpg</div><div class="s">1.2 MB</div></div><span class="btn subtle xs icon"><i class="ic ic-download s14"></i></span><span class="btn subtle xs icon"><i class="ic ic-more s14"></i></span></div>
+                      </div>
+                      <div class="sbar"><i style="top:0%;height:55%"></i></div>
+                    </div>
+
+                    <div class="rmsg" id="msg-delia">
+                      <div class="rhead">
+                        <h1 class="rsubj">Re: Venue for the team offsite</h1>
+                        <div class="rfrom">
+                          <span class="av t2 s40">DM</span>
+                          <div class="who"><div class="hstack gap8"><span class="n">Delia Marsh</span><span class="a">&lt;delia@example.org&gt;</span></div><div class="a">to me, Basil Quarry</div></div>
+                          <span class="when">Sun 13 Dec, 09:15</span>
+                          <span class="btn subtle icon"><i class="ic ic-star s14"></i></span>
+                        </div>
+                      </div>
+                      <div class="rbody">
+                        <p>Hi Robin,</p>
+                        <p>The lake house has room for twelve and a kitchen, so we can cook one evening instead of eating out both nights. They hold the date until Friday.</p>
+                        <p>Two options:</p>
+                        <p>1. Thu 14 to Fri 15 January: 1,180 for both nights<br>2. Thu 21 to Fri 22 January: 1,040 for both nights</p>
+                        <p>Both include bedding and the final clean. The cheaper week is outside the school holidays, so it should be quieter.</p>
+                        <p>Delia</p>
+                      </div>
+                    </div>
+
+                    <div class="rmsg" id="msg-other">
+                      <div class="empty" style="min-height:300px">
+                        <span class="glyph"><i class="ic ic-mail s28"></i></span>
+                        <h3>Not drawn in this mockup</h3>
+                        <p>Only Ada's and Delia's messages are written out here. Click either of them in the list to read it beside the draft.</p>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </div>
+
+            <div class="fxdock" id="dock">
+              <span class="co-wrap">
+                <span class="fxchip" id="chipShow" title="Bring the window with the draft to the front">
+                  <i class="ic ic-reply-all"></i><span class="lbl">Re: Q3 planning: draft agenda for Thursday</span><span class="note" id="chipNote">Saved 10:47</span><span class="x" title="Close that window (the draft is kept)"><i class="ic ic-close s10"></i></span>
+                </span>
+                <span class="co">3</span>
+              </span>
+              <span class="muted small">Open in its own window</span>
+              <span class="btn subtle sm" id="putBack1" title="Put the reply back under its message">Put back</span>
+            </div>
+          </main>
+        </div>
+      </div>
+
+      <!-- the draft's own window: 640 x 640 -->
+      <div class="win pop" id="popWin">
+        <header class="titlebar popbar">
+          <i class="ic ic-mail acc"></i>
+          <span class="tabs"><span class="tab active"><i class="ic ic-reply-all"></i>Reply all</span></span>
+          <span class="ttl">Re: Q3 planning: draft agenda for Thursday</span>
+          <span class="co-wrap"><span class="btn subtle sm lbl" id="putBack" title="Put the reply back under its message"><i class="ic ic-back-to-window"></i><span>Put back</span></span><span class="co tl">4</span></span>
+          <span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span>
+        </header>
+        <div class="popbody">
+          <div class="cfield"><span class="k">From</span><span class="grow"><span class="dropdown" style="border-color:transparent;background:none;padding-left:0;min-width:0"><span class="av t8 s16">R</span>&nbsp;Robin Ashgrove &lt;robin@example.com&gt;</span></span><span class="link small">Override</span></div>
+          <div class="cfield"><span class="k">To</span><span class="grow"><span class="token" title="ada.fernwood@example.com"><span class="av t1 s16">A</span>Ada Fernwood</span></span><span class="link small">Cc</span><span class="link small">Bcc</span><span class="btn subtle sm icon" title="Add from contacts"><i class="ic ic-contacts"></i></span></div>
+          <div class="cfield"><span class="k">Cc</span><span class="grow"><span class="token" title="basil@example.org"><span class="av t4 s16">B</span>Basil Quarry</span><span class="token" title="delia@example.org"><span class="av t2 s16">D</span>Delia Marsh</span></span></div>
+          <div class="cfield"><span class="k">Subject</span><span class="grow" style="font-weight:600">Re: Q3 planning: draft agenda for Thursday</span><span class="btn subtle sm icon" title="Clear the subject"><i class="ic ic-close s12"></i></span></div>
+          <div class="fmtbar">
+            <span class="dropdown" style="width:84px">Body</span><span class="dropdown" style="width:52px">14</span><span class="sep-v"></span>
+            <span class="btn subtle icon on"><i class="ic ic-bold"></i></span><span class="btn subtle icon"><i class="ic ic-italic"></i></span><span class="btn subtle icon"><i class="ic ic-underline"></i></span><span class="btn subtle icon"><i class="ic ic-strike"></i></span>
+            <span class="sep-v"></span>
+            <span class="btn subtle icon"><i class="ic ic-list-bullet"></i></span><span class="btn subtle icon"><i class="ic ic-list-num"></i></span><span class="btn subtle icon"><i class="ic ic-quote"></i></span><span class="btn subtle icon"><i class="ic ic-link"></i></span><span class="btn subtle icon"><i class="ic ic-image"></i></span><span class="btn subtle icon"><i class="ic ic-table"></i></span>
+            <span class="sep-v"></span>
+            <span class="btn subtle icon on" title="Spelling and grammar"><i class="ic ic-spell"></i></span><span class="btn subtle icon"><i class="ic ic-more"></i></span>
+          </div>
+          <div class="editor-slot" id="popSlot">
+            <div class="editor" id="ed" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="Message body">
+              <p>Hi Ada,</p>
+              <p>Thanks, the agenda looks good. Two changes: could the hiring plan get <span class="sel" id="tgt">twenty minutes</span> instead of fifteen? And I'll confirm the offsite dates with Delia.</p>
+              <p>See you there,</p>
+              <div class="sigblock small">-- <br>Robin Ashgrove<br>Operations, Example Co<br>+1 555 0100</div>
+              <p class="qline small">On Sun 13 Dec 2026, 10:42, Ada Fernwood &lt;ada.fernwood@example.com&gt; wrote:</p>
+              <div class="qbody" id="qbody" hidden>
+                <p>Here is the draft agenda for Thursday. I moved the budget review to the start so we can finish by 11, and left twenty minutes at the end for the offsite plans.</p>
+                <p>1. Budget review (Basil)<br>2. Hiring plan for Q1 (Delia)<br>3. Server move: what is left (Lena)<br>4. Offsite: venue and dates</p>
+              </div>
+              <span class="qpill" id="qpill" contenteditable="false" title="Show quoted text"><i></i><i></i><i></i></span>
+            </div>
+          </div>
+          <div class="att-row">
+            <div class="att sm"><span class="ficon bg-pdf"><i class="ic ic-pdf s14"></i></span><span>venue-quotes.pdf</span><span class="muted small">412 KB</span><span class="btn subtle xs icon"><i class="ic ic-close s10"></i></span></div>
+            <div class="att sm"><span class="ficon bg-img"><i class="ic ic-image s14"></i></span><span>lake-house-2.jpg</span><div class="progress" style="flex:0 0 60px"><i style="width:64%"></i></div><span class="muted small">64%</span><span class="btn subtle xs icon"><i class="ic ic-close s10"></i></span></div>
+          </div>
+          <div class="compose-foot">
+            <span class="splitbtn"><span class="btn accent"><i class="ic ic-send"></i><span>Send</span></span><span class="btn accent icon" title="Send later"><i class="ic ic-down s12"></i></span></span>
+            <span style="width:8px"></span>
+            <span class="btn subtle icon" title="Attach files"><i class="ic ic-clip"></i></span>
+            <span class="btn subtle icon" title="Attach from Files"><i class="ic ic-folder"></i></span>
+            <span class="btn subtle icon" title="Templates"><i class="ic ic-tpl"></i></span>
+            <span class="btn subtle icon" title="Priority: Normal (click to change)"><i class="ic ic-flag"></i></span>
+            <span class="btn subtle icon" title="Options: read receipt, delivery notification"><i class="ic ic-sliders"></i></span>
+            <span class="btn subtle icon" title="File in folder: once sent, your message and the one you're answering go to this folder"><i class="ic ic-move-to"></i></span>
+            <span class="btn subtle icon" title="Proofread spelling"><i class="ic ic-proof"></i></span>
+            <span class="grow"></span>
+            <span class="co-wrap"><span class="co tl up">2</span><span class="muted small" id="stPop">Draft saved 10:47</span></span>
+            <span class="btn subtle icon" title="Discard the draft"><i class="ic ic-delete"></i></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- where the main window was, once it is closed -->
+      <div class="ghost" id="ghost"><b>Main window closed</b><span>mdmail keeps running while the window with the draft is open.</span></div>
+
+    </div>
+  </div>
+
+  <p class="statehint" id="stateHint"></p>
+  <p class="statehint" id="stackNote" hidden>On this screen the two windows are shown one above the other. On a wider screen they sit side by side; <b>Full size</b> above shows them side by side here.</p>
+  <ul class="fxlegend fxcard">
+    <li><span class="co inl">1</span><span><b>Pop out</b>, on the reply's title row, opens the draft in a window of its own.</span></li>
+    <li><span class="co inl">2</span><span><b>It is the same draft.</b> What you selected stays selected, and both windows show the same save time.</span></li>
+    <li><span class="co inl">3</span><span><b>A chip at the foot of the mail view</b> says the draft is open in a window. Click it to bring that window to the front.</span></li>
+    <li><span class="co inl">4</span><span><b>Put back</b> returns the draft under the message it answers.</span></li>
+    <li><span class="co inl">5</span><span><b>Drafts still says 2.</b> Nothing is copied.</span></li>
+  </ul>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">3</span>What to try</h2>
+  <ol class="try fxcard">
+    <li><span class="n">1</span><span>Choose <span class="st">Under the message</span>, then click <b>Pop out</b> on the reply's title row. The words <b>twenty minutes</b> are still selected in the new window.</span></li>
+    <li><span class="n">2</span><span>In the main window, click <b>Delia Marsh</b> in the list. Her message opens in the reading area while the reply stays open beside it.</span></li>
+    <li><span class="n">3</span><span>Type a word or two in the draft. The strip at the foot of the main window changes to <i>Saving…</i> and then shows the same time as the draft's own window.</span></li>
+    <li><span class="n">4</span><span>Press <span class="kbd">Ctrl</span>+<span class="kbd">Z</span> in the draft. It undoes what you typed before and after the move, step by step. The <i>Undo</i> count above the drawing does not drop when the draft moves.</span></li>
+    <li><span class="n">5</span><span>Select some other words, then click <b>Put back</b>. The reply is under Ada's message again, with your text and your selection.</span></li>
+    <li><span class="n">6</span><span>Choose <span class="st">Main window closed</span>. The window with the draft stays open and keeps saving. <b>Put back</b> then brings the main window back too.</span></li>
+    <li><span class="n">7</span><span>Switch <b>Dark</b> in the bar above.</span></li>
+  </ol>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">4</span>Decisions for you</h2>
+  <p class="lede">Each one starts with the choice we would make.</p>
+  <div class="dec">
+    <div class="fxcard dq">
+      <h3>What the button on the reply's title row does</h3>
+      <p class="why">Today it opens the reply out over the whole main window.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>It becomes Pop out</b><span class="rec">Recommended</span></span><br>One button, one meaning. A draft that needs the whole screen gets a maximized window instead of today's opened-out view.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Keep both</b></span><br>The button still opens the reply out inside the main window. "Open in its own window" is added to the composer's More menu.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Closing the main window while a draft is open in a window</h3>
+      <p class="why">The draft must never be lost, and mdmail should not stay running for nothing.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>The window with the draft stays open</b><span class="rec">Recommended</span></span><br>The draft keeps saving. When that window is closed or sent as well, mdmail hides to the tray or quits, as it does today.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Both windows close</b></span><br>The draft is saved first, as quitting does today, and waits in Drafts.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Put back while another message is open</h3>
+      <p class="why">In the main window you may have moved on to a different message.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>Go back to the message being answered</b><span class="rec">Recommended</span></span><br>The main window shows Ada's message again and the reply goes back under it.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Leave the message you are reading</b></span><br>The reply goes to the foot of the mail view as a chip, like a draft set aside today. One more click opens it under Ada's message.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Where the window opens and what it remembers</h3>
+      <p class="why">You will usually want the two windows side by side.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>Beside the main window the first time</b><span class="rec">Recommended</span></span><br>After that it opens where and how big you last left it.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>In the middle, at the same size every time</b></span><br>Nothing is remembered. Simpler, but you place it yourself each time.</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">5</span>What stays the same</h2>
+  <ul class="same fxcard">
+    <li><i class="ic ic-check"></i><span>Replies still open under the message. Nothing moves until you click <b>Pop out</b>.</span></li>
+    <li><i class="ic ic-check"></i><span>One open draft at a time, as now. The main window never shows a second editable copy.</span></li>
+    <li><i class="ic ic-check"></i><span>Recipients, subject, the quoted original, attachments, priority, filing folder and receipt options travel with the draft.</span></li>
+    <li><i class="ic ic-check"></i><span>Autosave, the send checks, Undo Send and Send later work the same from either window.</span></li>
+    <li><i class="ic ic-check"></i><span>Closing the draft's window keeps the draft in Drafts, as closing the composer does today.</span></li>
+    <li><i class="ic ic-check"></i><span>Drafts set aside as chips at the foot of the mail view are unchanged, for one-window working.</span></li>
+    <li><i class="ic ic-check"></i><span>Sending closes the window, exactly as sending closes the composer today.</span></li>
+    <li><i class="ic ic-check"></i><span>Keyboard shortcuts are the same in both windows.</span></li>
+  </ul>
+</section>
+
+</main>
+
+<style>
+/* one icon the shared set does not have: the composer's Proofread spelling glyph, on the same 16 grid */
+.ic-proof { --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.5 10l3-7 3 7M2.7 7.5h3.6M7.5 11l2 2 5-5' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+/* the composer's Templates glyph (a sparkle and a plus), on the same 16 grid */
+.ic-tpl { --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1l1.5 4.5L14 7l-4.5 1.5L8 13 6.5 8.5 2 7l4.5-1.5L8 1zM13 10v5m-2.5-2.5h5' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+</style>
+<script>
+(function () {
+  var doc = document, root = doc.documentElement;
+  function q(s, r) { return (r || doc).querySelector(s); }
+  function qa(s, r) { return Array.prototype.slice.call((r || doc).querySelectorAll(s)); }
+  function rd(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function wr(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+
+  /* Light / Dark, as on every mockup */
+  var hsh = location.hash;
+  var t = /dark/.test(hsh) ? 'dark' : (/light/.test(hsh) ? 'light' : (rd('bb-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')));
+  root.dataset.theme = t;
+  var tb = doc.getElementById('mk-theme');
+  tb.setAttribute('aria-pressed', t === 'dark');
+  tb.onclick = function () { t = root.dataset.theme === 'dark' ? 'light' : 'dark'; root.dataset.theme = t; wr('bb-theme', t); tb.setAttribute('aria-pressed', t === 'dark'); };
+
+  /* the one draft: a single editor that moves between the two windows */
+  var ed = q('#ed'), inlineSlot = q('#inlineSlot'), popSlot = q('#popSlot'), popWin = q('#popWin');
+  var desk = q('#desk'), wrap = q('#deskwrap');
+  function clock(d) { d = d || new Date(); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); }
+  var S = { where: 'pop', open: 'delia', undo: [], redo: [], last: 0, saved: clock(), timer: 0, sel: null, full: false };
+
+  function liveSel() {
+    var s = getSelection();
+    if (!s || !s.rangeCount) return null;
+    var r = s.getRangeAt(0);
+    if (!ed.contains(r.startContainer) || !ed.contains(r.endContainer)) return null;
+    return { a: r.startContainer, ao: r.startOffset, b: r.endContainer, bo: r.endOffset };
+  }
+  function setSel(p) {
+    if (!p) return false;
+    try {
+      var r = doc.createRange(); r.setStart(p.a, p.ao); r.setEnd(p.b, p.bo);
+      var s = getSelection(); s.removeAllRanges(); s.addRange(r); S.sel = liveSel(); return true;
+    } catch (e) { return false; }
+  }
+  function selectTarget() {   /* the words shown as selected when the page opens */
+    var sp = q('#tgt');
+    if (!sp) return false;
+    var r = doc.createRange(); r.selectNodeContents(sp);
+    var s = getSelection(); s.removeAllRanges(); s.addRange(r); S.sel = liveSel(); return true;
+  }
+  function caretEnd() {
+    var r = doc.createRange(); r.selectNodeContents(ed); r.collapse(false);
+    var s = getSelection(); s.removeAllRanges(); s.addRange(r); S.sel = liveSel();
+  }
+  doc.addEventListener('selectionchange', function () { var p = liveSel(); if (p) S.sel = p; });
+  ed.addEventListener('pointerdown', function () { qa('.sel', ed).forEach(function (x) { x.classList.remove('sel'); }); });
+
+  /* undo steps: a copy of the body before each burst of typing; never cleared by a move */
+  function snap() { var c = ed.cloneNode(true); qa('.sel', c).forEach(function (x) { x.classList.remove('sel'); }); return c.innerHTML; }
+  ed.addEventListener('beforeinput', function () {
+    var now = Date.now();
+    if (now - S.last > 800 || !S.undo.length) { S.undo.push(snap()); if (S.undo.length > 200) S.undo.shift(); }
+    S.last = now; S.redo.length = 0;
+  });
+  ed.addEventListener('input', function () {
+    qa('.sel', ed).forEach(function (x) { x.classList.remove('sel'); });
+    touch();
+  });
+  function undo() { if (!S.undo.length) return; S.redo.push(snap()); ed.innerHTML = S.undo.pop(); S.last = 0; caretEnd(); touch(); }
+  function redo() { if (!S.redo.length) return; S.undo.push(snap()); ed.innerHTML = S.redo.pop(); S.last = 0; caretEnd(); touch(); }
+  ed.addEventListener('keydown', function (e) {
+    var k = (e.key || '').toLowerCase(), mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && k === 'z') { e.preventDefault(); if (e.shiftKey) { redo(); } else { undo(); } }
+    else if (mod && !e.altKey && k === 'y') { e.preventDefault(); redo(); }
+    else if (mod && !e.altKey && k === 'k') { e.preventDefault(); }
+    if (!mod) qa('.sel', ed).forEach(function (x) { x.classList.remove('sel'); });
+  });
+  ed.addEventListener('paste', function (e) {
+    e.preventDefault();
+    var txt = (e.clipboardData || {}).getData ? e.clipboardData.getData('text/plain') : '';
+    if (txt) doc.execCommand('insertText', false, txt);
+  });
+  var pill = q('#qpill');
+  if (pill) pill.addEventListener('click', function () { var b = q('#qbody'); b.hidden = !b.hidden; pill.title = b.hidden ? 'Show quoted text' : 'Hide quoted text'; });
+
+  /* autosave: its own status, the same in both windows */
+  function status(txt, busy) {
+    q('#stInline').textContent = txt; q('#stPop').textContent = txt;
+    q('#chipNote').textContent = busy ? 'Saving…' : 'Saved ' + S.saved;
+    q('#mSaved').textContent = busy ? 'saving…' : S.saved;
+  }
+  function touch() {
+    clearTimeout(S.timer);
+    status('Saving…', true);
+    S.timer = setTimeout(function () { S.saved = clock(); status('Draft saved ' + S.saved, false); }, 900);
+    meter();
+  }
+  function meter() {
+    var words = (ed.textContent.match(/[A-Za-z0-9\u00C0-\u024F]+/g) || []).length;
+    q('#mWords').textContent = words;
+    q('#mUndo').textContent = S.undo.length ? 'can go back ' + S.undo.length + (S.undo.length === 1 ? ' step' : ' steps') : 'nothing to undo yet';
+    q('#mWhere').textContent = S.where === 'inline' ? 'the main window, under the message' : 'its own window';
+  }
+
+  /* the main window: which message the reading area shows */
+  function openMsg(id) {
+    S.open = id;
+    qa('.rmsg').forEach(function (m) { m.hidden = m.id !== 'msg-' + id; });
+    qa('.mrow').forEach(function (r) { r.classList.toggle('on', (r.dataset.msg || 'other') === id); });
+  }
+  qa('.mrow').forEach(function (row) {
+    row.addEventListener('click', function () { if (S.where !== 'inline') openMsg(row.dataset.msg || 'other'); });
+  });
+
+  /* fit the two windows side by side on the screen; never smaller than 70 % (then it scrolls) */
+  function fit() {
+    var avail = wrap.clientWidth, nat, z, stacked = false;
+    desk.classList.remove('stacked'); desk.style.width = '';
+    desk.style.zoom = '1'; nat = desk.offsetWidth;
+    z = nat > avail ? avail / nat : 1;
+    if (S.where !== 'inline' && !S.full && z < 0.8) {   /* too small to read side by side: one above the other */
+      stacked = true; nat = 16;
+      qa('.win, .ghost', desk).forEach(function (e) { if (e.offsetWidth) nat = Math.max(nat, e.offsetWidth + 16); });
+      z = nat > avail ? avail / nat : 1;
+      desk.classList.add('stacked'); desk.style.width = nat + 'px';
+    }
+    var fz = Math.max(0.7, Math.floor(z * 100) / 100);          /* what fits */
+    desk.style.zoom = S.full ? '1' : String(fz);                 /* Full size: the real size, side by side, scrolling sideways */
+    q('#zoomTog').hidden = fz === 1 && !stacked && !S.full;
+    q('#stackNote').hidden = !stacked;
+  }
+  root.addEventListener('resize', fit);
+  q('#zoomTog').addEventListener('click', function () { S.full = !S.full; this.setAttribute('aria-pressed', String(S.full)); fit(); });
+
+  var HINTS = {
+    inline: '<b>Under the message.</b> The reply sits under Ada\'s message, as today. The one new control is Pop out, on the reply\'s title row.',
+    pop: '<b>In its own window.</b> Both windows are open. The main window shows another message; the draft is in the window of its own, and the chip at the foot of the mail view points to it.',
+    closed: '<b>Main window closed.</b> The window with the draft stays open and keeps saving. Put back brings the main window back, with the reply under Ada\'s message.'
+  };
+  function flash() {
+    popWin.classList.remove('flash'); void popWin.offsetWidth; popWin.classList.add('flash');
+    ed.classList.remove('flash'); void ed.offsetWidth; ed.classList.add('flash');
+  }
+
+  /* moving the draft: the editor node itself changes window, with its selection and undo steps */
+  function go(where, open) {
+    var p = S.sel;
+    S.where = where;
+    doc.body.dataset.fx = where;
+    (where === 'inline' ? inlineSlot : popSlot).appendChild(ed);
+    qa('#states button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.go === where)); });
+    openMsg(where === 'inline' ? 'ada' : (open || S.open));
+    if (!setSel(p)) selectTarget();
+    ed.focus({ preventScroll: true });
+    q('#putBack').title = where === 'closed' ? 'Reopen the main window and put the reply back under its message' : 'Put the reply back under its message';
+    q('#stateHint').innerHTML = HINTS[where];
+    flash(); fit(); meter();
+  }
+  q('#popOut').addEventListener('click', function () { go('pop'); });
+  q('#putBack').addEventListener('click', function () { go('inline'); });
+  q('#putBack1').addEventListener('click', function () { go('inline'); });
+  q('#chipShow').addEventListener('click', function () { flash(); popWin.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' }); });
+  qa('#states button').forEach(function (b) { b.addEventListener('click', function () { go(b.dataset.go, b.dataset.go === 'pop' ? 'delia' : null); }); });
+
+  /* the page opens with the draft in its own window and Delia's message beside it */
+  selectTarget();
+  openMsg(S.open);
+  status('Draft saved ' + S.saved, false);
+  q('#stateHint').innerHTML = HINTS[S.where];
+  meter(); fit();
+  if (doc.fonts && doc.fonts.ready) doc.fonts.ready.then(fit);
+})();
+</script>
+</body>
+</html>

@@ -6,11 +6,16 @@
 //! `mail::install_mailboxes` (then `mail::folder_rows`, as after a real folder load) and
 //! Email/get objects in a `jmap::ListPage` for `mail::list_landed_local`.
 //!
-//! Every message is a pure function of (account, folder, index), so a page is made when it is
-//! asked for and nothing is stored; the folder counts are counted from the same function.
+//! Pages are generated from (account, folder, index) on demand. Whole-view read marks are kept
+//! in memory so later pages and folder counts reflect the write.
 use crate::jmap::ListPage;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+
+static READ_MARKS: LazyLock<Mutex<HashMap<String, HashSet<usize>>>> = LazyLock::new(Mutex::default);
+static TAG_EDITS: LazyLock<Mutex<HashMap<String, HashMap<String, bool>>>> = LazyLock::new(Mutex::default);
+static MAILBOX_EDITS: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Mutex::default);
 
 /// Whether the demo source may run: asked for, in an automation run, on a profile that is not
 /// the user's own.
@@ -115,6 +120,7 @@ pub fn mailboxes(account: usize) -> Vec<Value> {
         let mut unread = (0..n).filter(|&k| !seen(account, &id, k, role)).count();
         // the mockups' counts (12 in the Inbox, 2 drafts, 3 in Spam)
         if mockups() && account == 0 { unread = super::demo_mock::TREE.iter().find(|t| t.0 == key).map(|t| t.5).unwrap_or(unread); }
+        unread = unread.saturating_sub(READ_MARKS.lock().unwrap().get(&id).map_or(0, HashSet::len));
         json!({
             "id": id,
             "name": name,
@@ -207,6 +213,47 @@ fn gap_secs(n: usize) -> i64 { (2 * 365 * 24 * 3600 / n.max(1) as i64).clamp(600
 /// Message `k` (0 is the newest) of a folder, as Email/get returns it, received relative to
 /// `now` (seconds since the epoch).
 pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
+    let mut message = fixture_message(account, mailbox, k, now);
+    if READ_MARKS.lock().unwrap().get(mailbox).is_some_and(|marks| marks.contains(&k)) {
+        message["keywords"]["$seen"] = json!(true);
+    }
+    if let Some(edits) = message["id"].as_str().and_then(|id| TAG_EDITS.lock().unwrap().get(id).cloned()) {
+        for (key, on) in edits {
+            if on { message["keywords"][key] = json!(true); }
+            else if let Some(keywords) = message["keywords"].as_object_mut() { keywords.remove(&key); }
+        }
+    }
+    if let Some(boxes) = message["id"].as_str().and_then(|id| MAILBOX_EDITS.lock().unwrap().get(id).cloned()) {
+        message["mailboxIds"] = boxes;
+    }
+    message
+}
+
+pub fn edit_tags(ids: &[String], keyword: &str, on: bool) {
+    let mut tags = TAG_EDITS.lock().unwrap();
+    for id in ids {
+        tags.entry(id.clone()).or_default().insert(keyword.to_string(), on);
+    }
+}
+
+pub fn move_tagged(ids: &[String], action: &str, scope: &[(String, String)], archive_mode: &str, now: i64) {
+    for id in ids {
+        let Some(mut message) = body(id, now) else { continue; };
+        crate::mail::project_move(&mut message, id, action, scope, archive_mode);
+        MAILBOX_EDITS.lock().unwrap().insert(id.clone(), message["mailboxIds"].clone());
+    }
+}
+
+pub fn restore_tagged_moves(rows: &[(usize, Value)]) {
+    let mut edited = MAILBOX_EDITS.lock().unwrap();
+    for message in rows.iter().flat_map(|(_, row)| crate::thread_rows::members(row)) {
+        if let Some(id) = message["id"].as_str() {
+            if let Some(boxes) = edited.get_mut(id) { *boxes = message["mailboxIds"].clone(); }
+        }
+    }
+}
+
+fn fixture_message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     if account == 0 && is_mock_inbox(mailbox) {
         let n = super::demo_mock::ROWS.len();
         if k < n { return super::demo_mock::message(k, mailbox, now); }
@@ -269,6 +316,14 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     });
     if role == "inbox" && k < SPECIALS { special(&mut v, k, me); }
     v
+}
+
+pub fn mark_hits_read(account: usize, hits: &[(String, usize)], now: i64) -> usize {
+    let mut marks = READ_MARKS.lock().unwrap();
+    hits.iter().filter(|(id, k)| {
+        fixture_message(account, id, *k, now)["keywords"]["$seen"] != true
+            && marks.entry(id.clone()).or_default().insert(*k)
+    }).count()
 }
 
 /// The demo's suggestion sources: its people as contacts, a group of three, and two addresses
@@ -508,36 +563,44 @@ pub fn long_message(bytes: usize, now: i64) -> Value {
 /// The messages of an account a search for `text` finds (in the subject, the preview, the
 /// sender's name or address, any case), newest first, as (folder, index) pairs. An empty search
 /// finds nothing.
-pub fn search(account: usize, text: &str, now: i64, folder: Option<&str>) -> Vec<(String, usize)> {
+pub fn search(account: usize, login: &str, text: &str, now: i64, folder: Option<&str>) -> Vec<(String, usize)> {
     let needle = text.trim().to_lowercase();
     if needle.is_empty() { return Vec::new(); }
     let parsed = crate::gsearch::parse(text);
-    if parsed.has_operators { return search_terms(account, &parsed, now, folder); }
+    if parsed.has_operators { return search_terms(account, login, &parsed, now, folder); }
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
-    for (key, _, _, role, _) in tree_of(account) {
-        let id = mailbox_id(account, key);
-        if folder.map_or(matches!(role, "junk" | "trash"), |f| f != id) { continue; }
-        for k in 0..total(account, &id) {
-            let m = message(account, &id, k, now);
-            let hay = [&m["subject"], &m["preview"], &m["from"][0]["name"], &m["from"][0]["email"]];
-            if hay.iter().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&needle))) {
-                let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
-                hits.push((at, id.clone(), k));
-            }
+    let allows = |id: &str, role: &str| folder.map_or(!matches!(role, "junk" | "trash"), |f| f == id);
+    for (id, k, m) in search_messages(account, now, allows) {
+        let hay = [&m["subject"], &m["preview"], &m["from"][0]["name"], &m["from"][0]["email"]];
+        if hay.iter().any(|v| v.as_str().is_some_and(|s| s.to_lowercase().contains(&needle))) {
+            let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
+            hits.push((at, id, k));
         }
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     hits.into_iter().map(|(_, id, k)| (id, k)).collect()
 }
 
-pub fn unified_hits(account: usize, folder: &str, now: i64, text: Option<&str>) -> Vec<(String, usize)> {
+pub fn tag_hits(account: usize, tag: &str, now: i64) -> Vec<(String, usize)> {
+    let mut hits: Vec<_> = tree_of(account).iter().flat_map(|(key, ..)| {
+        let id = mailbox_id(account, key);
+        (0..total(account, &id)).map(move |k| (id.clone(), k))
+    }).filter_map(|(id, k)| {
+        let m = message(account, &id, k, now);
+        crate::tags::has(&m, tag).then(|| (m["receivedAt"].as_str().unwrap_or("").to_string(), id, k))
+    }).collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|(_, id, k)| (id, k)).collect()
+}
+
+pub fn unified_hits(account: usize, login: &str, folder: &str, now: i64, text: Option<&str>) -> Vec<(String, usize)> {
     let boxes = mailboxes(account);
     let site = crate::mail::folder_scope();
     let configured = crate::shared_mail::all_folder_ids(&crate::settings::Settings::load(), &site, None);
     let folders = if folder == crate::unified::FOLDER_ID { vec![inbox(account)] }
         else { configured.unwrap_or_else(|| crate::shared_mail::default_all_folders(&boxes)) };
     let mut hits: Vec<_> = folders.iter().flat_map(|id| match text {
-        Some(text) => search(account, text, now, Some(id)),
+        Some(text) => search(account, login, text, now, Some(id)),
         None => (0..total(account, id)).map(|k| (id.clone(), k)).collect(),
     }).filter_map(|(id, k)| {
         let m = message(account, &id, k, now);
@@ -555,37 +618,55 @@ pub fn unified_hits(account: usize, folder: &str, now: i64, text: Option<&str>) 
 /// The messages the query syntax finds (`from:`, `subject:`, `has:attachment`, `is:unread`,
 /// `is:starred`, `after:`, `before:`; the other words must each be in the subject, the preview or
 /// the sender), newest first: the server's filter, for the demo.
-fn search_terms(account: usize, p: &crate::gsearch::Parsed, now: i64, folder: Option<&str>) -> Vec<(String, usize)> {
+fn search_terms(account: usize, login: &str, p: &crate::gsearch::Parsed, now: i64, folder: Option<&str>) -> Vec<(String, usize)> {
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
+    let request = crate::mail_scope::Request { query: p.clone(), ..Default::default() };
+    let Ok(tag_conditions) = request.tag_conditions(login) else { return Vec::new(); };
     let has = |v: &Value, s: &str| v.as_str().is_some_and(|x| x.to_lowercase().contains(&s.to_lowercase()));
-    for (key, _, _, role, _) in tree_of(account) {
-        let id = mailbox_id(account, key);
+    let allows = |id: &str, role: &str| {
         let spam_or_trash = matches!(role, "junk" | "trash");
         if let Some(want) = p.mailbox_role {
-            if role != want { continue; }
+            role == want
         } else if let Some(f) = folder {
-            if f != id && !(p.include_trash_and_junk && spam_or_trash) { continue; }
-        } else if !p.include_trash_and_junk && spam_or_trash { continue; }
-        for k in 0..total(account, &id) {
-            let m = message(account, &id, k, now);
-            let f = &m["from"][0];
-            let day = m["receivedAt"].as_str().unwrap_or("").get(..10).unwrap_or("").to_string();
-            let ok = p.terms.iter().all(|t| [&m["subject"], &m["preview"], &f["name"], &f["email"]].iter().any(|v| has(v, t)))
-                && p.mail.from.as_ref().is_none_or(|s| has(&f["name"], s) || has(&f["email"], s))
-                && p.mail.subject.as_ref().is_none_or(|s| has(&m["subject"], s))
-                && p.mail.has_attachment.is_none_or(|a| (m["hasAttachment"] == true) == a)
-                && p.mail.unread.is_none_or(|u| (m["keywords"]["$seen"] != true) == u)
-                && p.mail.starred.is_none_or(|s| (m["keywords"]["$flagged"] == true) == s)
-                && p.mail.after.as_ref().is_none_or(|a| day.as_str() >= a.as_str())
-                && p.mail.before.as_ref().is_none_or(|b| day.as_str() <= b.as_str());
-            if ok {
-                let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
-                hits.push((at, id.clone(), k));
-            }
+            f == id || (p.include_trash_and_junk && spam_or_trash)
+        } else { p.include_trash_and_junk || !spam_or_trash }
+    };
+    for (id, k, m) in search_messages(account, now, allows) {
+        let f = &m["from"][0];
+        let day = m["receivedAt"].as_str().unwrap_or("").get(..10).unwrap_or("").to_string();
+        let ok = p.terms.iter().all(|t| [&m["subject"], &m["preview"], &f["name"], &f["email"]].iter().any(|v| has(v, t)))
+            && p.field_values("from").all(|s| has(&f["name"], s) || has(&f["email"], s))
+            && p.field_values("subject").all(|s| has(&m["subject"], s))
+            && p.mail.has_attachment.is_none_or(|a| (m["hasAttachment"] == true) == a)
+            && p.mail.unread.is_none_or(|u| (m["keywords"]["$seen"] != true) == u)
+            && p.mail.starred.is_none_or(|s| (m["keywords"]["$flagged"] == true) == s)
+            && (!p.mail.untagged || !crate::tags::has_any(&m))
+            && tag_conditions.iter().all(|f| crate::thread_rows::matches(f, &m) == Some(true))
+            && p.mail.after.as_ref().is_none_or(|a| day.as_str() >= a.as_str())
+            && p.mail.before.as_ref().is_none_or(|b| day.as_str() <= b.as_str());
+        if ok {
+            let at = chrono::DateTime::parse_from_rfc3339(m["receivedAt"].as_str().unwrap_or("")).map(|t| t.timestamp()).unwrap_or(0);
+            hits.push((at, id, k));
         }
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     hits.into_iter().map(|(_, id, k)| (id, k)).collect()
+}
+
+fn search_messages(account: usize, now: i64, allows: impl Fn(&str, &str) -> bool) -> impl Iterator<Item = (String, usize, Value)> {
+    // Hit pairs keep pointing at the original fixture even when the message moves.
+    let inventory: Vec<_> = tree_of(account).iter().map(|(key, _, _, role, _)| (mailbox_id(account, key), *role)).collect();
+    let eligible: HashSet<_> = inventory.iter().filter(|(id, role)| allows(id, role)).map(|(id, _)| id.clone()).collect();
+    let moved = MAILBOX_EDITS.lock().unwrap().clone();
+    inventory.into_iter().flat_map(move |(id, _)| {
+        let original_allowed = eligible.contains(&id);
+        let positions: Vec<_> = (0..total(account, &id)).filter(|k| {
+            if moved.is_empty() { return original_allowed; }
+            moved.get(&format!("{id}-m{k}")).map_or_else(|| original_allowed, |boxes|
+                boxes.as_object().is_some_and(|boxes| boxes.iter().any(|(b, present)| *present == true && eligible.contains(b))))
+        }).collect();
+        positions.into_iter().map(move |k| (id.clone(), k, message(account, &id, k, now)))
+    })
 }
 
 /// A page of search results (`search`), as `page` makes one of a folder.
@@ -596,7 +677,7 @@ pub fn search_page(account: usize, hits: &[(String, usize)], pos: usize, n: usiz
     for m in &emails {
         *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
     }
-    ListPage { emails, total: hits.len(), threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
+    ListPage { emails, total: hits.len(), threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false, mail_scope: None }
 }
 
 /// A page of a folder's list, newest first, as the server path's first page arrives
@@ -615,7 +696,7 @@ pub fn page(account: usize, mailbox: &str, pos: usize, n: usize, now: i64, colla
     for m in &emails {
         *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
     }
-    ListPage { emails, total, threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
+    ListPage { emails, total, threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false, mail_scope: None }
 }
 
 fn conversation_page(account: usize, emails: impl Iterator<Item = Value>, pos: usize, n: usize) -> ListPage {
@@ -834,7 +915,7 @@ mod tests {
 
     #[test]
     fn a_search_finds_across_the_folders_newest_first() {
-        let hits = search(0, "invoice", NOW, None);
+        let hits = search(0, "test-login", "invoice", NOW, None);
         assert!(!hits.is_empty());
         let p = search_page(0, &hits, 0, 20, NOW, false);
         assert_eq!(p.total, hits.len());
@@ -844,13 +925,13 @@ mod tests {
         }
         let times: Vec<&str> = p.emails.iter().map(|m| m["receivedAt"].as_str().unwrap()).collect();
         assert!(times.windows(2).all(|w| w[0] >= w[1]));
-        assert!(search(0, "  ", NOW, None).is_empty());
-        assert!(search(0, "zzzz-nothing", NOW, None).is_empty());
+        assert!(search(0, "test-login", "  ", NOW, None).is_empty());
+        assert!(search(0, "test-login", "zzzz-nothing", NOW, None).is_empty());
     }
 
     #[test]
     fn wider_folder_search_leaves_other_folders_out() {
-        let hits = search(0, "is:anything", NOW, Some("a0-inbox"));
+        let hits = search(0, "test-login", "is:anything", NOW, Some("a0-inbox"));
         for folder in ["a0-inbox", "a0-junk", "a0-trash"] {
             assert!(hits.iter().any(|(id, _)| id == folder), "{folder}");
         }

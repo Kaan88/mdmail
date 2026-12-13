@@ -129,11 +129,16 @@ pub fn allows_mailbox(filter: &Value, mailbox: &str) -> bool {
 pub fn matches(filter: &Value, m: &Value) -> Option<bool> {
     if let Some(op) = filter["operator"].as_str() {
         let conditions = filter["conditions"].as_array()?;
-        return match op {
-            "AND" => Some(conditions.iter().map(|f| matches(f, m)).collect::<Option<Vec<_>>>()?.into_iter().all(|b| b)),
-            "OR" => Some(conditions.iter().map(|f| matches(f, m)).collect::<Option<Vec<_>>>()?.into_iter().any(|b| b)),
-            _ => None,
-        };
+        let decisive = match op { "AND" => false, "OR" => true, _ => return None };
+        let mut unknown = false;
+        for part in conditions {
+            match matches(part, m) {
+                Some(value) if value == decisive => return Some(value),
+                None => unknown = true,
+                _ => {}
+            }
+        }
+        return (!unknown).then_some(!decisive);
     }
     for (property, value) in filter.as_object()? {
         let yes = match property.as_str() {

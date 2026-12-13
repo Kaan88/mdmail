@@ -185,7 +185,7 @@ impl Shell {
 
     /// The control with a tip under the pointer at `x, y`, if any.
     pub(super) fn tip_at(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<Over<String>> {
-        if self.signed_out() || self.menu.is_some() || self.modal_open() || self.popups().over(x, y) { return None; }
+        if self.signed_out() || self.menu.is_some() || self.modal_open() || self.fm.drag.is_dragging() || self.popups().over(x, y) { return None; }
         if let Some(tip) = self.ai_tip(x, y) { return Some(tip); }
         let (w, _) = cx.size();
         let f = self.frame(cx);
@@ -260,12 +260,15 @@ impl Shell {
                 let r = self.reader.part_rect(rp::Part::CardVerifiedBrand(i))?;
                 over(format!("verified-brand:{i}"), self.reader.card_brand_tips.get(&i)?.clone(), r)
             }
+            Target::Part(p @ (rp::Part::Att(_) | rp::Part::CardAtt(_, _))) => {
+                over(format!("attachment:{p:?}"), self.reader.attachment_tip(p)?.into(), self.reader.part_rect(p)?)
+            }
             Target::ListHead(p) => over(format!("head:{p:?}"), self.head_tip(p)?, self.head_rect(p)?),
             Target::RowControl(i, action) => {
                 let row = self.mlist.rows.get(i)?;
                 let box_rect = self.mlist.row_rect(self.list_body(&f), i)?;
                 let rect = mlist::RowControls::load().rect_of(box_rect, &self.m, row, action)?;
-                let label = if action == mlist::RowAction::Archive && self.searching.is_some() {
+                let label = if action == mlist::RowAction::Archive && self.mail_action_folder() == mail::SEARCH {
                     self.archive_slot(std::slice::from_ref(&row.id), self.mail_action_folder(), true)
                         .map_or("Archive", |(_, label)| label)
                 } else { action.label(row) };
@@ -284,11 +287,19 @@ impl Shell {
                 let key = if self.folded() { format!("{BESIDE}fold") } else { "fold".into() };
                 over(key, (if self.folded() { "Show the folders" } else { "Hide the folders" }).into(), r)
             }
+            Target::TreeRow(i) => {
+                let row = self.tree.outline.visible().get(i)?;
+                let text = unified_folder_tip(&row.id)?;
+                let rect = self.target_rect(cx, Target::TreeRow(i))?;
+                over(format!("{BESIDE}tree:{i}"), text, rect)
+            }
             Target::Strip(i) => {
                 let k = self.tree.strip().get(i).cloned()?;
-                let r = self.strip_rect(layout::strip_parts(f.side, &self.m).items, i);
+                let items = layout::strip_parts(f.side, &self.m).items;
+                let r = rp::clip_to_view(self.strip_rect(items, i)?, items)?;
                 let n = self.tree.unread(&k);
-                let text = if n > 0 { format!("{} \u{b7} {n}", self.tree.label(&k)) } else { self.tree.label(&k) };
+                let label = unified_folder_tip(&k).unwrap_or_else(|| self.tree.label(&k));
+                let text = if n > 0 { format!("{label} \u{b7} {n}") } else { label };
                 over(format!("{BESIDE}strip:{i}"), text, r)
             }
             _ => None,
@@ -306,6 +317,11 @@ impl Shell {
                 format!("{} {noun}{suffix}", fmt_count(total))
             }
             HeadPart::Refresh => tip::keyed("Refresh", Cmd::Refresh),
+            HeadPart::Check => {
+                if self.mlist.selected_count() >= self.mlist.rows.len() { "Clear selection" }
+                else if mail::has_more() { "Select all loaded" }
+                else { "Select all" }.into()
+            }
             HeadPart::Sel(a) => {
                 let cmd = match a { SelAct::Archive => Cmd::Archive, SelAct::Delete => Cmd::Delete, SelAct::Read => Cmd::Read, SelAct::Move => Cmd::Move, SelAct::Tag => Cmd::Tag, SelAct::Spam => Cmd::Spam };
                 tip::keyed(self.sel_label(a, &self.targets(true)), cmd)
@@ -339,6 +355,7 @@ impl Shell {
             CPartTip::Quote => k.quote_tip().into(),
             CPartTip::PopOut => "Open in the full composer".into(),
             CPartTip::AttRemove(_) => "Remove the attachment".into(),
+            CPartTip::Chip(f, i) if k.chip_address != Some((f, i as usize)) => k.chips(f).get(i as usize)?.full.clone(),
             CPartTip::ChipX(..) => "Remove".into(),
             CPartTip::FindPrev => "Previous match".into(),
             CPartTip::FindNext => "Next match".into(),
@@ -362,7 +379,7 @@ impl Shell {
             }
         }
         let tip = self.tips.model.shown()?;
-        if tip.key.starts_with(tip::FILTER_SUMMARY_TIP) {
+        if tip.key.starts_with(tip::FILTER_SUMMARY_TIP) || tip.key.starts_with("comp:Chip(") {
             let bubble = mdshared_ui::overlay::Bubble::tip_wrapped(p, &tip.text, tip.anchor, w, h, 420.0);
             bubble.draw(p, &self.col.pal);
             return Some(bubble.rect());
@@ -371,6 +388,19 @@ impl Shell {
         tip.draw(p, &self.col.pal);
         Some(tip.rect())
     }
+}
+
+fn unified_folder_tip(key: &Key) -> Option<String> {
+    let Key::Folder(id) = key else { return None };
+    let scope = if crate::unified::cross_account() { "across accounts" } else { "in this account" };
+    let view = match id.as_str() {
+        crate::unified::FOLDER_ID => "All inboxes",
+        crate::unified::UNREAD_FOLDER => "Unread mail",
+        crate::unified::STARRED_FOLDER => "Combined starred mail",
+        crate::shared_mail::ALL_MAIL => "All mail",
+        _ => return None,
+    };
+    Some(format!("{view} {scope}"))
 }
 
 /// The composer's parts, as the tips name them.

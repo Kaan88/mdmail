@@ -54,12 +54,22 @@ pub fn serve_gravatar(hash: &str) -> Option<String> {
         while Instant::now() < until {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    if stream.set_nonblocking(false).is_err() { return; }
                     let timeout = Some(Duration::from_secs(1));
                     let _ = stream.set_read_timeout(timeout);
                     let _ = stream.set_write_timeout(timeout);
-                    let mut request = Vec::new();
-                    let _ = BufReader::new(&mut stream).take(1024).read_until(b'\n', &mut request);
-                    if request.starts_with(format!("GET {path} ").as_bytes()) {
+                    let mut request = BufReader::new(&mut stream).take(4096);
+                    let mut line = Vec::new();
+                    if !request.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) { return; }
+                    let match_path = line.starts_with(format!("GET {path} ").as_bytes());
+                    // Consume the headers before replying. Closing with unread request
+                    // bytes on Windows can reset the connection while the picture is in flight.
+                    loop {
+                        line.clear();
+                        if !request.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) { return; }
+                        if line == b"\r\n" { break; }
+                    }
+                    if match_path {
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", image.len());
                         let _ = stream.write_all(&image);
                     } else {
@@ -73,4 +83,25 @@ pub fn serve_gravatar(hash: &str) -> Option<String> {
         }
     }).ok()?;
     Some(url)
+}
+
+#[cfg(test)]
+#[test]
+fn demo_gravatar_waits_for_the_complete_request() {
+    use std::io::ErrorKind;
+    use std::net::TcpStream;
+    let hash = crate::avatars::gravatar_hash(GRAVATAR);
+    let url = serve_gravatar(&hash).unwrap();
+    let (addr, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+    write!(stream, "GET /{path} HTTP/1.1\r\n").unwrap();
+    let early = stream.read(&mut [0; 1]).unwrap_err();
+    assert!(matches!(early.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock), "{early}");
+    write!(stream, "Host: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert!(reply.windows(8).any(|bytes| bytes == b"\x89PNG\r\n\x1a\n"));
 }

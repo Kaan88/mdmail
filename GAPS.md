@@ -12,6 +12,8 @@ partial, 55 deferred and 59 wont-do.
 1. **Rich composer (L).** Formatting, links, inline images and pasted images in the composer on the
    toolkit, and an editing path for rich external drafts with CID parts [N-004, G-058]. Planned;
    waits for the toolkit IME part.
+   Failed-image review pages advance on any wheel movement, even outside the list. Accumulate
+   wheel distance over the list while keeping page-sized keyboard and button steps [PR69-20].
 2. **AI panel accessibility (S).** The transcript supports selection and copy within a message,
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
@@ -43,6 +45,13 @@ partial, 55 deferred and 59 wont-do.
      forwarding address with the stored one, by design
      (`a_typed_forward_address_gives_way_to_the_stored_one`) [#51].
    - Page aliases such as "admin" and "retention" still open their whole page, not a row [#52].
+7. **Same-folder mail drag caption (S).** From a combined view, dragging mail onto the folder it
+   already occupies can show “Move to Inbox.” Releasing reports “Already in Inbox” and moves
+   nothing. The drag caption and highlight should use the same move eligibility as release
+   [PR65-12].
+8. **Sender overlap with Star (accepted Low).** A quick click aimed at the sender can star the
+   message when the hover-revealed Star button has already painted over the text. Star and the
+   read toggle respond immediately for pointer triage [PR65-23, PR65-24].
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].
@@ -379,11 +388,20 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
   opens on release even if the press started elsewhere; absolute local image paths are read from
   disk; the page is parsed and first laid out on the UI thread (one very large block can stall
   briefly); the scroll position jumps when the width changes; syntect grows the binary.
+- **Image Details in Files (PR68-R5-5).** At 520 × 480, a very long wrapped filename can push
+  the end of the path below the visible pane. Details needs its own scroll area when its content
+  overflows, independent of image zoom and gallery navigation.
+- **Contact photo merge (PR68-R7-10).** A blob-only photo and a URI-only photo may both remain
+  when a third card identifies the same resource by both. Consolidating the three representations
+  requires reconciling all compatible entries and their references.
 - **Spam header provenance (#35):** an SMTP hostname under a different registered domain from the
   JMAP URL needs a way to identify it as the account's server. Supplemental SMTP checks without
   the expected trusted trace and end marker need independent server provenance.
 
 ## Archived and deferred
+
+- **Mail search review** (PR #64 round 4). PR64-25 tracks merging unqualified cross-account demo hits. PR64-26 tracks demo recipient, body and size predicates. PR64-27 tracks keeping the demo fixture's role inventory in sync with settings changes. PR64-28 tracks demo and live `is:anything` scope differences in unified views. PR64-29 tracks switching the inclusive Before date to the exclusive start of the next local day.
+- **Mail demo review** (PR #64 round 5). PR64-37 tracks re-evaluating an open No tags search and its action after a tag edit. PR64-38 tracks duplicate demo hits in expanded All mail confirmations. PR64-39 tracks showing unresolved tag errors in unified demo views.
 
 - **Team and organisation features.** Shared mailboxes, shared calendars and address books, file
   sharing, meeting invitations and RSVP, server change notices, contact groups and mailing lists,

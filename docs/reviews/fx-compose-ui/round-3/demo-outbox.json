@@ -1,0 +1,88 @@
+{
+  "PR69-12": {
+    "sent": [
+      "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Project B hold=5 at=0"
+    ],
+    "drafts": 0,
+    "content": [
+      {
+        "text": "Cover sheet B\n[Project B.png]",
+        "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Cover sheet B</p><div style=\"\"><img src=\"cid:image001@example.test\" alt=\"Project B.png\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>",
+        "inline": [
+          {
+            "cid": "image001@example.test",
+            "blobId": "demo-blob",
+            "name": "Project B.png",
+            "size": 1073
+          }
+        ]
+      }
+    ]
+  },
+  "PR69-13": {
+    "sent": [
+      "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Validated floor plan hold=5 at=0"
+    ],
+    "drafts": 0,
+    "content": [
+      {
+        "text": "Review both drawings.\n[Teal control.png]",
+        "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Review both drawings.</p><div style=\"\"><img src=\"cid:control@example.test\" alt=\"Teal control.png\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>",
+        "inline": [
+          {
+            "cid": "control@example.test",
+            "blobId": "demo-blob",
+            "name": "Teal control.png",
+            "size": 891
+          }
+        ]
+      }
+    ]
+  },
+  "PR69-14": {
+    "sent": [
+      "from=robin@example.com to=Ada <ada@example.com> cc= bcc=Sol Abernathy <sol@example.com> subject=Recipient hover hold=5 at=0"
+    ],
+    "drafts": 1,
+    "content": [
+      {
+        "text": "Please review.",
+        "html": null,
+        "inline": []
+      }
+    ]
+  },
+  "PR69-15": {
+    "sent": [
+      "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Three drawings hold=5 at=0"
+    ],
+    "drafts": 0,
+    "content": [
+      {
+        "text": "Review the plans.\n[Teal control.png]",
+        "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Review the plans.</p><div style=\"\"><img src=\"cid:control@example.test\" alt=\"Teal control.png\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>",
+        "inline": [
+          {
+            "cid": "control@example.test",
+            "blobId": "demo-blob",
+            "name": "Teal control.png",
+            "size": 891
+          }
+        ]
+      }
+    ]
+  },
+  "PR69-16": {
+    "sent": [
+      "from=robin@example.com to=Delia Marsh <delia@example.org> cc= bcc= subject=Re: Invitation: Design review, Thursday 10:00 hold=5 at=0"
+    ],
+    "drafts": 0,
+    "content": [
+      {
+        "text": "Keeping the original.\n\nOn Sat 12 Dec 2026, 16:14, Delia Marsh <delia@example.org> wrote:\n> Hi Robin,\n> Let us go through the new reader together on Thursday at 10:00 in the room on the third floor. Bring your notes.\n> Delia",
+        "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Keeping the original.</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On Sat 12 Dec 2026, 16:14, Delia Marsh &lt;delia@example.org&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Hi Robin,</p><p>Let us go through the new reader together on Thursday at 10:00 in the room on the third floor. Bring your notes.</p><p>Delia</p></blockquote></div><p style=\"margin:4px 0;\"><br></p></div>",
+        "inline": []
+      }
+    ]
+  }
+}

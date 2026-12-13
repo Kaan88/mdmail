@@ -15,7 +15,7 @@ enum Net { Confirm, Undo, Dirty }
 struct Row { command: &'static str, net: Net, file: &'static str, anchor: &'static str, must: &'static str }
 
 const TABLE: &[Row] = &[
-    Row { command: "Contacts: merge duplicates (one set or all)", net: Net::Confirm, file: "contacts_view.rs", anchor: "fn contacts_merge_ask", must: "Ask::MergeContacts" },
+    Row { command: "Contacts: merge duplicates (one set or all)", net: Net::Confirm, file: "contacts_view.rs", anchor: "fn contacts_show_merge", must: "Ask::MergeContacts" },
     Row { command: "Contacts: delete a contact", net: Net::Confirm, file: "contacts_view.rs", anchor: "Act::Delete(id) =>", must: "Ask::Contact" },
     Row { command: "Calendar: drag an event to a new time", net: Net::Undo, file: "calendar_view.rs", anchor: "fn cal_write(", must: "UndoOp::CalendarMove" },
     Row { command: "Tasks: tick off a repeating task", net: Net::Undo, file: "calendar_view.rs", anchor: "fn task_tick_undo(", must: "UndoOp::TaskReopen" },
@@ -63,7 +63,7 @@ fn the_merge_runs_only_after_its_question_is_answered_yes() {
         calls += read(file).matches(".contacts_merge(").count();
     }
     assert_eq!(calls, 1, "contacts_merge is reached from the confirm dialog only");
-    assert!(read("folder_menu.rs").contains("Ask::MergeContacts { sets } => self.contacts_merge(cx, sets)"));
+    assert!(read("folder_menu.rs").contains("Ask::MergeContacts { sets, skipped } => self.contacts_merge(cx, sets, skipped)"));
 }
 
 #[test]
@@ -85,12 +85,109 @@ fn a_drags_undo_belongs_to_its_account_and_says_undo() {
 #[test]
 fn the_merge_question_names_what_is_lost() {
     let sh = Shell::new(true);
-    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![vec![]; 3] });
+    let cards = [json!({"id":"a"}), json!({"id":"b"})];
+    let review = super::contacts_view::MergeReview::new(crate::contact_merge::Selection {
+        ids: vec!["a".into(), "b".into()], name_from: None
+    }, &cards, 0).unwrap();
+    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![review.clone(); 3], skipped: vec![] });
     assert_eq!(title, "Merge 3 sets of duplicate contacts?");
     assert!(text.contains("cannot be undone"));
     assert_eq!(yes, "Merge");
-    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] });
-    assert_eq!(one, "Merge these duplicate contacts?");
+    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![review], skipped: vec![] });
+    assert_eq!(one, "Merge these 2 contacts?");
+}
+
+#[test]
+fn pr68_2_confirmation_names_the_survivor_and_each_deletion() {
+    let sh = Shell::new(true);
+    crate::contacts::install(
+        vec![json!({"id":"work","name":"Work"}), json!({"id":"personal","name":"Personal"})],
+        vec![
+            json!({"id":"original","name":{"full":"Ada Fernwood"},"emails":{"e":{"address":"ada@home.example"},"own":{"address":"ada@work.example"}},"addressBookIds":{"work":true}}),
+            json!({"id":"extra","name":{"full":"Ada Fernwood"},"emails":{"e":{"address":"ada@home.example"}},"addressBookIds":{"personal":true}}),
+            json!({"id":"old","name":{"full":"Ada Fernwood"},"emails":{"e":{"address":"ada@old.example"}},"addressBookIds":{"work":true}}),
+        ],
+    );
+    let selection = crate::contact_merge::Selection { ids: vec!["original".into(), "extra".into(), "old".into()], name_from: None };
+    let cards: Vec<_> = selection.ids.iter().map(|id| crate::contacts::card(id).unwrap()).collect();
+    let keep = crate::contacts_x::review_merges(None, &[(&cards, None)], &[]).remove(0).unwrap();
+    let review = super::contacts_view::MergeReview::new(selection, &cards, keep).unwrap();
+    let (_, body, _) = sh.ask_words(&Ask::MergeContacts { sets: vec![review], skipped: vec![] });
+    assert!(body.contains("Keep: Ada Fernwood · ada@work.example · Work"), "{body}");
+    assert!(body.contains("Delete: Ada Fernwood · ada@home.example · Personal"), "{body}");
+    assert!(body.contains("Delete: Ada Fernwood · ada@old.example · Work"), "{body}");
+}
+
+#[test]
+fn pr68_r4_2_same_printed_name_exposes_the_distinct_component_roles() {
+    let mut cards = crate::vcard::parse(concat!(
+        "BEGIN:VCARD\nVERSION:4.0\nFN:Alex Morgan Jr.\nEMAIL:alex@example.test\nEND:VCARD\n",
+        "BEGIN:VCARD\nVERSION:4.0\nFN:Alex Morgan Jr.\nN:Morgan;Alex;;;Jr.\nEMAIL:alex@example.test\nEND:VCARD\n",
+    ));
+    cards[0]["id"] = json!("plain");
+    cards[1]["id"] = json!("structured");
+    let labels = crate::contacts_x::duplicate_labels(&cards);
+    assert!(labels[0].confirmation_line().contains("Surname: Morgan Jr."));
+    assert!(labels[1].confirmation_line().contains("Surname: Morgan · Suffix: Jr."));
+    assert!(!labels[0].preferred_name);
+    assert!(labels[1].preferred_name);
+    let selection = crate::contact_merge::Selection {
+        ids: vec!["plain".into(), "structured".into()], name_from: Some("structured".into()),
+    };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.lines().next().unwrap().contains("Suffix: Jr."));
+    let (updates, _) = crate::contacts_x::merge_plan(&cards, &[], Some("structured")).unwrap().unwrap();
+    assert_eq!(updates["plain"]["name"]["components"][2]["kind"], "generation");
+    let mut survivor = cards[0].clone();
+    survivor["name"] = updates["plain"]["name"].clone();
+    assert!(crate::vcard::generate(&[survivor]).contains("N:Morgan;Alex;;;Jr."));
+}
+
+#[test]
+fn pr68_r4_6_duplicate_labels_use_visible_differences_before_card_ids() {
+    let card = |id, nickname| json!({"id":id,"name":{"full":"Max Frost"},
+        "nicknames":{"n":{"name":nickname}}});
+    let cards = [card("one", "Maxie"), card("two", "Frosty")];
+    let selection = crate::contact_merge::Selection { ids: vec!["one".into(), "two".into()], name_from: None };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.contains("Nickname: Maxie"), "{}", review.summary);
+    assert!(review.summary.contains("Nickname: Frosty"), "{}", review.summary);
+    assert!(!review.summary.contains("Card "));
+    let mut cards = [card("one", "Maxie"), card("two", "Maxie")];
+    cards[0]["notes"] = json!({"n":{"note":"Coaches tennis"}});
+    let labels = crate::contacts_x::duplicate_labels(&cards);
+    assert!(labels[0].confirmation_line().contains("Coaches tennis"));
+    assert!(labels[1].confirmation_line().contains("No note"));
+    assert!(!labels.iter().any(|label| label.confirmation_line().contains("Card ")));
+}
+
+#[test]
+fn pr68_r3_4_confirmation_identifies_the_chosen_structured_name() {
+    let card = |id, suffix| json!({"id":id, "name":{"full":"Robin Lake","components":[
+        {"kind":"title","value":"Dr."},{"kind":"given","value":"Robin"},
+        {"kind":"surname","value":"Lake"},{"kind":"generation","value":suffix}
+    ]}});
+    let cards = [card("jr", "Jr."), card("sr", "Sr.")];
+    let selection = crate::contact_merge::Selection { ids: vec!["jr".into(), "sr".into()], name_from: Some("sr".into()) };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.contains("Name to keep: Robin Lake (Dr. Robin Lake Sr.)"), "{}", review.summary);
+    assert!(review.summary.contains("Keep: Robin Lake (Dr. Robin Lake Jr.)"), "{}", review.summary);
+}
+
+#[test]
+fn pr68_r3_2_same_book_phone_duplicates_have_distinct_labels() {
+    crate::contacts::install(vec![json!({"id":"w","name":"Work"})], vec![]);
+    let card = |id, phone| json!({"id":id,"name":{"full":"Lee Park"},
+        "addressBookIds":{"w":true},"phones":{"p":{"number":phone}}});
+    let cards = [card("a", "+1 555 0101"), card("b", "+1 555 0102")];
+    let selection = crate::contact_merge::Selection { ids: vec!["a".into(), "b".into()], name_from: None };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.contains("Keep: Lee Park · +1 555 0101 · Work"), "{}", review.summary);
+    assert!(review.summary.contains("Delete: Lee Park · +1 555 0102 · Work"), "{}", review.summary);
+    let identical = [card("a", "+1 555 0101"), card("b", "+1 555 0101")];
+    let labels = crate::contacts_x::duplicate_labels(&identical);
+    assert!(labels[0].confirmation_line().contains("Card a"));
+    assert!(labels[1].confirmation_line().contains("Card b"));
 }
 
 #[test]

@@ -13,7 +13,7 @@ use super::winmenu::WinMenu;
 use crate::ui::actions::Kind;
 use super::reading::Cmd;
 use crate::ui::reader_pane::{CardBody, Head};
-use crate::ui::thread_view::{Activated, Card, Conv};
+use crate::ui::thread_view::{Activated, Card, CardView, Conv};
 use crate::ui::webview::{self, MailWeb, Place, WebEvent};
 use mdshared_ui::anim::{fluent, Animator};
 use std::collections::HashMap;
@@ -246,7 +246,7 @@ impl Shell {
     /// The open message landed with its conversation (`thread`, two or more messages): its cards,
     /// the newest (with the open message and the unread ones) expanded, the rest collapsed and the
     /// long runs folded; the first layout goes to the newest (or first unread) card.
-    pub(super) fn conv_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str, thread: &[Value], quiet: bool) {
+    pub(super) fn conv_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str, thread: &[Value], quiet: bool, saved: Option<CardView>) {
         // what Trash and Spam hold of another conversation stays out until asked for
         if self.rx.cards.away_for.as_deref() != Some(id) { self.rx.cards.away_for = None; }
         let (shown, hidden) = self.conv_visible(id, thread);
@@ -258,6 +258,8 @@ impl Shell {
         // each card acts from its own mailbox (`mail::CONV`), so the thread's mailboxes are kept
         let (cards, main) = cards_of(id, thread);
         let mut conv = Conv::new(cards, &main);
+        let restoring = saved.is_some();
+        if let Some(saved) = saved { conv.restore_view(saved); }
         if quiet {
             for i in 0..conv.len() {
                 if i != conv.main && conv.cards[i].away { conv.open_quiet(i, false); }
@@ -287,7 +289,7 @@ impl Shell {
         self.rx.cards.unseen.clear();
         self.rx.cards.spare_after = None;
         // not seen (the window hidden): the cards other than the list's message wait collapsed
-        if !self.conv_seen(cx) {
+        if !restoring && !self.conv_seen(cx) {
             let main = self.reader.conv.as_ref().map(|c| c.main).unwrap_or(0);
             for i in self.reader.conv.as_ref().map(|c| c.opened()).unwrap_or_default().into_iter().filter(|&i| i != main) {
                 if let Some(c) = self.reader.conv.as_mut() { c.open_quiet(i, false); self.rx.cards.unseen.push(c.cards[i].id.clone()); }
@@ -767,7 +769,7 @@ impl Shell {
             self.reader.conv_hidden = self.conv_visible(open, thread).1;
             return;
         }
-        self.conv_open(cx, open, thread, quiet);
+        self.conv_open(cx, open, thread, quiet, None);
         // the open message's page now sits in a card: shown again on the card's fill
         if self.reader.html { self.show_page(); }
         let seen = self.conv_seen(cx);
@@ -1426,6 +1428,7 @@ impl Shell {
                 "id": k.id, "open": c.is_open(i), "folded": c.is_folded(i), "unread": k.unread, "draft": k.draft, "main": i == c.main,
                 "body": self.reader.cards.get(&k.id).map(|b| match &b.state { rp::Shown::Ready => if b.html { "page" } else { "text" }, rp::Shown::Loading => "loading", _ => "failed" }),
                 "screen": self.reader.card_screen(i).map(|(t, h)| [t, h]),
+                "details": self.reader.card_details_probe(&k.id),
                 "visible_unread": visible.contains(k.id.as_str()),
                 "page": self.reader.cards.get(&k.id).map(|b| json!({"h": b.page_h, "shown": b.page_shown})),
             })).collect::<Vec<_>>(),

@@ -29,6 +29,7 @@ pub(super) enum StatusAction {
     Restart,
     /// Offer a confirmation after a draft could not be saved at quit.
     QuitWithoutSaving,
+    ReviewQuitDraft(crate::parked::QuitDraft),
     /// Move the message of canceled scheduled send `submission` back to Drafts again (the cancel
     /// went through, the move did not).
     RetryDraftRestore(String),
@@ -46,6 +47,10 @@ pub(super) enum UndoOp {
     TaskReopen { id: String, rid: String },
     /// The tasks that were completed together from the Tasks list.
     TaskBatch(Vec<super::calendar_view::TaskRestore>),
+    /// Cancel the row completions waiting for the batching timer.
+    TaskPending,
+    /// Reverse a completion as soon as this write returns.
+    TaskSaving(u64),
     /// Folders reordered or moved in the tree: each folder's old `parentId` and `sortOrder`.
     FolderOrder(Vec<(String, serde_json::Value)>),
     /// Files moved: the `FileNode/set` of each (account, arguments) that puts it back.
@@ -75,6 +80,7 @@ impl StatusAction {
             StatusAction::Undo { .. } => "Undo",
             StatusAction::Restart => "Restart to update",
             StatusAction::QuitWithoutSaving => "Quit without saving…",
+            StatusAction::ReviewQuitDraft(_) => "Review quit options…",
             StatusAction::MoveToDrafts(_) => "Move to Drafts",
         }
     }

@@ -21,6 +21,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::textarea::{Area, AreaColors, Outcome as AreaOutcome, TabKey, TextArea};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const BAR_H: f32 = 44.0;
 const FOOT_H: f32 = 52.0;
@@ -40,7 +41,7 @@ pub const SECTIONS: [(&str, &str, &str); 5] = [
 
 /// Which text box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot { Prefix, Given, Surname, Org, Job, A(usize), B(usize), C(usize), D(usize), E(usize) }
+pub enum Slot { Prefix, Given, Surname, Org, Job, A(usize), B(usize), C(usize), D(usize), E(usize), Category }
 
 pub struct Inp {
     pub slot: Slot,
@@ -70,6 +71,10 @@ pub struct Editor {
     pub books: Vec<(String, String)>,
     /// The groups (id, name, in it now, in it after the save).
     pub groups: Vec<(String, String, bool, bool)>,
+    categories: BTreeSet<String>,
+    initial_categories: BTreeSet<String>,
+    category_names: BTreeMap<String, String>,
+    category_draft: String,
     pub error: Option<String>,
     pub scroll: f32,
     pub(super) bar: super::kit::scroll::Scroll,
@@ -99,11 +104,20 @@ impl Editor {
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let book = crate::contacts::default_book_in(&writable);
         let initial = (form.clone(), fields.clone(), book.clone());
+        let mut category_names: BTreeMap<_, _> = crate::contacts::category_catalog(
+            crate::contacts::cards().iter().filter(|card| crate::contacts::source(card) == account),
+        ).into_iter().map(|(key, (name, _))| (key, name)).collect();
+        let categories: BTreeSet<_> = card.into_iter().flat_map(crate::contacts::keywords).map(|name| {
+            let key = crate::contacts::category_key(&name);
+            category_names.entry(key.clone()).or_insert(name);
+            key
+        }).collect();
         let mut e = Editor {
             orig: card.cloned(), fields, notes: crate::ui::caret::style(TextArea::with_text(&form.notes)).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, initial, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
             book, books, groups, error: None, scroll: 0.0, bar: super::kit::scroll::Scroll::new("contact-editor-bar"), area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
+            initial_categories: categories.clone(), categories, category_names, category_draft: String::new(),
         };
         e.build_inputs();
         e.initials = super::initials_of(&e.name_for_tile);
@@ -116,6 +130,7 @@ impl Editor {
         self.sync();
         self.form != self.initial.0 || self.fields != self.initial.1 || self.book != self.initial.2
             || !matches!(self.photo, PhotoEdit::Unchanged) || !self.group_changes().is_empty()
+            || self.categories != self.initial_categories || !self.category_draft.trim().is_empty()
     }
 
     /// Fills a new contact's first email row and first name (the message body's "Add to
@@ -159,6 +174,7 @@ impl Editor {
                 _ => {}
             }
         }
+        v.push((Slot::Category, framed("New category name"), self.category_draft.clone()));
         self.inputs = v.into_iter().enumerate().map(|(n, (slot, mut f, text))| { f.field_mut().set_text(&text); Inp { slot, f, i: crate::ui::textin::input(crate::ui::textin::timer_name(&format!("mdmail.field.contact-edit.{n}"))), r: Rect::default() } }).collect();
     }
 
@@ -177,6 +193,7 @@ impl Editor {
                 Slot::C(i) => if let Some(f) = self.fields.get_mut(i) { f.c = t },
                 Slot::D(i) => if let Some(f) = self.fields.get_mut(i) { f.d = t },
                 Slot::E(i) => if let Some(f) = self.fields.get_mut(i) { f.e = t },
+                Slot::Category => self.category_draft = t,
             }
         }
         self.form.notes = self.notes.text().to_string();
@@ -212,6 +229,41 @@ impl Editor {
         if let Some(g) = self.groups.iter_mut().find(|g| g.0 == id) { g.3 = !g.3; }
     }
 
+    pub(super) fn toggle_category(&mut self, name: String) {
+        let key = crate::contacts::category_key(&name);
+        if self.category_names.contains_key(&key) && !self.categories.remove(&key) {
+            self.categories.insert(key);
+        }
+    }
+
+    pub(super) fn category_menu(&self) -> Vec<(String, MenuCmd, bool)> {
+        let mut menu: Vec<_> = self.category_names.iter().map(|(key, name)| {
+            (name.clone(), MenuCmd::Category(name.clone()), self.categories.contains(key))
+        }).collect();
+        menu.sort_by(|a, b| a.0.cmp(&b.0));
+        menu
+    }
+
+    pub(super) fn add_category(&mut self) -> bool {
+        let i = self.input_at(Slot::Category).expect("category field");
+        let input = &mut self.inputs[i].f;
+        let name = input.text().trim();
+        if name.eq_ignore_ascii_case(crate::contacts::FAVOURITE) {
+            input.set_error("Choose a different category name.");
+            self.kb = Kb::Input(i);
+            self.reveal();
+            return false;
+        }
+        if !name.is_empty() {
+            let key = crate::contacts::category_key(name);
+            self.category_names.entry(key.clone()).or_insert_with(|| name.to_owned());
+            self.categories.insert(key);
+            input.field_mut().clear();
+            self.category_draft.clear();
+        }
+        true
+    }
+
     pub fn set_photo(&mut self, mime: String, bytes: Vec<u8>) { self.photo = PhotoEdit::New(mime, bytes); self.has_photo = true; }
     pub fn remove_photo(&mut self) { self.photo = PhotoEdit::Removed; self.has_photo = false; }
 
@@ -232,11 +284,17 @@ impl Editor {
             }
         }
         if let Some(n) = bad { self.kb = Kb::Input(n); return Err("Fix the email address first.".into()); }
+        if !self.add_category() { return Err("Choose a different category name.".into()); }
         match contacts_x::build_card(self.orig.as_ref(), &self.form, &self.fields) {
             Ok(card) => {
                 let has_name = !card["name"].is_null() || !card["organizations"].is_null();
                 if !has_name && card["emails"].is_null() { let m = "Add a name, an organisation or an email address.".to_string(); self.error = Some(m.clone()); return Err(m); }
-                Ok((self.form.clone(), self.fields.clone()))
+                let mut form = self.form.clone();
+                form.category_changes = self.categories.difference(&self.initial_categories)
+                    .map(|key| (self.category_names[key].clone(), true))
+                    .chain(self.initial_categories.difference(&self.categories).map(|key| (self.category_names[key].clone(), false))).collect();
+                form.category_changes.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok((form, self.fields.clone()))
             }
             Err(e) => { self.error = Some(e.clone()); Err(e) }
         }
@@ -308,6 +366,10 @@ impl Editor {
         let step = |d: i64| -> Kb { let t = (at + d).rem_euclid(n as i64 + 1); if t as usize == n { Kb::Notes } else { Kb::Input(t as usize) } };
         match name {
             KeyName::Tab => { self.kb = step(if mods.shift { -1 } else { 1 }); self.reveal(); Some(true) }
+            KeyName::Enter if !mods.ctrl && self.input_at(Slot::Category).is_some_and(|i| self.kb == Kb::Input(i)) => {
+                self.add_category();
+                Some(true)
+            }
             KeyName::Enter if !mods.ctrl && matches!(self.kb, Kb::Input(_)) => { self.kb = step(1); self.reveal(); Some(true) }
             _ => None,
         }
@@ -331,8 +393,8 @@ impl Editor {
         super::kit::scroll::Extent::vertical(self.body(), self.content_h, self.scroll)
     }
 
-    pub fn wheel(&mut self, dy: f32) {
-        self.scroll = (self.scroll - dy).clamp(0.0, (self.content_h - self.body().h).max(0.0));
+    pub fn wheel(&mut self, by: f32) {
+        self.scroll = (self.scroll + by).clamp(0.0, (self.content_h - self.body().h).max(0.0));
     }
 
     // ---------------- drawing ----------------
@@ -450,6 +512,27 @@ impl Editor {
         let a = Area::new(self.notes_rect, Face::Ui, text, p.scale);
         self.notes.draw_highlighted(p, a, &colors, crate::ui::selection::highlight(&pal, false), on, crate::ui::caret::on(on, nr));
         y = nr.bottom() + 14.0;
+        p.text(Face::Ui, small, x, y + 7.0, "Categories", pal.muted, w);
+        let chosen = Rect::new(x, y + 16.0, w, FIELD_H);
+        let can_choose = !self.category_names.is_empty();
+        let label = if !can_choose { "No categories yet".to_string() }
+            else if self.categories.is_empty() { "Choose categories".to_string() }
+            else { self.categories.iter().map(|key| self.category_names[key].as_str()).collect::<Vec<_>>().join(", ") };
+        p.frame(chosen, tk::RADIUS, pal.field, if hot(Hit::EdCategories) { pal.accent } else { pal.line });
+        p.text(Face::Ui, text, chosen.x + 10.0, chosen.cy(), &label, if can_choose { pal.text } else { pal.muted }, (chosen.w - 34.0).max(0.0));
+        if can_choose {
+            p.icon(icons::DOWN, 12.0, chosen.right() - 14.0, chosen.cy(), pal.muted);
+            hits.push((Hit::EdCategories, chosen));
+        }
+        let add = Hit::EdAdd("category");
+        let add_w = button::width(p, "Add category", button::Kind::Secondary);
+        let add_r = Rect::new(chosen.right() - add_w, chosen.bottom() + GAP, add_w, FIELD_H);
+        if let Some(n) = self.input_at(Slot::Category) {
+            self.place(p, &pal, n, Rect::new(x, add_r.y, (w - add_w - GAP).max(1.0), FIELD_H), focused, hits);
+        }
+        super::kit::button(p, &pal, super::control_key(add), add_r, None, "Add category", super::kit::Role::Secondary, ix(add));
+        hits.push((add, add_r));
+        y = add_r.bottom() + 16.0;
         // the address book and the groups
         let mut bx = x;
         if self.is_new() && self.books.len() > 1 {

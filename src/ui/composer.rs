@@ -9,9 +9,8 @@
 //!
 //! U6b: To, Cc and Bcc are recipient chips with suggestions (`chips`, `recipients`: the committed
 //! list is a comma list, the field holds what is still typed), a find bar over the body (Ctrl+F)
-//! and a schedule arrow beside Send. The text area edits plain text. Inline images in
-//! reopened drafts use atomic image markers and a preview strip, with their MIME parts kept
-//! for the next save or send.
+//! and a schedule arrow beside Send. The rich editor displays supported inline images in the
+//! body. The plain text area represents stored images with atomic markers and a preview strip.
 
 use crate::ui::tokens as tk;
 use super::icons;
@@ -20,7 +19,7 @@ use crate::compose::{self, Fields};
 use crate::recipients::{Sources, Suggestion};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
-use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
+use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::textarea::{Area, AreaColors, DropReason, FindOptions, StepId, TabKey, TextArea, UndoEvent};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
@@ -34,6 +33,7 @@ pub(super) enum SpellAction { Replace(String), Add, Ignore }
 pub(super) enum BodyMenuAction {
     Spelling(std::ops::Range<usize>, String, SpellAction),
     Edit(mdshared_ui::textarea::MenuAction),
+    PastePlain,
     Writing(super::composer_writing::Entry),
     /// The formatting body's quoted original: remove it, or edit it in the text area.
     Quote(QuoteAction),
@@ -194,8 +194,11 @@ pub(crate) fn quotes_on_text_area() -> QuotesOnTextArea { QuotesOnTextArea(QUOTE
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
     #[cfg(test)]
     if QUOTES_ON_TEXT_AREA.with(|f| f.get()) && crate::rte::quote::island_start(doc).is_some() { return None; }
-    (enabled && !(compose::uses_reopened_editor() && compose::plain_text_only())
-        && (!compose::uses_reopened_editor() || has_draft_formatting(doc)) && RichBody::supported(doc))
+    // A recovered rich draft may still own a local upload even if the current
+    // preference for new drafts is plain text. Keep its Retry controls.
+    let local_upload = doc.blocks.iter().any(|block| matches!(&block.kind,
+        crate::rte::model::Kind::Image(image) if image.blob_id.is_none() && image.bytes.is_some()));
+    (enabled && (!compose::plain_text_only() || local_upload) && RichBody::supported(doc))
         .then(|| Box::new(RichBody::new(doc.clone())))
 }
 
@@ -233,6 +236,8 @@ pub enum Part {
     WarnDont,
     WarnBack,
     WarnSend,
+    WarnImagePrevious,
+    WarnImageNext,
     Send,
     Attach,
     /// Attach from Files (Bulwark file-picker-dialog): a file of the file storage, its blob reused.
@@ -246,6 +251,7 @@ pub enum Part {
     ChipX(Fld, u16),
     /// A row of the suggestion list.
     Sugg(u16),
+    SuggPopup,
     /// The arrow beside Send: the schedule menu.
     Schedule,
     /// The "•••" pill under the body: shows or hides the trimmed quoted original.
@@ -266,6 +272,8 @@ pub enum Part {
     SpellingNext,
     ImagePrev,
     ImageNext,
+    ImageRetry,
+    ImageRemoveFailed,
     /// The find bar: its field, previous, next, close.
     Find,
     FindPrev,
@@ -282,6 +290,25 @@ pub struct Sugg {
     pub query: String,
     /// Where the arrows moved the highlight.
     pub moved: Option<i32>,
+    first: usize,
+    wheel_y: f32,
+    visible: usize,
+    view: Rect,
+}
+
+impl Sugg {
+    fn reveal(&mut self, highlight: i32) {
+        if highlight < 0 || self.visible == 0 { return; }
+        let index = highlight as usize;
+        self.first = self.first.clamp((index + 1).saturating_sub(self.visible), index);
+        self.wheel_y = 0.0;
+    }
+
+    fn row_at(&self, x: f32, y: f32) -> Option<u16> {
+        let inner = self.view.inset(SUGG_PAD);
+        inner.contains(x, y).then(|| ((y - inner.y) / SUGG_ROW_H) as usize)
+            .filter(|row| *row < self.visible).map(|row| (self.first + row) as u16)
+    }
 }
 
 /// The message an inline reply is written under: the compact header over the composer
@@ -448,6 +475,8 @@ pub struct Composer {
     pub sending: Option<u64>,
     /// Its name in the draft recovery store (`crate::recovery`), once something was written there.
     pub recovery: String,
+    /// A draft that already existed or has held content stays a draft even when emptied.
+    keep_draft: bool,
     /// The part that had the keyboard in the last frame (leaving a recipient field commits it).
     pub last_focus: Option<Part>,
     /// The own domains, for the external-recipient mark.
@@ -457,6 +486,13 @@ pub struct Composer {
     pub discard_armed: Option<(std::time::Instant, u64)>,
     /// The attachment tray shows every card ("+N more" pressed).
     pub atts_open: bool,
+    att_first: usize,
+    att_visible: usize,
+    att_count: usize,
+    att_view: Rect,
+    att_focus: Option<Part>,
+    /// A recipient selected with the pointer shows its full mailbox.
+    pub chip_address: Option<(Fld, usize)>,
     /// How far the header rows are scrolled (a short window keeps the body's least height).
     pub head_scroll: f32,
     /// The header rows' viewport and how far they can scroll, from the last frame.
@@ -475,6 +511,9 @@ pub struct Composer {
     pub over_error: Option<String>,
     /// The send warnings dialog, while open.
     pub warn: Option<SendWarn>,
+    send_attempt: Option<SendAttempt>,
+    image_review: ImageReviewPage,
+    missing_review: MissingReview,
     pub(super) dialog: Option<super::composer_dialog::Dialog>,
     pub(super) link_dialog: Option<LinkDialog>,
     /// High contrast in the last frame (for what `draw_menus` draws).
@@ -603,10 +642,17 @@ impl Composer {
             find: None,
             sending: None,
             recovery: String::new(),
+            keep_draft: compose::reopened(),
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
             atts_open: false,
+            att_first: 0,
+            att_visible: 0,
+            att_count: 0,
+            att_view: Rect::default(),
+            att_focus: None,
+            chip_address: None,
             head_scroll: 0.0,
             head_view: Rect::default(),
             head_max: 0.0,
@@ -617,6 +663,9 @@ impl Composer {
             sub_address_edit: false,
             over_error: None,
             warn: None,
+            send_attempt: None,
+            image_review: ImageReviewPage::default(),
+            missing_review: MissingReview::default(),
             dialog: None,
             link_dialog: None,
             high_contrast: false,
@@ -654,17 +703,22 @@ impl Composer {
 
     /// Sets a field's whole content (recipients become chips).
     pub fn set_text(&mut self, f: Fld, t: &str) {
+        if self.text(f) != t { self.retain_draft(); }
         if f == Fld::Subject { return self.fields[f as usize].0.field_mut().set_text(t); }
         if !self.input(f).is_empty() { self.commit_template_recipients(); }
         self.set_recipient_chips(f, crate::chips::commit("", t));
         self.fields[f as usize].0.field_mut().set_text("");
         self.sugg = None;
         self.armed = None;
+        self.chip_address = None;
     }
 
     pub(super) fn set_recipient_chips(&mut self, field: Fld, chips: String) {
         let index = field as usize;
-        if self.recip[index] != chips { self.commit_template_recipients(); }
+        if self.recip[index] != chips {
+            self.commit_template_recipients();
+            self.retain_draft();
+        }
         let chips = if self.template_edits.is_empty() { chips }
             else { crate::recipients::format_list(&unique_template_chips(&chips)) };
         self.recip[index] = chips;
@@ -697,9 +751,11 @@ impl Composer {
     /// What was typed in recipient field `f` changed: a separator or a pasted list makes chips,
     /// anything else asks for suggestions.
     pub fn recip_edited(&mut self, f: Fld, src: Option<&Sources>) {
+        self.retain_draft();
         if f == Fld::Subject { return; }
         self.commit_template_recipients();
         self.armed = None;
+        self.chip_address = None;
         let i = f as usize;
         let input = self.input(f).to_string();
         if crate::chips::is_pasted_list(&input) {
@@ -717,7 +773,10 @@ impl Composer {
             return;
         }
         let list = src.map(|s| crate::chips::suggestions(s, &self.recip[i], &input)).unwrap_or_default();
-        self.sugg = (!list.is_empty()).then(|| Sugg { fld: f, list, query: input.trim().to_string(), moved: None });
+        self.sugg = (!list.is_empty()).then(|| Sugg {
+            fld: f, list, query: input.trim().to_string(), moved: None,
+            first: 0, wheel_y: 0.0, visible: 0, view: Rect::default(),
+        });
     }
 
     /// The highlighted suggestion (-1: none).
@@ -733,6 +792,45 @@ impl Composer {
         let n = s.list.len() as i32;
         if n == 0 { return; }
         s.moved = Some(if down { (h + 1).rem_euclid(n) } else if h <= 0 { n - 1 } else { h - 1 });
+        s.reveal(s.moved.unwrap());
+    }
+
+    pub fn over_suggestions(&self, x: f32, y: f32) -> bool {
+        self.sugg.as_ref().is_some_and(|s| s.visible > 0 && s.view.contains(x, y))
+    }
+
+    pub fn visible_suggestion_pick(&self) -> Option<usize> {
+        let s = self.sugg.as_ref()?;
+        let i = usize::try_from(self.highlight()).ok()?;
+        (s.first..s.first + s.visible).contains(&i).then_some(i)
+    }
+
+    pub(super) fn attachment_focus_after_scroll(&self, focused: Part) -> Part {
+        if let Part::AttRemove(i) = focused {
+            if self.atts_open && !(self.att_first..self.att_first + self.att_visible).contains(&(i as usize)) {
+                return Part::AttMore;
+            }
+        }
+        focused
+    }
+
+    /// Scroll the topmost list under the pointer without changing the keyboard pick.
+    pub fn scroll_list(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if self.over_suggestions(x, y) {
+            let s = self.sugg.as_mut().unwrap();
+            s.wheel_y -= dy;
+            let rows = (s.wheel_y / SUGG_ROW_H) as isize;
+            s.wheel_y -= rows as f32 * SUGG_ROW_H;
+            let max = s.list.len() - s.visible;
+            s.first = s.first.saturating_add_signed(rows).min(max);
+            if (s.first == 0 && s.wheel_y < 0.0) || (s.first == max && s.wheel_y > 0.0) { s.wheel_y = 0.0; }
+            return true;
+        }
+        if self.atts_open && self.att_view.w > 0.0 && self.att_view.contains(x, y) {
+            self.att_first = scroll_rows(self.att_first, self.att_count, self.att_visible, dy, ATT_ROW_H);
+            return true;
+        }
+        false
     }
 
     /// Suggestion `i` taken into its field.
@@ -762,6 +860,7 @@ impl Composer {
     pub fn remove_chip(&mut self, f: Fld, i: usize) {
         self.set_recipient_chips(f, crate::chips::remove(&self.recip[f as usize], i));
         self.armed = None;
+        self.chip_address = None;
     }
 
     /// Double click on a chip: a group opens into its members, a person goes back to be edited.
@@ -772,6 +871,7 @@ impl Composer {
             if let Some(t) = typed { self.fields[f as usize].0.field_mut().set_text(&t); }
         }
         self.armed = None;
+        self.chip_address = None;
     }
 
     /// The keyboard left recipient field `f`: an address typed there becomes a chip (partial
@@ -786,6 +886,7 @@ impl Composer {
         }
         if self.sugg.as_ref().is_some_and(|s| s.fld == f) { self.sugg = None; }
         if self.armed.is_some_and(|a| a.0 == f) { self.armed = None; }
+        if self.chip_address.is_some_and(|a| a.0 == f) { self.chip_address = None; }
     }
 
     // ---------------- find in the body ----------------
@@ -886,6 +987,9 @@ impl Composer {
             *chips = crate::recipients::format_list(&unique_template_chips(chips));
         }
         let after = self.template_state();
+        if before.doc != after.doc || before.subject != after.subject || before.recip != after.recip {
+            self.retain_draft();
+        }
         let history = after.history.filter(|step| Some(*step) != before.history);
         self.prune_rich_template_history();
         self.template_edits.retain(|edit| !edit.undone);
@@ -1001,7 +1105,8 @@ impl Composer {
         if let Some(rich_body) = &self.rich_body {
             let shown = crate::rte::template_doc(&rich_body.editor.doc, crate::rte::model::Pos::new(0, 0), crate::rte::model::Pos::new(0, 0), blocks.clone());
             if shown.as_ref().is_some_and(RichBody::supported) {
-                self.format_edit(|e| e.insert_template_blocks(blocks));
+                let has_images = blocks.iter().any(|b| matches!(b.kind, crate::rte::model::Kind::Image(_)));
+                if self.format_edit(|e| e.insert_template_blocks(blocks)) && has_images { self.sync_body(); }
                 return content;
             }
             // blocks the opt-in editor cannot show (tables, images, rules, code) go out all the
@@ -1034,6 +1139,7 @@ impl Composer {
             self.body_dirty |= self.insert_body_text(&text);
             return;
         };
+        self.retain_draft();
         self.template_html = true;
         let simple = blocks.iter().all(|b| matches!(b.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote));
         if simple && self.commit_doc_edit(before, doc.clone(), &body, sel.clone()) { return; }
@@ -1049,7 +1155,11 @@ impl Composer {
     /// At an image boundary, printable input starts its own paragraph. The text area's
     /// grapheme navigation and undo handle the image token itself as one character.
     pub fn insert_body_text(&mut self, text: &str) -> bool {
-        if self.rich_body.is_some() { return self.replace_preview(self.body.selection(), text); }
+        if self.rich_body.is_some() {
+            let changed = self.replace_preview(self.body.selection(), text);
+            if changed { self.retain_draft(); }
+            return changed;
+        }
         if self.reject_partial_link_edit(self.body.selection()) { return false; }
         let edit = if self.body.has_selection() { None } else {
             let at = self.body.caret().0;
@@ -1061,7 +1171,9 @@ impl Composer {
                 } else { None }
             })
         };
-        self.edit_body(|body| body.insert(edit.as_deref().unwrap_or(text)))
+        let changed = self.edit_body(|body| body.insert(edit.as_deref().unwrap_or(text)));
+        if changed { self.retain_draft(); }
+        changed
     }
 
     fn edit_body(&mut self, edit: impl FnOnce(&mut TextArea) -> bool) -> bool {
@@ -1165,7 +1277,12 @@ impl Composer {
             quote = quote.item(Item::new(command(BodyMenuAction::Quote(QuoteAction::Remove)), "Re&move quoted text"))
                 .item(Item::new(command(BodyMenuAction::Quote(QuoteAction::EditAsText)), "Edit &quoted text as plain text"));
         }
-        let mut menu = ContextMenu::new(vec![spelling], vec![quote, writing]);
+        let (paste_rich, paste_plain) = self.rich_body.as_ref().map_or((false, false), |_| super::composer_rich::clipboard_paste_availability());
+        let clipboard = if self.rich_body.is_some() {
+            ContextSection::new().item(Item::new(command(BodyMenuAction::PastePlain), "Paste as plain text")
+                .hint("Ctrl+Shift+V").enabled(paste_plain))
+        } else { ContextSection::new() };
+        let mut menu = ContextMenu::new(vec![spelling], vec![clipboard, quote, writing]);
         if let Some(rich) = &self.rich_body {
             let selected = !rich.selection().is_empty();
             for (action, enabled) in [
@@ -1173,7 +1290,7 @@ impl Composer {
                 (MenuAction::Redo, Some(rich.editor.can_redo())),
                 (MenuAction::Cut, Some(selected)),
                 (MenuAction::Copy, Some(selected)),
-                (MenuAction::Paste, None),
+                (MenuAction::Paste, Some(if compose::plain_text_only() { paste_plain } else { paste_rich })),
                 (MenuAction::SelectAll, Some(!rich.text().is_empty())),
             ] {
                 menu = menu.report_edit(action, command(BodyMenuAction::Edit(action)), enabled);
@@ -1303,6 +1420,122 @@ impl Composer {
         self.edit_body(|body| body.apply_menu(action))
     }
 
+    pub(super) fn paste_as_plain_text(&mut self) -> bool {
+        let Some(body) = self.rich_body.as_mut() else { return false; };
+        let outcome = body.paste_clipboard(true);
+        self.sync_rich_preview();
+        self.show_rich_body_note();
+        outcome == mdshared_ui::textarea::Outcome::Edited
+    }
+
+    pub(super) fn take_pasted_image(&mut self) -> bool {
+        self.rich_body.as_mut().is_some_and(|body| body.take_pasted_image())
+    }
+
+    pub(super) fn pending_clipboard_image(&self, cid: Option<&str>) -> bool {
+        self.rich_body.as_ref().is_some_and(|body| body.has_image(cid, true))
+    }
+
+    pub(super) fn upload_inline_image(&self, cid: &str) -> bool {
+        self.rich_body.as_ref().is_none_or(|body| !body.has_image(Some(cid), false) || body.has_image(Some(cid), true))
+    }
+
+    pub(super) fn clipboard_image_result(&mut self, cid: &str, result: &Result<String, String>) -> Option<crate::rte::model::Doc> {
+        let body = self.rich_body.as_mut()?;
+        let present = body.has_image(Some(cid), false);
+        match result {
+            Ok(blob) => body.note_image_blob(cid, blob),
+            Err(error) => body.note_image_failure(cid, error.clone()),
+        }
+        let doc = present.then(|| body.full_doc());
+        self.sync_rich_preview();
+        doc
+    }
+
+    pub(super) fn unresolved_clipboard_images(&self) -> bool {
+        self.rich_body.as_ref().is_some_and(|body| body.unresolved_images().next().is_some())
+    }
+
+    fn failed_clipboard_images(&self) -> usize {
+        self.rich_body.as_ref().map_or(0, |body| body.failed_image_review().count())
+    }
+
+    pub(super) fn clipboard_image_warning(&self, at: Option<i64>) -> Option<SendWarn> {
+        let count = self.failed_clipboard_images();
+        if count == 0 { return None; }
+        Some(SendWarn {
+            kind: WarnKind::InlineImages, title: format!("{count} inline {} could not be uploaded.", if count == 1 { "image" } else { "images" }),
+            ..SendWarn::missing("", at)
+        })
+    }
+
+    fn show_send_warning(&mut self, warn: SendWarn) {
+        self.image_review = ImageReviewPage::default();
+        self.missing_review = MissingReview::default();
+        self.warn = Some(warn);
+    }
+
+    pub(super) fn resolve_failed_clipboard_images(&mut self, remove: bool) {
+        if let Some(body) = &mut self.rich_body { body.resolve_failed_images(remove); }
+        self.body_dirty = true;
+        self.sync_rich_preview();
+    }
+
+    pub(super) fn send_body_without_failed_images(&self) -> Option<crate::rte::model::Doc> {
+        self.rich_body.as_ref()?.send_body_without_failed_images()
+    }
+
+    pub(super) fn undo_send_body(&self) -> UndoSendBody {
+        UndoSendBody {
+            doc: crate::rte::doc(),
+            failures: self.failed_images().map(|(cid, error)| (cid.into(), error.into())).collect(),
+            template_html: self.template_html,
+        }
+    }
+
+    fn failed_images(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.rich_body.iter().flat_map(|body| body.unresolved_images()).filter_map(|(img, error)| {
+            Some((img.cid.as_deref()?, error?))
+        })
+    }
+
+    pub(super) fn check_send(&mut self, prefs: &crate::settings::Settings, at: Option<i64>) -> compose::SendCheck {
+        if self.pending_clipboard_image(None) {
+            return compose::SendCheck::Stop("Wait for the images to finish uploading.".into());
+        }
+        let mut form = self.form();
+        let body = self.send_body_without_failed_images();
+        if let Some(doc) = &body {
+            let inline = doc.blocks.iter().any(|block| matches!(block.kind, crate::rte::model::Kind::Image(_)))
+                || compose::draft_has_retained_inline(doc);
+            form.plain = !inline && (compose::plain_text_only()
+                || (!self.has_quote() && !has_body_formatting(doc) && !self.template_html
+                    && !compose::keeps_saved_html()));
+        }
+        let check = compose::check_send_with_body(&mut form, prefs, at, body.as_ref());
+        self.show_form(&form);
+        check
+    }
+
+    pub(super) fn keep_local_images(&self, entry: &mut crate::recovery::Entry) {
+        if let Some(body) = &self.rich_body { entry.keep_local_images(body.unresolved_images()); }
+    }
+
+    pub(super) fn restore_local_image_failures(&mut self, entry: &crate::recovery::Entry) {
+        self.restore_image_failures(entry.local_image_failures());
+    }
+
+    pub(super) fn restore_image_failures<'a>(&mut self, failures: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        if let Some(body) = &mut self.rich_body {
+            for (cid, error) in failures { body.note_image_failure(cid, error.to_string()); }
+        }
+    }
+
+    pub(super) fn restore_undo_send_body_state(&mut self, body: &UndoSendBody) {
+        self.restore_image_failures(body.failures.iter().map(|(cid, error)| (cid.as_str(), error.as_str())));
+        self.template_html = body.template_html;
+    }
+
     pub(super) fn body_composing(&self) -> bool {
         self.rich_body.as_ref().map_or_else(|| self.body.preedit().is_some(), |rich| rich.composing())
     }
@@ -1349,6 +1582,7 @@ impl Composer {
         if !rich.apply_format(edit) { return false; }
         self.sync_rich_preview();
         self.body_dirty = true;
+        self.retain_draft();
         self.discard_armed = None;
         self.note.clear();
         true
@@ -1373,6 +1607,7 @@ impl Composer {
 
     fn install_rich_body(&mut self, next: Option<Box<RichBody>>) {
         if let Some(mut old) = std::mem::replace(&mut self.rich_body, next) {
+            if let Some(body) = &mut self.rich_body { body.inherit_image_state(&mut old); }
             old.discard_ime();
             self.body_ime_cancel_pending |= old.take_ime_cancel();
         }
@@ -1380,9 +1615,13 @@ impl Composer {
     }
 
     fn show_rich_body_note(&mut self) {
-        if self.rich_body.as_mut().is_some_and(|rich| rich.take_oversized_paste()) {
+        let Some(rich) = self.rich_body.as_mut() else { return; };
+        if rich.take_oversized_paste() {
             let mib = mdshared_ui::textarea::MAX_PASTE_BYTES >> 20;
             self.note = format!("The clipboard text exceeds {mib} MiB. Paste a smaller selection.");
+            self.note_error = true;
+        } else if rich.take_clipboard_image_unavailable() {
+            self.note = "The inline image must finish loading before it can be copied or cut.".into();
             self.note_error = true;
         }
     }
@@ -1472,6 +1711,7 @@ impl Composer {
     }
 
     pub(super) fn set_body_text(&mut self, text: &str) {
+        if self.body.text() != text { self.retain_draft(); }
         if self.rich_body.is_some() {
             let doc = crate::rte::model::Doc::from_text(&crate::rte::quote::clean(text));
             self.install_rich_body(Some(Box::new(RichBody::new(doc))));
@@ -1509,7 +1749,8 @@ impl Composer {
     /// except a reply or forward with its original, which goes out as text and HTML (the original
     /// as it was, as a blockquote) unless "Plain text only" is on.
     pub fn form(&self) -> Fields {
-        let inline_images = self.visible_images().next().is_some();
+        let inline_images = self.visible_images().next().is_some()
+            || self.rich_body.as_ref().is_some_and(|body| body.has_image(None, false));
         let required = compose::rich_editor_enabled() && crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
         let keep_recovered_html = self.recovered_html && (!compose::rich_editor_enabled() || required);
         let plain = if compose::plain_text_only() && !keep_recovered_html {
@@ -1554,7 +1795,9 @@ impl Composer {
     /// The form with what is typed in the recipient fields counted (what a draft keeps).
     pub fn saved_form(&self) -> Fields {
         let mut f = self.form();
-        if compose::rich_editor_enabled() && (self.recovered_html || self.authored_formatting()) { f.plain = false; }
+        if compose::rich_editor_enabled() && (self.recovered_html || self.authored_formatting() || self.unresolved_clipboard_images()) {
+            f.plain = false;
+        }
         for (field, typed) in [&mut f.to, &mut f.cc, &mut f.bcc].into_iter().zip(f.typed.iter_mut()) {
             *field = crate::chips::commit(field, typed);
             typed.clear();
@@ -2014,6 +2257,7 @@ impl Composer {
     pub(super) fn replace_body_range(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
         let edit = self.body_replacement(range.clone());
         if !self.replace_preview(range, text) { return false; }
+        self.retain_draft();
         self.track_replacement(edit, text);
         self.body_dirty = true;
         true
@@ -2059,10 +2303,16 @@ impl Composer {
             // own block. Ending on the signature's first position would merge its runs.
             selection.end = before_signature.trim_end_matches('\n').len().max(selection.start);
         }
-        let protected = selected && (selection.end > signature_at || self.images.iter().any(|image| {
-            body.match_indices(&image.marker).any(|(i, s)| selection.start < i + s.len() && selection.end > i)
-        }));
-        let has_images = self.images.iter().any(|image| before_signature.contains(&image.marker));
+        let protected = selected && (selection.end > signature_at || self.rich_body.as_ref().map_or_else(
+            || self.images.iter().any(|image| {
+                body.match_indices(&image.marker).any(|(i, s)| selection.start < i + s.len() && selection.end > i)
+            }),
+            |rich| rich.intersects_image(&selection),
+        ));
+        let has_images = self.rich_body.as_ref().map_or_else(
+            || self.images.iter().any(|image| before_signature.contains(&image.marker)),
+            |rich| rich.intersects_image(&(0..signature_at)),
+        );
         let blocked = if !selected && require_selection { Some("Select the text to rewrite — mdmail can't tell where your signature starts") }
             else if protected { Some("Select text outside the quote, signature or inline image.") }
             else if !selected && has_images { Some("This draft contains inline images. Select a passage to edit while keeping the images in place.") }
@@ -2103,7 +2353,8 @@ impl Composer {
     pub(crate) fn apply_writing(&mut self, target: &super::composer_writing::Target, text: &str) -> bool {
         use crate::rte::quote::clean;
         if target.blocked.is_some() || self.body.text() != target.original || text.trim().is_empty() { return false; }
-        if self.rich_body.is_some() {
+        if let Some(rich) = &self.rich_body {
+            if rich.intersects_image(&target.range) { return false; }
             let text = clean(text);
             if text.trim().is_empty() { return false; }
             if self.body.text().get(target.range.clone()) == Some(text.as_str()) { return true; }
@@ -2146,6 +2397,7 @@ impl Composer {
         let changed = self.body.replace_range(range, preview);
         let step = self.take_body_undo_events();
         if !changed { return false; }
+        self.retain_draft();
         if let Some(id) = step {
             if let Some(bytes) = old_bytes { self.writing_edits.push((old_id, before, self.quote.clone(), bytes)); }
             self.writing_edits.push((Some(id), doc.clone(), quote.clone(), new_bytes));
@@ -2203,6 +2455,7 @@ impl Composer {
 
     pub fn inline_previews(&self) -> Vec<(String, String, String)> {
         if compose::plain_text_only() { return Vec::new(); }
+        if let Some(body) = &self.rich_body { return body.inline_previews(); }
         self.images.iter().filter_map(|image| {
             if image.thumbnail.is_some() { return None; }
             let crate::rte::model::Kind::Image(data) = &image.block.kind else { return None };
@@ -2216,6 +2469,10 @@ impl Composer {
                 image.thumbnail = Some(bitmap.clone());
             }
         }
+    }
+
+    pub fn set_inline_preview_bytes(&mut self, cid: &str, bytes: Vec<u8>) {
+        if let Some(body) = &mut self.rich_body { body.set_inline_bytes(cid, bytes); }
     }
 
     pub fn step_inline_image(&mut self, forward: bool) {
@@ -2359,6 +2616,11 @@ impl Composer {
     /// The formatting body's quote menu rows: "Remove quoted text" (one undo step) and "Edit
     /// quoted text", which moves the draft to the text area, where the quote's lines are text.
     pub(super) fn quote_action(&mut self, action: QuoteAction) -> bool {
+        if action == QuoteAction::EditAsText && self.unresolved_clipboard_images() {
+            self.note = "Retry or remove unuploaded inline images before switching to plain-text editing.".into();
+            self.note_error = true;
+            return false;
+        }
         let Some(rich) = self.rich_body.as_mut() else { return false; };
         match action {
             QuoteAction::Remove => {
@@ -2376,6 +2638,7 @@ impl Composer {
             }
         }
         self.body_dirty = true;
+        self.retain_draft();
         self.note.clear();
         true
     }
@@ -2398,7 +2661,7 @@ impl Composer {
             // one undo step over the changed part: what the user typed before stays undoable
             let (p, oe, ne) = crate::rte::quote::edit_region(&text, &new);
             self.replace_preview(p..oe, &new[p..ne]);
-            if self.body.text() != new { self.set_body_text(&new); }
+            if self.body.text() != new { self.set_textarea_body(&new); }
         }
         self.body.set_caret(caret);
         self.track_quote();
@@ -2501,9 +2764,13 @@ impl Composer {
         }
         if self.quote_pill() { v.push(Part::Quote); }
         if self.proofreading { v.extend([Part::SpellingPrev, Part::SpellingNext]); }
-        v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext)).map(|(p, _)| *p));
-        // the attachments drawn (a hidden card is reached through "+N more")
-        v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
+        v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext | Part::ImageRetry | Part::ImageRemoveFailed)).map(|(p, _)| *p));
+        if self.atts_open {
+            v.extend((0..self.att_count as u16).map(Part::AttRemove));
+            v.push(Part::AttMore);
+        } else {
+            v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
+        }
         v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority, Part::Options]);
         if self.offers_file_in() { v.push(Part::FileIn); }
         v.extend([Part::Proofread, Part::Discard]);
@@ -2513,8 +2780,13 @@ impl Composer {
     pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
         // the send warnings dialog is modal: only its own parts answer
         let modal = self.warn.is_some();
+        if !modal && self.over_suggestions(x, y) {
+            let s = self.sugg.as_ref().unwrap();
+            return Some(s.row_at(x, y).map_or(Part::SuggPopup, Part::Sugg));
+        }
         self.parts.iter().rev()
-            .filter(|(p, _)| !modal || matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend))
+            .filter(|(p, _)| !modal || warning_part(*p))
+            .filter(|(p, _)| !matches!(p, Part::Sugg(_)))
             .find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
     }
 
@@ -2524,7 +2796,7 @@ impl Composer {
     pub fn rect(&self, part: Part) -> Option<Rect> {
         if part == Part::Body { return Some(self.body_rect); }
         // the dialog's parts are pushed last (`draw_menus`): they come before the form's
-        if matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend) {
+        if warning_part(part) {
             return self.parts.iter().rev().find(|(p, _)| *p == part).map(|(_, r)| *r);
         }
         self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r)
@@ -2551,7 +2823,7 @@ impl Composer {
     /// The bin pressed: true when it should discard now (blank, or the second press in time);
     /// otherwise it waits for the second press and the note says so.
     pub fn arm_discard(&mut self, now: std::time::Instant) -> bool {
-        if self.is_blank() { self.disarm(); return true; }
+        if !self.should_keep_draft(compose::snapshot().draft_id().is_some(), false) { self.disarm(); return true; }
         let key = self.draft_hash();
         if let Some((t, k)) = self.discard_armed {
             let since = now.saturating_duration_since(t);
@@ -2617,13 +2889,17 @@ impl Composer {
     pub fn commit_override(&mut self) -> bool {
         let Some(ov) = &self.over else { return false };
         if self.sub_address_edit {
+            let previous = compose::sub_tag();
             let tag = ov[1].0.text().trim();
             if tag.is_empty() { crate::subaddr::clear_tag(); }
-            else if let Err(err) = crate::subaddr::use_tag(tag, self.input(Fld::To)) {
+            else if let Err(err) = crate::subaddr::use_tag(tag, &self.text(Fld::To)) {
                 self.over_error = Some(err);
                 return false;
             }
-            self.commit_template_recipients();
+            if tag != previous {
+                self.commit_template_recipients();
+                self.retain_draft();
+            }
             self.cancel_override();
             return true;
         }
@@ -2639,8 +2915,12 @@ impl Composer {
         // the address as parsed ("Robin <r@x>" gives r@x); its name when Name is empty
         let entry = &list[0];
         let name = if typed_name.is_empty() { entry.name.trim().to_string() } else { typed_name };
-        self.commit_template_recipients();
-        self.from_override = Some((name, entry.email.trim().to_string()));
+        let from = (name, entry.email.trim().to_string());
+        if self.from_override.as_ref() != Some(&from) {
+            self.commit_template_recipients();
+            self.retain_draft();
+        }
+        self.from_override = Some(from);
         self.from_chosen = true;
         self.over = None;
         self.over_error = None;
@@ -2671,6 +2951,7 @@ impl Composer {
     }
 
     pub fn cycle_priority(&mut self) {
+        self.retain_draft();
         self.priority = match self.priority { 0 => 1, 1 => -1, _ => 0 };
         self.note.clear();
     }
@@ -2820,16 +3101,24 @@ impl Composer {
         true
     }
 
-    /// Whether anything is typed (closing an untouched composer keeps nothing).
+    #[cfg(test)]
     pub fn is_blank(&self) -> bool {
         Fld::ALL.iter().all(|f| self.text(*f).trim().is_empty()) && self.body.text().trim().is_empty()
             && compose::attachment_rows().is_empty()
+    }
+
+    pub(super) fn retain_draft(&mut self) { self.keep_draft = true; }
+
+    /// User edits are latched, including edits that put a field back to its initial value.
+    /// System-populated recipients, signatures and quoted text never count as edits.
+    pub(super) fn should_keep_draft(&self, has_saved_draft: bool, uploading: bool) -> bool {
+        self.keep_draft || has_saved_draft || !self.recovery.is_empty() || uploading || self.unresolved_clipboard_images()
     }
 }
 
 /// What a send warning is about: the setting its "Don't warn me" check turns off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WarnKind { Subject, Placeholder, Attachment, Confirm, Missing, Combined }
+pub enum WarnKind { Subject, Placeholder, Attachment, Confirm, Missing, InlineImages }
 
 impl WarnKind {
     pub fn key(self) -> &'static str {
@@ -2839,7 +3128,7 @@ impl WarnKind {
             WarnKind::Attachment => "attachmentReminderEnabled",
             WarnKind::Confirm => "sendConfirmation",
             // asked each time: no setting turns it off
-            WarnKind::Missing | WarnKind::Combined => "",
+            WarnKind::Missing | WarnKind::InlineImages => "",
         }
     }
     pub fn check_label(self) -> &'static str {
@@ -2848,13 +3137,12 @@ impl WarnKind {
             WarnKind::Placeholder => "Don't warn me about placeholders again",
             WarnKind::Attachment => "Don't warn me about attachments again",
             WarnKind::Confirm => "Don't ask before sending again",
-            WarnKind::Missing | WarnKind::Combined => "",
+            WarnKind::Missing | WarnKind::InlineImages => "",
         }
     }
 }
 
-/// The send warnings dialog (mockup compose-send-warnings): the warning `compose::check_send`
-/// stopped on, with "Back to editing" and "Send anyway".
+/// One warning in the send attempt. Each dialog approves only the warning it displays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SendWarn {
     pub kind: WarnKind,
@@ -2879,6 +3167,36 @@ pub struct SendWarn {
     pub(super) needs_scroll: bool,
 }
 
+struct SendAttempt {
+    key: u64,
+    send: ReviewedSend,
+    warnings: std::collections::VecDeque<SendWarn>,
+}
+
+pub(super) struct ReviewedSend {
+    pub outgoing: crate::jmap::Outgoing,
+    pub delay: u64,
+    pub disable_warnings: Vec<&'static str>,
+}
+
+pub(super) struct UndoSendBody {
+    pub doc: crate::rte::model::Doc,
+    failures: Vec<(String, String)>,
+    template_html: bool,
+}
+
+impl UndoSendBody {
+    pub(super) fn has_failed_images(&self) -> bool { !self.failures.is_empty() }
+
+    pub(super) fn keep_local_images(&self, entry: &mut crate::recovery::Entry) {
+        entry.keep_local_images(self.doc.blocks.iter().filter_map(|block| {
+            let crate::rte::model::Kind::Image(image) = &block.kind else { return None };
+            let (_, error) = self.failures.iter().find(|(cid, _)| image.cid.as_ref() == Some(cid))?;
+            Some((image, Some(error.as_str())))
+        }));
+    }
+}
+
 /// What the window does with an event while the send warnings dialog is up (`Composer::warn_event`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarnDo {
@@ -2891,7 +3209,149 @@ pub enum WarnDo {
     Act(Part),
 }
 
+fn warning_part(part: Part) -> bool {
+    matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend | Part::WarnImagePrevious | Part::WarnImageNext)
+}
+
+#[derive(Default)]
+struct ImageReviewPage { first: usize, visible: usize, count: usize }
+
+impl ImageReviewPage {
+    fn step(&mut self, forward: bool) -> bool {
+        let next = if forward {
+            (self.first + self.visible).min(self.count.saturating_sub(self.visible))
+        } else {
+            self.first.saturating_sub(self.visible)
+        };
+        std::mem::replace(&mut self.first, next) != next
+    }
+}
+
+#[derive(Default)]
+struct MissingReview {
+    view: Rect,
+    height: f32,
+    offset: f32,
+    pointer: Option<(f32, f32)>,
+    grab: Option<f32>,
+}
+
+impl MissingReview {
+    fn max_offset(&self) -> f32 { (self.height - self.view.h).max(0.0) }
+
+    fn set_offset(&mut self, offset: f32) -> bool {
+        let offset = offset.clamp(0.0, self.max_offset());
+        std::mem::replace(&mut self.offset, offset) != offset
+    }
+
+    fn scrollbar(&self) -> Option<(Rect, Rect)> {
+        mdshared_ui::scroll::scrollbar(self.view, self.height, self.view.h, self.offset)
+    }
+
+    fn drag_to(&mut self, y: f32) -> bool {
+        let Some(((track, thumb), grab)) = self.scrollbar().zip(self.grab) else { return false };
+        self.set_offset(mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y - grab, self.height, self.view.h))
+    }
+
+    fn event(&mut self, event: &mdshared_ui::host::Event) -> Option<WarnDo> {
+        use mdshared_ui::host::{Button, Event};
+        use mdshared_ui::keys::KeyName;
+        match event {
+            Event::PointerMove { x, y } => {
+                let previous = self.pointer.replace((*x, *y));
+                if self.grab.is_some() { return Some(WarnDo::Take(self.drag_to(*y))); }
+                if let Some((track, _)) = self.scrollbar() {
+                    let was_on_bar = previous.is_some_and(|(x, y)| track.contains(x, y));
+                    if was_on_bar != track.contains(*x, *y) { return Some(WarnDo::Take(true)); }
+                }
+            }
+            Event::PointerLeave | Event::Focus(false) => { self.pointer = None; self.grab = None; }
+            Event::PressLost { .. } => { self.grab = None; }
+            Event::Press { x, y, button: Button::Left, .. } => {
+                if let Some((_, thumb)) = self.scrollbar().filter(|(track, _)| track.contains(*x, *y)) {
+                    self.grab = Some(if thumb.contains(*x, *y) { y - thumb.y } else { thumb.h / 2.0 });
+                    self.drag_to(*y);
+                    return Some(WarnDo::Take(true));
+                }
+            }
+            Event::Release { button: Button::Left, .. } if self.grab.take().is_some() => return Some(WarnDo::Take(true)),
+            Event::Wheel { dy, .. } if self.pointer.is_some_and(|(x, y)| self.view.contains(x, y)) =>
+                return Some(WarnDo::Take(self.set_offset(self.offset - dy))),
+            Event::Key(key) if self.max_offset() > 0.0 && !key.mods.ctrl && !key.mods.alt => {
+                let page = (self.view.h - 24.0).max(1.0);
+                let offset = match key.name.as_ref()? {
+                    KeyName::Up => self.offset - 24.0,
+                    KeyName::Down => self.offset + 24.0,
+                    KeyName::PageUp => self.offset - page,
+                    KeyName::PageDown => self.offset + page,
+                    KeyName::Home => 0.0,
+                    KeyName::End => self.max_offset(),
+                    _ => return None,
+                };
+                return Some(WarnDo::Take(self.set_offset(offset)));
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 impl Composer {
+    pub(super) fn send_review_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let fields = self.saved_form();
+        (compose::cheap_key(&fields), compose::content_key(&fields), &self.missing, &self.missing_files, &self.file_in)
+            .hash(&mut hash);
+        for failure in self.failed_images() { failure.hash(&mut hash); }
+        hash.finish()
+    }
+
+    pub(super) fn review_send(&mut self, outgoing: crate::jmap::Outgoing, delay: u64, checks: Vec<compose::SendWarning>) -> Option<ReviewedSend> {
+        let at = outgoing.send_at;
+        let mut warnings = std::collections::VecDeque::new();
+        if let Some(why) = &outgoing.missing_attachments {
+            warnings.push_back(SendWarn::missing_files(why, &outgoing.missing_files, at));
+        }
+        warnings.extend(checks.into_iter().map(|check| SendWarn::from_check(check, at)));
+        warnings.extend(self.clipboard_image_warning(at));
+        let send = ReviewedSend { outgoing, delay, disable_warnings: Vec::new() };
+        self.send_attempt = Some(SendAttempt { key: self.send_review_key(), send, warnings });
+        self.next_send_warning()
+    }
+
+    pub(super) fn approve_send_warning(&mut self) -> Option<ReviewedSend> {
+        if self.warn.as_ref().is_some_and(|w| w.needs_scroll) { return None; }
+        let warning = self.warn.take()?;
+        self.sync_body();
+        let key = self.send_review_key();
+        let Some(attempt) = self.send_attempt.as_mut().filter(|attempt| attempt.key == key) else {
+            self.cancel_send_warning();
+            self.note = "The draft changed. Review it before sending.".into();
+            self.note_error = true;
+            return None;
+        };
+        if warning.dont && !warning.kind.key().is_empty() {
+            attempt.send.disable_warnings.push(warning.kind.key());
+        }
+        self.next_send_warning()
+    }
+
+    pub(super) fn cancel_send_warning(&mut self) {
+        self.warn = None;
+        self.send_attempt = None;
+        self.note.clear();
+    }
+
+    fn next_send_warning(&mut self) -> Option<ReviewedSend> {
+        if let Some(warning) = self.send_attempt.as_mut()?.warnings.pop_front() {
+            self.show_send_warning(warning);
+            return None;
+        }
+        let attempt = self.send_attempt.take()?;
+        Some(attempt.send)
+    }
+
     /// Every event while the send warnings dialog is up: it is modal, wherever the keyboard was
     /// (the list, the rail, the title row) and wherever the pointer is. Every key is the
     /// dialog's: Tab and the arrows move in it, Enter and Space press its focused button (Back to
@@ -2903,10 +3363,16 @@ impl Composer {
         use mdshared_ui::keys::KeyName;
         let hit = match *event {
             Event::PointerMove { x, y } | Event::Press { x, y, .. } | Event::Release { x, y, .. } =>
-                self.part_at(x, y).filter(|p| matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend)),
+                self.part_at(x, y).filter(|&p| warning_part(p)),
             _ => None,
         };
         let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
+        if w.kind == WarnKind::Missing {
+            if let Some(outcome) = self.missing_review.event(event) {
+                w.pressed = None;
+                return outcome;
+            }
+        }
         let bar = w.scroll_pointer_event(event);
         if bar.over {
             let changed = w.hover.take().is_some() || bar.redraw();
@@ -2930,6 +3396,8 @@ impl Composer {
                 WarnDo::Take(false)
             }
             Event::Release { button: Button::Left, .. } => match (w.pressed.take(), hit) {
+                (Some(part @ (Part::WarnImagePrevious | Part::WarnImageNext)), Some(q)) if part == q =>
+                    WarnDo::Take(self.image_review.step(part == Part::WarnImageNext)),
                 (Some(p), Some(q)) if p == q => WarnDo::Act(p),
                 _ => WarnDo::Take(false),
             },
@@ -2943,6 +3411,8 @@ impl Composer {
                 if kp.mods.ctrl || kp.mods.alt { return WarnDo::Take(false); }
                 match name {
                     KeyName::Tab => { w.step(!kp.mods.shift); WarnDo::Take(true) }
+                    KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown if w.kind == WarnKind::InlineImages =>
+                        WarnDo::Take(self.image_review.step(matches!(name, KeyName::Down | KeyName::PageDown))),
                     // the arrows only come back to Back to editing: Send anyway takes a Tab or a click
                     KeyName::Left | KeyName::Up | KeyName::Right | KeyName::Down => { w.focus = Part::WarnBack; w.kbd = true; WarnDo::Take(true) }
                     KeyName::PageUp if w.scroll_max > 0.0 => w.scroll_by(-w.scroll_viewport.h * 0.8),
@@ -2958,6 +3428,8 @@ impl Composer {
                     _ => WarnDo::Take(false),
                 }
             }
+            Event::Wheel { dy, .. } if w.kind == WarnKind::InlineImages && dy != 0.0 =>
+                WarnDo::Take(self.image_review.step(dy < 0.0)),
             // typed text, the wheel, the other buttons, a native child (the reader's page) asking
             // for the keyboard: nothing behind the dialog gets them
             Event::Wheel { dy, .. } if w.scroll_max > 0.0 => w.scroll_by(-dy),
@@ -2968,12 +3440,20 @@ impl Composer {
 }
 
 impl SendWarn {
+    fn image_omission_action(&self) -> (&'static str, Option<String>) {
+        let Some(at) = self.at.and_then(chrono::DateTime::from_timestamp_millis) else { return ("Send anyway", None); };
+        let local = at.with_timezone(&chrono::Local);
+        let when = crate::schedule::label(local, crate::settings::h12(), chrono::Local::now());
+        let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| format!("UTC{}", local.offset()));
+        ("Schedule without these images", Some(format!("Delivery at {when} · {zone}")))
+    }
+
     fn scroll_pointer_event(&mut self, event: &mdshared_ui::host::Event) -> mdshared_ui::scroll::BarOutcome {
         use mdshared_ui::{host::{Button, Event}, scroll, viewport::Viewport};
 
         let height = self.scroll_viewport.h;
         let content = height + self.scroll_max;
-        let bars = (scroll::scrollbar(self.scroll_viewport, content, height, self.scroll), None);
+        let bars = (self.detail_scrollbar(), None);
         let mut viewport = Viewport::new((0.0, f64::from(content)), (0.0, f64::from(height)));
         viewport.offset.1 = f64::from(self.scroll);
         let result = match *event {
@@ -3000,54 +3480,41 @@ impl SendWarn {
         WarnDo::Take(true)
     }
 
-    fn rows(&self) -> Vec<(&str, &str)> {
-        match self.kind {
-            WarnKind::Confirm => Vec::new(),
-            WarnKind::Combined => self.msg.lines().map(|line| {
-                if let Some(detail) = line.strip_prefix("The original's attachments are not attached. ") {
-                    ("The original's attachments are not attached.", detail)
-                } else if let Some(detail) = line.strip_prefix("Still to fill in: ") {
-                    ("Still to fill in", detail)
-                } else { (line, "") }
-            }).collect(),
-            WarnKind::Placeholder => vec![("Still to fill in", self.title.strip_prefix("Still to fill in: ").unwrap_or(&self.title))],
-            _ => vec![(&self.title, &self.msg)],
-        }
+    pub(super) fn detail_scrollbar(&self) -> Option<(Rect, Rect)> {
+        let view = self.scroll_viewport;
+        mdshared_ui::scroll::scrollbar(view, view.h + self.scroll_max, view.h, self.scroll)
     }
-    /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
-    pub fn classify(text: &str, at: Option<i64>) -> Option<SendWarn> {
-        const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
-        let adv = ADVICE.iter().find(|a| text.ends_with(*a))?;
-        let body = text[..text.len() - adv.len()].trim().to_string();
-        let (kind, title, msg) = if *adv == ADVICE[2] && body.is_empty() {
-            (WarnKind::Confirm, "Send this message now?".to_string(), String::new())
-        } else if body.contains('\n') {
-            (WarnKind::Combined, String::new(), body)
-        } else if let Some(detail) = body.strip_prefix("The original's attachments are not attached. ") {
-            return Some(Self::missing(detail, at));
-        } else if body.starts_with("The subject is empty") {
-            (WarnKind::Subject, "The subject is empty.".into(), String::new())
-        } else if body.starts_with("Still to fill in") {
-            (WarnKind::Placeholder, body.clone(), String::new())
-        } else if body.starts_with("You mention an attachment") {
-            (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into(), String::new())
 
-        } else {
-            return None;
+    fn from_check(check: compose::SendWarning, at: Option<i64>) -> SendWarn {
+        let mut msg = String::new();
+        let (kind, title) = match check {
+            compose::SendWarning::Confirm => (WarnKind::Confirm, "Send this message now?".into()),
+            compose::SendWarning::Subject => (WarnKind::Subject, "The subject is empty.".into()),
+            compose::SendWarning::Placeholder(found) => {
+                msg = format!("{}.", found.join(", "));
+                (WarnKind::Placeholder, "Still to fill in".into())
+            }
+            compose::SendWarning::Attachment => (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into()),
         };
-        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None,
-            scroll: 0.0, scroll_max: 0.0, scroll_viewport: Rect::default(), scroll_pointer: Default::default(), needs_scroll: false })
+        SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None,
+            scroll: 0.0, scroll_max: 0.0, scroll_viewport: Rect::default(), scroll_pointer: Default::default(), needs_scroll: false }
     }
 
     /// The dialog's title.
     pub fn heading(&self) -> &'static str {
-        if self.kind == WarnKind::Confirm { "Send this message?" } else if self.kind == WarnKind::Missing { "Send without the attachments?" } else { "Send this message anyway?" }
+        match self.kind {
+            WarnKind::Confirm => "Send this message?",
+            WarnKind::Missing => "Send without the attachments?",
+            WarnKind::InlineImages if self.at.is_some() => "Schedule without the failed images?",
+            WarnKind::InlineImages => "Send without the failed images?",
+            _ => "Send this message anyway?",
+        }
     }
 
     /// Tab (or Shift+Tab) in the dialog.
     pub fn step(&mut self, forward: bool) {
         // a warning no setting turns off has no check to stop on
-        let order: &[Part] = if self.kind.check_label().is_empty() { &[Part::WarnBack, Part::WarnSend] } else { &[Part::WarnDont, Part::WarnBack, Part::WarnSend] };
+        let order: &[Part] = if self.kind.key().is_empty() { &[Part::WarnBack, Part::WarnSend] } else { &[Part::WarnDont, Part::WarnBack, Part::WarnSend] };
         let n = order.len() as i32;
         let i = order.iter().position(|p| *p == self.focus).unwrap_or(n as usize - 2) as i32;
         self.focus = order[(i + if forward { 1 } else { -1 }).rem_euclid(n) as usize];
@@ -3062,6 +3529,14 @@ impl SendWarn {
             dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None,
             scroll: 0.0, scroll_max: 0.0, scroll_viewport: Rect::default(), scroll_pointer: Default::default(), needs_scroll: false }
     }
+
+    fn missing_files(why: &str, files: &[(String, usize)], at: Option<i64>) -> SendWarn {
+        if files.is_empty() { return Self::missing(&format!("Not copied: {why}"), at); }
+        let msg = files.iter().map(|(file, _)| {
+            file.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>()
+        }).collect::<Vec<_>>().join("\n");
+        Self::missing(&msg, at)
+    }
 }
 
 /// The dialog's width (the mockup's 500) and its room inside.
@@ -3074,30 +3549,105 @@ pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialo
     super::confirm::dialog_with(heading, "", "Back to editing", "Send anyway", super::confirm::Tone::Careful).width(WARN_W).content(content_h.max(1.0))
 }
 
+fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, w: &SendWarn, high_contrast: bool) {
+    let Some(body) = c.rich_body.as_ref() else { return };
+    const ROW: f32 = 66.0;
+    let (action, delivery) = w.image_omission_action();
+    let schedule_space = if delivery.is_some() { 22.0 } else { 0.0 };
+    let count = body.failed_image_review().count();
+    // Allow for the dialog margins, heading, paging controls and fixed footer.
+    let rows = ((window.h - 240.0 - schedule_space) / ROW).floor().max(1.0) as usize;
+    let visible = rows.min(count);
+    let paging = visible < count;
+    let first = c.image_review.first.min(count - visible);
+    c.image_review = ImageReviewPage { first, visible, count };
+    let height = 36.0 + schedule_space + ROW * visible as f32 + if paging { 36.0 } else { 0.0 };
+    let dlg = super::confirm::dialog_with(w.heading(), "", "Back to editing", action, super::confirm::Tone::Careful).width(WARN_W).content(height);
+    let button_index = |part| match part { Part::WarnBack => Some(0), Part::WarnSend => Some(1), _ => None };
+    let look = super::dialog::Look {
+        disabled: 0, hover: w.hover.and_then(button_index), pressed: w.pressed.and_then(button_index),
+        focus: if w.kbd || high_contrast { button_index(w.focus) } else { None },
+    };
+    let (frame, _) = dlg.frame(p, pal, window, 13.0, look, 1.0, super::kit::key("inline-image-warn"));
+    let area = frame.content;
+    let clip = p.clip(area);
+    p.text(Face::Ui, tk::TEXT, area.x, area.y + 12.0, &w.title, pal.danger, area.w);
+    if let Some(delivery) = delivery { p.text(Face::Ui, tk::TEXT, area.x, area.y + 28.0, &delivery, pal.text, area.w); }
+    let mut y = area.y + 32.0 + schedule_space;
+    for (position, image, error) in body.failed_image_review().skip(first).take(visible) {
+        let tile = Rect::new(area.x, y + 4.0, 64.0, 52.0);
+        p.rbox(tile, tk::RADIUS_SM, pal.hover);
+        if let Some(raster) = crate::rte::image_pixels(image) {
+            let scale = (tile.w / raster.width() as f32).min(tile.h / raster.height() as f32);
+            let (width, height) = (raster.width() as f32 * scale, raster.height() as f32 * scale);
+            let preview = Rect::new(tile.cx() - width / 2.0, tile.cy() - height / 2.0, width, height);
+            p.image(raster.as_raw(), raster.width(), raster.height(), preview, tk::RADIUS_SM, 1.0);
+        } else {
+            p.icon(icons::IMAGE, 16.0, tile.cx(), tile.cy(), pal.muted);
+        }
+        let x = tile.right() + 12.0;
+        let width = area.right() - x;
+        let name = format!("Image {position} · {}", image.name);
+        p.text(Face::Semibold, tk::TEXT, x, y + 15.0, &name, pal.text, width);
+        let row_clip = p.clip(Rect::new(x, y + 28.0, width, ROW - 28.0));
+        p.paragraph_wrapped(Face::Ui, tk::TEXT_SMALL, x, y + 28.0, width, error, pal.muted, Wrap::Anywhere);
+        p.restore(row_clip);
+        y += ROW;
+    }
+    if paging {
+        let summary = format!("{}–{} of {count}", first + 1, first + visible);
+        p.text_center(Face::Ui, tk::TEXT_SMALL, Rect::new(area.x, y, area.w, 30.0), &summary, pal.muted);
+        for (part, label, enabled) in [
+            (Part::WarnImagePrevious, "Previous", first > 0),
+            (Part::WarnImageNext, "Next", first + visible < count),
+        ] {
+            let width = button::width(p, label, button::Kind::Subtle);
+            let x = if part == Part::WarnImagePrevious { area.x } else { area.right() - width };
+            let rect = Rect::new(x, y, width, 30.0);
+            button::draw(p, pal, rect, label, button::Kind::Subtle, button::Look {
+                hovered: w.hover == Some(part), pressed: w.pressed == Some(part), disabled: !enabled, ..Default::default()
+            });
+            if enabled { c.parts.push((part, rect)); }
+        }
+    }
+    p.restore(clip);
+    dlg.finish(p, pal, &frame);
+    c.parts.push((Part::WarnBack, frame.buttons[0]));
+    c.parts.push((Part::WarnSend, frame.buttons[1]));
+}
+
 /// Draws the send warnings dialog over the window and lays out its parts.
 fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
     use mdshared_ui::gfx::Wrap;
     use mdshared_ui::infobar::{self, InfoBar, Severity};
     use mdshared_ui::scroll;
     // this frame's parts only (nothing else clears them while another view is up)
-    c.parts.retain(|(p, _)| !matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend));
+    c.parts.retain(|(p, _)| !warning_part(*p));
     let Some(w) = c.warn.clone() else { return };
+    if w.kind == WarnKind::InlineImages {
+        draw_inline_image_warning(p, pal, window, c, &w, high_contrast);
+        return;
+    }
     let nominal = mdshared_ui::overlay::dialog_card(WARN_W, 0.0, window.w, window.h);
     let inner_w = nominal.w - 2.0 * mdshared_ui::overlay::DIALOG_PAD;
     let detail_w = (inner_w - 56.0).max(1.0);
-    let rows = w.rows();
-    let row_heights: Vec<_> = rows.iter().map(|(_, details)| {
-        44.0 + p.paragraph_height_wrapped(Face::Ui, tk::TEXT, detail_w, details, Wrap::Anywhere)
-    }).collect();
+    let bar = (w.kind != WarnKind::Confirm).then(|| {
+        let message = if w.kind == WarnKind::Placeholder { "" } else { &w.msg };
+        let bar = InfoBar::new(Severity::Warning, &w.title, message).closable(false);
+        if matches!(w.kind, WarnKind::Attachment | WarnKind::Missing) { bar.icon(icons::CLIP) } else { bar }
+    });
+    let placeholder_h = if w.kind == WarnKind::Placeholder {
+        12.0 + p.paragraph_height_wrapped(Face::Ui, tk::TEXT, detail_w, &w.msg, Wrap::Anywhere)
+    } else { 0.0 };
+    let bar_h = bar.as_ref().map_or(0.0, |b| b.height(p, inner_w) + placeholder_h);
     // a warning no setting turns off has no "Don't warn me" check
     let check_h = if w.kind.check_label().is_empty() { 0.0 } else { 30.0 };
-    let rows_h = row_heights.iter().map(|h| h + 8.0).sum::<f32>();
-    let row_view_h = rows_h.min((window.h - 180.0 - check_h).max(40.0));
-    let content_h = row_view_h + check_h;
+    let viewport_limit = (window.h - 180.0 - check_h).max(40.0);
+    let row_view_h = if w.kind == WarnKind::Placeholder { bar_h.min(viewport_limit) } else { bar_h };
+    let content_h = row_view_h + check_h + if bar.is_some() { 14.0 } else { 0.0 };
     let dlg = warn_dialog(w.heading(), content_h);
     let is = |part| w.hover == Some(part);
-    let viewport_limit = (window.h - 180.0 - check_h).max(40.0);
-    let needs_scroll = rows_h > viewport_limit && w.scroll < rows_h - viewport_limit - 0.5 && (w.needs_scroll || w.scroll_max == 0.0);
+    let needs_scroll = w.kind == WarnKind::Placeholder && w.scroll < bar_h - viewport_limit - 0.5;
     let look = super::dialog::Look { disabled: if needs_scroll { 2 } else { 0 },
         hover: if is(Part::WarnBack) { Some(0) } else if is(Part::WarnSend) { Some(1) } else { None },
         pressed: match w.pressed { Some(Part::WarnBack) => Some(0), Some(Part::WarnSend) => Some(1), _ => None },
@@ -3107,30 +3657,45 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let (x, y) = (frame.content.x, frame.content.y);
     let inner_w = frame.content.w;
     let viewport = Rect::new(x, y, inner_w, row_view_h.min((frame.content.h - check_h).max(0.0)));
-    let scroll_max = (rows_h - viewport.h).max(0.0);
-    let scroll = w.scroll.min(scroll_max);
-    if let Some(w) = &mut c.warn {
-        w.scroll = scroll;
-        w.scroll_max = scroll_max;
-        w.scroll_viewport = viewport;
-        w.needs_scroll = needs_scroll;
+    let look = infobar::Look { high_contrast, ..Default::default() };
+    if let Some(b) = &bar {
+        if w.kind == WarnKind::Missing {
+            let review = &mut c.missing_review;
+            review.view = frame.content;
+            let width = if bar_h > review.view.h { inner_w - 12.0 } else { inner_w };
+            review.height = b.height(p, width);
+            review.set_offset(review.offset);
+            let clip = p.clip(review.view);
+            let r = Rect::new(x, y - review.offset, width, review.height);
+            infobar::draw_infobar_with(p, pal, r, b, look);
+            if let Some((track, thumb)) = review.scrollbar() {
+                let active = review.grab.is_some() || review.pointer.is_some_and(|(x, y)| track.contains(x, y));
+                mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, active);
+            }
+            p.restore(clip);
+        } else if w.kind == WarnKind::Placeholder {
+            let scroll_max = (bar_h - viewport.h).max(0.0);
+            let offset = w.scroll.min(scroll_max);
+            if let Some(w) = &mut c.warn {
+                w.scroll = offset;
+                w.scroll_max = scroll_max;
+                w.scroll_viewport = viewport;
+                w.needs_scroll = needs_scroll;
+            }
+            let width = inner_w - if scroll_max > 0.0 { 12.0 } else { 0.0 };
+            let clip = p.clip(viewport);
+            let r = Rect::new(x, y - offset, width, bar_h);
+            infobar::draw_infobar_with(p, pal, r, b, look);
+            p.paragraph_wrapped(Face::Ui, tk::TEXT, x + 36.0, r.y + 35.0, detail_w, &w.msg, pal.text, Wrap::Anywhere);
+            if let Some((track, thumb)) = scroll::scrollbar(viewport, bar_h, viewport.h, offset) {
+                scroll::draw_scrollbar(p, pal, track, thumb, w.scroll_pointer.active().0);
+            }
+            p.restore(clip);
+        } else {
+            infobar::draw_infobar_with(p, pal, viewport, b, look);
+        }
     }
-    let clip = p.clip(viewport);
-    let mut top = y - scroll;
-    for ((title, details), height) in rows.into_iter().zip(row_heights) {
-        let width = inner_w - if scroll_max > 0.0 { 12.0 } else { 0.0 };
-        let bar = InfoBar::new(Severity::Warning, title, "").closable(false);
-        let bar = if matches!(w.kind, WarnKind::Attachment | WarnKind::Missing) { bar.icon(icons::CLIP) } else { bar };
-        let r = Rect::new(x, top, width, height);
-        infobar::draw_infobar_with(p, pal, r, &bar, infobar::Look { high_contrast, ..Default::default() });
-        p.paragraph_wrapped(Face::Ui, tk::TEXT, x + 36.0, top + 35.0, detail_w, details, pal.text, Wrap::Anywhere);
-        top += height + 8.0;
-    }
-    p.restore(clip);
-    if let Some((track, thumb)) = scroll::scrollbar(viewport, rows_h, viewport.h, scroll) {
-        scroll::draw_scrollbar(p, pal, track, thumb, w.scroll_pointer.active().0);
-    }
-    let y = viewport.bottom();
+    let y = viewport.bottom() + if bar.is_some() { 14.0 } else { 0.0 };
     // the check: "Don't warn me ... again"
     let label = w.kind.check_label();
     let chk = Rect::new(x - 4.0, y, p.measure(Face::Ui, tk::TEXT, label) + 34.0, check_h);
@@ -3166,6 +3731,18 @@ pub struct Look {
 const LABEL_W: f32 = 56.0;
 /// A recipient chip (kit `.token`).
 const CHIP_H: f32 = 24.0;
+const CHIP_REMOVE_W: f32 = 18.0;
+
+fn chip_label<'a>(chip: &crate::chips::RChip, others: impl Iterator<Item = &'a str>) -> String {
+    if chip.kind != 0 || chip.full == chip.label { return chip.label.clone(); }
+    let (_, email) = crate::recipients::split_mailbox(&chip.full);
+    let Some((_, domain)) = email.rsplit_once('@') else { return chip.label.clone() };
+    let mut others = others.peekable();
+    if others.peek().is_none() { return chip.label.clone(); }
+    let same_domain = others.any(|other| crate::recipients::split_mailbox(other).1.rsplit_once('@')
+        .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain)));
+    format!("{} · {}", chip.label, if same_domain { &email } else { domain })
+}
 /// The narrowest the typing field gets beside the chips before it goes to a line of its own.
 const INPUT_MIN: f32 = 140.0;
 /// The head bar, a form row's least height, the footer (kit `.compose-foot`).
@@ -3176,6 +3753,35 @@ const MID: f32 = 19.5;
 const FOOT_H: f32 = 56.0;
 /// The room at the sides of a form row and the footer (kit `.cfield`, `.compose-foot`).
 const ROW_PAD: f32 = 12.0;
+const ATT_ROW_H: f32 = 38.0;
+const SUGG_ROW_H: f32 = 40.0;
+const SUGG_PAD: f32 = 4.0;
+
+fn scroll_rows(first: usize, len: usize, visible: usize, dy: f32, row_h: f32) -> usize {
+    let delta = (-dy / row_h).abs().ceil().copysign(-dy) as isize;
+    first.saturating_add_signed(delta).min(len.saturating_sub(visible))
+}
+
+fn suggestion_view(area: Rect, anchor: Rect, count: usize) -> Option<(Rect, usize)> {
+    let above = anchor.y - 2.0 - area.y;
+    let below = area.bottom() - anchor.bottom() - 2.0;
+    let desired = SUGG_ROW_H * count as f32 + 2.0 * SUGG_PAD;
+    let up = below < desired && above > below;
+    let available = if up { above } else { below };
+    let visible = (((available - 2.0 * SUGG_PAD) / SUGG_ROW_H) as usize).min(count);
+    if visible == 0 { return None; }
+    let height = SUGG_ROW_H * visible as f32 + 2.0 * SUGG_PAD;
+    let top = if up { anchor.y - 2.0 - height } else { anchor.bottom() + 2.0 };
+    Some((Rect::new(anchor.x, top, anchor.w.min(420.0), height), visible))
+}
+
+fn list_thumb(p: &mut Painter, pal: &Palette, view: Rect, first: usize, visible: usize, len: usize) {
+    if visible >= len { return; }
+    let h = (view.h * visible as f32 / len as f32).max(16.0).min(view.h);
+    let y = view.y + (view.h - h) * first as f32 / (len - visible) as f32;
+    p.rbox(Rect::new(view.right() - 3.0, y, 2.0, h), tk::RADIUS_HAIR, pal.faint);
+}
+
 /// A line of chips in a form row (four above and below it make the row's 40).
 const LINE_H: f32 = 32.0;
 /// An icon button of the head and the footer.
@@ -3338,12 +3944,30 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // ---- the attachment tray's layout first (the rows and the body share what is left)
     let foot_top = area.bottom() - FOOT_H;
     let atts = compose::attachment_rows();
-    let room_lines = (((foot_top - y - BODY_MIN - ROW_H) / 38.0).floor() as i32).max(1);
-    let max_lines = if c.atts_open { room_lines } else { room_lines.min(3) };
+    c.att_count = atts.len();
+    if atts.is_empty() { c.atts_open = false; }
+    let room = foot_top - y - BODY_MIN - ROW_H;
+    let max_lines = ((room / ATT_ROW_H).floor() as i32).clamp(1, 3);
     let more_w = p.measure(Face::Ui, m.text_small, "Show fewer") + 16.0;
     let mut cards: Vec<(usize, f32, f32, f32, f32)> = Vec::new(); // (index, x, line, width, name width)
     let mut hidden = 0usize;
-    {
+    if c.atts_open {
+        c.att_visible = atts.len().min((((room - 54.0) / ATT_ROW_H) as usize).max(1));
+        if look.focus != c.att_focus {
+            if let Some(Part::AttRemove(i)) = look.focus {
+                let i = i as usize;
+                c.att_first = c.att_first.clamp((i + 1).saturating_sub(c.att_visible), i);
+            }
+        }
+        c.att_first = c.att_first.min(atts.len() - c.att_visible);
+        for (line, (i, (name, ..))) in atts.iter().enumerate().skip(c.att_first).take(c.att_visible).enumerate() {
+            let cw = right - x - ROW_PAD - 7.0;
+            let nw = p.measure(Face::Ui, m.text, name).min(cw - 85.0 - p.measure(Face::Ui, m.text_small, &atts[i].1));
+            cards.push((i, x + ROW_PAD, line as f32, cw, nw));
+        }
+    } else {
+        c.att_first = 0;
+        c.att_visible = 0;
         let (mut ax, mut line) = (x + ROW_PAD, 0i32);
         for (i, (name, size, _)) in atts.iter().enumerate() {
             let nw = p.measure(Face::Ui, m.text, name).min(220.0);
@@ -3360,11 +3984,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             ax += cw + 6.0;
         }
     }
-    // nothing hidden: the tray needs no button (unless it was opened and can close again)
-    if hidden == 0 && c.atts_open && cards.iter().all(|c| c.2 < 3.0) { c.atts_open = false; }
+    c.att_focus = look.focus;
     let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
-    let tray_h = if atts.is_empty() { 0.0 } else { 1.0 + 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
+    let tray_h = if atts.is_empty() { 0.0 } else { 11.0 + (lines as f32 + if c.atts_open { 1.0 } else { 0.0 }) * ATT_ROW_H };
     let tray_top = foot_top - tray_h;
+    c.att_view = if c.atts_open { Rect::new(x + ROW_PAD, tray_top + 9.0, right - x - ROW_PAD, lines as f32 * ATT_ROW_H) } else { Rect::default() };
     // ---- the header rows: scrolled (wheel, or the keyboard's place) when the window is too
     // short for them and the body's least height
     let rows_top = y;
@@ -3419,7 +4043,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         } else if c.sub_address_edit {
             let tag = c.over.as_ref().map(|ov| ov[1].0.text()).unwrap_or_default();
             let preview = crate::subaddr::preview(&compose::from_address(c.from_index as i32), tag);
-            let (recent, suggested) = crate::subaddr::offered(c.input(Fld::To));
+            let (recent, suggested) = crate::subaddr::offered(&c.text(Fld::To));
             let hint = if tag.is_empty() {
                 let hints: Vec<_> = suggested.iter().chain(&recent).take(3).map(String::as_str).collect();
                 if hints.is_empty() { crate::subaddr::help_text() } else { format!("Suggested tags: {}", hints.join(", ")) }
@@ -3464,6 +4088,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     }
     // ---- the form: chips, then the field for what is typed
     let mut sugg_anchor: Option<Rect> = None;
+    let recipient_chips = [Fld::To, Fld::Cc, Fld::Bcc].map(|f| c.chips(f));
+    let mut chip_names = std::collections::HashMap::<String, Vec<&str>>::new();
+    for chip in recipient_chips.iter().flatten().filter(|c| c.kind == 0 && c.full != c.label) {
+        chip_names.entry(chip.label.to_lowercase()).or_default().push(&chip.full);
+    }
     let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
     let (wfill, wline) = warning(pal, look.high_contrast);
     let chip_h = CHIP_H.max((m.text_small * 1.38 + 4.0).ceil());
@@ -3491,14 +4120,16 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let mut cx = cl;
         let mut placed = Vec::new();
         if fld != Fld::Subject {
-            for (i, chip) in c.chips(fld).iter().enumerate() {
-                let tw = p.measure(Face::Ui, m.text_small, &chip.label).min(220.0);
-                // kit `.token`: 1 px edge, 3 px, the avatar, 6 px, the name, 8 px, 1 px edge; the remove
-                // button takes 18 px more while the pointer is on the chip or it is selected
+            for (i, chip) in recipient_chips[fld as usize].iter().enumerate() {
+                let names = chip_names.get(&chip.label.to_lowercase()).into_iter().flatten().copied()
+                    .filter(|full| *full != chip.full);
+                let label = chip_label(chip, names);
+                let tw = p.measure(Face::Ui, m.text_small, &label).min(220.0);
+                // Reserve the remove button's width even while it is hidden.
                 let open = hot(Part::Chip(fld, i as u16)) || hot(Part::ChipX(fld, i as u16)) || chip.selected;
-                let cw = (1.0 + 3.0 + 16.0 + 6.0 + tw + 8.0 + 1.0 + if open { 18.0 } else { 0.0 }).min(cr - cl);
+                let cw = (35.0 + tw + CHIP_REMOVE_W).min(cr - cl);
                 if cx + cw > cr && cx > cl { cx = cl; ly += line_h; }
-                placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), open));
+                placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), label, open));
                 cx += cw + 4.0;
             }
             if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += line_h; }
@@ -3513,8 +4144,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // or beside them is the input's (`part_at` takes the last that holds the point)
         c.parts.push((Part::Field(fld), r));
         c.parts.push((Part::Field(fld), rowr));
-        for (i, r, open) in placed {
-            let chip = &c.chips(fld)[i];
+        for (i, r, label, open) in placed {
+            let chip = &recipient_chips[fld as usize][i];
             let ext = c.external(chip);
             let (bg, edge) = match () {
                 _ if chip.selected => (pal.on, pal.accent),
@@ -3526,10 +4157,12 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             p.frame(r, chip_h / 2.0, bg, edge);
             avatar(p, cols, Rect::new(r.x + 4.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
             let ink = if chip.kind == 2 { pal.danger } else { pal.text };
-            p.text(Face::Ui, m.text_small, r.x + 4.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 35.0 - if open { 18.0 } else { 0.0 }).max(0.0));
+            let room = (r.w - 35.0 - CHIP_REMOVE_W).max(0.0);
+            let label = mid_ellipsis(p, m.text_small, &label, room);
+            p.text(Face::Ui, m.text_small, r.x + 26.0, r.cy(), &label, ink, room);
             c.parts.push((Part::Chip(fld, i as u16), r));
             if open {
-                let xr = Rect::new(r.right() - 25.0, r.cy() - 9.0, 18.0, 18.0);
+                let xr = Rect::new(r.right() - CHIP_REMOVE_W - 3.0, r.cy() - 9.0, CHIP_REMOVE_W, CHIP_REMOVE_W);
                 if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, tk::RADIUS_TILE, pal.press); }
                 p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
                 c.parts.push((Part::ChipX(fld, i as u16), xr));
@@ -3549,7 +4182,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             y += p.paragraph(Face::Ui, m.text_small, x0, y, right - x0, &error, pal.danger) + 4.0;
         }
         hairline(p, pal, x, y - 1.0, w);
-        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, top, cr - x0, row_h)); }
+        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) {
+            let top = (ly - 4.0).max(rows_top);
+            let bottom = y.min(rows_limit);
+            if bottom > top { sugg_anchor = Some(Rect::new(x0, top, cr - x0, bottom - top)); }
+        }
     }
     if c.copy_notice {
         p.text(Face::Ui, m.text_small, label_x, y + 12.0, "Some formatting and embedded content may be missing.", pal.muted, right - label_x);
@@ -3610,7 +4247,9 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // ---- the body: on the page, no frame and no ring; it never reaches into the tray
     let image_count = if compose::plain_text_only() { 0 } else { c.visible_images().count() };
     let image_h = if image_count > 0 { 74.0f32.min((tray_top - y - 38.0).max(0.0)) } else { 0.0 };
-    let body_bottom = tray_top - image_h;
+    let failed_images = c.failed_clipboard_images();
+    let failed_h = if failed_images > 0 { tk::BTN_H_SMALL + 8.0 } else { 0.0 };
+    let body_bottom = tray_top - image_h - failed_h;
     let body_h = (body_bottom - y).max(0.0);
     // a reply's "•••" pill has a strip of its own under the text (the body never reaches into it)
     let proof_h = if c.proofreading && body_h >= 50.0 { 32.0 } else { 0.0 };
@@ -3734,12 +4373,28 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         hairline(p, pal, x, body_bottom, w);
     }
+    if failed_images > 0 {
+        let top = tray_top - failed_h;
+        hairline(p, pal, x, top, w);
+        let mut edge = right;
+        for (part, label) in [(Part::ImageRemoveFailed, if failed_images == 1 { "Remove" } else { "Remove all" }),
+            (Part::ImageRetry, if failed_images == 1 { "Retry" } else { "Retry all" })] {
+            let bw = button::width(p, label, button::Kind::Subtle);
+            let r = Rect::new(edge - bw, top + 4.0, bw, tk::BTN_H_SMALL);
+            button::draw(p, pal, r, label, button::Kind::Subtle, lk(part));
+            c.parts.push((part, r));
+            edge = r.x - 4.0;
+        }
+        let label = if failed_images == 1 { "Inline image upload failed".into() }
+            else { format!("{failed_images} inline image uploads failed") };
+        p.text(Face::Ui, m.text_small, x + ROW_PAD, top + failed_h / 2.0, &label, pal.danger, (edge - x - ROW_PAD).max(0.0));
+    }
     if !atts.is_empty() {
         hairline(p, pal, x, tray_top, w);
         let card = cols.card_fill();
         for &(i, ax, line, cw, nw) in &cards {
             let (name, size, badge) = &atts[i];
-            let r = Rect::new(ax, tray_top + 1.0 + 8.0 + line * 38.0, cw, 32.0);
+            let r = Rect::new(ax, tray_top + 9.0 + line * ATT_ROW_H, cw, 32.0);
             p.frame(r, tk::RADIUS_CARD, card, pal.line);
             let (tile, glyph) = file_tile(badge);
             let tr = Rect::new(r.x + 5.0, r.y + 4.0, 24.0, 24.0);
@@ -3755,9 +4410,14 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
         }
+        if c.atts_open { list_thumb(p, pal, c.att_view, c.att_first, c.att_visible, atts.len()); }
         if hidden > 0 || c.atts_open {
-            let label = if hidden > 0 { format!("+{hidden} more") } else { "Show fewer".to_string() };
-            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 6.0, tray_top + 9.0 + c.2 * 38.0)).unwrap_or((x + ROW_PAD, tray_top + 9.0));
+            let (label, lx, ly) = if c.atts_open {
+                ("Show fewer".to_string(), c.att_view.x, c.att_view.bottom())
+            } else {
+                let &(_, ax, line, cw, _) = cards.last().unwrap();
+                (format!("+{hidden} more"), ax + cw + 6.0, tray_top + 9.0 + line * ATT_ROW_H)
+            };
             let mr = Rect::new(lx, ly, p.measure(Face::Ui, m.text_small, &label) + 16.0, 32.0);
             if hot(Part::AttMore) { p.rbox(mr, m.radius, pal.hover); }
             p.text_center(Face::Ui, m.text_small, mr, &label, pal.accent);
@@ -3854,16 +4514,29 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), note, ink, room);
     }
     // ---- the suggestions, over the body
-    if let (Some(anchor), Some(s)) = (sugg_anchor, c.sugg.clone()) {
-        let hl = c.highlight();
-        let row_h = 40.0;
-        let lr = Rect::new(anchor.x, anchor.bottom() + 2.0, anchor.w.min(420.0), row_h * s.list.len() as f32 + 8.0);
+    let popup = sugg_anchor.and_then(|anchor| suggestion_view(area, anchor, c.sugg.as_ref()?.list.len()));
+    if let Some((lr, visible)) = popup {
+        let highlight = c.highlight();
+        let s = c.sugg.as_mut().unwrap();
+        if visible != s.visible {
+            s.visible = visible;
+            s.reveal(highlight);
+        }
+        s.first = s.first.min(s.list.len() - visible);
+        s.view = lr;
+        let keyboard = (highlight >= 0 && (s.first..s.first + visible).contains(&(highlight as usize)))
+            .then_some(Part::Sugg(highlight as u16));
         crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
         p.frame(lr, m.radius, pal.popup, pal.popup_line);
-        for (i, x) in s.list.iter().enumerate() {
+        for (line, (i, x)) in s.list.iter().enumerate().skip(s.first).take(visible).enumerate() {
             let row = crate::chips::suggestion_row(x);
-            let rr = Rect::new(lr.x + 4.0, lr.y + 4.0 + i as f32 * row_h, lr.w - 8.0, row_h);
-            if i as i32 == hl || hot(Part::Sugg(i as u16)) { p.rbox(rr, m.radius, pal.hover); }
+            let rr = Rect::new(lr.x + SUGG_PAD, lr.y + SUGG_PAD + line as f32 * SUGG_ROW_H, lr.w - 2.0 * SUGG_PAD, SUGG_ROW_H);
+            let part = Some(Part::Sugg(i as u16));
+            if keyboard == part {
+                p.frame(rr, m.radius, if look.hover == part { pal.hover } else { pal.popup }, pal.accent);
+            } else if look.hover == part {
+                p.rbox(rr, m.radius, pal.hover);
+            }
             let icon_x = rr.x + 16.0;
             p.icon(if row.group { icons::PEOPLE } else { icons::USER }, 14.0, icon_x, rr.cy(), pal.muted);
             if row.detail.is_empty() {
@@ -3873,6 +4546,14 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
                 p.text(Face::Ui, m.text_small, rr.x + 34.0, rr.y + 29.0, &row.detail, pal.muted, rr.w - 40.0);
             }
             c.parts.push((Part::Sugg(i as u16), rr));
+        }
+        list_thumb(p, pal, lr.inset(2.0), s.first, visible, s.list.len());
+    } else if let Some(s) = c.sugg.as_mut() {
+        s.visible = 0;
+    }
+    if let Some((fld, i)) = c.chip_address.filter(|(f, _)| look.focus == Some(Part::Field(*f)) && c.sugg.is_none()) {
+        if let (Some(chip), Some(anchor)) = (recipient_chips[fld as usize].get(i), c.rect(Part::Chip(fld, i as u16))) {
+            mdshared_ui::overlay::Bubble::tip_wrapped(p, &chip.full, anchor, area.right(), area.bottom(), 420.0).draw(p, pal);
         }
     }
     let caret_abs = candidate.filter(|_| focused).map(|r| {
@@ -3964,6 +4645,735 @@ pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw_review_composer(c: &mut Composer, look: &Look) -> mdshared_text::Bitmap {
+        let mut bitmap = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        draw(&mut painter, &Colours::new(false), &Metrics::DEFAULT, Rect::new(104.0, 40.0, 416.0, 440.0), c, look);
+        bitmap
+    }
+
+    fn review_look(focus: Part) -> Look {
+        Look { focus: Some(focus), ring: false, hover: None, pressed: None, caret_on: false, high_contrast: false }
+    }
+
+    fn review_suggestions(c: &mut Composer) {
+        c.show_cc = true;
+        c.sugg = Some(Sugg {
+            fld: Fld::Bcc, query: "a".into(), moved: Some(0),
+            list: (0..10).map(|i| Suggestion { name: format!("Address {i}"), email: format!("a{i}@example.com"), group: None }).collect(),
+            first: 0, wheel_y: 0.0, visible: 0, view: Rect::default(),
+        });
+    }
+
+    #[test]
+    fn pr69_r3_14_pointer_and_tab_visibly_identify_different_rows() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        review_suggestions(&mut c);
+        let mut look = review_look(Part::Field(Fld::Bcc));
+        let before = draw_review_composer(&mut c, &look);
+        let keyboard = c.rect(Part::Sugg(0)).unwrap();
+        let pointer = c.rect(Part::Sugg(1)).unwrap();
+        look.hover = c.part_at(pointer.cx(), pointer.cy());
+        let after = draw_review_composer(&mut c, &look);
+        let sample = |bitmap: &mdshared_text::Bitmap, r: Rect, y: f32| {
+            let i = (y as usize * 520 + (r.right() - 12.0) as usize) * 4;
+            <[u8; 4]>::try_from(&bitmap.pixels[i..i + 4]).unwrap()
+        };
+        assert_eq!(c.visible_suggestion_pick(), Some(0));
+        assert_ne!(sample(&before, pointer, pointer.cy()), sample(&after, pointer, pointer.cy()), "the row under the pointer must visibly change");
+        assert_ne!(sample(&after, keyboard, keyboard.y), sample(&after, keyboard, keyboard.cy()), "the keyboard pick has a distinct outline");
+    }
+
+    fn review_inline_image(c: &mut Composer, name: &str, pixels: [u8; 4], result: Result<String, String>) -> String {
+        let mut image = crate::rte::clipboard_image(arboard::ImageData { width: 1, height: 1, bytes: pixels.to_vec().into() }).unwrap();
+        image.name = name.into();
+        let cid = image.cid.clone().unwrap();
+        c.rich_body.as_mut().unwrap().apply_format(|editor| editor.insert_image(image));
+        c.clipboard_image_result(&cid, &result);
+        c.body_dirty = true;
+        cid
+    }
+
+    #[test]
+    fn pr69_r6_24_unedited_replies_and_forwards_are_never_kept() {
+        let message = serde_json::json!({
+            "subject": "Workshop papers",
+            "from": [{"email": "ada@example.com"}],
+            "textBody": [{"partId": "p", "type": "text/plain"}],
+            "bodyValues": {"p": {"value": "Original message"}}
+        });
+        for kind in [compose::ComposeKind::Reply, compose::ComposeKind::Reply, compose::ComposeKind::Forward] {
+            compose::reset();
+            let opening = compose::start(kind, Some(&message), "robin@example.com", &[]);
+            let mut c = Composer::new("Reply or forward", "original", &opening);
+            assert!(!c.text(Fld::Subject).is_empty());
+            assert!(!c.should_keep_draft(false, false));
+            assert!(c.should_keep_draft(true, false));
+            assert!(c.should_keep_draft(false, true));
+            c.set_text(Fld::Subject, "Updated subject");
+            assert!(c.should_keep_draft(false, false));
+            c.set_text(Fld::Subject, &opening.subject);
+            assert!(c.should_keep_draft(false, false));
+        }
+    }
+
+    #[test]
+    fn pr69_r6_27_image_only_draft_requires_discard_confirmation() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        assert!(!c.should_keep_draft(false, false));
+        review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        c.sync_body();
+        // A reopened image-only draft can have an empty plain-text projection.
+        c.body.set_text("");
+        assert!(c.should_keep_draft(false, false));
+        assert!(c.unresolved_clipboard_images());
+        assert_eq!(c.failed_clipboard_images(), 1);
+    }
+
+    #[test]
+    fn pr69_r5_23_missing_filenames_remain_readable_above_the_warning_footer() {
+        use mdshared_ui::infobar::{InfoBar, Severity};
+        use mdshared_ui::host::Event;
+        use mdshared_ui::keys::KeyName;
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut c = Composer::new("Forward", "", &opening("ada@example.com", "", "Workshop"));
+        let names = (1..=18).map(|i| (format!("Workshop {i:02} Venue access and arrival instructions for everyone.pdf"), 3062)).collect::<Vec<_>>();
+        let window = Rect::new(0.0, 0.0, 520.0, 480.0);
+        let pal = &mdshared_ui::theme::LIGHT;
+        for count in [3, 18] {
+            c.show_send_warning(SendWarn::missing_files("The other account did not answer", &names[..count], None));
+            draw_warn(&mut p, pal, window, &mut c, false);
+            let footer = c.rect(Part::WarnSend).unwrap();
+            let view = c.missing_review.view;
+            assert!(view.bottom() <= footer.y && footer.bottom() <= window.bottom());
+            assert_eq!(c.missing_review.scrollbar().is_some(), count == 18);
+            let warning = c.warn.as_ref().unwrap();
+            let lines = warning.msg.lines().collect::<Vec<_>>();
+            assert_eq!(lines, names[..count].iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>());
+            let width = view.w - if count == 18 { 12.0 } else { 0.0 };
+            let total = (1..=count).map(|n| {
+                InfoBar::new(Severity::Warning, warning.title.clone(), lines[..n].join("\n"))
+                    .closable(false).icon(icons::CLIP).height(&mut p, width)
+            }).collect::<Vec<_>>();
+            assert_eq!(c.missing_review.height, total[count - 1]);
+            let mut visible = vec![false; count];
+            loop {
+                let top = c.missing_review.offset;
+                for (index, bottom) in total.iter().enumerate() {
+                    let first = index.checked_sub(1).map_or(0.0, |prev| total[prev]);
+                    visible[index] |= (top <= first) && (*bottom <= top + view.h + 0.01);
+                }
+                if top >= c.missing_review.max_offset() { break; }
+                assert_eq!(c.warn_event(&key(KeyName::Down, false)), WarnDo::Take(true));
+                draw_warn(&mut p, pal, window, &mut c, false);
+                assert_eq!(c.rect(Part::WarnSend), Some(footer));
+            }
+            assert!(visible.into_iter().all(|seen| seen), "all {count} filenames must be fully reachable");
+            if count == 18 {
+                assert_eq!(c.missing_review.offset, c.missing_review.max_offset());
+                assert_eq!(c.warn_event(&key(KeyName::Home, false)), WarnDo::Take(true));
+                assert_eq!(c.warn_event(&key(KeyName::PageDown, false)), WarnDo::Take(true));
+                assert_eq!(c.warn_event(&key(KeyName::Home, false)), WarnDo::Take(true));
+                c.warn_event(&Event::PointerMove { x: view.cx(), y: view.cy() });
+                assert_eq!(c.warn_event(&Event::Wheel { dx: 0.0, dy: -24.0, precise: false }), WarnDo::Take(true));
+                assert_eq!(c.missing_review.offset, 24.0);
+            }
+        }
+    }
+
+    #[test]
+    fn pr69_r4_17_each_warning_requires_its_own_approval() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", ""));
+        c.set_body_text("Please see the attached floor plan.");
+        let failed = review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Attachment);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        let out = c.approve_send_warning().unwrap().outgoing;
+        assert!(c.approve_send_warning().is_none(), "a completed attempt can only submit once");
+        assert!(out.subject.is_empty() && out.to.contains("ada@example.com"));
+        assert!(out.attachments.is_empty() && out.inline.is_empty());
+        assert!(!out.html.unwrap_or_default().contains(&failed));
+    }
+
+    #[test]
+    fn pr69_r4_18_undo_send_restores_local_image_bytes_and_retry() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Correct the drawing"));
+        let failed = review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let kept = review_inline_image(&mut c, "Control.png", [0, 190, 190, 255], Ok("control-blob".into()));
+        c.sync_body();
+        let snapshot = c.undo_send_body();
+        let html = crate::rte::html::export(&snapshot.doc);
+        assert!(html.contains(&failed) && html.contains(&kept), "{html}");
+        crate::rte::set_doc(snapshot.doc.clone());
+        let mut reopened = Composer::new("New message", "", &opening("ada@example.com", "", "Correct the drawing"));
+        reopened.restore_undo_send_body_state(&snapshot);
+        let body = reopened.rich_body.as_ref().unwrap();
+        let (_, image, error) = body.failed_image_review().next().unwrap();
+        assert_eq!(image.cid.as_deref(), Some(failed.as_str()));
+        assert_eq!(error, "Upload refused");
+        assert_eq!(crate::rte::image_pixels(image).unwrap().get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert!(!reopened.upload_inline_image(&failed));
+        reopened.resolve_failed_clipboard_images(false);
+        assert!(reopened.upload_inline_image(&failed));
+    }
+
+    #[test]
+    fn pr69_r4_19_canceling_omission_keeps_the_missing_forwarded_file_warning() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("Forward", "", &opening("ada@example.com", "", "Meeting"));
+        c.missing = Some("minutes.pdf: the other account did not answer".into());
+        c.missing_files = vec![("minutes.pdf".into(), 42)];
+        review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Missing);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        c.cancel_send_warning();
+        c.set_text(Fld::Subject, "Updated meeting");
+        assert_eq!(c.saved_form().missing_files, [("minutes.pdf".into(), 42)]);
+        assert!(c.missing.as_deref().unwrap().contains("minutes.pdf"));
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Missing);
+        assert!(c.warn.as_ref().unwrap().msg.contains("minutes.pdf"));
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        let out = c.approve_send_warning().unwrap().outgoing;
+        assert_eq!(out.subject, "Updated meeting");
+        assert!(out.attachments.is_empty() && out.inline.is_empty());
+        assert_eq!(c.saved_form().missing_files, [("minutes.pdf".into(), 42)]);
+    }
+
+    fn review_attempt(c: &mut Composer, prefs: &crate::settings::Settings, at: Option<i64>) -> Option<ReviewedSend> {
+        c.sync_body();
+        let compose::SendCheck::Go(out, delay, warnings) = c.check_send(prefs, at) else { panic!("draft failed validation") };
+        c.review_send(out, delay, warnings)
+    }
+
+    #[test]
+    fn merged_untouched_draft_retention_and_review_preserve_saved_mime() {
+        let (_feature, _prefs) = rich_prefs();
+        let text = "Please call me at 020 7946 0123.\n";
+        let html = "<p>Please <em>call</em> me.</p>";
+        let (opening, _) = compose::start_draft(&serde_json::json!({
+            "id": "draft", "to": [{"email":"pat@example.org"}],
+            "textBody": [{"partId":"t","type":"text/plain"}], "htmlBody": [{"partId":"h","type":"text/html"}],
+            "bodyValues": {"t":{"value":text},"h":{"value":html}}
+        }));
+        let mut c = Composer::new("Draft", "", &opening);
+        assert!(c.should_keep_draft(compose::snapshot().draft_id().is_some(), false));
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        c.cancel_send_warning();
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        let outgoing = c.approve_send_warning().unwrap().outgoing;
+        assert_eq!((outgoing.text.as_str(), outgoing.html.as_deref()), (text, Some(html)));
+        assert_eq!(outgoing.to, "pat@example.org");
+    }
+
+    #[test]
+    fn merged_review_uses_authored_placeholders_and_omits_only_failed_image() {
+        let (_feature, _prefs) = rich_prefs();
+        let source = serde_json::json!({
+            "subject": "Original", "from": [{"email":"sender@example.org"}],
+            "textBody": [{"partId":"t","type":"text/plain"}],
+            "bodyValues": {"t":{"value":"Imported {{source_only}}."}}
+        });
+        let mut opening = compose::start(compose::ComposeKind::Forward, Some(&source), "", &[]);
+        opening.to = "pat@example.org".into();
+        opening.subject.clear();
+        let mut c = Composer::new("Forward", "", &opening);
+        assert!(c.replace_body_range(0..0, "Please check {{deadline}}.\n"));
+        let failed = review_inline_image(&mut c, "Failed.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let kept = review_inline_image(&mut c, "Kept.png", [0, 190, 190, 255], Ok("good-blob".into()));
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        let warn = c.warn.as_ref().unwrap();
+        assert_eq!(warn.kind, WarnKind::Placeholder);
+        assert_eq!(warn.msg, "{{deadline}}.");
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        let outgoing = c.approve_send_warning().unwrap().outgoing;
+        assert!(outgoing.text.contains("Imported {{source_only}}."));
+        assert_eq!(outgoing.inline.iter().map(|(cid, p)| (cid.as_str(), p.name.as_str())).collect::<Vec<_>>(), [(kept.as_str(), "Kept.png")]);
+        assert!(!outgoing.html.unwrap().contains(&failed));
+        assert!(c.undo_send_body().has_failed_images());
+    }
+
+    #[test]
+    fn merged_recovery_keeps_retry_and_distinct_tray_files_with_plain_default() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New", "", &opening("pat@example.org", "", "Files"));
+        let failed = review_inline_image(&mut c, "Failed.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let tray = ["agenda.pdf", "handout.pdf"].map(|name| crate::jmap::Attachment {
+            name: name.into(), blob_id: "shared-blob".into(), mime: "application/pdf".into(), size: 42,
+        });
+        compose::add_attachments(tray.to_vec());
+        c.sync_body();
+        let draft = compose::outgoing(&c.saved_form());
+        let mut entry = crate::recovery::Entry::from_outgoing("draft", "demo", "New", "", 0, &draft);
+        c.keep_local_images(&mut entry);
+
+        crate::settings::set_pref("plainTextMode", true.into());
+        let (doc, quoted_inline, complete) = entry.document();
+        assert!(complete);
+        let restored = entry.to_outgoing();
+        compose::set_recovered(compose::Recovered {
+            in_reply_to: vec![], references: vec![], answering: None, forwarding: false,
+            attachments: restored.attachments, draft_id: None, draft_account: None, quoted_inline,
+        });
+        compose::set_recovery_mode(true);
+        crate::rte::set_doc(doc);
+        let mut c = Composer::new("New", "", &opening("pat@example.org", "", "Files"));
+        c.recovery = entry.id.clone();
+        c.recovered_html = entry.html.is_some();
+        c.restore_local_image_failures(&entry);
+        assert!(c.should_keep_draft(false, false));
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        let outgoing = c.approve_send_warning().unwrap().outgoing;
+        assert!(outgoing.inline.is_empty() && outgoing.html.is_none());
+        assert_eq!(outgoing.attachments.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["agenda.pdf", "handout.pdf"]);
+
+        let snapshot = c.undo_send_body();
+        crate::rte::set_doc(snapshot.doc.clone());
+        let mut c = Composer::new("New", "", &opening("pat@example.org", "", "Files"));
+        c.restore_undo_send_body_state(&snapshot);
+        assert!(!c.upload_inline_image(&failed));
+        c.resolve_failed_clipboard_images(false);
+        assert!(c.upload_inline_image(&failed));
+        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Stop(why) if why.contains("finish uploading")));
+    }
+
+    #[test]
+    fn merged_template_edits_keep_reply_work_and_freeze_recipients_after_review() {
+        let (_feature, _prefs) = rich_prefs();
+        let opening = compose::start(compose::ComposeKind::Reply, Some(&reply_msg()), "", &[]);
+        let mut c = Composer::new("Reply", "", &opening);
+        assert!(!c.should_keep_draft(false, false));
+        let before = c.template_state();
+        c.insert_template_body(&serde_json::json!({"body":"{{deadline}}"}), &Default::default());
+        c.merge_template_recipients(Fld::Cc, "ada@example.org");
+        c.record_template(before);
+        assert!(c.should_keep_draft(false, false));
+        c.set_text(Fld::To, "pat@example.org");
+        c.set_text(Fld::Cc, "");
+        c.set_text(Fld::Bcc, "ada@example.org");
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Placeholder);
+        c.cancel_send_warning();
+        assert!(c.undo_body());
+        assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Redo));
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        let out = c.approve_send_warning().unwrap().outgoing;
+        assert_eq!((out.to.as_str(), out.cc.as_str(), out.bcc.as_str()), ("pat@example.org", "", "ada@example.org"));
+    }
+
+    #[test]
+    fn merged_long_placeholder_is_readable_before_its_own_approval() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New", "", &opening("pat@example.org", "", ""));
+        let text = (0..24).map(|i| format!("{{{{field_{i:02}_{} }}}}", "x".repeat(60))).collect::<Vec<_>>().join("\n");
+        assert!(c.insert_body_text(&text));
+        c.body_dirty = true;
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Placeholder);
+        let mut bitmap = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let window = Rect::new(0.0, 0.0, 520.0, 480.0);
+        let pal = &mdshared_ui::theme::LIGHT;
+        draw_warn(&mut painter, pal, window, &mut c, false);
+        let footer = c.rect(Part::WarnSend).unwrap();
+        assert!(footer.bottom() <= window.bottom());
+        assert!(c.warn.as_ref().unwrap().scroll_max > 0.0);
+        assert!(c.approve_send_warning().is_none());
+        assert!(c.warn.as_ref().unwrap().msg.contains("field_23_"));
+        assert_eq!(c.warn_event(&key(mdshared_ui::keys::KeyName::End, false)), WarnDo::Take(true));
+        draw_warn(&mut painter, pal, window, &mut c, false);
+        assert_eq!(c.rect(Part::WarnSend), Some(footer));
+        assert!(c.approve_send_warning().is_some());
+    }
+
+    #[test]
+    fn editing_during_review_invalidates_prior_approvals() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", ""));
+        c.set_body_text("Please see the attached agenda.");
+        c.body_dirty = true;
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Attachment);
+        c.set_text(Fld::To, "sol@example.com");
+        assert!(c.approve_send_warning().is_none());
+        assert!(c.warn.is_none());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+    }
+
+    #[test]
+    fn send_review_key_tracks_recipients_subject_and_body() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New", "", &opening("pat@example.org", "", "Subject"));
+        let mut key = c.send_review_key();
+        for (field, text) in [(Fld::To, "to@example.org"), (Fld::Cc, "cc@example.org"),
+            (Fld::Bcc, "bcc@example.org"), (Fld::Subject, "Another subject")] {
+            c.set_text(field, text);
+            let next = c.send_review_key();
+            assert_ne!(key, next, "{field:?}");
+            assert_eq!(next, c.send_review_key());
+            key = next;
+        }
+        assert!(c.insert_body_text("Changed text"));
+        c.body_dirty = true;
+        c.sync_body();
+        assert_ne!(key, c.send_review_key());
+    }
+
+    #[test]
+    fn send_warnings_are_told_from_errors() {
+        let mut w = SendWarn::from_check(compose::SendWarning::Attachment, None);
+        assert_eq!(w.focus, Part::WarnBack);
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnSend);
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnDont);
+        w.step(false);
+        assert_eq!(w.focus, Part::WarnSend);
+        let mut w = SendWarn::missing("Not copied: plan.pdf: no connection", None);
+        assert_eq!((w.kind, w.kind.key(), w.kind.check_label(), w.focus), (WarnKind::Missing, "", "", Part::WarnBack));
+        assert_eq!(w.heading(), "Send without the attachments?");
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnSend);
+        w.step(true);
+        assert_eq!(w.focus, Part::WarnBack);
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New", "", &opening("", "", ""));
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Recipient(0, why) if why == compose::RECIPIENT_REQUIRED));
+        assert!(c.warn.is_none());
+        let w = SendWarn::from_check(compose::SendWarning::Subject, None);
+        assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
+        assert_eq!(SendWarn::from_check(compose::SendWarning::Confirm, None).kind, WarnKind::Confirm);
+    }
+
+    #[test]
+    fn switching_from_a_canceled_schedule_to_send_computes_a_new_warning_set() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", ""));
+        c.set_body_text("Please see the enclosed agenda.");
+        c.body_dirty = true;
+        let prefs = crate::settings::Settings::with_prefs([("sendConfirmation".into(), true.into())].into_iter().collect());
+        assert!(review_attempt(&mut c, &prefs, Some(4_000_000_000_000)).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        c.warn.as_mut().unwrap().dont = true;
+        assert!(c.approve_send_warning().is_none());
+        c.cancel_send_warning();
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Confirm);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Attachment);
+        assert!(c.approve_send_warning().unwrap().disable_warnings.is_empty());
+    }
+
+    #[test]
+    fn send_review_key_changes_if_an_image_failure_changes() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Floor plan"));
+        let cid = review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        c.sync_body();
+        let key = c.send_review_key();
+        c.clipboard_image_result(&cid, &Err("Connection lost".into()));
+        assert_ne!(key, c.send_review_key());
+    }
+
+    #[test]
+    fn pr69_r4_21_scheduled_omission_names_the_action_and_delivery_time() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Floor plan"));
+        review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let at = crate::schedule::parse_local("2027-01-12", "13:00").unwrap().timestamp_millis();
+        let warning = c.clipboard_image_warning(Some(at)).unwrap();
+        let (label, delivery) = warning.image_omission_action();
+        assert_eq!(label, "Schedule without these images");
+        let delivery = delivery.unwrap();
+        assert!(delivery.contains("13:00") || delivery.contains("1:00"), "{delivery}");
+        assert_eq!(c.clipboard_image_warning(None).unwrap().image_omission_action(), ("Send anyway", None));
+    }
+
+    #[test]
+    fn pr69_r3_13_approving_omission_preserves_the_editable_draft() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        let failed = review_inline_image(&mut c, "Seating plan.png", [0, 0, 255, 255], Err("Upload failed".into()));
+        let kept = review_inline_image(&mut c, "Teal control.png", [0, 190, 190, 255], Ok("teal-blob".into()));
+        c.sync_body();
+        let mut prefs = crate::settings::Settings::load();
+        prefs.prefs.insert("emptySubjectWarningEnabled".into(), true.into());
+        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Recipient(0, why) if why == compose::RECIPIENT_REQUIRED));
+        c.recip[0] = "ada@example.test".into();
+        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Go(_, _, warnings) if warnings.contains(&compose::SendWarning::Subject)));
+        c.fields[Fld::Subject as usize].0.field_mut().set_text("Floor plan");
+        let compose::SendCheck::Go(out, _, warnings) = c.check_send(&prefs, None) else { panic!("draft failed validation") };
+        assert!(warnings.is_empty());
+        assert!(c.clipboard_image_warning(None).is_some());
+        let html = out.html.unwrap();
+        assert!(!html.contains(&failed) && html.contains(&kept));
+        assert_eq!(out.inline[0].0, kept);
+        assert_eq!(out.inline.len(), 1);
+        assert!(!out.text.contains("Seating plan.png"));
+        assert!(c.rich_body.as_ref().unwrap().unresolved_images().any(|(img, err)| {
+            img.cid.as_deref() == Some(&failed) && img.bytes.is_some() && err.is_some()
+        }));
+        let draft = compose::outgoing(&c.saved_form());
+        let mut recovery = crate::recovery::Entry::from_outgoing("draft", "demo", "Draft", "", 0, &draft);
+        c.keep_local_images(&mut recovery);
+        assert!(recovery.html.as_deref().unwrap().contains(&failed));
+        assert!(recovery.local_image_failures().any(|(cid, _)| cid == failed));
+    }
+
+    #[test]
+    fn pr69_r3_15_omission_review_identifies_each_failed_image() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        review_inline_image(&mut c, "Seating plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        review_inline_image(&mut c, "Teal control.png", [0, 190, 190, 255], Ok("teal-blob".into()));
+        review_inline_image(&mut c, "Room dimensions.png", [255, 220, 0, 255], Err("Network disconnected".into()));
+        let review = |c: &Composer| c.rich_body.as_ref().unwrap().failed_image_review().map(|(position, img, err)| {
+            (position, img.name.clone(), err.to_string(), crate::rte::image_pixels(img).unwrap().get_pixel(0, 0).0)
+        }).collect::<Vec<_>>();
+        assert_eq!(review(&c), vec![
+            (1, "Seating plan.png".into(), "Upload refused".into(), [0, 0, 255, 255]),
+            (3, "Room dimensions.png".into(), "Network disconnected".into(), [255, 220, 0, 255]),
+        ]);
+        for n in 0..5 {
+            review_inline_image(&mut c, "Clipboard image.png", [n, 0, 0, 255], Err("Try again".into()));
+        }
+        c.show_send_warning(c.clipboard_image_warning(None).unwrap());
+        let mut bitmap = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let window = Rect::new(0.0, 0.0, 520.0, 480.0);
+        let pal = &mdshared_ui::theme::LIGHT;
+        draw_warn(&mut painter, pal, window, &mut c, false);
+        let next = c.rect(Part::WarnImageNext).unwrap();
+        let send = c.rect(Part::WarnSend).unwrap();
+        assert!(next.bottom() <= send.y && send.bottom() <= window.bottom(), "next {next:?}, send {send:?}");
+        let wheel = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: -48.0, precise: false };
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
+        draw_warn(&mut painter, pal, window, &mut c, false);
+        assert_eq!(c.image_review.first + c.image_review.visible, 7);
+        assert!(c.rect(Part::WarnImagePrevious).is_some());
+    }
+
+    #[test]
+    fn pr69_1_popup_padding_shields_send_and_discard() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        review_suggestions(&mut c);
+        draw_review_composer(&mut c, &review_look(Part::Field(Fld::Bcc)));
+        let view = c.sugg.as_ref().unwrap().view;
+        for (part, x) in [(Part::Send, view.x + 1.0), (Part::Discard, view.right() - 1.0)] {
+            let y = c.rect(part).unwrap().cy().min(view.bottom() - 1.0);
+            assert!(view.contains(x, y));
+            let target = c.part_at(x, y);
+            assert!(target.is_some() && !matches!(target, Some(Part::Send | Part::Discard | Part::Body)), "{part:?}: {target:?}");
+        }
+    }
+
+    #[test]
+    fn pr69_2_wheel_accumulates_without_replacing_the_keyboard_pick() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        review_suggestions(&mut c);
+        draw_review_composer(&mut c, &review_look(Part::Field(Fld::Bcc)));
+        let view = c.sugg.as_ref().unwrap().view;
+        for _ in 0..39 { assert!(c.scroll_list(view.cx(), view.cy(), -1.0)); }
+        assert_eq!(c.highlight(), 0);
+        assert_eq!(c.sugg.as_ref().unwrap().first, 0);
+        assert!(c.scroll_list(view.cx(), view.cy(), -1.0));
+        assert_eq!(c.sugg.as_ref().unwrap().first, 1);
+        assert_eq!(c.highlight(), 0);
+        assert_eq!(c.visible_suggestion_pick(), None);
+        assert_eq!(c.part_at(view.cx(), view.y + SUGG_PAD + 1.0), Some(Part::Sugg(1)));
+        c.step_sugg(true);
+        assert_eq!(c.visible_suggestion_pick(), Some(1));
+    }
+
+    #[test]
+    fn pr69_5_failed_image_stays_in_the_document_with_its_bytes() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        let image = crate::rte::clipboard_image(arboard::ImageData { width: 1, height: 1, bytes: vec![0, 0, 255, 255].into() }).unwrap();
+        let cid = image.cid.clone().unwrap();
+        c.rich_body.as_mut().unwrap().apply_format(|editor| editor.insert_image(image));
+        let doc = c.clipboard_image_result(&cid, &Err("Upload failed".into())).unwrap();
+        assert!(doc.blocks.iter().any(|b| matches!(&b.kind, crate::rte::model::Kind::Image(img)
+            if img.cid.as_deref() == Some(&cid) && img.bytes.is_some())));
+        assert!(!c.upload_inline_image(&cid));
+        c.note.clear();
+        assert_eq!(c.clipboard_image_warning(None).unwrap().kind, WarnKind::InlineImages);
+        c.resolve_failed_clipboard_images(false);
+        assert!(c.upload_inline_image(&cid));
+        c.clipboard_image_result(&cid, &Err("Failed again".into()));
+        c.resolve_failed_clipboard_images(true);
+        assert!(c.clipboard_image_warning(None).is_none());
+        assert!(!c.unresolved_clipboard_images());
+    }
+
+    #[test]
+    fn pr69_6_a_cid_image_draft_reopens_rich_and_keeps_its_outgoing_part() {
+        let (_feature, _prefs) = rich_prefs();
+        let (opening, _) = compose::start_draft(&serde_json::json!({
+            "id":"cid-draft", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":r#"<p>Review</p><img src="cid:scan" alt="Scan">"#}},
+            "attachments":[{"cid":"scan","blobId":"scan-blob","name":"Scan.png","type":"image/png","size":20}]
+        }));
+        let mut c = Composer::new("Draft", "", &opening);
+        assert!(c.format_editor().is_some());
+        c.rich_body.as_mut().unwrap().select(0..6);
+        assert!(c.apply_format(Format::Mark(crate::rte::model::Mark::Bold)));
+        c.sync_body();
+        let outgoing = compose::outgoing(&c.saved_form());
+        assert_eq!(outgoing.inline[0].1.blob_id, "scan-blob");
+        let html = outgoing.html.unwrap();
+        assert!(html.contains("<strong>Review</strong>") && html.contains("cid:scan"), "{html}");
+    }
+
+    #[test]
+    fn pr69_8_scrolling_the_tray_moves_focus_off_a_hidden_remove_button() {
+        compose::reset();
+        compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+            blob_id: i.to_string(), name: format!("attachment-number-{i}-agenda.pdf"),
+            mime: "application/pdf".into(), size: 410_000,
+        }).collect());
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.atts_open = true;
+        let focus = Part::AttRemove(9);
+        draw_review_composer(&mut c, &review_look(focus));
+        let last = c.rect(focus).unwrap();
+        assert!(c.scroll_list(last.cx(), last.cy(), 800.0));
+        assert_eq!(c.attachment_focus_after_scroll(focus), Part::AttMore);
+    }
+
+    #[test]
+    fn comp9_autocomplete_keeps_the_keyboard_pick_inside_the_window() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        review_suggestions(&mut c);
+        for _ in 0..8 { c.step_sugg(true); }
+        draw_review_composer(&mut c, &review_look(Part::Field(Fld::Bcc)));
+        let pick = c.rect(Part::Sugg(8)).unwrap();
+        assert!(pick.h > 0.0 && pick.bottom() <= 480.0, "{pick:?}");
+        assert!(c.parts.iter().filter(|(p, _)| matches!(p, Part::Sugg(_))).all(|(_, r)| r.bottom() <= 480.0));
+        assert!(c.scroll_list(pick.cx(), pick.cy(), 400.0));
+        draw_review_composer(&mut c, &review_look(Part::Field(Fld::Bcc)));
+        assert!(c.rect(Part::Sugg(0)).is_some());
+        assert_eq!(c.highlight(), 8);
+        assert_eq!(c.visible_suggestion_pick(), None);
+    }
+
+    #[test]
+    fn comp10_expanded_attachment_tray_keeps_the_disclosure_in_view() {
+        compose::reset();
+        compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+            blob_id: i.to_string(), name: format!("attachment-number-{i}-agenda.pdf"),
+            mime: "application/pdf".into(), size: 410_000,
+        }).collect());
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.atts_open = true;
+        draw_review_composer(&mut c, &review_look(Part::AttMore));
+        let more = c.rect(Part::AttMore).unwrap();
+        let last_visible = c.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_))).last().unwrap().1;
+        assert!(more.y >= last_visible.bottom(), "{more:?} overlaps the file row {last_visible:?}");
+        assert_eq!(c.stops().into_iter().filter(|p| matches!(p, Part::AttRemove(_))).count(), 10);
+        assert!(c.scroll_list(last_visible.cx(), last_visible.cy(), -800.0));
+        draw_review_composer(&mut c, &review_look(Part::AttMore));
+        let last = c.rect(Part::AttRemove(9)).unwrap();
+        assert_eq!(c.part_at(last.cx(), last.cy()), Some(Part::AttRemove(9)));
+        assert_eq!(c.rect(Part::AttMore), Some(more));
+    }
+
+    #[test]
+    fn comp11_plain_draft_reopens_with_formatting_available_and_plain_export() {
+        let (feature, _prefs) = rich_prefs();
+        let draft = serde_json::json!({
+            "id": "draft", "textBody": [{"partId": "t", "type": "text/plain"}],
+            "bodyValues": {"t": {"value": "Workshop slides"}}
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        assert!(c.format_editor().is_some());
+        assert!(compose::outgoing(&c.form()).html.is_none());
+        c.rich_body.as_mut().unwrap().select(0..8);
+        assert!(c.apply_format(Format::Mark(crate::rte::model::Mark::Bold)));
+        c.sync_body();
+        assert!(compose::outgoing(&c.saved_form()).html.unwrap().contains("<strong>Workshop</strong>"));
+        drop(feature);
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+        let (opening, _) = compose::start_draft(&draft);
+        let c = Composer::new("Draft", "", &opening);
+        assert!(c.format_editor().is_none());
+        assert!(compose::outgoing(&c.form()).html.is_none());
+    }
+
+    #[test]
+    fn comp16_hover_keeps_recipient_chip_rects_fixed() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.set_text(Fld::To, "Alex Smith <alex@first.com>, Alex Smith <alex@second.com>");
+        let first = Part::Chip(Fld::To, 0);
+        let second = Part::Chip(Fld::To, 1);
+        let chips = c.chips(Fld::To);
+        assert_eq!(chip_label(&chips[0], [&chips[1].full[..]].into_iter()), "Alex Smith · first.com");
+        let mut look = review_look(Part::Field(Fld::To));
+        draw_review_composer(&mut c, &look);
+        let before = (c.rect(first), c.rect(second));
+        look.hover = Some(first);
+        draw_review_composer(&mut c, &look);
+        assert_eq!((c.rect(first), c.rect(second)), before);
+    }
+
+    #[test]
+    fn comp17_sub_address_remembers_the_committed_to_domain() {
+        compose::reset();
+        let _prefs = crate::settings::CacheScope::new();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.set_text(Fld::To, "Ada Fernwood <ada@workshop.example>");
+        c.fields[Fld::To as usize].0.field_mut().set_text("person@typed.example");
+        assert_eq!(crate::subaddr::offered(&c.text(Fld::To)).1[0], "workshop");
+        assert_eq!(crate::subaddr::recipients(&c.text(Fld::To)), ["ada@workshop.example", "person@typed.example"]);
+        c.open_sub_address();
+        c.over.as_mut().unwrap()[1].0.field_mut().set_text("slides");
+        assert!(c.commit_override());
+        assert_eq!(crate::settings::snapshot()[crate::identities::KEY_SUB_TAGS]["tagSuggestions"]["workshop.example"][0], "slides");
+    }
 
     fn attach_test_pdf() {
         compose::add_attachments(vec![crate::jmap::Attachment {
@@ -4183,7 +5593,8 @@ mod tests {
         c.from_chosen = true;
         c.record_template(before);
         let cid = crate::rte::pending_inline_images()[0].0.clone();
-        crate::rte::set_image_blob(&cid, "template-logo");
+        let doc = c.clipboard_image_result(&cid, &Ok("template-logo".into())).unwrap();
+        compose::commit_rich_document(doc);
         assert!(c.body_menu_action(MenuAction::Undo));
         assert!(c.text(Fld::Subject).is_empty() && c.text(Fld::Cc).is_empty());
         assert_eq!(c.text(Fld::To), "Original <original@example.com>");
@@ -4241,7 +5652,7 @@ mod tests {
             let files: Vec<_> = out.attachments.iter().map(|file| file.name.as_str()).collect();
             assert!(files.contains(&"client-map.png") && files.contains(&"team-plan.png"), "{kind:?}: {files:?}");
             let prefs = crate::settings::Settings::with_prefs(Default::default());
-            assert!(matches!(compose::check_send(&mut fields.clone(), &prefs, None, ""), compose::SendCheck::Go(..)));
+            assert!(matches!(compose::check_send(&mut fields.clone(), &prefs, None), compose::SendCheck::Go(_, _, warnings) if warnings.is_empty()));
         }
     }
 
@@ -4291,16 +5702,14 @@ mod tests {
             assert_eq!(out.text, saved.text);
             assert_eq!(out.html.as_ref(), if plain { None } else { saved.html.as_ref() });
             let prefs = crate::settings::Settings::with_prefs(Default::default());
-            let checked = compose::check_send(&mut fields, &prefs, None, "");
-            assert!(matches!(checked, compose::SendCheck::Go(..)), "plain={plain}, origins={:?}: {}", out.body_origins, match checked {
-                compose::SendCheck::Stop(ref reason) => reason, _ => "draft validation failed",
-            });
+            assert!(matches!(compose::check_send(&mut fields, &prefs, None),
+                compose::SendCheck::Go(_, _, warnings) if warnings.is_empty()), "plain={plain}, origins={:?}", out.body_origins);
             assert!(composer.replace_body_range(0..0, "New note. "));
             composer.sync_body();
             let mut edited = composer.form();
             let out = compose::outgoing(&edited);
             assert!(out.text.starts_with("New note.") && out.text.contains("Telephone fallback: 020 7946 0123."));
-            assert!(matches!(compose::check_send(&mut edited, &prefs, None, ""), compose::SendCheck::Go(..)));
+            assert!(matches!(compose::check_send(&mut edited, &prefs, None), compose::SendCheck::Go(_, _, warnings) if warnings.is_empty()));
         }
     }
 
@@ -4335,7 +5744,8 @@ mod tests {
             composer.sync_body();
             let mut fields = composer.form();
             let prefs = crate::settings::Settings::with_prefs(Default::default());
-            assert!(matches!(compose::check_send(&mut fields, &prefs, None, ""), compose::SendCheck::Stop(reason) if reason.contains("{{deadline}}")));
+            assert!(matches!(compose::check_send(&mut fields, &prefs, None), compose::SendCheck::Go(_, _, warnings)
+                if warnings == [compose::SendWarning::Placeholder(vec!["{{deadline}}".into()])]));
         }
     }
 
@@ -4626,7 +6036,7 @@ mod tests {
     fn round3_warning_scrollbar_pages_and_captures_the_thumb() {
         use mdshared_ui::host::{Button, Event};
         let mut c = Composer::new("New", "", &compose::Opening::default());
-        let mut warn = SendWarn::missing("Long file list", None);
+        let mut warn = SendWarn::from_check(compose::SendWarning::Placeholder(vec!["{{editable}}".into()]), None);
         warn.scroll_viewport = Rect::new(0.0, 50.0, 105.0, 120.0);
         warn.scroll_max = 150.0;
         c.warn = Some(warn);
@@ -4799,7 +6209,7 @@ mod tests {
             "bodyValues":{"h":{"value":html::export(&Doc { blocks })}},
             "attachments":[{"cid":"photo","blobId":"photo-blob","type":"image/png","name":"Photo.png"}]});
         let (opening, _) = compose::start_draft(&draft);
-        let mut c = Composer::new("Reply", "", &opening);
+        let mut c = Composer::new_with_editor("Reply", "", &opening, false);
         attach_test_pdf();
         let original = c.body.text().to_owned();
         let at = original.find("Below").unwrap();
@@ -4843,7 +6253,7 @@ mod tests {
                 {"cid":"photo-b","blobId":"blob-b","type":"image/png","name":"B.png"}
             ]});
         let (opening, _) = compose::start_draft(&draft);
-        let mut c = Composer::new("Draft", "", &opening);
+        let mut c = Composer::new_with_editor("Draft", "", &opening, false);
         let marker = c.images[0].marker.clone();
         let at = c.body.text().find(&marker).unwrap();
         let a_line = at..at + marker.len() + 1;
@@ -6361,9 +7771,9 @@ mod tests {
         }));
         assert!(compose::reopened());
         let mut c = Composer::new_with_editor("Draft", "", &opening, true);
-        assert!(!c.rich_body_active());
+        assert!(c.rich_body_active());
         c.reload_body_with_editor(true);
-        assert!(!c.rich_body_active());
+        assert!(c.rich_body_active());
     }
 
     #[test]
@@ -6832,7 +8242,7 @@ mod tests {
             "attachments":[{"cid":"example@example.test","blobId":"picture","type":"image/png","size":42}]
         });
         let (opening, _) = compose::start_draft(&draft);
-        let mut c = Composer::new("Draft", "", &opening);
+        let mut c = Composer::new_with_editor("Draft", "", &opening, false);
         let marker = c.images[0].marker.clone();
         let insert_at = c.body.text().find("After image").unwrap();
         assert!(c.replace_body_range(insert_at..insert_at, &format!("{marker}\n")));
@@ -6844,7 +8254,7 @@ mod tests {
         reopened["id"] = json!("saved");
         reopened["bodyValues"]["h"]["value"] = json!(saved.html.unwrap());
         let (opening, _) = compose::start_draft(&reopened);
-        let mut c = Composer::new("Draft", "", &opening);
+        let mut c = Composer::new_with_editor("Draft", "", &opening, false);
         assert_ne!(c.images[0].marker, c.images[1].marker);
         let start = c.body.text().find("After image").unwrap();
         c.body.select_range(start..c.body.text().len());
@@ -7182,14 +8592,12 @@ mod tests {
     }
 
     #[test]
-    fn send_warnings_are_told_from_errors() {
-        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None).unwrap();
+    fn send_warning_kinds_have_their_own_preferences_and_safe_defaults() {
+        let w = SendWarn::from_check(compose::SendWarning::Subject, None);
         assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
-        // a display name with a comma does not count twice: the parsed list decides
-        let w = SendWarn::classify("Press Send again to send.", None).unwrap();
+        let w = SendWarn::from_check(compose::SendWarning::Confirm, None);
         assert_eq!(w.kind, WarnKind::Confirm);
-        assert!(SendWarn::classify("Add at least one recipient.", None).is_none());
-        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None).unwrap();
+        let mut w = SendWarn::from_check(compose::SendWarning::Attachment, None);
         assert_eq!(w.focus, Part::WarnBack, "the default button is the safe one");
         w.step(true);
         assert_eq!(w.focus, Part::WarnSend);
@@ -7257,7 +8665,7 @@ mod tests {
     fn warned() -> Composer {
         crate::rte::set_doc(crate::rte::model::Doc::default());
         let mut c = Composer::new("New message", "", &opening("ivo@example.com", "", "Plans"));
-        c.warn = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None);
+        c.warn = Some(SendWarn::from_check(compose::SendWarning::Subject, None));
         c.parts.push((Part::Close, Rect::new(900.0, 60.0, 32.0, 32.0)));
         c.parts.push((Part::Send, Rect::new(300.0, 700.0, 96.0, 32.0)));
         c.parts.push((Part::WarnDont, Rect::new(380.0, 400.0, 300.0, 32.0)));

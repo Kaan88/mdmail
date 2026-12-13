@@ -32,7 +32,8 @@ impl Shell {
             }
         }
         if let Some(page) = self.files.page.as_mut() {
-            if blocked || self.view != RailItem::Files || page.edit_menu_rect().is_some() {
+            if blocked || self.view != RailItem::Files || page.edit_menu_rect().is_some()
+                || (!page.bar.holding() && page.details_cover(self.pointer.0, self.pointer.1)) {
                 page.bar.block(cx);
             } else if !obstructed || page.bar.holding() {
                 let extent = page.scroll_extent();

@@ -1,0 +1,148 @@
+{
+  "PR69-17": {
+    "light": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject= hold=5 at=0"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Please see the attached floor plan.",
+          "html": null,
+          "attachments": [],
+          "inline": []
+        }
+      ]
+    },
+    "dark": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject= hold=5 at=0"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Please see the attached floor plan.",
+          "html": null,
+          "attachments": [],
+          "inline": []
+        }
+      ]
+    }
+  },
+  "PR69-18": {
+    "light": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Correct the drawing hold=5 at=0"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Review the plans.\n[Teal control.png]",
+          "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Review the plans.</p><div style=\"\"><img src=\"cid:control@example.test\" alt=\"Teal control.png\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>",
+          "attachments": [
+            {
+              "blobId": "demo",
+              "name": "reference.pdf",
+              "size": 7000
+            }
+          ],
+          "inline": [
+            {
+              "cid": "control@example.test",
+              "blobId": "demo-blob",
+              "name": "Teal control.png",
+              "size": 891
+            }
+          ]
+        }
+      ]
+    },
+    "dark": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Correct the drawing hold=5 at=0"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Review the plans.\n[Teal control.png]",
+          "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Review the plans.</p><div style=\"\"><img src=\"cid:control@example.test\" alt=\"Teal control.png\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>",
+          "attachments": [
+            {
+              "blobId": "demo",
+              "name": "reference.pdf",
+              "size": 7000
+            }
+          ],
+          "inline": [
+            {
+              "cid": "control@example.test",
+              "blobId": "demo-blob",
+              "name": "Teal control.png",
+              "size": 891
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "PR69-19": {
+    "light": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Meeting minutes hold=5 at=0"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Updated:Review this copy.",
+          "html": null,
+          "attachments": [],
+          "inline": []
+        }
+      ]
+    },
+    "dark": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Meeting minutes hold=5 at=0"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Updated:Review this copy.",
+          "html": null,
+          "attachments": [],
+          "inline": []
+        }
+      ]
+    }
+  },
+  "PR69-21": {
+    "light": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Floor plan for tomorrow hold=0 at=1797242400000"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Review the plan.",
+          "html": null,
+          "attachments": [],
+          "inline": []
+        }
+      ]
+    },
+    "dark": {
+      "sent": [
+        "from=robin@example.com to=Ada Fernwood <ada@example.com> cc= bcc= subject=Floor plan for tomorrow hold=0 at=1797242400000"
+      ],
+      "drafts": 0,
+      "content": [
+        {
+          "text": "Review the plan.",
+          "html": null,
+          "attachments": [],
+          "inline": []
+        }
+      ]
+    }
+  }
+}

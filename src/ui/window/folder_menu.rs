@@ -25,6 +25,12 @@ use crate::ui::press::Pressed;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
+use std::time::{Duration, Instant};
+
+const MAIL_DRAG_EXPAND: &str = "mdmail.mail-drag.expand";
+const MAIL_DRAG_SCROLL: &str = "mdmail.mail-drag.scroll";
+const MAIL_DRAG_DWELL: Duration = Duration::from_millis(550);
+const MAIL_DRAG_TICK: Duration = Duration::from_millis(30);
 
 /// A choice of a sidebar menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,10 +72,11 @@ pub enum FCmd {
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
+    MarkRead { scope: String, count: usize },
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
-    MergeContacts { sets: Vec<Vec<String>> },
+    MergeContacts { sets: Vec<super::contacts_view::MergeReview>, skipped: Vec<(String, String)> },
     /// A rule run over a folder would move mail to Trash (Bulwark askTrash): the folder, the
     /// rule's name, the scanned plan and its Email state, and how many go to Trash.
     RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
@@ -81,6 +88,8 @@ pub enum Ask {
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
     RepeatUnconfirmedSend,
     QuitWithoutSaving,
+    QuitDraft(crate::parked::QuitDraft),
+    QuitDiscardDraft(crate::parked::QuitDraft),
     Recovered(Vec<String>),
     RemoveLogin { login: crate::oauth::LoginId, count: usize },
     RemoveOldSignIns,
@@ -135,14 +144,15 @@ impl Ask {
         match self {
             Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
             | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
-            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving => Destructive,
+            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving
+            | Ask::QuitDraft(_) | Ask::QuitDiscardDraft(_) => Destructive,
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, archive_label, .. } => if permanent.is_empty() && (action == "archive" || archive_label.is_some()) { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } | Ask::RetryForward { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::EditableDraftCopy(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
-            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } => Careful,
+            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } | Ask::MarkRead { .. } => Careful,
         }
     }
 }
@@ -150,14 +160,44 @@ impl Ask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AskHit { Yes, No, SaveEditor(crate::ui::confirm::SaveChoice) }
 
+#[test]
+fn bulk_dialog_keeps_full_scope_and_filters_in_wrapped_body() {
+    let shell = Shell::new(true);
+    let query = crate::gsearch::parse("account:robin@example.com is:untagged");
+    let login = crate::oauth::LoginId::from_entry(&json!({"loginId":"robin","user":"robin@example.com"}));
+    let (source, writes) = crate::unified::scope_tests::fixture("robin-mail", "robin", vec![json!({"id":"inbox","role":"inbox"})], vec![
+        json!({"id":"plain","mailboxIds":{"inbox":true},"keywords":{}}),
+        json!({"id":"tagged","mailboxIds":{"inbox":true},"keywords":{"$label:other":true}}),
+    ]);
+    let request = crate::mail_scope::Request::search(query, "All inboxes".into(), &[login]);
+    let resolved = crate::unified::resolved_sources(crate::mail_scope::ResolvedScope { request, ..Default::default() }, vec![source], crate::unified::View::Inboxes);
+    let plan = resolved.prepare(&Default::default()).unwrap();
+    let scope = crate::mail_scope::read_scope_text(&resolved.request.title, &resolved.request.query);
+    let a = Ask::MarkRead { scope, count: plan.count() };
+    let (title, body, _) = shell.ask_words(&a);
+    assert_eq!(title, "Mark 1 message as read?");
+    assert!(body.contains("All inboxes") && body.contains("robin@example.com") && body.contains("No tags"));
+    assert_eq!(*writes.lock().unwrap(), []);
+    assert_eq!(plan.write().0, 1);
+    assert_eq!(*writes.lock().unwrap(), [("robin-mail".into(), "plain".into())]);
+}
+
 /// What a rename field names.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Naming { Folder(String), NewFolder, Tag(String) }
+
+struct DeferredListPress {
+    id: String,
+    many: bool,
+    avatar: bool,
+}
 
 /// The sidebar menus' state in the window.
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    pub(super) pending_read: Option<(u64, String, super::list_head::PendingRead)>,
+    pub(super) mark_read_after_search: Option<u64>,
     pub(super) claude_reply: Option<std::sync::mpsc::Sender<bool>>,
     ask_login: String,
     empty_request: u64,
@@ -168,6 +208,7 @@ pub struct FolderUi {
     ask_hover: Option<AskHit>,
     ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
+    merge_scroll: Option<MergeScroll>,
     /// The question on screen, kept until its exit has played (`dialog::Shown`).
     pub(super) ask_shown: crate::ui::dialog::Shown,
     pub rename: Option<(Naming, Rename)>,
@@ -182,14 +223,30 @@ pub struct FolderUi {
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
-    /// A press on a row of a selection of several: the click it is, held until the release
-    /// (a drag takes the whole selection).
-    deferred: Option<usize>,
+    /// Row identity stays stable if the list reloads between press and release.
+    deferred: Option<DeferredListPress>,
+    expand_at: Option<(Key, Instant)>,
+    drag_scroll_armed: bool,
     /// The id of the next folder the demo makes.
     demo_next: u32,
     pub transfer: Option<super::mail_transfer::Job>,
     folder_menu_at: (f32, f32),
     reorder: Drag<String, FolderDrop>,
+}
+
+struct MergeScroll {
+    offset: f32,
+    extent: Option<kit::scroll::Extent>,
+    bar: kit::scroll::Scroll,
+}
+
+impl MergeScroll {
+    fn by(&mut self, by: f32) {
+        if let Some(extent) = &mut self.extent {
+            self.offset = (self.offset + by).clamp(0.0, (extent.content - extent.view).max(0.0) as f32);
+            extent.offset = self.offset.into();
+        }
+    }
 }
 
 fn same_folder_login(expected: &str, current: &str) -> bool {
@@ -671,31 +728,9 @@ impl Shell {
         });
     }
 
-    /// Mark all as read: the list's rows at once when it shows that folder, the count, then the server.
+    /// The folder and subtree menu share the list command's confirmed-ID writer.
     fn folder_mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, tree: bool) {
-        if let Some((_, account, folder)) = crate::shared_mail::folder_ref(id) {
-            if crate::shared_mail::folder(id).is_none() { return; }
-            return self.mark_query_read(cx, Some(account), json!({"inMailbox": folder}));
-        }
-        let name = self.tree.label(&Key::Folder(id.to_string()));
-        let folders = if tree { crate::folders::subtree(&mail::mailboxes(), id) } else { vec![id.to_string()] };
-        if self.demo {
-            let ids: Vec<_> = mail::list_ids().into_iter().filter(|id| mail::email(id)
-                .is_some_and(|m| folders.iter().any(|f| m["mailboxIds"][f] == true))).collect();
-            mail::patch_local(&ids, |m| m["keywords"]["$seen"] = json!(true));
-            self.mlist.rebuild(mail::list_rows());
-            mail::patch_mailboxes(|boxes| for m in boxes {
-                if m["id"].as_str().is_some_and(|id| folders.iter().any(|f| f == id)) { m["unreadEmails"] = json!(0); }
-            });
-            self.folders_changed(cx);
-        }
-        let id = id.to_string();
-        let done = if tree { format!("{name} and its subfolders marked as read") } else { format!("{name} marked as read") };
-        self.folder_write(move |c| {
-            let folders = if tree { crate::folders::subtree(&c.mailboxes()?, &id) } else { folders };
-            let (_, bad) = c.mark_folders_read(&folders)?;
-            if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
-        }, done);
+        self.mark_sidebar_read(cx, id, tree);
     }
 
     // ---------------- Move to ----------------
@@ -942,6 +977,9 @@ impl Shell {
         self.fm.claude_reply = None;
         // a new question replaces the Settings one: its answer must not leave later
         self.fm.settings_leave = None;
+        self.fm.merge_scroll = matches!(a, Ask::MergeContacts { .. }).then(|| MergeScroll {
+            offset: 0.0, extent: None, bar: kit::scroll::Scroll::new("merge-confirm-bar"),
+        });
         self.fm.ask = Some(a);
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
@@ -954,6 +992,9 @@ impl Shell {
     pub(super) fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
         let folder = |id: &str| self.tree.label(&Key::Folder(id.to_string()));
         match a {
+            Ask::MarkRead { scope, count } => (format!("Mark {} {noun} as read?", count,
+                noun = if *count == 1 { "message" } else { "messages" }),
+                scope.clone(), "Mark as read"),
             Ask::Empty { folder: id, ids } => {
                 let n = ids.len();
                 let noun = if n == 1 { "message" } else { "messages" };
@@ -983,9 +1024,13 @@ impl Shell {
                 format!("Move {trashed} {} to Trash?", if *trashed == 1 { "message" } else { "messages" }),
                 format!("\u{201c}{name}\u{201d} moves {} to Trash. You can restore {} from there.", if *trashed == 1 { "it" } else { "them" }, if *trashed == 1 { "it" } else { "them" }),
                 "Move to Trash"),
-            Ask::MergeContacts { sets } => (
-                if sets.len() == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {} sets of duplicate contacts?", sets.len()) },
-                "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
+            Ask::MergeContacts { sets, .. } => {
+                let title = if sets.len() == 1 { format!("Merge these {} contacts?", sets[0].selection.ids.len()) }
+                    else { format!("Merge {} sets of duplicate contacts?", sets.len()) };
+                let mut text = sets.iter().map(|set| set.summary.as_str()).collect::<Vec<_>>().join("\n\n");
+                text.push_str("\n\nThis cannot be undone.");
+                (title, text, "Merge")
+            }
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
@@ -1009,7 +1054,12 @@ impl Shell {
             Ask::MaskedAddress(_) => ("Create a masked address?".into(),
                 "Mail sent to the new address will be delivered to your account.".into(), "Create address"),
             Ask::CancelSend { .. } => ("Cancel this scheduled send?".into(), "The message will not be sent. It goes back to Drafts.".into(), "Cancel send"),
-            Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::Draft(_) | Ask::QuitDiscardDraft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::QuitDraft(_) => (
+                "A draft couldn’t be saved to Drafts".into(),
+                "Keep your draft on this device to recover it the next time you open mdmail.".into(),
+                "Keep on device and quit",
+            ),
             Ask::EditableDraftCopy(_) => ("This draft has unsupported formatting".into(),
                 "An editable copy keeps the recipients and attachments. The original draft stays in Drafts.".into(), "Create editable copy"),
             Ask::RetryForward { error, .. } => ("Could not load the original message".into(), error.clone(), "Retry"),
@@ -1114,9 +1164,14 @@ impl Shell {
     /// The dialog's answer.
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
+        if matches!(&a, Ask::MarkRead { .. }) { return self.answer_mark_read(cx, yes); }
         if let Ask::SaveEditor(editor) = a {
             use crate::ui::confirm::SaveChoice;
             return self.answer_editor_change(cx, editor, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
+        }
+        if let Ask::QuitDraft(draft) = a {
+            use crate::ui::confirm::SaveChoice;
+            return self.answer_quit_draft(cx, draft, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
         }
         if matches!(a, Ask::DiscardCalendarScope) {
             use crate::ui::confirm::SaveChoice;
@@ -1180,7 +1235,7 @@ impl Shell {
                 self.folders_changed(cx);
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
-            Ask::Retention { .. } => {}
+            Ask::Retention { .. } | Ask::MarkRead { .. } => {}
             Ask::RuleTrash { folder, name, steps, state, .. } => self.apply_rule_on_folder(cx, folder, name, steps, state),
             Ask::TagDelete(id) => { self.delete_tag_definition(cx, &id); }
             Ask::SavedSearchDelete { login, id, .. } => {
@@ -1193,7 +1248,7 @@ impl Shell {
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
-            Ask::MergeContacts { sets } => self.contacts_merge(cx, sets),
+            Ask::MergeContacts { sets, skipped } => self.contacts_merge(cx, sets, skipped),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::EditableDraftCopy(message) => self.compose_as_new(cx, &message, true),
@@ -1201,6 +1256,7 @@ impl Shell {
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
             Ask::SendWithoutRecovery { gen, key, at } => self.send_without_recovery(cx, gen, key, at),
             Ask::QuitWithoutSaving => self.quit_without_saving(cx),
+            Ask::QuitDiscardDraft(draft) => self.discard_quit_draft(cx, draft),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::RemoveLogin { login, .. } => self.remove_login_confirmed(cx, &login),
             Ask::RemoveOldSignIns => self.remove_old_signins(cx),
@@ -1238,7 +1294,7 @@ impl Shell {
                 }
             }
             Ask::CancelSend { row, submission } => self.cancel_send_confirmed(cx, row, submission),
-            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
+            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::QuitDraft(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
         }
         cx.request_redraw_all();
     }
@@ -1256,15 +1312,25 @@ impl Shell {
         let (title, text, yes) = self.ask_words(&a);
         // pressed only while the pointer is still over it
         let press = self.fm.ask_press.armed().copied().filter(|h| self.fm.ask_hover == Some(*h));
-        if matches!(a, Ask::SaveEditor(_)) {
+        if matches!(a, Ask::SaveEditor(_) | Ask::QuitDraft(_)) {
             let hover = match self.fm.ask_hover { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
             let pressed = match press { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
-            let d = confirm::save_dialog(&title, &text);
+            let d = if matches!(a, Ask::QuitDraft(_)) {
+                use crate::ui::dialog::{Dialog, Role};
+                Dialog::new(&title, &text).width(480.0).button(Role::Cancel, "Back to draft")
+                    .button(Role::Destructive, "Discard…").button(Role::Primary, yes)
+            } else { confirm::save_dialog(&title, &text) };
             let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), confirm::save_look(hover, pressed, self.fm.save_focus));
             self.fm.ask_hits.extend(confirm::save_hits(&rects).into_iter().map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
         }
-        let d = confirm::dialog_with(&title, &text, a.cancel_label(), yes, a.tone());
+        let mut d = confirm::dialog_with(&title, &text, a.cancel_label(), yes, a.tone());
+        if let Some(scroll) = &mut self.fm.merge_scroll {
+            d = d.width(540.0).scrolling_body(scroll.offset, scroll.bar.holding());
+            let extent = d.body_extent(p, win, self.m.text);
+            scroll.offset = extent.offset as f32;
+            scroll.extent = Some(extent);
+        }
         let look = confirm::look(self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
         let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), look);
         if let [cancel, ok] = rects[..] { self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)]; }
@@ -1272,6 +1338,23 @@ impl Shell {
 
     /// A closed question is still fading out (the pages stay parked under it).
     pub(super) fn ask_leaving(&self) -> bool { self.fm.ask.is_none() && self.fm.ask_shown.leaving() }
+
+    fn answer_save_choice(&mut self, cx: &mut Cx<'_, Msg>, ask: Ask, choice: crate::ui::confirm::SaveChoice) {
+        self.fm.ask = None;
+        match ask {
+            Ask::SaveEditor(editor) => self.answer_editor_change(cx, editor, choice),
+            Ask::QuitDraft(draft) => self.answer_quit_draft(cx, draft, choice),
+            _ => {}
+        }
+    }
+
+    pub(super) fn merge_confirm_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let Some(scroll) = &mut self.fm.merge_scroll else { return };
+        if self.fm.ask.is_none() { scroll.bar.block(cx); return; }
+        let Some(extent) = scroll.extent else { return };
+        let out = scroll.bar.timer(cx, extent, name, extent.area);
+        if let Some(offset) = out.offset { scroll.by(offset as f32 - scroll.offset); }
+    }
 
     // ---------------- events ----------------
 
@@ -1287,6 +1370,27 @@ impl Shell {
             // a question that turns on deleting for good takes nothing for a moment after it shows
             if settling(&a, self.fm.ask_at.map(|t| t.elapsed())) && matches!(event, Event::Press { .. } | Event::Key(_) | Event::Release { .. } | Event::Text(_)) {
                 return true;
+            }
+            if let Some(scroll) = &mut self.fm.merge_scroll {
+                if let Some(extent) = scroll.extent {
+                    let out = scroll.bar.event(cx, extent, event, extent.area);
+                    if let Some(offset) = out.offset { scroll.by(offset as f32 - scroll.offset); }
+                    if out.taken { return true; }
+                    let by = match event {
+                        Event::Wheel { dy, .. } => Some(-*dy),
+                        Event::Key(k) => match k.name {
+                            Some(KeyName::PageDown) => Some(extent.view as f32 * 0.85),
+                            Some(KeyName::PageUp) => Some(-extent.view as f32 * 0.85),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(by) = by {
+                        scroll.by(by);
+                        cx.request_redraw_all();
+                        return true;
+                    }
+                }
             }
             match event {
                 Event::PointerMove { x, y } => {
@@ -1304,15 +1408,12 @@ impl Shell {
                     match pressed {
                         Some(Pressed::Fire(AskHit::Yes)) => self.ask_answer(cx, true),
                         Some(Pressed::Fire(AskHit::No)) => self.ask_answer(cx, false),
-                        Some(Pressed::Fire(AskHit::SaveEditor(choice))) => if let Ask::SaveEditor(editor) = a {
-                            self.fm.ask = None;
-                            self.answer_editor_change(cx, editor, choice);
-                        },
+                        Some(Pressed::Fire(AskHit::SaveEditor(choice))) => self.answer_save_choice(cx, a, choice),
                         _ => {}
                     }
                     if lost { return false; }
                 }
-                Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
+                Event::Key(k) if matches!(a, Ask::SaveEditor(_) | Ask::QuitDraft(_)) => {
                     use crate::ui::confirm::SaveChoice;
                     use crate::ui::dialog::Key as DKey;
                     let order = [SaveChoice::Cancel, SaveChoice::Discard, SaveChoice::Save];
@@ -1323,10 +1424,7 @@ impl Shell {
                         Some(DKey::Answer(i)) => Some(order[i]),
                         None => None,
                     };
-                    if let (Some(choice), Ask::SaveEditor(editor)) = (choice, a) {
-                        self.fm.ask = None;
-                        self.answer_editor_change(cx, editor, choice);
-                    }
+                    if let Some(choice) = choice { self.answer_save_choice(cx, a, choice); }
                 }
                 Event::Key(k) => match k.name.as_ref().and_then(|name| self.fm.ask_focus.on_key(name, k.repeat)) {
                     Some(crate::ui::confirm::Key::Move(choice)) => self.fm.ask_focus = choice,
@@ -1362,8 +1460,12 @@ impl Shell {
         self.folder_drag_event(cx, event) || self.drag_event(cx, event)
     }
 
-    /// The rename field's timer (edge scroll, its menu). True: it was its.
+    /// The sidebar drag and rename timers.
     pub(super) fn folder_ui_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if matches!(name, MAIL_DRAG_EXPAND | MAIL_DRAG_SCROLL) {
+            self.mail_drag_tick(cx, name);
+            return true;
+        }
         let Some(place) = self.rename_place(cx) else { return false };
         let Some((_, field)) = self.fm.rename.as_mut() else { return false };
         let out = field.timer_fired(cx, &mut self.fm.gfx, place, name);
@@ -1499,41 +1601,114 @@ impl Shell {
         p.rbox(Rect::new(x, y, (row.right() - x - 8.0).max(2.0), 2.0), tk::RADIUS_HAIR, self.col.pal.accent);
     }
 
-    /// A plain press on list row `r`: a drag may start from it. True when the click waits for
-    /// the release (the row is one of a selection of several, which a drag takes whole).
+    /// A plain press on a list row can become a drag or a click on release.
     pub(super) fn drag_press(&mut self, x: f32, y: f32, r: usize, mods: Mods, row: Rect) -> bool {
         self.fm.deferred = None;
         if mods.ctrl || mods.shift || self.composer.is_some() { return false; }
-        let many = self.mlist.selected_count() > 1 && self.mlist.sel.contains(r) && !self.mlist.tick_armed(r);
-        let ids: Vec<String> = if many { self.targets(true) } else { self.mlist.rows.get(r).map(|m| vec![m.id.clone()]).unwrap_or_default() };
+        let avatar = self.mlist.tick_armed(r);
+        let many = self.mlist.selected_count() > 1 && self.mlist.sel.contains(r) && !avatar;
+        let Some(id) = self.mlist.rows.get(r).map(|m| m.id.clone()) else { return false };
+        let ids = if many { self.targets(true) } else { vec![id.clone()] };
         if ids.is_empty() { return false; }
         self.fm.drag.press(x, y, ids, row);
-        if many { self.fm.deferred = Some(r); }
-        many
+        self.fm.deferred = Some(DeferredListPress { id, many, avatar });
+        true
     }
 
-    /// The sidebar row under the pointer as a drop target.
-    fn drop_target_at(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<MailDrop> {
-        if !self.has_folders() || self.view != RailItem::Mail { return None; }
+    fn mail_drag_area(&self, cx: &Cx<'_, Msg>) -> Option<Rect> {
+        if !self.has_folders() || self.view != RailItem::Mail || self.composer.is_some() { return None; }
         let side = self.frame(cx).side;
-        let key = if self.folded() {
-            // the folded strip: its buttons are the same folders and tags
-            let s = layout::strip_parts(side, &self.m);
-            let strip = self.tree.strip();
-            let i = (0..strip.len()).find(|i| { let r = self.strip_rect(s.items, *i); r.contains(x, y) && r.bottom() <= s.items.bottom() })?;
-            strip.get(i)?.clone()
+        Some(if self.folded() { layout::strip_parts(side, &self.m).items } else { self.side_parts(side).tree })
+    }
+
+    fn mail_drag_key(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<Key> {
+        let area = self.mail_drag_area(cx)?;
+        if self.folded() {
+            self.tree.strip().get(self.strip_at(area, x, y)?).cloned()
         } else {
-            let area = self.side_parts(side).tree;
-            if !area.contains(x, y) { return None; }
             let i = self.tree.outline.row_at(area, self.m.row_pitch, self.tree_scroll, x, y)?;
-            self.tree.outline.visible().get(i)?.id.clone()
-        };
+            self.tree.outline.visible().get(i).map(|r| r.id.clone())
+        }
+    }
+
+    fn drop_target_for(&self, key: &Key) -> Option<MailDrop> {
         let open = self.open.clone().unwrap_or_default();
-        match &key {
+        match key {
             Key::Folder(f) | Key::Favourite(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
             Key::Section(_) | Key::TagGroup(_) => None,
         }
+    }
+
+    fn clear_mail_drag_timers(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.fm.expand_at = None;
+        self.fm.drag_scroll_armed = false;
+        cx.cancel_timer(MAIL_DRAG_EXPAND);
+        cx.cancel_timer(MAIL_DRAG_SCROLL);
+    }
+
+    fn update_mail_drag_target(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) {
+        let key = self.mail_drag_key(cx, x, y);
+        self.fm.drag.set_target(key.as_ref().and_then(|k| self.drop_target_for(k)));
+        let parent = key.filter(|k| !self.folded() && matches!(k, Key::Folder(_) | Key::Tag(_) | Key::Section(_) | Key::TagGroup(_))
+            && self.tree.outline.has_children(k) && !self.tree.outline.is_expanded(k));
+        if self.fm.expand_at.as_ref().map(|(k, _)| k) != parent.as_ref() {
+            cx.cancel_timer(MAIL_DRAG_EXPAND);
+            self.fm.expand_at = parent.map(|k| (k, cx.now() + MAIL_DRAG_DWELL));
+            if let Some((_, due)) = self.fm.expand_at { cx.timer_at(MAIL_DRAG_EXPAND, due); }
+        }
+        if self.mail_drag_scroll_step(cx, x, y) != 0.0 {
+            if !self.fm.drag_scroll_armed {
+                self.fm.drag_scroll_armed = true;
+                cx.timer_at(MAIL_DRAG_SCROLL, cx.now() + MAIL_DRAG_TICK);
+            }
+        } else {
+            self.fm.drag_scroll_armed = false;
+            cx.cancel_timer(MAIL_DRAG_SCROLL);
+        }
+    }
+
+    fn mail_drag_scroll_step(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> f32 {
+        let Some(area) = self.mail_drag_area(cx).filter(|r| r.contains(x, y)) else { return 0.0 };
+        let (max, offset) = if self.folded() {
+            let max = self.strip_scroll_limit(area);
+            (max, self.strip_scroll.min(max))
+        } else {
+            ((self.tree.outline.visible().len() as f32 * self.m.row_pitch - area.h).max(0.0), self.tree_scroll)
+        };
+        let edge = 28.0_f32.min(area.h / 2.0);
+        if y < area.y + edge && offset > 0.0 {
+            4.0 + (area.y + edge - y) * 0.4
+        } else if y > area.bottom() - edge && offset < max {
+            -4.0 - (y - (area.bottom() - edge)) * 0.4
+        } else { 0.0 }
+    }
+
+    fn scroll_mail_drag_area(&mut self, area: Rect, dy: f32) {
+        if self.folded() { self.scroll_strip(dy, area); }
+        else { self.scroll_tree(dy, area.h); }
+    }
+
+    fn mail_drag_tick(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let Some((x, y)) = self.fm.drag.pointer().filter(|_| self.fm.drag.is_dragging()) else { return };
+        if name == MAIL_DRAG_EXPAND {
+            let Some((parent, due)) = self.fm.expand_at.take() else { return };
+            if cx.now() < due {
+                cx.timer_at(MAIL_DRAG_EXPAND, due);
+                self.fm.expand_at = Some((parent, due));
+                return;
+            }
+            if !self.folded() && self.mail_drag_key(cx, x, y).as_ref() == Some(&parent) {
+                self.tree.outline.expand(&parent);
+            }
+        } else {
+            if !std::mem::take(&mut self.fm.drag_scroll_armed) { return; }
+            if let Some(area) = self.mail_drag_area(cx) {
+                self.scroll_mail_drag_area(area, self.mail_drag_scroll_step(cx, x, y));
+            }
+        }
+        self.update_mail_drag_target(cx, x, y);
+        cx.request_redraw_all();
     }
 
     /// A drag's events: moves while held, the release, Escape and a lost press. True: taken.
@@ -1546,10 +1721,11 @@ impl Shell {
                 if step == Step::Started {
                     self.pressed = None;
                     self.rx.pressed_row = None;
+                    self.mlist.forget_tick();
+                    self.tip_hide();
                     self.rx.last = format!("drag {}", self.fm.drag.source().map(|s| s.len()).unwrap_or(0));
                 }
-                let t = self.drop_target_at(cx, *x, *y);
-                self.fm.drag.set_target(t);
+                self.update_mail_drag_target(cx, *x, *y);
                 // the rows under the pointer do not light up as hovered while mail is carried
                 let old = self.hover.take();
                 self.redraw_targets(cx, old, None);
@@ -1557,26 +1733,70 @@ impl Shell {
                 cx.request_redraw_all();
                 true
             }
-            Event::Release { .. } => {
-                let was = self.fm.drag.is_dragging();
+            Event::Wheel { dy, .. } if self.fm.drag.is_dragging() => {
+                let Some((x, y)) = self.fm.drag.pointer() else { return true };
+                if let Some(area) = self.mail_drag_area(cx).filter(|r| r.contains(x, y)) {
+                    self.scroll_mail_drag_area(area, *dy);
+                    self.update_mail_drag_target(cx, x, y);
+                    cx.request_redraw_all();
+                }
+                true
+            }
+            Event::PointerLeave if self.fm.drag.is_dragging() => {
+                self.clear_mail_drag_timers(cx);
+                self.fm.drag.set_target(None);
+                cx.request_redraw_all();
+                true
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                self.clear_mail_drag_timers(cx);
+                if self.fm.drag.is_dragging() {
+                    let target = self.mail_drag_key(cx, *x, *y).as_ref().and_then(|k| self.drop_target_for(k));
+                    self.fm.drag.set_target(target);
+                }
+                let deferred = self.fm.deferred.take();
                 match self.fm.drag.release() {
                     Release::Click(_) => {
-                        if let Some(r) = self.fm.deferred.take() { self.mlist.click(r, Mods::default()); self.activate_list_selection(cx); }
+                        if let (Some(press), Some(Target::ListRow(r) | Target::RowControl(r, _))) =
+                            (deferred, self.target(cx, *x, *y))
+                        {
+                            if self.mlist.rows.get(r).is_some_and(|row| row.id == press.id)
+                                && self.mlist.tick_armed(r) == press.avatar
+                            {
+                                self.mlist.click(r, Mods::default());
+                                if self.finish_list_tick(cx, *x, *y) { return true; }
+                                if !press.many && self.responsive.single && !self.pane_off && !self.mlist.checking() && self.mlist.single().is_some() {
+                                    self.open_full(cx);
+                                } else {
+                                    self.activate_list_selection(cx);
+                                }
+                            }
+                        }
                     }
-                    Release::Drop { source, target } => { self.fm.deferred = None; self.drop_mail(cx, source, target); }
-                    Release::Cancel(_) | Release::Nothing => { self.fm.deferred = None; }
+                    Release::Drop { source, target } => self.drop_mail(cx, source, target),
+                    Release::Cancel(_) | Release::Nothing => {}
                 }
+                self.mlist.forget_tick();
                 cx.request_redraw_all();
-                was
+                true
             }
-            Event::Key(k) if k.name == Some(KeyName::Escape) && self.fm.drag.is_dragging() => {
+            Event::Key(k) if k.name == Some(KeyName::Escape) => {
+                self.clear_mail_drag_timers(cx);
                 self.fm.drag.cancel();
                 self.fm.deferred = None;
+                self.mlist.forget_tick();
                 self.rx.last = "drag cancelled".into();
                 cx.request_redraw_all();
                 true
             }
-            Event::PressLost { .. } => { self.fm.drag.cancel(); self.fm.deferred = None; cx.request_redraw_all(); false }
+            Event::PressLost { .. } | Event::Focus(false) => {
+                self.clear_mail_drag_timers(cx);
+                self.fm.drag.cancel();
+                self.fm.deferred = None;
+                self.mlist.forget_tick();
+                cx.request_redraw_all();
+                false
+            }
             _ => false,
         }
     }
@@ -1611,11 +1831,25 @@ impl Shell {
         }
     }
 
-    /// The card that follows the pointer while mail is carried: the subject of one message, or
-    /// how many, with the count in an accent badge. The toolkit places it (`Drag::card_image`:
-    /// right of and below the pointer, flipped to the left or above it at the window's edges)
-    /// inside `window` less room for its shadow and badge.
-    fn draw_drag_ghost(&mut self, p: &mut Painter, window: Rect) {
+    /// The icon-only sidebar needs a visible name for its current destination.
+    fn folded_mail_drop_label(&self, ids: &[String]) -> Option<String> {
+        if !self.folded() { return None; }
+        match self.fm.drag.target()? {
+            MailDrop::Folder(id) if !ids.iter().any(|source| mail::foreign(source)) => {
+                Some(format!("Move to {}", self.tree.label(&Key::Folder(id.clone()))))
+            }
+            target @ MailDrop::Tag(id) => {
+                let messages: Vec<_> = ids.iter().filter_map(|source| mail::email(source)).collect();
+                let (action, _) = mdnd::mail_drop_action(target, &messages)?;
+                let name = self.tree.label(&Key::Tag(id.clone()));
+                Some(if action.starts_with("untag:") { format!("Remove tag {name}") } else { format!("Tag as {name}") })
+            }
+            _ => None,
+        }
+    }
+
+    /// The card follows the pointer, leaving the sidebar clear while the pointer is over it.
+    fn draw_drag_ghost(&self, cx: &Cx<'_, Msg>, p: &mut Painter, window: Rect) {
         if self.fm.reorder.is_dragging() {
             if let (Some((x, y)), Some(source)) = (self.fm.reorder.pointer(), self.fm.reorder.source()) {
                 let label = self.tree.label(&Key::Folder(source.clone()));
@@ -1630,22 +1864,42 @@ impl Shell {
             return;
         }
         if !self.fm.drag.is_dragging() { return; }
-        let ids = self.fm.drag.source().cloned().unwrap_or_default();
+        let Some(ids) = self.fm.drag.source() else { return };
         let n = ids.len();
         let pal = self.col.pal;
         let m = self.m;
         let text = if n == 1 {
             mail::email(&ids[0]).and_then(|e| e["subject"].as_str().map(String::from)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1 message".into())
         } else { format!("{n} messages") };
-        let tw = p.measure(Face::Ui, m.text, &text).min(240.0);
-        let Some(img) = self.fm.drag.card_image(16.0 + 16.0 + 8.0 + tw + 14.0, 32.0, window.inset(12.0)) else { return };
-        let card = img.rect;
+        let label = self.folded_mail_drop_label(ids);
+        let height = if label.is_some() { 50.0 } else { 32.0 };
+        let mut bounds = window.inset(12.0);
+        let Some((x, y)) = self.fm.drag.pointer() else { return };
+        let over_sidebar = self.mail_drag_area(cx).is_some_and(|area| area.contains(x, y));
+        let beside = self.frame(cx).side.right() + 12.0;
+        let room_beside = bounds.right() - beside;
+        if over_sidebar && room_beside >= 140.0 {
+            bounds = Rect::new(beside, bounds.y, room_beside, bounds.h);
+        }
+        let source_w = p.measure(Face::Ui, m.text, &text);
+        let label_w = label.as_ref().map_or(0.0, |label| p.measure(Face::Semibold, m.text, label));
+        let tw = source_w.max(label_w).min(240.0).min((bounds.w - 54.0).max(0.0));
+        let Some(img) = self.fm.drag.card_image(54.0 + tw, height, bounds) else { return };
+        let mut card = img.rect;
+        if over_sidebar && room_beside < 140.0 {
+            card.y = (y - self.m.row_pitch - card.h).max(bounds.y);
+        }
         let image = dnd::Image { rect: card.inset(-24.0), opacity: img.opacity };
         let under = dnd::begin_image(p, &image);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         p.icon(icons::MAIL, m.icon, card.x + 16.0, card.cy(), pal.muted);
-        p.text(Face::Ui, m.text, card.x + 32.0, card.cy(), &text, pal.text, tw);
+        if let Some(label) = label {
+            p.text(Face::Semibold, m.text, card.x + 32.0, card.y + 16.0, &label, pal.text, tw);
+            p.text(Face::Ui, m.text, card.x + 32.0, card.y + 34.0, &text, pal.muted, tw);
+        } else {
+            p.text(Face::Ui, m.text, card.x + 32.0, card.cy(), &text, pal.text, tw);
+        }
         if n > 1 {
             let label = n.to_string();
             let bw = (p.measure(Face::Semibold, m.text_small, &label) + 10.0).max(18.0);
@@ -1680,7 +1934,7 @@ impl Shell {
     /// Over everything but the menus: the drag card and the confirm dialog.
     pub(super) fn draw_folder_ui(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
         let (w, h) = cx.size();
-        self.draw_drag_ghost(p, Rect::new(0.0, 0.0, w, h));
+        self.draw_drag_ghost(cx, p, Rect::new(0.0, 0.0, w, h));
         self.draw_folder_ask(cx, p);
     }
 
@@ -1707,6 +1961,20 @@ impl Shell {
                         "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
                 }).collect();
                 Value::Array(rows).to_string()
+            }
+            "list-controls" if self.demo => {
+                let f = self.frame(cx);
+                let controls = mlist::RowControls::load();
+                let Some(index) = self.mlist.index_of(rest.trim()) else { return "no row".into(); };
+                let Some(rect) = self.mlist.row_rect(self.list_body(&f), index) else { return "no row".into(); };
+                let row = &self.mlist.rows[index];
+                use mlist::RowAction::*;
+                let buttons: Vec<_> = [Delete, Archive, Spam, More, Star, Read].into_iter().filter_map(|action| {
+                    let r = controls.rect_of(rect, &self.m, row, action)?;
+                    Some(json!({"action": format!("{action:?}"), "x": r.cx(), "y": r.cy()}))
+                }).collect();
+                json!({"buttons": buttons, "pressed": self.rx.pressed_row,
+                    "flagged": row.flagged, "unread": row.unread}).to_string()
             }
             "fask" if self.demo && rest == "preview-empty-trash" => {
                 let Some(folder) = mail::role_id("trash") else { return "no Trash folder".into() };
@@ -1747,6 +2015,7 @@ impl Shell {
                 (_, true) => { self.ask_answer(cx, false); "ok".into() }
             },
             _ => json!({"dragging": self.fm.drag.is_dragging() || self.fm.reorder.is_dragging(), "target": format!("{:?}", self.fm.drag.target()),
+                "label": self.fm.drag.source().and_then(|ids| self.folded_mail_drop_label(ids)),
                 "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
                 "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus)),
                 "ask_ready": !self.fm.ask_hits.is_empty(),
@@ -1828,7 +2097,7 @@ mod careful_tests {
             (Ask::TagDelete("work".into()), Tone::Destructive),
             (Ask::Contact("c".into()), Tone::Destructive),
             (Ask::SavedSearchDelete { login: "l".into(), id: "i".into(), name: "Invoices".into() }, Tone::Destructive),
-            (Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] }, Tone::Careful),
+            (Ask::MergeContacts { sets: vec![], skipped: vec![] }, Tone::Careful),
             (Ask::Files(vec![("n".into(), false)]), Tone::Destructive),
             (Ask::Files(vec![("n".into(), true)]), Tone::Destructive),
             (Ask::Draft(1), Tone::Destructive),

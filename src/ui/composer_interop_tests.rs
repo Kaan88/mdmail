@@ -100,8 +100,8 @@ fn reply_kind(kind: ComposeKind, m: &Value, user: &str, how: How) -> crate::jmap
     f.typed[0] = "gus@example.org".into();
     f.from_index = -1;
     let prefs = crate::settings::Settings::with_prefs(json!({"attachmentReminderEnabled": false}).as_object().unwrap().clone());
-    match compose::check_send(&mut f, &prefs, None, "") {
-        SendCheck::Go(o, _) => o,
+    match compose::check_send(&mut f, &prefs, None) {
+        SendCheck::Go(o, _, _) => o,
         SendCheck::Stop(w) => panic!("stopped: {w}"),
         SendCheck::Recipient(_, w) => panic!("recipient: {w}"),
         SendCheck::Queued => panic!("queued"),
@@ -389,7 +389,7 @@ fn a_forward_carries_the_header_block_the_original_and_its_attachments() {
     f.typed[0] = "gus@example.org".into();
     f.from_index = -1;
     let prefs = crate::settings::Settings::with_prefs(json!({"attachmentReminderEnabled": false}).as_object().unwrap().clone());
-    let SendCheck::Go(out, _) = compose::check_send(&mut f, &prefs, None, "") else { panic!("not sent") };
+    let SendCheck::Go(out, _, _) = compose::check_send(&mut f, &prefs, None) else { panic!("not sent") };
     assert_eq!(out.attachments.len(), 1);
     assert!(out.forwarding && out.in_reply_to.is_empty());
     let html = out.html.unwrap();

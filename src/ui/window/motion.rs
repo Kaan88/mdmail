@@ -42,7 +42,7 @@ struct Keys {
     selbar: bool,
     /// What the list's head names (the folder or the search): another one swaps with the rows
     /// and does not fade (the head's own blend is only the selection bar coming and going).
-    head_of: (Option<String>, Option<String>),
+    head_of: (Option<String>, Option<String>, Option<ActiveSearch>),
 }
 
 pub(super) struct Fx {
@@ -270,7 +270,7 @@ impl Shell {
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
             overlay: (self.slot_modal() || self.cal_modal(), pops.field_menu, pops.menu.is_some() && self.menu.is_none()),
             selbar: self.list_shown() && self.selection_bar(),
-            head_of: (self.open.clone(), self.searching.clone()),
+            head_of: (self.open.clone(), self.open_tag.clone(), self.searching.clone()),
         }
     }
 

@@ -1,0 +1,9 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:91a16ff2-3059-4010-bdff-000000000003
+N:Park;Jamie;;;
+FN:Jamie Park
+EMAIL:jamie@seaside.example
+RELATED;TYPE=spouse:urn:uuid:91a16ff2-3059-4010-bdff-000000000002
+END:VCARD

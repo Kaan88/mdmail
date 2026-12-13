@@ -71,6 +71,7 @@ mod code_preview;
 mod msgload;
 mod rte;
 mod mail;
+mod mail_scope;
 mod undo;
 mod trash_origin;
 mod unified;
@@ -1350,7 +1351,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
         return mail::folder_filter(m, text.as_deref());
     }
     match (mailbox, text) {
-        (Some(m), t) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
+        (Some(m), t) if unified::is_folder(&m) || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
         (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
         (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),
@@ -1363,7 +1364,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
 /// default scope is (that one is for new searches); All inboxes keeps its merged inboxes.
 pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, Some(&t)),
+        (Some(m), Some(t)) if unified::is_folder(&m) || shared_mail::is_shared(&m) => mail::folder_filter(&m, Some(&t)),
         (m, Some(t)) => search_filter(m.as_deref(), &t, "folder"),
         (m, None) => folder_filter_for(m, None),
     }
@@ -1380,7 +1381,9 @@ fn search_filter(folder: Option<&str>, text: &str, scope: &str) -> Value {
         };
     }
     let p = gsearch::parse(text);
-    if p.include_trash_and_junk { return gsearch::global_mail_filter(&p, mail::role_id); }
+    if p.include_trash_and_junk || p.mailbox_role.is_some() || p.account.is_some() {
+        return gsearch::global_mail_filter(&p, mail::role_id);
+    }
     if gsearch::mail_conditions(&p).is_empty() { return gsearch::mailbox_search_filter(text, None, mail::role_id); }
     gsearch::global_mail_filter(&p, mail::role_id)
 }

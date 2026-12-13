@@ -1,0 +1,13 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:ceb91000-4012-4000-8000-000000000940
+N:Hart;Lou;;;
+FN:Lou Hart
+EMAIL:lou@example.org
+ORG:Cedar;Design;Research
+ORG:Cedar;Research;Design
+IMPP;X-SERVICE-TYPE=Telegram;X-USER="louhart":https://t.me/louhart
+NOTE:Department design research
+NOTE:Research division design team
+END:VCARD

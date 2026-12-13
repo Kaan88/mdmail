@@ -50,6 +50,7 @@ use crate::ui::files_page::{self, Act, Page};
 
 #[path = "files_preview.rs"]
 mod preview;
+pub(super) use preview::PreviewAction;
 use preview::FilePreview;
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
@@ -117,11 +118,9 @@ impl Shell {
     /// The rail's Files.
     pub(super) fn open_files(&mut self, cx: &mut Cx<'_, Msg>) {
         let notice = self.leave_settings_notice();
-        self.set_view(cx, RailItem::Files);
-        self.search.clear();
         files::bind_view(&self.rec_account());
         if self.files.page.is_none() { self.files.page = Some(Page::new(false)); }
-        if let Some(p) = self.files.page.as_mut() { p.query.clear(); }
+        self.set_view(cx, RailItem::Files);
         self.files_load(!crate::livesync::push_supported(crate::livesync::View::Files));
         if let Some(notice) = notice { self.status = notice; }
         self.focus.focus(Fid::Files);
@@ -958,6 +957,7 @@ impl Shell {
         self.focus.focus(Fid::Comp(super::super::composer::Part::Body));
         let picked: Vec<Value> = keys.iter().filter_map(|k| files::node(k)).filter(|n| !files::is_dir(n) && n["blobId"].is_string()).collect();
         if picked.is_empty() { return; }
+        if let Some(k) = self.composer.as_mut() { k.retain_draft(); }
         let att = |n: &Value, blob: String| crate::jmap::Attachment {
             blob_id: blob,
             name: n["name"].as_str().unwrap_or("file").to_string(),
@@ -1064,7 +1064,7 @@ impl Shell {
             }
             Event::PressLost { .. } | Event::Focus(false) => { page.cancel_drag(); cx.request_redraw_all(); return false; }
             Event::Wheel { dy, .. } if area.contains(self.pointer.0, self.pointer.1) => {
-                if page.wheel(-dy) { cx.request_redraw_all(); }
+                if !page.details_cover(self.pointer.0, self.pointer.1) && page.wheel(-dy) { cx.request_redraw_all(); }
                 return true;
             }
             Event::Key(ref k) if side_keys => {

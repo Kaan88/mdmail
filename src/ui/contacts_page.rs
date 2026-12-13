@@ -17,6 +17,7 @@ use super::skeleton;
 use super::list as mlist;
 use super::metrics::{Colours, Metrics};
 use crate::contacts::{self, ContactRow};
+use crate::contact_merge;
 use crate::contacts_x::{self, CtLine, ImportPlan, PhotoEdit};
 use editor::Editor;
 use mdshared_ui::controls::button;
@@ -63,12 +64,12 @@ pub enum Hit {
     Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
     Email, Edit, More, Star, CopyLine(usize), WriteLine(usize), RetryRead,
     GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
-    DupMerge(usize), DupMergeAll,
+    DupMerge(usize), DupMergeAll, DupInclude(usize, usize), DupName(usize, usize),
     /// The failed load's "Try again".
     Retry,
-    ImportAll, ImportSkip, ImportCancel,
+    ImportAll, ImportSkip, ImportCancel, ImportBook,
     NameOk, NameCancel, NameField,
-    EdSave, EdCancel, EdKind(usize), EdRemove(usize), EdAdd(&'static str), EdPhoto, EdPhotoRemove, EdBook, EdGroups, EdInput(usize),
+    EdSave, EdCancel, EdKind(usize), EdRemove(usize), EdAdd(&'static str), EdPhoto, EdPhotoRemove, EdBook, EdGroups, EdCategories, EdInput(usize),
 }
 
 /// What a menu entry of the page does.
@@ -78,6 +79,8 @@ pub enum MenuCmd {
     Import, ExportShown, ExportOne(String),
     EditContact(String), DeleteContact(String),
     Write(Vec<String>),
+    ContactEmail(Rect),
+    ImportBook(String),
     Favourite { id: String, on: bool },
     /// A contact joins or leaves a group.
     InGroup { contact: String, group: String, on: bool },
@@ -86,6 +89,7 @@ pub enum MenuCmd {
     Kind(usize, i32),
     Book(String),
     EdGroup(String),
+    Category(String),
 }
 
 /// A menu the page asks the window for.
@@ -159,7 +163,19 @@ pub enum Kb { List, Search, Name, GroupAdd, Detail(Hit) }
 pub enum Mode {
     View,
     Edit(Box<Editor>),
-    Import(ImportPlan),
+    Import(ImportReview),
+}
+
+pub struct ImportReview {
+    pub plan: ImportPlan,
+    pub books: Vec<(String, String)>,
+    pub book: Option<String>,
+}
+
+impl ImportReview {
+    pub fn destination(&self) -> Option<&(String, String)> {
+        self.books.iter().find(|(id, _)| Some(id) == self.book.as_ref())
+    }
 }
 
 enum SavedRead { Waiting(u64), InFlight(u64), Failed(u64, String) }
@@ -173,7 +189,8 @@ struct Detail {
     chips: Vec<(String, bool)>,
     fav: bool,
     lines: Vec<CtLine>,
-    emails: Vec<String>,
+    emails: Vec<(String, String)>,
+    preferred_email: Option<String>,
 }
 
 struct GroupData {
@@ -221,6 +238,10 @@ pub struct Page {
     saved_reads: std::collections::HashMap<String, SavedRead>,
     favs: std::collections::HashSet<String>,
     dupes: Vec<Vec<Value>>,
+    merge_blocks: Vec<(contact_merge::Selection, String)>,
+    merge_report: Vec<String>,
+    excluded_dupes: std::collections::HashSet<String>,
+    dupe_names: std::collections::HashSet<String>,
     folded: std::collections::HashSet<String>,
     pub hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -271,6 +292,7 @@ impl Page {
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, note_retry: false, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
+            excluded_dupes: Default::default(), dupe_names: Default::default(), merge_blocks: vec![], merge_report: vec![],
             bars: ["contacts-side-bar", "contacts-list-bar", "contacts-detail-bar"].map(super::kit::scroll::Scroll::new),
             side_height: 0.0, list_height: 0.0,
             side_area: Rect::default(), single: false, detail_open: false, list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
@@ -299,6 +321,7 @@ impl Page {
         }
         if self.sel.as_ref().is_some_and(|s| !self.saved_reads.contains_key(s) && !self.rows.iter().any(|r| &r.id == s)) { self.sel = None; }
         if self.sel.is_none() && self.group.is_none() && !self.editing() { self.sel = self.rows.first().map(|r| r.id.clone()); }
+        self.merge_blocks.clear();
         if self.filter() == "dupes:" { self.dupes = contacts_x::dupe_groups(); } else { self.dupes.clear(); }
         if let Some(g) = &self.group { if contacts::group_name(g).is_empty() { self.group = None; } }
         self.load_detail();
@@ -330,13 +353,25 @@ impl Page {
         chips.extend(contacts_x::chips(&c).into_iter().map(|x| (x, false)));
         chips.extend(contacts::groups_for(&id).into_iter().filter(|g| g.2).map(|g| (g.1, true)));
         let lines = contacts_x::detail_lines(&c, today);
-        let emails = lines.iter().filter(|l| l.act == "mail" && !l.value.trim().is_empty()).map(|l| l.value.clone()).collect();
+        let emails = lines.iter().filter(|l| l.section == "EMAIL" && !l.value.trim().is_empty())
+            .map(|l| (l.label.clone(), l.value.clone())).collect();
+        let ranked = c["emails"].as_object().into_iter().flat_map(|map| map.values())
+            .filter_map(|entry| {
+                let rank = entry["pref"].as_u64().filter(|rank| (1..=100).contains(rank))?;
+                let address = entry["address"].as_str().filter(|address| !address.trim().is_empty())?;
+                Some((rank, address))
+            });
+        let preferred_email = ranked.clone().map(|(rank, _)| rank).min().and_then(|best| {
+            let mut winners = ranked.filter(|(rank, _)| *rank == best);
+            let (_, address) = winners.next()?;
+            winners.next().is_none().then(|| address.to_owned())
+        });
         let photo_key = format!("{id}|{}", c["updated"].as_str().unwrap_or(""));
         if !self.photos.contains_key(&photo_key) {
             if let Some(r) = contacts_x::load_photo(None, &c) { self.photos.insert(photo_key.clone(), to_picture(&r)); }
             else if c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo" && x["blobId"].is_string())) { self.want_photo = Some((photo_key.clone(), c.clone())); }
         }
-        self.detail = Some(Detail { id, account: contacts::source(&c).into(), photo_key, fav: contacts::is_favourite(&c), name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines, emails });
+        self.detail = Some(Detail { id, account: contacts::source(&c).into(), photo_key, fav: contacts::is_favourite(&c), name: contacts::display_name(&c), subtitle: contacts_x::subtitle(&c), chips, lines, emails, preferred_email });
     }
 
     fn build_side(&mut self) {
@@ -383,7 +418,13 @@ impl Page {
         match &self.side[i] {
             Side::Row { filter, .. } => match &self.group {
                 Some(g) => *filter == format!("group:{g}"),
-                None => *filter == self.filter(),
+                None => {
+                    let active = self.filter();
+                    match (filter.strip_prefix("kw:"), active.strip_prefix("kw:")) {
+                        (Some(a), Some(b)) => contacts::category_key(a) == contacts::category_key(b),
+                        _ => *filter == active,
+                    }
+                }
             },
             Side::Tool { import: false, .. } => self.filter() == "dupes:",
             _ => false,
@@ -416,6 +457,10 @@ impl Page {
                 contacts::set_filter("dupes:");
                 self.group = None;
                 self.sel = None;
+                self.excluded_dupes.clear();
+                self.dupe_names.clear();
+                self.merge_report.clear();
+                self.detail_scroll = 0.0;
                 self.refresh();
                 Act::Reload
             }
@@ -535,7 +580,20 @@ impl Page {
         Act::RetryRead
     }
 
-    pub fn open_import(&mut self, plan: ImportPlan) { self.mode = Mode::Import(plan); }
+    pub fn open_import(&mut self, plan: ImportPlan) {
+        let client = contacts::client();
+        let books: Vec<_> = contacts::books().into_iter()
+            .filter(|book| contacts::writable_book(client.as_deref(), book)).collect();
+        let selected = self.filter();
+        let book = selected.strip_prefix("book:")
+            .filter(|id| books.iter().any(|book| book["id"] == *id))
+            .map(str::to_owned).or_else(|| contacts::default_book_in(&books));
+        let books = books.iter().filter_map(|b| Some((
+            b["id"].as_str()?.to_owned(), b["name"].as_str().unwrap_or("Address book").to_owned()
+        ))).collect();
+        self.detail_scroll = 0.0;
+        self.mode = Mode::Import(ImportReview { plan, books, book });
+    }
 
     /// Esc or Cancel on the editor: it closes at once, or (changes not saved) asks first.
     fn cancel_edit(&mut self) -> Act {
@@ -592,6 +650,11 @@ impl Page {
             MenuCmd::EditContact(id) => { self.select(&id); self.start_edit(); Act::Redraw }
             MenuCmd::DeleteContact(id) => Act::Delete(id),
             MenuCmd::Write(addresses) => Act::Write(addresses),
+            MenuCmd::ContactEmail(anchor) => self.write_contact(anchor),
+            MenuCmd::ImportBook(id) => {
+                if let Mode::Import(review) = &mut self.mode { review.book = Some(id); }
+                Act::Redraw
+            }
             MenuCmd::Favourite { id, on } => Act::Favourite { id, on },
             MenuCmd::InGroup { contact, group, on } => Act::Member { group, contact, on },
             MenuCmd::DeleteGroup(id) => Act::DeleteGroup(id),
@@ -599,6 +662,7 @@ impl Page {
             MenuCmd::Kind(i, k) => { if let Mode::Edit(ed) = &mut self.mode { ed.set_kind(i, k); } Act::Redraw }
             MenuCmd::Book(b) => { if let Mode::Edit(ed) = &mut self.mode { if ed.books.iter().any(|(id, _)| *id == b) { ed.book = Some(b); } } Act::Redraw }
             MenuCmd::EdGroup(g) => { if let Mode::Edit(ed) = &mut self.mode { ed.toggle_group(&g); } Act::Redraw }
+            MenuCmd::Category(name) => { if let Mode::Edit(ed) = &mut self.mode { ed.toggle_category(name); } Act::Redraw }
         }
     }
 
@@ -626,7 +690,7 @@ impl Page {
         let mut overflow = Vec::new();
         for hit in &self.detail_hidden {
             match hit {
-                Hit::Email => overflow.push(mi("Email", MenuCmd::Write(d.emails.clone()))),
+                Hit::Email => overflow.push(mi("Email", MenuCmd::ContactEmail(anchor))),
                 Hit::Edit => overflow.push(items.remove(0)),
                 Hit::Star => overflow.push(mi(if d.fav { "Remove from favourites" } else { "Add to favourites" },
                     MenuCmd::Favourite { id: d.id.clone(), on: !d.fav })),
@@ -797,7 +861,7 @@ impl Page {
             Hit::SearchClear => { self.search.field_mut().clear(); contacts::search(""); self.refresh(); Act::Reload }
             Hit::SortBtn => Act::Menu(rect, self.sort_items()),
             Hit::MoreBtn => self.list_more_menu(rect),
-            Hit::Email => Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()),
+            Hit::Email => self.write_contact(rect),
             Hit::Edit => { self.start_edit(); Act::Redraw }
             Hit::More => self.more_menu(rect),
             Hit::Star => self.detail.as_ref().map(|d| Act::Favourite { id: d.id.clone(), on: !d.fav }).unwrap_or(Act::None),
@@ -819,16 +883,45 @@ impl Page {
             Hit::Suggest(i) => self.add_suggested(i),
             Hit::DupMerge(n) => Act::Merge(Some(n)),
             Hit::DupMergeAll => Act::Merge(None),
+            Hit::DupInclude(g, i) => {
+                if let Some(id) = self.dupes.get(g).and_then(|cards| cards.get(i)).and_then(|c| c["id"].as_str()) {
+                    if !self.excluded_dupes.remove(id) { self.excluded_dupes.insert(id.to_owned()); }
+                    self.dupe_names.remove(id);
+                }
+                Act::Redraw
+            }
+            Hit::DupName(g, i) => {
+                if let Some(cards) = self.dupes.get(g) {
+                    if let Some(id) = cards.get(i).and_then(|c| c["id"].as_str()).filter(|id| !self.excluded_dupes.contains(*id)) {
+                        for id in cards.iter().filter_map(|c| c["id"].as_str()) { self.dupe_names.remove(id); }
+                        self.dupe_names.insert(id.to_owned());
+                    }
+                }
+                Act::Redraw
+            }
             Hit::ImportAll => Act::ImportRun { skip: false },
             Hit::ImportSkip => Act::ImportRun { skip: true },
             Hit::ImportCancel => { self.mode = Mode::View; Act::Redraw }
+            Hit::ImportBook => match &self.mode {
+                Mode::Import(review) => Act::Menu(rect, review.books.iter().map(|(id, name)| {
+                    let mut item = mi(name, MenuCmd::ImportBook(id.clone()));
+                    item.checked = review.book.as_ref() == Some(id);
+                    item
+                }).collect()),
+                _ => Act::None,
+            },
             Hit::NameOk => self.commit_name(),
             Hit::NameCancel => { self.name_edit = None; self.kb = Kb::List; Act::Redraw }
             Hit::EdSave => self.save(),
             Hit::EdCancel => self.cancel_edit(),
             Hit::EdKind(i) => match &self.mode { Mode::Edit(ed) => Act::Menu(rect, ed.kind_menu(i).into_iter().map(|(l, c, on)| MenuItem { label: l, cmd: c, checked: on, danger: false, sep: false }).collect()), _ => Act::None },
             Hit::EdRemove(i) => { if let Mode::Edit(ed) = &mut self.mode { ed.remove(i); } Act::Redraw }
-            Hit::EdAdd(s) => { if let Mode::Edit(ed) = &mut self.mode { ed.add(s); } Act::Redraw }
+            Hit::EdAdd(s) => {
+                if let Mode::Edit(ed) = &mut self.mode {
+                    if s == "category" { ed.add_category(); } else { ed.add(s); }
+                }
+                Act::Redraw
+            }
             Hit::EdPhoto => Act::PickPhoto,
             Hit::EdPhotoRemove => { if let Mode::Edit(ed) = &mut self.mode { ed.remove_photo(); } Act::Redraw }
             Hit::EdBook => match &self.mode {
@@ -837,6 +930,11 @@ impl Page {
             },
             Hit::EdGroups => match &self.mode {
                 Mode::Edit(ed) => Act::Menu(rect, ed.groups.iter().map(|g| MenuItem { label: g.1.clone(), cmd: MenuCmd::EdGroup(g.0.clone()), checked: g.3, danger: false, sep: false }).collect()),
+                _ => Act::None,
+            },
+            Hit::EdCategories => match &self.mode {
+                Mode::Edit(ed) => Act::Menu(rect, ed.category_menu().into_iter()
+                    .map(|(label, cmd, checked)| MenuItem { label, cmd, checked, danger: false, sep: false }).collect()),
                 _ => Act::None,
             },
             _ => Act::None,
@@ -929,12 +1027,20 @@ impl Page {
         taken
     }
 
-    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if self.side_area.contains(x, y) { self.side_scroll = (self.side_scroll - dy).max(0.0); return true; }
-        if self.list_area.contains(x, y) { self.list_scroll = (self.list_scroll - dy).max(0.0); return true; }
-        if let Mode::Edit(ed) = &mut self.mode { if self.detail_area.contains(x, y) { ed.wheel(dy); return true; } }
-        if self.detail_area.contains(x, y) { self.detail_scroll = (self.detail_scroll - dy).clamp(0.0, (self.detail_h - self.detail_area.h).max(0.0)); return true; }
-        false
+    pub fn wheel(&mut self, x: f32, y: f32, by: f32) -> bool {
+        for (area, height, scroll) in [
+            (self.side_area, self.side_height, &mut self.side_scroll),
+            (self.list_area, self.list_height, &mut self.list_scroll),
+        ] {
+            if area.contains(x, y) {
+                *scroll = (*scroll + by).clamp(0.0, (height - area.h).max(0.0));
+                return true;
+            }
+        }
+        if !self.detail_area.contains(x, y) { return false; }
+        if let Mode::Edit(ed) = &mut self.mode { ed.wheel(by); }
+        else { self.detail_scroll = (self.detail_scroll + by).clamp(0.0, (self.detail_h - self.detail_area.h).max(0.0)); }
+        true
     }
 
     // ---------------- text boxes ----------------
@@ -1361,8 +1467,9 @@ impl Page {
         let x = r.x + PAD;
         let mut y = r.y + 24.0 - self.detail_scroll;
         // the import's summary, the delete question, the name being typed
-        if let Mode::Import(plan) = &self.mode {
-            let plan = plan.clone();
+        if let Mode::Import(review) = &self.mode {
+            let plan = &review.plan;
+            let destination = review.destination();
             p.text(Face::Semibold, m.text_title, x, y + 12.0, "Import contacts", pal.text, w);
             y += 36.0;
             p.paragraph(Face::Ui, text, x, y, w, &plan.summary, pal.muted);
@@ -1372,13 +1479,24 @@ impl Page {
                 p.text(Face::Ui, text, x, y + 10.0, &t, pal.text, w);
                 y += 28.0;
             }
+            let dest = Rect::new(x, y, w.min(320.0), tk::BTN_H);
+            let label = destination.map(|(_, name)| format!("Import into {name}"))
+                .unwrap_or_else(|| "No writable address book".into());
+            if review.books.len() > 1 {
+                kit::button(p, &pal, control_key(Hit::ImportBook), dest, Some(icons::DOWN), &label, kit::Role::Secondary, self.ix(Hit::ImportBook));
+                self.hits.push((Hit::ImportBook, dest));
+            } else {
+                p.text(Face::Semibold, text, x, dest.cy(), &label, pal.text, w);
+            }
+            y = dest.bottom() + 16.0;
             let mut bx = x;
             for (label, kind, h) in [("Import all", button::Kind::Primary, Hit::ImportAll), ("Skip duplicates", button::Kind::Secondary, Hit::ImportSkip), ("Cancel", button::Kind::Secondary, Hit::ImportCancel)] {
                 if h == Hit::ImportSkip && plan.dupes.is_empty() { continue; }
+                let enabled = destination.is_some() || h == Hit::ImportCancel;
                 let bw = button::width(p, label, kind);
                 let br = Rect::new(bx, y, bw, tk::BTN_H_SMALL);
-                kit::button(p, &pal, control_key(h), br, None, label, kind.into(), self.ix(h));
-                self.hits.push((h, br));
+                kit::button(p, &pal, control_key(h), br, None, label, kind.into(), self.ix(h).disabled(!enabled));
+                if enabled { self.hits.push((h, br)); }
                 bx = br.right() + 8.0;
             }
             p.restore(clip);
@@ -1691,44 +1809,156 @@ impl Page {
         end
     }
 
+    fn selected_dupes(&self, group: usize) -> Vec<Value> {
+        self.dupes.get(group).into_iter().flatten()
+            .filter(|card| card["id"].as_str().is_some_and(|id| !self.excluded_dupes.contains(id)))
+            .cloned().collect()
+    }
+
+    fn dupe_selection(&self, selected: &[Value]) -> Option<contact_merge::Selection> {
+        if !matches!(contact_merge::find_groups(selected).as_slice(), [ids] if ids.len() == selected.len()) { return None; }
+        let ids: Vec<_> = selected.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
+        let name_from = ids.iter().find(|id| self.dupe_names.contains(id.as_str())).cloned();
+        Some(contact_merge::Selection { ids, name_from })
+    }
+
+    fn merge_block(&self, selection: &contact_merge::Selection, cards: &[Value]) -> Option<String> {
+        if let Some((_, reason)) = self.merge_blocks.iter().find(|(blocked, _)| blocked == selection) {
+            return Some(reason.clone());
+        }
+        contacts_x::merge_plan(cards, &[], selection.name_from.as_deref()).err()
+    }
+
+    pub fn merge_candidates(&self, group: Option<usize>) -> Vec<contact_merge::Selection> {
+        match group {
+            Some(group) => self.merge_selections(Some(group)),
+            None if self.can_merge_all() => self.dupes.iter().filter_map(|cards| self.dupe_selection(cards)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn merge_selections(&self, group: Option<usize>) -> Vec<contact_merge::Selection> {
+        let enabled = |cards: &[Value]| {
+            self.dupe_selection(cards).filter(|selection| self.merge_block(selection, cards).is_none())
+        };
+        match group {
+            Some(group) => enabled(&self.selected_dupes(group)).into_iter().collect(),
+            None if self.excluded_dupes.is_empty() => {
+                self.dupes.iter().filter_map(|cards| enabled(cards)).collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn can_merge_all(&self) -> bool {
+        !self.merge_selections(None).is_empty()
+    }
+
+    pub(crate) fn set_merge_blocks(&mut self, blocks: Vec<(contact_merge::Selection, String)>) {
+        self.merge_blocks = blocks;
+    }
+
+    pub(crate) fn show_merge_report(&mut self, lines: Vec<String>) {
+        self.merge_report = lines;
+        self.detail_scroll = 0.0;
+    }
+
     fn draw_dupes(&mut self, p: &mut Painter, cols: &Colours, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
+        use mdshared_ui::gfx::Wrap;
         let pal = cols.pal;
         let (text, small) = (m.text, m.text_small);
+        let viewport = self.detail_area;
+        let visible = |r: Rect| {
+            let left = r.x.max(viewport.x);
+            let top = r.y.max(viewport.y);
+            let width = r.right().min(viewport.right()) - left;
+            let height = r.bottom().min(viewport.bottom()) - top;
+            (width > 0.0 && height > 0.0).then(|| Rect::new(left, top, width, height))
+        };
         p.text(Face::Semibold, tk::TEXT_PAGE_TITLE, x, y + 16.0, "Duplicates", pal.text, w);
         y += 40.0;
+        for line in &self.merge_report {
+            let height = p.paragraph_height_wrapped(Face::Ui, text, w, line, Wrap::Anywhere);
+            p.paragraph_wrapped(Face::Ui, text, x, y, w, line, pal.text, Wrap::Anywhere);
+            y += height + 8.0;
+        }
         if self.dupes.is_empty() {
             p.text(Face::Ui, text, x, y + 10.0, "No duplicate contacts found.", pal.muted, w);
             return y + 30.0;
         }
-        let all = "Merge all";
-        let aw = button::width_with_icon(p, all, button::Kind::Primary);
-        let ar = Rect::new(x, y, aw, 28.0);
-        kit::button(p, &pal, control_key(Hit::DupMergeAll), ar, Some(MERGE), all, button::Kind::Primary.into(), self.ix(Hit::DupMergeAll));
-        self.hits.push((Hit::DupMergeAll, ar));
-        y += 28.0 + 14.0;
-        let rows = contacts_x::dupe_rows(&self.dupes);
-        let mut gi = -1;
-        let mut card: Option<(f32, f32)> = None;
-        let _ = &mut card;
-        for r in rows {
-            if r.group != gi {
-                gi = r.group;
-                y += if gi > 0 { 10.0 } else { 0.0 };
-                p.text(Face::Semibold, small, x, y + 11.0, &format!("Group {}", gi + 1), pal.muted, 200.0);
-                let mw = button::width(p, "Merge", button::Kind::Secondary);
-                let mr = Rect::new(x + w - mw, y, mw, 26.0);
-                kit::button(p, &pal, control_key(Hit::DupMerge(gi as usize)), mr, None, "Merge", button::Kind::Secondary.into(), self.ix(Hit::DupMerge(gi as usize)));
-                self.hits.push((Hit::DupMerge(gi as usize), mr));
-                y += 30.0;
+        if self.can_merge_all() {
+            let label = "Merge all";
+            let ar = Rect::new(x, y, button::width_with_icon(p, label, button::Kind::Primary), 28.0);
+            kit::button(p, &pal, control_key(Hit::DupMergeAll), ar, Some(MERGE), label, kit::Role::Primary, self.ix(Hit::DupMergeAll));
+            if let Some(rect) = visible(ar) { self.hits.push((Hit::DupMergeAll, rect)); }
+            y += 42.0;
+        }
+        for (g, cards) in self.dupes.iter().enumerate() {
+            let evidence = contact_merge::match_evidence(cards);
+            let labels = contacts_x::duplicate_labels(cards);
+            let selected = self.selected_dupes(g);
+            let conflict = contact_merge::conflicting_names(&selected);
+            let selection = self.dupe_selection(&selected);
+            let block = selection.as_ref().and_then(|selection| self.merge_block(selection, &selected));
+            let enabled = selection.is_some() && block.is_none();
+            let merge = Hit::DupMerge(g);
+            let label = format!("Merge {}", selected.len());
+            let mw = button::width(p, &label, button::Kind::Secondary);
+            let mr = Rect::new(x + w - mw, y, mw, 28.0);
+            kit::button(p, &pal, control_key(merge), mr, None, &label, kit::Role::Secondary, self.ix(merge).disabled(!enabled));
+            if let Some(rect) = visible(mr).filter(|_| enabled) { self.hits.push((merge, rect)); }
+            let needs_name = conflict && selection.as_ref().is_some_and(|selection| selection.name_from.is_none());
+            let hint = if needs_name { "Choose which name to keep".into() }
+                else if let Some(reason) = block { format!("Not mergeable · {reason}") }
+                else if selected.len() < 2 { "Select at least two cards".into() }
+                else if !enabled { "Selected cards must share a match".into() }
+                else { "Uncheck any card to leave it separate".into() };
+            let hint_w = (w - mw - 8.0).max(1.0);
+            let hint_h = p.paragraph_height_wrapped(Face::Ui, small, hint_w, &hint, Wrap::Anywhere);
+            p.paragraph_wrapped(Face::Ui, small, x, y + (28.0 - hint_h).max(0.0) / 2.0, hint_w, &hint, pal.muted, Wrap::Anywhere);
+            y += 36.0_f32.max(hint_h + 8.0);
+            for (i, ((card, matches), label)) in cards.iter().zip(evidence).zip(labels).enumerate() {
+                let Some(id) = card["id"].as_str() else { continue };
+                let included = !self.excluded_dupes.contains(id);
+                let tx = x + 44.0;
+                let body_w = (w - 54.0).max(1.0);
+                let choose = conflict && included && contact_merge::has_name(card);
+                let choice = if self.dupe_names.contains(id) { "Name chosen" } else { "Keep this name" };
+                let choose_w = if choose { button::width(p, choice, button::Kind::Secondary) } else { 0.0 };
+                let name_w = (body_w - choose_w - 6.0).max(1.0);
+                let name_h = p.paragraph_height_wrapped(Face::Semibold, text, name_w, &label.name, Wrap::Anywhere);
+                let detail_y = y + (name_h + 10.0).max(28.0);
+                let extra = contacts_x::card_summary(card);
+                let detail = label.details.iter().chain([&label.book])
+                    .chain(extra.iter().filter(|value| !label.details.contains(value)))
+                    .map(String::as_str).chain(label.preferred_name.then_some("More detailed name"))
+                    .collect::<Vec<_>>().join(" · ");
+                let detail_h = p.paragraph_height_wrapped(Face::Ui, small, body_w, &detail, Wrap::Anywhere);
+                let reasons_y = detail_y + detail_h + 5.0;
+                let reasons = format!("Matches  {}", matches.join("  /  "));
+                let reason_h = p.paragraph_height(Face::Ui, small, body_w, &reasons);
+                let rr = Rect::new(x, y, w, (reasons_y - y + reason_h + 9.0).max(76.0));
+                if let Some(hit_rect) = visible(rr) {
+                    p.frame(rr, tk::RADIUS_CARD, cols.card_fill(), pal.line);
+                    let include = Hit::DupInclude(g, i);
+                    kit::fill(p, control_key(include), rr.inset(1.0), tk::RADIUS_CARD, pal.hover, pal.press, self.ix(include));
+                    self.hits.push((include, hit_rect));
+                    let check = Rect::new(x + 2.0, y + 1.0, 36.0, rr.h - 2.0);
+                    mdshared_ui::table::draw_check(p, &pal, check, mdshared_ui::check::Tick::new(included));
+                    p.paragraph_wrapped(Face::Semibold, text, tx, y + 6.0, name_w, &label.name,
+                        if included { pal.text } else { pal.muted }, Wrap::Anywhere);
+                    p.paragraph_wrapped(Face::Ui, small, tx, detail_y, body_w, &detail, pal.muted, Wrap::Anywhere);
+                    p.paragraph(Face::Ui, small, tx, reasons_y, body_w, &reasons, pal.muted);
+                    if choose {
+                        let hit = Hit::DupName(g, i);
+                        let rect = Rect::new(rr.right() - choose_w - 8.0, y + 4.0, choose_w, 24.0);
+                        kit::button(p, &pal, control_key(hit), rect, None, choice, kit::Role::Secondary, self.ix(hit));
+                        if let Some(rect) = visible(rect) { self.hits.push((hit, rect)); }
+                    }
+                }
+                y += rr.h + 4.0;
             }
-            let rr = Rect::new(x, y, w, 46.0);
-            p.frame(rr, tk::RADIUS_CARD, cols.card_fill(), pal.line);
-            let av = Rect::new(rr.x + 10.0, rr.cy() - 14.0, 28.0, 28.0);
-            mlist::draw_tile(p, cols, av, &r.name, &initials_of(&r.name));
-            p.text(Face::Ui, text, av.right() + 10.0, rr.cy() - 8.0, &r.name, pal.text, rr.w - 150.0);
-            p.text(Face::Ui, small, av.right() + 10.0, rr.cy() + 9.0, &r.detail, pal.muted, rr.w - 150.0);
-            if r.keep { p.text_right(Face::Ui, small, rr.right() - 12.0, rr.cy(), "kept", pal.accent); }
-            y += 50.0;
+            y += 12.0;
         }
         y
     }
@@ -1760,7 +1990,16 @@ impl Page {
     pub fn photo_loaded(&mut self, key: String, r: Option<crate::ui_types::Raster>) {
         self.photos.insert(key, r.and_then(|r| to_picture(&r)));
     }
-    pub fn write_all(&self) -> Act { Act::Write(self.detail.as_ref().map(|d| d.emails.clone()).unwrap_or_default()) }
+    pub fn write_contact(&self, anchor: Rect) -> Act {
+        let Some(detail) = &self.detail else { return Act::None; };
+        if let Some(address) = &detail.preferred_email { return Act::Write(vec![address.clone()]); }
+        if detail.emails.len() <= 1 {
+            return Act::Write(detail.emails.iter().map(|(_, address)| address.clone()).collect());
+        }
+        Act::Menu(anchor, detail.emails.iter().map(|(label, address)| {
+            mi(&format!("{label} · {address}"), MenuCmd::Write(vec![address.clone()]))
+        }).collect())
+    }
 }
 
 #[cfg(test)]
@@ -1910,6 +2149,274 @@ mod saved_read_tests {
             Rect::new(0.0, 0.0, 240.0, 800.0), Rect::new(240.0, 0.0, 1040.0, 800.0), &Metrics::DEFAULT, true, false);
     }
 
+    #[test]
+    fn cal_4_contact_email_chooses_one_address() {
+        let mut page = page();
+        let mut card = contacts::card("a").unwrap();
+        card["emails"]["e2"] = json!({"address":"home@example.test", "contexts":{"private":true}});
+        contacts::install(vec![], vec![card.clone()]);
+        page.refresh();
+        assert!(matches!(page.write_contact(Rect::default()), Act::Menu(_, entries)
+            if entries.len() == 2 && entries.iter().any(|item| item.label.starts_with("Personal ·"))));
+        card["emails"]["e2"]["pref"] = json!(1);
+        contacts::install(vec![], vec![card]);
+        page.refresh();
+        assert_eq!(page.write_contact(Rect::default()), Act::Write(vec!["home@example.test".into()]));
+    }
+
+    #[test]
+    fn pr68_r6_7_tied_best_email_ranks_use_the_labelled_picker_in_either_order() {
+        let mut page = page();
+        let mut card = contacts::card("a").unwrap();
+        let work = json!({"address":"work@example.test","pref":1,"contexts":{"work":true}});
+        let home = json!({"address":"home@example.test","pref":1,"contexts":{"private":true}});
+        for (first, second) in [(&work, &home), (&home, &work)] {
+            card["emails"] = json!({"e1":first,"e2":second});
+            contacts::install(vec![], vec![card.clone()]);
+            page.refresh();
+            assert!(matches!(page.write_contact(Rect::default()), Act::Menu(_, entries)
+                if entries.len() == 2 && entries.iter().any(|item| item.label.starts_with("Work ·"))
+                    && entries.iter().any(|item| item.label.starts_with("Personal ·"))));
+        }
+        card["emails"]["e1"]["pref"] = json!(2);
+        contacts::install(vec![], vec![card]);
+        page.refresh();
+        assert_eq!(page.write_contact(Rect::default()), Act::Write(vec!["work@example.test".into()]));
+    }
+
+    #[test]
+    fn cal_5_import_review_names_the_selected_writable_book() {
+        let mut page = page();
+        contacts::install(vec![
+            json!({"id":"personal","name":"Personal","isDefault":true}),
+            json!({"id":"work","name":"Work"}),
+            json!({"id":"read-only","name":"Read-only","myRights":{"mayWrite":false}}),
+        ], vec![]);
+        contacts::set_filter("book:work");
+        page.open_import(ImportPlan::default());
+        let Mode::Import(review) = &page.mode else { panic!("import review") };
+        assert_eq!(review.destination(), Some(&("work".into(), "Work".into())));
+        let (id, name) = review.destination().unwrap();
+        let imported = contacts_x::import_batch(&[json!({"name":{"full":"Mira"}})], &[], false, id);
+        assert_eq!(imported[0]["addressBookIds"], json!({"work":true}));
+        assert_eq!(contacts_x::import_message(&Ok((1, vec![])), name), "Imported 1 contact into Work");
+        contacts::set_filter("book:read-only");
+        page.open_import(ImportPlan::default());
+        let Mode::Import(review) = &page.mode else { panic!("import review") };
+        assert_eq!(review.destination(), Some(&("personal".into(), "Personal".into())));
+    }
+
+    #[test]
+    fn pr68_r8_2_merge_all_only_offers_sets_that_can_merge() {
+        let mut page = page();
+        let card = |id, name, email, kind, gender| json!({"id":id,"kind":kind,"name":{"full":name},
+            "emails":{"e":{"address":email}},"speakToAs":{"grammaticalGender":gender}});
+        contacts::install(vec![], vec![
+            card("a","Dana","dana@example.test","individual","neutral"),
+            card("b","Dana","dana@example.test","individual","neutral"),
+            card("c","Robin","robin@example.test","individual","neutral"),
+            card("d","Robin","robin@example.test","org","neutral"),
+            card("e","Zoe","zoe@example.test","individual","feminine"),
+            card("f","Zoe","zoe@example.test","individual","masculine"),
+        ]);
+        contacts::set_filter("dupes:");
+        page.refresh();
+        draw(&mut page);
+        let selected = page.merge_selections(None);
+        assert_eq!(selected.len(), 1, "{selected:?}");
+        assert_eq!(selected[0].ids, ["a", "b"]);
+        let robin = page.dupes.iter().position(|cards| cards.iter().any(|card| card["id"] == "d")).unwrap();
+        assert!(page.rect_of(Hit::DupMerge(robin)).is_none());
+        assert!(page.merge_selections(Some(robin)).is_empty());
+    }
+
+    #[test]
+    fn cal_7_mixed_name_duplicates_cannot_be_merged_as_a_batch() {
+        let mut page = page();
+        let card = |id, name| json!({"id":id,"name":{"full":name},"emails":{"e":{"address":"shared@example.test"}}});
+        contacts::install(vec![], vec![card("a","Ada"), card("b","Ada"), card("c","Lena")]);
+        contacts::set_filter("dupes:");
+        page.refresh();
+        draw(&mut page);
+        assert_eq!(page.dupe_count(), 1);
+        assert!(page.rect_of(Hit::DupMergeAll).is_none());
+        assert!(page.merge_selections(Some(0)).is_empty());
+        let evidence = contact_merge::match_evidence(&page.dupes[0]);
+        assert!(evidence.iter().flatten().any(|reason| reason == "Email · shared@example.test"));
+        let click = |page: &mut Page, hit| {
+            let r = page.rect_of(hit).expect("drawn review control");
+            page.press(r.cx(), r.cy());
+            page.release(r.cx(), r.cy())
+        };
+        let lena = page.dupes[0].iter().position(|card| card["id"] == "c").unwrap();
+        click(&mut page, Hit::DupName(0, lena));
+        let all = page.merge_selections(Some(0));
+        assert_eq!(all[0].name_from.as_deref(), Some("c"));
+        assert_eq!(all[0].ids.len(), 3);
+        let plan = contacts_x::merge_plan(&page.dupes[0], &[], Some("c")).unwrap().unwrap();
+        assert!(plan.0.values().any(|updated| updated["name"]["full"] == "Lena"));
+        click(&mut page, Hit::DupInclude(0, lena));
+        let picked = page.merge_selections(Some(0));
+        assert_eq!(picked[0].ids.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
+            ["a", "b"].into_iter().collect());
+        assert_eq!(picked[0].name_from, None);
+    }
+
+    #[test]
+    fn cal_9_positive_contact_scroll_moves_toward_the_end_of_every_pane() {
+        let mut page = page();
+        draw(&mut page);
+        page.side_height = page.side_area.h + 100.0;
+        page.list_height = page.list_area.h + 100.0;
+        page.detail_h = page.detail_area.h + 100.0;
+        for area in [page.side_area, page.list_area, page.detail_area] {
+            assert!(page.wheel(area.cx(), area.cy(), 60.0));
+        }
+        assert_eq!([page.side_scroll, page.list_scroll, page.detail_scroll], [60.0; 3]);
+        page.start_edit();
+        let Mode::Edit(ed) = &mut page.mode else { panic!("editor") };
+        for _ in 0..24 { ed.add("phone"); }
+        draw(&mut page);
+        assert!(page.wheel(page.detail_area.cx(), page.detail_area.cy(), 60.0));
+        let Mode::Edit(ed) = &page.mode else { panic!("editor") };
+        assert_eq!(ed.scroll, 60.0);
+    }
+
+    #[test]
+    fn pr68_r3_1_scrolled_duplicate_rows_cannot_take_back_clicks() {
+        let mut page = page();
+        page.single = true;
+        let cards = (0..12).map(|i| json!({"id":format!("c{i}"),"name":{"full":format!("Person {i:02}")},
+            "emails":{"e":{"address":"shared@example.test"}}})).collect();
+        contacts::install(vec![], cards);
+        contacts::set_filter("dupes:");
+        page.refresh();
+        let mut bitmap = mdshared_text::Bitmap::new(620, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Rect::new(105.0, 40.0, 515.0, 440.0);
+        let mut paint = |page: &mut Page| page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0),
+            &Colours::new(false), Rect::default(), area, &Metrics::DEFAULT, true, false);
+        paint(&mut page);
+        let row = page.rect_of(Hit::ListRow(0)).unwrap();
+        page.press(row.cx(), row.cy());
+        page.release(row.cx(), row.cy());
+        paint(&mut page);
+        assert!(page.wheel(300.0, 270.0, 160.0));
+        paint(&mut page);
+        let back = page.rect_of(Hit::DetailBack).unwrap();
+        assert_eq!(page.hit(back.cx(), back.cy()), Some(Hit::DetailBack));
+        page.press(back.cx(), back.cy());
+        page.release(back.cx(), back.cy());
+        assert!(!page.detail_open);
+        assert!(page.excluded_dupes.is_empty());
+    }
+
+    #[test]
+    fn pr68_r3_3_existing_category_aliases_share_one_suggestion_and_assignment() {
+        let card = |id, spelling: &str| json!({"id":id,"name":{"full":id},"keywords":{spelling:true}});
+        let target = json!({"id":"t","name":{"full":"Ada"},"keywords":{"$favorite":true}});
+        contacts::install(vec![], vec![card("a","Fieldwork"), card("b","fieldwork"),
+            card("c","fieldwork"), target.clone()]);
+        let mut editor = Editor::new(Some(&target));
+        let menu = editor.category_menu();
+        assert_eq!(menu.iter().map(|(name, _, _)| name.as_str()).collect::<Vec<_>>(), ["fieldwork"]);
+        editor.toggle_category(menu[0].0.clone());
+        editor.inputs.last_mut().unwrap().f.field_mut().set_text("FIELDWORK");
+        let (form, fields) = editor.collect().unwrap();
+        let saved = contacts_x::build_card(Some(&target), &form, &fields).unwrap();
+        assert_eq!(saved["keywords"], json!({"$favorite":true,"fieldwork":true}));
+        assert_eq!(contacts::all_keywords(), [("fieldwork".into(), 3)]);
+        contacts::set_filter("kw:Fieldwork");
+        assert_eq!(contacts::shown_cards().len(), 3);
+
+        let prior = json!({"id":"p","name":{"full":"Ada"},"keywords":{"$favorite":true,"Fieldwork":true,"fieldwork":true,"Keep":true}});
+        let mut editor = Editor::new(Some(&prior));
+        assert!(editor.category_menu().iter().any(|(name, _, selected)| name == "fieldwork" && *selected));
+        editor.toggle_category("FIELDWORK".into());
+        let (mut form, fields) = editor.collect().unwrap();
+        let saved = contacts_x::build_card(Some(&prior), &form, &fields).unwrap();
+        assert_eq!(saved["keywords"], json!({"$favorite":true,"Keep":true}));
+
+        form.category_changes = vec![("fieldwork".into(), true), ("Fieldwork".into(), true)];
+        let saved = contacts_x::build_card(Some(&prior), &form, &fields).unwrap();
+        assert_eq!(saved["keywords"], json!({"$favorite":true,"fieldwork":true,"Keep":true}));
+
+        let imported = contacts_x::import_batch(std::slice::from_ref(&prior), &[], false, "book");
+        assert_eq!(imported[0]["keywords"], json!({"$favorite":true,"Fieldwork":true,"Keep":true}));
+        let merged = contact_merge::plan(&[card("a", "Fieldwork"), card("b", "fieldwork")]).unwrap();
+        assert_eq!(merged.result["keywords"], json!({"Fieldwork":true}));
+    }
+
+    #[test]
+    fn pr68_4_categories_come_only_from_enabled_keywords() {
+        let org = json!({"id":"studio","kind":"org","name":{"full":"Studio"},"keywords":{"Client":true,"$favorite":true,"Hidden":false}});
+        let person = json!({"id":"a","name":{"full":"Ada"}});
+        contacts::install(vec![], vec![org.clone(), person.clone()]);
+        let menu = |card: &Value| Editor::new(Some(card)).category_menu().into_iter()
+            .map(|(name, _, checked)| (name, checked)).collect::<Vec<_>>();
+        assert_eq!(menu(&org), [("Client".to_owned(), true)]);
+        assert_eq!(menu(&person), [("Client".to_owned(), false)]);
+        assert!(contacts_x::chips(&org).contains(&"Organisation".into()));
+    }
+
+    #[test]
+    fn pr68_6_category_entry_reuses_existing_case() {
+        let card = json!({"id":"a","name":{"full":"Ada"}});
+        let other = json!({"id":"b","name":{"full":"Bob"},"keywords":{"Fieldwork":true,"Équipe":true}});
+        contacts::install(vec![], vec![card.clone(), other]);
+        let mut editor = Editor::new(Some(&card));
+        for spelling in ["Fieldwork", "fieldwork", "éQUIPE"] {
+            editor.inputs.last_mut().unwrap().f.field_mut().set_text(spelling);
+            assert!(editor.add_category());
+        }
+        let (form, _) = editor.collect().unwrap();
+        assert_eq!(form.category_changes, [("Fieldwork".into(), true), ("Équipe".into(), true)]);
+    }
+
+    #[test]
+    fn pr68_9_duplicate_card_body_toggles_but_name_choice_is_separate() {
+        let mut page = page();
+        let card = |id, name| json!({"id":id,"name":{"full":name},"emails":{"e":{"address":"same@example.test"}}});
+        contacts::install(vec![], vec![card("a","Ada"), card("b","Lena")]);
+        contacts::set_filter("dupes:");
+        page.refresh();
+        draw(&mut page);
+        let row = page.rect_of(Hit::DupInclude(0, 0)).unwrap();
+        let at = (row.x + 130.0, row.cy());
+        assert!(page.pointer_move(at.0, at.1));
+        assert_eq!(page.hover, Some(Hit::DupInclude(0, 0)));
+        let name = page.rect_of(Hit::DupName(0, 0)).unwrap();
+        page.press(name.cx(), name.cy());
+        page.release(name.cx(), name.cy());
+        assert_eq!(page.merge_selections(Some(0))[0].ids.len(), 2);
+        page.press(at.0, at.1);
+        page.release(at.0, at.1);
+        assert!(page.merge_selections(Some(0)).is_empty());
+    }
+
+    #[test]
+    fn cal_14_contact_editor_offers_category_assignment() {
+        let mut page = page();
+        let card = |id, keywords| json!({"id":id,"name":{"full":id},"keywords":keywords});
+        contacts::install(vec![], vec![card("a", json!({"Work":true,"$favorite":true,"hidden":false})),
+            card("b", json!({"Family":true}))]);
+        page.refresh();
+        page.select("a");
+        page.start_edit();
+        draw(&mut page);
+        assert!(page.rect_of(Hit::EdAdd("category")).is_some());
+        let Mode::Edit(ed) = &mut page.mode else { panic!("editor") };
+        assert!(ed.category_menu().iter().any(|(name, _, checked)| name == "Family" && !checked));
+        ed.toggle_category("Work".into());
+        ed.inputs.last_mut().unwrap().f.field_mut().set_text("New / category");
+        assert!(ed.has_unsaved_changes());
+        let Act::Save(job) = page.save() else { panic!("valid edit") };
+        let orig = job.orig.unwrap();
+        let mut patch = contacts_x::build_card(Some(&orig), &job.form, &job.fields).unwrap();
+        contacts_x::patch_contact(&orig, &mut patch);
+        let categories: serde_json::Map<_, _> = patch.into_iter().filter(|(key, _)| key.starts_with("keywords")).collect();
+        assert_eq!(Value::Object(categories), json!({"keywords/Work":null,"keywords/New ~1 category":true}));
+    }
 
 
     #[test]

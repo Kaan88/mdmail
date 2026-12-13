@@ -7,6 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use serde_json::{json, Value};
 use windows::core::{BOOL, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
@@ -53,13 +54,17 @@ fn helper_for(pid: u32) -> HWND {
 }
 
 fn start_demo(scratch: Option<&Path>) -> (Demo, BufReader<TcpStream>) {
+    start_demo_with_data(scratch, "mockups")
+}
+
+fn start_demo_with_data(scratch: Option<&Path>, data: &str) -> (Demo, BufReader<TcpStream>) {
     let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
     let mut app = Command::new(env!("CARGO_BIN_EXE_mdmail"));
     app
         .env("MDMAIL_PROFILE", format!("test-quit-{}-{port}", std::process::id()))
         .env("MDMAIL_AUTOMATION", "1")
         .env("MDMAIL_AUTOMATION_PORT", port.to_string())
-        .env("MDMAIL_DEMO", "mockups")
+        .env("MDMAIL_DEMO", data)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .creation_flags(0x08000000);
     if let Some(root) = scratch {
@@ -79,6 +84,20 @@ fn start_demo(scratch: Option<&Path>) -> (Demo, BufReader<TcpStream>) {
     };
     assert!(command(&mut io, "desk").starts_with('{'), "demo is ready");
     (demo, io)
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("mdmail-{label}-{:016x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
 fn wait_for_success(demo: &mut Demo) {
@@ -153,14 +172,7 @@ fn repeated_installer_quit_waits_for_the_unsaved_draft_after_a_failure() {
 
 #[test]
 fn conversation_shortcuts_keep_their_card_after_leaving_details_focus() {
-    use serde_json::{json, Value};
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
-
-    let scratch = Scratch(std::env::temp_dir().join(format!("mdmail-details-{:016x}", getrandom::u64().unwrap())));
-    std::fs::create_dir(&scratch.0).unwrap();
+    let scratch = Scratch::new("details");
     let fixture = scratch.0.join("thread.json");
     let main = |id, date| json!({
         "id": id, "threadId": "details-test", "subject": "Details focus regression",
@@ -200,4 +212,308 @@ fn conversation_shortcuts_keep_their_card_after_leaving_details_focus() {
     assert_eq!(state(&mut io)["conv"]["focus"], 0);
     assert_eq!(command(&mut io, "key v"), "ok");
     assert_eq!(state(&mut io)["picker"]["ids"], json!(["earlier-card"]), "Move must target the card reached with p");
+}
+
+const DIGEST: &str = "a0-inbox-m0";
+const BANK: &str = "a0-inbox-m1";
+const DELIA: &str = "a0-inbox-m2";
+const HANA: &str = "a0-inbox-m6";
+
+struct PointerDemo {
+    // Drop the app before removing its throwaway profile.
+    _app: Demo,
+    io: BufReader<TcpStream>,
+    scratch: Scratch,
+}
+
+impl PointerDemo {
+    fn start() -> Self {
+        let scratch = Scratch::new("pointer");
+        let (app, io) = start_demo_with_data(Some(&scratch.0), "1");
+        let mut test = Self { _app: app, io, scratch };
+        test.send("resize 1280 800");
+        test
+    }
+
+    fn send(&mut self, line: &str) {
+        let answer = command(&mut self.io, line);
+        assert!(answer.starts_with("ok") || answer.starts_with("tab ") || answer == "pane off", "{line}: {answer}");
+    }
+
+    fn state(&mut self, line: &str) -> Value {
+        let answer = command(&mut self.io, line);
+        serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{line}: {e}: {answer}"))
+    }
+
+    fn has_row(&mut self, id: &str) -> bool {
+        self.state("list-rows").as_array().unwrap().iter().any(|row| row["id"] == id)
+    }
+
+    fn row_coordinates(&mut self, id: &str) -> (f64, f64, f64) {
+        let rows = self.state("list-rows");
+        let row = rows.as_array().unwrap().iter().find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} not visible: {rows}"));
+        (row["x"].as_f64().unwrap(), row["y"].as_f64().unwrap(), row["h"].as_f64().unwrap())
+    }
+
+    fn avatar(&mut self, id: &str) {
+        let (x, y, h) = self.row_coordinates(id);
+        assert!(h >= 40.0, "the regular list has avatars");
+        self.send(&format!("click {} {}", x + 36.0, y + 27.0));
+    }
+
+    fn repaint(&mut self) {
+        self.send(&format!("screenshot {}", self.scratch.0.join("frame.png").display()));
+    }
+
+    fn density(&mut self, index: usize) {
+        self.send("settings tab appearance");
+        self.send(&format!("settings set density {index}"));
+        self.send("settings close");
+    }
+
+    fn actions(&mut self, corner: Option<usize>, persistent_more: bool) {
+        self.send("settings tab message_list");
+        self.send(&format!("settings set hoverActionsMode {}", usize::from(corner.is_some())));
+        if let Some(corner) = corner { self.send(&format!("settings set hoverActionsCorner {corner}")); }
+        self.send("settings close");
+        self.send(if persistent_more { "reader-pref showRowActionButton on" } else { "reader-pref showRowActionButton off" });
+    }
+
+    fn controls(&mut self) -> Value { self.state(&format!("list-controls {DELIA}")) }
+}
+
+#[test]
+fn pr65_13_entry_press_never_arms_an_unpainted_row_action() {
+    let mut test = PointerDemo::start();
+    // The wide list exposes Delete, Archive, and Spam at every density.
+    test.send("pane off");
+    test.send("settings tab message_list");
+    test.send("settings set hoverAction:spam on");
+    test.send("settings close");
+    let mut failures = Vec::new();
+    for density in 0..4 {
+        test.density(density);
+        for corner in [None, Some(0), Some(1), Some(2), Some(3)] {
+            for more in [false, true] {
+                test.actions(corner, more);
+                let controls = test.controls();
+                for action in ["Delete", "Archive", "Spam"] {
+                    let button = controls["buttons"].as_array().unwrap().iter()
+                        .find(|part| part["action"] == action).unwrap_or_else(|| panic!("{action}: {controls}"));
+                    let (x, y) = (button["x"].as_f64().unwrap(), button["y"].as_f64().unwrap());
+                    test.send("hover 15 85");
+                    test.repaint();
+                    test.send(&format!("down {x} {y}"));
+                    if !test.controls()["pressed"].is_null() {
+                        failures.push(format!("density={density} corner={corner:?} more={more} {action}"));
+                    }
+                    test.send("up 15 85");
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "entry presses armed unseen controls: {failures:?}");
+}
+
+#[test]
+fn pr65_17_early_clicks_open_the_sender_and_300_ms_enables_delete() {
+    let mut test = PointerDemo::start();
+    test.density(0);
+    test.actions(Some(1), false);
+    let (x, y, h) = test.row_coordinates(DELIA);
+    let (x, y) = (x + 33.0, y + h / 2.0);
+    for ms in [16, 40, 299, 300] {
+        test.send("hover 680 100");
+        test.send("row-action-clock start");
+        test.repaint();
+        test.send(&format!("hover {x} {y}"));
+        test.repaint();
+        test.send(&format!("row-action-clock {ms}"));
+        test.send(&format!("click {x} {y}"));
+        if ms < 300 {
+            assert!(test.has_row(DELIA), "{ms} ms: Delete was still arming");
+            assert_eq!(test.state("shell")["reader_id"], DELIA, "{ms} ms: the sender opens normally");
+        } else {
+            assert!(!test.has_row(DELIA), "Delete is armed at 300 ms");
+        }
+    }
+}
+
+#[test]
+fn pr65_24_star_and_read_act_immediately_without_opening_the_message() {
+    let mut test = PointerDemo::start();
+    test.density(3);
+    test.actions(Some(1), false);
+    let (row_x, row_y, _) = test.row_coordinates(DELIA);
+    for ms in [0, 120, 240] {
+        for (action, was_unread, expected_unread) in [("Star", true, true), ("Read", true, false), ("Read", false, true)] {
+            test.send(&format!("act-row unstar {DELIA}"));
+            let initial_read = if was_unread { "unread!" } else { "read!" };
+            test.send(&format!("act-row {initial_read} {DELIA}"));
+            let before = test.controls();
+            assert_eq!(before["unread"], was_unread);
+            assert_eq!(before["flagged"], false);
+
+            let button = before["buttons"].as_array().unwrap().iter()
+                .find(|part| part["action"] == action).unwrap();
+            let (x, y) = (&button["x"], &button["y"]);
+            test.send("hover 680 100");
+            test.send("row-action-clock start");
+            test.repaint();
+            test.send(&format!("hover {} {}", row_x + 215.0, row_y + 48.0));
+            test.repaint();
+            test.send(&format!("hover {x} {y}"));
+            test.send(&format!("row-action-clock {ms}"));
+            test.send(&format!("click {x} {y}"));
+
+            let after = test.controls();
+            assert_eq!(after["flagged"], action == "Star", "{action} at {ms} ms");
+            assert_eq!(after["unread"], expected_unread, "{action} at {ms} ms");
+            let shell = test.state("shell");
+            assert!(shell["reader_id"].is_null(), "{action} at {ms} ms opened the message");
+            assert_eq!(shell["selected"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn pr65_16_delete_painted_for_keyboard_focus_accepts_the_first_click() {
+    let mut test = PointerDemo::start();
+    test.density(0);
+    test.actions(Some(1), true);
+    let (x, y, h) = test.row_coordinates(DELIA);
+    test.send(&format!("click {} {}", x + 155.0, y + h / 2.0));
+    test.send("hover 680 100");
+    for _ in 0..35 {
+        if test.state("shell")["focus"] == "RowActions" { break; }
+        test.send("key tab");
+    }
+    assert_eq!(test.state("shell")["focus"], "RowActions");
+    test.send("row-action-clock start");
+    test.repaint();
+    let controls = test.controls();
+    let delete = controls["buttons"].as_array().unwrap().iter().find(|part| part["action"] == "Delete").unwrap();
+    test.send(&format!("click {} {}", delete["x"], delete["y"]));
+    assert!(!test.has_row(DELIA), "Delete was visibly painted for the focused row");
+}
+
+#[test]
+fn pr65_15_one_check_restores_thread_expansion_details_and_scroll() {
+    const THREAD: &str = "a0-inbox-m3";
+    let mut test = PointerDemo::start();
+    test.send("act read! a0-inbox-m4 a0-inbox-m5");
+    test.send(&format!("open {THREAD}"));
+    test.send("thread all");
+    std::thread::sleep(Duration::from_millis(400));
+    test.repaint();
+    test.send("wheel 1000 400 0 2000");
+    test.repaint();
+    let conv = test.state("reader")["conv"].clone();
+    let details = conv["cards"][0]["details"][1].as_array().expect("the first card's details link is visible");
+    test.send(&format!("click {} {}", details[0], details[1]));
+    test.send("wheel 1000 400 0 -380");
+    test.repaint();
+    test.avatar(DIGEST);
+    test.repaint();
+    let before = test.state("reader")["conv"].clone();
+    assert_eq!(before["cards"][0]["details"][0], true);
+    assert!(before["scroll"].as_f64().unwrap() > 100.0);
+
+    test.avatar(DELIA);
+    assert_eq!(test.state("shell")["reader"], "2 selected");
+    test.avatar(DELIA);
+    test.repaint();
+
+    let shell = test.state("shell");
+    assert_eq!(shell["reader_id"], THREAD);
+    assert_eq!(shell["selected"], json!([DIGEST]));
+    let after = test.state("reader")["conv"].clone();
+    let cards = |conv: &Value| conv["cards"].as_array().unwrap().iter()
+        .map(|card| (card["open"] == true, card["details"][0] == true)).collect::<Vec<_>>();
+    assert_eq!(cards(&after), cards(&before), "expanded cards and their details should survive the summary");
+    let offset_error = (after["scroll"].as_f64().unwrap() - before["scroll"].as_f64().unwrap()).abs();
+    assert!(offset_error <= 1.0, "scroll before {} after {}", before["scroll"], after["scroll"]);
+}
+
+#[test]
+fn pr65_7_last_uncheck_preserves_the_explicitly_unread_message() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {DELIA}"));
+    test.send("tool unread");
+    assert_eq!(test.state("shell")["unread_selected"], true);
+    let unread = test.state("reader")["inbox_unread"].clone();
+
+    test.avatar(DIGEST);
+    test.avatar(BANK);
+    test.avatar(BANK);
+    test.avatar(DIGEST);
+
+    let shell = test.state("shell");
+    assert_eq!(shell["selected"], json!([DELIA]));
+    assert_eq!(shell["reader_id"], DELIA);
+    assert_eq!(shell["unread_selected"], true, "restoring the reader must preserve the unread reminder");
+    assert_eq!(test.state("reader")["inbox_unread"], unread);
+    assert!(shell["mark_pending"].is_null());
+}
+
+#[test]
+fn pr65_8_left_floating_delete_requires_a_painted_button() {
+    let mut test = PointerDemo::start();
+    for line in ["settings tab appearance", "settings set density 0", "settings close",
+        "settings tab message_list", "settings set hoverActionsMode 1", "settings set hoverActionsCorner 1", "settings close"] {
+        test.send(line);
+    }
+
+    let (x, y, h) = test.row_coordinates(DELIA);
+    assert!(h < 40.0);
+    let (x, y) = (x + 33.0, y + h / 2.0);
+    test.send("hover 680 100");
+    test.repaint();
+    test.send(&format!("click {x} {y}"));
+    assert!(test.has_row(DELIA), "the first press must not hit the newly revealed Delete button");
+
+    test.send("row-action-clock start");
+    test.send(&format!("hover {x} {y}"));
+    test.repaint();
+    test.send("row-action-clock 300");
+    test.send(&format!("click {x} {y}"));
+    assert!(!test.has_row(DELIA), "the painted Delete button must still work");
+}
+
+#[test]
+fn pr65_9_replacing_the_folder_list_discards_the_saved_reader() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    test.avatar(DIGEST);
+    test.avatar(DELIA);
+    assert_eq!(test.state("shell")["reader"], "2 selected");
+    test.avatar(DELIA);
+    test.send("folder a0-archive");
+    test.send("folder a0-inbox");
+    assert!(test.state("shell")["reader_id"].is_null());
+
+    test.avatar(BANK);
+    test.avatar(BANK);
+    let shell = test.state("shell");
+    assert_eq!(shell["selected"], json!([]));
+    assert!(shell["reader_id"].is_null(), "a fresh check session cannot restore the previous Inbox visit");
+}
+
+#[test]
+fn pr65_10_one_check_restores_the_reader_and_keeps_the_bulk_target() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    test.avatar(DIGEST);
+    assert_eq!(test.state("shell")["reader_id"], HANA);
+    test.avatar(DELIA);
+    assert_eq!(test.state("shell")["reader"], "2 selected");
+    test.avatar(DELIA);
+
+    let shell = test.state("shell");
+    assert_eq!(shell["reader_id"], HANA);
+    assert_eq!(shell["selected"], json!([DIGEST]));
+    test.send("key e");
+    assert!(!test.has_row(DIGEST), "Archive must use the remaining check");
+    assert!(test.has_row(HANA), "the restored reader is not the bulk target");
 }

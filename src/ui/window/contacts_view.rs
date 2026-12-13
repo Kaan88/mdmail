@@ -51,11 +51,9 @@ impl Shell {
     /// The rail's Contacts.
     pub(super) fn open_contacts(&mut self, cx: &mut Cx<'_, Msg>) {
         let notice = self.leave_settings_notice();
-        self.set_view(cx, RailItem::Contacts);
-        self.search.clear();
-        self.status.clear();
         if self.contacts.page.is_none() { self.contacts.page = Some(Page::new()); }
-        if let Some(p) = self.contacts.page.as_mut() { p.set_query(""); }
+        self.set_view(cx, RailItem::Contacts);
+        self.status.clear();
         self.contacts_load(false);
         if let Some(notice) = notice { self.status = notice; }
         self.focus.focus(Fid::Contacts);
@@ -454,41 +452,101 @@ impl Shell {
 
     /// Merging deletes the extra cards for good: the question comes first.
     fn contacts_merge_ask(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
-        let mut sets = contacts_x::dupe_groups();
-        if let Some(i) = n { sets = sets.into_iter().skip(i).take(1).collect(); }
+        let Some(page) = &self.contacts.page else { return; };
+        if page.busy.is_some() { return; }
+        let sets = page.merge_candidates(n);
         if sets.is_empty() { return; }
-        let sets = sets.iter().map(|g| set_key(g)).collect();
-        self.ask_open(super::folder_menu::Ask::MergeContacts { sets });
+        let cards: Option<Vec<Vec<_>>> = sets.iter().map(|set| set.ids.iter().map(|id| contacts::card(id)).collect()).collect();
+        let Some(cards) = cards else { self.contacts_failed(cx, contacts_x::CONTACT_CHANGED.into()); return; };
+        if let Some(client) = self.live() {
+            self.contacts_job("Checking merge…");
+            std::thread::spawn(move || {
+                let result = review_merges(Some(&client), &sets, &cards, &[]);
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&client) { return; }
+                    let Some(page) = sh.contacts.page.as_mut() else { return; };
+                    if page.busy.as_deref() != Some("Checking merge…") { return; }
+                    page.busy = None;
+                    if sh.view != RailItem::Contacts || sh.fm.ask.is_some() || page.merge_candidates(n) != sets {
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    sh.contacts_show_merge(cx, sets, cards, result);
+                });
+            });
+            cx.request_redraw_all();
+        } else {
+            let result = review_merges(None, &sets, &cards, &contacts::cards());
+            self.contacts_show_merge(cx, sets, cards, result);
+        }
+    }
+
+    fn contacts_show_merge(&mut self, cx: &mut Cx<'_, Msg>, selections: Vec<crate::contact_merge::Selection>, cards: Vec<Vec<Value>>, survivors: Vec<Result<usize, String>>) {
+        let mut sets = Vec::new();
+        let mut skipped = Vec::new();
+        let mut blocked = Vec::new();
+        for ((selection, cards), survivor) in selections.into_iter().zip(&cards).zip(survivors) {
+            match survivor.and_then(|keep| MergeReview::new(selection.clone(), cards, keep)) {
+                Ok(review) => sets.push(review),
+                Err(reason) => {
+                    skipped.push((merge_case_label(cards), reason.clone()));
+                    blocked.push((selection, reason));
+                }
+            }
+        }
+        if let Some(page) = self.contacts.page.as_mut() { page.set_merge_blocks(blocked); }
+        if sets.is_empty() {
+            let (lines, status) = merge_feedback(&[], &skipped);
+            if let Some(page) = self.contacts.page.as_mut() { page.show_merge_report(lines); }
+            self.status = status;
+        } else {
+            self.ask_open(super::folder_menu::Ask::MergeContacts { sets, skipped });
+        }
         cx.request_redraw_all();
     }
 
-    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, wanted: Vec<Vec<String>>) {
-        // the sets that were asked about, found again by their cards (the list may have changed meanwhile)
-        let sets: Vec<_> = contacts_x::dupe_groups().into_iter().filter(|g| wanted.contains(&set_key(g))).collect();
-        if sets.is_empty() { return; }
-        let count = sets.len();
-        let said = format!("Merged {count} set{} of duplicates", if count == 1 { "" } else { "s" });
+    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, wanted: Vec<MergeReview>, mut skipped: Vec<(String, String)>) {
+        let mut sets = Vec::new();
+        for review in wanted {
+            let cards: Option<Vec<_>> = review.selection.ids.iter().map(|id| contacts::card(id)).collect();
+            let cards = cards.filter(|cards| cards.iter().position(|card| card["id"] == review.books.keep_id)
+                .is_some_and(|keep| review.books.agrees(cards, keep)));
+            if let Some(cards) = cards { sets.push((review, cards)); }
+            else { skipped.push((review.label, contacts_x::CONTACT_CHANGED.into())); }
+        }
         match self.live() {
             Some(c) => {
                 self.contacts_job("Merging\u{2026}");
                 std::thread::spawn(move || {
-                    let mut res = Ok(());
-                    for s in &sets { res = contacts_x::merge(&c, s); if res.is_err() { break; } }
+                    let results = apply_merge_batch(sets, skipped, |review, cards| {
+                        contacts_x::merge_reviewed(&c, cards, review.selection.name_from.as_deref(), Some(&review.books))
+                    });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, if e == contacts_x::DIFFERENT_GROUPS { e } else { format!("Could not merge: {e}") }) }
+                        sh.contacts_merge_done(cx, results);
                     });
                 });
             }
             None => {
-                for s in &sets {
-                    if let Ok(Some((update, destroy))) = contacts_x::merge_plan(s, &[]) {
-                        demo_set(vec![], update.into_iter().collect(), destroy.iter().filter_map(|d| d.as_str().map(String::from)).collect());
-                    }
-                }
-                self.contacts_done(cx, said, None);
+                let results = apply_merge_batch(sets, skipped, |review, _| {
+                    let cards: Option<Vec<_>> = review.selection.ids.iter().map(|id| contacts::card(id)).collect();
+                    let cards = cards.ok_or(contacts_x::CONTACT_CHANGED)?;
+                    let plan = contacts_x::merge_with_references(&cards, &contacts::cards(), review.selection.name_from.as_deref())?;
+                    if !review.books.agrees(&cards, plan.keep) { return Err(contacts_x::CONTACT_CHANGED.into()); }
+                    demo_set(vec![], plan.update.into_iter().collect(), plan.destroy.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect());
+                    Ok(())
+                });
+                self.contacts_merge_done(cx, results);
             }
         }
+    }
+
+    fn contacts_merge_done(&mut self, cx: &mut Cx<'_, Msg>, (merged, skipped): MergeResults) {
+        let (lines, status) = merge_feedback(&merged, &skipped);
+        if let Some(page) = self.contacts.page.as_mut() {
+            page.show_merge_report(lines);
+        }
+        self.contacts_done_as(cx, status, None);
     }
 
     pub(super) fn contacts_import_pick(&mut self) {
@@ -505,25 +563,27 @@ impl Shell {
 
     fn contacts_import_run(&mut self, cx: &mut Cx<'_, Msg>, skip: bool) {
         let Some(p) = self.contacts.page.as_mut() else { return };
-        let cp::Mode::Import(plan) = std::mem::replace(&mut p.mode, cp::Mode::View) else { return };
+        let cp::Mode::Import(review) = &p.mode else { return };
+        let Some((book, name)) = review.destination().cloned() else { return };
+        let cp::Mode::Import(review) = std::mem::replace(&mut p.mode, cp::Mode::View) else { return };
+        let plan = review.plan;
         match self.live() {
             Some(c) => {
                 self.contacts_job("Importing\u{2026}");
                 std::thread::spawn(move || {
-                    let res = contacts_x::import_cards(&c, &plan.cards, &plan.dupes, skip, None);
+                    let res = contacts_x::import_cards(&c, &plan.cards, &plan.dupes, skip, &book);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.contacts_done_as(cx, import_status(&res), None);
+                        sh.contacts_done_as(cx, import_status(&res, &name), None);
                     });
                 });
             }
             None => {
-                let book = contacts::default_book().unwrap_or_default();
                 let batch = contacts_x::import_batch(&plan.cards, &plan.dupes, skip, &book);
                 let n = batch.len();
                 let cards: Vec<Value> = batch.into_iter().enumerate().map(|(i, mut c)| { c["id"] = json!(format!("demo-imp-{i}-{}", contacts::cards().len())); c }).collect();
                 demo_set(cards, vec![], vec![]);
-                self.contacts_done(cx, contacts_x::import_message(&Ok((n, vec![]))), None);
+                self.contacts_done_as(cx, import_status(&Ok((n, vec![])), &name), None);
             }
         }
     }
@@ -610,7 +670,8 @@ impl Shell {
                 return format!("filter={:?} rows={} sel={:?} group={:?} editing={} detail={:?} dupes={} note={:?}", page.filter(), page.rows.len(), page.sel, page.group, page.editing(), page.detail_name(), page.dupe_count(), page.note);
             }
             "import-review" if self.demo => return match &page.mode {
-                cp::Mode::Import(plan) => plan.summary.clone(),
+                cp::Mode::Import(review) => format!("{} {}", review.plan.summary, review.destination()
+                    .map(|(_, name)| format!("Import into {name}.")).unwrap_or_default()),
                 _ => "error no contact import review".into(),
             },
             "side" => return (0..page.side_len()).map(|i| format!("{i}:{}", page.side_label(i))).collect::<Vec<_>>().join("\n"),
@@ -637,7 +698,10 @@ impl Shell {
                 Act::Redraw
             }
             "merge" => Act::Merge(n),
-            "write" => match page.detail_name() { Some(_) => page.write_all(), None => return "error no contact".into() },
+            "write" => match page.detail_name() {
+                Some(_) => page.write_contact(page.rect_of(cp::Hit::Email).unwrap_or_default()),
+                None => return "error no contact".into(),
+            },
             "export" => {
                 // the save dialog is the channel's `save` path
                 Act::Export(page.sel.clone())
@@ -649,13 +713,59 @@ impl Shell {
     }
 }
 
+fn review_merges(client: Option<&crate::jmap::Client>, selections: &[crate::contact_merge::Selection], cards: &[Vec<Value>], inventory: &[Value]) -> Vec<Result<usize, String>> {
+    let sets: Vec<_> = selections.iter().zip(cards).map(|(selection, cards)| (cards.as_slice(), selection.name_from.as_deref())).collect();
+    contacts_x::review_merges(client, &sets, inventory)
+}
+
+type MergeResults = (Vec<String>, Vec<(String, String)>);
+
+fn apply_merge_batch(sets: Vec<(MergeReview, Vec<Value>)>, mut skipped: Vec<(String, String)>,
+    mut merge: impl FnMut(&MergeReview, &[Value]) -> Result<(), String>) -> MergeResults {
+    let mut merged = Vec::new();
+    for (review, cards) in sets {
+        match merge(&review, &cards) {
+            Ok(()) => merged.push(review.label),
+            Err(reason) => skipped.push((review.label, reason)),
+        }
+    }
+    (merged, skipped)
+}
+
+fn merge_feedback(merged: &[String], skipped: &[(String, String)]) -> (Vec<String>, Status) {
+    let mut lines: Vec<_> = merged.iter().map(|label| format!("Merged · {label}")).collect();
+    lines.extend(skipped.iter().map(|(label, reason)| format!("Did not merge · {label} · {reason}")));
+    let status = match (merged.len(), skipped.len()) {
+        (0, _) => Status::error("No duplicates merged"),
+        (1, 0) => Status::success("Merged 1 set of duplicates"),
+        (count, 0) => Status::success(format!("Merged {count} sets of duplicates")),
+        (count, skipped) => Status::warning(format!("Merged {count} · Did not merge {skipped}")),
+    };
+    (lines, status)
+}
+
+fn merge_case_label(cards: &[Value]) -> String {
+    let mut names = Vec::new();
+    let mut emails = Vec::new();
+    for card in cards {
+        let name = crate::contact_merge::review_name(card);
+        if !names.contains(&name) { names.push(name); }
+        for value in card["emails"].as_object().into_iter().flat_map(|map| map.values()) {
+            if let Some(address) = value["address"].as_str().filter(|address| !address.is_empty()) {
+                if !emails.iter().any(|known: &&str| known.eq_ignore_ascii_case(address)) { emails.push(address); }
+            }
+        }
+    }
+    names.join(" / ") + &if emails.is_empty() { String::new() } else { format!(" · {}", emails.join(" / ")) }
+}
+
 // ---------------- the demo's contacts ----------------
 
 /// Applies a ContactCard/set to the held contacts (the demo has no server): cards to create,
 /// (id, patch) to update (a patch key with a slash is a path, null removes), ids to destroy.
 /// How an import ended: all in, some left out (a warning, an error when none went in), or none.
-fn import_status(res: &Result<(usize, Vec<String>), String>) -> Status {
-    let said = contacts_x::import_message(res);
+fn import_status(res: &Result<(usize, Vec<String>), String>, book: &str) -> Status {
+    let said = contacts_x::import_message(res, book);
     match res {
         Ok((_, bad)) if bad.is_empty() => Status::success(said),
         Ok((0, _)) | Err(_) => Status::error(said),
@@ -771,6 +881,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pr68_r8_2_partial_batch_reports_each_result_and_continues_after_failure() {
+        let set = |name: &str, ids: [&str; 2]| {
+            let cards = ids.map(|id| json!({"id":id,"name":{"full":name}})).to_vec();
+            let choice = crate::contact_merge::Selection { ids: ids.map(str::to_owned).to_vec(), name_from: None };
+            (MergeReview::new(choice, &cards, 0).unwrap(), cards)
+        };
+        let sets = vec![set("Dana", ["a", "b"]), set("Alex", ["c", "d"]), set("Robin", ["e", "f"])];
+        let blocked = vec![("Zoe".into(), "Conflicting kind values cannot share one card.".into())];
+        let (merged, skipped) = apply_merge_batch(sets, blocked, |review, _| {
+            if review.label == "Alex" { Err(contacts_x::CONTACT_CHANGED.into()) } else { Ok(()) }
+        });
+        let (lines, status) = merge_feedback(&merged, &skipped);
+        assert_eq!(lines[0..2], ["Merged · Dana", "Merged · Robin"]);
+        assert_eq!(lines[2], "Did not merge · Zoe · Conflicting kind values cannot share one card.");
+        assert!(lines[3].starts_with("Did not merge · Alex · "));
+        assert_eq!(status.text(), "Merged 2 · Did not merge 2");
+    }
+
+    #[test]
     fn the_demo_has_two_books_and_one_pair_of_duplicates() {
         let (books, cards) = demo_contacts(0).unwrap();
         assert_eq!(books.len(), 2);
@@ -837,16 +966,27 @@ mod tests {
 impl Shell {
     /// The title row's search hint for the view that is open.
     pub(super) fn search_hint(&self) -> &'static str {
-        match self.view { RailItem::Contacts => "Search contacts", RailItem::Files => "Search files", RailItem::Calendar => "Search calendar", _ => "Search mail" }
+        match self.view {
+            RailItem::Contacts => "Search contacts",
+            RailItem::Files => "Search files",
+            RailItem::Calendar if self.cal.page.as_ref().is_some_and(|p| p.view == crate::ui::calendar_page::View::Tasks) => "Search tasks",
+            RailItem::Calendar => "Search calendar",
+            _ => "Search mail",
+        }
     }
 
-    /// The title row's search was edited: in Contacts and Files it filters the view's list
-    /// (true: handled, the mail search stays out of it).
+    /// The title row's search was edited in a view that filters as the user types.
     pub(super) fn title_search_edited(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
-        let q = self.search.text().to_string();
         match self.view {
-            RailItem::Contacts if self.contacts.page.is_some() => { if let Some(p) = self.contacts.page.as_mut() { p.set_query(&q); } }
-            RailItem::Files if self.files.page.is_some() => { if let Some(p) = self.files.page.as_mut() { p.query = q; p.refresh(); } }
+            RailItem::Calendar if self.cal_on() => self.cal_search(cx),
+            RailItem::Contacts if self.contacts.page.is_some() => {
+                self.contacts.page.as_mut().unwrap().set_query(self.search.text());
+            }
+            RailItem::Files if self.files.page.is_some() => {
+                let page = self.files.page.as_mut().unwrap();
+                page.query = self.search.text().to_owned();
+                page.refresh();
+            }
             _ => return false,
         }
         cx.request_redraw_all();
@@ -891,10 +1031,28 @@ impl Shell {
         });
     }
 }
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MergeReview {
+    pub selection: crate::contact_merge::Selection,
+    books: contacts_x::MergeBooks,
+    pub summary: String,
+    label: String,
+}
 
-/// A set of duplicates by its cards' ids, sorted.
-fn set_key(set: &[Value]) -> Vec<String> {
-    let mut ids: Vec<String> = set.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
-    ids.sort();
-    ids
+impl MergeReview {
+    pub(super) fn new(selection: crate::contact_merge::Selection, cards: &[Value], keep: usize) -> Result<Self, String> {
+        let books = contacts_x::MergeBooks::new(cards, keep)?;
+        let labels = contacts_x::duplicate_labels(cards);
+        let mut lines = Vec::new();
+        if let Some(named) = selection.name_from.as_deref().and_then(|id| cards.iter().position(|card| card["id"] == id)) {
+            let name = &labels[named].name;
+            let ambiguous = labels.iter().enumerate().any(|(i, label)| i != named && label.name == *name);
+            let choice = if ambiguous { labels[named].confirmation_line() } else { name.clone() };
+            lines.push(format!("Name to keep: {choice}"));
+        }
+        lines.push(format!("Keep: {}", labels[keep].confirmation_line()));
+        lines.extend(labels.iter().enumerate().filter(|(i, _)| *i != keep)
+            .map(|(_, label)| format!("Delete: {}", label.confirmation_line())));
+        Ok(Self { selection, books, summary: lines.join("\n"), label: merge_case_label(cards) })
+    }
 }

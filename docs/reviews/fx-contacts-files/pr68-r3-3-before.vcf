@@ -1,0 +1,19 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID;VALUE=text:demo-uid-0
+KIND:individual
+N:Fernwood;Ada;;;
+FN:Ada Fernwood
+EMAIL;TYPE=WORK:ada.fernwood@example.com
+EMAIL;TYPE=HOME:ada.f@example.org
+TEL;TYPE=CELL:+1 555 0147
+TEL;TYPE=WORK,VOICE:+1 555 0100 ext. 12
+ORG:Example Co
+TITLE:Product lead
+ADR;TYPE=WORK:;;12 Example Street;Springfield;;01234;
+BDAY:--0314
+URL:https://fernwood.example.org
+CATEGORIES:$favorite,Fieldwork,fieldwork
+NOTE:Prefers mail to calls. Vegetarian (for the offsite).
+END:VCARD

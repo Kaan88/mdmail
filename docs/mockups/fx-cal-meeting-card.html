@@ -1,0 +1,560 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proposal: a meeting card built around the next action</title>
+<!--
+  mdmail fixloop proposal (2026-12-13): the event card in the week, day and month grids.
+
+  Today: the card opened by a click shows the room as one quiet line (or not at all) and its only
+  button is "Add a note…". A meeting link gives a quiet "Join meeting" under the notes. An
+  invitation has no reply controls on the card.
+
+  Proposal: one box under the time holds the next step. In person: the room, selectable, with a
+  map button and a copy button. Online: a Join button in the same box. An invitation adds "Your
+  reply" (Accept / Maybe / Decline, the current answer shown) and a summary of the organiser and
+  the guests. Edit, Duplicate and Delete move to a quiet row at the foot; "Add a note…" moves
+  under the card's More menu. The hover card carries the same box.
+
+  The week is the review's demo week (7-13 December 2026). All people, addresses and data are
+  made up (example.com / example.org).
+
+  A state can be pinned with the address: ?case=room|online|both &card=hover|click &foot=more &menu=1
+  and #dark or #light for the theme, as the other mockups have it.
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+/* ---- the proposal page around the window: the mock's own frame, not part of the design ---- */
+.fx { max-width: 1400px; margin: 0 auto; padding: 66px 28px 72px; }
+.fx-title { margin: 0 0 8px; font-size: 24px; font-weight: var(--weight-semibold); line-height: 1.2; }
+.fx-lede { margin: 0; max-width: 960px; font-size: 14px; line-height: 1.55; }
+.fx-shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin: 20px 0 0; }
+.fx-shots figure { margin: 0; }
+.fx-shots a { display: block; }
+.fx-shots img { display: block; width: 100%; height: auto; background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--radius-card); box-shadow: var(--shadow-popup); }
+.fx-shots figcaption { margin-top: 8px; font-size: var(--sizes-text-small); line-height: 1.45; color: var(--muted); }
+.fx-shots figcaption b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-hint { margin: 10px 0 0; font-size: var(--sizes-text-small); color: var(--faint); }
+.fx-sec { margin-top: 22px; padding: 22px 26px 24px; background: var(--page); border: 1px solid var(--line); border-radius: var(--radius-card); }
+.fx-sec > h2 { margin: 0 0 6px; font-size: var(--text-title); font-weight: var(--weight-semibold); }
+.fx-sec > .fx-sub { margin: 0 0 16px; font-size: 13px; line-height: 1.5; color: var(--muted); }
+.fx-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; margin-bottom: 4px; }
+.fx-ctl .grp { display: flex; align-items: center; gap: 6px; }
+.fx-ctl .grp > .lab { margin-right: 4px; font-size: var(--sizes-text-small); font-weight: var(--weight-semibold); color: var(--muted); }
+.fx-ctl button { height: 28px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--button-fill); color: var(--text); font: inherit; cursor: pointer; }
+.fx-ctl button:hover { background: var(--hover); }
+.fx-ctl button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: var(--weight-semibold); }
+.fx-ctl button:focus-visible, .fx .link:focus-visible { outline: var(--focus-ring) solid var(--accent); outline-offset: var(--focus-gap); }
+.fx-stage { display: flex; justify-content: center; padding: 18px 0 0; }
+.fx-read { margin: 12px 0 0; font-size: var(--sizes-text-small); line-height: 1.5; color: var(--muted); text-align: center; }
+.fx-read b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-steps { margin: 0; padding: 0; list-style: none; counter-reset: s; display: flex; flex-direction: column; gap: 10px; }
+.fx-steps li { counter-increment: s; display: flex; align-items: flex-start; gap: 12px; font-size: 14px; line-height: 1.5; }
+.fx-steps li::before { content: counter(s); flex: none; width: 22px; height: 22px; border-radius: 11px; background: var(--on); color: var(--accent); font-size: 12px; font-weight: var(--weight-semibold); display: grid; place-items: center; }
+.fx-steps li b { font-weight: var(--weight-semibold); }
+.fx-order { margin: 14px 0 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+.fx-order li { padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); font-size: 12.5px; line-height: 1.4; color: var(--muted); background: var(--card-fill); }
+.fx-order li b { display: block; color: var(--text); font-weight: var(--weight-semibold); }
+.fx-order li.key { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 7%, var(--card-fill)); }
+.fx-order li.key b { color: var(--accent); }
+.fx-dl { display: flex; flex-direction: column; gap: 16px; }
+.fx-d { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.fx-d:first-child { padding-top: 0; border-top: 0; }
+.fx-d > .q { font-size: 14px; font-weight: var(--weight-semibold); line-height: 1.4; }
+.fx-d > .q small { display: block; margin-top: 4px; font-size: 12px; font-weight: var(--weight-regular); color: var(--muted); line-height: 1.45; }
+.fx-d .opts { display: flex; flex-direction: column; gap: 8px; }
+.fx-opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--card-fill); font-size: 13px; line-height: 1.45; }
+.fx-opt.rec { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, var(--card-fill)); }
+.fx-opt.alt { border-style: dashed; background: transparent; color: var(--muted); }
+.fx-opt .tag { flex: none; margin-top: 1px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 4px; font-size: 10.5px; font-weight: var(--weight-semibold); line-height: 17px; color: var(--accent); }
+.fx-opt .tag.alt { color: var(--muted); border-color: var(--line); }
+.fx-opt .try { margin-left: auto; flex: none; font-size: var(--sizes-text-small); font-weight: var(--weight-semibold); }
+.fx-same { margin: 0; padding: 0; list-style: none; columns: 2; column-gap: 36px; }
+.fx-same li { break-inside: avoid; display: flex; align-items: flex-start; gap: 10px; padding: 5px 0; font-size: 13.5px; line-height: 1.45; color: var(--muted); }
+.fx-same li .ic { margin-top: 3px; color: var(--success-ink); }
+.fx-same li b { color: var(--text); font-weight: var(--weight-semibold); }
+@media (max-width: 1100px) { .fx-d { grid-template-columns: 1fr; gap: 8px; } .fx-same { columns: 1; } }
+[hidden] { display: none !important; }
+
+/* ---- the window: every event opens a card ---- */
+.fx-win .ev, .fx-win .evchip { cursor: pointer; }
+.fx-win .tg-allday > div { min-width: 0; }
+.fx-win .evchip { max-width: 100%; min-width: 0; }
+.fx-win .ev .t { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---- the meeting card. One box under the time holds the next step: the room, or Join ---- */
+.mc { position: absolute; z-index: 30; color: var(--text); font: var(--weight-regular) var(--sizes-text)/1.38 var(--font-ui);
+  background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--sizes-radius-popup); box-shadow: var(--shadow-popup); }
+.mc-click { width: 360px; padding-bottom: 4px; }
+.mc-hover { width: 280px; padding: 12px 14px 14px; }
+
+/* the click card */
+.mc-head { display: flex; align-items: center; gap: 6px; padding: 10px 10px 2px 16px; }
+.mc-dot { width: 10px; height: 10px; border-radius: 3px; flex: none; margin-right: 4px; }
+.mc-title { flex: 1; min-width: 0; font-size: 16px; font-weight: var(--weight-semibold); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-line { display: flex; align-items: flex-start; gap: 8px; margin: 10px 16px 0; font-size: var(--sizes-text-small); line-height: 1.35; }
+.mc-line > .ic { color: var(--muted); margin-top: 1px; }
+.mc-notes { font-size: var(--sizes-text); color: var(--text); }
+.mc-notes > span { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+
+/* the box: the same place under the time for the room and for Join */
+.mc-place { display: flex; flex-direction: column; gap: 6px; margin: 10px 16px 0; padding: 6px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--card-fill); }
+.mc-prow { display: flex; align-items: center; gap: 8px; min-height: 32px; }
+.mc-prow.mc-room { padding: 0 2px 0 8px; }
+.mc-room > .ic { color: var(--muted); }
+.mc-loc { flex: 1; min-width: 0; user-select: text; -webkit-user-select: text; overflow-wrap: anywhere; line-height: 1.3; }
+.mc-racts { display: flex; gap: 2px; flex: none; }
+.mc-join { flex: 1; }
+.mc-hover .mc-place { margin: 10px 0 0; }
+
+/* your reply on an invitation */
+.mc-rsvp { margin: 12px 16px 0; }
+.mc-rhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; font-size: var(--sizes-text-small); color: var(--muted); }
+.mc-rstate { margin-left: auto; font-weight: var(--weight-semibold); color: var(--text); }
+.mc-rstate.ok { color: var(--success-ink); } .mc-rstate.warn { color: var(--warning-ink); } .mc-rstate.err { color: var(--error-ink); }
+.mc-answers { display: flex; gap: 6px; }
+.mc-answers > .btn { flex: 1; padding: 0 8px; }
+
+/* who invited you and who else is coming */
+.mc-people { display: flex; align-items: center; gap: 10px; margin: 14px 16px 0; }
+.mc-who { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+.mc-who > span { color: var(--muted); font-size: var(--sizes-text-small); }
+.mc-stack { margin-left: auto; display: flex; padding-left: 6px; flex: none; }
+.mc-stack > * { margin-left: -5px; box-shadow: 0 0 0 2px var(--popup); border-radius: 23%; }
+.mc-moreav { width: 24px; height: 24px; background: var(--hover); color: var(--muted); font-size: 10.5px; font-weight: var(--weight-semibold); display: grid; place-items: center; }
+.mc-gline { margin: 4px 16px 0 50px; color: var(--muted); font-size: var(--sizes-text-small); }
+
+/* the quiet row at the foot */
+.mc-foot { display: flex; align-items: center; gap: 2px; margin: 12px 8px 0; padding-top: 8px; border-top: 1px solid var(--popup-line); }
+.mc-foot > .btn { color: var(--muted); }
+.mc-foot > .btn:hover { color: var(--text); background: var(--hover); }
+.mc-foot > .btn.danger-hover:hover { color: var(--error-ink); background: var(--error-fill); }
+.mc-foot > .btn.danger-hover:hover > .ic { color: var(--error-ink); }
+
+/* the card's More menu: the event menu, opened from the card */
+.mc-menu { right: 8px; top: 40px; left: auto; min-width: 236px; }
+
+/* the hover card */
+.mc-hhead { display: flex; align-items: center; gap: 8px; font-size: var(--sizes-text); }
+.mc-hhead > b { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-hwhen { margin: 6px 0 0 18px; color: var(--muted); font-size: var(--sizes-text-small); }
+.mc-hline { display: flex; align-items: center; gap: 8px; margin: 10px 0 0 18px; font-size: var(--sizes-text-small); line-height: 1.35; }
+.mc-hline.mc-muted { color: var(--muted); }
+.mc-hpeople { flex-direction: column; align-items: flex-start; gap: 2px; }
+</style>
+</head>
+<body>
+<div class="mk"><a href="rd-index.html">&larr; Redesign</a><span class="mk-t">Proposal: a meeting card built around the next action</span><span class="mk-n">The room, or the Join button, gets one place under the time. Your reply and the guests follow. Edit, Duplicate and Delete step back to the foot of the card.</span><button id="mk-theme" aria-pressed="false">Dark</button></div>
+
+<main class="fx">
+
+<section class="fx-problem">
+  <h1 class="fx-title">A meeting card built around the next action</h1>
+  <p class="fx-lede">Opening a meeting in the calendar is mostly about finding it or joining it. Today the card gives that one quiet line, while its only button is <b>&ldquo;Add a note&hellip;&rdquo;</b>, and an invitation shows no way to answer. The room or the Join button should come first, in the same place every time.</p>
+  <div class="fx-shots">
+    <figure><a href="assets/fixloop/week-peek.png" target="_blank" rel="noopener"><img src="assets/fixloop/week-peek.png" alt="Today: the hover card over Q3 planning shows Room 2, third floor"></a><figcaption><b>Today, hover.</b> The small card shows &ldquo;Room 2, third floor&rdquo;.</figcaption></figure>
+    <figure><a href="assets/fixloop/week-preview.png" target="_blank" rel="noopener"><img src="assets/fixloop/week-preview.png" alt="Today: the card opened by a click on Q3 planning has no room, and its only button is Add a note"></a><figcaption><b>Today, click.</b> The larger card drops the room. Its only button is &ldquo;Add a note&hellip;&rdquo;.</figcaption></figure>
+    <figure><a href="assets/fixloop/joined-preview.png" target="_blank" rel="noopener"><img src="assets/fixloop/joined-preview.png" alt="After the last fix: the room is back on the card and a meeting link gives a quiet Join meeting button"></a><figcaption><b>After the last fix.</b> The room is back, and a link gives a quiet &ldquo;Join meeting&rdquo; under the calendar line. An invitation still has no reply controls.</figcaption></figure>
+  </div>
+  <p class="fx-hint">Click a picture to open it at full size.</p>
+</section>
+
+<section class="fx-sec" id="proposal">
+  <h2>The proposal</h2>
+  <p class="fx-sub">The same week, with the card rebuilt. Everything in the window can be clicked: point at any meeting for its hover card, click it for the larger card. The switches above set what is open.</p>
+
+  <div class="fx-ctl" id="fx-ctl">
+    <span class="grp"><span class="lab">Meeting</span><button data-case="room" aria-pressed="true">(a) In person</button><button data-case="online" aria-pressed="false">(b) Online invitation</button><button data-case="both" aria-pressed="false">Room and link</button></span>
+    <span class="grp"><span class="lab">Card</span><button data-card="hover" aria-pressed="false">Hover</button><button data-card="click" aria-pressed="true">Click</button></span>
+    <span class="grp"><span class="lab">Edit, Duplicate, Delete</span><button data-foot="row" aria-pressed="true">Row at the foot</button><button data-foot="more" aria-pressed="false">Under &ctdot; only</button></span>
+  </div>
+
+  <div class="stage fx-stage"><div class="win fx-win" id="win">
+  <header class="titlebar"><span class="appmark"><i class="ic ic-mail"></i>mdmail</span><span class="field search "><i class="ic ic-search"></i><span class="ph">Search calendar</span><span class="end"><span class="kbd">/</span></span></span><span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span></header>
+  <div class="winbody">
+  <nav class="rail"><span class="rail-btn" title="Mail"><i class="ic ic-mail s20"></i><span class="badge">12</span></span><span class="rail-btn on" title="Calendar"><i class="ic ic-calendar s20"></i></span><span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span><span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span><span class="spacer"></span><span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i><span class="dot"></span></span><span class="rail-btn" title="Settings"><i class="ic ic-gear s20"></i></span><span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28 ">RA</span></span></nav>
+  <aside class="sidebar">
+    <div style="padding:4px 0 6px 2px"><span class="btn accent"><i class="ic ic-plus"></i><span>New event</span></span></div>
+    <div class="hstack" style="padding:4px 4px 0 12px"><b class="grow">December 2026</b><span class="btn subtle sm icon"><i class="ic ic-chev-left s12"></i></span><span class="btn subtle sm icon"><i class="ic ic-right s12"></i></span></div>
+    <div class="minical"><span class="dn">M</span><span class="dn">T</span><span class="dn">W</span><span class="dn">T</span><span class="dn">F</span><span class="dn">S</span><span class="dn">S</span><span class="out">30</span><span class="">1</span><span class="">2</span><span class="">3</span><span class="">4</span><span class="">5</span><span class="">6</span><span class="sel">7</span><span class="sel">8</span><span class="sel">9</span><span class="sel">10</span><span class="sel">11</span><span class="sel">12</span><span class="today">13</span><span class="">14</span><span class="">15</span><span class="">16</span><span class="">17</span><span class="">18</span><span class="">19</span><span class="">20</span><span class="">21</span><span class="">22</span><span class="">23</span><span class="">24</span><span class="">25</span><span class="">26</span><span class="">27</span><span class="">28</span><span class="">29</span><span class="">30</span><span class="">31</span><span class="out">1</span><span class="out">2</span><span class="out">3</span></div>
+    <div class="scroll">
+      <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>My calendars</span><span class="act"><span class="btn subtle xs icon"><i class="ic ic-plus s12"></i></span></span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-1);border-color:var(--cal-1)"></span><span class="grow">Personal</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-2);border-color:var(--cal-2)"></span><span class="grow">Work</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-3);border-color:var(--cal-3)"></span><span class="grow">Family</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-4);border-color:var(--cal-4)"></span><span class="grow">Birthdays</span></div>
+      <div class="row"><span class="tick" style="border-color:var(--cal-5)"></span><span class="grow">Holidays</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-1);border-color:var(--cal-1)"></span><span class="grow">My tasks</span></div>
+      <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Subscribed</span></div>
+      <div class="row"><span class="tick on" style="background:var(--tile-8);border-color:var(--tile-8)"></span><span class="grow">Team events (webcal)</span></div>
+      <div class="row"><span class="tick" style="border-color:var(--tile-7)"></span><span class="grow ell" title="Example Rail timetable (webcal)">Example Rail timetable (webcal)</span></div>
+    </div>
+  </aside>
+  <main class="content" id="fx-area">
+    <div class="pane fill">
+      <div class="calhead"><span class="btn std sm"><span>Today</span></span><span class="btn subtle sm icon"><i class="ic ic-chev-left"></i></span><span class="btn subtle sm icon"><i class="ic ic-right"></i></span><span class="when">7 - 13 December 2026</span><span class="grow"></span><span class="seg "><span class="">Day</span><span class="on">Week</span><span class="">Month</span><span class="">Agenda</span><span class="">Tasks</span></span><span class="btn subtle icon"><i class="ic ic-more"></i></span></div>
+      <div class="pane fill" style="min-height:0">
+        <div class="tg-days" style="grid-template-columns:56px repeat(7, minmax(0, 1fr))"><div></div><div class="tg-day"><span class="wd">Mon</span><span class="dd">7</span></div><div class="tg-day"><span class="wd">Tue</span><span class="dd">8</span></div><div class="tg-day"><span class="wd">Wed</span><span class="dd">9</span></div><div class="tg-day"><span class="wd">Thu</span><span class="dd">10</span></div><div class="tg-day"><span class="wd">Fri</span><span class="dd">11</span></div><div class="tg-day"><span class="wd">Sat</span><span class="dd">12</span></div><div class="tg-day today"><span class="wd">Sun</span><span class="dd">13</span></div></div>
+        <div class="tg-allday" style="grid-template-columns:56px repeat(7, minmax(0, 1fr))"><div class="muted" style="border:0;font-size:10.5px;align-items:flex-end;justify-content:center;padding-right:8px">all day</div>
+          <div><span class="evchip" style="--c:var(--cal-2)">Lena out of office</span><span class="evchip" style="--c:var(--cal-1)"><i class="ic ic-task-circle s12"></i>Send the signed&hellip;</span></div>
+          <div><span class="evchip" style="--c:var(--cal-2)">Lena out of office</span></div>
+          <div><span class="evchip" style="--c:var(--cal-1)"><i class="ic ic-task-circle s12"></i>Book the lake ho&hellip;</span><span class="evchip" style="--c:var(--cal-1)"><i class="ic ic-task-circle s12"></i>Pay the Novemb&hellip;</span></div>
+          <div><span class="evchip solid" style="--c:var(--cal-2)">Offsite: reply by noon</span><span class="evchip" style="--c:var(--cal-1)"><i class="ic ic-task-circle s12"></i>Reply to Hana a&hellip;</span></div>
+          <div><span class="evchip" style="--c:var(--cal-1)"><i class="ic ic-task-circle s12"></i>Finish the works&hellip;</span></div>
+          <div><span class="evchip" style="--c:var(--cal-4)"><i class="ic ic-cake s12"></i>Basil Quarry</span><span class="evchip" style="--c:var(--cal-1)"><i class="ic ic-task-circle s12"></i>Buy a gift for Basil</span></div>
+          <div></div></div>
+        <div class="tg-body" style="grid-template-columns:56px repeat(7, minmax(0, 1fr))">
+          <div class="tg-hours"><span style="top:48px">08:00</span><span style="top:96px">09:00</span><span style="top:144px">10:00</span><span style="top:192px">11:00</span><span style="top:240px">12:00</span><span style="top:288px">13:00</span><span style="top:336px">14:00</span><span style="top:384px">15:00</span><span style="top:432px">16:00</span><span style="top:480px">17:00</span><span style="top:528px">18:00</span><span style="top:576px">19:00</span></div>
+          <div class="tg-col" style="--hour:48px"><div class="ev" data-ev="standup" data-w="Mon 7 Dec &middot; 09:00 &ndash; 09:25" style="--c:var(--cal-2);top:96px;height:22px"><b>Standup</b></div><div class="ev" data-ev="prep" data-w="Mon 7 Dec &middot; 14:00 &ndash; 15:30" style="--c:var(--cal-2);top:336px;height:72px"><b>Planning prep</b><span class="t">14:00 &ndash; 15:30 &middot; Room 2</span></div></div>
+          <div class="tg-col" style="--hour:48px"><div class="ev" data-ev="standup" data-w="Tue 8 Dec &middot; 09:00 &ndash; 09:25" style="--c:var(--cal-2);top:96px;height:22px"><b>Standup</b></div><div class="ev" data-ev="contract" data-w="Tue 8 Dec &middot; 10:00 &ndash; 11:30" style="--c:var(--cal-2);top:144px;height:72px"><b>Contract review</b><span class="t">10:00 &ndash; 11:30 &middot; Hana Ito</span></div><div class="ev" data-ev="climb" data-w="Tue 8 Dec &middot; 18:00 &ndash; 19:00" style="--c:var(--cal-1);top:528px;height:48px"><b>Climbing</b><span class="t">18:00 &ndash; 19:00</span></div></div>
+          <div class="tg-col" style="--hour:48px"><div class="ev" data-ev="standup" data-w="Wed 9 Dec &middot; 09:00 &ndash; 09:25" style="--c:var(--cal-2);top:96px;height:22px"><b>Standup</b></div><div class="ev" data-ev="lunch" data-w="Wed 9 Dec &middot; 12:30 &ndash; 13:30" style="--c:var(--cal-1);top:264px;height:48px"><b>Lunch with Ivo</b><span class="t">12:30 &ndash; 13:30 &middot; Station cafe</span></div><div class="ev tent" data-ev="hiring" data-w="Wed 9 Dec &middot; 14:00 &ndash; 15:00" style="--c:var(--cal-2);top:336px;height:48px;left:0;right:auto;width:50%"><b>Hiring sync</b><span class="t">14:00 &ndash; 15:00</span></div><div class="ev" data-ev="rail" data-w="Wed 9 Dec &middot; 14:30 &ndash; 15:30" style="--c:var(--cal-1);top:360px;height:48px;left:50%;right:auto;width:48%"><b>Call: Example Rail</b><span class="t">14:30 &ndash; 15:30</span></div><div class="ev" data-ev="dentist" data-w="Wed 9 Dec &middot; 16:00 &ndash; 17:00" style="--c:var(--cal-1);top:432px;height:48px"><b>Dentist</b><span class="t">16:00 &ndash; 17:00</span></div></div>
+          <div class="tg-col" style="--hour:48px"><div class="ev" data-ev="standup" data-w="Thu 10 Dec &middot; 09:00 &ndash; 09:25" style="--c:var(--cal-2);top:96px;height:22px"><b>Standup</b></div><div class="ev" data-ev="q3" data-w="Thu 10 Dec &middot; 09:30 &ndash; 11:00" style="--c:var(--cal-2);top:120px;height:72px"><b>Q3 planning</b><span class="t">09:30 &ndash; 11:00 &middot; Room 2</span></div><div class="ev" data-ev="server" data-w="Thu 10 Dec &middot; 15:00 &ndash; 16:00" style="--c:var(--cal-2);top:384px;height:48px"><b>Server move: DNS</b><span class="t">15:00 &ndash; 16:00 &middot; Lena S.</span></div><div class="ev" data-ev="delia" data-w="Thu 10 Dec &middot; 16:30 &ndash; 16:55" style="--c:var(--cal-2);top:456px;height:22px"><b>1:1 Delia</b></div></div>
+          <div class="tg-col" style="--hour:48px"><div class="ev" data-ev="review" data-w="Fri 11 Dec &middot; 09:00 &ndash; 10:00" style="--c:var(--cal-2);top:96px;height:48px"><b>Portfolio review</b><span class="t">09:00 &ndash; 10:00</span></div><div class="ev" data-ev="design" data-w="Fri 11 Dec &middot; 10:00 &ndash; 11:00" style="--c:var(--cal-2);top:144px;height:48px"><b>Design call</b><span class="t">10:00 &ndash; 11:00 &middot; Conference Room 14</span></div><div class="ev" data-ev="dryrun" data-w="Fri 11 Dec &middot; 13:00 &ndash; 14:00" style="--c:var(--cal-2);top:288px;height:48px"><b>Workshop dry run</b><span class="t">13:00 &ndash; 14:00 &middot; Juno Ashby</span></div><div class="ev declined" data-ev="drinks" data-w="Fri 11 Dec &middot; 17:30 &ndash; 19:00" style="--c:var(--cal-1);top:516px;height:72px"><b>Drinks</b><span class="t">17:30 &ndash; 19:00</span></div></div>
+          <div class="tg-col off" style="--hour:48px"></div>
+          <div class="tg-col off" style="--hour:48px"><div class="ev" data-ev="book" data-w="Sun 13 Dec &middot; 15:00 &ndash; 17:00" style="--c:var(--cal-1);top:384px;height:96px"><b>Book club</b><span class="t">15:00 &ndash; 17:00 &middot; Gus's place</span></div><div class="tg-now" style="top:360px"></div></div>
+        </div>
+        <div class="sbar"><i style="top:12%;height:60%"></i></div>
+      </div>
+    </div>
+    <div class="toasts" id="fx-toasts"></div>
+  </main>
+  </div>
+  </div></div>
+
+  <p class="fx-read" id="fx-caption" aria-live="polite"></p>
+
+  <ol class="fx-order">
+    <li><b>1 &middot; Title</b>With the colour of its calendar, as now.</li>
+    <li><b>2 &middot; Time and length</b>Day, start, end and how long, as now.</li>
+    <li class="key"><b>3 &middot; Where, or how to join</b>The box. The room for a meeting in person; the Join button for a meeting online. Always here.</li>
+    <li><b>4 &middot; Your reply, then the people</b>Invitations only: Accept, Maybe or Decline, with the current answer shown. Then who invited you and who else is coming.</li>
+    <li><b>5 &middot; Calendar and notes</b>As now, after the box.</li>
+    <li><b>6 &middot; Edit, Duplicate, Delete</b>A quiet row at the foot. &ldquo;Add a note&hellip;&rdquo; moves under &ctdot;.</li>
+  </ol>
+</section>
+
+<section class="fx-sec">
+  <h2>What to try</h2>
+  <ol class="fx-steps">
+    <li><span><b>Start here: In person, Click</b> (how the page opens). The room sits in a box right under the time. Drag over the room text to select it; the two buttons at its right open a map and copy the address.</span></li>
+    <li><span><b>Switch the meeting to Online invitation.</b> The same box now holds the Join button. Under it, press <b>Accept</b> or <b>Decline</b>: your reply shows at once, can be changed, and offers Undo. Join stays after a Decline.</span></li>
+    <li><span><b>Switch the card to Hover.</b> The small hover card carries the same room actions, or the same Join button, so one look is enough to join or to copy.</span></li>
+    <li><span><b>Close the card (Esc or &times;), then point at Q3 planning and at Portfolio review in the week itself.</b> A hover card opens beside each. Click one: the larger card keeps the box in the same place.</span></li>
+    <li><span><b>Room and link.</b> A meeting with both: Join first, the room under it. You organise this one, so it shows the guests instead of reply buttons.</span></li>
+    <li><span><b>Press &ctdot; at the top right of the card.</b> The event menu opens, with &ldquo;Add a note&hellip;&rdquo; inside it. Its Accept, Maybe and Decline answer too.</span></li>
+    <li><span><b>Drinks, on Friday evening.</b> An invitation you declined: the reply is shown as Declined, the event stays struck through in the week.</span></li>
+  </ol>
+</section>
+
+<section class="fx-sec">
+  <h2>Decisions for you</h2>
+  <p class="fx-sub">Each choice lists the option we recommend first. Where a switch above shows the other option, there is a link to try it.</p>
+  <div class="fx-dl">
+    <div class="fx-d"><div class="q">The Join button<small>How the way into an online meeting looks.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>A full-width accent button inside the box under the time. It is the only filled control on the card, so it is the first thing the eye finds.</span><a class="link try" href="#proposal" data-try-case="online" data-try-card="click">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>A normal-sized button with the meeting address printed beside it, so the address itself can be read.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">After you decline an online meeting</div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>Join stays as it is, under your reply shown as Declined. Changing your mind stays one click away.</span></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>Join becomes a quiet link, and the box shows your Decline in its place.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">The hover card<small>What the small card does before you click.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>It carries the same box: the room actions, or the Join button, and your reply on an invitation. One hover is enough to join or to copy.</span><a class="link try" href="#proposal" data-try-card="hover">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>Text only, as today. The actions appear only after a click.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">Edit, Duplicate and Delete<small>They are used far less often than finding or joining, so they step back.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>A labelled row of quiet buttons at the foot of the card, after everything about the meeting. One click, and out of the way.</span><a class="link try" href="#proposal" data-try-foot="row">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>Only under &ctdot; at the top right. The card ends after the notes; each of the three takes two clicks.</span><a class="link try" href="#proposal" data-try-foot="more">Try it</a></div>
+      </div></div>
+    <div class="fx-d"><div class="q">A meeting with both a room and a link<small>Common for hybrid meetings.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>The Join button first, the room under it in the same box. People in the building read the second line; people at home press the first.</span><a class="link try" href="#proposal" data-try-case="both" data-try-card="click">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>The room first, with Join as a small link at its right.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">The map button<small>For a meeting in person.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>It opens the map app on this computer and searches for the room text as written. Nothing is sent anywhere from mdmail.</span></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>No map app: the room line offers Copy only.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">&ldquo;Add a note&hellip;&rdquo;<small>The button that dominates the card today.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>It moves under &ctdot; and opens the same notes as now. A note is something you write sometimes; the room is something you need every time.</span></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>It stays on the card as a small text link at the foot, beside the three buttons.</span></div>
+      </div></div>
+  </div>
+</section>
+
+<section class="fx-sec">
+  <h2>What stays the same</h2>
+  <ul class="fx-same">
+    <li><i class="ic ic-check s14"></i><span><b>The card's size and look.</b> 360 px wide, the same rounded popup, opening beside the block you clicked and kept inside the window.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>The lines around the box.</b> Title with its calendar colour, time with date and length, calendar name and notes, in the same order as now.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>Closing.</b> &times; closes the card; a click elsewhere or Esc closes it too.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>&ctdot; is still the event menu.</b> Open, Edit, Duplicate, Export as .ics, Move to calendar, Colour, Delete, and Accept, Maybe or Decline for an invitation.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>Edit and Delete behave as now.</b> Edit opens the same event editor; Delete asks before it removes anything.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>Events you cannot change</b> still offer no Edit or Delete.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>A meeting without a room or a link</b> has no box. Time, calendar and notes follow each other as today.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>The week, day and month grids,</b> drag and resize, and the struck-through look of an event you declined.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>&ldquo;Add a note&hellip;&rdquo; still exists,</b> under &ctdot;.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>The three replies and their words</b> (Accept, Maybe, Decline) are the ones the mail banner and the event menu use today.</span></li>
+  </ul>
+</section>
+
+</main>
+
+<script>
+(function () {
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+
+  /* the Light / Dark switch, as every mockup has it */
+  var h = document.documentElement, q = location.hash;
+  function rd(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function wr(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+  var t = /dark/.test(q) ? 'dark' : (/light/.test(q) ? 'light' : (rd('bb-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')));
+  h.dataset.theme = t;
+  var tb = document.getElementById('mk-theme'); tb.setAttribute('aria-pressed', t === 'dark');
+  tb.onclick = function () { t = h.dataset.theme === 'dark' ? 'light' : 'dark'; h.dataset.theme = t; wr('bb-theme', t); tb.setAttribute('aria-pressed', t === 'dark'); };
+
+  /* the demo data. kind: room = in person, online = a link and no room, both, none. */
+  var EV = {
+    q3:      { kind: 'room', title: 'Q3 planning', c: 'var(--cal-2)', dur: '1 hr 30 min', room: 'Room 2, third floor', cal: 'Work',
+               notes: 'Budget first, then hiring, the server move and the offsite. Notes in the shared file.' },
+    review:  { kind: 'online', title: 'Portfolio review', c: 'var(--cal-2)', dur: '1 hr', link: 'https://meet.example.com/portfolio-review', cal: 'Work',
+               notes: 'Bring the Q3 numbers. Ada sent the deck on Monday.', rsvp: true,
+               org: { n: 'Ada Fernwood', t: 't1', i: 'AF', me: false }, gline: '5 guests: 3 accepted, 1 maybe, 1 waiting',
+               avs: [['Basil Quarry', 't4', 'BQ'], ['Delia Marsh', 't2', 'DM'], ['Lena Sorrel', 't6', 'LS'], ['2 more', 't9', '+2']] },
+    design:  { kind: 'both', title: 'Design call', c: 'var(--cal-2)', dur: '1 hr', room: 'North Building, Level 3, Conference Room 14', link: 'https://meet.example.com/design-call', cal: 'Work',
+               notes: 'Dry run of the new onboarding flow, then the open questions.',
+               org: { n: 'You', t: 't8', i: 'RA', me: true }, gline: '4 guests: 3 accepted, 1 waiting',
+               avs: [['Ada Fernwood', 't1', 'AF'], ['Basil Quarry', 't4', 'BQ'], ['Delia Marsh', 't2', 'DM'], ['Lena Sorrel', 't6', 'LS']] },
+    prep:    { kind: 'room', title: 'Planning prep', c: 'var(--cal-2)', dur: '1 hr 30 min', room: 'Room 2', cal: 'Work', notes: '' },
+    lunch:   { kind: 'room', title: 'Lunch with Ivo', c: 'var(--cal-1)', dur: '1 hr', room: 'Station cafe', cal: 'Personal', notes: '' },
+    dentist: { kind: 'room', title: 'Dentist', c: 'var(--cal-1)', dur: '1 hr', room: 'Example Dental, 14 Harbour Street', cal: 'Personal', notes: 'Take the appointment card.' },
+    book:    { kind: 'room', title: 'Book club', c: 'var(--cal-1)', dur: '2 hr', room: "Gus's place", cal: 'Personal', notes: 'Chapters 1 to 8.' },
+    drinks:  { kind: 'room', title: 'Drinks', c: 'var(--cal-1)', dur: '1 hr 30 min', room: 'The Anchor, 5 Quay Road', cal: 'Personal', notes: '', rsvp: true,
+               org: { n: 'Basil Quarry', t: 't4', i: 'BQ', me: false }, gline: '6 guests: 4 accepted, 1 maybe, 1 declined',
+               avs: [['Ada Fernwood', 't1', 'AF'], ['Delia Marsh', 't2', 'DM'], ['Lena Sorrel', 't6', 'LS'], ['2 more', 't9', '+2']] },
+    standup: { kind: 'none', title: 'Standup', c: 'var(--cal-2)', dur: '25 min', cal: 'Work', notes: '' },
+    contract:{ kind: 'none', title: 'Contract review', c: 'var(--cal-2)', dur: '1 hr 30 min', cal: 'Work', notes: 'Clause 4.2 with Hana Ito.' },
+    climb:   { kind: 'none', title: 'Climbing', c: 'var(--cal-1)', dur: '1 hr', cal: 'Personal', notes: '' },
+    hiring:  { kind: 'none', title: 'Hiring sync', c: 'var(--cal-2)', dur: '1 hr', cal: 'Work', notes: '' },
+    rail:    { kind: 'none', title: 'Call: Example Rail', c: 'var(--cal-1)', dur: '1 hr', cal: 'Personal', notes: '' },
+    server:  { kind: 'none', title: 'Server move: DNS', c: 'var(--cal-2)', dur: '1 hr', cal: 'Work', notes: 'Lena switches the records at 15:00 sharp.' },
+    delia:   { kind: 'none', title: '1:1 Delia', c: 'var(--cal-2)', dur: '25 min', cal: 'Work', notes: '' },
+    dryrun:  { kind: 'none', title: 'Workshop dry run', c: 'var(--cal-2)', dur: '1 hr', cal: 'Work', notes: 'With Juno Ashby.' }
+  };
+  var CASE = { room: 'q3', online: 'review', both: 'design' };
+  var CASE_OF = { q3: 'room', review: 'online', design: 'both' };
+  var REPLY = { 'needs-action': 'No reply yet', accepted: 'Accepted', tentative: 'Maybe', declined: 'Declined' };
+
+  /* what is open: the event, which card (hover or click), whether it stays without the pointer,
+     where Edit / Duplicate / Delete are, the card's menu, and the user's replies */
+  var S = { id: 'q3', mode: 'click', pinned: true, foot: 'row', menu: false, rsvp: { review: 'needs-action', drinks: 'declined' } };
+  var P = new URLSearchParams(location.search);
+  if (CASE[P.get('case')]) S.id = CASE[P.get('case')];
+  if (P.get('card') === 'hover' || P.get('card') === 'click') S.mode = P.get('card');
+  if (P.get('foot') === 'more') S.foot = 'more';
+  if (P.get('menu') === '1') { S.menu = true; S.mode = 'click'; }
+
+  var area = document.getElementById('fx-area'), card = null, timer = null, toastTimer = null;
+  var over = { ev: false, card: false };
+
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+
+  /* the box under the time: the room, or Join, or both */
+  function placeHTML(e) {
+    var out = '';
+    if (e.link) out += '<span class="mc-prow"><span class="btn accent mc-join" data-act="join" title="Open the meeting in your browser"><i class="ic ic-video"></i><span>Join meeting</span></span>'
+      + '<span class="btn subtle sm icon" data-act="copylink" title="Copy the meeting link" aria-label="Copy the meeting link"><i class="ic ic-copy"></i></span></span>';
+    if (e.room) out += '<span class="mc-prow mc-room"><i class="ic ic-pin-map"></i><span class="mc-loc" title="Select the text to copy it">' + esc(e.room) + '</span>'
+      + '<span class="mc-racts"><span class="btn subtle sm icon" data-act="map" title="Open in a map" aria-label="Open in a map"><i class="ic ic-external"></i></span>'
+      + '<span class="btn subtle sm icon" data-act="copyroom" title="Copy the address" aria-label="Copy the address"><i class="ic ic-copy"></i></span></span></span>';
+    return out;
+  }
+
+  /* your reply on an invitation */
+  function rsvpHTML(id) {
+    var st = S.rsvp[id] || 'needs-action';
+    var tone = { 'needs-action': 'warn', accepted: 'ok', tentative: 'warn', declined: 'err' }[st];
+    var out = '<div class="mc-rsvp"><div class="mc-rhead"><span>Your reply</span><span class="mc-rstate ' + tone + '">' + REPLY[st] + '</span></div><div class="mc-answers">';
+    [['accepted', 'Accept'], ['tentative', 'Maybe'], ['declined', 'Decline']].forEach(function (a) {
+      out += '<span class="btn sm ' + (st === a[0] ? 'accent' : 'std') + '" data-act="rsvp" data-v="' + a[0] + '">' + a[1] + '</span>';
+    });
+    return out + '</div></div>';
+  }
+
+  function peopleHTML(e) {
+    var out = '<div class="mc-people"><span class="av ' + e.org.t + ' s24">' + e.org.i + '</span><span class="mc-who"><b>' + e.org.n + '</b><span>' + (e.org.me ? 'organise this' : 'invited you') + '</span></span><span class="mc-stack">';
+    e.avs.forEach(function (a) { out += '<span class="av ' + a[1] + ' s24" title="' + esc(a[0]) + '">' + a[2] + '</span>'; });
+    return out + '</span></div><div class="mc-gline">' + e.gline + '</div>';
+  }
+
+  /* the event menu, opened from the card's More button */
+  function menuHTML(e, id) {
+    function mi(icon, label, cls, hint, mark, act) {
+      return '<div class="mi ' + (cls || '') + '" data-act="' + (act || 'mi') + '" data-v="' + (act === 'rsvp' ? mark : '') + '" data-label="' + label.replace(/&hellip;/g, '…') + '"><span class="lead">' + (mark ? '<i class="ic ic-check"></i>' : (icon ? '<i class="ic ' + icon + '"></i>' : '')) + '</span>' + label + (hint ? '<span class="hint">' + hint + '</span>' : '') + '</div>';
+    }
+    var out = '<div class="menu mc-menu">' + mi('ic-folder-open', 'Open') + mi('ic-edit', 'Edit&hellip;', '', 'Enter') + mi('ic-duplicate-line', 'Duplicate&hellip;') + mi('ic-download', 'Export as .ics');
+    if (e.rsvp) {
+      var st = S.rsvp[id] || 'needs-action';
+      out += '<div class="msep"></div>' + mi('', 'Accept', '', '', 'accepted', 'rsvp') + mi('', 'Maybe', '', '', 'tentative', 'rsvp') + mi('', 'Decline', '', '', 'declined', 'rsvp');
+    }
+    return out + '<div class="msep"></div>' + mi('ic-plus', 'Add a note&hellip;') + mi('ic-move-to', 'Move to calendar&hellip;') + mi('ic-palette', 'Colour&hellip;')
+      + '<div class="msep"></div>' + mi('ic-delete', 'Delete&hellip;', 'danger', 'Del') + '</div>';
+  }
+
+  function cardHTML(id) {
+    var e = EV[id], blk = $('[data-ev="' + id + '"]'), when = blk ? blk.dataset.w : '', out = '';
+    if (S.mode === 'click') {
+      out += '<div class="mc mc-click" id="mc"><div class="mc-head"><span class="mc-dot" style="background:' + e.c + '"></span><b class="mc-title">' + e.title + '</b>'
+        + '<span class="btn subtle sm icon ' + (S.menu ? 'open' : '') + '" data-act="more" title="More" aria-label="More"><i class="ic ic-more"></i></span>'
+        + '<span class="btn subtle sm icon" data-act="close" title="Close" aria-label="Close"><i class="ic ic-close"></i></span></div>'
+        + '<div class="mc-line"><i class="ic ic-clock"></i><span>' + when + ' &middot; ' + e.dur + '</span></div>';
+      if (e.room || e.link) out += '<div class="mc-place">' + placeHTML(e) + '</div>';
+      if (e.rsvp) out += rsvpHTML(id);
+      if (e.org) out += peopleHTML(e);
+      out += '<div class="mc-line"><i class="ic ic-calendar"></i><span>' + e.cal + '</span></div>';
+      if (e.notes) out += '<div class="mc-line mc-notes"><i class="ic ic-note"></i><span>' + e.notes + '</span></div>';
+      if (S.foot === 'row') out += '<div class="mc-foot">'
+        + '<span class="btn subtle sm" data-act="edit"><i class="ic ic-edit"></i><span>Edit</span></span>'
+        + '<span class="btn subtle sm" data-act="dup"><i class="ic ic-duplicate-line"></i><span>Duplicate</span></span>'
+        + '<span class="btn subtle sm danger-hover" data-act="del"><i class="ic ic-delete"></i><span>Delete</span></span></div>';
+      if (S.menu) out += menuHTML(e, id);
+      return out + '</div>';
+    }
+    var st = e.rsvp ? (S.rsvp[id] || 'needs-action') : '';
+    out += '<div class="mc mc-hover" id="mc"><div class="mc-hhead"><span class="mc-dot" style="background:' + e.c + '"></span><b>' + e.title + '</b></div>'
+      + '<div class="mc-hwhen">' + when + ' &middot; ' + e.dur + '</div>';
+    if (e.room || e.link) out += '<div class="mc-place">' + placeHTML(e) + '</div>';
+    if (st) {
+      var cls = { 'needs-action': 'warning', accepted: 'success', tentative: 'warning', declined: 'error' }[st];
+      out += '<div class="mc-hline"><span>Your reply</span><span class="chip ' + cls + '">' + REPLY[st] + '</span></div>';
+    }
+    if (e.org) out += '<div class="mc-hline mc-muted mc-hpeople"><span>' + (e.org.me ? 'You organise this' : esc(e.org.n) + ' invited you') + '</span><span>' + e.gline + '</span></div>';
+    return out + '<div class="mc-hline mc-muted">' + e.cal + '</div></div>';
+  }
+
+  /* the card's place: beside the block that was pointed at or clicked, inside the window */
+  function rel(el, root) { var x = 0, y = 0; while (el && el !== root) { x += el.offsetLeft; y += el.offsetTop; el = el.offsetParent; } return { x: x, y: y }; }
+  function place() {
+    var blk = $('[data-ev="' + S.id + '"]'); if (!blk || !card) return;
+    var p = rel(blk, area), w = card.offsetWidth, hh = card.offsetHeight, aw = area.clientWidth, ah = area.clientHeight, x;
+    x = (p.x + blk.offsetWidth + 8 + w <= aw - 8) ? p.x + blk.offsetWidth + 8 : Math.max(8, p.x - 8 - w);
+    card.style.left = x + 'px';
+    card.style.top = Math.max(58, Math.min(p.y, ah - hh - 8)) + 'px';
+  }
+
+  var CAP = {
+    'room|click': '<b>Click card, in person.</b> The box under the time holds the room. Its text can be selected; the two buttons open a map or copy the address. Edit, Duplicate and Delete wait at the foot.',
+    'room|hover': '<b>Hover card, in person.</b> The same box in the same place: select the room, open a map or copy, without clicking first.',
+    'online|click': '<b>Click card, invitation.</b> The Join button takes the box under the time. Your reply is shown and can be changed; the organiser and the other guests sit under it.',
+    'online|hover': '<b>Hover card, invitation.</b> Join, copy the link and see your reply from the hover card alone.',
+    'both|click': '<b>Click card, room and link.</b> Join first, the room under it in the same box. You organise this one, so there are no reply buttons.',
+    'both|hover': '<b>Hover card, room and link.</b> Join and the room together, in the same place as always.'
+  };
+  function caption() {
+    if (!S.id) return 'Point at a meeting to see its hover card. Click it for the larger card. Esc, a click elsewhere or &times; closes it.';
+    var k = (CASE_OF[S.id] || 'other') + '|' + S.mode;
+    if (CAP[k]) return CAP[k];
+    return S.mode === 'click'
+      ? '<b>Click card.</b> A meeting without a room or a link has no box: time, calendar and notes follow each other as today.'
+      : '<b>Hover card.</b> Title, time and calendar. A room or a link would add the box under the time.';
+  }
+
+  function sync() {
+    $$('#fx-ctl [data-case]').forEach(function (b) { b.setAttribute('aria-pressed', String(S.id === CASE[b.dataset.case])); });
+    $$('#fx-ctl [data-card]').forEach(function (b) { b.setAttribute('aria-pressed', String(S.id != null && b.dataset.card === S.mode)); });
+    $$('#fx-ctl [data-foot]').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.foot === S.foot)); });
+    $('#fx-caption').innerHTML = caption();
+  }
+
+  function render() {
+    if (card) { card.remove(); card = null; }
+    $$('.ev[data-ev]').forEach(function (b) { b.classList.toggle('sel', S.id != null && b.dataset.ev === S.id && S.mode === 'click'); });
+    if (S.id != null) {
+      var d = document.createElement('div'); d.innerHTML = cardHTML(S.id); card = d.firstChild; area.appendChild(card);
+      card.addEventListener('mouseenter', function () { over.card = true; clearTimeout(timer); });
+      card.addEventListener('mouseleave', function () { over.card = false; leave(); });
+      place();
+    }
+    sync();
+  }
+
+  function close() { S.id = null; S.pinned = false; S.menu = false; over.ev = false; over.card = false; render(); }
+  function leave() { clearTimeout(timer); timer = setTimeout(function () { if (!S.pinned && !over.ev && !over.card) close(); }, 260); }
+
+  function copy(s) { try { if (navigator.clipboard) navigator.clipboard.writeText(s).catch(function () { }); } catch (e) { } }
+  function toast(msg, undoLabel, undo) {
+    var box = $('#fx-toasts'); box.innerHTML = '';
+    var el = document.createElement('div'); el.className = 'toast';
+    el.innerHTML = '<i class="ic ic-check"></i><span>' + esc(msg) + '</span>' + (undo ? '<span class="link">' + undoLabel + '</span>' : '');
+    if (undo) el.querySelector('.link').onclick = function () { undo(); toast('Undone'); };
+    box.appendChild(el);
+    clearTimeout(toastTimer); toastTimer = setTimeout(function () { el.remove(); }, 4200);
+  }
+
+  function act(a, el) {
+    var e = EV[S.id]; if (!e) return;
+    if (a === 'close') return close();
+    if (a === 'more') { S.menu = !S.menu; return render(); }
+    if (a === 'rsvp') {
+      var from = S.rsvp[S.id], to = el.dataset.v;
+      S.rsvp[S.id] = to; S.menu = false; render();
+      toast('Reply sent to ' + e.org.n, 'Undo', function () { S.rsvp[S.id] = from; render(); });
+      return;
+    }
+    S.menu = false;
+    if (a === 'mi') { render(); return toast({ 'Add a note…': 'Opens the event’s notes, as now', 'Export as .ics': 'Saves a copy of the event', 'Move to calendar…': 'Asks which calendar, as now', 'Colour…': 'Picks a colour, as now' }[el.dataset.label] || 'As today'); }
+    if (a === 'join') { render(); return toast('Opening ' + e.link.replace(/^https?:\/\//, '').split('/')[0] + ' in your browser'); }
+    if (a === 'copylink') { copy(e.link); render(); return toast('Meeting link copied'); }
+    if (a === 'copyroom') { copy(e.room); render(); return toast('Address copied'); }
+    if (a === 'map') { render(); return toast('Searching for \u201c' + e.room + '\u201d in Maps'); }
+    if (a === 'edit') { render(); return toast('Opens the event editor'); }
+    if (a === 'dup') { render(); return toast('Opens the editor with a copy of this event'); }
+    if (a === 'del') { render(); return toast('Asks before deleting, as now'); }
+    render();
+  }
+
+  /* the pointer in the week: hover shows the hover card, a click opens the larger card */
+  $$('.ev[data-ev]').forEach(function (b) {
+    b.addEventListener('mouseenter', function () { over.ev = true; clearTimeout(timer); if (S.pinned) return; S.id = b.dataset.ev; S.mode = 'hover'; S.menu = false; render(); });
+    b.addEventListener('mouseleave', function () { over.ev = false; leave(); });
+  });
+  document.addEventListener('click', function (ev) {
+    var a = ev.target.closest('[data-act]');
+    if (a && a.closest('#mc')) { ev.stopPropagation(); act(a.dataset.act, a); return; }
+    if (ev.target.closest('#mc')) { if (S.menu && !ev.target.closest('.mc-menu')) { S.menu = false; render(); } return; }
+    var b = ev.target.closest('.ev[data-ev]');
+    if (b) { over.ev = true; S.id = b.dataset.ev; S.mode = 'click'; S.pinned = true; S.menu = false; render(); return; }
+    if (ev.target.closest('#win')) close();
+  });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') { if (S.menu) { S.menu = false; render(); } else if (S.id != null) close(); } });
+
+  /* the switches above the window */
+  $$('#fx-ctl [data-case]').forEach(function (b) { b.onclick = function () { if (S.id == null) S.mode = 'click'; S.id = CASE[b.dataset.case]; S.pinned = true; S.menu = false; render(); }; });
+  $$('#fx-ctl [data-card]').forEach(function (b) { b.onclick = function () { if (S.id == null) S.id = 'q3'; S.mode = b.dataset.card; S.pinned = true; S.menu = false; render(); }; });
+  $$('#fx-ctl [data-foot]').forEach(function (b) { b.onclick = function () { S.foot = b.dataset.foot; S.menu = false; if (S.id == null) S.id = 'q3'; S.pinned = true; S.mode = 'click'; render(); }; });
+
+  /* "Try it" links in Decisions for you */
+  $$('.try').forEach(function (a) {
+    a.onclick = function (ev) {
+      ev.preventDefault();
+      if (a.dataset.tryCase) { S.id = CASE[a.dataset.tryCase]; S.pinned = true; }
+      if (a.dataset.tryCard) { if (S.id == null) S.id = 'q3'; S.mode = a.dataset.tryCard; S.pinned = true; }
+      if (a.dataset.tryFoot) { S.foot = a.dataset.tryFoot; if (S.id == null) S.id = 'q3'; S.pinned = true; S.mode = 'click'; }
+      S.menu = false; render();
+      document.getElementById('proposal').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

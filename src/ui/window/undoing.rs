@@ -51,6 +51,19 @@ impl Shell {
     /// Ctrl+Z that no field took (`key`): the mail stack where mail has the keyboard
     /// ([`mail_undo_here`]), else only a held send, as before. True: something was undone.
     pub(super) fn ctrl_z(&mut self, cx: &mut Cx<'_, Msg>, focused: Option<Fid>) -> bool {
+        if self.cal_on() && focused != Some(Fid::Search)
+            && self.cal.page.as_ref().is_some_and(|p| !p.wants_text() && !p.popup_open())
+        {
+            if let Some(op) = self.cal_task_undo_op() {
+                match op {
+                    super::status::UndoOp::TaskPending => self.cal_undo_waiting_task_ticks(),
+                    super::status::UndoOp::TaskSaving(batch) => self.cal_undo_saving_task_ticks(batch),
+                    _ => self.run_status_action(cx),
+                }
+                cx.request_redraw_all();
+                return true;
+            }
+        }
         if mail_undo_here(self.view, focused, self.fm.rename.is_some()) && self.can_undo() { return self.undo_last(cx); }
         if self.undo.is_some() && focused != Some(Fid::Search) { return self.undo_send(cx); }
         false
@@ -145,7 +158,7 @@ impl Shell {
         } else {
             // a mark or tag: the opposite one, through the usual path (counts, list, the write
             // in order); it is not an action of its own to undo
-            let folder = self.open.clone().unwrap_or_default();
+            let folder = self.mail_action_folder().to_string();
             let open = self.command_reader_id().unwrap_or("").to_string();
             let mut all = true;
             for (back, ids) in undo::keyword_undo(&u) {
@@ -158,6 +171,9 @@ impl Shell {
             all
         };
         if sent {
+            if self.demo && u.action.starts_with("untag:") && u.generation != mail::list_generation() {
+                self.relist(cx);
+            }
             self.status = "Action undone".into();
         }
         cx.request_redraw_all();
@@ -209,6 +225,7 @@ impl Shell {
     /// through the login and lane its action went through (`queue_restore`), never through the
     /// account on screen. True when every account's part was sent.
     fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) -> bool {
+        if self.demo { demo::restore_tagged_moves(&u.rows); }
         if mail::restore_rows(u.generation, &u.rows) {
             self.mlist.rebuild(mail::list_rows());
             // the rows came back above what the list kept in view: the first of them shows

@@ -1,0 +1,13 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:01230000-8000-4532-b000-000000000920
+N:Marin;Jules;;;
+FN:Jules Marin
+NICKNAME:Renée
+EMAIL:jules@example.org
+ORG:Café Méridien
+TITLE:Chargé de clientèle
+ADR;TYPE=WORK:;;12 rue de l’École;Paris;;75005;France
+NOTE:Réunion à midi
+END:VCARD

@@ -27,7 +27,7 @@ $scenarios = @{
     'r4' = 'resend_after_undo_warns_about_the_missing_file'
     'r5' = 'truncated_reader_body_cannot_be_forwarded'
     'r6' = 'body_undo_works_after_switching_signatures'
-    'r8' = 'combined_warnings_wrap_and_scroll_at_minimum_width'
+    'r8' = 'warning_details_wrap_and_scroll_at_minimum_width'
     'r11' = 'malformed_recipient_has_inline_error_and_focus'
     'r12' = 'retry_accepts_a_fresh_enter_as_soon_as_visible'
     'r13' = 'body_list_media_survives_the_forward_send'
@@ -111,6 +111,24 @@ function ComposeMessage([string]$Subject = 'Sender check') {
     Step "composer set subject $Subject"
     Step 'composer set body Meeting confirmed.'
     Ready
+}
+
+function OpenWarningStressFixture {
+    $file = ('approved-financial-' * 15) + 'ENDING.xlsx'
+    $fields = (1..24 | ForEach-Object { '{{' + ('detailed_approval_field_' * 3) + $_ + '}}' }) -join ', '
+    Step "composer missing $file"
+    Step "composer set body Attached $fields, {{final_approval}}."
+    Step 'composer send'
+    Ready
+    $warning = Command 'composer warn state' | ConvertFrom-Json
+    Check ($warning.kind -eq 'Missing' -and $warning.msg -match 'ENDING.xlsx') 'Expected the complete missing-file detail'
+    Step 'composer warn send'
+    Check ((State).warn -eq 'Subject') 'Missing-file approval skipped the subject warning'
+    Step 'composer warn send'
+    Ready
+    $warning = Command 'composer warn state' | ConvertFrom-Json
+    Check ($warning.kind -eq 'Placeholder' -and $warning.msg -match 'final_approval' -and $warning.scroll_max -gt 0) 'Expected the scrollable placeholder detail'
+    $warning
 }
 
 function FromEdit([string]$Address) {
@@ -620,6 +638,37 @@ foreach ($id in $Finding) {
                 Step 'resize 520 480'
                 Step 'theme dark'
                 ComposeMessage ''
+                if (!$Before) {
+                    $warning = OpenWarningStressFixture
+                    Step 'composer warn send'
+                    Check ((State).warn -eq 'Placeholder') 'Approval was enabled before the details were shown'
+                    $track = $warning.scrollbar[0]
+                    $thumb = $warning.scrollbar[1]
+                    $x = [int]($track[0] + $track[2] / 2)
+                    $page = [int]($track[1] + $track[3] - 3)
+                    Step "click $x $page"
+                    Ready
+                    Check ((Command 'composer warn state' | ConvertFrom-Json).scroll -gt 0) 'The track click did not page'
+                    Shot 'pr67-18-track-after'
+                    Step 'key Home'
+                    Ready
+                    $start = [int]($thumb[1] + $thumb[3] / 2)
+                    $bottom = [int]($track[1] + $track[3] + 12)
+                    $outside = $x - 30
+                    Step "down $x $start"
+                    Step "hover $outside $bottom"
+                    Step "up $outside $bottom"
+                    Ready
+                    Shot
+                    $warning = Command 'composer warn state' | ConvertFrom-Json
+                    Check ($warning.scroll -ge $warning.scroll_max - 0.5) 'Thumb drag never reached the end'
+                    Step 'composer warn send'
+                    Check ((State).warn -eq 'Attachment') 'Placeholder approval skipped the attachment warning'
+                    Step 'composer warn send'
+                    $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                    Check ($entry.to -match 'ada' -and $entry.text -match 'final_approval' -and !$entry.attachments.Count) 'The approved warning did not send the expected draft'
+                    break
+                }
                 $file = ('approved-financial-' * 15) + 'ENDING.xlsx'
                 Step "composer missing $file"
                 Step 'composer set body Attached {{project_owner}}, {{billing_contact}}, {{contract_number}}, {{delivery_location}}, {{reviewer_name}}, {{purchase_order}}, {{final_approval}}.'
@@ -744,6 +793,18 @@ foreach ($id in $Finding) {
                 Step 'resize 520 480'
                 Step 'theme dark'
                 ComposeMessage ''
+                if (!$Before) {
+                    $null = OpenWarningStressFixture
+                    Shot
+                    Step 'composer warn send'
+                    Check ((State).warn -eq 'Placeholder') 'Send anyway accepted details that had not been shown'
+                    Step 'key PageDown'
+                    Ready
+                    $warning = Command 'composer warn state' | ConvertFrom-Json
+                    Check ($warning.scroll -gt 0 -and $warning.msg -match 'final_approval') 'The full placeholder detail must remain keyboard scrollable'
+                    Shot 'pr67-8-scrolled-after'
+                    break
+                }
                 $file = ('approved-financial-' * 15) + 'ENDING.xlsx'
                 Step "composer missing $file"
                 Step ('composer set body Attached {{project_owner}}, {{billing_contact}}, {{contract_number}}, {{delivery_location}}, {{reviewer_name}}, {{purchase_order}}, {{final_approval}}.')
@@ -826,6 +887,21 @@ foreach ($id in $Finding) {
                 Step 'composer set body Hi {{name}}, please see the attached agenda.'
                 Step 'composer send'
                 Ready
+                if (!$Before) {
+                    foreach ($kind in 'Subject','Placeholder','Attachment') {
+                        $warning = Command 'composer warn state' | ConvertFrom-Json
+                        Check ($warning.kind -eq $kind) "Expected the $kind warning"
+                        Check ((Command 'composer outbox' | ConvertFrom-Json).accepted.Count -eq 0) "Message left before $kind approval"
+                        if ($kind -eq 'Subject') { Shot }
+                        if ($kind -eq 'Placeholder') {
+                            Check ($warning.msg -match '\{\{name\}\}') 'Missing authored placeholder detail'
+                        }
+                        Step 'composer warn send'
+                        Ready
+                    }
+                    Check ((Command 'composer outbox' | ConvertFrom-Json).accepted.Count -eq 1) 'The final approval did not send the draft'
+                    break
+                }
                 $warning = Command 'composer warn' | ConvertFrom-Json
                 Shot
                 Check (($warning.msg -match 'subject.*empty' -and $warning.msg -match '\{\{name\}\}' -and $warning.msg -match 'mention an attachment') -ne $Before.IsPresent) 'Wrong set of warnings'

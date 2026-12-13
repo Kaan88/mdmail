@@ -42,6 +42,7 @@ arboard = "3.7"
 # NFD for the "Strip diacritics" download setting (src/dlnames.rs) and the Files search;
 # already in the tree through idna
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+icu_casemap = { version = "2", default-features = false, features = ["compiled_data"] }
 # Unicode marks and default-ignorables in the code preview, also built through idna.
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 # Confusables are used only for the summary. Grapheme boundaries keep marked text readable.

@@ -352,7 +352,7 @@ impl Doc {
             let e = if i == b.b { b.o.min(t.len()) } else { t.len() };
             if i > a.b { out.push('\n'); }
             match &blk.kind {
-                Kind::Quoted { text, .. } => out.push_str(&text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n")),
+                Kind::Quoted { text, .. } if i < b.b => out.push_str(&text.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n")),
                 _ => out.push_str(&t[s..e.max(s)]),
             }
         }
@@ -364,6 +364,10 @@ impl Doc {
         let mut out = vec![];
         for i in a.b..=b.b.min(self.blocks.len() - 1) {
             let blk = &self.blocks[i];
+            if i == b.b && blk.kind.is_atomic() {
+                if i > a.b { out.push(Block::para("")); }
+                break;
+            }
             let mut nb = blk.clone();
             if !blk.kind.is_atomic() {
                 let s = if i == a.b { a.o } else { 0 };
@@ -394,7 +398,8 @@ impl Doc {
         let first_atomic = self.blocks[a.b].kind.is_atomic();
         if !first_atomic { let l = self.blocks[a.b].len(); self.blocks[a.b].cut(a.o, l); }
         let last_atomic = self.blocks[b.b].kind.is_atomic();
-        if last_atomic { remove.push(b.b); }
+        // The right boundary is exclusive. An atomic block has only offset zero, so
+        // a range that ends here neither copies nor deletes that object.
         let mut caret = a;
         if !last_atomic {
             if first_cell || last_cell || first_atomic {

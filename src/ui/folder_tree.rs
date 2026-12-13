@@ -247,46 +247,70 @@ impl FolderTree {
     /// parent. A tag group is no tag: it stays out, with the tags inside it reaching the strip
     /// themselves.
     pub fn strip(&self) -> Vec<Key> {
-        fn under(t: &FolderTree, k: &Key, out: &mut Vec<Key>) {
+        self.strip_entries().into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Strip buttons paired with the number of group breaks above them.
+    pub(super) fn strip_entries(&self) -> Vec<(usize, Key)> {
+        fn tags_under(t: &FolderTree, k: &Key, group: usize, out: &mut Vec<(usize, Key)>) {
             for c in t.outline.children(Some(k)) {
                 match c {
-                    Key::Tag(_) => { out.push(c.clone()); under(t, c, out); }
-                    Key::TagGroup(_) => under(t, c, out),
+                    Key::Tag(_) => { out.push((group, c.clone())); tags_under(t, c, group, out); }
+                    Key::TagGroup(_) => tags_under(t, c, group, out),
                     _ => {}
                 }
             }
         }
+
+        // The strip shows top-level folders, plus the active folder if it is nested.
+        let selected = self.outline.selected().and_then(|key| match key {
+            Key::Folder(_) => Some(key.clone()),
+            Key::Favourite(id) => Some(Key::Folder(id.clone())),
+            _ => None,
+        });
+        let parent = selected.as_ref().and_then(|key| {
+            let mut ancestor = key;
+            while let Some(parent @ Key::Folder(_)) = self.outline.parent(ancestor) { ancestor = parent; }
+            (ancestor != key).then_some(ancestor)
+        });
         let mut out = Vec::new();
-        for k in self.outline.children(None) {
+        let mut push = |key: &Key, group| {
+            match key {
+                Key::Tag(_) => {
+                    out.push((group, key.clone()));
+                    tags_under(self, key, group, &mut out);
+                }
+                Key::TagGroup(_) => tags_under(self, key, group, &mut out),
+                _ => {
+                    out.push((group, key.clone()));
+                    if Some(key) == parent {
+                        if let Some(selected) = &selected { out.push((group, selected.clone())); }
+                    }
+                }
+            }
+        };
+        for (g, k) in self.outline.children(None).iter().enumerate() {
             match k {
                 Key::Section(Section::Favourites) => {}
-                Key::Section(_) => for c in self.outline.children(Some(k)) {
-                    match c {
-                        Key::Tag(_) => { out.push(c.clone()); under(self, c, &mut out); }
-                        Key::TagGroup(_) => under(self, c, &mut out),
-                        c => out.push(c.clone()),
-                    }
-                },
-                Key::TagGroup(_) => {}
-                k => out.push(k.clone()),
+                Key::Section(_) => self.outline.children(Some(k)).iter().for_each(|child| push(child, g + 1)),
+                _ => push(k, 0),
             }
+        }
+        let mut last_group = out.first().map_or(0, |(group, _)| *group);
+        let mut breaks = 0;
+        for (group, _) in &mut out {
+            breaks += usize::from(*group != last_group);
+            last_group = *group;
+            *group = breaks;
         }
         out
     }
 
-    /// How many group breaks the folded strip draws before button `i`: the system folders, the
-    /// user's folders and the tags are three groups with a line between them (the mockup's `.hr`).
-    pub fn strip_breaks(&self, i: usize) -> usize {
-        // the folders at the root are the system group; a section's children are a group each
-        let mut groups = Vec::new();
-        for (g, k) in self.outline.children(None).iter().enumerate() {
-            match k {
-                Key::Section(Section::Favourites) => {}
-                Key::Section(_) => groups.extend(self.outline.children(Some(k)).iter().map(|_| g + 1)),
-                _ => groups.push(0),
-            }
+    pub fn strip_selected(&self, key: &Key) -> bool {
+        match self.outline.selected() {
+            Some(Key::Favourite(id)) => matches!(key, Key::Folder(folder) if folder == id),
+            selected => selected == Some(key),
         }
-        groups.get(..=i.min(groups.len().saturating_sub(1))).unwrap_or(&[]).windows(2).filter(|w| w[0] != w[1]).count()
     }
 
     /// The unread count shown for a node (folders only; a folded parent adds its subtree's, as

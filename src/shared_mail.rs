@@ -104,7 +104,7 @@ fn source_rights(action: &str, read_after: bool) -> &'static [&'static str] {
         "delete" if read_after => &["mayRemoveItems", "maySetSeen"],
         "spam" | "notspam" => &["mayRemoveItems", "maySetKeywords"],
         "delete" | "archive" | "move" => &["mayRemoveItems"],
-        a if a.starts_with("tag:") || a.starts_with("untag:") => &["maySetKeywords"],
+        a if mail::action_keyword(a).is_some_and(|(keyword, _)| crate::tags::id_of_keyword(&keyword).is_some()) => &["maySetKeywords"],
         a if a.starts_with("move:") || a.starts_with("movein:") || a.starts_with("moveto:") => &["mayRemoveItems"],
         _ => &[],
     }
@@ -179,19 +179,28 @@ pub fn check_read_filter(c: &Client, login: &str, account: &str, filter: &Value)
 /// Validate the entire matching shared set before the first write. A search result can
 /// have another mailbox membership beyond the folder that bounded the query.
 pub fn mark_read_by_query(c: &Client, filter: Value) -> Result<usize, String> {
+    if crate::gsearch::empty_mail_scope(&filter) { return Ok(0); }
     account_writable(c, &c.account)?;
     let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
-    let ids = c.query_all("Email/query", &c.account, filter)?;
+    let ids = c.query_all("Email/query", &c.account, json!({"filter": filter}))?;
     if ids.is_empty() { return Ok(0); }
-    let boxes = c.mailboxes()?;
-    let messages = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
+    let ids = validate_read_ids(c, &ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect::<Vec<_>>())?;
+    let (n, errors) = c.set_keyword(&ids, "$seen", true)?;
+    if errors.is_empty() { Ok(n) } else { Err(errors.join("; ")) }
+}
+
+pub fn validate_read_ids(c: &Client, ids: &[String]) -> Result<Vec<String>, String> {
+    validate_read_ids_in(c, ids, &c.mailboxes()?)
+}
+
+pub(crate) fn validate_read_ids_in(c: &Client, ids: &[String], boxes: &[Value]) -> Result<Vec<String>, String> {
+    account_writable(c, &c.account)?;
+    let ids: Vec<_> = ids.iter().map(|id| json!(id)).collect();
+    let messages = c.get_email_exact(&c.account, &ids, &json!(["id", "mailboxIds"]))?;
     for m in &messages {
         message_rights(m, &["maySetSeen"], |id| boxes.iter().find(|b| b["id"] == id).cloned())?;
     }
-    // A message destroyed before Email/get needs no change.
-    let ids: Vec<_> = messages.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
-    let (n, errors) = c.set_keyword(&ids, "$seen", true)?;
-    if errors.is_empty() { Ok(n) } else { Err(errors.join("; ")) }
+    Ok(messages.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect())
 }
 
 /// A move can be undone only with the rights that apply to the message's current

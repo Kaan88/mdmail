@@ -402,7 +402,7 @@ pub const FAVOURITE: &str = "$favorite";
 pub fn is_favourite(c: &Value) -> bool { c["keywords"][FAVOURITE] == true }
 
 /// The categories of a card: its keywords but the favourite mark.
-fn keywords(c: &Value) -> Vec<String> {
+pub(crate) fn keywords(c: &Value) -> Vec<String> {
     keywords_all(c).into_iter().filter(|k| k != FAVOURITE).collect()
 }
 
@@ -410,11 +410,45 @@ fn keywords_all(c: &Value) -> Vec<String> {
     c["keywords"].as_object().map(|o| o.iter().filter(|(_, v)| **v == Value::Bool(true)).map(|(k, _)| k.clone()).collect()).unwrap_or_default()
 }
 
+pub(crate) fn category_key(name: &str) -> String { name.to_lowercase() }
+
+/// Keep the first spelling carried into a new or merged card, with priority
+/// for the exact favourite marker. Leave disabled keywords alone.
+pub(crate) fn deduplicate_category_keys(map: &mut serde_json::Map<String, Value>) {
+    let mut seen = std::collections::BTreeSet::new();
+    if map.get(FAVOURITE) == Some(&Value::Bool(true)) { seen.insert(category_key(FAVOURITE)); }
+    map.retain(|name, on| name == FAVOURITE || *on != true || seen.insert(category_key(name)));
+}
+
+/// One display spelling and one membership count per case-insensitive category. A card
+/// with historical aliases counts once, and equal spelling frequencies use lexical order.
+pub(crate) fn category_catalog<'a>(cards: impl IntoIterator<Item = &'a Value>) -> std::collections::BTreeMap<String, (String, usize)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut entries: BTreeMap<String, (BTreeMap<String, usize>, usize)> = BTreeMap::new();
+    for card in cards {
+        let mut seen = BTreeSet::new();
+        for spelling in keywords(card) {
+            let key = category_key(&spelling);
+            let first = seen.insert(key.clone());
+            let (spellings, count) = entries.entry(key).or_default();
+            if first { *count += 1; }
+            *spellings.entry(spelling).or_default() += 1;
+        }
+    }
+    entries.into_iter().filter_map(|(key, (spellings, count))| {
+        let (spelling, _) = spellings.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
+        Some((key, (spelling, count)))
+    }).collect()
+}
+
 fn in_filter(c: &Value, f: &str) -> bool {
     if f.is_empty() { return true; }
     if f == "uncat" { return keywords(c).is_empty(); }
     if f == "fav" { return is_favourite(c); }
-    if let Some(k) = f.strip_prefix("kw:") { return keywords(c).iter().any(|x| x == k); }
+    if let Some(k) = f.strip_prefix("kw:") {
+        let key = category_key(k);
+        return keywords(c).iter().any(|x| category_key(x) == key);
+    }
     if let Some(b) = f.strip_prefix("book:") { return c["addressBookIds"][b] == true; }
     true
 }
@@ -422,9 +456,9 @@ fn in_filter(c: &Value, f: &str) -> bool {
 /// Every category (keyword) in use, with its contact count, by name.
 pub fn all_keywords() -> Vec<(String, usize)> {
     ST.with(|s| {
-        let mut m: std::collections::BTreeMap<String, usize> = Default::default();
-        for c in &s.borrow().cards { for k in keywords(c) { *m.entry(k).or_default() += 1; } }
-        m.into_iter().collect()
+        let mut categories: Vec<_> = category_catalog(&s.borrow().cards).into_values().collect();
+        categories.sort_by(|a, b| a.0.cmp(&b.0));
+        categories
     })
 }
 
@@ -680,7 +714,13 @@ pub fn member_patch(group: &Value, uid: &str, on: bool) -> Option<Value> {
 pub fn keywords_with(card: &Value, set: &[&str], clear: &[&str]) -> Value {
     let mut m: serde_json::Map<String, Value> = card["keywords"].as_object().cloned().unwrap_or_default();
     for k in clear { m.remove(*k); }
-    for k in set { m.insert(k.to_string(), json!(true)); }
+    for &name in set {
+        if name != FAVOURITE {
+            let key = category_key(name);
+            m.retain(|existing, on| *on != true || existing == name || existing == FAVOURITE || category_key(existing) != key);
+        }
+        m.insert(name.to_owned(), json!(true));
+    }
     if m.is_empty() { Value::Null } else { Value::Object(m) }
 }
 

@@ -1,0 +1,21 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:ceb91000-4012-4000-8000-000000000901
+N:Monroe;Casey;;;
+FN:Casey Monroe
+EMAIL;TYPE=WORK,HOME;PREF=1;X-ABLABEL="Desk / Direct":Casey@example.org
+TEL;TYPE=WORK,HOME,VOICE,TEXT;PREF=1;X-ABLABEL="Reception / Mobile":+1 (617
+ ) 555-0180
+ADR;TYPE=HOME:;;27 Bishop Road\, London;London;;;
+ADR:;;42 Maple Road;;;;
+ADR;TYPE=WORK:;;91 Pond Lane\, London;London;;;
+BDAY:19800508
+BIRTHPLACE:Boston
+IMPP;X-SERVICE-TYPE=Matrix:https://matrix.to/#/!RoomAbC:chat.example
+IMPP;X-SERVICE-TYPE=Telegram;X-USER="caseymonroe":caseymonroe
+IMPP;X-SERVICE-TYPE=Matrix:https://matrix.to/#/!Roomabc:chat.example
+IMPP;X-SERVICE-TYPE=Twitter;X-USER="caseymonroe":caseymonroe
+URL:https://EXAMPLE.org/portfolio
+LANG:en-US
+END:VCARD

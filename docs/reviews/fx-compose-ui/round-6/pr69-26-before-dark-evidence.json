@@ -1,0 +1,108 @@
+[
+  {
+    "point": "initial",
+    "saveCount": 0,
+    "status": "A draft that was not saved last time was recovered.",
+    "parked": [],
+    "editor": false,
+    "recovered": 1,
+    "ask": "None",
+    "disk": [
+      {
+        "id": "floor",
+        "subject": "Floor plan",
+        "html": "<p></p><img src=\"cid:floor@example.test\" alt=\"Floor plan.png\">",
+        "images": [
+          {
+            "cid": "floor@example.test",
+            "bytes": 1069,
+            "sha256": "c2b6ffe82957bb541440f960d90c536e635abb10888bb66582ea2bd8fe9634f6",
+            "error": "Upload refused. Please retry."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "point": "parked",
+    "saveCount": 0,
+    "status": "Recovered drafts restored: they are being saved to Drafts.",
+    "parked": [
+      {
+        "subject": "Floor plan",
+        "inline": false,
+        "save": "Failed(\"Retry or remove the failed inline images before saving to the server.\")",
+        "attachments": 0,
+        "from": "robin@example.com",
+        "fromId": "",
+        "draft": null
+      }
+    ],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": [
+      {
+        "id": "floor",
+        "subject": "Floor plan",
+        "html": "<p></p><img src=\"cid:floor@example.test\" alt=\"Floor plan.png\">",
+        "images": [
+          {
+            "cid": "floor@example.test",
+            "bytes": 1069,
+            "sha256": "c2b6ffe82957bb541440f960d90c536e635abb10888bb66582ea2bd8fe9634f6",
+            "error": "Upload refused. Please retry."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "point": "opened",
+    "saveCount": 0,
+    "status": "Draft kept on this device while inline images need attention.",
+    "parked": [],
+    "editor": true,
+    "recovered": 0,
+    "ask": "None",
+    "disk": [
+      {
+        "id": "floor",
+        "subject": "Floor plan",
+        "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><br></p><div style=\"\"><img src=\"cid:floor@example.test\" alt=\"Floor plan.png\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>",
+        "images": [
+          {
+            "cid": "floor@example.test",
+            "bytes": 1069,
+            "sha256": "c2b6ffe82957bb541440f960d90c536e635abb10888bb66582ea2bd8fe9634f6",
+            "error": "Upload refused. Please retry."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "point": "released",
+    "saveCount": 0,
+    "status": "Retry or remove failed inline images before saving to the server..",
+    "parked": [],
+    "editor": true,
+    "recovered": 0,
+    "ask": "None",
+    "disk": [
+      {
+        "id": "floor",
+        "subject": "Floor plan",
+        "html": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\"><br></p><div style=\"\"><img src=\"cid:floor@example.test\" alt=\"Floor plan.png\" style=\"max-width:100%;height:auto\"></div><p style=\"margin:4px 0;\"><br></p></div>",
+        "images": [
+          {
+            "cid": "floor@example.test",
+            "bytes": 1069,
+            "sha256": "c2b6ffe82957bb541440f960d90c536e635abb10888bb66582ea2bd8fe9634f6",
+            "error": "Upload refused. Please retry."
+          }
+        ]
+      }
+    ]
+  }
+]

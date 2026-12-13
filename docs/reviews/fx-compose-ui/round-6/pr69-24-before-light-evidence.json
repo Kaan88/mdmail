@@ -1,0 +1,119 @@
+[
+  {
+    "point": "initial",
+    "saveCount": 0,
+    "status": "",
+    "parked": [],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": []
+  },
+  {
+    "point": "reply-parked-0",
+    "saveCount": 1,
+    "status": "Draft kept: its chip at the bottom brings it back.",
+    "parked": [
+      {
+        "subject": "Re: Invitation: Design review, Thursday 10:00",
+        "inline": true,
+        "save": "Saved",
+        "attachments": 0,
+        "from": "",
+        "fromId": "",
+        "draft": "demo-draft-1"
+      }
+    ],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": []
+  },
+  {
+    "point": "reply-parked-1",
+    "saveCount": 2,
+    "status": "Draft kept: its chip at the bottom brings it back.",
+    "parked": [
+      {
+        "subject": "Re: Invitation: Design review, Thursday 10:00",
+        "inline": true,
+        "save": "Saved",
+        "attachments": 0,
+        "from": "",
+        "fromId": "",
+        "draft": "demo-draft-1"
+      },
+      {
+        "subject": "Re: Invitation: Design review, Thursday 10:00",
+        "inline": true,
+        "save": "Saved",
+        "attachments": 0,
+        "from": "",
+        "fromId": "",
+        "draft": "demo-draft-2"
+      }
+    ],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": []
+  },
+  {
+    "point": "reply-closed",
+    "saveCount": 3,
+    "status": "Draft saved.",
+    "parked": [
+      {
+        "subject": "Re: Invitation: Design review, Thursday 10:00",
+        "inline": true,
+        "save": "Saved",
+        "attachments": 0,
+        "from": "",
+        "fromId": "",
+        "draft": "demo-draft-1"
+      },
+      {
+        "subject": "Re: Invitation: Design review, Thursday 10:00",
+        "inline": true,
+        "save": "Saved",
+        "attachments": 0,
+        "from": "",
+        "fromId": "",
+        "draft": "demo-draft-2"
+      }
+    ],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": []
+  },
+  {
+    "point": "forward-closed",
+    "saveCount": 4,
+    "status": "Draft saved.",
+    "parked": [
+      {
+        "subject": "Re: Invitation: Design review, Thursday 10:00",
+        "inline": true,
+        "save": "Saved",
+        "attachments": 0,
+        "from": "",
+        "fromId": "",
+        "draft": "demo-draft-1"
+      },
+      {
+        "subject": "Re: Invitation: Design review, Thursday 10:00",
+        "inline": true,
+        "save": "Saved",
+        "attachments": 0,
+        "from": "",
+        "fromId": "",
+        "draft": "demo-draft-2"
+      }
+    ],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": []
+  }
+]

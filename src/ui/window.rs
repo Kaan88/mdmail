@@ -102,7 +102,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The setting that shows the sidebar's account head (lane C's settings row; off by default).
 const HEAD_KEY: &str = "sidebarAccountHead";
@@ -204,7 +204,7 @@ fn target_key(t: Target) -> u64 { kit::key(("target", format!("{t:?}"))) }
 enum DemoList {
     Folder(String),
     /// A search's hits, as (folder, index) pairs (`demo::search`).
-    Search(Vec<(String, usize)>),
+    Search { account: usize, hits: Vec<(String, usize)> },
 }
 
 /// The account switcher's items.
@@ -248,6 +248,13 @@ impl Account {
     }
 }
 
+struct CheckedReader {
+    generation: u64,
+    id: String,
+    conversation: Option<super::thread_view::CardView>,
+    scroll: f64,
+}
+
 pub struct Shell {
     m: Metrics,
     #[cfg(target_os = "macos")]
@@ -281,6 +288,7 @@ pub struct Shell {
     shared: crate::Shared,
     tree: FolderTree,
     tree_scroll: f32,
+    strip_scroll: f32,
     /// The folder tree's scrollbar, and the strip it ran in when last drawn (none: no tree).
     tree_bar: kit::scroll::Scroll,
     tree_bar_at: Option<Rect>,
@@ -327,9 +335,8 @@ pub struct Shell {
     avatar_over: Option<usize>,
     /// How many messages the demo's `arrive` made (their ids).
     arrived: usize,
-    /// The message the reader showed when check mode took it over (several checked: the summary);
-    /// leaving check mode opens it again, so Escape goes back to where the user was.
-    checks_return: Option<String>,
+    /// The reader view behind the check summary, scoped to this visit to the list.
+    checks_return: Option<CheckedReader>,
     menu: Option<winmenu::WinMenu>,
     /// The message body's own menu (`window/body_ctx.rs`).
     body: crate::ui::body_menu::BodyUi,
@@ -376,7 +383,8 @@ pub struct Shell {
     reading: bool,
     toolbar: ToolbarAt,
     /// The search the list shows (None: the folder's own list).
-    searching: Option<String>,
+    searching: Option<ActiveSearch>,
+    open_tag: Option<String>,
     /// The list's tab (All / Unread / Starred).
     tab: Tab,
     /// The list head's parts as last drawn (their widths follow the text).
@@ -493,6 +501,141 @@ enum SearchStep {
     Run(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveSearch {
+    text: String,
+    scope: SearchScope,
+    date_preset: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchScope {
+    Account,
+    Folder(String),
+    Tag(String),
+}
+
+impl SearchScope {
+    fn for_navigation(id: &str) -> Self {
+        if id == "__scheduled" { Self::Account } else { Self::Folder(id.to_owned()) }
+    }
+
+    fn live_route(&self) -> (crate::mail_scope::LocalView, Value) {
+        use crate::mail_scope::LocalView;
+        let mut route = json!({});
+        let view = match self {
+            Self::Account => LocalView::Account,
+            Self::Tag(id) => LocalView::Tag(id.clone()),
+            Self::Folder(id) if id == mail::STARRED => LocalView::Starred,
+            Self::Folder(id) => {
+                if let Some((login, account, folder)) = crate::shared_mail::folder_ref(id) {
+                    route = json!({"__sharedAccount": account, "__sharedLogin": login, "filter": {}});
+                    LocalView::Folder(folder.to_owned())
+                } else { LocalView::Folder(id.clone()) }
+            }
+        };
+        (view, route)
+    }
+    #[cfg(test)]
+    fn filter(&self, text: &str) -> Value {
+        self.resolved_filter(&crate::gsearch::parse(text), Vec::new())
+    }
+
+    fn resolved_filter(&self, parsed: &crate::gsearch::Parsed, mut tag_terms: Vec<Value>) -> Value {
+        use crate::gsearch::{global_filter, mailbox_filter};
+        let mut conditions = crate::gsearch::mail_conditions_with(parsed, &[]);
+        conditions.append(&mut tag_terms);
+        match self {
+            Self::Account => global_filter(parsed, conditions, mail::role_id),
+            Self::Tag(id) => json!({"operator": "AND", "conditions": [mail::tag_filter(id), global_filter(parsed, conditions, mail::role_id)]}),
+            Self::Folder(id) if crate::unified::is_folder(id) => mail::folder_filter(id, Some(&parsed.raw)),
+            Self::Folder(id) if id == mail::STARRED => {
+                let starred = if parsed.mailbox_role.is_some() { json!({"hasKeyword": "$flagged"}) } else { mail::starred_filter() };
+                crate::gsearch::and_all(vec![starred, mailbox_filter(parsed, conditions, None, mail::role_id)])
+            }
+            Self::Folder(id) => {
+                if let Some((login, account, folder)) = crate::shared_mail::folder_ref(id) {
+                    let filter = mailbox_filter(parsed, conditions, Some(folder), |role| {
+                        crate::shared_mail::destinations(account).into_iter().find(|f| mail::mailbox_role(&f.id) == role)
+                            .map(|f| crate::unified::real_id(&f.id).to_string())
+                    });
+                    json!({"__sharedAccount": account, "__sharedLogin": login, "filter": filter})
+                } else { mailbox_filter(parsed, conditions, Some(id), mail::role_id) }
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_mailbox_role_produces_zero_account_and_tag_writes() {
+    mail::install_mailboxes("fixture", "test-r3", vec![json!({"id": "inbox", "role": "inbox"})]);
+    for scope in [SearchScope::Account, SearchScope::Tag("blue".into())] {
+        let (source, written) = crate::unified::scope_tests::fixture("own-jmap", "fixture", vec![], vec![
+            json!({"id": "unread-inbox", "mailboxIds": {"inbox": true}, "keywords": {"$label:blue": true}}),
+        ]);
+        let filter = scope.filter("in:spam is:unread");
+        let request = crate::mail_scope::Request::search(crate::gsearch::parse("in:spam is:unread"), "Spam".into(), &[]);
+        let (page, _) = mail::fetch_view(&source.client, filter, 50, &[], None, false, request).unwrap();
+        assert_eq!(page.total, 0, "{scope:?}");
+        let resolved = page.mail_scope.unwrap();
+        assert!(resolved.request.reason.is_some());
+        assert!(resolved.prepare(&HashSet::new()).is_err());
+        assert_eq!(*written.lock().unwrap(), [], "{scope:?}");
+        assert_eq!(crate::ctxmenu::mark_read_by_query(&source.client, scope.filter("is:unread")).unwrap(), 1);
+        assert_eq!(*written.lock().unwrap(), [("own-jmap".into(), "unread-inbox".into())]);
+    }
+    mail::install_mailboxes("fixture", "test-r3", vec![]);
+}
+
+#[test]
+fn scheduled_direct_and_retained_searches_exclude_spam_and_trash() {
+    for retained in [false, true] {
+        let mut shell = Shell::new(true);
+        shell.open = Some("__scheduled".into());
+        let scope = if retained { SearchScope::for_navigation("__scheduled") } else { shell.initial_search_scope() };
+        let (local, route) = scope.live_route();
+        let request = crate::mail_scope::Request { local: Some(local), query: crate::gsearch::parse("is:unread"), ..Default::default() };
+        let boxes = vec![json!({"id":"inbox","role":"inbox"}),json!({"id":"spam","role":"junk"}),json!({"id":"trash","role":"trash"})];
+        let m = |id, folder: &str| json!({"id":id,"mailboxIds":{folder:true},"keywords":{}});
+        let (source, writes) = crate::unified::scope_tests::fixture("scheduled-fixture", "fixture", boxes,
+            vec![m("inbox-hit","inbox"),m("spam-control","spam"),m("trash-control","trash")]);
+        let (page, _) = mail::fetch_view(&source.client, route, 50, &[], None, false, request).unwrap();
+        page.mail_scope.unwrap().prepare(&Default::default()).unwrap().write();
+        assert_eq!(*writes.lock().unwrap(), [("scheduled-fixture".into(), "inbox-hit".into())], "retained={retained}");
+        assert_eq!(page.emails.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["inbox-hit"]);
+    }
+}
+
+#[test]
+fn folder_navigation_retains_text_before_the_first_debounce() {
+    let _settings = crate::settings::CacheScope::new();
+    let mut shell = Shell::new(true);
+    shell.search.field_mut().set_text("subject:invoice");
+    assert!(shell.keep_search_on_navigation());
+    let retained = shell.retained_search(SearchScope::for_navigation("archive")).unwrap();
+    let (local, route) = retained.scope.live_route();
+    let req = crate::mail_scope::Request { local: Some(local), query: crate::gsearch::parse(&retained.text), ..Default::default() };
+    let message = |id, folder: &str, subject| json!({"id":id,"mailboxIds":{folder:true},"subject":subject,"keywords":{}});
+    let (source, writes) = crate::unified::scope_tests::fixture("navigation-fixture", "fixture",
+        vec![json!({"id":"inbox","role":"inbox"}),json!({"id":"archive","role":"archive"})],
+        vec![message("archive-hit","archive","invoice"),message("archive-control","archive","budget"),
+            message("inbox-control","inbox","invoice")]);
+    let (page, _) = mail::fetch_view(&source.client, route, 50, &[], None, false, req).unwrap();
+    page.mail_scope.unwrap().prepare(&Default::default()).unwrap().write();
+    assert_eq!(*writes.lock().unwrap(), [("navigation-fixture".into(), "archive-hit".into())]);
+    assert_eq!(page.emails.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["archive-hit"]);
+}
+
+#[test]
+fn a_folder_only_tag_query_has_no_literal_text_condition() {
+    mail::install_mailboxes("fixture", "test-r3", vec![json!({"id": "trash-id", "role": "trash"})]);
+    let filter = SearchScope::Tag("blue".into()).filter("in:trash");
+    mail::install_mailboxes("fixture", "test-r3", vec![]);
+    assert_eq!(filter, json!({"operator": "AND", "conditions": [
+        mail::tag_filter("blue"), {"inMailbox": "trash-id"},
+    ]}));
+}
+
 /// The step for the field's `text` when `running` is the search the list shows.
 fn search_step(text: &str, running: Option<&str>) -> SearchStep {
     let t = text.trim();
@@ -505,7 +648,11 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenMode { Activate, LayoutPreview }
+enum OpenMode { Activate, LayoutPreview, RestoreChecks }
+
+impl OpenMode {
+    fn selection_starts_read_and_receipt(self) -> bool { self == Self::Activate }
+}
 
 impl Shell {
     pub(crate) fn oauth_storage_warning(&mut self, cx: &mut Cx<'_, Msg>, key: &str, warning: &str) {
@@ -552,6 +699,7 @@ impl Shell {
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
             tree_scroll: 0.0,
+            strip_scroll: 0.0,
             tree_bar: kit::scroll::Scroll::new(TREE_BAR_TIMER),
             tree_bar_at: None,
             list_bar_at: None,
@@ -614,6 +762,7 @@ impl Shell {
             reading: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
+            open_tag: None,
             tab: Tab::All,
             head_geo: Vec::new(),
             head_menu: None,
@@ -672,7 +821,17 @@ impl Shell {
         let metrics = Metrics { mark_w: self.m.mark_w + crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset), ..self.m };
         #[cfg(not(target_os = "macos"))]
         let metrics = self.m;
-        layout::frame(w, h, &metrics, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open))
+        self.layout_frame(w, h, &metrics)
+    }
+
+    fn layout_frame(&self, w: f32, h: f32, metrics: &Metrics) -> Frame {
+        let auto_fold = self.auto_sidebar().then_some(!self.compact_side_open);
+        let mut frame = layout::frame(w, h, metrics, &self.side, &self.list, auto_fold);
+        if self.view == RailItem::Calendar {
+            let anchor = layout::frame_search_anchor(metrics, &self.side, frame.content.x, auto_fold);
+            frame.search = layout::calendar_search_rect(w, metrics, anchor);
+        }
+        frame
     }
 
     fn assistant_other_min(&self) -> f32 {
@@ -815,6 +974,9 @@ impl Shell {
         let before = self.focus.focused();
         self.responsive = responsive;
         self.compact_side_open = false;
+        if self.folded() && !was_folded {
+            self.reveal_strip_selection(self.frame(cx).side);
+        }
         self.hover = None;
         self.pressed = None;
         self.side.release();
@@ -1295,6 +1457,7 @@ impl Shell {
         self.fm = Default::default();
         crate::ui::dialog::restart(kit::key("folder-ask"));
         mail::cancel_permanent_delete();
+        self.checks_return = None;
         self.mlist.replace(Vec::new());
         self.reader_closed();
         self.reader.clear_recipients();
@@ -1312,6 +1475,7 @@ impl Shell {
         self.reader.clear(0);
         self.reading = false;
         self.searching = None;
+        self.open_tag = None;
         self.writes_stale = Default::default();
         self.preload_for.clear();
         self.head_menu = None;
@@ -1744,10 +1908,12 @@ impl Shell {
         // An aggregate folder can disappear after a settings change.
         if self.open.as_ref().is_some_and(|id| self.tree.folder(id).is_none()
             && crate::unified::is_folder(id))
+            || self.open_tag.as_ref().is_some_and(|id| self.tree.tag(id).is_none())
         {
             if let Some(id) = inbox_id { self.open_folder(cx, &id); }
             else {
                 self.open = None;
+                self.open_tag = None;
                 mail::forget_list();
                 self.mlist.replace(Vec::new());
                 self.close_reader(cx);
@@ -1770,48 +1936,120 @@ impl Shell {
         }
     }
 
-    /// Opens a folder: selects it in the tree and loads its first page into the list state. A
-    /// search running is left (the folder's own list shows).
+    /// Opens a folder and moves a retained search into it.
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // another folder starts on All
         let changed = self.open.as_deref() != Some(id);
         if changed { self.tab = Tab::All; }
         // Settings > Message list > Clear search when switching folders: off keeps the search and
         // runs it again in the folder opened (the same folder, or an emptied search, still clears)
-        let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
-            && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
+        let mail_search_visible = self.view == RailItem::Mail;
+        let retained = changed.then(|| self.retained_search(SearchScope::for_navigation(id))).flatten();
         // opened from its Favourites row: that row keeps the selection, the tree is not unfolded
         let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
         if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
+        self.open_tag = None;
         if !from_favourite { self.reveal_selection(cx); }
-        if keep_search {
-            let text = self.searching.clone().unwrap_or_default();
-            let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
-            let hits = self.demo_search(&text, true);
-            return self.load_list(cx, filter, hits);
+        if self.folded() { self.reveal_strip_selection(self.frame(cx).side); }
+        if let Some(search) = retained {
+            self.timers.cancel(Timer::Search);
+            return self.load_search(cx, search);
         }
-        if self.searching.take().is_some() || !self.search.text().is_empty() {
-            self.search.field_mut().set_text("");
+        if self.searching.take().is_some() || mail_search_visible && !self.search.text().is_empty() {
+            if mail_search_visible { self.search.field_mut().set_text(""); }
             self.timers.cancel(Timer::Search);
         }
         let demo = self.demo_tabbed(DemoList::Folder(id.to_string()));
         self.load_list(cx, self.folder_list_filter(id), Some(demo));
     }
 
+    fn open_tag(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let retained = (self.open_tag.as_deref() != Some(id)).then(|| self.retained_search(SearchScope::Tag(id.to_owned()))).flatten();
+        let key = Key::Tag(id.to_string());
+        self.tree.outline.reveal(&key);
+        self.tree.outline.select(&key);
+        self.reveal_selection(cx);
+        self.open = None;
+        self.open_tag = Some(id.to_string());
+        self.tab = Tab::All;
+        self.timers.cancel(Timer::Search);
+        if let Some(search) = retained { return self.load_search(cx, search); }
+        self.searching = None;
+        self.search.field_mut().set_text("");
+        self.load_tag(cx, id);
+    }
+
+    fn load_tag(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let mut filter = mail::tag_filter(id);
+        if let Some(predicate) = self.tab.predicate() {
+            filter = json!({"operator": "AND", "conditions": [filter, crate::gsearch::mailbox_search_filter(predicate, None, mail::role_id)]});
+        }
+        self.load_list(cx, filter, self.demo_tag_list(id));
+    }
+
+    fn keep_search_on_navigation(&self) -> bool {
+        !self.navigation_search_text().is_empty()
+            && !settings::Settings::load().bool("clearSearchOnFolderChange", false)
+    }
+
+    /// The mail search a folder or tag click carries along: the field's text while Mail shows it,
+    /// otherwise the search Mail last ran (the field then holds another page's query).
+    fn navigation_search_text(&self) -> &str {
+        if self.view == RailItem::Mail { self.search.text().trim() }
+        else { self.search_text().map(str::trim).unwrap_or_default() }
+    }
+
+    fn retained_search(&self, scope: SearchScope) -> Option<ActiveSearch> {
+        self.keep_search_on_navigation().then(|| {
+            let text = self.navigation_search_text().to_owned();
+            let date_preset = self.search_preset_for(&text);
+            ActiveSearch { text, scope, date_preset }
+        })
+    }
+
+    fn demo_tag_list(&self, id: &str) -> Option<DemoList> {
+        let Session::Demo { account } = self.session else { return None };
+        Some(self.demo_tabbed(DemoList::Search { account, hits: demo::tag_hits(account, id, self.demo_now) }))
+    }
+
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
+        let mut request = crate::mail_scope::Request { title: self.list_title(), ..Default::default() };
+        if let Some(id) = self.open_tag.as_ref() {
+            if !crate::tags::defs_for(&self.rec_account()).iter().any(|tag| &tag.id == id) {
+                request.reason = Some(format!("Can't resolve tag “{id}”."));
+            }
+        }
+        if filter["unified"] == true && self.tab != list_head::Tab::All {
+            request.query = crate::gsearch::parse(filter["text"].as_str().unwrap_or_default());
+        }
+        if !self.demo && self.open.as_deref() == Some(mail::STARRED) {
+            request.local = Some(crate::mail_scope::LocalView::Starred);
+            if let Some(predicate) = self.tab.predicate() { request.query = crate::gsearch::parse(predicate); }
+        }
+        self.load_view(cx, filter, demo_list, request);
+    }
+
+    fn load_view(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>, request: crate::mail_scope::Request) {
         self.ai_note_list_policy();
+        self.fm.mark_read_after_search = None;
         self.store_left_list();
-        let load = mail::start_list(filter);
-        crate::search_ui::highlight_query(self.searching.as_deref().unwrap_or_default());
+        if matches!(self.fm.ask, Some(folder_menu::Ask::MarkRead { .. })) {
+            self.fm.ask = None;
+            self.fm.pending_read = None;
+        }
+        let load = mail::start_view(filter, request);
+        crate::search_ui::highlight_query(self.search_text().unwrap_or_default());
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
+        self.checks_return = None;
         self.mlist.replace(Vec::new());
         if self.reader.guard.current().is_none() { self.ai_context_changed(cx); }
         self.close_reader(cx);
         self.reading = false;
+        let demo_list = if mail::list_scope_reason().is_some() { None } else { demo_list };
         self.land_first_page(cx, load, demo_list);
         cx.request_redraw_all();
     }
@@ -1819,10 +2057,16 @@ impl Shell {
     /// A new list's first page is in the list state: the rows from the top.
     fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_note_list_policy();
+        if let Some(scope) = mail::list_scope().filter(|scope| !scope.failures.is_empty()) {
+            self.status = format!("Partial results. Refresh before marking all as read. {}", crate::unified::source_errors(&scope.failures)).as_warning();
+        }
         self.mlist.replace(mail::list_rows());
         self.want_search_snippets();
         self.sched_list_read();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
+        if self.fm.mark_read_after_search.take() == Some(mail::list_generation()) && !self.search_pending() {
+            self.mark_all_read(cx);
+        }
         cx.request_redraw_all();
     }
 
@@ -1842,14 +2086,15 @@ impl Shell {
 
     /// The view came near the end of the loaded rows: the next page.
     fn more_if_near_end(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.mlist.near_end() || !mail::has_more() || mail::list_loading() { return; }
+        let tag_page_emptied = self.demo && self.open_tag.is_some() && self.mlist.rows.is_empty();
+        if !(self.mlist.near_end() || tag_page_emptied) || !mail::has_more() || mail::list_loading() { return; }
         let Some(m) = mail::start_more() else { return };
         match (&self.session, &self.demo_list) {
             (Session::Demo { account }, Some(src)) => {
                 let n = mail::page_size();
                 let page = match src {
                     DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now, mail::list_collapsed()),
-                    DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
+                    DemoList::Search { account, hits } => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
                 };
                 self.more_landed(cx, &m, Ok((page, Default::default())));
             }
@@ -1917,7 +2162,7 @@ impl Shell {
         let c = client.clone();
         let Some(job) = mail::start_reload() else { return false };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
+            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
@@ -1938,7 +2183,7 @@ impl Shell {
         self.reload_folders_from(true);
         let Some(job) = mail::start_reload() else { return self.writes_stale.landed(true) };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
+            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.writes_stale.landed(res.is_ok());
@@ -2030,30 +2275,116 @@ impl Shell {
     /// or the folder's own list comes back when the text was emptied.
     pub(super) fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
         self.timers.cancel(Timer::Search);
-        match search_step(self.search.text(), self.searching.as_deref()) {
+        if self.view != RailItem::Mail { return; }
+        match search_step(self.search.text(), self.search_text()) {
             SearchStep::Nothing => {}
             SearchStep::Restore => {
                 self.searching = None;
                 if let Some(id) = self.open.clone() { self.open_folder(cx, &id); }
+                else if let Some(id) = self.open_tag.clone() { self.load_tag(cx, &id); }
             }
             SearchStep::Run(text) => {
                 // the history is the profile's: not written by the demo
                 if record && !self.demo { crate::search_ui::searched(&self.rec_account(), &text); }
-                self.searching = Some(text.clone());
-                let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
-                let hits = self.demo_search(&text, settings::str_pref("searchDefaultScope", "all") == "folder");
-                self.load_list(cx, filter, hits);
+                let scope = self.searching.as_ref().map_or_else(|| self.initial_search_scope(), |s| s.scope.clone());
+                let date_preset = self.search_preset_for(&text);
+                self.load_search(cx, ActiveSearch { text, scope, date_preset });
             }
         }
     }
 
-    fn demo_search(&self, text: &str, folder_only: bool) -> Option<DemoList> {
-        let Session::Demo { account } = self.session else { return None };
-        let folder = self.open.as_deref().filter(|f| folder_only && !matches!(*f, "__scheduled" | mail::STARRED));
-        if let Some(unified) = folder.filter(|id| crate::unified::is_folder(id)) {
-            return Some(self.demo_tabbed(DemoList::Search(demo::unified_hits(account, unified, self.demo_now, Some(text)))));
+    fn search_text(&self) -> Option<&str> {
+        self.searching.as_ref().map(|search| search.text.as_str())
+    }
+
+    fn search_pending(&self) -> bool { search_step(self.search.text(), self.search_text()) != SearchStep::Nothing }
+
+    fn search_preset_for(&self, text: &str) -> Option<u8> {
+        let search = self.searching.as_ref()?;
+        search.date_preset.filter(|_| crate::gsearch::parse(&search.text).mail.after == crate::gsearch::parse(text).mail.after)
+    }
+
+    fn initial_search_scope(&self) -> SearchScope {
+        if let Some(id) = &self.open_tag { return SearchScope::Tag(id.clone()); }
+        match self.open.as_deref() {
+            Some(id) if crate::unified::is_folder(id) || crate::shared_mail::is_shared(id)
+                || (id != "__scheduled" && settings::str_pref("searchDefaultScope", "all") == "folder") =>
+                SearchScope::Folder(id.to_string()),
+            _ => SearchScope::Account,
         }
-        Some(self.demo_tabbed(DemoList::Search(demo::search(account, text, self.demo_now, folder))))
+    }
+
+    fn load_search(&mut self, cx: &mut Cx<'_, Msg>, search: ActiveSearch) {
+        let parsed = crate::gsearch::parse(&search.text);
+        let title = self.describe_search_scope(&search.scope, &parsed);
+        let profiles: Vec<_> = self.accounts.iter().map(|row| row.login.clone()).collect();
+        let mut request = crate::mail_scope::Request::search(parsed, title, &profiles);
+        let unified = matches!(&search.scope, SearchScope::Folder(id) if crate::unified::is_folder(id));
+        let login = self.rec_account();
+        let tag_conditions = if unified { Vec::new() } else {
+            if !request.includes(&login) { request.reason.get_or_insert_with(|| "The requested account is outside this view.".into()); }
+            if let SearchScope::Tag(id) = &search.scope {
+                if !crate::tags::defs_for(&login).iter().any(|tag| &tag.id == id) {
+                    request.reason.get_or_insert_with(|| format!("Can't resolve tag “{id}”."));
+                }
+            }
+            match request.tag_conditions(&login) {
+                Ok(conditions) => conditions,
+                Err(reason) => { request.reason.get_or_insert(reason); Vec::new() }
+            }
+        };
+        let filter = if self.demo || unified {
+            search.scope.resolved_filter(&request.query, tag_conditions)
+        } else {
+            let (view, route) = search.scope.live_route();
+            request.local = Some(view);
+            route
+        };
+        if self.demo && crate::gsearch::empty_mail_scope(filter.get("filter").unwrap_or(&filter)) {
+            request.reason.get_or_insert_with(|| format!("The requested mailbox is unavailable in this account."));
+        }
+        if self.demo && request.account.is_some() && !request.includes(&login) && !(unified && crate::unified::cross_account()) {
+            request.reason.get_or_insert_with(|| "The requested account is outside this view.".into());
+        }
+        self.searching = Some(search);
+        let hits = if request.reason.is_none() { self.searching.as_ref().and_then(|search| self.demo_search_request(search, &request)) } else { None };
+        self.load_view(cx, filter, hits, request);
+    }
+
+    fn demo_search(&self, search: &ActiveSearch) -> Option<DemoList> {
+        self.demo_search_request(search, &mail::list_request())
+    }
+
+    fn demo_search_request(&self, search: &ActiveSearch, request: &crate::mail_scope::Request) -> Option<DemoList> {
+        let Session::Demo { mut account } = self.session else { return None };
+        let text = &search.text;
+        if let Some(login) = &request.account {
+            let target = self.accounts.iter().find(|row| &row.login.key == login).and_then(|row| row.demo_index);
+            let combined = matches!(&search.scope, SearchScope::Folder(id) if crate::unified::is_folder(id))
+                && crate::unified::cross_account();
+            let Some(target) = target.filter(|target| *target == account || combined) else {
+                return Some(DemoList::Search { account, hits: vec![] });
+            };
+            account = target;
+        }
+        let login = self.demo_login(account);
+        let run = |folder| demo::search(account, &login, text, self.demo_now, folder);
+        if let SearchScope::Folder(id) = &search.scope {
+            if crate::unified::is_folder(id) {
+                return Some(DemoList::Search { account, hits: demo::unified_hits(account, &login, id, self.demo_now, Some(text)) });
+            }
+            if id == mail::STARRED {
+                return Some(DemoList::Search { account, hits: run(None).into_iter()
+                    .filter(|(folder, k)| demo::message(account, folder, *k, self.demo_now)["keywords"]["$flagged"] == true)
+                    .collect() });
+            }
+            return Some(DemoList::Search { account, hits: run(Some(id)) });
+        }
+        let mut hits = run(None);
+        if let SearchScope::Tag(id) = &search.scope {
+            hits.retain(|(folder, k)| crate::tags::has(&demo::message(account, folder, *k, self.demo_now), id));
+        }
+        Some(DemoList::Search { account, hits })
     }
 
     /// Escape in the search field: the text goes, and with it the results.
@@ -2122,27 +2453,49 @@ impl Shell {
     }
 
     fn selection_changed_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        if !self.mlist.checks() && (mode != OpenMode::RestoreChecks || self.list_only()) {
+            self.checks_return = None;
+        }
         if self.list_only() { return; }
-        // check mode (an avatar, x, Space): one checked row does not open; the reader keeps the
-        // message it shows (Bulwark), several show their summary as before
+        // One check leaves the reader on the previously viewed message and the bulk target
+        // on the checked row. Returning from the summary restores the same combination.
         if self.mlist.checking() && self.mlist.selected_count() == 1 {
-            if matches!(self.reader.shown, rp::Shown::Many(_)) { self.close_reader_for(cx, mode); }
+            if matches!(self.reader.shown, rp::Shown::Many(_)) {
+                if let Some(id) = self.retained_check_reader().map(str::to_owned) {
+                    self.open_selected_message(cx, &id, OpenMode::RestoreChecks);
+                } else { self.close_reader_for(cx, mode); }
+            }
             return;
         }
         // several checked: the summary takes the reader; the message it showed is remembered
         if self.mlist.checks() {
-            if let Some(id) = self.reader.guard.current() { self.checks_return = Some(id.to_string()); }
-        } else if self.mlist.selected_count() == 1 {
-            self.checks_return = None;
+            if let Some(id) = self.reader.guard.current() {
+                if self.reader.is_ready() || self.retained_check_reader() != Some(id) {
+                    self.checks_return = Some(CheckedReader {
+                        generation: mail::list_generation(),
+                        id: id.to_owned(),
+                        conversation: self.reader.conv.as_ref().map(super::thread_view::Conv::save_view),
+                        scroll: self.reader.check_scroll_offset(),
+                    });
+                }
+            }
         }
         match self.mlist.single().map(|m| m.id.clone()) {
-            Some(id) if self.reader.guard.is_open(&id) => self.refresh_retained_header(),
-            Some(id) => {
-                let activate = mode == OpenMode::Activate;
-                self.open_message_in(cx, &id, activate, activate, mode);
+            Some(id) if self.reader.guard.is_open(&id) => {
+                if self.reader.is_ready() { self.checks_return = None; }
+                self.refresh_retained_header();
             }
-            None => self.close_reader_for(cx, mode),
+            Some(id) => self.open_selected_message(cx, &id, mode),
+            None => {
+                if !self.mlist.checks() { self.checks_return = None; }
+                self.close_reader_for(cx, mode);
+            }
         }
+    }
+
+    fn open_selected_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str, mode: OpenMode) {
+        let automatic = mode.selection_starts_read_and_receipt();
+        self.open_message_in(cx, id, automatic, automatic, mode);
     }
 
     /// Opens message `id` in the reader: the list's copy for the header at once, the full
@@ -2157,7 +2510,7 @@ impl Shell {
 
     fn reader_context_changed(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode, next_row: Option<&str>) {
         match mode {
-            OpenMode::Activate => self.ai_context_changed(cx),
+            OpenMode::Activate | OpenMode::RestoreChecks => self.ai_context_changed(cx),
             OpenMode::LayoutPreview => self.ai_preview_changed(next_row),
         }
     }
@@ -2457,8 +2810,12 @@ impl Shell {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
             self.refresh_other_counts();
         }
-        // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
-        if r.list || (types.contains("UnifiedRefresh") && mail::showing_aggregate_mail()) { self.sync_list(); }
+        // A mailbox change may alter a search binding without changing the Email state.
+        if types.contains("Mailbox") && (mail::list_request().local.is_some() || mail::showing_unified()) && !mail::list_loading() {
+            self.reload_list();
+        } else if r.list || (types.contains("UnifiedRefresh") && mail::showing_aggregate_mail()) {
+            self.sync_list();
+        }
         cx.request_redraw_all();
     }
 
@@ -2596,6 +2953,7 @@ impl Shell {
             self.side.toggle_collapse(Side::A);
             self.timers.arm(Timer::SaveLayout, cx.now());
         }
+        if self.folded() { self.reveal_strip_selection(self.frame(cx).side); }
         self.hover = None;
         cx.request_redraw_all();
     }
@@ -2661,8 +3019,7 @@ impl Shell {
                 if self.own_side_drawn() { return None; }
                 if s.compose.contains(x, y) { return Some(Target::Compose); }
                 if s.unfold.contains(x, y) { return Some(Target::Fold); }
-                return (0..self.tree.strip().len()).map(|i| (i, self.strip_rect(s.items, i)))
-                    .find(|(_, r)| r.contains(x, y) && r.bottom() <= s.items.bottom()).map(|(i, _)| Target::Strip(i));
+                return self.strip_at(s.items, x, y).map(Target::Strip);
             }
             let s = self.side_parts(f.side);
             if s.head.contains(x, y) { return Some(Target::Head); }
@@ -3027,15 +3384,23 @@ impl Shell {
     /// (`mail_page_left`); coming back to it, mail that arrived while it was hidden brings
     /// the list back to its top (`mail_page_returned`). True when it scrolled.
     fn switch_view(&mut self, view: RailItem) -> bool {
-        if view == RailItem::Mail && self.view != RailItem::Mail {
-            let scrolled = self.mail_page_returned();
-            self.view = view;
-            scrolled
-        } else {
-            self.mail_page_left();
-            self.view = view;
-            false
-        }
+        if self.view == view { return false; }
+        self.mail_page_left();
+        self.timers.cancel(Timer::Search);
+        self.search_input.cancel();
+        self.sx.geo = None;
+        self.sx.closed = true;
+        self.sx.active = -1;
+        let query = match view {
+            RailItem::Mail => self.searching.as_ref().map(|search| search.text.as_str()),
+            RailItem::Calendar => self.cal.page.as_ref().map(|page| page.query.as_str()),
+            RailItem::Contacts => self.contacts.page.as_ref().map(|page| page.search.text()),
+            RailItem::Files => self.files.page.as_ref().map(|page| page.query.as_str()),
+            _ => None,
+        };
+        self.search.field_mut().set_text(query.unwrap_or_default());
+        self.view = view;
+        view == RailItem::Mail && self.mail_page_returned()
     }
 
     /// Leaving the mail page for another: the ids of the rows its list had loaded, so the
@@ -3104,7 +3469,7 @@ impl Shell {
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
             Target::Fold => self.toggle_fold(cx),
             Target::Strip(i) => {
-                if let Some(Key::Folder(id)) = self.tree.strip().get(i).cloned() { self.open_folder(cx, &id); }
+                if let Some(key) = self.tree.strip().get(i).cloned() { self.open_tree_item(cx, key); }
             }
             Target::Tool(t) => self.tool(cx, t),
             Target::Part(p) => self.reader_part(cx, p),
@@ -3116,7 +3481,11 @@ impl Shell {
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => {
-                if let Some(text) = self.searching.as_deref() {
+                if self.search_pending() {
+                    self.run_search(cx, false);
+                    return;
+                }
+                if let Some(text) = self.search_text() {
                     if mail::showing_unified() { return; }
                     let parsed = crate::gsearch::parse(text);
                     let query = if parsed.include_trash_and_junk || parsed.mailbox_role.is_some() {
@@ -3147,7 +3516,7 @@ impl Shell {
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.open_folder(cx, &id); }
-            Key::Tag(_) => { self.tree.outline.select(&row.id); }
+            Key::Tag(id) => self.open_tag(cx, id),
         }
         self.finish_tree_press(cx);
     }
@@ -3157,6 +3526,14 @@ impl Shell {
         self.focus.focus(Fid::Tree);
         self.focus.pointer_used();
         cx.request_redraw_all();
+    }
+
+    fn open_tree_item(&mut self, cx: &mut Cx<'_, Msg>, key: Key) {
+        match key {
+            Key::Folder(id) | Key::Favourite(id) => self.open_folder(cx, &id),
+            Key::Tag(id) => self.open_tag(cx, &id),
+            _ => {}
+        }
     }
 
     fn open_menu(&mut self, anchor: Rect, window_h: f32, high_contrast: bool) {
@@ -3196,10 +3573,13 @@ impl Shell {
         let a = match a {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
+            Pick::SearchChip(term) => return self.remove_search_term(cx, term),
+            Pick::ClearSearchFilters => return self.chip_removed(cx, list_head::HeadPart::ClearAll),
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
             Pick::File(t) => return self.files_tool(cx, t),
+            Pick::FilePreview(seq, action) => return self.files_preview_menu_chose(cx, seq, action),
             Pick::FileMove { login, keys, to } => return self.files_picker_move(cx, &login, &keys, &to),
             Pick::RuleFolder { key, editor, folder } => {
                 if let Some(folder) = folder { self.settings_rule_folder(cx, &key, &editor, &folder); }
@@ -3227,6 +3607,7 @@ impl Shell {
                 return;
             }
             Pick::SettingsTag { login, tag, choice } => return self.settings_tag_pick(cx, &login, &tag, choice),
+            Pick::SearchDate(date) => return self.pick_search_date(cx, date),
             Pick::Admin(i) => return self.admin_range(cx, i),
         };
         match a {
@@ -3345,7 +3726,13 @@ impl Shell {
                 && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::Compose => {
                 self.compose_new(cx, "", "", "", "", "");
             }
-            KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),
+            KeyName::Enter if focused == Some(Fid::Search) => {
+                if self.cal_on() && !self.cal_modal() && !k.repeat { self.cal_submit_search(cx); }
+                else if self.view == RailItem::Mail { self.run_search(cx, true); }
+            }
+            KeyName::Escape if focused == Some(Fid::Search) && self.view != RailItem::Mail => {
+                if (!self.cal_on() || !k.repeat) && self.escape_page_search() { self.title_search_edited(cx); }
+            }
             // Escape in the search field clears it (the folder's list comes back), then leaves it
             KeyName::Escape if focused == Some(Fid::Search) => {
                 if self.search.text().is_empty() && self.searching.is_none() {
@@ -3399,6 +3786,9 @@ impl Shell {
                 _ => {}
             },
         }
+        if self.cal_on() && focused != Some(Fid::Search) && self.focus.is_focused(Fid::Search) {
+            self.focus_title_search();
+        }
         cx.request_redraw_all();
     }
 
@@ -3419,9 +3809,9 @@ impl Shell {
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
-                    Some(Key::Folder(id) | Key::Favourite(id)) => self.open_folder(cx, &id),
                     Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
-                    _ => {}
+                    Some(key) => self.open_tree_item(cx, key),
+                    None => {}
                 }
                 return;
             }
@@ -3432,15 +3822,14 @@ impl Shell {
             self.reveal_selection(cx);
             // moving the selection opens the folder, as Bulwark's sidebar does on a click
             if self.tree.outline.selected() != before.as_ref() {
-                let id = match self.tree.outline.selected() { Some(Key::Folder(id) | Key::Favourite(id)) => Some(id.clone()), _ => None };
-                if let Some(id) = id { self.open_folder(cx, &id); }
+                if let Some(key) = self.tree.outline.selected().cloned() { self.open_tree_item(cx, key); }
             }
         }
     }
 
     fn strip_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName) {
         let strip = self.tree.strip();
-        let at = self.tree.outline.selected().and_then(|s| strip.iter().position(|k| k == s));
+        let at = strip.iter().position(|key| self.tree.strip_selected(key));
         let to = match (name, at) {
             (KeyName::Down, Some(i)) => (i + 1).min(strip.len().saturating_sub(1)),
             (KeyName::Up, Some(i)) => i.saturating_sub(1),
@@ -3448,7 +3837,7 @@ impl Shell {
             (KeyName::End, _) => strip.len().saturating_sub(1),
             _ => return,
         };
-        if let Some(Key::Folder(id)) = strip.get(to).cloned() { self.open_folder(cx, &id); }
+        if let Some(key) = strip.get(to).cloned() { self.open_tree_item(cx, key); }
     }
 
     /// Keys in the message list: the cursor moves (with Shift the selection runs), Ctrl+A
@@ -3521,8 +3910,7 @@ impl Shell {
     /// `x` / Space in the list: the cursor's row checked or unchecked (check mode).
     fn toggle_check(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.mlist.toggle_check() {
-            if !self.mlist.checks() { self.restore_open_row(); }
-            self.selection_changed(cx);
+            self.check_selection_changed(cx);
         }
     }
 
@@ -3542,17 +3930,30 @@ impl Shell {
     pub(super) fn leave_checks(&mut self, cx: &mut Cx<'_, Msg>) {
         self.mlist.sel.clear();
         self.mlist.end_checks();
-        self.restore_open_row();
-        self.selection_changed(cx);
+        self.check_selection_changed(cx);
     }
 
-    /// Nothing checked any more: the row of the message the reader still shows is selected (not
-    /// opened again, not scrolled to).
-    fn restore_open_row(&mut self) {
-        let back = self.checks_return.take();
-        if !self.mlist.sel.is_empty() { return; }
-        let Some(r) = self.command_reader_id().or(back.as_deref().filter(|_| self.reader_shown())).and_then(|id| self.mlist.index_of(id)) else { return };
-        self.mlist.sel.select_only(r);
+    fn retained_check_reader(&self) -> Option<&str> {
+        let saved = self.checks_return.as_ref()?;
+        (saved.generation == mail::list_generation() && self.mlist.index_of(&saved.id).is_some()).then_some(&saved.id)
+    }
+
+    /// When the last check goes away, return selection to the reader's row without scrolling it.
+    fn check_selection_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.mlist.sel.is_empty() && self.reader_shown() {
+            let index = self.command_reader_id().or_else(|| self.retained_check_reader())
+                .and_then(|id| self.mlist.index_of(id));
+            if let Some(r) = index { self.mlist.sel.select_only(r); }
+        }
+        self.selection_changed_for(cx, OpenMode::RestoreChecks);
+    }
+
+    /// A checked avatar released on its tick removes the check and leaves the reader in sync.
+    fn finish_list_tick(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
+        if !self.mlist.release_tick(self.list_body(&self.frame(cx)), x, y) { return false; }
+        self.check_selection_changed(cx);
+        cx.request_redraw_all();
+        true
     }
 
     /// A page (a native child) took the keyboard (`into`), or gave it back: a click into a page
@@ -3738,21 +4139,88 @@ impl Shell {
     /// and the rail get none.
     fn composer_modal(&self) -> bool { self.composer.as_ref().is_some_and(super::composer::modal_open) }
 
+    fn focus_title_search(&mut self) {
+        if self.cal_modal() {
+            self.focus.focus(Fid::Calendar);
+            return;
+        }
+        self.dismiss_calendar_search_popups();
+        self.focus.focus(Fid::Search);
+    }
+
+    fn dismiss_calendar_search_popup(&mut self) -> bool {
+        self.cal_on() && self.cal.page.as_mut().is_some_and(|page| page.dismiss_search_popup())
+    }
+
+    fn dismiss_calendar_search_popups(&mut self) -> bool {
+        let mut dismissed = false;
+        while self.dismiss_calendar_search_popup() { dismissed = true; }
+        dismissed
+    }
+
+    fn escape_page_search(&mut self) -> bool {
+        if self.cal_modal() || self.dismiss_calendar_search_popup() || self.search.text().is_empty() { return false; }
+        self.search.clear();
+        true
+    }
+
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let Some(r) = self.frame(cx).search else { return false };
+        let search_rect = self.frame(cx).search;
         let focused = self.focus.is_focused(Fid::Search);
+        if self.cal_on() {
+            let pressing_search = matches!(event, Event::Press { x, y, .. } if search_rect.is_some_and(|r| r.contains(*x, *y)));
+            if self.cal_modal() {
+                if focused {
+                    self.search_input.cancel();
+                    self.focus.focus(Fid::Calendar);
+                    cx.request_redraw_all();
+                }
+                return pressing_search;
+            }
+            let Some(_) = search_rect else { return false };
+            // Own edit menu first. Escape dismisses only the topmost Calendar surface.
+            if let Event::Key(k) = event {
+                if focused && !self.search_input.menu_open() && k.name == Some(KeyName::Escape) {
+                    if k.repeat { return true; }
+                    if self.dismiss_calendar_search_popup() { cx.request_redraw_all(); return true; }
+                }
+            }
+            // When a page popup would consume '/', resolve it before transferring focus.
+            if !focused && matches!(event, Event::Key(k) if k.name == Some(KeyName::Char('/')) && !k.repeat && k.mods == Mods::default())
+                && self.cal.page.as_ref().is_some_and(|p| p.search_popup_open())
+                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &KeyName::Char('/'), Mods::default()) == crate::shortcuts::Action::FocusSearch
+            {
+                self.focus_title_search();
+                self.focus.key_used();
+                cx.request_redraw_all();
+                return true;
+            }
+            let editing_search = focused && match event {
+                Event::Key(k) => k.name != Some(KeyName::Escape),
+                Event::Text(_) | Event::Preedit(_) => true,
+                _ => false,
+            };
+            if (pressing_search || editing_search) && self.dismiss_calendar_search_popups() {
+                cx.request_redraw_all();
+            }
+        }
+        let Some(r) = search_rect else { return false };
         let outcome = self.search.on_event_pass(cx, &mut self.search_input, r, focused, event);
         match outcome {
             FieldOutcome::Focus => {
                 self.sx.closed = false;
-                self.focus.focus(Fid::Search);
+                self.focus_title_search();
                 self.focus.pointer_used();
                 self.menu = None;
                 cx.request_redraw_all();
             }
-            FieldOutcome::Edited if self.cal_on() => self.cal_search(),
             FieldOutcome::Edited if self.title_search_edited(cx) => {}
-            FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
+            FieldOutcome::Edited => {
+                self.sx.closed = false;
+                self.sx.active = -1;
+                self.timers.arm(Timer::Search, cx.now());
+                cx.request_redraw_all();
+            }
             _ => {}
         }
         outcome.taken()
@@ -4034,6 +4502,17 @@ impl Shell {
                 format!("dark {}", self.rx.theme_hold.as_ref().map_or(self.dark(), |(c, _)| c.pal.dark))
             }
             "theme" => "usage: theme light|dark|system|warm|cool".into(),
+            "row-action-clock" if self.demo && self.background => {
+                if rest == "start" {
+                    self.rx.row_action_clock = Some(cx.now());
+                    self.mlist.clear_action_paint();
+                    cx.request_redraw_all();
+                    "ok".into()
+                } else if let Some((now, ms)) = self.rx.row_action_clock.zip(rest.parse::<u64>().ok()) {
+                    self.rx.row_action_clock = now.checked_add(Duration::from_millis(ms));
+                    if self.rx.row_action_clock.is_some() { "ok".into() } else { "error clock overflow".into() }
+                } else { "usage: row-action-clock start|MS_TO_ADVANCE".into() }
+            }
             "hover" | "click" | "rclick" | "down" | "up" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
@@ -4087,7 +4566,7 @@ impl Shell {
             // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
             "undo" => self.undo_command(cx, rest),
             // the sidebar: its rows and rects, the confirm dialog's answer, the drag's state
-            "tree" | "list-rows" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
+            "tree" | "list-rows" | "list-controls" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
             // palette, sheet, centre: open (or close) the overlays, for the shots
             "palette" => { self.palette_toggle(cx); "ok".into() }
             "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }
@@ -4203,7 +4682,10 @@ impl Shell {
                 "ok".into()
             }
             "search" => {
+                if self.cal_modal() { return Some("error close the Calendar dialog before searching".into()); }
+                self.dismiss_calendar_search_popups();
                 self.search.field_mut().set_text(rest);
+                if self.title_search_edited(cx) { return Some("ok".into()); }
                 self.run_search(cx, false);
                 format!("ok {} found", mail::list_counts().0)
             }
@@ -4291,7 +4773,7 @@ impl Shell {
         });
         // the list and the reader (U4b): a second object, the macro's recursion has a limit
         let more = json!({
-            "searching": self.searching,
+            "searching": self.search_text(),
             "list_rows": self.mlist.rows.len(),
             "list_scroll": self.mlist.scroll(),
             "list_visible": self.mlist.visible_rows().first().zip(self.mlist.visible_rows().last()).map(|(a, b)| [*a, *b]),
@@ -4471,8 +4953,8 @@ impl Shell {
             Fid::Fold => Some(self.side_parts(f.side).fold),
             Fid::Tree if self.folded() => {
                 let s = layout::strip_parts(f.side, &self.m);
-                let i = self.tree.outline.selected().and_then(|k| self.tree.strip().iter().position(|x| x == k))?;
-                Some(self.strip_rect(s.items, i))
+                let i = self.tree.strip().iter().position(|key| self.tree.strip_selected(key))?;
+                rp::clip_to_view(self.strip_rect(s.items, i)?, s.items)
             }
             Fid::Tree => {
                 let area = self.side_parts(f.side).tree;
@@ -4573,8 +5055,45 @@ impl Shell {
     }
 
     /// Where the folded strip's button `i` is (its group breaks counted).
-    fn strip_rect(&self, items: Rect, i: usize) -> Rect {
-        layout::strip_item(items, &self.m, i, self.tree.strip_breaks(i))
+    fn strip_rect(&self, items: Rect, i: usize) -> Option<Rect> {
+        let entries = self.tree.strip_entries();
+        let (breaks, _) = entries.get(i)?;
+        Some(self.scrolled_strip_rect(items, i, *breaks, self.strip_scroll.min(self.strip_limit(items, &entries))))
+    }
+
+    fn scrolled_strip_rect(&self, items: Rect, i: usize, breaks: usize, scroll: f32) -> Rect {
+        let mut rect = layout::strip_item(items, &self.m, i, breaks);
+        rect.y -= scroll;
+        rect
+    }
+
+    fn strip_scroll_limit(&self, items: Rect) -> f32 {
+        self.strip_limit(items, &self.tree.strip_entries())
+    }
+
+    fn strip_limit(&self, items: Rect, entries: &[(usize, Key)]) -> f32 {
+        let Some((breaks, _)) = entries.last() else { return 0.0 };
+        (layout::strip_item(items, &self.m, entries.len() - 1, *breaks).bottom() - items.bottom()).max(0.0)
+    }
+
+    fn strip_at(&self, items: Rect, x: f32, y: f32) -> Option<usize> {
+        if !items.contains(x, y) { return None; }
+        let entries = self.tree.strip_entries();
+        let scroll = self.strip_scroll.min(self.strip_limit(items, &entries));
+        entries.iter().enumerate().position(|(i, (breaks, _))| self.scrolled_strip_rect(items, i, *breaks, scroll).contains(x, y))
+    }
+
+    fn scroll_strip(&mut self, dy: f32, items: Rect) {
+        let max = self.strip_scroll_limit(items);
+        self.strip_scroll = (self.strip_scroll.min(max) - dy).clamp(0.0, max);
+    }
+
+    fn reveal_strip_selection(&mut self, side: Rect) {
+        let items = layout::strip_parts(side, &self.m).items;
+        let Some(i) = self.tree.strip().iter().position(|key| self.tree.strip_selected(key)) else { return };
+        let Some(rect) = self.strip_rect(items, i) else { return };
+        let dy = if rect.y < items.y { items.y - rect.y } else { (items.bottom() - rect.bottom()).min(0.0) };
+        self.scroll_strip(dy, items);
     }
 
     fn avatar(&self, p: &mut Painter, r: Rect, name: &str) {
@@ -4728,7 +5247,8 @@ impl Shell {
                 Key::Folder(fid) | Key::Favourite(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
                     // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
-                    p.icon(folder_icon(&folder.icon), m.icon, icon_cx, b.cy(), if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, fid, &folder.icon, m.icon, icon_cx, b.cy(),
+                        if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
                     let unread = self.tree.unread(&row.id);
                     let count = if !row.expanded && row.has_children && unread > folder.unread as i64 { unread.to_string() } else { folder.count.clone() };
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Semibold, m.text_small, &count) + 8.0 };
@@ -4783,16 +5303,18 @@ impl Shell {
         let m = self.m;
         let s = layout::strip_parts(f.side, &m);
         self.draw_compose(p, s.compose, true);
-        let strip = self.tree.strip();
+        let strip = self.tree.strip_entries();
+        let scroll = self.strip_scroll.min(self.strip_limit(s.items, &strip));
         let clip = p.clip(s.items);
-        for (i, k) in strip.iter().enumerate() {
-            let r = self.strip_rect(s.items, i);
+        for (i, (breaks, k)) in strip.iter().enumerate() {
+            let r = self.scrolled_strip_rect(s.items, i, *breaks, scroll);
             if r.y > s.items.bottom() { break; }
-            if i > 0 && self.tree.strip_breaks(i) > self.tree.strip_breaks(i - 1) {
+            if r.bottom() <= s.items.y { continue; }
+            if i > 0 && *breaks > strip[i - 1].0 {
                 // the group break: a 28 px line, 7 above the button (the kit's .hr, margin 6)
                 p.fill(Rect::new(s.items.cx() - 14.0, r.y - 7.0, 28.0, 1.0), pal.line);
             }
-            let selected = self.tree.outline.selected() == Some(k);
+            let selected = self.tree.strip_selected(k);
             self.button_fill(p, r, Target::Strip(i), selected);
             if self.tree.ctx() == Some(k) { ctxtarget::mark(p, &self.col.pal, r, 6.0); }
             // carried mail over it: the drop target lights up, as in the tree
@@ -4808,7 +5330,7 @@ impl Shell {
                 }
                 Key::Folder(id) => {
                     let folder = self.tree.folder(id).cloned().unwrap_or_default();
-                    p.icon(folder_icon(&folder.icon), m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, id, &folder.icon, m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
                     let inbox = mail::mailbox_role(id) == "inbox";
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
@@ -4839,12 +5361,13 @@ impl Shell {
         p.restore(clip);
     }
 
-    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator) {
+    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator, now: Instant) {
         let pal = self.col.pal;
         let m = self.m;
         // click areas of the mail view are drawn again by it, or gone
         self.empty_btn = None;
         self.retry_btns.clear();
+        if !self.list_shown() || self.conn_pane() { self.mlist.clear_action_paint(); }
         p.fill(f.content, pal.page);
         let centre = |p: &mut Painter, r: Rect, lines: &[(&str, Face, Rgb)]| {
             let mut y = r.cy() - (lines.len() as f32 - 1.0) * 11.0;
@@ -4888,7 +5411,7 @@ impl Shell {
         };
         senders.access.update();
         if self.list_shown() && meets(damage, f.list) {
-            crate::avatars::paint(crate::avatars::Surface::List, || self.draw_list_pane(p, f, &senders));
+            crate::avatars::paint(crate::avatars::Surface::List, || self.draw_list_pane(p, f, &senders, now, anim.animates()));
         }
         if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
             crate::avatars::clear_surface(crate::avatars::Surface::Reader);
@@ -4935,7 +5458,7 @@ impl Shell {
     }
 
     /// The list pane: its head (the folder's name or the search, the counts), the rows.
-    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame, senders: &super::senders::Look) {
+    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame, senders: &super::senders::Look, now: Instant, animate_actions: bool) {
         let pal = self.col.pal;
         let m = self.m;
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
@@ -4954,14 +5477,20 @@ impl Shell {
         let button_focus = self.focus.is_focused(Fid::RowActions).then(|| self.mlist.sel.cursor()).flatten();
         let (px, py) = self.content_pointer();
         self.mlist.set_avatar(m.list_avatar);
-        let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
+        let avatar_hot = hover.filter(|&r| self.mlist.on_tick(body, r, px, py));
         let blocked_buttons = hover.map(|i| self.row_blocked_buttons(i)).unwrap_or_default();
-        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
+        let look = mlist::Look {
+            hover, pressed: self.pressed == self.hover && hover.is_some(),
+            ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List),
+            checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons,
+            live_action_clock: self.rx.row_action_clock.is_none(), animate_actions,
+        };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
         self.list_bar_at = (!empty && !loading).then_some(body);
-        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in); }
+        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in, now); }
+        else { self.mlist.clear_action_paint(); }
         // the mockups' loading and empty states (A5): a skeleton of the real rows once the load
         // is due (before that the page stays blank: a fast load never shows one)
         if loading {
@@ -4970,20 +5499,23 @@ impl Shell {
                 skeleton::list(p, &self.col, &m, body, self.mlist.row_h(), m.list_head, &self.fx.list_shape, phase);
             }
         } else if empty {
-            let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
-            let (glyph, heading, text, extra) = if self.searching.is_some() && mail::showing_unified() {
+            let folder = self.list_title();
+            let (glyph, heading, text, extra) = if let Some(reason) = mail::list_scope_reason() {
+                (icons::SEARCH, "No results", reason, states::Extra::None)
+            } else if self.searching.is_some() && mail::showing_unified() {
                 (icons::SEARCH, "No results", "Try different words.".into(), states::Extra::None)
-            } else if let Some(query) = &self.searching {
+            } else if let Some(query) = self.search_text() {
                 let parsed = crate::gsearch::parse(query);
                 let scoped = parsed.include_trash_and_junk || parsed.mailbox_role.is_some();
                 let (icon, label) = if scoped { (icons::CROSS, "Clear filters") } else { (icons::SEARCH, "Include Spam and Trash") };
                 let hint = if scoped || !self.result_chips().is_empty() { "Try different words or clear your filters." } else { "Try different words or include Spam and Trash." };
                 (icons::SEARCH, "No results", hint.into(), states::Extra::Button { icon, label, key: kit::key("search-empty"), ix: kit::Ix::REST })
-            } else if folder == "Inbox" {
+            } else if folder == "Inbox" && self.tab == Tab::All {
                 let extra = if self.tree.archive_id().is_some() { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive", key: kit::key("mail-empty-archive"), ix: kit::Ix::REST } } else { states::Extra::None };
                 (states::CHECK_CIRCLE, "All done", "Nothing left in the Inbox. New mail shows up here.".into(), extra)
             } else {
-                (icons::FOLDER, "Nothing here", format!("{} has no messages.", if folder.is_empty() { "This folder" } else { &folder }), states::Extra::None)
+                let (heading, text) = folder_empty_text(self.tab, &folder);
+                (icons::FOLDER, heading, text, states::Extra::None)
             };
             self.empty_btn = states::empty(p, &pal, &m, body, glyph, None, heading, &text, extra);
             if self.list_only() && self.searching.is_none() { return; }
@@ -4995,6 +5527,21 @@ impl Shell {
             p.text_center(Face::Ui, m.text_small, r, "Enter or a double click opens the message full width; Esc goes back to the list.", pal.muted);
         }
     }
+}
+
+fn folder_empty_text(tab: Tab, folder: &str) -> (&'static str, String) {
+    match tab {
+        Tab::Unread => ("No unread messages", "Switch to All to see other messages.".into()),
+        Tab::Starred => ("No starred messages", "Switch to All to see other messages.".into()),
+        Tab::All => ("Nothing here", format!("{} has no messages.", if folder.is_empty() { "This folder" } else { folder })),
+    }
+}
+
+#[test]
+fn empty_tabs_describe_the_filter_instead_of_the_whole_mailbox() {
+    assert_eq!(folder_empty_text(Tab::Unread, "Blue").0, "No unread messages");
+    assert_eq!(folder_empty_text(Tab::Starred, "Blue").0, "No starred messages");
+    assert_eq!(folder_empty_text(Tab::All, "Blue").1, "Blue has no messages.");
 }
 
 fn full_reader_back(view: RailItem, reading: bool, composing: bool) -> bool {
@@ -5054,6 +5601,17 @@ fn rgb_of(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
 fn fmt_count(n: usize) -> String { mdshared_app::fmt::count(n as u64) }
 
+fn draw_sidebar_folder_icon(p: &mut Painter, id: &str, code: &str, size: f32, x: f32, y: f32, ink: Rgb) {
+    let glyph = folder_icon(code);
+    if crate::unified::is_folder(id) {
+        // A second outline peeks out behind the base icon, away from the unread badge.
+        p.icon(icons::COMBINED_VIEW_MARK, size, x, y, ink);
+        p.icon(glyph, size * 0.78, x + size * 0.10, y + size * 0.11, ink);
+    } else {
+        p.icon(glyph, size, x, y, ink);
+    }
+}
+
 /// The line icon for a folder row's icon (`mail::Folder::icon`, the old Segoe glyph codes).
 pub(super) fn folder_icon(code: &str) -> &'static str {
     match code {
@@ -5078,6 +5636,7 @@ pub(super) fn folder_icon(code: &str) -> &'static str {
         "\u{E7B3}" => icons::EYE,
         "\u{E8BD}" => icons::MESSAGE,
         "\u{E119}" => icons::MAIL,
+        "\u{E8C3}" => icons::UNREAD,
         _ => icons::FOLDER,
     }
 }
@@ -5499,6 +6058,14 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        // A toast gets the pointer before the page, except over Calendar's open More menu.
+        let over_calendar_more = self.cal_on() && popup::event_point(&event, self.pointer)
+            .is_some_and(|(x, y)| self.cal.page.as_ref().is_some_and(|p| p.more_contains(x, y)));
+        if toast_first(self.modal_open() || self.cal_modal(), popup_owns_pointer) && !over_calendar_more && self.toast_event(cx, &event) {
+            self.ai_cancel_press();
+            self.after(cx);
+            return;
+        }
         if self.menu.is_none() && !composer_modal && self.view == RailItem::Mail
             && self.composer_body_menu_event(cx, &event)
         {
@@ -5551,11 +6118,6 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        // The Calendar page handles presses itself, so the toast over it gets the pointer first.
-        if self.cal_on() && !self.cal_modal() && !popup_owns_pointer && self.toast_event(cx, &event) {
-            self.after(cx);
-            return;
-        }
         if self.menu.is_none() && !composer_modal && !self.signed_out() && self.calendar_event(cx, &event) {
             self.after(cx);
             return;
@@ -5573,13 +6135,6 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && !composer_modal && self.signed_out() && self.signin_event(cx, &event) {
-            self.after(cx);
-            return;
-        }
-        // Overlays have first refusal. In particular, a toast action must be hit-tested
-        // before the assistant, which is drawn under the toast stack.
-        if self.ai.open && !popup_owns_pointer && self.toast_event(cx, &event) {
-            self.ai_cancel_press();
             self.after(cx);
             return;
         }
@@ -5606,7 +6161,7 @@ impl App for Shell {
                 }
                 let t = self.target(cx, x, y);
                 // the pointer onto or off an avatar (same row): its check affordance comes or goes
-                let av = match t { Some(Target::ListRow(r)) if self.mlist.on_avatar(self.list_body(&f), r, x, y) => Some(r), _ => None };
+                let av = match t { Some(Target::ListRow(r)) if self.mlist.on_tick(self.list_body(&f), r, x, y) => Some(r), _ => None };
                 if av != self.avatar_over {
                     for r in [self.avatar_over, av].into_iter().flatten() { if let Some(rr) = self.mlist.row_rect(self.list_body(&f), r) { cx.request_redraw(rr); } }
                     self.avatar_over = av;
@@ -5631,16 +6186,23 @@ impl App for Shell {
                 // an event's edge in the calendar's time grid: a drag there resizes it
                 let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));
                 // the reader header's clickable parts (and the star beside the sender): a hand
-                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Details | rp::Part::Star));
+                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Details | rp::Part::CardDetails(_) | rp::Part::Star));
                 cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else if hand { Cursor::Hand } else { Cursor::Default });
             }
             Event::PointerLeave => {
                 self.avatar_over = None;
                 let old = self.hover.take();
                 self.redraw_targets(cx, old, None);
+                self.last_move = popup::AWAY;
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
-                let t = self.target(cx, x, y);
+                let mut t = self.target(cx, x, y);
+                if let Some(Target::RowControl(i, action)) = t {
+                    let now = self.rx.row_action_clock.unwrap_or_else(|| cx.now());
+                    if !self.mlist.action_accepts_press(i, action, (x, y), self.last_move, now) {
+                        t = Some(Target::ListRow(i));
+                    }
+                }
                 self.rx.pressed_row = match t {
                     Some(Target::RowControl(i, _)) => self.mlist.rows.get(i).map(|row| row.id.clone()),
                     _ => None,
@@ -5657,8 +6219,7 @@ impl App for Shell {
                     Some(Target::Title) => cx.drag_window(),
                     Some(Target::ListRow(r)) => {
                         self.focus.focus(Fid::List);
-                        // a drag may start here; on a row of a selection of several the click
-                        // waits for the release (a drag takes the whole selection)
+                        // A plain click waits for release so a possible drag never opens mail.
                         let row = self.mlist.row_rect(self.list_body(&f), r).unwrap_or_default();
                         if clicks == 1 && self.drag_press(x, y, r, cx.mods(), row) {
                         } else {
@@ -5752,7 +6313,7 @@ impl App for Shell {
                 if self.reader.release() { cx.request_redraw(f.reader); }
                 // a checked row's avatar released where it was pressed: the row is unchecked (the
                 // last one ends check mode, the open message's row selected again)
-                if self.mlist.release_tick(self.list_body(&f), x, y) { self.restore_open_row(); self.selection_changed(cx); cx.request_redraw_all(); }
+                self.finish_list_tick(cx, x, y);
                 if let Some(t) = self.pressed.take() {
                     let same_row = match t {
                         Target::ListRow(i) | Target::RowControl(i, _) => self.mlist.rows.get(i).is_some_and(|row| Some(&row.id) == self.rx.pressed_row.as_ref()),
@@ -5785,6 +6346,13 @@ impl App for Shell {
                     }
                 } else if self.reader_shown() && f.reader.contains(px, py) {
                     if self.reader.wheel(dx, dy) { cx.request_redraw(f.reader); }
+                } else if self.has_folders() && self.folded() && !self.own_side_drawn() {
+                    let strip = layout::strip_parts(f.side, &self.m).items;
+                    if strip.contains(px, py) {
+                        self.scroll_strip(dy, strip);
+                        self.hover = self.target(cx, px, py);
+                        cx.request_redraw(f.side);
+                    }
                 } else if self.has_folders() && !self.folded() && tree.contains(px, py) {
                     self.scroll_tree(dy, tree.h);
                     self.hover = self.target(cx, px, py);
@@ -5798,6 +6366,7 @@ impl App for Shell {
                 self.side.release();
                 self.list.release();
                 self.reader.release();
+                self.mlist.forget_tick();
                 self.pressed = None;
                 cx.request_redraw_all();
             }
@@ -5826,6 +6395,7 @@ impl App for Shell {
         if self.scrollbars_timer(cx, name) { return; }
         if name == "centre-bar" { self.centre_bar_timer(cx, name); return; }
         if name == "files-preview-bar" { self.files_preview_bar_timer(cx, name); return; }
+        if name == "merge-confirm-bar" { self.merge_confirm_timer(cx, name); return; }
         if self.page_scroll(cx, kit::scroll::Input::Timer(name)) { self.after(cx); return; }
         if name == super::reader_pane::EDGE_TIMER {
             if self.reader.edge_tick() {
@@ -6122,7 +6692,8 @@ impl App for Shell {
             let page_side = meets(damage, f.side) && !self.settings_side() && !self.folded() && !self.signed_out() && self.page_draws_side();
             if meets(damage, f.mail_area()) || page_side || assistant_bar.is_some_and(|bar| meets(damage, bar)) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
-                self.draw_content(p, &f, damage, focused, hc, cx.anim());
+                let now = self.rx.row_action_clock.unwrap_or_else(|| cx.now());
+                self.draw_content(p, &f, damage, focused, hc, cx.anim(), now);
                 if let Some(Fid::ListHead(part)) = self.focus.focused() {
                     if self.head_hidden.contains(&part) {
                         self.move_layout_focus(Fid::ListHead(HeadPart::More));
@@ -6190,6 +6761,7 @@ impl App for Shell {
         self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); }
         self.sync_ime(cx);
+        if self.sx.panel.is_some() { self.draw_search_pop(cx, p, &f); }
         // the window's menu comes and goes with the kit's motion: entering from this frame's pixels
         // under it, the same over native content and over an HTML message's still (`kit::menu`)
         let menu_k = kit::key("window-menu");
@@ -6218,7 +6790,8 @@ impl App for Shell {
                 if t > 0.0 { leaving.draw(p, &pal, Rect::new(0.0, 0.0, w, h), t); } else { self.fx.menu_leaving = None; }
             }
         }
-        if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
+        if self.menu.is_none() && self.sx.panel.is_none() { self.draw_search_pop(cx, p, &f); }
+        else { self.sx.geo = None; }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_sched(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
@@ -6373,8 +6946,54 @@ mod light_page_tests {
     }
 }
 
+fn toast_first(modal: bool, popup_owns_pointer: bool) -> bool { !modal && !popup_owns_pointer }
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pr65_7_check_restore_suppresses_automatic_receipts() {
+        use super::*;
+        let client = Arc::new(jmap::Client::fake("https://mx.example.test", "restore-reader", &[], |_| unreachable!()));
+        let message = json!({
+            "id": "restore-reader-receipt",
+            "keywords": {},
+            "from": [{"email": "sender@example.test"}],
+            "headers": [{"name": "Disposition-Notification-To", "value": "sender@example.test"}],
+        });
+        let prefs = Arc::new(json!({"readReceiptResponse": "always"}).as_object().unwrap().clone());
+        let id = message["id"].as_str().unwrap();
+        let followup = |mode: OpenMode| {
+            crate::reader::loaded(client.clone(), &message, id, &prefs, mode.selection_starts_read_and_receipt())
+        };
+        assert!(followup(OpenMode::Activate).auto_receipt.is_some(), "a normal open is eligible to send");
+        assert!(followup(OpenMode::RestoreChecks).auto_receipt.is_none(), "restoring the reader must not queue a receipt");
+    }
+
+    #[test]
+    fn pr65_9_saved_reader_expires_with_its_list_generation() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        let first = mail::start_list(json!({"inMailbox": "inbox"}));
+        sh.mlist.replace(vec![mail::Mail { id: "retained".into(), ..Default::default() }]);
+        sh.checks_return = Some(CheckedReader {
+            generation: first.generation, id: "retained".into(), conversation: None, scroll: 0.0,
+        });
+        assert_eq!(sh.retained_check_reader(), Some("retained"));
+
+        let second = mail::start_list(json!({"inMailbox": "archive"}));
+        assert_ne!(second.generation, first.generation);
+        // A message may be in both scopes. Its presence does not make the old reader current.
+        assert!(sh.mlist.index_of("retained").is_some());
+        assert_eq!(sh.retained_check_reader(), None);
+    }
+
+    #[test]
+    fn pr69_r6_26_visible_toast_gets_pointer_before_composer() {
+        assert!(super::toast_first(false, false), "an open mail composer is below the toast");
+        assert!(!super::toast_first(false, true), "a covering popup still owns the pointer");
+        let events = include_str!("window.rs").split("impl App for Shell").nth(1).unwrap();
+        assert!(events.find("self.toast_event(cx, &event)").unwrap() < events.find("self.composer_event(cx, &event)").unwrap());
+    }
     #[test]
     fn a_dialog_that_opens_mid_drag_lets_go_of_the_list_and_tree_bars() {
         use super::*;
@@ -6739,6 +7358,151 @@ mod tests {
         assert_eq!(motion_policy("off"), Policy::Always);
         assert_eq!(motion_policy("system"), Policy::System);
         assert_eq!(motion_policy(""), Policy::System);
+    }
+
+    #[test]
+    fn pr66_9_narrow_tasks_keep_the_search_query_and_clear_control() {
+        use super::{layout, Metrics, RailItem, Shell};
+        use mdshared_ui::chrome;
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.responsive.fold = true;
+        let mut page = shell.cal_new_page();
+        page.set_view(crate::ui::calendar_page::View::Tasks);
+        page.query = "zzznotask".into();
+        shell.cal.page = Some(page);
+        shell.search.field_mut().set_text("zzznotask");
+
+        let search = shell.layout_frame(440.0, 560.0, &Metrics::DEFAULT).search.expect("the active query has an editable field");
+        let clear = shell.search.clear_rect(search).expect("the query can be cleared");
+        assert!(search.contains(clear.cx(), clear.cy()));
+        assert!(layout::caption(440.0, 2).x - search.right() >= chrome::DRAG_MIN);
+        let full = shell.layout_frame(520.0, 560.0, &Metrics::DEFAULT).search.unwrap();
+        assert_eq!(full, layout::search_rect(520.0, &Metrics::DEFAULT, 103.0).unwrap());
+        shell.view = RailItem::Mail;
+        assert!(shell.layout_frame(440.0, 560.0, &Metrics::DEFAULT).search.is_none());
+    }
+
+    #[test]
+    fn pr66_14_title_search_dismisses_calendar_popups_before_editing() {
+        use super::{Fid, RailItem, Shell};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.focus.add(Fid::Search);
+        shell.search.field_mut().set_text("lake");
+        let mut page = shell.cal_new_page();
+        page.open_more();
+        shell.cal.page = Some(page);
+
+        shell.focus_title_search();
+        assert_eq!(shell.focus.focused(), Some(Fid::Search));
+        assert!(!shell.cal.page.as_ref().unwrap().popup_open(), "the title search closes More on focus");
+        assert_eq!(shell.search.text(), "lake");
+
+        shell.cal.page.as_mut().unwrap().open_more();
+        assert!(!shell.escape_page_search(), "the first Escape is for the popup");
+        assert!(!shell.cal.page.as_ref().unwrap().popup_open());
+        assert_eq!(shell.search.text(), "lake");
+        assert!(shell.escape_page_search());
+        assert!(shell.search.text().is_empty());
+    }
+
+    #[test]
+    fn pr66_19_search_cannot_take_focus_from_a_repeat_draft() {
+        use super::{Fid, RailItem, Shell};
+        use crate::ui::{calendar_page::View, task_panel::{TaskPanel, TextKey}, textin::{Field, Fields}};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.focus.add(Fid::Search);
+        shell.focus.add(Fid::Calendar);
+        shell.focus.focus(Fid::Calendar);
+        let mut page = shell.cal_new_page();
+        page.set_view(View::Tasks);
+        let task = crate::cal_extra::TaskItem { id: "task".into(), title: "Book the lake house".into(), ..Default::default() };
+        page.tasks.push(task.clone());
+        page.select_task(Some(task.id.clone()));
+        let mut panel = TaskPanel::new(&task, vec![], page.today, 1);
+        panel.open_custom_repeat();
+        let mut slots = panel.text_slots();
+        let Field::Framed(interval) = &mut slots.iter_mut().find(|slot| slot.key == TextKey::N).unwrap().field else { panic!("interval field") };
+        interval.field_mut().set_text("2");
+        let draft = panel.custom_rule().unwrap();
+        assert_eq!(draft.interval, 2);
+        page.task_panel = Some(panel);
+        shell.cal.page = Some(page);
+
+        shell.focus_title_search();
+        assert_eq!(shell.focus.focused(), Some(Fid::Calendar), "the dialog keeps the keyboard");
+        let page = shell.cal.page.as_mut().unwrap();
+        page.submit_search("piano".into(), 516.0);
+        assert!(page.query.is_empty());
+        assert_eq!(page.task_panel.as_ref().and_then(TaskPanel::custom_rule), Some(draft));
+    }
+
+    #[test]
+    fn pr66_20_search_dismisses_task_title_and_notes_edit_menus() {
+        use super::{Fid, RailItem, Shell};
+        use crate::ui::{calendar_page::View, task_panel::{TaskPanel, TextKey}, textin::{Field, Fields}};
+        use mdshared_ui::{gfx::{Gfx, Rect}, textfield::FieldOutcome};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.focus.add(Fid::Search);
+        let mut page = shell.cal_new_page();
+        page.set_view(View::Tasks);
+        let mut task = crate::cal_extra::TaskItem::default();
+        task.form.title = "Book the lake house".into();
+        task.form.notes = "Deposit is 30%.".into();
+        let mut panel = TaskPanel::new(&task, vec![], page.today, 1);
+        let mut slots = panel.text_slots();
+        let slot = slots.iter_mut().find(|slot| slot.key == TextKey::Title).unwrap();
+        let Field::Framed(title) = &mut slot.field else { panic!("task title field") };
+        let area = title.input_area(Rect::new(120.0, 150.0, 300.0, 40.0), 1.0);
+        assert_eq!(slot.input.secondary_press(title.field_mut(), &mut Gfx::new(), area, (150.0, 170.0), std::time::Instant::now()), FieldOutcome::Focus);
+        assert!(panel.text_menu_open());
+        page.task_panel = Some(panel);
+        shell.cal.page = Some(page);
+
+        shell.focus_title_search();
+        let panel = shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap();
+        assert!(!panel.text_menu_open(), "the title edit menu closes before search");
+        panel.notes.open_context_menu_at((150.0, 300.0));
+        assert!(panel.notes.menu_open());
+
+        shell.focus_title_search();
+        let panel = shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap();
+        assert!(!panel.notes.menu_open(), "the notes edit menu closes before search");
+        assert_eq!(panel.form().title, task.form.title);
+        assert_eq!(panel.form().notes, task.form.notes);
+        assert_eq!(shell.focus.focused(), Some(Fid::Search));
+    }
+
+    #[test]
+    fn pr66_16_calendar_search_width_grows_through_the_compact_transition() {
+        use super::{layout, Metrics, RailItem, Shell};
+        use mdshared_ui::chrome;
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.responsive.fold = true;
+        let mut previous: Option<mdshared_ui::gfx::Rect> = None;
+        for width in 420..=620 {
+            let w = width as f32;
+            let frame = shell.layout_frame(w, 560.0, &Metrics::DEFAULT);
+            let search = frame.search.expect("search stays visible");
+            assert!(search.x >= 98.0);
+            assert!(layout::caption(w, 2).x - search.right() >= chrome::DRAG_MIN);
+            if width == 463 { assert!(search.w >= 171.0, "keep the existing compact query space"); }
+            if let Some(prior) = previous {
+                assert!(search.w >= prior.w, "search narrowed at {width} px: {} to {}", prior.w, search.w);
+                assert!((search.x - prior.x).abs() <= 1.0, "search jumped at {width} px");
+            }
+            previous = Some(search);
+        }
+        assert_eq!(previous, layout::search_rect(620.0, &Metrics::DEFAULT, 103.0));
     }
 
     #[test]

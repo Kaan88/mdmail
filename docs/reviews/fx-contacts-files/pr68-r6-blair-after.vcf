@@ -1,0 +1,18 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:ceb91000-4012-4000-8000-000000000910
+N:Lake;Blair;;;
+FN:Blair Lake
+EMAIL:blair@example.org
+ORG:West Studio
+ORG:East Studio
+TITLE:Director
+ADR;TYPE=WORK:;;42 East Ave;New York;;;US
+ADR;TYPE=HOME:;;125 Oak St;Portland;;;US
+LOGO;VALUE=URI:https://example.org/brand.png
+GEO:geo:40.73,-73.99
+TZ:America/New_York
+GEO:geo:45.51,-122.67
+TZ:America/Los_Angeles
+END:VCARD

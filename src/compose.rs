@@ -343,15 +343,6 @@ pub fn is_blank(fields: &[&str], body: &str, signatures: &[&str], attachments: u
     rest.chars().all(|c| c.is_whitespace() || c == '-')
 }
 
-/// Whether the composer holds anything worth saving as a draft on quit.
-pub fn composer_blank(f: &Fields) -> bool {
-    ST.with(|s| {
-        let s = s.borrow();
-        let sigs: Vec<&str> = s.signatures.iter().map(|(t, _)| t.as_str()).collect();
-        is_blank(&[&f.to, &f.cc, &f.bcc, &f.subject], &rte::to_text(), &sigs, s.attachments.len() + rte::inline_images().len())
-    })
-}
-
 // The next reply quotes only this text (the body menu's "Reply quoting selection").
 thread_local! {
     static QUOTE_NEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1136,7 +1127,6 @@ pub fn reset() {
         *s = State::default();
         (s.identities, s.identity_ids, s.identity_names, s.signatures) = keep;
     });
-    clear_acks();
     rte::set_doc(Doc::default());
 }
 
@@ -1777,11 +1767,15 @@ pub(crate) fn assistant_origins(origins: Vec<crate::assistant::tools::mail::Mess
 }
 
 pub fn outgoing(f: &Fields) -> Outgoing {
+    rte::with(|editor| outgoing_for_body(f, &editor.doc))
+}
+
+fn outgoing_for_body(f: &Fields, doc: &Doc) -> Outgoing {
     ST.with(|s| {
         let s = s.borrow();
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
-        let BodyProjection { text, html, inline: current, origins: body_origins } = rte::with(|editor| s.project_body(&editor.doc, f.plain));
+        let BodyProjection { text, html, inline: current, origins: body_origins } = s.project_body(doc, f.plain);
         let inline = if html.is_none() { &[][..] } else { current.as_slice() };
         let attachments = s.outgoing_attachments(inline, &current);
         let (missing_attachments, missing_files) = s.missing_attachments(f.missing_attachments.as_deref(), &f.missing_files, inline);
@@ -1810,7 +1804,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
             missing_attachments,
             missing_files,
-            draft_signature: rte::html::signature_lines(&rte::doc()),
+            draft_signature: rte::html::signature_lines(doc),
             hold_seconds: 0,
             send_at: None,
             scheduled_filing: None,
@@ -2166,43 +2160,34 @@ fn is_fill_in(inner: &str, ascii_bracket: bool) -> bool {
     caps || title || prompt
 }
 
-/// What the user asked for when the warning was raised: send now, or schedule at that time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Intent { Send, Schedule(i64) }
-
-/// How to confirm a held warning for this action. The plain Send button sends immediately, so a warning
-/// raised for a scheduled send must point at the Schedule send control instead.
-fn retry_advice(intent: Intent) -> &'static str {
-    match intent {
-        Intent::Send => "Press Send again to send anyway.",
-        Intent::Schedule(_) => "Choose Schedule send again for the same time to schedule anyway.",
-    }
-}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SendWarning { Confirm, Subject, Placeholder(Vec<String>), Attachment }
 
 /// Composer checks Bulwark runs before sending (attachment reminder, empty subject, placeholders).
-fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Intent, placeholder_body: &str) -> Option<String> {
+fn pre_send_warnings(o: &Outgoing, prefs: &crate::settings::Settings, at: Option<i64>, placeholder_body: &str) -> Vec<SendWarning> {
     let mut warnings = Vec::new();
-    if let Some(why) = &o.missing_attachments {
-        warnings.push(format!("The original's attachments are not attached. {}", why.replace(['\r', '\n'], " ")));
+    // Picking a time is the confirmation for scheduled send.
+    if at.is_none() && prefs.bool("sendConfirmation", false) {
+        warnings.push(SendWarning::Confirm);
     }
     if prefs.bool("emptySubjectWarningEnabled", true) && o.subject.trim().is_empty() {
-        warnings.push("The subject is empty.".into());
+        warnings.push(SendWarning::Subject);
     }
     // Only what the user wrote, excluding the quoted original.
     let body = o.text.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join("\n");
     if prefs.bool("placeholderWarningEnabled", true) {
         let found = find_placeholders(&o.subject, placeholder_body);
         if !found.is_empty() {
-            warnings.push(format!("Still to fill in: {}.", found.join(", ").replace(['\r', '\n'], " ")));
+            warnings.push(SendWarning::Placeholder(found));
         }
     }
     if prefs.bool("attachmentReminderEnabled", true) && o.attachments.is_empty() {
         let body = body.to_lowercase();
         if ["attached", "attachment", "enclosed", "anbei", "ekte", "ek'te", "pièce jointe", "adjunto"].iter().any(|k| body.contains(k)) {
-            warnings.push("You mention an attachment but none is attached.".into());
+            warnings.push(SendWarning::Attachment);
         }
     }
-    (!warnings.is_empty()).then(|| format!("{} {}", warnings.join("\n"), retry_advice(intent)))
+    warnings
 }
 
 fn authored_placeholder_text(doc: &Doc) -> String {
@@ -2244,63 +2229,16 @@ fn authored_projected_text(text: &str, spans: &[rte::model::OriginSpan]) -> Stri
     authored
 }
 
-#[derive(PartialEq, Eq)]
-struct WarningApproval {
-    fingerprint: u64,
-    action: Intent,
-    shown: String,
-}
-
-thread_local! {
-    static HELD: RefCell<Option<WarningApproval>> = const { RefCell::new(None) };
-    static APPROVED: RefCell<Option<WarningApproval>> = const { RefCell::new(None) };
-    /// The draft (fingerprint) "Send this message now?" was asked for: the next Send of it goes on,
-    /// whatever the status line says by then (an autosave rewrites it).
-    static CONFIRM_ASKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Forget every confirmed send warning (a new or reset composer, and "Back to editing" in the
-/// send warnings dialog: the next Send asks again).
-pub fn clear_acks() {
-    HELD.with(|h| h.borrow_mut().take());
-    APPROVED.with(|a| a.borrow_mut().take());
-    CONFIRM_ASKED.with(|c| c.set(None));
-}
-
-pub fn approve_send_warnings() {
-    APPROVED.with(|a| *a.borrow_mut() = HELD.with(|h| h.borrow_mut().take()));
-}
-
-fn draft_fingerprint(o: &Outgoing) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&o.from, &o.from_override, &o.identity_id, &o.sub_address, &o.to, &o.cc, &o.bcc, &o.subject, &o.text, &o.html).hash(&mut h);
-    (o.read_receipt, o.request_dsn, o.priority, o.classification, &o.keywords, &o.missing_attachments, &o.missing_files).hash(&mut h);
-    for a in &o.attachments { (&a.name, &a.blob_id, &a.mime, a.size).hash(&mut h); }
-    for (cid, a) in &o.inline { (cid, &a.name, &a.blob_id, &a.mime, a.size).hash(&mut h); }
-    h.finish()
-}
-
-/// The user has seen a warning for exactly this draft and this action.
-fn acknowledged(approval: &WarningApproval) -> bool {
-    let advice = retry_advice(approval.action);
-    let lines = |warning: &str| warning.trim_end_matches(advice).trim_end().lines().map(String::from).collect::<Vec<_>>();
-    APPROVED.with(|a| a.borrow().as_ref().is_some_and(|seen| {
-        seen.fingerprint == approval.fingerprint && seen.action == approval.action
-            && lines(&approval.shown).iter().all(|line| lines(&seen.shown).contains(line))
-    }))
-}
-
 /// What a press of Send (or a scheduled time) leads to.
 #[derive(Clone)]
-pub enum SendCheck {
+pub(crate) enum SendCheck {
     /// A draft save is on its way: the send is queued behind it (it replaces that draft).
     Queued,
-    /// Not sent: the status line to show (a warning to confirm, or what is wrong).
+    /// Validation failed. Show this in the status line.
     Stop(String),
     Recipient(usize, String),
-    /// Send this message now (`send_at` set for a scheduled one), held for `delay` seconds of undo.
-    Go(Outgoing, u64),
+    /// Validated submission and all warnings that still need approval.
+    Go(Outgoing, u64, Vec<SendWarning>),
 }
 
 pub const RECIPIENT_REQUIRED: &str = "Add at least one recipient.";
@@ -2310,19 +2248,21 @@ pub(crate) fn invalid_recipient_message(field: &str) -> Option<String> {
     (!bad.is_empty()).then(|| format!("Not a valid address: {}", bad.join(", ")))
 }
 
-/// Bulwark's checks before a message goes out, staged: recipients, sendConfirmation, the
-/// composer's warnings. `at`: the scheduled time (Unix ms) or None to
-/// send now; `status`: the status line shown now (a second press after "Press Send again to send."
-/// confirms). What is typed in the recipient fields is committed to chips first (`f` changes:
-/// show its fields again).
-pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, _status: &str) -> SendCheck {
-    let intent = at.map_or(Intent::Send, Intent::Schedule);
+/// Validate recipients and gather all warnings for a send or schedule attempt.
+#[cfg(test)]
+pub(crate) fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>) -> SendCheck {
+    check_send_with_body(f, prefs, at, None)
+}
+
+/// `body` is a send-only projection when failed inline images need omission approval.
+pub(crate) fn check_send_with_body(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, body: Option<&Doc>) -> SendCheck {
     if crate::autosave::in_flight() {
         // the draft is being saved: send once it is, so the send replaces that draft
         crate::autosave::queue(match at { Some(t) => crate::autosave::Queued::Schedule(t), None => crate::autosave::Queued::Send });
         return SendCheck::Queued;
     }
-    if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) {
+    let inline = || body.map_or_else(rte::inline_images, rte::inline_images_of);
+    if !f.plain && inline().iter().any(|i| i.1.is_none()) {
         return SendCheck::Stop("Wait for the images to finish uploading.".into());
     }
     f.commit_typed();
@@ -2331,15 +2271,12 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
             return SendCheck::Recipient(index, message);
         }
     }
-    let mut o = outgoing(f);
+    let mut o = match body {
+        Some(doc) => outgoing_for_body(f, doc),
+        None => outgoing(f),
+    };
     if crate::jmap::parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).is_empty() {
         return SendCheck::Recipient(0, RECIPIENT_REQUIRED.into());
-    }
-    let fp = draft_fingerprint(&o);
-    // picking a time is the confirmation for a scheduled send
-    if at.is_none() && prefs.bool("sendConfirmation", false) && CONFIRM_ASKED.with(|c| c.get()) != Some(fp) {
-        CONFIRM_ASKED.with(|c| c.set(Some(fp)));
-        return SendCheck::Stop("Press Send again to send.".into());
     }
     // the composer starts with the "by default" settings ticked (`Composer::new`), so a message unticked stays unticked
     if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
@@ -2349,26 +2286,19 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
             let mut authored = authored_projected_text(&o.text, &o.body_origins);
             if o.html.is_some() {
                 authored.push('\n');
-                authored.push_str(&rte::with(|editor| saved.authored_html_edits(&editor.doc)));
+                authored.push_str(&body.map_or_else(|| rte::with(|editor| saved.authored_html_edits(&editor.doc)), |doc| saved.authored_html_edits(doc)));
             }
             authored
         } else {
-            rte::with(|editor| authored_placeholder_text(&editor.doc))
+            body.map_or_else(|| rte::with(|editor| authored_placeholder_text(&editor.doc)), authored_placeholder_text)
         }
     } else { String::new() };
-    if let Some(warning) = pre_send_warning(&o, prefs, intent, &authored) {
-        let approval = WarningApproval { fingerprint: fp, action: intent, shown: warning.clone() };
-        if !acknowledged(&approval) {
-            HELD.with(|h| *h.borrow_mut() = Some(approval));
-            return SendCheck::Stop(warning);
-        }
-    }
+    let warnings = pre_send_warnings(&o, prefs, at, &authored);
     let delay = prefs.prefs.get("sendDelaySeconds").and_then(|v| v.as_u64()).unwrap_or(5);
-    clear_acks();
     o.send_at = at;
     // undo send holds a message sent now; a scheduled one is held until its time instead
     if at.is_none() { o.hold_seconds = delay; }
-    SendCheck::Go(o, delay)
+    SendCheck::Go(o, delay, warnings)
 }
 
 /// The toast after a scheduled send was accepted.
@@ -2392,23 +2322,15 @@ pub enum SaveStep {
     Save,
 }
 
-pub fn save_step(close: bool, key: u64) -> SaveStep {
+pub fn save_step(close: bool, key: u64, untouched: bool) -> SaveStep {
     if crate::autosave::in_flight() {
         crate::autosave::queue(crate::autosave::Queued::Save(close));
         return SaveStep::Queued;
     }
     let has_draft = ST.with(|s| s.borrow().draft_id.is_some());
-    if close && !has_draft && crate::autosave::unedited(key) { return SaveStep::Nothing; }
+    if close && untouched { return SaveStep::Nothing; }
     if has_draft && crate::autosave::is_saved(key) { return SaveStep::AlreadySaved; }
     SaveStep::Save
-}
-
-/// Whether the debounced save may run now: no image is still uploading and the composer holds
-/// something (a recipient, a subject, text or an attachment).
-pub fn worth_autosaving(f: &Fields) -> bool {
-    if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) { return false; }
-    !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
-        && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
 }
 
 /// What settling the identity (the list just read) does to the autosave's view of a composer
@@ -2425,14 +2347,6 @@ pub enum Settle {
 
 pub fn settle_after_identities(saved_without_from: bool) -> Settle {
     if saved_without_from { Settle::SaveAgain } else { Settle::Rebase }
-}
-
-/// Whether the composer holds anything worth keeping on this machine (`recovery`): a recipient,
-/// a subject, text or an attachment. Unlike `worth_autosaving` it does not wait for inline images
-/// still uploading: the words are kept meanwhile.
-pub fn worth_keeping(f: &Fields) -> bool {
-    !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
-        && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
 }
 
 /// A save of this composer stored draft `id` (the next save replaces it). `gen`: the autosave
@@ -2612,15 +2526,15 @@ line two"), "{t:?}");
             let _mode = RichEditorScope::for_mode(!plain);
             crate::settings::set_pref("plainTextMode", json!(plain));
             start_draft(&saved);
-            assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Go(ref out, _)
+            assert!(matches!(check_send(&mut fields, &prefs, None), SendCheck::Go(ref out, _, ref warnings)
                 if out.to == "pat@example.org" && out.html.is_none() && out.text.contains("{{project_code}}")
-                    && out.attachments.len() == 1 && out.attachments[0].blob_id == "photo"));
+                    && out.attachments.len() == 1 && out.attachments[0].blob_id == "photo" && warnings.is_empty()));
             let mut doc = rte::doc();
             let source = doc.blocks.iter_mut().find(|block| block.text().starts_with("Original:")).unwrap();
             source.insert("Original: ".len(), "[Timeline] {{writer_code}} ", &Default::default());
             commit_rich_document(doc);
-            assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Stop(ref why)
-                if why.contains("[Timeline]") && why.contains("{{writer_code}}") && !why.contains("{{project_code}}")));
+            assert!(matches!(check_send(&mut fields, &prefs, None), SendCheck::Go(_, _, warnings)
+                if warnings == [SendWarning::Placeholder(vec!["{{writer_code}}".into(), "[Timeline]".into()])]));
         }
     }
 
@@ -2631,7 +2545,8 @@ line two"), "{t:?}");
         commit_rich_document(Doc { blocks: vec![Block::with_text(Kind::Quote, "Offer valid until {{deadline}}.", Default::default())] });
         let mut fields = Fields { to:"pat@example.org".into(), subject:"Announcement".into(), ..Default::default() };
         let prefs = crate::settings::Settings::with_prefs(Default::default());
-        assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Stop(ref why) if why.contains("{{deadline}}")));
+        assert!(matches!(check_send(&mut fields, &prefs, None), SendCheck::Go(_, _, warnings)
+            if warnings == [SendWarning::Placeholder(vec!["{{deadline}}".into()])]));
     }
 
     #[test]
@@ -2926,16 +2841,13 @@ line two"), "{t:?}");
     }
 
     #[test]
-    fn scheduled_warnings_name_the_schedule_control() {
-        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+    fn scheduled_warnings_keep_subject_review_but_skip_immediate_send_confirmation() {
+        let prefs = crate::settings::Settings::with_prefs([("sendConfirmation".into(), true.into())].into_iter().collect());
         let mut o = Outgoing::default();
         o.to = "a@b.c".into();
         o.text = "Hello".into();
-        let sending = pre_send_warning(&o, &prefs, Intent::Send, &o.text).unwrap();
-        assert!(sending.contains("Press Send again to send"), "{sending}");
-        let scheduled = pre_send_warning(&o, &prefs, Intent::Schedule(1_000), &o.text).unwrap();
-        assert!(!scheduled.contains("Press Send"), "the Send button would send now: {scheduled}");
-        assert!(scheduled.contains("Schedule send again") && scheduled.contains("same time"), "{scheduled}");
+        assert_eq!(pre_send_warnings(&o, &prefs, None, &o.text), [SendWarning::Confirm, SendWarning::Subject]);
+        assert_eq!(pre_send_warnings(&o, &prefs, Some(1_000), &o.text), [SendWarning::Subject]);
     }
 
     #[test]
@@ -3160,13 +3072,13 @@ mod gate_tests {
                 let opening = if forward { start(ComposeKind::Forward, Some(&source), "", &[]) } else { start_editable_copy(&source) };
                 let mut fields = Fields { to: "pat@example.org".into(), subject: opening.subject, plain: !rich, ..Default::default() };
                 let prefs = crate::settings::Settings::with_prefs(json!({"attachmentReminderEnabled":false}).as_object().unwrap().clone());
-                let before = check_send(&mut fields, &prefs, None, "");
-                assert!(matches!(before, SendCheck::Go(ref o, _) if o.text.contains("Diagram")), "unexpected warning: {}", match &before { SendCheck::Stop(s) => s, _ => "none" });
+                assert!(matches!(check_send(&mut fields, &prefs, None), SendCheck::Go(o, _, warnings)
+                    if o.text.contains("Diagram") && warnings.is_empty()));
                 let mut doc = rte::doc();
                 doc.blocks.insert(0, Block::para("[Diagram] {{writer_value}}"));
                 commit_rich_document(doc);
-                assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Stop(ref warning)
-                    if warning.contains("{{writer_value}}") && warning.contains("[Diagram]") && !warning.contains("{{source_value}}")));
+                assert!(matches!(check_send(&mut fields, &prefs, None), SendCheck::Go(_, _, warnings)
+                    if warnings == [SendWarning::Placeholder(vec!["{{writer_value}}".into(), "[Diagram]".into()])]));
             }
         }
     }
@@ -3342,24 +3254,26 @@ mod gate_tests {
     }
 
     #[test]
-    fn one_confirmation_lists_every_send_warning() {
+    fn one_attempt_collects_every_send_warning() {
         let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
         let outgoing = Outgoing { text: "Hi {{name}}, please see the attached agenda.".into(), ..Default::default() };
-        let warning = pre_send_warning(&outgoing, &prefs, Intent::Send, &outgoing.text).unwrap();
-        assert!(warning.contains("subject is empty"));
-        assert!(warning.contains("{{name}}"));
-        assert!(warning.contains("mention an attachment"));
+        assert_eq!(pre_send_warnings(&outgoing, &prefs, None, &outgoing.text), [
+            SendWarning::Subject, SendWarning::Placeholder(vec!["{{name}}".into()]), SendWarning::Attachment,
+        ]);
     }
 
     #[test]
     fn sender_formatting_and_attachment_bytes_change_the_confirmation_version() {
-        let mut out = Outgoing::default();
-        let before = draft_fingerprint(&out);
-        out.from = "different@example.org".into();
-        assert_ne!(draft_fingerprint(&out), before);
-        let before = draft_fingerprint(&out);
-        out.html = Some("<p><b>Hi</b></p>".into());
-        assert_ne!(draft_fingerprint(&out), before);
+        reset();
+        let mut fields = Fields { plain: false, ..Default::default() };
+        let before = content_key(&fields);
+        fields.from_custom = true;
+        fields.from_email = "different@example.org".into();
+        assert_ne!(content_key(&fields), before);
+        rte::set_doc(Doc::from_text("Hi"));
+        let before = content_key(&fields);
+        rte::set_doc(Doc { blocks: rte::html::import("<p><b>Hi</b></p>") });
+        assert_ne!(content_key(&fields), before);
     }
 
     #[test]
@@ -3410,8 +3324,9 @@ mod gate_tests {
     fn send_commits_typed_recipients_and_holds_for_undo() {
         let mut f = Fields { subject: "Hi".into(), plain: true, from_index: -1, typed: ["bob@example.org".into(), String::new(), String::new()], ..Default::default() };
         let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
-        match check_send(&mut f, &prefs, None, "") {
-            SendCheck::Go(o, delay) => {
+        match check_send(&mut f, &prefs, None) {
+            SendCheck::Go(o, delay, warnings) => {
+                assert!(warnings.is_empty());
                 assert_eq!(o.hold_seconds, delay, "undo send holds it");
                 assert!(o.to.contains("bob@example.org"), "{}", o.to);
             }
@@ -3422,19 +3337,18 @@ mod gate_tests {
         assert!(f.typed[0].is_empty() && f.to.contains("bob@example.org"), "the typed address became a chip");
         // a scheduled send is held until its time, not for undo
         f.subject = "Hi again".into();
-        if let SendCheck::Go(o, _) = check_send(&mut f, &prefs, Some(4_000_000_000_000), "") { assert_eq!(o.hold_seconds, 0); assert!(o.send_at.is_some()); }
+        if let SendCheck::Go(o, _, _) = check_send(&mut f, &prefs, Some(4_000_000_000_000)) { assert_eq!(o.hold_seconds, 0); assert!(o.send_at.is_some()); }
     }
 
     #[test]
-    fn the_send_confirmation_survives_a_status_line_an_autosave_rewrote() {
+    fn each_new_send_attempt_requires_send_confirmation() {
         let mut f = Fields { subject: "Hi".into(), plain: true, from_index: -1, typed: ["bob@example.org".into(), String::new(), String::new()], ..Default::default() };
         let mut p = serde_json::Map::new();
         p.insert("sendConfirmation".into(), serde_json::json!(true));
         let prefs = crate::settings::Settings::with_prefs(p);
-        clear_acks();
-        assert!(matches!(check_send(&mut f, &prefs, None, ""), SendCheck::Stop(_)), "the first Send asks");
-        // the note says "Draft saved" by now: the second Send still goes on
-        assert!(matches!(check_send(&mut f, &prefs, None, "Draft saved 10:44"), SendCheck::Go(..)));
+        for _ in 0..2 {
+            assert!(matches!(check_send(&mut f, &prefs, None), SendCheck::Go(_, _, warnings) if warnings == [SendWarning::Confirm]));
+        }
     }
 
     #[test]
@@ -3443,32 +3357,6 @@ mod gate_tests {
         assert!(set_draft_id("d1", gen));
         assert!(!set_draft_id("d2", gen + 1));
         assert_eq!(take_draft_id().as_deref(), Some("d1"));
-    }
-    #[test]
-    fn editing_the_draft_after_a_hold_runs_every_check_again() {
-        let mut approval = WarningApproval { fingerprint: 1, action: Intent::Send, shown: "Empty subject.".into() };
-        HELD.with(|h| *h.borrow_mut() = Some(WarningApproval { shown: approval.shown.clone(), ..approval }));
-        assert!(!acknowledged(&approval));
-        approve_send_warnings();
-        assert!(acknowledged(&approval));
-        approval.fingerprint = 2;
-        assert!(!acknowledged(&approval));
-        approval.fingerprint = 1;
-        approval.shown.push_str("\nMissing attachment.");
-        assert!(!acknowledged(&approval));
-        clear_acks();
-    }
-
-    #[test]
-    fn changing_the_action_after_a_hold_runs_every_check_again() {
-        let scheduled = Intent::Schedule(1_000);
-        let approval = |action| WarningApproval { fingerprint: 1, action, shown: "Empty subject.".into() };
-        HELD.with(|h| *h.borrow_mut() = Some(approval(scheduled)));
-        approve_send_warnings();
-        assert!(!acknowledged(&approval(Intent::Send)));
-        assert!(!acknowledged(&approval(Intent::Schedule(2_000))));
-        assert!(acknowledged(&approval(scheduled)));
-        clear_acks();
     }
 
     #[test]
@@ -3486,18 +3374,6 @@ mod gate_tests {
         reset();
     }
 
-    #[test]
-    fn fingerprint_follows_every_part_of_the_draft() {
-        let base = Outgoing::default();
-        let f = |m: &dyn Fn(&mut Outgoing)| { let mut o = Outgoing::default(); m(&mut o); draft_fingerprint(&o) };
-        let b = draft_fingerprint(&base);
-        assert_ne!(b, f(&|o| o.to = "a@b.c".into()));
-        assert_ne!(b, f(&|o| o.cc = "a@b.c".into()));
-        assert_ne!(b, f(&|o| o.bcc = "a@b.c".into()));
-        assert_ne!(b, f(&|o| o.subject = "x".into()));
-        assert_ne!(b, f(&|o| o.text = "x".into()));
-        assert_eq!(b, f(&|_| {}));
-    }
 }
 
 /// The open composer is a new message (not a reply or forward).

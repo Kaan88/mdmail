@@ -162,7 +162,7 @@ pub fn run_resolved_rows_scoped(ids: &[String], action: &str, folder: &str, open
     if let Some(u) = undo.as_mut() { u.kept = mail::kept_among(ids); }
     if let Some(u) = undo.as_mut() { u.text = undo_text(&action, ids, u.rows.len()); }
     let revert = mail::revert_for(ids, &action);
-    let mut plan = mail::apply_local(ids, &action, folder, open, selection);
+    let mut plan = mail::apply_local_scoped(ids, &action, folder, open, selection, &move_scope);
     if plan.permanent && original_scope.is_some() {
         plan.confirmed_delete.retain(|(id, confirmed)|
             sources.get(id.as_str()).is_some_and(|mailbox| confirmed.mailboxes().contains(mailbox)));
@@ -479,7 +479,7 @@ mod tests {
         ]);
         let load = mail::start_list(json!({"inMailbox": "inbox"}));
         let page = crate::jmap::ListPage { emails: vec![msg("1", &["inbox"], false), msg("2", &["inbox"], false), msg("3", &["inbox"], true)], total: 3,
-            threads: Default::default(), query_state: None, email_state: None, thread_state: None, can_calculate_changes: false };
+            threads: Default::default(), query_state: None, email_state: None, thread_state: None, can_calculate_changes: false, mail_scope: None };
         mail::list_landed_local(load.generation, page);
         let count = |id: &str| mail::folder_rows().into_iter().find(|f| f.id == id).map(|f| (f.total, f.unread));
         // mark read: the inbox's unread count goes down at once

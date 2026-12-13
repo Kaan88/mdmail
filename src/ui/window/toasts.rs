@@ -358,6 +358,7 @@ impl Shell {
             }
             StatusAction::RetryDraftRestore(submission) | StatusAction::MoveToDrafts(submission) => self.sched_retry_restore(cx, submission),
             StatusAction::QuitWithoutSaving => self.ask_open(super::folder_menu::Ask::QuitWithoutSaving),
+            StatusAction::ReviewQuitDraft(draft) => self.ask_open(super::folder_menu::Ask::QuitDraft(draft)),
             StatusAction::Restart => {
                 #[cfg(windows)]
                 if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
@@ -373,6 +374,8 @@ impl Shell {
             UndoOp::CalendarMove { id, to, all_day, scope } => self.cal_undo_move(id, to, all_day, scope),
             UndoOp::TaskReopen { id, rid } => self.cal_undo_task(id, rid),
             UndoOp::TaskBatch(restore) => self.cal_undo_task_batch(restore),
+            UndoOp::TaskPending => self.cal_undo_waiting_task_ticks(),
+            UndoOp::TaskSaving(batch) => self.cal_undo_saving_task_ticks(batch),
             UndoOp::FolderOrder(patches) => self.folder_undo_order(cx, patches),
             UndoOp::FilesMove(plans) => self.files_undo_move(cx, plans),
         }
@@ -459,7 +462,7 @@ impl Shell {
     }
 
     pub(super) fn toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::StatusAction(_) | Target::ToastClose(_));
+        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::RetryUndoSend(_) | Target::StatusAction(_) | Target::ToastClose(_));
         let pressed = self.pressed.filter(|&t| toast_target(t));
         match *event {
             Event::Press { x, y, button: Button::Left, .. } => {

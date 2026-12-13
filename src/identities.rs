@@ -539,8 +539,9 @@ pub fn note_tag(v: Option<&Value>, tag: &str, domain: Option<&str>) -> Value {
     if let Some(d) = domain {
         let mut sugg: Map<String, Value> = o.get("tagSuggestions").and_then(Value::as_object).cloned().unwrap_or_default();
         let mut list: Vec<Value> = sugg.get(d).and_then(Value::as_array).cloned().unwrap_or_default();
-        if !list.iter().any(|x| x.as_str() == Some(tag)) { list.push(json!(tag)); }
-        list.truncate(MAX_DOMAIN_SUGGESTIONS);
+        list.retain(|old| old.as_str().is_some_and(|old| !old.eq_ignore_ascii_case(tag)));
+        list.push(json!(tag));
+        list.drain(..list.len().saturating_sub(MAX_DOMAIN_SUGGESTIONS));
         sugg.insert(d.into(), Value::Array(list));
         o.insert("tagSuggestions".into(), Value::Object(sugg));
     }

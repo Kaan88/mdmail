@@ -53,6 +53,12 @@ pub(super) struct Slot {
 }
 
 impl Slot {
+    fn recovery_entry(&self, account: &str) -> crate::recovery::Entry {
+        let mut entry = crate::recovery::Entry::from_outgoing(&self.comp.recovery, account, &self.comp.title, &self.comp.of, self.comp.from_index, &self.out);
+        self.comp.keep_local_images(&mut entry);
+        entry
+    }
+
     fn land_attachments(&mut self, atts: Vec<jmap::Attachment>) {
         let _mode = self.out.rich_compose.map(compose::RichEditorScope::for_mode);
         let blobs: Vec<_> = atts.iter().map(|a| a.blob_id.clone()).collect();
@@ -154,17 +160,12 @@ impl Shell {
         let key = compose::content_key(&f);
         let state = compose::snapshot();
         let has_draft = state.draft_id().is_some();
-        let blank = k.is_blank() || (!has_draft && crate::autosave::unedited(key));
+        let uploading = self.dock.uploading(k.gen) > 0;
+        let blank = !k.should_keep_draft(has_draft, uploading);
         // an answered message's attachments on their way in from its own account (the quote's
         // pictures land only in the open composer)
         if self.comp.carrying == Some(k.gen) {
             self.status = super::composing::CARRYING.as_warning();
-            cx.request_redraw_all();
-            return false;
-        }
-        // a file on its way into a composer that holds nothing else: closing it would drop it
-        if parked::uploads_block_park(blank, self.dock.uploading(k.gen)) {
-            self.status = "Wait for the attachments to finish uploading.".as_info();
             cx.request_redraw_all();
             return false;
         }
@@ -175,7 +176,7 @@ impl Shell {
             return self.composer.is_none();
         }
         let save = if crate::autosave::in_flight() { Save::Waiting(crate::autosave::gen()) }
-            else if has_draft && crate::autosave::is_saved(key) { Save::Saved }
+            else if has_draft && crate::autosave::is_saved(key) && !uploading && !k.unresolved_clipboard_images() { Save::Saved }
             else { Save::Unsaved };
         let mut out = compose::outgoing(&f);
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
@@ -221,7 +222,16 @@ impl Shell {
     fn park_save(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
         let protected = self.dock.protected_drafts.clone();
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
+        let uploading = self.dock.slots.iter().find(|s| s.id == id).is_some_and(|s| self.dock.uploading(s.comp.gen) > 0);
         let Some(s) = self.dock.slot(id) else { return };
+        if parked::wait_for_inline_upload(s.comp.pending_clipboard_image(None), uploading, &mut s.save) {
+            s.then = Then::Stay;
+            return cx.request_redraw_all();
+        }
+        if uploading { return; }
+        if s.comp.unresolved_clipboard_images() {
+            return self.park_saved(cx, id, Err("Retry or remove the failed inline images before saving to the server.".into()), None);
+        }
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
         let mut o = s.out.clone();
         s.comp.saved_without_from = o.from.is_empty();
@@ -388,6 +398,7 @@ impl Shell {
         compose::restore(s.state);
         crate::rte::set_doc(s.doc);
         let mut k = s.comp;
+        k.retain_draft();
         if !parked::back_inline(k.inline.is_some(), open_here && !self.list_only() && !self.reading) { k.inline = None; }
         // a file still uploading for it follows it to its new generation
         self.dock.renames.push((k.gen, crate::autosave::gen()));
@@ -425,6 +436,37 @@ impl Shell {
 
     // ---------------- uploads that land late ----------------
 
+    pub(super) fn clipboard_image_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, cid: &str, result: Result<String, String>) {
+        let g = parked::resolve_gen(&self.dock.renames, gen);
+        let mut present = false;
+        let mut parked = None;
+        if let Some(k) = self.composer.as_mut().filter(|k| k.gen == g) {
+            if k.clipboard_image_result(cid, &result).is_some() {
+                k.body_dirty = true;
+                k.sync_body();
+                present = true;
+                if result.is_err() { self.dock.rec_key = 0; }
+            }
+        } else if let Some(slot) = self.dock.slots.iter_mut().find(|slot| slot.comp.gen == g) {
+            if let Some(doc) = slot.comp.clipboard_image_result(cid, &result) {
+                slot.doc = doc;
+                let _mode = slot.out.rich_compose.map(compose::RichEditorScope::for_mode);
+                slot.state.refresh_parked_body(&slot.doc, &mut slot.out);
+                slot.key = parked::rekey(slot.key, &[cid.to_string(), result.as_ref().cloned().unwrap_or_default()]);
+                if !slot.save.busy() { slot.save = Save::Unsaved; }
+                parked = Some((slot.id, slot.save.busy()));
+                present = true;
+            }
+        }
+        let error = result.err().filter(|_| present).map(|error| format!("Clipboard image: {error}"));
+        self.attachments_landed(cx, gen, Vec::new(), error);
+        if let Some((id, saving)) = parked {
+            self.rec_put_slot(id);
+            if !saving { self.park_save(cx, id); }
+        }
+        cx.request_redraw_all();
+    }
+
     /// Files picked for the composer of generation `gen` finished uploading (or failed): into
     /// that composer if it is the open one, else into the parked slot that holds it now (then
     /// saved again), so a park or resume during an upload loses no file.
@@ -438,7 +480,10 @@ impl Shell {
             None => { k.note = if uploading { "Uploading…".into() } else { String::new() }; k.note_error = false; }
         };
         if self.composer.as_ref().is_some_and(|k| k.gen == g) && crate::autosave::gen() == g {
-            if let Some(k) = self.composer.as_mut() { note(k); }
+            if let Some(k) = self.composer.as_mut() {
+                note(k);
+                if !atts.is_empty() { k.retain_draft(); }
+            }
             compose::add_attachments(atts);
             if self.comp.quitting {
                 if let Some(why) = &error_note { self.quit_refused(cx, why); }
@@ -455,7 +500,12 @@ impl Shell {
             else { self.status = why.clone().as_error(); }
         }
         if atts.is_empty() {
-            if let Some(s) = self.dock.slot(id) { note(&mut s.comp); }
+            if let Some(s) = self.dock.slot(id) {
+                note(&mut s.comp);
+                if !uploading && error_note.is_some() && s.save == Save::Unsaved && !s.comp.unresolved_clipboard_images() {
+                    self.park_save(cx, id);
+                }
+            }
             self.quit_when_done(cx);
             return cx.request_redraw_all();
         }
@@ -683,7 +733,7 @@ impl Shell {
         let failed: Vec<u64> = self.dock.slots.iter().filter(|s| matches!(s.save, Save::Failed(_) | Save::Unsaved)).map(|s| s.id).collect();
         for id in &failed { self.park_save(cx, *id); }
         // offline, the retry fails at once: the user settles it from the chip
-        let again = self.dock.slots.iter().any(|s| matches!(s.save, Save::Failed(_)));
+        let again = self.dock.slots.iter().any(|s| matches!(s.save, Save::Failed(_) | Save::NeedsOpening));
         self.dock.switch_wait = !failed.is_empty() && !again;
         self.status = if again { parked::switch_note(true).as_warning() }
             else if failed.is_empty() { parked::switch_note(false).as_warning() }
@@ -712,8 +762,8 @@ impl Shell {
             return;
         };
         if s.comp.recovery.is_empty() { s.comp.recovery = crate::recovery::new_id(); }
-        let e = crate::recovery::Entry::from_outgoing(&s.comp.recovery, &account, &s.comp.title, &s.comp.of, s.comp.from_index, &s.out);
-        if crate::recovery::put(e).is_ok() { self.dock.rec_slots.remove(&id); }
+        s.comp.recovery_failed = crate::recovery::put(s.recovery_entry(&account)).is_err();
+        if !s.comp.recovery_failed { self.dock.rec_slots.remove(&id); }
         else { self.dock.rec_slots.insert(id); }
     }
 
@@ -739,18 +789,26 @@ impl Shell {
     /// The autosave tick with the open composer's content `key`: while the server lacks it, the
     /// recovery store holds it (written when it changed); once the server has it, it goes.
     pub(super) fn recovery_tick(&mut self, key: u64, f: &compose::Fields) {
-        let retry = self.composer.as_ref().is_some_and(|k| k.recovery_failed);
-        if crate::autosave::is_saved(key) && !retry {
+        let Some(k) = self.composer.as_ref() else { return };
+        if !k.should_keep_draft(compose::snapshot().draft_id().is_some(), self.dock.uploading(k.gen) > 0) { return; }
+        let retry = k.recovery_failed;
+        let local_images = k.unresolved_clipboard_images();
+        if crate::autosave::is_saved(key) && !retry && !local_images {
             if let Some(draft) = compose::snapshot().draft_id() { self.recovery_saved(key, draft); }
             return;
         }
-        if !retry && (crate::autosave::unedited(key) || key == self.dock.rec_key || !compose::worth_keeping(f)) { return; }
+        if !retry && key == self.dock.rec_key && self.dock.rec_written.is_some() { return; }
+        self.rec_put_open(key, f);
+    }
+
+    fn rec_put_open(&mut self, key: u64, f: &compose::Fields) {
         let account = self.rec_account();
         let Some(k) = self.composer.as_mut() else { return };
         if k.busy == Some("Sending\u{2026}") { return; }
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
-        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
+        let mut entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
+        k.keep_local_images(&mut entry);
         k.recovery_failed = crate::recovery::put(entry).is_err();
         if !k.recovery_failed {
             self.dock.rec_written = Some(k.recovery.clone());
@@ -845,8 +903,12 @@ impl Shell {
     fn recovery_restore_verified(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.dock.recovered.is_empty() { return; }
         let (ids, kept_original) = self.recover_slots();
-        for id in ids { self.park_save(cx, id); }
-        self.status = if kept_original {
+        for &id in &ids { self.park_save(cx, id); }
+        self.status = if self.dock.slots.iter().any(|s| ids.contains(&s.id) && s.save == Save::NeedsOpening) {
+            "Open the recovered draft to finish uploading its images."
+        } else if self.dock.slots.iter().any(|s| ids.contains(&s.id) && s.comp.unresolved_clipboard_images()) {
+            "Open the recovered draft to retry its inline images."
+        } else if kept_original {
             "Recovered copies are being saved to Drafts. The original drafts were kept."
         } else {
             "Recovered drafts restored: they are being saved to Drafts."
@@ -878,6 +940,8 @@ impl Shell {
             compose::commit_rich_document(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);
+            comp.retain_draft();
+            comp.restore_local_image_failures(&e);
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
             comp.read_receipt = e.read_receipt;
@@ -957,8 +1021,36 @@ impl Shell {
     /// Quitting: every parked draft the server lacks is saved (true when any must be waited for).
     pub(super) fn park_quit(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         let ids: Vec<u64> = self.dock.slots.iter().filter(|s| matches!(s.save, Save::Unsaved | Save::Failed(_))).map(|s| s.id).collect();
-        for id in ids { self.park_save(cx, id); }
+        for id in ids {
+            if !self.comp.quitting { break; }
+            self.park_save(cx, id);
+        }
         self.dock.unsaved() > 0
+    }
+
+    /// Confirm fresh recovery copies of content the server does not yet hold.
+    pub(super) fn persist_quit_drafts(&mut self) -> bool {
+        let open = self.composer.as_mut().and_then(|k| {
+            if !k.should_keep_draft(compose::snapshot().draft_id().is_some(), self.dock.uploading(k.gen) > 0) { return None; }
+            k.sync_body();
+            let fields = k.saved_form();
+            let key = compose::content_key(&fields);
+            (!crate::autosave::is_saved(key) || k.unresolved_clipboard_images()).then_some((key, fields))
+        });
+        if let Some((key, fields)) = open { self.rec_put_open(key, &fields); }
+        let ids: Vec<_> = self.dock.slots.iter().filter(|s| s.save != Save::Saved).map(|s| s.id).collect();
+        for id in ids { self.rec_put_slot(id); }
+        self.dock.rec_slots.is_empty() && self.composer.as_ref().is_none_or(|k| !k.recovery_failed)
+    }
+
+    pub(super) fn discard_parked_draft(&mut self, id: u64) -> bool {
+        let Some(i) = self.dock.slots.iter().position(|s| s.id == id && !s.save.busy()) else { return false };
+        let slot = self.dock.slots.remove(i);
+        self.dock.rec_slots.remove(&id);
+        self.recovery_done(&slot.comp.recovery, slot.state.draft_account());
+        if let Some(draft) = slot.state.draft_id() { self.destroy_draft(draft.to_owned(), slot.state.draft_account(), true); }
+        self.refresh_protected_drafts();
+        true
     }
 
     // ---------------- the dock on screen ----------------
@@ -1548,6 +1640,76 @@ mod tests {
         assert!(entries.iter().any(|draft| draft.id == id && draft.text == "Last keystrokes before the connection was rejected"));
         assert!(!crate::recovery::left_for(&shell.demo_login(1), &[]).iter().any(|draft| draft.id == id));
         crate::recovery::remove_checked(&id).unwrap();
+    }
+
+    #[test]
+    fn pr69_r5_22_switching_unchanged_local_drafts_keeps_pngs_and_retry() {
+        use crate::rte::model::Kind;
+        let account = "round-five";
+        for both_fail in [false, true] {
+            compose::reset();
+            let mut shell = Shell::new(true);
+            let fixture = |id: &str, subject: &str, fails: bool| {
+                let cid = format!("{id}@example.test");
+                let html = fails.then(|| format!("<p>Review the plan.</p><img src=\"cid:{cid}\" alt=\"Plan\">"));
+                let mut entry = crate::recovery::Entry::from_outgoing(id, account, "New message", "", 0, &jmap::Outgoing {
+                    rich_compose: Some(true), subject: subject.into(), text: "Review the plan.".into(), html,
+                    replaces_draft: (!fails).then(|| "server-budget".into()),
+                    ..Default::default()
+                });
+                if fails {
+                    let mut image = crate::rte::clipboard_image(arboard::ImageData {
+                        width: 1, height: 1, bytes: vec![0, 0, 255, 255].into(),
+                    }).unwrap();
+                    image.cid = Some(cid);
+                    entry.keep_local_images([(&image, Some("Upload refused"))].into_iter());
+                }
+                entry
+            };
+            shell.dock.recovered = vec![fixture("budget", "Budget revision", both_fail), fixture("client", "Client itinerary", true)];
+            shell.recover_slots();
+            let dir = std::env::temp_dir().join(format!("mdmail-switch-test-{}", crate::recovery::new_id()));
+            let path = dir.join("drafts.json");
+            // Use the same baseline and park decision on each side of a chip switch.
+            for id in ["budget", "client", "budget"] {
+                let index = shell.dock.slots.iter().position(|slot| slot.comp.recovery == id).unwrap();
+                let mut slot = shell.dock.slots.remove(index);
+                compose::restore(slot.state.clone());
+                crate::rte::set_doc(slot.doc.clone());
+                let fields = slot.comp.saved_form();
+                let key = compose::content_key(&fields);
+                let saved = slot.state.draft_id().is_some();
+                crate::autosave::start(key, compose::cheap_key(&fields), saved);
+                assert!(slot.comp.should_keep_draft(saved, false), "switching away would discard {id}");
+                if !saved {
+                    slot.out = compose::outgoing(&fields);
+                    crate::recovery::put_at(&path, slot.recovery_entry(account)).unwrap();
+                }
+                shell.dock.slots.push(slot);
+            }
+            let saved = crate::recovery::read_at(&path);
+            for id in if both_fail { vec!["budget", "client"] } else { vec!["client"] } {
+                let entry = saved.iter().find(|entry| entry.id == id).unwrap();
+                assert_eq!(entry.subject, if id == "client" { "Client itinerary" } else { "Budget revision" });
+                let cid = format!("{id}@example.test");
+                assert_eq!(entry.local_image_failures().collect::<Vec<_>>(), [(cid.as_str(), "Upload refused")]);
+                let (doc, _, _) = entry.document();
+                let image = doc.blocks.iter().find_map(|block| match &block.kind { Kind::Image(image) => Some(image), _ => None }).unwrap();
+                assert_eq!(crate::rte::image_pixels(image).unwrap().get_pixel(0, 0).0, [0, 0, 255, 255]);
+                let slot = shell.dock.slots.iter_mut().find(|slot| slot.comp.recovery == id).unwrap();
+                assert!(!slot.comp.upload_inline_image(&cid));
+                slot.comp.resolve_failed_clipboard_images(false);
+                assert!(slot.comp.upload_inline_image(&cid));
+            }
+            std::fs::remove_file(&path).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+        }
+        let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+        let mut fresh = Composer::new("New message", "", &opening);
+        assert!(!fresh.should_keep_draft(false, false));
+        fresh.set_text(composer::Fld::Subject, "Temporary subject");
+        fresh.set_text(composer::Fld::Subject, "");
+        assert!(fresh.should_keep_draft(false, false));
     }
 
     #[test]
