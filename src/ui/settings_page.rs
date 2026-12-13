@@ -21,6 +21,7 @@ use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::settings::{ControlPress, FieldSuffix, Form, LayoutPreview, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
 use mdshared_ui::theme::Palette;
+use mdshared_ui::toggle::{self, Toggle};
 use mdshared_ui::menu::{Item, MarkedItem};
 use serde_json::{json, Value};
 
@@ -522,7 +523,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), Back, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, SecurityAdvanced }
+enum SetHit { Nav(usize), Back, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced }
 
 /// The settings view's state.
 pub struct Page {
@@ -535,8 +536,8 @@ pub struct Page {
     disabled: std::collections::HashSet<String>,
     reveal_match: bool,
     security_focus: Option<&'static str>,
-    security_advanced: bool,
-    security_advanced_rect: Rect,
+    show_advanced: bool,
+    advanced_rect: Rect,
     security_width: f32,
     match_flash: Option<usize>,
     scope: String,
@@ -637,7 +638,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, security_advanced: true, security_advanced_rect: Rect::default(), security_width: security::COLUMN_W, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), security_width: security::COLUMN_W, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -793,6 +794,7 @@ impl Page {
     /// page is the same.
     pub fn load(&mut self) {
         let s = Settings::load();
+        self.show_advanced = s.bool(settings::SHOW_ADVANCED_KEY, true);
         let id = self.tab_id().to_string();
         if id == settings::page::AI && self.ai_form.is_none() {
             self.ai_form = Some(if self.store { crate::assistant::config::Settings::load() } else { ai::for_file() });
@@ -872,10 +874,13 @@ impl Page {
                 rows = results;
             }
         }
-        if id == settings::page::SECURITY {
-            if !self.security_advanced && self.query.is_empty() { security::hide_advanced(&mut rows); }
-            security::prepare_rows(&mut rows);
+        if !self.show_advanced && self.query.is_empty() {
+            match id.as_str() {
+                settings::page::SECURITY => security::hide_advanced(&mut rows),
+                _ => {}
+            }
         }
+        if id == settings::page::SECURITY { security::prepare_rows(&mut rows); }
         self.title = if self.accounts_only { "Manage accounts".into() } else { s.title(&id) };
         self.set_form_rows(rows);
         if editor_changed {
@@ -1955,15 +1960,13 @@ impl Page {
         true
     }
 
-    /// The button at a point: a page in the list, the editor's Save and Cancel, or the AI page's Save.
+    /// The button at a point, including sidebar controls and editor actions.
     fn button_at(&self, x: f32, y: f32) -> Option<SetHit> {
         if let Some(i) = self.nav_at(x, y) { return Some(SetHit::Nav(i)); }
+        if self.advanced_rect.contains(x, y) { return Some(SetHit::Advanced); }
         if self.single && !self.back_list && self.back.contains(x, y) { return Some(SetHit::Back); }
         if let Some(l) = self.lines.as_ref() {
             return if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
-        }
-        if self.tab_id() == settings::page::SECURITY && self.query.is_empty() && self.security_advanced_rect.contains(x, y) {
-            return Some(SetHit::SecurityAdvanced);
         }
         if !self.dropdown_open() {
             if let Some(hit) = self.ai_split.at(x, y) { return Some(SetHit::AiSplit(hit)); }
@@ -1980,9 +1983,9 @@ impl Page {
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.close_lines(false),
-            SetHit::SecurityAdvanced => {
+            SetHit::Advanced => {
                 self.flush_deferred();
-                self.security_advanced = !self.security_advanced;
+                Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(!self.show_advanced)));
                 self.load();
                 Act::Redraw
             }
@@ -2127,17 +2130,16 @@ impl Page {
     /// the selection, a double click selects a word and a triple click everything, and a drag
     /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
     pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
-        if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
-        // a page in the list and the AI page's Save act on release over the one the press was on
-        if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
-        if self.button_at(x, y) == Some(SetHit::SecurityAdvanced) {
-            self.press.arm(Some(SetHit::SecurityAdvanced));
+        let hit = self.button_at(x, y);
+        // Sidebar controls act on release, even with an editor open beside them.
+        if matches!(hit, Some(SetHit::Nav(_) | SetHit::Advanced)) {
+            self.press.arm(hit);
             return Act::Redraw;
         }
+        if self.lines.is_some() { return self.lines_press(x, y); }
         if self.in_list() { return Act::None; }
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if let Some(action) = self.filter_press(x, y) { return action; }
-        let hit = self.button_at(x, y);
         if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_))) { self.press.arm(hit); }
         else { self.press.cancel(); }
         // a press beside the card closes an open dropdown, never the view: the card is the page
@@ -2449,6 +2451,7 @@ impl Page {
             }
             self.nav.clear();
             self.nav_area = Rect::default();
+            self.advanced_rect = Rect::default();
             self.find_rect = Rect::default();
             self.find_focus = false;
             let bar = Rect::new(area.x, area.y, area.w, button::HEIGHT + 16.0);
@@ -2478,11 +2481,16 @@ impl Page {
         let look = field::Look { focused: self.find_focus, ..field::Look::default() };
         crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.find, look, super::caret::on(caret_on && self.find_focus, fr));
         let mut bottom = area.bottom();
-        self.security_advanced_rect = Rect::default();
-        if self.tab_id() == settings::page::SECURITY && self.query.is_empty() && area.w >= 174.0 && area.h >= 160.0 {
+        self.advanced_rect = Rect::default();
+        if !self.accounts_only && area.w >= 174.0 && area.h >= 160.0 {
             bottom -= NAV_ROW;
-            self.security_advanced_rect = Rect::new(area.x + 4.0, bottom, area.w - 12.0, NAV_ROW);
-            security::draw_advanced(p, pal, self.security_advanced_rect, self.security_advanced, self.press.is(&SetHit::SecurityAdvanced));
+            let r = Rect::new(area.x + 4.0, bottom, area.w - 12.0, NAV_ROW);
+            self.advanced_rect = r;
+            p.fill(Rect::new(r.x + 8.0, r.y, r.w - 16.0, 1.0), pal.line);
+            p.text(Face::Ui, 12.0, r.x + 10.0, r.cy(), "Show advanced settings", pal.muted, r.w - 55.0);
+            let switch = Rect::new(r.right() - 43.0, r.cy() - 9.0, 32.0, 18.0);
+            let look = toggle::Look { pressed: self.press.is(&SetHit::Advanced), ..Default::default() };
+            toggle::draw_toggle(p, pal, switch, &Toggle::new(self.show_advanced), look);
         }
         let nav = Rect::new(area.x, fr.bottom() + 6.0, area.w, (bottom - fr.bottom() - 6.0).max(0.0));
         self.nav_area = nav;
@@ -4185,6 +4193,45 @@ mod tests {
                 assert!(page.rows.iter().any(|r| r.label == "Credential store unavailable"));
             }
         }
+    }
+
+    #[test]
+    fn sidebar_advanced_switch_persists_across_pages_and_leaves_search_results_visible() {
+        use crate::{jmap::Client, security as sec, server_settings};
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = settings::CacheScope::new();
+        let mut client = Client::fake("http://127.0.0.1:1", "a", &[], |_| unreachable!());
+        client.bind_login(client.login_descriptor(&client.base, &client.username).new(), false);
+        let cache = server_settings::Shared::default();
+        sec::read_own_client_with(&client, &cache, |_| Ok(None)).unwrap()(&client, &cache).unwrap();
+
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.show_advanced, "advanced settings are shown on a fresh profile");
+        assert!(page.open_id(settings::page::GENERAL));
+        let mut bitmap = mdshared_text::Bitmap::new(200, 720);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let bounds = Rect::new(0.0, 0.0, 200.0, 720.0);
+        page.draw_list(&mut painter, &pal, bounds, Metrics::DEFAULT.text, Metrics::DEFAULT.radius, false, &mut Animator::new());
+        let footer = page.advanced_rect;
+        assert_eq!(footer.bottom(), bounds.bottom());
+        assert_eq!(page.press(footer.cx(), footer.cy(), Mods::default(), 1), Act::Redraw);
+        assert_eq!(page.release(footer.cx(), footer.cy()), Act::Redraw);
+        assert!(!page.show_advanced);
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(scope.file()).unwrap()).unwrap();
+        assert_eq!(stored[settings::SHOW_ADVANCED_KEY], false);
+
+        let mut reopened = Page::new(false, settings::Account::default());
+        assert!(!reopened.show_advanced);
+        reopened.srv = Some(cache);
+        assert!(reopened.open_id(settings::page::SECURITY));
+        assert!(!reopened.rows.iter().any(|r| r.label == "Your own sign-in client" || r.key == "server.sec.client.id"));
+        reopened.search("Client ID");
+        assert_eq!(reopened.tab_id(), settings::page::SECURITY);
+        assert!(reopened.rows.iter().any(|r| r.key == "server.sec.client.id"));
+        reopened.search("");
+        assert!(!reopened.rows.iter().any(|r| r.key == "server.sec.client.id"));
     }
 
     #[test]

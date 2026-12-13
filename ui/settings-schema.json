@@ -1,5 +1,5 @@
 {
- "preferences": {"spellingDictionary": "spellingDictionary"},
+ "preferences": {"spellingDictionary": "spellingDictionary", "settings.showAdvanced": "toggle"},
  "tabs": [
   {
    "id": "account",

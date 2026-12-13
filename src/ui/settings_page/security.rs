@@ -119,14 +119,6 @@ fn left_of_control(form: &Form, index: usize, row: Rect) -> f32 {
     if control.w > 0.0 { control.x } else { row.right() - 12.0 }
 }
 
-pub(super) fn draw_advanced(p: &mut Painter, pal: &Palette, r: Rect, on: bool, pressed: bool) {
-    use mdshared_ui::toggle::{self, Look, Toggle};
-    p.fill(Rect::new(r.x + 8.0, r.y, (r.w - 16.0).max(0.0), 1.0), pal.line);
-    p.text(Face::Ui, 12.0, r.x + 10.0, r.cy(), "Show advanced settings", pal.muted, (r.w - 55.0).max(0.0));
-    let switch = Rect::new(r.right() - 43.0, r.cy() - 9.0, 32.0, 18.0);
-    toggle::draw_toggle(p, pal, switch, &Toggle::new(on), Look { pressed, ..Default::default() });
-}
-
 fn note(p: &mut Painter, pal: &Palette, row: Rect, title: &str, help: &str, fill: Rgb, ink: Rgb) {
     p.fill(row, fill);
     let (x, w) = (row.x + 12.0, (row.w - 24.0).max(0.0));
