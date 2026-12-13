@@ -459,6 +459,27 @@ mod tests {
     }
 
     #[test]
+    fn narrow_editor_keeps_the_field_and_text_origin_inside_the_clip() {
+        let shared = new_editor();
+        let mut page = page_with_cache(&shared);
+        let mut bitmap = mdshared_text::Bitmap::new(300, 650);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
+            Rect::new(0.0, 0.0, 300.0, 650.0), &crate::ui::metrics::Metrics::DEFAULT,
+            true, &mut mdshared_ui::anim::Animator::new());
+        let body = page.form.body_rect();
+        for key in ["server.rule.name", "server.rule.condition.value:0"] {
+            let index = page.row_by_key(crate::settings::page::FILTERS, key).unwrap();
+            assert!(page.form.focus_row(page.control_id(index)));
+            let field = page.form.control_rect(page.form_index(index).unwrap());
+            // The pinned painter starts text and the caret 10 px inside the text field.
+            assert!(body.contains(field.x + 10.0, field.cy()), "{key}: {field:?} in {body:?}");
+            assert!(field.x >= body.x && field.right() <= body.right() - super::super::SCROLLBAR_LANE);
+        }
+    }
+
+    #[test]
     fn completed_preview_keeps_pending_name_text_and_caret() {
         let shared = new_editor();
         server_settings::edit("server.rule.condition.value:0", &json!("reports"), &shared);

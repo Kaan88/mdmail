@@ -88,7 +88,7 @@ fn action_help(r: &SettingRow) -> String {
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             lines_preview(&r.text, &r.desc),
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
-        "button" | "meter" | "identity" | "account-card" => r.desc.clone(),
+        "button" | "meter" | "identity" | "account-card" | "memory-note" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -529,7 +529,14 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), Back, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced }
+enum SetHit { Nav(usize), Back, PageAccount, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced }
+
+#[derive(Default)]
+struct AccountHeading {
+    chooser: Rect,
+    focused: bool,
+    hovered: bool,
+}
 
 /// The settings view's state.
 pub struct Page {
@@ -545,6 +552,7 @@ pub struct Page {
     show_advanced: bool,
     advanced_rect: Rect,
     form_width: f32,
+    account_heading: AccountHeading,
     match_flash: Option<usize>,
     scope_notes: std::collections::HashMap<String, catalog::Scope>,
     /// The keystore may be read and written (a live session outside the automation).
@@ -645,7 +653,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -737,6 +745,7 @@ impl Page {
         self.stash_lines();
         self.hide_ai_keys();
         let was = self.tab;
+        self.account_heading = AccountHeading::default();
         self.query = q;
         self.reveal_match = !self.query.is_empty() && !self.in_list();
         self.match_flash = None;
@@ -792,6 +801,17 @@ impl Page {
     pub fn scroll_key(&self, side: bool) -> (f32, f32) { (if side { 0.0 } else { self.nav_scroll }, self.form.scroll()) }
 
     pub fn tab_id(&self) -> &str { self.tabs.get(self.tab).map(|t| t.id.as_str()).unwrap_or("") }
+
+    fn shows_page_account(&self) -> bool {
+        catalog::account_page(self.tab_id()) && !self.account.email.is_empty()
+            && self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).nth(1).is_some()
+    }
+
+    pub(super) fn header_account_anchor(&self) -> Option<Rect> {
+        let r = self.account_heading.chooser;
+        (r.w > 0.0 && self.shows_page_account() && !self.in_list() && self.lines.is_none()
+            && !self.filter_editor_open()).then_some(r)
+    }
 
     pub(super) fn toggle_account_addresses(&mut self) {
         if self.tab_id() != settings::page::ACCOUNT { return; }
@@ -872,7 +892,6 @@ impl Page {
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
-        if is_editor(&rows) { rows.retain(|r| r.key != "settings.account"); }
         if id == settings::page::FILTERS && !is_editor(&rows) {
             if self.query.is_empty() {
                 let mut cards = Vec::new();
@@ -1312,9 +1331,6 @@ impl Page {
                 !sync_only && !row.key.starts_with("deviceSync.")
             });
         }
-        if catalog::account_page(id) && self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1 {
-            rows.insert(0, row_of("button", "settings.account".into(), "", "", "Switch account"));
-        }
         without_store_rows(rows, self.store)
     }
 
@@ -1443,7 +1459,9 @@ impl Page {
             if let Some(id) = control.as_ref().and_then(Row::id) {
                 if catalog::dependency(&row.key).is_some() {
                     self.form.show_as_child(id);
-                    self.form.set_disabled(id, self.disabled.contains(&row.key).then(|| row.desc.clone()));
+                    let reason = self.disabled.contains(&row.key)
+                        .then(|| self.scope_help(&row.key, &row.desc).unwrap_or_else(|| row.desc.clone()));
+                    self.form.set_disabled(id, reason);
                 }
                 if matches!(control, Some(Row::Toggle { .. })) {
                     if matches!(row.kind.as_str(), "model" | "account-folder") {
@@ -1507,9 +1525,7 @@ impl Page {
             // every action row is told its line, an empty one too: the marks are kept by id
             // through `set_rows`, and the id may now be another row
             if matches!(control, Some(Row::Action { .. })) {
-                let help = if row.key == "settings.account" && self.tab_id() != settings::page::ACCOUNT {
-                    self.account.email.clone()
-                } else { action_help(row) };
+                let help = action_help(row);
                 let help = self.scope_help(&row.key, &help).unwrap_or(help);
                 self.form.describe_action(control.as_ref().and_then(Row::id).unwrap(), help);
             }
@@ -1547,6 +1563,7 @@ impl Page {
         if i >= self.tabs.len() || !(self.shown.contains(&i) || self.query.is_empty() && self.hidden_reason(&self.tabs[i].id).is_some()) { return false; }
         self.flush_deferred();
         self.stash_lines();
+        self.account_heading = AccountHeading::default();
         if i != self.tab { self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
         self.tab = i;
         self.reshow();
@@ -2080,6 +2097,7 @@ impl Page {
             return if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
         }
         if !self.dropdown_open() {
+            if self.header_account_anchor().is_some_and(|r| r.contains(x, y)) { return Some(SetHit::PageAccount); }
             if let Some(hit) = self.ai_split.at(x, y) { return Some(SetHit::AiSplit(hit)); }
         }
         (self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y)).then_some(SetHit::AiSave)
@@ -2090,6 +2108,7 @@ impl Page {
         match h {
             SetHit::Nav(i) => { if i != self.tab || self.back_list || !self.query.is_empty() { self.open(i); } self.back_list = false; Act::Redraw }
             SetHit::Back => { self.show_list(); Act::Redraw }
+            SetHit::PageAccount => { self.flush_deferred(); Act::Button("settings.account".into()) }
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
@@ -2101,6 +2120,14 @@ impl Page {
                 Act::Redraw
             }
         }
+    }
+
+    fn focus_account_heading(&mut self, r: Rect) {
+        self.flush_deferred();
+        // Clear the toolkit form's focus ring before moving to the fixed header.
+        self.form.press(r.cx(), r.cy(), Mods::default(), 1);
+        self.account_heading.focused = true;
+        self.kb = true;
     }
 
     /// A press while the editor is open: its buttons arm (the text area takes its own presses).
@@ -2187,6 +2214,30 @@ impl Page {
             self.open(self.shown[j]);
             return Act::Redraw;
         }
+        let chooser = self.header_account_anchor().filter(|_| !self.dropdown_open());
+        if let Some(r) = chooser {
+            if self.account_heading.focused {
+                if matches!(key, KeyName::Enter | KeyName::Space | KeyName::Down) && !mods.ctrl && !mods.alt && !mods.control {
+                    self.kb = true;
+                    return if repeat { Act::None } else { self.button_act(SetHit::PageAccount) };
+                }
+                if *key != KeyName::Tab || mods.ctrl || mods.alt || mods.control { return Act::Unused; }
+                self.account_heading.focused = false;
+                if mods.shift { return Act::Unused; }
+                self.kb = true;
+                for i in 0..self.form.rows().len() {
+                    if self.form.rows()[i].id().is_some_and(|id| self.form.focus_row(id)) {
+                        self.form.key_with_repeat(key, mods, typed, false);
+                        return Act::Redraw;
+                    }
+                }
+                return Act::Unused;
+            }
+            if *key == KeyName::Tab && !mods.shift && !mods.ctrl && !mods.alt && !mods.control && !self.kb {
+                self.focus_account_heading(r);
+                return Act::Redraw;
+            }
+        }
         // Escape in a field showing refused text puts back the saved value
         if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.pending.is_none() {
             let tab = self.tab_id().to_string();
@@ -2231,6 +2282,11 @@ impl Page {
         }
         // the page is not a dialog: Escape does not leave it
         if o == Outcome::Closed { o = Outcome::Unused; }
+        if let Some(r) = chooser.filter(|_| o == Outcome::Unused && *key == KeyName::Tab && mods.shift
+            && !mods.ctrl && !mods.alt && !mods.control) {
+            self.focus_account_heading(r);
+            return Act::Redraw;
+        }
         let a = self.outcome(o);
         if enter { let f = self.flush(); if f != Act::None { return f; } }
         match self.after_focus() { Act::None => a, b => b }
@@ -2244,6 +2300,13 @@ impl Page {
     /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
     pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
         let hit = self.button_at(x, y);
+        self.account_heading.focused = hit == Some(SetHit::PageAccount);
+        if self.account_heading.focused {
+            self.form.press(x, y, mods, clicks);
+            self.kb = false;
+            self.press.arm(hit);
+            return Act::Redraw;
+        }
         // Sidebar controls act on release, even with an editor open beside them.
         if matches!(hit, Some(SetHit::Nav(_) | SetHit::Advanced)) {
             self.press.arm(hit);
@@ -2317,7 +2380,7 @@ impl Page {
     /// The edit menu of the text row at `x`, `y` (or the one with the keyboard for `None`): Cut,
     /// Copy, Paste and Select all, the row taking the keyboard. None off a text row.
     pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textarea::MenuAction>>> {
-        if self.lines.is_some() || (at.is_none() && !self.ai_form_has_focus()) { return None; }
+        if self.lines.is_some() || (at.is_none() && (!self.ai_form_has_focus() || self.account_heading.focused)) { return None; }
         let items = self.form.edit_menu(at)?;
         self.ai_split.focus = ai_split::Focus::Form;
         self.kb = at.is_none();
@@ -2341,7 +2404,9 @@ impl Page {
         let changed = h != self.hover;
         self.hover = h;
         let card = self.filter_pointer(x, y);
-        self.ai_split.pointer_move(x, y) || changed || card
+        let account = self.header_account_anchor().is_some_and(|r| r.contains(x, y));
+        let account_changed = std::mem::replace(&mut self.account_heading.hovered, account) != account;
+        self.ai_split.pointer_move(x, y) || changed || card || account_changed
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -2388,6 +2453,7 @@ impl Page {
 
     /// The rectangle of the text row (one with a caret) the keyboard is on.
     fn focused_text_row(&self) -> Option<Rect> {
+        if self.account_heading.focused { return None; }
         if !self.ai_form_has_focus() { return None; }
         let i = self.form_row_index(self.form.focused_text_id()?)?;
         self.rows.get(i).filter(|r| matches!(r.kind.as_str(), "text" | "password"))?;
@@ -2535,6 +2601,7 @@ impl Page {
         self.flush_deferred();
         self.drop_refused();
         self.stash_lines();
+        self.account_heading = AccountHeading::default();
         let _ = self.form.key_with_repeat(&KeyName::Escape, Mods::default(), None, false);
         self.back_list = true;
         self.back = Rect::default();
@@ -2698,7 +2765,9 @@ impl Page {
         p.fill(page, pal.page);
         self.ai_split.clear_rects();
         self.ai_save = Rect::default();
+        self.account_heading.chooser = Rect::default();
         if self.shown.is_empty() {
+            self.account_heading.focused = false;
             super::states::empty(p, pal, m, page, super::icons::SEARCH, None,
                 "No settings match", "Try another word or clear the search.", super::states::Extra::None);
             return;
@@ -2715,12 +2784,39 @@ impl Page {
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
         let subtitle_extra = ((m.text - Metrics::DEFAULT.text) * 1.38).max(0.0);
         let width = (page.w - 2.0 * pad).max(0.0);
-        p.text(Face::Semibold, m.text_display, page.x + pad - 3.0, page.y + 35.0 + title_extra / 2.0, &self.title, pal.text, width);
+        let title_x = page.x + pad - 3.0;
+        let title_y = page.y + 35.0 + title_extra / 2.0;
+        let mut title_width = width;
+        let mut account_line = 0.0;
+        let shows_account = self.shows_page_account();
+        if shows_account && !filter_editor {
+            let address = &self.account.email;
+            let after_title = title_x + p.measure(Face::Semibold, m.text_display, &self.title) + 16.0;
+            let right = title_x + width;
+            let address_width = p.measure(Face::Ui, m.text, address);
+            let chooser_width = (address_width + 40.0).clamp(160.0, 260.0);
+            if self.lines.is_none() && right - after_title >= chooser_width {
+                let r = Rect::new(right - chooser_width, title_y - button::HEIGHT / 2.0, chooser_width, button::HEIGHT);
+                self.account_heading.chooser = r;
+                super::calendar_dropdown::draw_field(p, pal, r, address, None,
+                    self.account_heading.hovered || self.press.is(&SetHit::PageAccount),
+                    self.account_heading.focused && self.kb && caret_on && !self.find_focus);
+                title_width = r.x - title_x - 12.0;
+            } else if right - after_title >= address_width {
+                p.text(Face::Ui, m.text, after_title, title_y, address, pal.muted, right - after_title);
+                title_width = after_title - title_x - 8.0;
+            } else {
+                account_line = m.text * 1.5;
+                p.text(Face::Ui, m.text, title_x, page.y + 64.0 + title_extra, address, pal.muted, width);
+            }
+        }
+        if self.account_heading.chooser.w == 0.0 { self.account_heading.focused = false; }
+        p.text(Face::Semibold, m.text_display, title_x, title_y, &self.title, pal.text, title_width);
         let sub = if self.accounts_only { "Saved sign-ins on this device." } else { subtitle(self.tab_id()) };
         if !sub.is_empty() {
-            p.text(Face::Ui, m.text, page.x + pad - 3.0, page.y + 64.0 + title_extra + subtitle_extra / 2.0, sub, pal.muted, width);
+            p.text(Face::Ui, m.text, title_x, page.y + 64.0 + title_extra + account_line + subtitle_extra / 2.0, sub, pal.muted, width);
         }
-        let body_top = page.y + TITLE_H + title_extra + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
+        let body_top = page.y + TITLE_H + title_extra + account_line + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
         // the find box has the keyboard: no caret in the page (two carets otherwise)
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
@@ -2733,7 +2829,17 @@ impl Page {
             let w = (page.w - 26.0).clamp(1.0, 640.0);
             let shell = Rect::new(page.cx() - w / 2.0, page.y + 20.0, w, (page.h - 40.0).max(0.0));
             p.frame(shell, super::tokens::RADIUS_CARD, pal.popup, pal.popup_line);
-            body = Rect::new(shell.x + 16.0, shell.y + 12.0, (shell.w - 32.0).max(0.0), (shell.h - 24.0).max(0.0));
+            // The 266 px body fits the pinned form's 230 px field, its row inset
+            // and the scrollbar lane, with room before the field's left edge.
+            let inset = ((shell.w - 266.0) / 2.0).clamp(4.0, 16.0);
+            let caption = if shows_account { m.text * 1.6 } else { 0.0 };
+            let x = shell.x + inset;
+            let w = (shell.w - 2.0 * inset).max(0.0);
+            if shows_account {
+                p.text(Face::Ui, m.text, x, shell.y + 12.0 + caption / 2.0,
+                    &format!("For {}", self.account.email), pal.muted, w);
+            }
+            body = Rect::new(x, shell.y + 12.0 + caption, w, (shell.h - 24.0 - caption).max(0.0));
             editor_palette.page = pal.popup;
             &editor_palette
         } else {
@@ -4060,6 +4166,75 @@ mod tests {
         page.search("show system notifications");
         assert_eq!(page.tab_id(), settings::page::NOTIFICATIONS);
         assert!(note_at(&page, crate::notify::DEVICE_KEY));
+    }
+
+    #[test]
+    fn disabled_notification_previews_keep_the_device_note() {
+        let _scope = settings::CacheScope::new();
+        Settings::put(crate::notify::DEVICE_KEY, Some(json!(false)));
+        let mut page = Page::new(false, settings::Account::default());
+        page.inbox_sync_supported = true;
+        assert!(page.open_id(settings::page::NOTIFICATIONS));
+        let preview = page.row_by_key(settings::page::NOTIFICATIONS, crate::notify::PREVIEW_KEY).unwrap();
+        let id = page.form.rows()[page.form_index(preview).unwrap()].id().unwrap();
+        let reason = page.form.disabled_reason(id).unwrap();
+        assert!(reason.starts_with("Only on this computer."));
+        assert!(reason.contains("Available when system notifications are on."));
+    }
+
+    #[test]
+    fn saved_ai_note_text_changes_the_rendered_action_help() {
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(true, settings::Account::default());
+        assert!(page.open_id(settings::page::AI));
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let mut render = |note| {
+            let row = row_of("memory-note", "memory.delete.0".into(), "Saved note", note, note);
+            assert_eq!(action_help(&row), note);
+            page.set_form_rows(vec![row]);
+            let mut bmp = mdshared_text::Bitmap::new(600, 130);
+            bmp.clear(pal.page);
+            page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 600.0, 130.0), false);
+            bmp.pixels
+        };
+        assert_ne!(render("Always use short paragraphs."), render("Send the report on Monday."));
+    }
+
+    #[test]
+    fn account_chooser_is_fixed_and_available_in_search_with_two_accounts() {
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account { email: "robin@example.test".into(), ..Default::default() });
+        page.managed_accounts = (0..2).map(|i| row_of("account-card", format!("accounts.remove.{i}"), "", "", "")).collect();
+        assert!(page.open_id(settings::page::FOLDERS));
+        let mut bitmap = mdshared_text::Bitmap::new(900, 320);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let mut anim = Animator::new();
+        let mut draw = |page: &mut Page| page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
+            Rect::new(0.0, 0.0, 900.0, 320.0), &Metrics::DEFAULT, true, &mut anim);
+        draw(&mut page);
+        let chooser = page.header_account_anchor().unwrap();
+        let body = page.form.body_rect();
+        assert!(chooser.bottom() < body.y);
+        assert!(page.wheel(body.cx(), body.cy(), 1000.0));
+        draw(&mut page);
+        assert_eq!(page.header_account_anchor(), Some(chooser));
+        assert_eq!(page.press(chooser.cx(), chooser.cy(), Mods::default(), 1), Act::Redraw);
+        assert_eq!(page.release(chooser.cx(), chooser.cy()), Act::Button("settings.account".into()));
+        assert_eq!(page.key(&KeyName::Tab, Mods::default(), None), Act::Redraw);
+        assert!(!page.account_heading.focused);
+        assert_eq!(page.key(&KeyName::Tab, Mods { shift: true, ..Mods::default() }, None), Act::Redraw);
+        assert!(page.account_heading.focused);
+        assert_eq!(page.key(&KeyName::Enter, Mods::default(), None), Act::Button("settings.account".into()));
+
+        page.search("show tags as a tree");
+        assert_eq!(page.tab_id(), settings::page::FOLDERS);
+        draw(&mut page);
+        assert_eq!(page.header_account_anchor(), Some(chooser));
+        page.managed_accounts.truncate(1);
+        draw(&mut page);
+        assert!(page.header_account_anchor().is_none());
     }
 
     #[test]

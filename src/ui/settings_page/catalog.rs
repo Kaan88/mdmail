@@ -384,7 +384,7 @@ impl<'a> Scopes<'a> {
             key if key.starts_with("folder.counter:") => ("folderCountModes", true),
             // the reply-only switch is a synced preference of this account, not a server setting
             key if key.starts_with("server.ident.offer:") => (crate::identities::KEY_REPLY_ONLY, true),
-            "server.sec.client.id" | "server.sec.client.secret" => return Some(Device),
+            "server.sec.client.id" | "server.sec.client.secret" | "server.sec.client.remove-secret" => return Some(Device),
             key if key.starts_with("server.") || key.starts_with("folder.") || row.kind == "rule" => return Some(Account),
             key if key.starts_with("files:") => ("filesSettings", false),
             key if key.starts_with("workday:") => ("calendarWorkingDays", false),
@@ -562,6 +562,7 @@ mod tests {
         assert_eq!(files.row(&row("server.ident.name:i1")), Some(Scope::Account), "the identity itself lives on the server");
         assert_eq!(files.row(&row("server.sec.client.id")), Some(Scope::Device));
         assert_eq!(files.row(&row("server.sec.client.secret")), Some(Scope::Device));
+        assert_eq!(files.row(&row("server.sec.client.remove-secret")), Some(Scope::Device));
         assert_eq!(files.row(&row("spam.showClean")), Some(Scope::Device));
         let device = row(crate::notify::DEVICE_KEY);
         let synced = row("emailNotificationsEnabled");
