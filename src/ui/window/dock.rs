@@ -222,6 +222,7 @@ impl Shell {
         let protected = self.dock.protected_drafts.clone();
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let Some(s) = self.dock.slot(id) else { return };
+        if s.comp.pending_clipboard_image(None) { return; }
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
         let mut o = s.out.clone();
         s.comp.saved_without_from = o.from.is_empty();
@@ -424,6 +425,36 @@ impl Shell {
     }
 
     // ---------------- uploads that land late ----------------
+
+    pub(super) fn clipboard_image_landed(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, cid: &str, result: Result<String, String>) {
+        let g = parked::resolve_gen(&self.dock.renames, gen);
+        let mut present = false;
+        let mut parked = None;
+        if let Some(k) = self.composer.as_mut().filter(|k| k.gen == g) {
+            if k.clipboard_image_result(cid, &result).is_some() {
+                k.body_dirty = true;
+                k.sync_body();
+                present = true;
+            }
+        } else if let Some(slot) = self.dock.slots.iter_mut().find(|slot| slot.comp.gen == g) {
+            if let Some(doc) = slot.comp.clipboard_image_result(cid, &result) {
+                slot.doc = doc;
+                let _mode = slot.out.rich_compose.map(compose::RichEditorScope::for_mode);
+                slot.state.refresh_parked_body(&slot.doc, &mut slot.out);
+                slot.key = parked::rekey(slot.key, &[cid.to_string(), result.as_ref().cloned().unwrap_or_default()]);
+                if !slot.save.busy() { slot.save = Save::Unsaved; }
+                parked = Some((slot.id, slot.save.busy()));
+                present = true;
+            }
+        }
+        let error = result.err().filter(|_| present).map(|error| format!("Clipboard image: {error}"));
+        self.attachments_landed(cx, gen, Vec::new(), error);
+        if let Some((id, saving)) = parked {
+            self.rec_put_slot(id);
+            if !saving { self.park_save(cx, id); }
+        }
+        cx.request_redraw_all();
+    }
 
     /// Files picked for the composer of generation `gen` finished uploading (or failed): into
     /// that composer if it is the open one, else into the parked slot that holds it now (then

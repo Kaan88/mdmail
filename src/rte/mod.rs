@@ -351,13 +351,30 @@ pub fn image_markers() -> &'static regex::Regex {
 /// which the caller uploads and then records with `set_image_blob`.
 pub fn insert_image_bytes(bytes: Vec<u8>, mime: &str, name: &str) -> Result<String, String> {
     let Some((im, w, h)) = decode_image(&bytes) else { return Err("This image format is not supported.".into()) };
+    let img = cid_image(bytes, mime, name, im, w, h);
+    let cid = img.cid.clone().unwrap();
+    with(|e| e.insert_image(img));
+    Ok(cid)
+}
+
+pub(crate) fn clipboard_image(image: arboard::ImageData<'_>) -> Option<ImageData> {
+    use image::ImageEncoder;
+    let (w, h) = (u32::try_from(image.width).ok()?, u32::try_from(image.height).ok()?);
+    if w == 0 || h == 0 || image.bytes.len() > crate::jmap::DEFAULT_MAX_UPLOAD { return None; }
+    let rgba = image::RgbaImage::from_raw(w, h, image.bytes.into_owned())?;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8).ok()?;
+    if png.len() > crate::jmap::DEFAULT_MAX_UPLOAD { return None; }
+    Some(cid_image(png, "image/png", "Clipboard image.png", Arc::new(rgba), w, h))
+}
+
+fn cid_image(bytes: Vec<u8>, mime: &str, name: &str, im: Raster, w: u32, h: u32) -> ImageData {
     let cid = new_cid();
     // large images are shown at most 600 px wide (the sent file keeps full resolution)
     let (dw, dh) = if w > 600 { (600, (h as f32 * 600.0 / w as f32) as u32) } else { (0, 0) };
-    let img = ImageData { src: String::new(), cid: Some(cid.clone()), blob_id: None, mime: mime.into(), name: name.into(), size: bytes.len(), width: dw, height: dh, bytes: Some(Arc::new(bytes)), alt: name.into() };
+    let img = ImageData { src: String::new(), cid: Some(cid), blob_id: None, mime: mime.into(), name: name.into(), size: bytes.len(), width: dw, height: dh, bytes: Some(Arc::new(bytes)), alt: name.into() };
     IMAGES.with(|m| m.borrow_mut().insert(image_key(&img), (im, w, h)));
-    with(|e| e.insert_image(img));
-    Ok(cid)
+    img
 }
 
 /// Whether a dropped file should be embedded rather than attached.

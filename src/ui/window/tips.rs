@@ -339,6 +339,7 @@ impl Shell {
             CPartTip::Quote => k.quote_tip().into(),
             CPartTip::PopOut => "Open in the full composer".into(),
             CPartTip::AttRemove(_) => "Remove the attachment".into(),
+            CPartTip::Chip(f, i) if k.chip_address != Some((f, i as usize)) => k.chips(f).get(i as usize)?.full.clone(),
             CPartTip::ChipX(..) => "Remove".into(),
             CPartTip::FindPrev => "Previous match".into(),
             CPartTip::FindNext => "Next match".into(),
@@ -362,7 +363,7 @@ impl Shell {
             }
         }
         let tip = self.tips.model.shown()?;
-        if tip.key.starts_with(tip::FILTER_SUMMARY_TIP) {
+        if tip.key.starts_with(tip::FILTER_SUMMARY_TIP) || tip.key.starts_with("comp:Chip(") {
             let bubble = mdshared_ui::overlay::Bubble::tip_wrapped(p, &tip.text, tip.anchor, w, h, 420.0);
             bubble.draw(p, &self.col.pal);
             return Some(bubble.rect());

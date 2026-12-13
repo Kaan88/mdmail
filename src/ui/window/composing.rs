@@ -1069,6 +1069,18 @@ impl Shell {
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
         if self.composer.as_ref().is_some_and(composer::modal_open) { return self.warn_event(cx, event); }
+        if let Event::Wheel { dy, .. } = *event {
+            if self.composer.as_mut().unwrap().scroll_list(self.pointer.0, self.pointer.1, dy) {
+                cx.request_redraw(content);
+                return true;
+            }
+        }
+        if let Event::Press { x, y, .. } = *event {
+            let c = self.composer.as_mut().unwrap();
+            if !matches!(c.part_at(x, y), Some(CPart::Chip(..))) && c.chip_address.take().is_some() {
+                cx.request_redraw(content);
+            }
+        }
         // the recipient fields' and the find bar's own keys, before the fields edit with them
         if let Event::Key(kp) = event {
             // Ctrl+Shift+C / Ctrl+Shift+B show and focus Cc / Bcc, from any field or the body, plain or rich
@@ -1082,7 +1094,7 @@ impl Shell {
         // a pointer over the open suggestion list is the list's, not the field or body under it
         let over_sugg = match *event {
             Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } =>
-                matches!(self.composer.as_ref().and_then(|k| k.part_at(x, y)), Some(CPart::Sugg(_))),
+                self.composer.as_ref().is_some_and(|k| k.over_suggestions(x, y)),
             _ => false,
         };
         // the fields and the body first: their own presses, keys, menus and timers
@@ -1169,6 +1181,10 @@ impl Shell {
                     if let Some((edit, text)) = replacement { k.track_replacement(edit, text); } else { k.track_quote(); }
                     k.note.clear();
                     k.discard_armed = None;
+                    if k.take_pasted_image() {
+                        k.sync_body();
+                        self.upload_template_images(cx);
+                    }
                     self.ghost_refresh();
                     return true;
                 }
@@ -1335,7 +1351,7 @@ impl Shell {
                     KeyName::Down if open => { k.step_sugg(true); true }
                     KeyName::Up if open => { k.step_sugg(false); true }
                     KeyName::Escape if open => { k.sugg = None; true }
-                    KeyName::Enter | KeyName::Tab if open && k.highlight() >= 0 && !kp.mods.shift => {
+                    KeyName::Enter | KeyName::Tab if open && k.suggestions_visible() && k.highlight() >= 0 && !kp.mods.shift => {
                         let h = k.highlight() as usize;
                         k.take_sugg(h, src.as_deref())
                     }
@@ -1528,7 +1544,10 @@ impl Shell {
                 compose::remove_attachment(i as usize);
                 if let Some(k) = self.composer.as_mut() { k.note.clear(); }
             }
-            CPart::Chip(f, i) => if let Some(k) = self.composer.as_mut() { k.armed = Some((f, i as usize)); },
+            CPart::Chip(f, i) => if let Some(k) = self.composer.as_mut() {
+                k.armed = Some((f, i as usize));
+                k.chip_address = k.armed;
+            },
             CPart::ChipX(f, i) => if let Some(k) = self.composer.as_mut() { k.remove_chip(f, i as usize); },
             CPart::Sugg(i) => if let Some(k) = self.composer.as_mut() {
                 let f = k.sugg.as_ref().map(|s| s.fld);
@@ -1681,7 +1700,7 @@ impl Shell {
         }
     }
 
-    /// The images a template brought in are uploaded (into the draft's account) so they go out as
+    /// Images from templates and the clipboard are uploaded into the draft's account so they go out as
     /// inline parts (Bulwark embedTemplateImages); the send waits for them. A result for a
     /// composer that is no longer the open one is dropped: the image stays pending and is
     /// uploaded again when that draft comes back (`resume`) or on the next send. One that fails
@@ -1695,6 +1714,8 @@ impl Shell {
             Session::Live { client } => {
                 let (c, account) = (client.clone(), compose::draft_account());
                 for (cid, bytes, mime) in pending {
+                    let clipboard = self.composer.as_ref().is_some_and(|k| k.pending_clipboard_image(Some(&cid)));
+                    if clipboard { self.dock.upload_started(gen); }
                     self.comp.template_uploads.push(cid.clone());
                     let (c, guard) = (c.in_account(account.as_deref()), client.clone());
                     std::thread::spawn(move || {
@@ -1702,6 +1723,7 @@ impl Shell {
                         post::hop(move |sh, cx| {
                             sh.comp.template_uploads.retain(|id| *id != cid);
                             if !sh.is_live(&guard) { return; }
+                            if clipboard { return sh.clipboard_image_landed(cx, gen, &cid, result); }
                             if sh.composer.as_ref().map(|k| k.gen) != Some(gen) { return; }
                             match result {
                                 Ok(blob) => crate::rte::set_image_blob(&cid, &blob),
@@ -1720,7 +1742,11 @@ impl Shell {
                     });
                 }
             }
-            Session::Demo { .. } => for (cid, ..) in pending { crate::rte::set_image_blob(&cid, "demo-blob"); },
+            Session::Demo { .. } => for (cid, ..) in pending {
+                let doc = self.composer.as_mut().and_then(|k| k.clipboard_image_result(&cid, &Ok("demo-blob".into())));
+                if let Some(doc) = doc { compose::commit_rich_document(doc); }
+                else { crate::rte::set_image_blob(&cid, "demo-blob"); }
+            },
             _ => {}
         }
         cx.request_redraw_all();
@@ -1792,12 +1818,20 @@ impl Shell {
                     _ => None,
                 };
                 match c.body_menu_command(id) {
-                    Some(composer::BodyMenuAction::Edit(action)) => {
-                        if c.body_menu_action(action) {
+                    Some(edit @ (composer::BodyMenuAction::Edit(_) | composer::BodyMenuAction::PastePlain)) => {
+                        let edited = match edit {
+                            composer::BodyMenuAction::Edit(action) => c.body_menu_action(action),
+                            _ => c.paste_as_plain_text(),
+                        };
+                        if edited {
                             c.body_dirty = true;
                             c.track_quote();
                             c.note.clear();
                             c.discard_armed = None;
+                            if c.take_pasted_image() {
+                                c.sync_body();
+                                self.upload_template_images(cx);
+                            }
                             self.ghost_refresh();
                         }
                     }
@@ -2587,6 +2621,7 @@ impl Shell {
         };
         // the bin's first press waits only so long
         if k.discard_armed.is_some_and(|(t, _)| t.elapsed() >= composer::DISCARD_ARM) && k.disarm() { cx.request_redraw_all(); }
+        if k.pending_clipboard_image(None) { return; }
         k.sync_body();
         let f = k.saved_form();
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
@@ -2605,6 +2640,10 @@ impl Shell {
         if self.compose_offline() { return cx.request_redraw_all(); }
         if close { self.suspend_writing(cx); }
         let Some(k) = self.composer.as_mut() else { return };
+        if k.pending_clipboard_image(None) {
+            self.status = "Wait for the pasted image to finish uploading.".as_info();
+            return cx.request_redraw_all();
+        }
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);

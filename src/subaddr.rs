@@ -6,7 +6,8 @@ use crate::identities as ids;
 
 /// The recipients the suggestions are made for (Bulwark: the To field).
 pub fn recipients(to: &str) -> Vec<String> {
-    crate::jmap::parse_addresses(to).iter().filter_map(|a| a["email"].as_str().map(String::from)).collect()
+    use crate::recipients::{expand, is_valid_email, parse_list};
+    expand(&parse_list(to)).into_iter().map(|entry| entry.email).filter(|email| is_valid_email(email)).collect()
 }
 
 /// From as it reads with `tag` (`base` is the identity's address).

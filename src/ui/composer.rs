@@ -34,6 +34,7 @@ pub(super) enum SpellAction { Replace(String), Add, Ignore }
 pub(super) enum BodyMenuAction {
     Spelling(std::ops::Range<usize>, String, SpellAction),
     Edit(mdshared_ui::textarea::MenuAction),
+    PastePlain,
     Writing(super::composer_writing::Entry),
     /// The formatting body's quoted original: remove it, or edit it in the text area.
     Quote(QuoteAction),
@@ -194,7 +195,7 @@ pub(crate) fn quotes_on_text_area() -> QuotesOnTextArea { QuotesOnTextArea(QUOTE
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
     #[cfg(test)]
     if QUOTES_ON_TEXT_AREA.with(|f| f.get()) && crate::rte::quote::island_start(doc).is_some() { return None; }
-    (enabled && (!compose::reopened() || has_draft_formatting(doc)) && RichBody::supported(doc))
+    (enabled && RichBody::supported(doc))
         .then(|| Box::new(RichBody::new(doc.clone())))
 }
 
@@ -281,6 +282,17 @@ pub struct Sugg {
     pub query: String,
     /// Where the arrows moved the highlight.
     pub moved: Option<i32>,
+    first: usize,
+    visible: usize,
+    view: Rect,
+}
+
+impl Sugg {
+    fn reveal(&mut self, highlight: i32) {
+        if highlight < 0 || self.visible == 0 { return; }
+        let index = highlight as usize;
+        self.first = self.first.clamp((index + 1).saturating_sub(self.visible), index);
+    }
 }
 
 /// The message an inline reply is written under: the compact header over the composer
@@ -405,6 +417,13 @@ pub struct Composer {
     pub discard_armed: Option<(std::time::Instant, u64)>,
     /// The attachment tray shows every card ("+N more" pressed).
     pub atts_open: bool,
+    att_first: usize,
+    att_visible: usize,
+    att_count: usize,
+    att_view: Rect,
+    att_focus: Option<Part>,
+    /// A recipient selected with the pointer shows its full mailbox.
+    pub chip_address: Option<(Fld, usize)>,
     /// How far the header rows are scrolled (a short window keeps the body's least height).
     pub head_scroll: f32,
     /// The header rows' viewport and how far they can scroll, from the last frame.
@@ -547,6 +566,12 @@ impl Composer {
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
             atts_open: false,
+            att_first: 0,
+            att_visible: 0,
+            att_count: 0,
+            att_view: Rect::default(),
+            att_focus: None,
+            chip_address: None,
             head_scroll: 0.0,
             head_view: Rect::default(),
             head_max: 0.0,
@@ -590,6 +615,7 @@ impl Composer {
         self.fields[f as usize].0.field_mut().set_text("");
         self.sugg = None;
         self.armed = None;
+        self.chip_address = None;
     }
 
     /// The chips of a recipient field.
@@ -612,6 +638,7 @@ impl Composer {
     pub fn recip_edited(&mut self, f: Fld, src: Option<&Sources>) {
         if f == Fld::Subject { return; }
         self.armed = None;
+        self.chip_address = None;
         let i = f as usize;
         let input = self.input(f).to_string();
         if crate::chips::is_pasted_list(&input) {
@@ -629,7 +656,10 @@ impl Composer {
             return;
         }
         let list = src.map(|s| crate::chips::suggestions(s, &self.recip[i], &input)).unwrap_or_default();
-        self.sugg = (!list.is_empty()).then(|| Sugg { fld: f, list, query: input.trim().to_string(), moved: None });
+        self.sugg = (!list.is_empty()).then(|| Sugg {
+            fld: f, list, query: input.trim().to_string(), moved: None,
+            first: 0, visible: 0, view: Rect::default(),
+        });
     }
 
     /// The highlighted suggestion (-1: none).
@@ -645,6 +675,33 @@ impl Composer {
         let n = s.list.len() as i32;
         if n == 0 { return; }
         s.moved = Some(if down { (h + 1).rem_euclid(n) } else if h <= 0 { n - 1 } else { h - 1 });
+        s.reveal(s.moved.unwrap());
+    }
+
+    pub fn over_suggestions(&self, x: f32, y: f32) -> bool {
+        self.sugg.as_ref().is_some_and(|s| s.visible > 0 && s.view.contains(x, y))
+    }
+
+    pub fn suggestions_visible(&self) -> bool {
+        self.sugg.as_ref().is_some_and(|s| s.visible > 0)
+    }
+
+    /// Scroll the topmost list under the pointer. A keyboard pick must remain visible.
+    pub fn scroll_list(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if self.over_suggestions(x, y) {
+            let highlight = self.highlight();
+            let s = self.sugg.as_mut().unwrap();
+            s.first = scroll_rows(s.first, s.list.len(), s.visible, dy, SUGG_ROW_H);
+            if highlight >= 0 {
+                s.moved = Some((highlight as usize).clamp(s.first, s.first + s.visible - 1) as i32);
+            }
+            return true;
+        }
+        if self.atts_open && self.att_view.w > 0.0 && self.att_view.contains(x, y) {
+            self.att_first = scroll_rows(self.att_first, self.att_count, self.att_visible, dy, ATT_ROW_H);
+            return true;
+        }
+        false
     }
 
     /// Suggestion `i` taken into its field.
@@ -674,6 +731,7 @@ impl Composer {
     pub fn remove_chip(&mut self, f: Fld, i: usize) {
         self.recip[f as usize] = crate::chips::remove(&self.recip[f as usize], i);
         self.armed = None;
+        self.chip_address = None;
     }
 
     /// Double click on a chip: a group opens into its members, a person goes back to be edited.
@@ -684,6 +742,7 @@ impl Composer {
             if let Some(t) = typed { self.fields[f as usize].0.field_mut().set_text(&t); }
         }
         self.armed = None;
+        self.chip_address = None;
     }
 
     /// The keyboard left recipient field `f`: an address typed there becomes a chip (partial
@@ -698,6 +757,7 @@ impl Composer {
         }
         if self.sugg.as_ref().is_some_and(|s| s.fld == f) { self.sugg = None; }
         if self.armed.is_some_and(|a| a.0 == f) { self.armed = None; }
+        if self.chip_address.is_some_and(|a| a.0 == f) { self.chip_address = None; }
     }
 
     // ---------------- find in the body ----------------
@@ -944,7 +1004,10 @@ impl Composer {
             quote = quote.item(Item::new(command(BodyMenuAction::Quote(QuoteAction::Remove)), "Re&move quoted text"))
                 .item(Item::new(command(BodyMenuAction::Quote(QuoteAction::EditAsText)), "Edit &quoted text as plain text"));
         }
-        let mut menu = ContextMenu::new(vec![spelling], vec![quote, writing]);
+        let clipboard = if self.rich_body.is_some() {
+            ContextSection::new().item(Item::new(command(BodyMenuAction::PastePlain), "Paste as plain text").hint("Ctrl+Shift+V"))
+        } else { ContextSection::new() };
+        let mut menu = ContextMenu::new(vec![spelling], vec![clipboard, quote, writing]);
         if let Some(rich) = &self.rich_body {
             let selected = !rich.selection().is_empty();
             for (action, enabled) in [
@@ -1055,6 +1118,34 @@ impl Composer {
         if matches!(action, MenuAction::Cut | MenuAction::Paste)
             && self.reject_partial_link_edit(self.body.selection()) { return false; }
         self.edit_body(|body| body.apply_menu(action))
+    }
+
+    pub(super) fn paste_as_plain_text(&mut self) -> bool {
+        let Some(body) = self.rich_body.as_mut() else { return false; };
+        let outcome = body.paste_clipboard(true);
+        self.sync_rich_preview();
+        self.show_rich_body_note();
+        outcome == mdshared_ui::textarea::Outcome::Edited
+    }
+
+    pub(super) fn take_pasted_image(&mut self) -> bool {
+        self.rich_body.as_mut().is_some_and(|body| body.take_pasted_image())
+    }
+
+    pub(super) fn pending_clipboard_image(&self, cid: Option<&str>) -> bool {
+        self.rich_body.as_ref().is_some_and(|body| body.has_image(cid, true))
+    }
+
+    pub(super) fn clipboard_image_result(&mut self, cid: &str, result: &Result<String, String>) -> Option<crate::rte::model::Doc> {
+        let body = self.rich_body.as_mut()?;
+        let present = body.has_image(Some(cid), false);
+        match result {
+            Ok(blob) => body.note_image_blob(cid, blob),
+            Err(_) => body.remove_image(cid),
+        }
+        let doc = present.then(|| body.full_doc());
+        self.sync_rich_preview();
+        doc
     }
 
     pub(super) fn body_composing(&self) -> bool {
@@ -1262,7 +1353,8 @@ impl Composer {
                     && !self.template_html
             }
         } else {
-            let required = inline_images || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
+            let required = inline_images || self.rich_body.as_ref().is_some_and(|body| body.has_image(None, false))
+                || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
             !required && (compose::plain_text_only()
                 || (!self.has_quote() && !self.authored_formatting() && !self.template_html))
         };
@@ -2099,8 +2191,12 @@ impl Composer {
         if self.quote_pill() { v.push(Part::Quote); }
         if self.proofreading { v.extend([Part::SpellingPrev, Part::SpellingNext]); }
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext)).map(|(p, _)| *p));
-        // the attachments drawn (a hidden card is reached through "+N more")
-        v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
+        if self.atts_open {
+            v.extend((0..self.att_count as u16).map(Part::AttRemove));
+            v.push(Part::AttMore);
+        } else {
+            v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
+        }
         v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority, Part::Options]);
         if self.offers_file_in() { v.push(Part::FileIn); }
         v.extend([Part::Proofread, Part::Discard]);
@@ -2216,7 +2312,7 @@ impl Composer {
         if self.sub_address_edit {
             let tag = ov[1].0.text().trim();
             if tag.is_empty() { crate::subaddr::clear_tag(); }
-            else if let Err(err) = crate::subaddr::use_tag(tag, self.input(Fld::To)) {
+            else if let Err(err) = crate::subaddr::use_tag(tag, &self.text(Fld::To)) {
                 self.over_error = Some(err);
                 return false;
             }
@@ -2671,6 +2767,18 @@ pub struct Look {
 const LABEL_W: f32 = 56.0;
 /// A recipient chip (kit `.token`).
 const CHIP_H: f32 = 24.0;
+const CHIP_REMOVE_W: f32 = 18.0;
+
+fn chip_label<'a>(chip: &crate::chips::RChip, others: impl Iterator<Item = &'a str>) -> String {
+    if chip.kind != 0 || chip.full == chip.label { return chip.label.clone(); }
+    let (_, email) = crate::recipients::split_mailbox(&chip.full);
+    let Some((_, domain)) = email.rsplit_once('@') else { return chip.label.clone() };
+    let mut others = others.peekable();
+    if others.peek().is_none() { return chip.label.clone(); }
+    let same_domain = others.any(|other| crate::recipients::split_mailbox(other).1.rsplit_once('@')
+        .is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain)));
+    format!("{} · {}", chip.label, if same_domain { &email } else { domain })
+}
 /// The narrowest the typing field gets beside the chips before it goes to a line of its own.
 const INPUT_MIN: f32 = 140.0;
 /// The head bar, a form row's least height, the footer (kit `.compose-foot`).
@@ -2681,6 +2789,35 @@ const MID: f32 = 19.5;
 const FOOT_H: f32 = 56.0;
 /// The room at the sides of a form row and the footer (kit `.cfield`, `.compose-foot`).
 const ROW_PAD: f32 = 12.0;
+const ATT_ROW_H: f32 = 38.0;
+const SUGG_ROW_H: f32 = 40.0;
+const SUGG_PAD: f32 = 4.0;
+
+fn scroll_rows(first: usize, len: usize, visible: usize, dy: f32, row_h: f32) -> usize {
+    let delta = (-dy / row_h).abs().ceil().copysign(-dy) as isize;
+    first.saturating_add_signed(delta).min(len.saturating_sub(visible))
+}
+
+fn suggestion_view(area: Rect, anchor: Rect, count: usize) -> Option<(Rect, usize)> {
+    let above = anchor.y - 2.0 - area.y;
+    let below = area.bottom() - anchor.bottom() - 2.0;
+    let desired = SUGG_ROW_H * count as f32 + 2.0 * SUGG_PAD;
+    let up = below < desired && above > below;
+    let available = if up { above } else { below };
+    let visible = (((available - 2.0 * SUGG_PAD) / SUGG_ROW_H) as usize).min(count);
+    if visible == 0 { return None; }
+    let height = SUGG_ROW_H * visible as f32 + 2.0 * SUGG_PAD;
+    let top = if up { anchor.y - 2.0 - height } else { anchor.bottom() + 2.0 };
+    Some((Rect::new(anchor.x, top, anchor.w.min(420.0), height), visible))
+}
+
+fn list_thumb(p: &mut Painter, pal: &Palette, view: Rect, first: usize, visible: usize, len: usize) {
+    if visible >= len { return; }
+    let h = (view.h * visible as f32 / len as f32).max(16.0).min(view.h);
+    let y = view.y + (view.h - h) * first as f32 / (len - visible) as f32;
+    p.rbox(Rect::new(view.right() - 3.0, y, 2.0, h), tk::RADIUS_HAIR, pal.faint);
+}
+
 /// A line of chips in a form row (four above and below it make the row's 40).
 const LINE_H: f32 = 32.0;
 /// An icon button of the head and the footer.
@@ -2842,12 +2979,30 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // ---- the attachment tray's layout first (the rows and the body share what is left)
     let foot_top = area.bottom() - FOOT_H;
     let atts = compose::attachment_rows();
-    let room_lines = (((foot_top - y - BODY_MIN - ROW_H) / 38.0).floor() as i32).max(1);
-    let max_lines = if c.atts_open { room_lines } else { room_lines.min(3) };
+    c.att_count = atts.len();
+    if atts.is_empty() { c.atts_open = false; }
+    let room = foot_top - y - BODY_MIN - ROW_H;
+    let max_lines = ((room / ATT_ROW_H).floor() as i32).clamp(1, 3);
     let more_w = p.measure(Face::Ui, m.text_small, "Show fewer") + 16.0;
     let mut cards: Vec<(usize, f32, f32, f32, f32)> = Vec::new(); // (index, x, line, width, name width)
     let mut hidden = 0usize;
-    {
+    if c.atts_open {
+        c.att_visible = atts.len().min((((room - 54.0) / ATT_ROW_H) as usize).max(1));
+        if look.focus != c.att_focus {
+            if let Some(Part::AttRemove(i)) = look.focus {
+                let i = i as usize;
+                c.att_first = c.att_first.clamp((i + 1).saturating_sub(c.att_visible), i);
+            }
+        }
+        c.att_first = c.att_first.min(atts.len() - c.att_visible);
+        for (line, (i, (name, ..))) in atts.iter().enumerate().skip(c.att_first).take(c.att_visible).enumerate() {
+            let cw = right - x - ROW_PAD - 7.0;
+            let nw = p.measure(Face::Ui, m.text, name).min(cw - 85.0 - p.measure(Face::Ui, m.text_small, &atts[i].1));
+            cards.push((i, x + ROW_PAD, line as f32, cw, nw));
+        }
+    } else {
+        c.att_first = 0;
+        c.att_visible = 0;
         let (mut ax, mut line) = (x + ROW_PAD, 0i32);
         for (i, (name, size, _)) in atts.iter().enumerate() {
             let nw = p.measure(Face::Ui, m.text, name).min(220.0);
@@ -2864,11 +3019,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             ax += cw + 6.0;
         }
     }
-    // nothing hidden: the tray needs no button (unless it was opened and can close again)
-    if hidden == 0 && c.atts_open && cards.iter().all(|c| c.2 < 3.0) { c.atts_open = false; }
+    c.att_focus = look.focus;
     let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
-    let tray_h = if atts.is_empty() { 0.0 } else { 1.0 + 8.0 + lines as f32 * 38.0 - 6.0 + 8.0 };
+    let tray_h = if atts.is_empty() { 0.0 } else { 11.0 + (lines as f32 + if c.atts_open { 1.0 } else { 0.0 }) * ATT_ROW_H };
     let tray_top = foot_top - tray_h;
+    c.att_view = if c.atts_open { Rect::new(x + ROW_PAD, tray_top + 9.0, right - x - ROW_PAD, lines as f32 * ATT_ROW_H) } else { Rect::default() };
     // ---- the header rows: scrolled (wheel, or the keyboard's place) when the window is too
     // short for them and the body's least height
     let rows_top = y;
@@ -2923,7 +3078,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         } else if c.sub_address_edit {
             let tag = c.over.as_ref().map(|ov| ov[1].0.text()).unwrap_or_default();
             let preview = crate::subaddr::preview(&compose::from_address(c.from_index as i32), tag);
-            let (recent, suggested) = crate::subaddr::offered(c.input(Fld::To));
+            let (recent, suggested) = crate::subaddr::offered(&c.text(Fld::To));
             let hint = if tag.is_empty() {
                 let hints: Vec<_> = suggested.iter().chain(&recent).take(3).map(String::as_str).collect();
                 if hints.is_empty() { crate::subaddr::help_text() } else { format!("Suggested tags: {}", hints.join(", ")) }
@@ -2968,6 +3123,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     }
     // ---- the form: chips, then the field for what is typed
     let mut sugg_anchor: Option<Rect> = None;
+    let recipient_chips = [Fld::To, Fld::Cc, Fld::Bcc].map(|f| c.chips(f));
+    let mut chip_names = std::collections::HashMap::<String, Vec<&str>>::new();
+    for chip in recipient_chips.iter().flatten().filter(|c| c.kind == 0 && c.full != c.label) {
+        chip_names.entry(chip.label.to_lowercase()).or_default().push(&chip.full);
+    }
     let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
     let (wfill, wline) = warning(pal, look.high_contrast);
     let chip_h = CHIP_H.max((m.text_small * 1.38 + 4.0).ceil());
@@ -2995,14 +3155,16 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let mut cx = cl;
         let mut placed = Vec::new();
         if fld != Fld::Subject {
-            for (i, chip) in c.chips(fld).iter().enumerate() {
-                let tw = p.measure(Face::Ui, m.text_small, &chip.label).min(220.0);
-                // kit `.token`: 1 px edge, 3 px, the avatar, 6 px, the name, 8 px, 1 px edge; the remove
-                // button takes 18 px more while the pointer is on the chip or it is selected
+            for (i, chip) in recipient_chips[fld as usize].iter().enumerate() {
+                let names = chip_names.get(&chip.label.to_lowercase()).into_iter().flatten().copied()
+                    .filter(|full| *full != chip.full);
+                let label = chip_label(chip, names);
+                let tw = p.measure(Face::Ui, m.text_small, &label).min(220.0);
+                // Reserve the remove button's width even while it is hidden.
                 let open = hot(Part::Chip(fld, i as u16)) || hot(Part::ChipX(fld, i as u16)) || chip.selected;
-                let cw = (1.0 + 3.0 + 16.0 + 6.0 + tw + 8.0 + 1.0 + if open { 18.0 } else { 0.0 }).min(cr - cl);
+                let cw = (35.0 + tw + CHIP_REMOVE_W).min(cr - cl);
                 if cx + cw > cr && cx > cl { cx = cl; ly += line_h; }
-                placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), open));
+                placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), label, open));
                 cx += cw + 4.0;
             }
             if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += line_h; }
@@ -3017,8 +3179,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // or beside them is the input's (`part_at` takes the last that holds the point)
         c.parts.push((Part::Field(fld), r));
         c.parts.push((Part::Field(fld), rowr));
-        for (i, r, open) in placed {
-            let chip = &c.chips(fld)[i];
+        for (i, r, label, open) in placed {
+            let chip = &recipient_chips[fld as usize][i];
             let ext = c.external(chip);
             let (bg, edge) = match () {
                 _ if chip.selected => (pal.on, pal.accent),
@@ -3030,10 +3192,12 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             p.frame(r, chip_h / 2.0, bg, edge);
             avatar(p, cols, Rect::new(r.x + 4.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
             let ink = if chip.kind == 2 { pal.danger } else { pal.text };
-            p.text(Face::Ui, m.text_small, r.x + 4.0 + 16.0 + 6.0, r.cy(), &chip.label, ink, (r.w - 35.0 - if open { 18.0 } else { 0.0 }).max(0.0));
+            let room = (r.w - 35.0 - CHIP_REMOVE_W).max(0.0);
+            let label = mid_ellipsis(p, m.text_small, &label, room);
+            p.text(Face::Ui, m.text_small, r.x + 26.0, r.cy(), &label, ink, room);
             c.parts.push((Part::Chip(fld, i as u16), r));
             if open {
-                let xr = Rect::new(r.right() - 25.0, r.cy() - 9.0, 18.0, 18.0);
+                let xr = Rect::new(r.right() - CHIP_REMOVE_W - 3.0, r.cy() - 9.0, CHIP_REMOVE_W, CHIP_REMOVE_W);
                 if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, tk::RADIUS_TILE, pal.press); }
                 p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
                 c.parts.push((Part::ChipX(fld, i as u16), xr));
@@ -3050,7 +3214,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         y = top + row_h;
         hairline(p, pal, x, y - 1.0, w);
-        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, top, cr - x0, row_h)); }
+        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) {
+            let top = (ly - 4.0).max(rows_top);
+            let bottom = y.min(rows_limit);
+            if bottom > top { sugg_anchor = Some(Rect::new(x0, top, cr - x0, bottom - top)); }
+        }
     }
     // ---- the find bar (Ctrl+F), a row of its own
     if c.find.is_some() {
@@ -3235,7 +3403,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let card = cols.card_fill();
         for &(i, ax, line, cw, nw) in &cards {
             let (name, size, badge) = &atts[i];
-            let r = Rect::new(ax, tray_top + 1.0 + 8.0 + line * 38.0, cw, 32.0);
+            let r = Rect::new(ax, tray_top + 9.0 + line * ATT_ROW_H, cw, 32.0);
             p.frame(r, tk::RADIUS_CARD, card, pal.line);
             let (tile, glyph) = file_tile(badge);
             let tr = Rect::new(r.x + 5.0, r.y + 4.0, 24.0, 24.0);
@@ -3251,9 +3419,14 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
         }
+        if c.atts_open { list_thumb(p, pal, c.att_view, c.att_first, c.att_visible, atts.len()); }
         if hidden > 0 || c.atts_open {
-            let label = if hidden > 0 { format!("+{hidden} more") } else { "Show fewer".to_string() };
-            let (lx, ly) = cards.last().map(|c| (c.1 + c.3 + 6.0, tray_top + 9.0 + c.2 * 38.0)).unwrap_or((x + ROW_PAD, tray_top + 9.0));
+            let (label, lx, ly) = if c.atts_open {
+                ("Show fewer".to_string(), c.att_view.x, c.att_view.bottom())
+            } else {
+                let &(_, ax, line, cw, _) = cards.last().unwrap();
+                (format!("+{hidden} more"), ax + cw + 6.0, tray_top + 9.0 + line * ATT_ROW_H)
+            };
             let mr = Rect::new(lx, ly, p.measure(Face::Ui, m.text_small, &label) + 16.0, 32.0);
             if hot(Part::AttMore) { p.rbox(mr, m.radius, pal.hover); }
             p.text_center(Face::Ui, m.text_small, mr, &label, pal.accent);
@@ -3349,16 +3522,22 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), note, ink, room);
     }
     // ---- the suggestions, over the body
-    if let (Some(anchor), Some(s)) = (sugg_anchor, c.sugg.clone()) {
-        let hl = c.highlight();
-        let row_h = 40.0;
-        let lr = Rect::new(anchor.x, anchor.bottom() + 2.0, anchor.w.min(420.0), row_h * s.list.len() as f32 + 8.0);
+    let popup = sugg_anchor.and_then(|anchor| suggestion_view(area, anchor, c.sugg.as_ref()?.list.len()));
+    if let Some((lr, visible)) = popup {
+        let highlight = c.highlight();
+        let s = c.sugg.as_mut().unwrap();
+        if visible != s.visible {
+            s.visible = visible;
+            s.reveal(highlight);
+        }
+        s.first = s.first.min(s.list.len() - visible);
+        s.view = lr;
         crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
         p.frame(lr, m.radius, pal.popup, pal.popup_line);
-        for (i, x) in s.list.iter().enumerate() {
+        for (line, (i, x)) in s.list.iter().enumerate().skip(s.first).take(visible).enumerate() {
             let row = crate::chips::suggestion_row(x);
-            let rr = Rect::new(lr.x + 4.0, lr.y + 4.0 + i as f32 * row_h, lr.w - 8.0, row_h);
-            if i as i32 == hl || hot(Part::Sugg(i as u16)) { p.rbox(rr, m.radius, pal.hover); }
+            let rr = Rect::new(lr.x + SUGG_PAD, lr.y + SUGG_PAD + line as f32 * SUGG_ROW_H, lr.w - 2.0 * SUGG_PAD, SUGG_ROW_H);
+            if i as i32 == highlight || hot(Part::Sugg(i as u16)) { p.rbox(rr, m.radius, pal.hover); }
             let icon_x = rr.x + 16.0;
             p.icon(if row.group { icons::PEOPLE } else { icons::USER }, 14.0, icon_x, rr.cy(), pal.muted);
             if row.detail.is_empty() {
@@ -3368,6 +3547,14 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
                 p.text(Face::Ui, m.text_small, rr.x + 34.0, rr.y + 29.0, &row.detail, pal.muted, rr.w - 40.0);
             }
             c.parts.push((Part::Sugg(i as u16), rr));
+        }
+        list_thumb(p, pal, lr.inset(2.0), s.first, visible, s.list.len());
+    } else if let Some(s) = c.sugg.as_mut() {
+        s.visible = 0;
+    }
+    if let Some((fld, i)) = c.chip_address.filter(|(f, _)| look.focus == Some(Part::Field(*f)) && c.sugg.is_none()) {
+        if let (Some(chip), Some(anchor)) = (recipient_chips[fld as usize].get(i), c.rect(Part::Chip(fld, i as u16))) {
+            mdshared_ui::overlay::Bubble::tip_wrapped(p, &chip.full, anchor, area.right(), area.bottom(), 420.0).draw(p, pal);
         }
     }
     let caret_abs = candidate.filter(|_| focused).map(|r| {
@@ -3459,6 +3646,114 @@ pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn draw_review_composer(c: &mut Composer, look: &Look) {
+        let mut bitmap = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        draw(&mut painter, &Colours::new(false), &Metrics::DEFAULT, Rect::new(104.0, 40.0, 416.0, 440.0), c, look);
+    }
+
+    fn review_look(focus: Part) -> Look {
+        Look { focus: Some(focus), ring: false, hover: None, pressed: None, caret_on: false, high_contrast: false }
+    }
+
+    #[test]
+    fn comp9_autocomplete_keeps_the_keyboard_pick_inside_the_window() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.show_cc = true;
+        c.sugg = Some(Sugg {
+            fld: Fld::Bcc, query: "a".into(), moved: Some(0),
+            list: (0..10).map(|i| Suggestion { name: format!("Address {i}"), email: format!("a{i}@example.com"), group: None }).collect(),
+            first: 0, visible: 0, view: Rect::default(),
+        });
+        for _ in 0..8 { c.step_sugg(true); }
+        draw_review_composer(&mut c, &review_look(Part::Field(Fld::Bcc)));
+        let pick = c.rect(Part::Sugg(8)).unwrap();
+        assert!(pick.h > 0.0 && pick.bottom() <= 480.0, "{pick:?}");
+        assert!(c.parts.iter().filter(|(p, _)| matches!(p, Part::Sugg(_))).all(|(_, r)| r.bottom() <= 480.0));
+        assert!(c.scroll_list(pick.cx(), pick.cy(), 400.0));
+        draw_review_composer(&mut c, &review_look(Part::Field(Fld::Bcc)));
+        assert!(c.rect(Part::Sugg(0)).is_some());
+        assert!(c.rect(Part::Sugg(c.highlight() as u16)).is_some());
+    }
+
+    #[test]
+    fn comp10_expanded_attachment_tray_keeps_the_disclosure_in_view() {
+        compose::reset();
+        compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+            blob_id: i.to_string(), name: format!("attachment-number-{i}-agenda.pdf"),
+            mime: "application/pdf".into(), size: 410_000,
+        }).collect());
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.atts_open = true;
+        draw_review_composer(&mut c, &review_look(Part::AttMore));
+        let more = c.rect(Part::AttMore).unwrap();
+        let last_visible = c.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_))).last().unwrap().1;
+        assert!(more.y >= last_visible.bottom(), "{more:?} overlaps the file row {last_visible:?}");
+        assert_eq!(c.stops().into_iter().filter(|p| matches!(p, Part::AttRemove(_))).count(), 10);
+        assert!(c.scroll_list(last_visible.cx(), last_visible.cy(), -800.0));
+        draw_review_composer(&mut c, &review_look(Part::AttMore));
+        let last = c.rect(Part::AttRemove(9)).unwrap();
+        assert_eq!(c.part_at(last.cx(), last.cy()), Some(Part::AttRemove(9)));
+        assert_eq!(c.rect(Part::AttMore), Some(more));
+    }
+
+    #[test]
+    fn comp11_plain_draft_reopens_with_formatting_available_and_plain_export() {
+        let (feature, _prefs) = rich_prefs();
+        let draft = serde_json::json!({
+            "id": "draft", "textBody": [{"partId": "t", "type": "text/plain"}],
+            "bodyValues": {"t": {"value": "Workshop slides"}}
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        assert!(c.format_editor().is_some());
+        assert!(compose::outgoing(&c.form()).html.is_none());
+        c.rich_body.as_mut().unwrap().select(0..8);
+        assert!(c.apply_format(Format::Mark(crate::rte::model::Mark::Bold)));
+        c.sync_body();
+        assert!(compose::outgoing(&c.saved_form()).html.unwrap().contains("<strong>Workshop</strong>"));
+        drop(feature);
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+        let (opening, _) = compose::start_draft(&draft);
+        let c = Composer::new("Draft", "", &opening);
+        assert!(c.format_editor().is_none());
+        assert!(compose::outgoing(&c.form()).html.is_none());
+    }
+
+    #[test]
+    fn comp16_hover_keeps_recipient_chip_rects_fixed() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.set_text(Fld::To, "Alex Smith <alex@first.com>, Alex Smith <alex@second.com>");
+        let first = Part::Chip(Fld::To, 0);
+        let second = Part::Chip(Fld::To, 1);
+        let chips = c.chips(Fld::To);
+        assert_eq!(chip_label(&chips[0], [&chips[1].full[..]].into_iter()), "Alex Smith · first.com");
+        let mut look = review_look(Part::Field(Fld::To));
+        draw_review_composer(&mut c, &look);
+        let before = (c.rect(first), c.rect(second));
+        look.hover = Some(first);
+        draw_review_composer(&mut c, &look);
+        assert_eq!((c.rect(first), c.rect(second)), before);
+    }
+
+    #[test]
+    fn comp17_sub_address_remembers_the_committed_to_domain() {
+        compose::reset();
+        let _prefs = crate::settings::CacheScope::new();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        c.set_text(Fld::To, "Ada Fernwood <ada@workshop.example>");
+        c.fields[Fld::To as usize].0.field_mut().set_text("person@typed.example");
+        assert_eq!(crate::subaddr::offered(&c.text(Fld::To)).1[0], "workshop");
+        assert_eq!(crate::subaddr::recipients(&c.text(Fld::To)), ["ada@workshop.example", "person@typed.example"]);
+        c.open_sub_address();
+        c.over.as_mut().unwrap()[1].0.field_mut().set_text("slides");
+        assert!(c.commit_override());
+        assert_eq!(crate::settings::snapshot()[crate::identities::KEY_SUB_TAGS]["tagSuggestions"]["workshop.example"][0], "slides");
+    }
 
     fn attach_test_pdf() {
         compose::add_attachments(vec![crate::jmap::Attachment {
@@ -5333,9 +5628,9 @@ mod tests {
         }));
         assert!(compose::reopened());
         let mut c = Composer::new_with_editor("Draft", "", &opening, true);
-        assert!(!c.rich_body_active());
+        assert!(c.rich_body_active());
         c.reload_body_with_editor(true);
-        assert!(!c.rich_body_active());
+        assert!(c.rich_body_active());
     }
 
     #[test]
