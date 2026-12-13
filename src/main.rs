@@ -1351,7 +1351,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
         return mail::folder_filter(m, text.as_deref());
     }
     match (mailbox, text) {
-        (Some(m), t) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
+        (Some(m), t) if unified::is_folder(&m) || shared_mail::is_shared(&m) => mail::folder_filter(&m, t.as_deref()),
         (m, Some(t)) => search_filter(m.as_deref(), &t, &settings::str_pref("searchDefaultScope", "all")),
         (Some(m), None) if m == "__scheduled" => json!({"scheduled": true}),
         (Some(m), None) if m == mail::STARRED => mail::folder_filter(&m, None),

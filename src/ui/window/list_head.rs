@@ -5,6 +5,38 @@ use crate::ui::tokens as tk;
 use super::*;
 use mdshared_ui::controls::{button, checkbox, ChoiceLook};
 
+#[test]
+fn opening_virtual_folders_resolves_unified_views_and_exact_ids() {
+    let shell = Shell::new(true);
+    for (id, expected, unread) in [
+        (crate::unified::FOLDER_ID, vec!["a", "b", "c"], vec!["a", "b"]),
+        (crate::shared_mail::ALL_MAIL, vec!["a", "b", "c", "d"], vec!["a", "b", "d"]),
+        (crate::unified::UNREAD_FOLDER, vec!["a", "b", "d"], vec!["a", "b", "d"]),
+        (crate::unified::STARRED_FOLDER, vec!["a", "c"], vec!["a"]),
+    ] {
+        let filter = shell.folder_list_filter(id);
+        let row = |id, folder: &str, unread: bool, starred: bool| json!({"id":id,"mailboxIds":{folder:true},"keywords":{"$seen":!unread,"$flagged":starred}});
+        let (source, writes) = crate::unified::scope_tests::fixture("open-fixture", "fixture",
+            vec![json!({"id":"inbox","role":"inbox"}), json!({"id":"projects"})],
+            vec![row("a","inbox",true,true), row("b","inbox",true,false), row("c","inbox",false,true), row("d","projects",true,false)]);
+        let scope = crate::unified::resolved_sources(Default::default(), vec![source.clone()], crate::unified::View::from_filter(&filter));
+        let (rows, scope) = if filter["unified"] == true {
+            let ((rows, _, _), scope) = crate::unified::page_resolved(scope, &Default::default(), &Default::default(), 50, false);
+            (rows, scope)
+        } else {
+            let (page, _) = mail::fetch_view(&source.client, filter, 50, &[], None, false, Default::default()).unwrap();
+            (page.emails, (*page.mail_scope.unwrap()).clone())
+        };
+        scope.prepare(&Default::default()).unwrap().write();
+        let mut listed: Vec<_> = rows.iter().map(|m| crate::unified::real_id(m["id"].as_str().unwrap())).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, expected, "{id}");
+        assert_eq!(*writes.lock().unwrap(), unread.into_iter().map(|id| ("open-fixture".to_owned(), id.to_owned())).collect::<Vec<_>>());
+    }
+    assert_eq!(shell.folder_list_filter("__scheduled"), json!({"scheduled":true}));
+    assert!(shell.folder_list_filter(mail::STARRED).to_string().contains("$flagged"));
+}
+
 pub(super) enum PendingRead {
     Live(Option<Arc<crate::mail_scope::ResolvedScope>>, crate::mail_scope::ReadPlan),
     Demo(usize, Vec<(String, usize)>),
@@ -326,7 +358,9 @@ impl Shell {
                             ReadOutcome::Reconfirm(plan) if plan.count() > 0 && generation == mail::list_generation()
                                 && sh.fm.ask.is_none() => {
                                 let count = plan.count();
-                                let revised = format!("The scope changed from {confirmed} to {count} matching messages.\n{details}");
+                                let summary = if count == confirmed { format!("The mailbox scope changed. Confirm these {count} messages again.") }
+                                    else { format!("The scope changed from {confirmed} to {count} matching messages.") };
+                                let revised = format!("{summary}\n{details}");
                                 sh.offer_mark_read(cx, generation, revised, count, true, PendingRead::Live(scope, plan));
                             }
                             ReadOutcome::Reconfirm(plan) => sh.status = format!("{} of {confirmed} confirmed messages still match. No messages changed.", plan.count()).as_warning(),

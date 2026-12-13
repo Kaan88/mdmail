@@ -582,13 +582,12 @@ pub fn search(account: usize, login: &str, text: &str, now: i64, folder: Option<
 }
 
 pub fn tag_hits(account: usize, tag: &str, now: i64) -> Vec<(String, usize)> {
-    let keyword = crate::mail::tag_keyword(tag);
     let mut hits: Vec<_> = tree_of(account).iter().flat_map(|(key, ..)| {
         let id = mailbox_id(account, key);
         (0..total(account, &id)).map(move |k| (id.clone(), k))
     }).filter_map(|(id, k)| {
         let m = message(account, &id, k, now);
-        (m["keywords"][&keyword] == true).then(|| (m["receivedAt"].as_str().unwrap_or("").to_string(), id, k))
+        crate::mail::message_has_tag(&m, tag).then(|| (m["receivedAt"].as_str().unwrap_or("").to_string(), id, k))
     }).collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     hits.into_iter().map(|(_, id, k)| (id, k)).collect()

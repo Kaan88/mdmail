@@ -104,7 +104,7 @@ fn source_rights(action: &str, read_after: bool) -> &'static [&'static str] {
         "delete" if read_after => &["mayRemoveItems", "maySetSeen"],
         "spam" | "notspam" => &["mayRemoveItems", "maySetKeywords"],
         "delete" | "archive" | "move" => &["mayRemoveItems"],
-        a if a.starts_with("tag:") || a.starts_with("untag:") => &["maySetKeywords"],
+        a if mail::action_keyword(a).is_some_and(|(keyword, _)| mail::tag_id(&keyword).is_some()) => &["maySetKeywords"],
         a if a.starts_with("move:") || a.starts_with("movein:") || a.starts_with("moveto:") => &["mayRemoveItems"],
         _ => &[],
     }
@@ -190,8 +190,11 @@ pub fn mark_read_by_query(c: &Client, filter: Value) -> Result<usize, String> {
 }
 
 pub fn validate_read_ids(c: &Client, ids: &[String]) -> Result<Vec<String>, String> {
+    validate_read_ids_in(c, ids, &c.mailboxes()?)
+}
+
+pub(crate) fn validate_read_ids_in(c: &Client, ids: &[String], boxes: &[Value]) -> Result<Vec<String>, String> {
     account_writable(c, &c.account)?;
-    let boxes = c.mailboxes()?;
     let ids: Vec<_> = ids.iter().map(|id| json!(id)).collect();
     let messages = c.get_email_exact(&c.account, &ids, &json!(["id", "mailboxIds"]))?;
     for m in &messages {

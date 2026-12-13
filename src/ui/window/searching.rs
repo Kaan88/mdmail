@@ -86,25 +86,27 @@ const VALIDATION_H: f32 = 16.0;
 const PANEL_FIELDS: f32 = 5.0 * 60.0 + VALIDATION_H + 42.0 + 60.0;
 const PANEL_FOOT: f32 = 28.0 + 16.0 + 1.0;
 const PANEL_H: f32 = PANEL_TOP + PANEL_FIELDS + PANEL_FOOT;
+const EXTRA_ROW_H: f32 = 60.0 + VALIDATION_H;
 const DATE_RANGES: [(&str, Option<i64>); 4] = [
     ("Any time", None), ("Past week", Some(7)), ("Past month", Some(30)), ("Past year", Some(365)),
 ];
 
 /// The panel's text fields, in `Panel::fields` order. The first seven write an operator
 /// (`FIELD_OPS`), Has the words writes free text and Save as names the saved search.
-const F_FROM: u8 = 0;
-const F_TO: u8 = 1;
-const F_SUBJECT: u8 = 2;
-const F_BODY: u8 = 3;
-const F_BEFORE: u8 = 4;
-const F_LARGER: u8 = 5;
-const F_SMALLER: u8 = 6;
-const F_WORDS: u8 = 7;
-const F_NAME: u8 = 8;
+const F_FROM: usize = 0;
+const F_TO: usize = 1;
+const F_SUBJECT: usize = 2;
+const F_BODY: usize = 3;
+const F_BEFORE: usize = 4;
+const F_LARGER: usize = 5;
+const F_SMALLER: usize = 6;
+const F_WORDS: usize = 7;
+const F_NAME: usize = 8;
 const N_FIELDS: usize = 9;
 const N_OPS: usize = 7;
 /// The operator each of the first seven fields writes.
 const FIELD_OPS: [&str; N_OPS] = ["from", "to", "subject", "body", "before", "larger", "smaller"];
+const FIELD_LABELS: [&str; N_OPS] = ["From", "To", "Subject", "Body", "Before", "Larger than (KB)", "Smaller than (KB)"];
 const FIELD_IDS: [&str; N_FIELDS] = [
     "mdmail.field.filters-from", "mdmail.field.filters-to", "mdmail.field.filters-subject", "mdmail.field.filters-body",
     "mdmail.field.filters-before", "mdmail.field.filters-larger", "mdmail.field.filters-smaller", "mdmail.field.filters-words",
@@ -115,7 +117,7 @@ const FIELD_HINTS: [&str; N_FIELDS] = [
     "YYYY-MM-DD", "KB", "KB", "Words in the message", "Name it to save this search",
 ];
 /// Tab order: down the panel as it is drawn.
-const TAB_ORDER: [u8; N_FIELDS] = [F_FROM, F_TO, F_SUBJECT, F_BODY, F_WORDS, F_BEFORE, F_LARGER, F_SMALLER, F_NAME];
+const TAB_ORDER: [usize; N_FIELDS - 1] = [F_FROM, F_TO, F_SUBJECT, F_BODY, F_WORDS, F_BEFORE, F_LARGER, F_SMALLER];
 
 /// Where the Filters panel's top left goes: just under `btn`, its right edge level with the
 /// button's, kept inside the `win` window (flipped above the button when it does not fit below).
@@ -130,7 +132,16 @@ fn filters_panel_origin(btn: Rect, win: (f32, f32), size: (f32, f32)) -> (f32, f
 
 /// A part of the Filters panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum PHit { Field(u8), Date, Read(u8), Attach, Starred, Untagged, Clear, Cancel, Save, Search }
+pub(super) enum PHit { Field(usize), Date, Read(State), Attach, Star(State), Untagged, Clear, Cancel, Save, Search }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum State { #[default] Any, On, Off, Conflicting }
+
+impl State {
+    fn add(&mut self, state: Self) {
+        *self = if *self == Self::Any || *self == state { state } else { Self::Conflicting };
+    }
+}
 
 /// The Filters panel's state.
 pub(super) struct Panel {
@@ -140,15 +151,15 @@ pub(super) struct Panel {
     /// The saved search the panel edits (its id).
     editing: Option<String>,
     /// The field with the keyboard (`F_*`).
-    focus: Option<u8>,
+    focus: Option<usize>,
     /// 0 any time (or `custom`), 1 past week, 2 past month, 3 past year.
     date: u8,
     /// The exact date in the query, including a previously applied preset's bound.
     custom_after: Option<String>,
-    /// 0 any, 1 unread, 2 read.
-    read: u8,
+    /// On means unread, off means read.
+    read: State,
     attach: bool,
-    starred: bool,
+    star: State,
     /// "No tags" (`is:untagged`).
     untagged: bool,
     /// The search text the panel opened on, and what its controls said then.
@@ -222,11 +233,23 @@ fn quoted(v: &str) -> String { if v.contains(char::is_whitespace) { format!("\"{
 
 /// What a term of the search text is to the Filters panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind { Keep, Words, Op(u8), After, Attach, Read, Star, Untagged }
+enum Kind { Keep, Words, Op(usize), After, Attach, Read, Star, Untagged }
+
+#[derive(Clone, Debug, PartialEq)]
+struct Extra { token: usize, kind: Kind, value: String }
 
 /// The panel's controls as values: `ops` are the operator fields (`FIELD_OPS`).
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Controls { ops: [String; N_OPS], words: String, after: Option<String>, read: u8, starred: bool, attach: bool, untagged: bool }
+struct Controls {
+    ops: [String; N_OPS],
+    words: String,
+    after: Option<String>,
+    read: State,
+    star: State,
+    attach: bool,
+    untagged: bool,
+    extra: Vec<Extra>,
+}
 
 /// Whether `v` is a value the operator field `i` can write (a date for Before, a size for the
 /// size fields, anything not empty for the rest).
@@ -245,11 +268,11 @@ fn classify(t: &gsearch::Token) -> Kind {
         None => Kind::Words,
         Some(k) if FIELD_OPS.contains(&k) => {
             let i = FIELD_OPS.iter().position(|o| *o == k).unwrap_or(0);
-            if op_value_ok(i, &t.value) { Kind::Op(i as u8) } else { Kind::Keep }
+            if op_value_ok(i, &t.value) { Kind::Op(i) } else { Kind::Keep }
         }
         Some("after") if gsearch::valid_date(t.value.trim()) => Kind::After,
         Some("has") => match v.as_str() { "attachment" | "attachments" | "file" => Kind::Attach, "notag" | "notags" => Kind::Untagged, _ => Kind::Keep },
-        Some("is") => match v.as_str() { "unread" | "read" => Kind::Read, "starred" | "flagged" => Kind::Star, "untagged" => Kind::Untagged, _ => Kind::Keep },
+        Some("is") => match v.as_str() { "unread" | "read" => Kind::Read, "starred" | "flagged" | "unstarred" => Kind::Star, "untagged" => Kind::Untagged, _ => Kind::Keep },
         Some(k) if !gsearch::OPERATORS.contains(&k) => Kind::Words,
         _ => Kind::Keep,
     }
@@ -259,27 +282,21 @@ impl Controls {
     /// The controls for the search text `raw`.
     fn of(raw: &str) -> Controls {
         let mut c = Controls::default();
-        let parsed = gsearch::parse(raw);
         let mut words: Vec<String> = Vec::new();
-        for t in gsearch::tokenize(raw) {
-            match classify(&t) {
+        for (token, t) in gsearch::tokenize(raw).into_iter().enumerate() {
+            let kind = classify(&t);
+            match kind {
                 Kind::Words => words.push(t.original.clone()),
-                Kind::Op(i) if c.ops[i as usize].is_empty() => {
-                    let value = t.value.trim();
-                    let effective = match FIELD_OPS[i as usize] {
-                        "before" => parsed.mail.before.as_deref() == Some(value),
-                        "larger" => gsearch::size_bytes(value) == parsed.mail.min_size,
-                        "smaller" => gsearch::size_bytes(value) == parsed.mail.max_size,
-                        _ => true,
-                    };
-                    if effective { c.ops[i as usize] = value.to_owned(); }
+                Kind::Op(i) if c.ops[i].is_empty() => c.ops[i] = t.value.trim().to_owned(),
+                Kind::After if c.after.is_none() => c.after = Some(t.value.trim().to_owned()),
+                Kind::Read => c.read.add(if t.value.trim().eq_ignore_ascii_case("unread") { State::On } else { State::Off }),
+                Kind::Star => c.star.add(if t.value.trim().eq_ignore_ascii_case("unstarred") { State::Off } else { State::On }),
+                Kind::Attach if !c.attach => c.attach = true,
+                Kind::Untagged if !c.untagged => c.untagged = true,
+                _ => {
+                    let value = if matches!(kind, Kind::Op(_) | Kind::After) { t.value } else { t.original };
+                    c.extra.push(Extra { token, kind, value });
                 }
-                Kind::After => c.after = parsed.mail.after.clone(),
-                Kind::Read if c.read == 0 => c.read = if t.value.trim().eq_ignore_ascii_case("unread") { 1 } else { 2 },
-                Kind::Star => c.starred = true,
-                Kind::Attach => c.attach = true,
-                Kind::Untagged => c.untagged = true,
-                _ => {}
             }
         }
         c.words = words.join(" ");
@@ -298,7 +315,7 @@ fn compose(raw: &str, init: &Controls, cur: &Controls) -> String {
         Kind::Op(i) => cur.ops[i as usize].trim() != init.ops[i as usize].trim(),
         Kind::After => cur.after != init.after,
         Kind::Read => cur.read != init.read,
-        Kind::Star => cur.starred != init.starred,
+        Kind::Star => cur.star != init.star,
         Kind::Attach => cur.attach != init.attach,
         Kind::Untagged => cur.untagged != init.untagged,
     };
@@ -310,21 +327,36 @@ fn compose(raw: &str, init: &Controls, cur: &Controls) -> String {
                 op_value_ok(i as usize, v).then(|| format!("{}:{}", FIELD_OPS[i as usize], quoted(v)))
             }
             Kind::After => cur.after.as_ref().map(|a| format!("after:{a}")),
-            Kind::Read => match cur.read { 1 => Some("is:unread".to_string()), 2 => Some("is:read".to_string()), _ => None },
-            Kind::Star => cur.starred.then(|| "is:starred".to_string()),
+            Kind::Read => match cur.read { State::On => Some("is:unread".into()), State::Off => Some("is:read".into()), _ => None },
+            Kind::Star => match cur.star { State::On => Some("is:starred".into()), State::Off => Some("is:unstarred".into()), _ => None },
             Kind::Attach => cur.attach.then(|| "has:attachment".to_string()),
             Kind::Untagged => cur.untagged.then(|| "is:untagged".to_string()),
             Kind::Keep => None,
         }
     };
     let all: Vec<Kind> = std::iter::once(Kind::Words)
-        .chain((0..N_OPS as u8).map(Kind::Op))
+        .chain((0..N_OPS).map(Kind::Op))
         .chain([Kind::After, Kind::Read, Kind::Star, Kind::Attach, Kind::Untagged])
         .collect();
     let mut done = vec![false; all.len()];
     let mut out: Vec<String> = Vec::new();
-    for t in gsearch::tokenize(raw) {
+    let mut extras = init.extra.iter().zip(&cur.extra).peekable();
+    for (token, t) in gsearch::tokenize(raw).into_iter().enumerate() {
         let k = classify(&t);
+        if extras.peek().is_some_and(|(old, _)| old.token == token) {
+            let (old, new) = extras.next().unwrap();
+            if matches!(k, Kind::Attach | Kind::Untagged) && changed(k) { continue; }
+            let value = new.value.trim();
+            if value == old.value.trim() { out.push(t.original); }
+            else if !value.is_empty() {
+                out.push(match k {
+                    Kind::Op(i) => format!("{}:{}", FIELD_OPS[i], quoted(value)),
+                    Kind::After => format!("after:{value}"),
+                    _ => value.to_owned(),
+                });
+            }
+            continue;
+        }
         match all.iter().position(|x| *x == k) {
             Some(s) if changed(k) => {
                 if !done[s] { done[s] = true; if let Some(w) = want(k) { out.push(w); } }
@@ -351,6 +383,54 @@ fn chip_added(text: &str, chip: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_first_subject_preserves_the_visible_second_predicate() {
+        let mut panel = Panel::new("in:spam subject:first subject:second");
+        panel.fields[F_SUBJECT].field_mut().set_text("invoice");
+        assert_eq!(panel.query(0).as_deref(), Some("in:spam subject:invoice subject:second"));
+        assert_eq!(panel.fields[N_FIELDS].text(), "in:spam");
+        assert_eq!(panel.fields[N_FIELDS + 1].text(), "second");
+        let query = panel.query(0).unwrap();
+        let message = |id, subject| serde_json::json!({"id":id,"subject":subject,"mailboxIds":{"spam":true},"keywords":{}});
+        assert_editor_scope(&query, vec![message("wanted", "invoice second"), message("first-only", "invoice"),
+            message("second-only", "first second")], "wanted");
+        panel.fields[N_FIELDS + 1].field_mut().set_text("third");
+        assert_eq!(panel.query(0).as_deref(), Some("in:spam subject:invoice subject:third"));
+    }
+
+    #[test]
+    fn switching_unstarred_to_starred_replaces_the_state() {
+        let mut panel = Panel::new("subject:invoice is:unstarred is:read");
+        assert_eq!(panel.star, State::Off);
+        panel.star = State::On;
+        assert_eq!(panel.query(0).as_deref(), Some("subject:invoice is:starred is:read"));
+        panel.read = State::Any;
+        let query = panel.query(0).unwrap();
+        let message = |id, subject, starred| serde_json::json!({"id":id,"subject":subject,"mailboxIds":{"inbox":true},"keywords":{"$flagged":starred}});
+        assert_editor_scope(&query, vec![message("wanted", "invoice", true), message("unstarred", "invoice", false),
+            message("other-subject", "newsletter", true)], "wanted");
+        panel.star = State::Any;
+        assert_eq!(panel.query(0).as_deref(), Some("subject:invoice"));
+        let mut panel = Panel::new("is:flagged is:unstarred is:read is:unread");
+        assert_eq!(panel.star, State::Conflicting);
+        assert_eq!(panel.read, State::Conflicting);
+        panel.star = State::Off;
+        panel.read = State::On;
+        assert_eq!(panel.query(0).as_deref(), Some("is:unstarred is:unread"));
+    }
+
+    fn assert_editor_scope(query: &str, messages: Vec<serde_json::Value>, wanted: &str) {
+        use crate::mail_scope::{LocalView, Request};
+        use serde_json::json;
+        let (source, writes) = crate::unified::scope_tests::fixture("editor-account", "fixture",
+            vec![json!({"id":"inbox","role":"inbox"}), json!({"id":"spam","role":"junk"})], messages);
+        let request = Request { query: gsearch::parse(query), local: Some(LocalView::Account), ..Default::default() };
+        let (page, _) = mail::fetch_view(&source.client, json!({}), 50, &[], None, false, request).unwrap();
+        assert_eq!(page.emails.iter().filter_map(|m| m["id"].as_str()).collect::<Vec<_>>(), [wanted]);
+        page.mail_scope.unwrap().prepare(&Default::default()).unwrap().write();
+        assert_eq!(*writes.lock().unwrap(), [("editor-account".into(), wanted.into())]);
+    }
 
     fn roundtrip(raw: &str) -> String { let c = Controls::of(raw); compose(raw, &c, &c) }
 
@@ -385,7 +465,7 @@ mod tests {
         let mut cur = init.clone();
         cur.ops[F_FROM as usize] = "Hana Ito".into();
         cur.attach = true;
-        cur.read = 1;
+        cur.read = State::On;
         assert_eq!(compose(raw, &init, &cur), "in:projects from:\"Hana Ito\" to: invoice is:anything is:unread has:attachment");
         cur.ops[F_FROM as usize].clear();
         cur.words = "budget".into();
@@ -428,16 +508,21 @@ mod tests {
 impl Panel {
     /// The panel for the search text `raw`: its terms fill the controls.
     fn new(raw: &str) -> Panel {
-        let p = gsearch::parse(raw);
         let init = Controls::of(raw);
         let mut fields: Vec<FramedField> = (0..N_FIELDS).map(|i| FramedField::new().with_undo().with_placeholder(FIELD_HINTS[i])).collect();
         for (i, v) in init.ops.iter().enumerate() { fields[i].field_mut().set_text(v); }
-        fields[F_WORDS as usize].field_mut().set_text(&init.words);
+        fields[F_WORDS].field_mut().set_text(&init.words);
+        let mut ins: Vec<_> = FIELD_IDS.iter().map(|id| crate::ui::textin::input(id)).collect();
+        for (index, extra) in init.extra.iter().enumerate() {
+            let mut field = FramedField::new().with_undo();
+            field.field_mut().set_text(&extra.value);
+            fields.push(field);
+            ins.push(crate::ui::textin::input(crate::ui::textin::timer_name(&format!("mdmail.field.filters-extra-{index}"))));
+        }
         Panel {
-            fields, ins: FIELD_IDS.iter().map(|id| crate::ui::textin::input(id)).collect(), focus: Some(F_WORDS), editing: None,
-            date: 0, custom_after: p.mail.after.clone(),
-            read: match p.mail.unread { Some(true) => 1, Some(false) => 2, None => 0 },
-            attach: p.mail.has_attachment == Some(true), starred: p.mail.starred == Some(true), untagged: init.untagged,
+            fields, ins, focus: Some(F_WORDS), editing: None,
+            date: 0, custom_after: init.after.clone(),
+            read: init.read, attach: init.attach, star: init.star, untagged: init.untagged,
             raw: raw.to_string(), init, rect: Rect::default(), fields_rect: Rect::default(), scroll: 0.0,
             scroll_bar: kit::scroll::Scroll::new("mdmail.scroll.filters"),
             geo: Vec::new(), hover: None, ring: false, press: Default::default(),
@@ -461,17 +546,20 @@ impl Panel {
         DATE_RANGES[self.date as usize].0.into()
     }
 
-    fn invalid_hint(&self, field: u8) -> Option<&'static str> {
-        let hint = match field {
-            F_BEFORE => "Use YYYY-MM-DD",
-            F_LARGER | F_SMALLER => "Enter a size in KB",
-            _ => return None,
-        };
-        let text = self.fields[field as usize].text();
-        (!text.trim().is_empty() && !op_value_ok(field as usize, text)).then_some(hint)
+    fn invalid_hint(&self, field: usize) -> Option<&'static str> {
+        let kind = if field < N_OPS { Kind::Op(field) }
+            else { self.init.extra.get(field.checked_sub(N_FIELDS)?)?.kind };
+        let text = self.fields[field].text().trim();
+        if text.is_empty() { return None; }
+        match kind {
+            Kind::After => (!gsearch::valid_date(text)).then_some("Use YYYY-MM-DD"),
+            Kind::Op(F_BEFORE) => (!op_value_ok(F_BEFORE, text)).then_some("Use YYYY-MM-DD"),
+            Kind::Op(op @ (F_LARGER | F_SMALLER)) => (!op_value_ok(op, text)).then_some("Enter a size in KB"),
+            _ => None,
+        }
     }
 
-    fn focus_field(&mut self, field: u8) {
+    fn focus_field(&mut self, field: usize) {
         self.focus = Some(field);
         if let Some((_, r)) = self.geo.iter().find(|(hit, _)| *hit == PHit::Field(field)) {
             let above = r.y - 20.0 - self.fields_rect.y;
@@ -482,13 +570,19 @@ impl Panel {
         }
     }
 
-    fn scroll_limit(&self) -> f32 { (PANEL_FIELDS - self.fields_rect.h).max(0.0) }
+    fn field_order(&self) -> impl Iterator<Item = usize> + use<> {
+        TAB_ORDER.into_iter().chain(N_FIELDS..self.fields.len()).chain(std::iter::once(F_NAME))
+    }
+
+    fn extra_height(&self) -> f32 { self.init.extra.len() as f32 * EXTRA_ROW_H }
+
+    fn scroll_limit(&self) -> f32 { (PANEL_FIELDS + self.extra_height() - self.fields_rect.h).max(0.0) }
 
     fn scroll_extent(&self) -> kit::scroll::Extent {
         let area = self.fields_rect;
         let gutter = kit::scroll::GUTTER;
         let track = Rect::new(area.right() - gutter, area.y, gutter, area.h);
-        kit::scroll::Extent::vertical(track, PANEL_FIELDS, self.scroll)
+        kit::scroll::Extent::vertical(track, PANEL_FIELDS + self.extra_height(), self.scroll)
     }
 
     /// What the controls say now (`now`: seconds since the epoch).
@@ -500,12 +594,15 @@ impl Panel {
                 .map(|t| (t.date_naive() - chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
         });
         let ops: [String; N_OPS] = std::array::from_fn(|i| self.fields[i].text().trim().to_string());
-        Controls { ops, words: self.fields[F_WORDS as usize].text().trim().to_string(), after, read: self.read, starred: self.starred, attach: self.attach, untagged: self.untagged }
+        let extra = self.init.extra.iter().zip(&self.fields[N_FIELDS..]).map(|(old, field)| Extra {
+            value: field.text().trim().to_owned(), ..old.clone()
+        }).collect();
+        Controls { ops, words: self.fields[F_WORDS].text().trim().to_string(), after, read: self.read, star: self.star, attach: self.attach, untagged: self.untagged, extra }
     }
 
     /// The search text for the controls: the terms they own are changed in place, all others stay.
     fn query(&mut self, now: i64) -> Option<String> {
-        if let Some(field) = TAB_ORDER.into_iter().find(|&f| self.invalid_hint(f).is_some()) {
+        if let Some(field) = self.field_order().find(|&f| self.invalid_hint(f).is_some()) {
             self.ring = true;
             self.focus_field(field);
             return None;
@@ -514,8 +611,11 @@ impl Panel {
     }
 
     fn clear(&mut self) {
-        for f in self.fields.iter_mut().take(F_NAME as usize) { f.field_mut().set_text(""); }
-        self.date = 0; self.custom_after = None; self.read = 0; self.attach = false; self.starred = false; self.untagged = false;
+        for field in self.fields.iter_mut().take(F_NAME) { field.field_mut().set_text(""); }
+        for (extra, field) in self.init.extra.iter().zip(&mut self.fields[N_FIELDS..]) {
+            if extra.kind != Kind::Keep { field.field_mut().set_text(""); }
+        }
+        self.date = 0; self.custom_after = None; self.read = State::Any; self.attach = false; self.star = State::Any; self.untagged = false;
     }
 
     /// The input method's rectangle: the box with the panel's keyboard (`textin::framed_ime`).
@@ -859,7 +959,7 @@ impl Shell {
             }
             PHit::Read(n) => panel.read = n,
             PHit::Attach => panel.attach = !panel.attach,
-            PHit::Starred => panel.starred = !panel.starred,
+            PHit::Star(n) => panel.star = n,
             PHit::Untagged => panel.untagged = !panel.untagged,
             PHit::Clear => panel.clear(),
             PHit::Cancel => { self.sx.panel = None; }
@@ -990,7 +1090,7 @@ impl Shell {
                         return true;
                     }
                     Some(KeyName::Tab) => {
-                        let order: Vec<Option<u8>> = std::iter::once(None).chain(TAB_ORDER.iter().map(|f| Some(*f))).collect();
+                        let order: Vec<_> = std::iter::once(None).chain(panel.field_order().map(Some)).collect();
                         let at = order.iter().position(|o| *o == panel.focus).unwrap_or(0);
                         let n = if k.mods.shift { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() };
                         if let Some(field) = order[n] { panel.focus_field(field); }
@@ -1009,13 +1109,16 @@ impl Shell {
     fn draw_filters(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let (pal, m) = (self.col.pal, self.m);
         let (w, h) = cx.size();
-        let fp = self.sx.panel.as_ref().map(|k| (k.focus, k.ring)).unwrap_or((None, false));
+        let anchor = self.head_rect(list_head::HeadPart::Filters);
+        let Some(panel) = self.sx.panel.as_mut() else { return };
+        let fp = (panel.focus, panel.ring);
+        let height = PANEL_H + panel.extra_height();
         let pw = PANEL_W.min(w - 16.0);
         // under the Filters button, its right edge to the panel's (kept in the window)
-        let (x, y) = match self.head_rect(list_head::HeadPart::Filters) {
-            Some(btn) => filters_panel_origin(btn, (w, h), (pw, PANEL_H)),
+        let (x, y) = match anchor {
+            Some(btn) => filters_panel_origin(btn, (w, h), (pw, height)),
             None => {
-                let y = (f.list.y + m.pane_head + 3.0).min((h - PANEL_H - 8.0).max(8.0));
+                let y = (f.list.y + m.pane_head + 3.0).min((h - height - 8.0).max(8.0));
                 ((f.list.x + 8.0).min(w - pw - 8.0), y)
             }
         };
@@ -1023,10 +1126,9 @@ impl Shell {
         let iw = pw - 2.0 - 32.0;
         let mut cy = y + 1.0 + 16.0;
         let mut geo: Vec<(PHit, Rect)> = Vec::new();
-        let rect = Rect::new(x, y, pw, PANEL_H.min(h - y - 8.0));
+        let rect = Rect::new(x, y, pw, height.min(h - y - 8.0));
         crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
         p.frame(rect, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
-        let Some(panel) = self.sx.panel.as_mut() else { return };
         let footer_y = rect.bottom() - PANEL_FOOT;
         let fields_y = y + PANEL_TOP;
         panel.fields_rect = Rect::new(x + 1.0, fields_y, pw - 2.0, (footer_y - fields_y).max(0.0));
@@ -1044,7 +1146,7 @@ impl Shell {
         let clip = p.clip(panel.fields_rect);
         // the text fields, in rows: From | To, Subject | Body, Has the words
         let col = (iw - 12.0) / 2.0;
-        let rows: [&[(u8, &str)]; 3] = [&[(F_FROM, "From"), (F_TO, "To")], &[(F_SUBJECT, "Subject"), (F_BODY, "Body")], &[(F_WORDS, "Has the words")]];
+        let rows: [&[(usize, &str)]; 3] = [&[(F_FROM, "From"), (F_TO, "To")], &[(F_SUBJECT, "Subject"), (F_BODY, "Body")], &[(F_WORDS, "Has the words")]];
         for row in rows {
             let cw = (iw - 12.0 * (row.len() as f32 - 1.0)) / row.len() as f32;
             for (k, (which, label)) in row.iter().enumerate() {
@@ -1062,15 +1164,17 @@ impl Shell {
         p.text(Face::Ui, m.text, d.x + 10.0, d.cy(), &panel.date_label(), pal.text, d.w - 36.0);
         p.icon(icons::DOWN, 12.0, d.right() - 16.0, d.cy(), pal.muted);
         let rx = ix + col + 12.0;
-        p.text(Face::Ui, m.text_small, rx, cy + 8.0, "Read", pal.muted, col);
+        let read_label = if panel.read == State::Conflicting { "Read and Unread" } else { "Read" };
+        p.text(Face::Ui, m.text_small, rx, cy + 8.0, read_label, pal.muted, col);
         let sr = Rect::new(rx, cy + 20.0, col, 28.0);
         p.frame(sr, tk::RADIUS_CARD, pal.popup, pal.popup_line);
         let sw = (sr.w - 2.0) / 3.0;
-        for (i, label) in ["Any", "Unread", "Read"].iter().enumerate() {
+        for (i, (state, label)) in [(State::Any, "Any"), (State::On, "Unread"), (State::Off, "Read")].into_iter().enumerate() {
             let r = Rect::new(sr.x + 1.0 + i as f32 * sw, sr.y + 1.0, sw, sr.h - 2.0);
-            geo.push((PHit::Read(i as u8), r));
-            let on = panel.read == i as u8;
-            if on { p.rbox(r, tk::RADIUS, pal.accent); } else if hover == Some(PHit::Read(i as u8)) { p.rbox(r, tk::RADIUS, if panel.press.is(&PHit::Read(i as u8)) { pal.press } else { pal.hover }); }
+            let hit = PHit::Read(state);
+            geo.push((hit, r));
+            let on = panel.read == state;
+            if on { p.rbox(r, tk::RADIUS, pal.accent); } else if hover == Some(hit) { p.rbox(r, tk::RADIUS, if panel.press.is(&hit) { pal.press } else { pal.hover }); }
             p.text_center(if on { Face::Semibold } else { Face::Ui }, m.text, r, label, if on { pal.on_accent } else { pal.text });
         }
         cy += 48.0 + 12.0;
@@ -1086,14 +1190,38 @@ impl Shell {
         }
         cy += 48.0 + 12.0 + VALIDATION_H;
         // the choices, side by side
-        for (k, (label, hit, on)) in [("Has attachment", PHit::Attach, panel.attach), ("Starred", PHit::Starred, panel.starred), ("No tags", PHit::Untagged, panel.untagged)].into_iter().enumerate() {
+        for (k, label, hit, on) in [(0, "Has attachment", PHit::Attach, panel.attach), (2, "No tags", PHit::Untagged, panel.untagged)] {
             let row = Rect::new(ix + k as f32 * (c3 + 12.0), cy, c3, 30.0);
             let r = checkbox::rect(p, row, label);
             geo.push((hit, r));
             let look = ChoiceLook { hovered: r.contains(px, py), pressed: r.contains(px, py) && panel.press.is(&hit), ..ChoiceLook::default() };
             checkbox::draw(p, &pal, r, label, if on { checkbox::State::Checked } else { checkbox::State::Unchecked }, look);
         }
+        let sx = ix + c3 + 12.0;
+        let star_label = if panel.star == State::Conflicting { "Starred and Unstarred" } else { "Starred" };
+        p.text(Face::Ui, m.text_small, sx, cy - 1.0, star_label, pal.muted, c3);
+        let sr = Rect::new(sx, cy + 8.0, c3, 26.0);
+        p.frame(sr, tk::RADIUS_CARD, pal.popup, pal.popup_line);
+        let sw = (sr.w - 2.0) / 3.0;
+        for (i, (state, label)) in [(State::Any, "Any"), (State::On, "On"), (State::Off, "Off")].into_iter().enumerate() {
+            let r = Rect::new(sr.x + 1.0 + i as f32 * sw, sr.y + 1.0, sw, sr.h - 2.0);
+            let hit = PHit::Star(state);
+            geo.push((hit, r));
+            let on = panel.star == state;
+            if on { p.rbox(r, tk::RADIUS, pal.accent); } else if hover == Some(hit) { p.rbox(r, tk::RADIUS, if panel.press.is(&hit) { pal.press } else { pal.hover }); }
+            p.text_center(if on { Face::Semibold } else { Face::Ui }, m.text, r, label, if on { pal.on_accent } else { pal.text });
+        }
         cy += 30.0 + 12.0;
+        for (index, extra) in panel.init.extra.iter().enumerate() {
+            let which = N_FIELDS + index;
+            let label = match extra.kind { Kind::Op(i) => FIELD_LABELS[i], Kind::After => "After", _ => "Restriction" };
+            let r = draw_panel_field(p, &pal, m.text_small, ix, cy, iw, label, &mut panel.fields[which], fp.0 == Some(which), fp.1);
+            if let Some(hint) = panel.invalid_hint(which) {
+                p.text(Face::Ui, m.text_small, ix, r.bottom() + 9.0, hint, pal.danger, iw);
+            }
+            geo.push((PHit::Field(which), r));
+            cy += EXTRA_ROW_H;
+        }
         // the name a search is saved under
         let nr = draw_panel_field(p, &pal, m.text_small, ix, cy, iw, "Save as", &mut panel.fields[F_NAME as usize], fp.0 == Some(F_NAME), fp.1);
         geo.push((PHit::Field(F_NAME), nr));
@@ -1128,8 +1256,8 @@ impl Shell {
         if let Some(offset) = out.offset { panel.scroll = offset as f32; }
         if out.taken { return true; }
         let mut taken = false;
-        for which in 0..N_FIELDS {
-            let Some(r) = panel.geo.iter().find(|(h, _)| *h == PHit::Field(which as u8)).map(|(_, r)| *r) else { continue };
+        for which in 0..panel.fields.len() {
+            let Some(r) = panel.geo.iter().find(|(h, _)| *h == PHit::Field(which)).map(|(_, r)| *r) else { continue };
             let (f, i) = (&mut panel.fields[which], &mut panel.ins[which]);
             if f.on_timer(cx, i, r, name).taken() { taken = true; }
         }

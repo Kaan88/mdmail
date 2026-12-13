@@ -10,7 +10,12 @@ pub struct Request {
     pub title: String,
     pub account: Option<String>,
     pub reason: Option<String>,
+    pub local: Option<LocalView>,
 }
+
+/// An ordinary search's navigation scope, before resolving this account's mailbox roles.
+#[derive(Debug, Clone)]
+pub enum LocalView { Account, Folder(String), Starred, Tag(String), Unscoped }
 
 impl Request {
     pub fn search(query: gsearch::Parsed, title: String, logins: &[oauth::LoginId]) -> Self {
@@ -52,7 +57,7 @@ impl Request {
         self.query.tag_terms.iter().map(|term| {
             let mut matches = definitions.iter().filter(|tag| tag.id.eq_ignore_ascii_case(term) || tag.label.eq_ignore_ascii_case(term));
             let tag = matches.next().filter(|_| matches.next().is_none()).ok_or_else(|| format!("Can't resolve tag “{term}”."))?;
-            Ok(json!({"operator": "OR", "conditions": TAG_PREFIXES.map(|prefix| json!({"hasKeyword": format!("{prefix}{}", tag.id)}))}))
+            Ok(crate::mail::tag_filter(&tag.id))
         }).collect()
     }
 }
@@ -102,47 +107,87 @@ pub struct Source {
 pub enum Binding {
     #[default]
     Filter,
-    Role { role: &'static str, id: String, inbox_fallback: bool },
-    SpecialRoles { junk: Option<String>, trash: Option<String> },
-    Folder { root: String, tree: bool, ids: Vec<String> },
+    Folder { root: String, tree: bool },
+    Local { view: LocalView, query: gsearch::Parsed, conditions: Vec<Value> },
+    Unified { selection: UnifiedSelection, conditions: Vec<Value> },
 }
 
-impl Binding {
-    pub fn special_roles(boxes: &[Value]) -> Self {
-        Self::SpecialRoles { junk: unique_role(boxes, "junk"), trash: unique_role(boxes, "trash") }
-    }
+#[derive(Clone)]
+pub enum UnifiedSelection { Inbox, Role(&'static str), AllMail(Option<Vec<String>>) }
 
-    fn revalidate(&self, boxes: &[Value]) -> Result<(), String> {
+impl Binding {
+    /// Build every mailbox-dependent part of the filter from this snapshot.
+    pub fn resolve(&self, boxes: &[Value], previous: &Value) -> Result<Value, String> {
         match self {
-            Self::Filter => Ok(()),
-            Self::Role { role, id, inbox_fallback } => {
-                let roles: Vec<_> = boxes.iter().filter(|m| m["role"] == *role).collect();
-                let current = match roles.as_slice() {
-                    [one] => Some(*one),
-                    [] if *inbox_fallback => boxes.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("inbox"))),
-                    _ => None,
+            Self::Local { view, query, conditions } => {
+                for role in ["trash", "junk"] {
+                    let uses_role = query.mailbox_role == Some(role) || (query.mailbox_role.is_none()
+                        && match view {
+                            LocalView::Account | LocalView::Tag(_) => !query.include_trash_and_junk,
+                            LocalView::Starred => true,
+                            LocalView::Folder(_) => query.include_trash_and_junk,
+                            LocalView::Unscoped => false,
+                        });
+                    if uses_role {
+                        let mut matching = boxes.iter().filter(|m| m["role"] == role);
+                        if matching.next().is_some_and(|m| m["id"].as_str().is_none_or(str::is_empty) || matching.next().is_some()) {
+                            return Err(format!("Can't resolve mailbox role “{role}”."));
+                        }
+                    }
+                }
+                let role_id = |role: &str| unique_role(boxes, role);
+                if query.mailbox_role.is_some_and(|role| role_id(role).is_none()) {
+                    return Err("The requested mailbox is unavailable in this account.".into());
+                }
+                if let LocalView::Folder(id) = view {
+                    if query.mailbox_role.is_none() && !boxes.iter().any(|m| m["id"] == id.as_str()) {
+                        return Err("The selected folder is unavailable.".into());
+                    }
+                }
+                let conditions = conditions.clone();
+                Ok(match view {
+                    LocalView::Account => gsearch::global_filter(query, conditions, role_id),
+                    LocalView::Tag(id) => gsearch::and_all(vec![crate::mail::tag_filter(id), gsearch::global_filter(query, conditions, role_id)]),
+                    LocalView::Starred => {
+                        let mut starred = conditions;
+                        starred.push(json!({"hasKeyword": "$flagged"}));
+                        // The local Starred view excludes Spam and Trash unless explicitly overridden with in:.
+                        let mut query = query.clone();
+                        query.include_trash_and_junk = false;
+                        gsearch::global_filter(&query, starred, role_id)
+                    }
+                    LocalView::Folder(id) => gsearch::mailbox_filter(query, conditions, Some(id), role_id),
+                    LocalView::Unscoped => gsearch::mailbox_filter(query, conditions, None, role_id),
+                })
+            }
+            Self::Unified { selection, conditions } => {
+                let scope = match selection {
+                    UnifiedSelection::Inbox => {
+                        let inbox = unique_role(boxes, "inbox").or_else(|| {
+                            if boxes.iter().any(|m| m["role"] == "inbox") { return None; }
+                            let mut named = boxes.iter().filter(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("inbox")));
+                            named.next().filter(|_| named.next().is_none())?["id"].as_str().map(str::to_owned)
+                        }).ok_or("The Inbox mailbox is unavailable or ambiguous.")?;
+                        json!({"inMailbox": inbox})
+                    }
+                    UnifiedSelection::Role(role) => {
+                        let id = unique_role(boxes, role).ok_or_else(|| format!("The {} mailbox is unavailable or ambiguous.", if *role == "trash" { "Trash" } else { "Spam" }))?;
+                        json!({"inMailbox": id})
+                    }
+                    UnifiedSelection::AllMail(explicit) => crate::unified::all_mail_scope(boxes, explicit.clone())
+                        .unwrap_or_else(gsearch::no_mail_filter),
                 };
-                if current.is_some_and(|m| m["id"] == id.as_str()) { Ok(()) }
-                else { Err("A mailbox role changed. Refresh the list and run Mark all as read again.".into()) }
+                Ok(gsearch::and_all(std::iter::once(scope).chain(conditions.iter().cloned()).collect()))
             }
-            Self::SpecialRoles { junk, trash } => {
-                if unique_role(boxes, "junk") == *junk && unique_role(boxes, "trash") == *trash
-                    && ["junk", "trash"].into_iter().all(|role| boxes.iter().filter(|box_| box_["role"] == role).count() <= 1) {
-                    Ok(())
-                } else { Err("A mailbox role changed. Refresh the list and run Mark all as read again.".into()) }
-            }
-            Self::Folder { root, tree, ids } => {
-                let current = folder_ids(boxes, root, *tree)?;
-                if &current == ids { Ok(()) }
-                else { Err("The folder tree changed. Refresh and run Mark all as read again.".into()) }
-            }
+            Self::Filter => Ok(previous.clone()),
+            Self::Folder { root, tree } => Ok(folder_filter(&folder_ids(boxes, root, *tree)?)),
         }
     }
 }
 
 fn unique_role(boxes: &[Value], role: &str) -> Option<String> {
     let mut matches = boxes.iter().filter(|m| m["role"] == role);
-    matches.next().filter(|_| matches.next().is_none())?.get("id")?.as_str().map(str::to_owned)
+    matches.next().filter(|_| matches.next().is_none())?.get("id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
 fn folder_ids(boxes: &[Value], root: &str, tree: bool) -> Result<Vec<String>, String> {
@@ -155,6 +200,11 @@ fn folder_ids(boxes: &[Value], root: &str, tree: bool) -> Result<Vec<String>, St
     Ok(ids)
 }
 
+fn folder_filter(ids: &[String]) -> Value {
+    let conditions: Vec<_> = ids.iter().map(|id| json!({"inMailbox": id})).collect();
+    if conditions.len() == 1 { conditions[0].clone() } else { json!({"operator":"OR", "conditions":conditions}) }
+}
+
 impl Source {
     pub fn row_id(&self, id: &str) -> String {
         if self.routed_ids {
@@ -163,6 +213,7 @@ impl Source {
     }
 
     pub fn candidates(&self, unread: bool) -> Result<Vec<Value>, String> {
+        if gsearch::empty_mail_scope(&self.filter) { return Ok(Vec::new()); }
         let client = &self.route.client;
         let filter = if unread { gsearch::and_all(vec![self.filter.clone(), json!({"notKeyword": "$seen"})]) }
             else { self.filter.clone() };
@@ -289,15 +340,55 @@ impl std::fmt::Debug for ResolvedScope {
 }
 
 impl ResolvedScope {
+    pub fn local(c: &jmap::Client, route_filter: &Value, request: Request) -> Result<Self, String> {
+        let mut scope = Self { request, ..Default::default() };
+        if scope.request.reason.is_some() { return Ok(scope); }
+        if !scope.request.includes(c.login_key()) {
+            scope.request.reason = Some("The requested account is outside this view.".into());
+            return Ok(scope);
+        }
+        let shared = route_filter["__sharedAccount"].as_str();
+        let account = shared.unwrap_or(&c.account);
+        let core = route_filter.get("filter").unwrap_or(route_filter);
+        let client = Arc::new(c.scoped(account));
+        let mut boxes = Vec::new();
+        let binding = if let Some(view) = scope.request.local.clone() {
+            boxes = client.mailboxes()?;
+            let tags = match scope.request.tag_conditions(c.login_key()) {
+                Ok(tags) => tags,
+                Err(reason) => { scope.request.reason = Some(reason); return Ok(scope); }
+            };
+            let query = scope.request.query.clone();
+            let mut conditions = gsearch::mail_conditions_with(&query, &[]);
+            conditions.extend(tags);
+            Binding::Local { view, query, conditions }
+        } else {
+            if gsearch::empty_mail_scope(core) || scope.request.query.mailbox_role.is_some()
+                || scope.request.query.include_trash_and_junk || has_mailbox_exclusions(core)
+            {
+                scope.request.reason = Some("The requested mailbox scope could not be resolved.".into());
+                return Ok(scope);
+            }
+            Binding::Filter
+        };
+        match binding.resolve(&boxes, core) {
+            Ok(filter) => scope.sources.push(Source {
+                route: unified::Source { user: c.login_key().to_owned(), account: account.to_owned(), client, shared: shared.is_some() },
+                boxes, filter, binding, no_tags: scope.request.query.mail.untagged, routed_ids: shared.is_some(),
+            }),
+            Err(reason) => scope.request.reason = Some(reason),
+        }
+        Ok(scope)
+    }
+
     pub fn folder(client: Arc<jmap::Client>, login: String, root: &str, tree: bool, shared: bool, title: String) -> Result<Self, String> {
         let boxes = client.mailboxes()?;
         let ids = folder_ids(&boxes, root, tree)?;
-        let conditions: Vec<_> = ids.iter().map(|id| json!({"inMailbox": id})).collect();
-        let filter = if conditions.len() == 1 { conditions[0].clone() } else { json!({"operator":"OR", "conditions":conditions}) };
+        let filter = folder_filter(&ids);
         let source = Source {
             route: unified::Source { account: client.account.clone(), client, user: login, shared },
             boxes, filter, no_tags: false, routed_ids: shared,
-            binding: Binding::Folder { root: root.into(), tree, ids },
+            binding: Binding::Folder { root: root.into(), tree },
         };
         Ok(Self { request: Request { title, ..Default::default() }, sources: vec![source], failures: HashMap::new() })
     }
@@ -326,6 +417,11 @@ impl ResolvedScope {
     }
 }
 
+fn has_mailbox_exclusions(filter: &Value) -> bool {
+    filter.get("inMailboxOtherThan").is_some()
+        || filter["conditions"].as_array().is_some_and(|parts| parts.iter().any(has_mailbox_exclusions))
+}
+
 #[derive(Clone)]
 pub struct ReadPlan {
     targets: Vec<(Source, Vec<String>)>,
@@ -352,15 +448,22 @@ impl ReadPlan {
         let confirmed = self.count();
         let mut checked = Vec::new();
         let mut revised = Vec::new();
-        for (source, ids) in self.targets {
-            let client = &source.route.client;
-            let check = || -> Result<(String, Vec<String>), String> {
-                if !matches!(source.binding, Binding::Filter) { source.binding.revalidate(&client.mailboxes()?)?; }
+        let mut binding_changed = false;
+        for (mut source, ids) in self.targets {
+            let client = source.route.client.clone();
+            let mut check = || -> Result<(String, Vec<String>), String> {
+                if source.route.shared || !matches!(source.binding, Binding::Filter) {
+                    let boxes = client.mailboxes()?;
+                    let filter = source.binding.resolve(&boxes, &source.filter)?;
+                    binding_changed |= filter != source.filter;
+                    source.filter = filter;
+                    source.boxes = boxes;
+                }
                 let (state, _) = client.email_snapshot(&[], &["id"])?;
                 let current: HashSet<_> = source.candidates(true)?.into_iter()
                     .filter_map(|id| id.as_str().map(str::to_owned)).collect();
                 let kept: Vec<_> = ids.iter().filter(|id| current.contains(*id)).cloned().collect();
-                let kept = if source.route.shared { crate::shared_mail::validate_read_ids(client, &kept)? } else { kept };
+                let kept = if source.route.shared { crate::shared_mail::validate_read_ids_in(&client, &kept, &source.boxes)? } else { kept };
                 if client.email_snapshot(&[], &["id"])?.0 != state {
                     return Err("Mail changed during verification. Run Mark all as read again.".into());
                 }
@@ -372,7 +475,8 @@ impl ReadPlan {
             }
         }
         let plan = Self { targets: revised, beyond_loaded: true };
-        if plan.count() != confirmed { return ReadOutcome::Reconfirm(plan); }
+        if binding_changed && plan.count() == 0 { return ReadOutcome::Blocked("A mailbox role changed and no confirmed messages still match. Refresh the list and try again.".into()); }
+        if binding_changed || plan.count() != confirmed { return ReadOutcome::Reconfirm(plan); }
         // Check the earlier snapshots again after the other accounts have been read. The
         // conditional updates also guard changes that occur after this barrier.
         for ((source, _), state) in plan.targets.iter().zip(&checked) {

@@ -549,7 +549,7 @@ fn missing_mailbox_role_produces_zero_account_and_tag_writes() {
         ]);
         let filter = scope.filter("in:spam is:unread");
         let request = crate::mail_scope::Request::search(crate::gsearch::parse("in:spam is:unread"), "Spam".into(), &[]);
-        let (page, _) = mail::fetch_view(&source.client, filter, 50, &[], None, false, request, None).unwrap();
+        let (page, _) = mail::fetch_view(&source.client, filter, 50, &[], None, false, request).unwrap();
         assert_eq!(page.total, 0, "{scope:?}");
         let resolved = page.mail_scope.unwrap();
         assert!(resolved.request.reason.is_some());
@@ -567,7 +567,7 @@ fn a_folder_only_tag_query_has_no_literal_text_condition() {
     let filter = SearchScope::Tag("blue".into()).filter("in:trash");
     mail::install_mailboxes("fixture", "test-r3", vec![]);
     assert_eq!(filter, json!({"operator": "AND", "conditions": [
-        {"hasKeyword": "$label:blue"}, {"inMailbox": "trash-id"},
+        mail::tag_filter("blue"), {"inMailbox": "trash-id"},
     ]}));
 }
 
@@ -1927,6 +1927,10 @@ impl Shell {
         if filter["unified"] == true && self.tab != list_head::Tab::All {
             request.query = crate::gsearch::parse(filter["text"].as_str().unwrap_or_default());
         }
+        if !self.demo && self.open.as_deref() == Some(mail::STARRED) {
+            request.local = Some(crate::mail_scope::LocalView::Starred);
+            if let Some(predicate) = self.tab.predicate() { request.query = crate::gsearch::parse(predicate); }
+        }
         self.load_view(cx, filter, demo_list, request);
     }
 
@@ -2055,7 +2059,7 @@ impl Shell {
         let c = client.clone();
         let Some(job) = mail::start_reload() else { return false };
         std::thread::spawn(move || {
-            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone(), job.scope.as_deref());
+            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
@@ -2076,7 +2080,7 @@ impl Shell {
         self.reload_folders_from(true);
         let Some(job) = mail::start_reload() else { return self.writes_stale.landed(true) };
         std::thread::spawn(move || {
-            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone(), job.scope.as_deref());
+            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.writes_stale.landed(res.is_ok());
@@ -2220,8 +2224,26 @@ impl Shell {
                 Err(reason) => { request.reason.get_or_insert(reason); Vec::new() }
             }
         };
-        let filter = search.scope.resolved_filter(&request.query, tag_conditions);
-        if crate::gsearch::empty_mail_scope(filter.get("filter").unwrap_or(&filter)) {
+        use crate::mail_scope::LocalView;
+        let filter = if self.demo || unified {
+            search.scope.resolved_filter(&request.query, tag_conditions)
+        } else {
+            let mut route = json!({});
+            request.local = Some(match &search.scope {
+                SearchScope::Account => LocalView::Account,
+                SearchScope::Tag(id) => LocalView::Tag(id.clone()),
+                SearchScope::Folder(id) if id == mail::STARRED => LocalView::Starred,
+                SearchScope::Folder(id) if id == "__scheduled" => LocalView::Unscoped,
+                SearchScope::Folder(id) => {
+                    if let Some((login, account, folder)) = crate::shared_mail::folder_ref(id) {
+                        route = json!({"__sharedAccount": account, "__sharedLogin": login, "filter": {}});
+                        LocalView::Folder(folder.to_owned())
+                    } else { LocalView::Folder(id.clone()) }
+                }
+            });
+            route
+        };
+        if self.demo && crate::gsearch::empty_mail_scope(filter.get("filter").unwrap_or(&filter)) {
             request.reason.get_or_insert_with(|| format!("The requested mailbox is unavailable in this account."));
         }
         if self.demo && request.account.is_some() && !request.includes(&login) && !(unified && crate::unified::cross_account()) {
@@ -2264,8 +2286,7 @@ impl Shell {
         }
         let mut hits = run(None);
         if let SearchScope::Tag(id) = &search.scope {
-            let keyword = mail::tag_keyword(id);
-            hits.retain(|(folder, k)| demo::message(account, folder, *k, self.demo_now)["keywords"][&keyword] == true);
+            hits.retain(|(folder, k)| mail::message_has_tag(&demo::message(account, folder, *k, self.demo_now), id));
         }
         Some(DemoList::Search { account, hits })
     }

@@ -55,7 +55,7 @@ pub struct Parsed {
     pub content_scopes: Vec<Scope>,
     pub tag_terms: Vec<String>,
     pub restricted_term_error: Option<String>,
-    pub field_terms: Vec<(&'static str, String)>,
+    pub field_terms: Vec<(&'static str, String, bool)>,
     pub mail: MailFilters,
     /// `in:trash` / `in:junk`.
     pub mailbox_role: Option<&'static str>,
@@ -192,7 +192,7 @@ pub fn parse(raw: &str) -> Parsed {
                     "subject" => ("subject", &mut p.mail.subject), _ => ("body", &mut p.mail.body),
                 };
                 value_slot.get_or_insert_with(|| value.clone());
-                p.field_terms.push((field, value));
+                p.field_terms.push((field, value, tok.quoted));
             }
             "larger" => match size_bytes(&value) { Some(b) => p.mail.min_size = Some(p.mail.min_size.map_or(b, |old| old.max(b))), None => used = false },
             "smaller" => match size_bytes(&value) { Some(b) => p.mail.max_size = Some(p.mail.max_size.map_or(b, |old| old.min(b))), None => used = false },
@@ -238,7 +238,7 @@ fn set_state(state: &mut Option<bool>, next: bool, error: &mut Option<String>, r
 
 impl Parsed {
     pub fn field_values(&self, field: &'static str) -> impl Iterator<Item = &str> {
-        self.field_terms.iter().filter_map(move |(name, value)| (*name == field).then_some(value.as_str()))
+        self.field_terms.iter().filter_map(move |(name, value, _)| (*name == field).then_some(value.as_str()))
     }
 }
 
@@ -364,7 +364,12 @@ pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
             if let Some(v) = value { c.extend(text_conditions(v, key)); }
         }
     } else {
-        for (key, value) in &p.field_terms { c.extend(text_conditions(value, key)); }
+        for (key, value, phrase) in &p.field_terms {
+            if *phrase {
+                let escaped = value.replace('\\', "\\\\").replace('\'', "\\'").replace('"', "\\\"");
+                c.push(json!({*key: format!("\"{escaped}\"")}));
+            } else { c.extend(text_conditions(value, key)); }
+        }
     }
     if let Some(a) = m.has_attachment { c.push(json!({"hasAttachment": a})); }
     if let Some(d) = m.after.as_deref().and_then(|d| day_bound(d, false)) { c.push(json!({"after": d})); }
@@ -852,7 +857,7 @@ mod tests {
         assert_eq!((bad.mail.min_size, bad.mail.max_size), (None, None));
         assert_eq!(bad.text, "larger:big smaller:0");
         let c = mail_conditions_with(&p, &["red".to_string()]);
-        assert!(c.contains(&json!({"body": "wire transfer"})));
+        assert!(c.contains(&json!({"body": "\"wire transfer\""})));
         assert!(c.contains(&json!({"minSize": 512000})));
         assert!(c.contains(&json!({"maxSize": 2097152})));
         assert!(c.contains(&json!({"notKeyword": "$label:red"})));

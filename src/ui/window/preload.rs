@@ -134,7 +134,7 @@ impl Shell {
                     }
                 }
                 std::thread::spawn(move || {
-                    let res = mail::fetch_view(&c, load.filter.clone(), load.page, &[], load.unread_first, load.collapse, request, None);
+                    let res = mail::fetch_view(&c, load.filter.clone(), load.page, &[], load.unread_first, load.collapse, request);
                     if cacheable { if let Ok((p, s)) = &res {
                         let mut cached = p.clone();
                         cached.mail_scope = None;
