@@ -20,14 +20,14 @@ const ROLES: &str = "Standard folder roles";
 const FOLDER_CARD: &str = "folder-card";
 const TAG_CARD: &str = "tag-card";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Question {
     Folder { id: String, subtree: Vec<String> },
     Tag(String),
     Role { role: String, target: Option<String>, assignments: Vec<(String, Value)> },
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Editor {
     NewFolder { choices: Vec<(String, String)>, anchor: String, parent: String, name: String },
     RenameFolder { id: String, name: String },
@@ -43,6 +43,9 @@ pub(crate) struct View {
     pub(crate) saving: Option<std::sync::Arc<()>>,
     pub(crate) scan: Option<Scan>,
     hex: String,
+    original: Option<Editor>,
+    original_tag: (String, String),
+    field: Option<String>,
     reveal: Option<String>,
     pointer: Option<(f32, f32)>,
     hits: Vec<(Rect, String, &'static str)>,
@@ -77,21 +80,68 @@ fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str) -> SettingRow
 }
 
 impl Page {
+    pub(super) fn folder_draft_save(&self) -> Option<&'static str> {
+        let view = &self.folders_view;
+        if view.saving.is_some() { return None; }
+        match view.editor.as_ref()? {
+            Editor::NewTag if view.original_tag.0 != self.tag_name || view.original_tag.1 != self.tag_colour || !view.hex.is_empty() =>
+                Some(settings::TAG_NEW_CREATE),
+            Editor::Move { parent: Some(_), .. } => Some(SAVE),
+            current if view.original.as_ref() != Some(current) || !view.hex.is_empty() => match current {
+                Editor::NewFolder { .. } => Some("server.folder.create"),
+                Editor::RenameFolder { .. } | Editor::EditTag { .. } => Some(SAVE),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn retain_folder_draft(&mut self) {
+        let view = &mut self.folders_view;
+        view.reveal = view.field.clone();
+    }
+
+    pub(super) fn discard_folder_draft(&mut self) {
+        if self.folders_view.saving.is_some() { return; }
+        self.folders_view.editor = None;
+        self.folders_view.hex.clear();
+        self.folders_view.reveal = None;
+        self.tag_name.clear();
+        self.tag_colour = "blue".into();
+    }
+
     pub(crate) fn folder_boxes(&self) -> Vec<Value> {
         self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()).mailboxes.clone()).unwrap_or_default()
     }
 
-    pub(crate) fn folders_editor(&mut self, editor: Editor, focus: &str) {
-        if self.tab_id() != settings::page::FOLDERS || self.folders_view.saving.is_some() { return; }
+    /// False when replacing this editor needs the user's Save or Discard choice.
+    pub(crate) fn folders_editor(&mut self, editor: Editor, focus: &str) -> bool {
+        if self.tab_id() != settings::page::FOLDERS || self.folders_view.saving.is_some() { return true; }
+        let same = match (&self.folders_view.editor, &editor) {
+            (Some(Editor::NewFolder { anchor: old, .. }), Editor::NewFolder { anchor, .. }) => old == anchor,
+            (Some(Editor::RenameFolder { id: old, .. }), Editor::RenameFolder { id, .. })
+            | (Some(Editor::Move { id: old, .. }), Editor::Move { id, .. })
+            | (Some(Editor::EditTag { id: old, .. }), Editor::EditTag { id, .. }) => old == id,
+            (Some(old), _) => old == &editor,
+            _ => false,
+        };
+        if !same && self.folder_draft_save().is_some() { return false; }
         if !self.query.is_empty() && !matches!(editor, Editor::Confirm { question: Question::Role { .. }, .. }) {
             self.find.field_mut().set_text("");
             self.search("");
             self.find_focus = false;
         }
-        self.folders_view.editor = Some(editor);
-        self.folders_view.hex.clear();
+        if !same {
+            if matches!(editor, Editor::NewTag) { self.tag_name.clear(); }
+            self.folders_view.original = Some(editor.clone());
+            self.folders_view.original_tag = (self.tag_name.clone(), self.tag_colour.clone());
+            self.folders_view.field = Some(focus.into());
+            self.folders_view.editor = Some(editor);
+            self.folders_view.hex.clear();
+        }
         self.load();
         self.focus_folder_control(focus);
+        true
     }
 
     pub(super) fn folders_search_editor(&self, rows: &mut Vec<SettingRow>) {
@@ -128,8 +178,9 @@ impl Page {
     }
 
     pub(super) fn reveal_folder_control(&mut self, p: &mut Painter, body: Rect) {
-        if let Some(key) = self.folders_view.reveal.take() {
+        if let Some(key) = self.folders_view.reveal.clone() {
             if let Some(i) = self.row_by_key(settings::page::FOLDERS, &key) {
+                self.folders_view.reveal = None;
                 self.form.layout(p, body);
                 self.form.focus_row(self.control_id(i));
             }
@@ -150,7 +201,7 @@ impl Page {
                 Question::Role { role, .. } => format!("folder.role:{role}"),
             }
         };
-        self.pending = None;
+        if self.tab_id() == settings::page::FOLDERS { self.pending = None; }
         self.folders_view.hex.clear();
         self.load();
         self.focus_folder_control(&return_to);
@@ -625,6 +676,66 @@ mod tests {
         assert!(page.open_id(settings::page::FOLDERS));
         page.server_ready = true;
         page
+    }
+
+    #[test]
+    fn fixloop_set03_folder_and_tag_drafts_stay_with_the_account() {
+        let _scope = settings::CacheScope::new();
+        for (editor, field, save) in [
+            (Editor::NewFolder { choices: vec![], anchor: "".into(), parent: "".into(), name: "".into() }, NEW_NAME, "server.folder.create"),
+            (Editor::RenameFolder { id: "p".into(), name: "Projects".into() }, "server.folder.rename:p", SAVE),
+            (Editor::NewTag, settings::TAG_NEW_NAME, settings::TAG_NEW_CREATE),
+            (Editor::EditTag { id: "red".into(), name: "Red".into(), colour: "red".into() }, "tag.rename:red", SAVE),
+        ] {
+            let mut page = mailbox_page();
+            page.login = Some("account".into());
+            page.folders_editor(editor, field);
+            assert_eq!(page.folder_draft_save(), None);
+            let i = page.row_by_key(settings::page::FOLDERS, field).unwrap_or_else(|| panic!("missing {field}"));
+            assert_eq!(page.apply(page.control_id(i), FormValue::Text("Renamed".into())), Act::Redraw, "{field}");
+            page.search("storage usage");
+            page.search("");
+            page.open_id(settings::page::FOLDERS);
+            assert_eq!(page.folder_draft_save(), Some(save));
+            let mut reopened = mailbox_page();
+            reopened.login = page.login.clone();
+            reopened.adopt_unsaved(page.take_unsaved());
+            let i = reopened.row_by_key(settings::page::FOLDERS, field).unwrap();
+            assert_eq!(reopened.rows[i].text, "Renamed");
+            let mut other = mailbox_page();
+            other.login = Some("another-account".into());
+            other.adopt_unsaved(reopened.take_unsaved());
+            assert_eq!(other.folder_draft_save(), None);
+        }
+    }
+
+    #[test]
+    fn r3_4_move_destination_survives_refocus_and_uses_the_shared_save() {
+        let mut page = mailbox_page();
+        let moved = || Editor::Move { id: "p".into(), choices: vec![("a".into(), "Sent".into())], parent: None };
+        assert!(page.folders_editor(moved(), PARENT));
+        let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+        page.apply(page.control_id(i), FormValue::Choice(1));
+        assert!(page.folders_editor(moved(), PARENT));
+        assert!(matches!(&page.folders_view.editor, Some(Editor::Move { parent: Some(id), .. }) if id == "a"));
+        assert_eq!(page.folders_view.reveal.as_deref(), Some(PARENT));
+        assert!(!page.folders_editor(Editor::NewTag, settings::TAG_NEW_NAME));
+        assert_eq!(page.save_inline_editor(), Act::Button(SAVE.into()));
+        assert!(matches!(&page.folders_view.editor, Some(Editor::Move { parent: Some(id), .. }) if id == "a"));
+    }
+
+    #[test]
+    fn pr70_2_folder_editor_refocus_and_replacement_keep_the_draft() {
+        let mut page = mailbox_page();
+        let new = || Editor::NewFolder { choices: vec![], anchor: "".into(), parent: "".into(), name: "".into() };
+        page.folders_editor(new(), NEW_NAME);
+        let i = page.row_by_key(settings::page::FOLDERS, NEW_NAME).unwrap();
+        page.apply(page.control_id(i), FormValue::Text("Receipts overseas".into()));
+        page.folders_editor(new(), NEW_NAME);
+        assert!(matches!(&page.folders_view.editor, Some(Editor::NewFolder { name, .. }) if name == "Receipts overseas"));
+        assert_eq!(page.folders_view.reveal.as_deref(), Some(NEW_NAME));
+        assert!(!page.folders_editor(Editor::NewTag, settings::TAG_NEW_NAME));
+        assert!(matches!(&page.folders_view.editor, Some(Editor::NewFolder { name, .. }) if name == "Receipts overseas"));
     }
 
     #[test]

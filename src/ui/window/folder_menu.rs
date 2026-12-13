@@ -121,11 +121,16 @@ pub enum Ask {
 pub enum EditorKind { Contact, Calendar, Settings }
 
 /// Where leaving Settings was going when it asked about unsaved edits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsLeave { Rail(crate::ui::layout::RailItem), Close, Quit }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsLeave {
+    Rail(crate::ui::layout::RailItem),
+    Close,
+    Quit,
+    Inline { editor: crate::ui::settings_page::InlineEditorTarget, login: Option<String> },
+}
 
 /// What waits for Settings' writes after Save: leaving, or the account change asked about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AfterSave { Leave(SettingsLeave), Account }
 
 impl Ask {
@@ -490,7 +495,7 @@ impl Shell {
                 self.start_rename(cx, Key::Tag(id.clone()), Naming::Tag(id), &name);
             }
             FCmd::Move(id) => self.open_folder_picker(cx, login, &id),
-            FCmd::MoveTo(id, to) => self.move_folder(cx, &id, &to),
+            FCmd::MoveTo(id, to) => self.move_folder(cx, &id, &to, false),
             FCmd::TagColours(id) => self.tag_colours(cx, &id),
             FCmd::TagColour(id, colour) => {
                 let mut defs = crate::tags::defs();
@@ -663,23 +668,40 @@ impl Shell {
 
     /// Like [`Self::folder_write`], for a move that can be put back: the toast offers Undo with each
     /// folder's old place (`undo`: the `Mailbox/set` patches that restore it).
-    pub(super) fn folder_write_undoable(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static, done: String, undo: Vec<(String, Value)>) {
+    fn folder_write_undoable(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static,
+        done: String, undo: Vec<(String, Value)>, settings_move: Option<Arc<()>>,
+    ) {
         let demo_status = done.clone();
-        self.folder_write_status_undo(move |c| run(c).map(|()| done), demo_status, Some(undo));
+        self.folder_write_result(move |c| run(c).map(|()| done), demo_status, Some(undo), settings_move);
     }
 
     fn folder_write_status(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String) {
-        self.folder_write_status_undo(run, demo_status, None);
+        self.folder_write_result(run, demo_status, None, None);
     }
 
-    fn folder_write_status_undo(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String, undo: Option<Vec<(String, Value)>>) {
+    fn folder_write_result(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String,
+        undo: Option<Vec<(String, Value)>>, settings_move: Option<Arc<()>>,
+    ) {
         let action = undo.filter(|u| !u.is_empty()).map(|u| self.undo_action(UndoOp::FolderOrder(u)));
         let with_undo = move |s: Status| match action { Some(a) => s.with_action(a), None => s };
-        let Session::Live { client, .. } = &self.session else { self.status = with_undo(Status::success(demo_status)); return };
+        let Session::Live { client, .. } = &self.session else {
+            self.status = with_undo(Status::success(demo_status));
+            if let Some(token) = settings_move { self.finish_settings_move(&token, true); }
+            return;
+        };
+        let client = client.clone();
         let c = client.clone();
-        crate::writeq::other(crate::writeq::global(), client, run, move |res| {
+        if settings_move.is_some() { self.settings_write_started(); }
+        crate::writeq::other(crate::writeq::global(), &client, run, move |res| {
             post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
+                if !sh.is_live(&c) {
+                    if let Some(token) = settings_move {
+                        sh.finish_settings_move(&token, false);
+                        sh.settings_write_done(cx, false);
+                    }
+                    return;
+                }
+                let ok = res.is_ok();
                 sh.status = match res { Ok(status) => with_undo(Status::success(status)), Err(e) => Status::error(format!("Could not change the folder: {e}")) };
                 crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
                 if sh.view == RailItem::Settings {
@@ -688,6 +710,10 @@ impl Shell {
                 }
                 sh.reload_folders_from(true);
                 sh.sync_list();
+                if let Some(token) = settings_move {
+                    sh.finish_settings_move(&token, ok);
+                    sh.settings_write_done(cx, ok);
+                }
                 cx.request_redraw_all();
             });
         });
@@ -747,9 +773,15 @@ impl Shell {
     }
 
     /// The picker's choice for a folder: it moves there (`TOP`: to the top level).
-    pub(super) fn move_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str, to: &str) {
+    pub(super) fn move_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str, to: &str, from_settings: bool) {
         let target = if to == TOP { "" } else { to };
         if !crate::folders::can_move_folder(&mail::mailboxes(), id, target) { self.status = "The folder cannot go there.".as_warning(); return; }
+        let settings_move = if from_settings {
+            let Some(page) = self.settings_page.as_mut() else { return; };
+            let token = Arc::new(());
+            page.folders_view.saving = Some(token.clone());
+            Some(token)
+        } else { None };
         let name = self.tree.label(&Key::Folder(id.to_string()));
         let parent = (!target.is_empty()).then(|| target.to_string());
         let undo = old_places(&mail::mailboxes(), &[(id.to_string(), json!({"parentId": parent}))]);
@@ -764,7 +796,15 @@ impl Shell {
                 return Err("The folder cannot go there.".into());
             }
             c.move_mailbox(&id2, parent.as_deref())
-        }, format!("{name} moved to {where_}"), undo);
+        }, format!("{name} moved to {where_}"), undo, settings_move);
+    }
+
+    fn finish_settings_move(&mut self, token: &Arc<()>, ok: bool) {
+        if let Some(page) = self.settings_page.as_mut().filter(|p| p.folders_view.saving.as_ref().is_some_and(|save| Arc::ptr_eq(save, token))) {
+            page.folders_view.saving = None;
+            if ok { page.close_folders_editor(); }
+            if page.tab_id() == settings::page::FOLDERS { page.load(); }
+        }
     }
 
     // ---------------- the confirm dialog ----------------
@@ -1138,7 +1178,11 @@ impl Shell {
             Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
                 "Unsaved changes to that contact will be lost.".into(), "Discard"),
             Ask::SaveEditor(EditorKind::Settings) => ("Save your changes to Settings?".into(),
-                if self.fm.settings_leave.is_some() { "Save or discard what you typed before leaving Settings." }
+                if matches!(self.fm.settings_leave, Some((SettingsLeave::Inline { editor: crate::ui::settings_page::InlineEditorTarget::CloseCalendar, .. }, _))) {
+                    "Save or discard your changes before closing the calendar editor."
+                } else if matches!(self.fm.settings_leave, Some((SettingsLeave::Inline { .. }, _))) {
+                    "Save or discard your changes before opening another editor."
+                } else if self.fm.settings_leave.is_some() { "Save or discard what you typed before leaving Settings." }
                 else { "Save or discard what you typed in Settings before changing accounts." }.into(), "Save"),
             Ask::SaveEditor(editor) => (
                 match editor { EditorKind::Contact => "Save changes to this contact?", _ => "Save changes to this event?" }.into(),
@@ -1552,7 +1596,7 @@ impl Shell {
             let (n, bad) = c.update("Mailbox/set", &c.account, patches)?;
             if n == expected { Ok(()) } else if bad.is_empty() { Err("The server did not reorder every folder.".into()) }
             else { Err(bad.join("; ")) }
-        }, "Folder order updated".into(), undo);
+        }, "Folder order updated".into(), undo, None);
     }
 
     /// Puts the folders back where they were (the Undo of a drag or a move): each one's `parentId`

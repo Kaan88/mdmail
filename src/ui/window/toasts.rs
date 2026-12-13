@@ -295,14 +295,15 @@ impl Shell {
         self.toasts.hits.iter().map(|(_, toast)| toast.rect)
     }
 
-    /// What of a toast is at `x, y`: the Undo link of the sending toast, or a toast's close button.
+    /// Hit the whole painted card. Only currently active toasts expose their controls.
     pub(super) fn toast_at(&self, x: f32, y: f32) -> Option<Target> {
         let undo_key = if self.undo_offered() { self.toasts.key } else { None };
         for (key, rt) in &self.toasts.hits {
-            if !self.toasts.stack.current().any(|(k, _)| k == *key) { continue; }
-            match rt.hit(x, y) {
-                Some(ToastHit::Action) if Some(*key) == undo_key => return Some(Target::Undo),
-                Some(ToastHit::Action) => {
+            let Some(hit) = rt.hit(x, y) else { continue; };
+            if !self.toasts.stack.current().any(|(k, _)| k == *key) { return Some(Target::ToastBody(*key)); }
+            match hit {
+                ToastHit::Action if Some(*key) == undo_key => return Some(Target::Undo),
+                ToastHit::Action => {
                     if let Some((id, _)) = self.toasts.send_restore_toast.filter(|(_, toast)| toast == key) {
                         return Some(Target::RetryUndoSend(id));
                     }
@@ -313,9 +314,10 @@ impl Shell {
                         return Some(Target::UndoMail(*seq));
                     }
                 }
-                Some(ToastHit::Close) => return Some(Target::ToastClose(*key)),
-                _ => {}
+                ToastHit::Close => return Some(Target::ToastClose(*key)),
+                ToastHit::Body => {}
             }
+            return Some(Target::ToastBody(*key));
         }
         None
     }
@@ -509,6 +511,78 @@ fn select_retry_scope<'a>(ids: &'a [String], scope: &[(String, String)], real_id
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r5_2_toast_arriving_after_press_cancels_the_settings_switch() {
+        let _scope = crate::settings::CacheScope::new();
+        let mut shell = Shell::new(true);
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(104., 40., 416., 440.);
+        let tab = crate::settings::page::NOTIFICATIONS;
+        let key = "emailNotificationSound";
+        let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
+        assert!(page.open_id(tab));
+        let pal = shell.col.pal;
+        for on in [true, false] {
+            let i = page.row_by_key(tab, key).expect("Sound for new mail switch");
+            let id = page.form.rows().iter().find_map(|row| match row {
+                mdshared_ui::settings::Row::Toggle { id, label, .. } if label == "Sound for new mail" => Some(*id),
+                _ => None,
+            }).expect("form switch");
+            let value = mdshared_ui::settings::Value::Bool(on);
+            assert!(page.form.set_value(id, value.clone()));
+            page.draw_page(&mut p, &pal, area, &shell.m, false, &mut Animator::new());
+            let switch = page.control_rect_of(i, None).expect("visible switch");
+            let (x, y) = (switch.cx(), switch.cy());
+            let press = Event::Press { x, y, button: Button::Left, clicks: 1 };
+            let release = Event::Release { x, y, button: Button::Left };
+            assert!(shell.overlay_pointer(&press, None).is_none());
+            page.press(x, y, Mods::default(), 1);
+            let text = "530 messages moved to Quarterly receipts and archived on this computer.";
+            let rt = mdshared_ui::overlay::Bubble::toast_with(&mut p, Rect::new(area.x, y - 100., area.w, 145.), None, text, None, None, true);
+            assert!(rt.hit(x, y).is_some(), "the new toast must cover the switch at {x},{y}");
+            let toast = shell.toasts.stack.show(Toast::new(text).closable(true), None);
+            shell.toasts.hits.push((toast, rt));
+            match shell.overlay_pointer(&release, None) {
+                None => { page.release(x, y); }
+                Some(None) => { page.cancel_pointer(); }
+                Some(Some(target)) => panic!("the new toast stole the press: {target:?}"),
+            }
+            assert_eq!(page.form.value(id), Some(value), "release toggled the covered switch");
+            shell.toasts.hits.clear();
+        }
+    }
+
+    #[test]
+    fn r3_2_status_toast_body_keeps_unread_mail_untouched() {
+        let mut shell = Shell::new(true);
+        let mut bmp = mdshared_text::Bitmap::new(620, 620);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let page = Rect::new(104., 40., 516., 580.);
+        let text = "Changes saved to this computer.";
+        let rt = mdshared_ui::overlay::Bubble::toast_with(&mut p, page, None, text, None, None, true);
+        let key = shell.toasts.stack.show(Toast::new(text).closable(true), None);
+        let close = rt.close.unwrap();
+        let (x, y) = (365., 575.);
+        assert_eq!(rt.hit(x, y), Some(ToastHit::Body));
+        shell.toasts.hits.push((key, rt));
+        assert_eq!(shell.toast_at(close.cx(), close.cy()), Some(Target::ToastClose(key)));
+        shell.mlist.rebuild((0..12).map(|i| mail::Mail { id: i.to_string(), unread: true, ..Default::default() }).collect());
+        let press = Event::Press { x, y, button: Button::Left, clicks: 1 };
+        let release = Event::Release { x, y, button: Button::Left };
+        let pressed = shell.overlay_pointer(&press, None);
+        shell.toasts.hits.clear(); // the status can disappear between press and release
+        let released = shell.overlay_pointer(&release, None);
+        if pressed.is_none() && released.is_none() {
+            shell.mlist.click(5, Mods::default());
+            mail::mark_read_local(&mut shell.mlist.rows, "5");
+        }
+        assert_eq!(shell.mlist.rows.iter().filter(|row| row.unread).count(), 12);
+        assert_eq!((pressed, released), (Some(None), Some(None)));
+    }
 
     #[test]
     fn rereview_retry_indexes_message_ids_once() {

@@ -150,11 +150,20 @@ impl Shell {
     }
 
     pub(super) fn manage_accounts(&mut self, cx: &mut Cx<'_, Msg>) {
+        let repair = self.signin.repair_login.take();
+        if self.ov.adding {
+            self.add_account_back(cx);
+        } else if repair.is_some() {
+            self.signin = SignIn::default();
+            self.signin.manage_accounts = !self.accounts.is_empty() || self.old_signins;
+        }
+        let target = repair.and_then(|key| self.accounts.iter().position(|a| a.login.key == key));
         self.open_settings(cx);
         if let Some(page) = self.settings_page.as_mut() {
             page.find.field_mut().set_text("");
             page.search("");
             page.open_id(crate::settings::page::ACCOUNT);
+            if let Some(i) = target { page.reveal_form_control(format!("accounts.remove.{i}")); }
         }
         self.settings_server_load();
     }
@@ -162,7 +171,6 @@ impl Shell {
     pub(super) fn refresh_account_rows(&mut self) {
         if let Some(page) = self.settings_page.as_mut() {
             page.managed_accounts = managed_rows(&self.accounts, self.active, page.accounts_only, self.old_signins);
-            page.reset_form();
             page.load();
             let generation = app::attempt_generation();
             std::thread::spawn(move || {
@@ -304,16 +312,32 @@ impl Shell {
         if !anywhere && self.view != RailItem::Settings { return true; }
         // a field typed into and not left yet (an AI connection's name) is part of the form
         self.settings_commit_typing();
-        if !self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) { return true; }
+        if !self.settings_page.as_ref().is_some_and(|p| {
+            if then == SettingsLeave::Quit { p.has_unsaved() } else { p.has_unsaved_other_than_inline() }
+        }) { return true; }
+        self.ask_to_save_settings(then);
+        false
+    }
+
+    fn ask_to_save_settings(&mut self, then: SettingsLeave) {
         if self.fm.ask.is_some() {
             // another question is open: say so rather than refuse without a word
             self.status = "Answer the open question first; your Settings changes are not saved yet.".as_warning();
-            return false;
+            return;
         }
         self.menu = None;
         self.ask_open(super::folder_menu::Ask::SaveEditor(super::folder_menu::EditorKind::Settings));
         self.fm.settings_leave = Some((then, self.settings_page.as_ref().and_then(|p| p.login.clone())));
-        false
+    }
+
+    pub(super) fn ask_replace_settings_editor(&mut self, editor: sp::InlineEditorTarget) {
+        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == editor.page()) else { return; };
+        self.ask_to_save_settings(SettingsLeave::Inline { editor, login: page.login.clone() });
+    }
+
+    fn inline_destination_current(&self, then: &SettingsLeave) -> bool {
+        let SettingsLeave::Inline { editor, login } = then else { return true; };
+        self.view == RailItem::Settings && self.settings_page.as_ref().is_some_and(|p| p.login == *login && p.tab_id() == editor.page())
     }
 
     /// The user's quit (the window's close, the tray's Quit): with unsaved Settings edits the
@@ -364,14 +388,23 @@ impl Shell {
         use crate::ui::confirm::SaveChoice;
         let Some((then, login)) = self.fm.settings_leave.take() else { return };
         // asked for another account's page: nothing of it is applied here
-        if self.settings_page.as_ref().is_none_or(|p| p.login != login) { return; }
+        if self.settings_page.as_ref().is_none_or(|p| p.login != login) || !self.inline_destination_current(&then) { return; }
         match choice {
             SaveChoice::Cancel => if then == SettingsLeave::Quit { self.settings_quit_stays(); },
             SaveChoice::Discard => {
-                if let Some(p) = self.settings_page.as_mut() { p.discard_unsaved(); }
+                if let Some(p) = self.settings_page.as_mut() {
+                    if matches!(then, SettingsLeave::Inline { .. }) { p.discard_inline_editor(); }
+                    else { p.discard_unsaved(); }
+                }
                 self.settings_continue(cx, then);
             }
-            SaveChoice::Save => match self.settings_save_unsaved(cx) {
+            SaveChoice::Save => match if matches!(then, SettingsLeave::Inline { .. }) {
+                self.settings_commit_typing();
+                self.fm.settings_write_failed = false;
+                let act = self.settings_page.as_mut().map_or(Act::None, Page::save_inline_editor);
+                self.settings_act(cx, act);
+                self.settings_inline_verdict()
+            } else { self.settings_save_unsaved(cx) } {
                 Some(true) => self.settings_continue(cx, then),
                 Some(false) => if then == SettingsLeave::Quit { self.settings_quit_stays(); },
                 // writes are on their way: it goes on when they are done
@@ -428,6 +461,15 @@ impl Shell {
     /// are still running.
     pub(super) fn settings_verdict(&mut self) -> Option<bool> {
         let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
+        self.settings_write_verdict(kept)
+    }
+
+    fn settings_inline_verdict(&mut self) -> Option<bool> {
+        let kept = self.settings_page.as_ref().is_some_and(Page::inline_editor_dirty);
+        self.settings_write_verdict(kept)
+    }
+
+    fn settings_write_verdict(&mut self, kept: bool) -> Option<bool> {
         if self.fm.settings_write_failed || kept {
             // the server's own refusal ("Not saved: …") says more than a summary: it stays
             let refused = self.fm.settings_write_failed && self.status.kind() == super::status::StatusKind::Error;
@@ -466,10 +508,14 @@ impl Shell {
         if self.fm.settings_writes > 0 { return None; }
         let after = self.fm.settings_after.take()?;
         // a leave goes on only from Settings: elsewhere, the user has moved on
-        if let super::folder_menu::AfterSave::Leave(then) = after {
+        if let super::folder_menu::AfterSave::Leave(then) = &after {
             if self.view != RailItem::Settings {
-                if then == SettingsLeave::Quit { self.settings_quit_stays(); }
+                if *then == SettingsLeave::Quit { self.settings_quit_stays(); }
                 return None;
+            }
+            if matches!(then, SettingsLeave::Inline { .. }) {
+                if !self.inline_destination_current(then) { return None; }
+                return Some((after, self.settings_inline_verdict() == Some(true)));
             }
         }
         Some((after, self.settings_verdict() == Some(true)))
@@ -480,6 +526,21 @@ impl Shell {
             SettingsLeave::Rail(i) => self.activate(cx, Target::Rail(i)),
             SettingsLeave::Close => { self.leave_settings(); if self.switch_view(RailItem::Mail) { cx.request_redraw_all(); } }
             SettingsLeave::Quit => self.quit(cx),
+            SettingsLeave::Inline { ref editor, .. } if self.inline_destination_current(&then) => {
+                use sp::InlineEditorTarget;
+                match editor {
+                    InlineEditorTarget::Contact(key) | InlineEditorTarget::Folder(key) => self.settings_button(cx, key),
+                    InlineEditorTarget::FolderRole { role, target } => self.folder_role_choice(cx, role.clone(), target.clone()),
+                    InlineEditorTarget::Calendar(kind, id) => {
+                        if let Some(page) = self.settings_page.as_mut() {
+                            let act = page.calendar_open(*kind, id);
+                            self.settings_act(cx, act);
+                        }
+                    }
+                    InlineEditorTarget::CloseCalendar => {}
+                }
+            }
+            SettingsLeave::Inline { .. } => {}
         }
     }
 
@@ -502,8 +563,7 @@ impl Shell {
     /// its old status and doing its initial setup.
     pub(super) fn leave_settings_notice(&mut self) -> Option<Status> {
         // a leave waiting on Save's writes is the user's no more: they went elsewhere themselves
-        if let Some(super::folder_menu::AfterSave::Leave(then)) = self.fm.settings_after {
-            self.fm.settings_after = None;
+        if let Some(super::folder_menu::AfterSave::Leave(then)) = self.fm.settings_after.take_if(|after| matches!(after, super::folder_menu::AfterSave::Leave(_))) {
             if then == SettingsLeave::Quit { self.settings_quit_stays(); }
         }
         let p = self.settings_page.as_mut()?;
@@ -800,6 +860,7 @@ impl Shell {
                     self.settings_server_job_for(job, None, None, None, Some(token));
                 }
             }
+            Act::ReplaceInline(editor) => self.ask_replace_settings_editor(editor),
         }
         self.settings_server_load();
         if local && self.status.is_empty() && self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out() {
@@ -1078,7 +1139,8 @@ impl Shell {
         if page.waits_for_key(key) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
         let Some((editor, choices)) = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .and_then(|cache| crate::rule_settings::folder_choices(&cache, key)) else { return };
-        let anchor = page.row_rect_for_key(key).unwrap_or_else(|| Rect::new(self.pointer.0, self.pointer.1, 0.0, 0.0));
+        let anchor = page.row_rect_for_key(key).map(|r| page.window_rect(r))
+            .unwrap_or_else(|| Rect::new(self.pointer.0, self.pointer.1, 0.0, 0.0));
         let pick = |folder| Pick::RuleFolder { key: key.to_owned(), editor: editor.clone(), folder };
         let rows = choices.into_iter().map(|(id, label)| {
             mdshared_ui::submenu::FolderRow::new(pick(Some(id)), label, 0).with_icon(icons::FOLDER)
@@ -1169,7 +1231,8 @@ impl Shell {
                 match result {
                     Ok(Some(write)) => self.contacts_settings_write(write),
                     Ok(None) => {}
-                    Err(e) => self.status = Status::warning(e),
+                    Err(sp::contacts::ActionError::Message(e)) => self.status = Status::warning(e),
+                    Err(sp::contacts::ActionError::ReplaceEditor) => self.ask_replace_settings_editor(sp::InlineEditorTarget::Contact(k.into())),
                 }
                 cx.request_redraw_all();
             }
@@ -1212,9 +1275,10 @@ impl Shell {
             }
             "settings.account" | "account.folder-owner" => {
                 let Some(anchor) = self.settings_page.as_ref().and_then(|page| {
-                    if page.tab_id() == crate::settings::page::ACCOUNT {
+                    let rect = if page.tab_id() == crate::settings::page::ACCOUNT {
                         page.control_rect_of(page.row_by_key(page.tab_id(), key)?, None)
-                    } else { page.header_account_anchor() }
+                    } else { page.header_account_anchor() };
+                    rect.map(|r| page.window_rect(r))
                 }) else { return };
                 let items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, account)| {
                     Item::new(Pick::SettingsAccount(account.login.key.clone()), mdshared_ui::menu::escape_access(&account.name))
@@ -1276,6 +1340,15 @@ impl Shell {
                 if let Some(gen) = self.begin_account_transition(cx, format!("Switching to {}…", row.name)) {
                     Self::restore_saved_account(row, gen, false);
                 }
+            }
+            "ai.memory.sync" => {
+                if let Some(page) = self.settings_page.as_mut() {
+                    page.find.field_mut().set_text("");
+                    page.search("");
+                    page.open_id(crate::settings::page::BACKUP);
+                    page.reveal_form_control("deviceSync.only.history".into());
+                }
+                cx.request_redraw_all();
             }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if let Some(id) = k.strip_prefix("chat.view.") => {
@@ -1347,6 +1420,14 @@ impl Shell {
                 }
                 let drop = job.as_ref().and_then(|_| page.filter_drop_started(k));
                 page.load();
+                let reveal = match k {
+                    "server.rule.close" => Some("server.rule.keepEditing"),
+                    "server.rule.keepEditing" => Some("server.rule.close"),
+                    "server.rule.preview" => Some("server.rule.hidePreview"),
+                    "server.rule.hidePreview" => Some("server.rule.preview"),
+                    _ => None,
+                };
+                if let Some(key) = reveal { page.reveal_form_control(key.into()); }
                 if let Some(job) = job { self.settings_server_job(job, None, drop); }
             }
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
@@ -1507,8 +1588,6 @@ impl Shell {
         if !matches!(self.session, Session::Live { .. }) { return; }
         self.repair_account_row(cx, &account);
         if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
-            // keep what the account had: a login that was not remembered stays so
-            self.signin.remember = !account.login.sign_again;
             // Settings > Security opens again when the new sign-in is up
             self.switch_settings_tab = Some(crate::settings::page::SECURITY.to_string());
             self.submit_signin(cx, signin::Method::Sso);
@@ -1523,6 +1602,7 @@ impl Shell {
         let user = if crate::restore::valid_username(&account.login.user) { account.login.user.as_str() } else { "" };
         let server = if crate::restore::check_server(&account.login.server).is_ok() { account.login.server.as_str() } else { "" };
         self.signin = SignIn::new(server, user);
+        self.signin.remember = !account.login.sign_again;
         self.signin.manage_accounts = true;
         self.signin.repair_login = Some(account.login.key.clone());
         self.signin.status = "Check your email address or username and mail server, then sign in again.".into();
@@ -1744,7 +1824,9 @@ impl Shell {
         let (pal, m) = (self.col.pal, self.m);
         let caret = self.focus.focused() == Some(Fid::Settings);
         anim.group(super::motion_settings::SETTINGS_GROUP);
-        if let Some(page) = self.settings_page.as_mut() { page.draw_list(p, &pal, f.side, m.text, m.radius, caret, anim); }
+        if let Some(page) = self.settings_page.as_mut() {
+            page.with_text_scale(p, f.side, &m, |page, p, area, m| page.draw_list(p, &pal, area, m.text, m.radius, caret, anim));
+        }
         anim.ungroup();
     }
 
@@ -1755,10 +1837,23 @@ impl Shell {
         let content = f.content;
         // the side pane is the view's too while the list is in it
         let side = if self.settings_side() { f.side } else { Rect::default() };
-        let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
         let keyed = self.focus.focused() == Some(Fid::Settings);
         self.settings_note_input(&f, event);
         let page = self.settings_page.as_mut().unwrap();
+        let zoom = page.form_text_scale();
+        let pointer = page.form_point(self.pointer.0, self.pointer.1);
+        let ours = |x: f32, y: f32| content.contains(x * zoom, y * zoom) || side.contains(x * zoom, y * zoom);
+        let scaled;
+        let event = if zoom == 1.0 { event } else {
+            scaled = match *event {
+                Event::Press { x, y, button, clicks } => Event::Press { x: x / zoom, y: y / zoom, button, clicks },
+                Event::Release { x, y, button } => Event::Release { x: x / zoom, y: y / zoom, button },
+                Event::PointerMove { x, y } => Event::PointerMove { x: x / zoom, y: y / zoom },
+                Event::Wheel { dx, dy, precise } => Event::Wheel { dx: dx / zoom, dy: dy / zoom, precise },
+                _ => event.clone(),
+            };
+            &scaled
+        };
         if page.ai_list_scroll_event(cx, event) { return true; }
         if keyed {
             if let Event::Key(k) = event {
@@ -1766,10 +1861,10 @@ impl Shell {
             }
         }
         // the multi-line editor's text area: its presses, typing, menus and input method
-        if let Some(area) = page.lines_area(self.m.text, cx.scale()).filter(|_| {
+        if let Some(area) = page.lines_area(self.m.text / zoom, cx.scale() * zoom).filter(|_| {
             !page.vacation_uses_inline_editor() || match event {
                 Event::Press { x, y, .. } => page.form.body_rect().contains(*x, *y),
-                Event::Wheel { .. } => page.form.body_rect().contains(self.pointer.0, self.pointer.1),
+                Event::Wheel { .. } => page.form.body_rect().contains(pointer.0, pointer.1),
                 _ => true,
             }
         }) {
@@ -1831,7 +1926,7 @@ impl Shell {
         // Shift+F10 on a text row: its edit menu, under the row
         if let Event::Key(ref k) = *event {
             if keyed && k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt {
-                let anchor = page.edit_menu_anchor();
+                let anchor = page.edit_menu_anchor().map(|r| page.window_rect(r));
                 if let (Some(items), Some(r)) = (page.edit_menu(None), anchor) {
                     self.open_edit_menu(cx, items, (r.x + 8.0, r.bottom()));
                     return true;
@@ -1839,12 +1934,13 @@ impl Shell {
             }
         }
         // the text rows' presses, drags and releases go the shaped route (caret where the pointer is)
-        let (now, mods, scale) = (cx.now(), cx.mods(), cx.scale());
+        let (now, mods, scale) = (cx.now(), cx.mods(), cx.scale() * zoom);
         let act = match *event {
             Event::PointerMove { x, y } => {
                 let (moved, a) = page.pointer_move_with(x, y, cx.gfx().map(|g| (now, g, scale)));
                 Self::settings_text_timer(cx, page);
                 if moved {
+                    if page.nav_cursor(x, y).is_some() && side.w > 0.0 { cx.request_redraw(side); }
                     // a hover moving between rows draws those rows; anything else the content
                     let split = side.w > 0.0;
                     match super::motion_settings::hot_damage(&self.sfx.hot, page, split, f.side, std::time::Instant::now()) {
@@ -1854,10 +1950,10 @@ impl Shell {
                 }
                 // the I-beam over the search, the multi-line editor and the text rows
                 if ours(x, y) {
-                    let in_lines = page.lines_area(self.m.text, scale).is_some_and(|a| a.rect.contains(x, y));
+                    let in_lines = page.lines_area(self.m.text / zoom, scale).is_some_and(|a| a.rect.contains(x, y));
                     let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) }
                         else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) || page.folder_hit(x, y).is_some() { Some(Cursor::Hand) }
-                        else { page.calendar_cursor(x, y).or_else(|| page.filter_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
+                        else { page.nav_cursor(x, y).or_else(|| page.calendar_cursor(x, y)).or_else(|| page.filter_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }
                 if a == Act::None { return ours(x, y); }
@@ -1877,7 +1973,7 @@ impl Shell {
                     self.status.clear();
                     self.focus.focus(Fid::Settings);
                     self.focus.pointer_used();
-                    self.open_edit_menu(cx, items, (x, y));
+                    self.open_edit_menu(cx, items, (x * zoom, y * zoom));
                 }
                 return true;
             }
@@ -1899,8 +1995,8 @@ impl Shell {
                 if page.filter_pointer_left() { cx.request_redraw(content); }
                 return false;
             }
-            Event::Wheel { dy, .. } if ours(self.pointer.0, self.pointer.1) => {
-                if page.wheel(self.pointer.0, self.pointer.1, -dy) { cx.request_redraw(content); }
+            Event::Wheel { dy, .. } if ours(pointer.0, pointer.1) => {
+                if page.wheel(pointer.0, pointer.1, -dy) { cx.request_redraw(crate::ui::fx::union(content, side)); }
                 return true;
             }
             // keys only while the keyboard is on the page (not on the rail, the tree or the search)
@@ -1964,7 +2060,8 @@ impl Shell {
             return true;
         }
         // the multi-line editor's drag past its ends
-        if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
+        let zoom = page.form_text_scale();
+        if let Some(area) = page.lines_area(self.m.text / zoom, cx.scale() * zoom) {
             if let Some(l) = page.lines.as_mut() {
                 if l.area.on_timer(cx, area, name).taken() { return true; }
             }
@@ -2033,7 +2130,7 @@ impl Shell {
             },
             "tab" => if page.open_id(arg) { format!("tab {}", page.tab_id()) } else { format!("error no page {arg}") },
             "rows" => diagnostic_rows(page),
-            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key(crate::settings::page::AI, arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
+            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key(crate::settings::page::AI, arg).is_some_and(|i| page.form.is_secret_shown(page.control_id(i))).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
@@ -2286,6 +2383,19 @@ mod tests {
         assert!(shell.leave_settings_notice().is_none(), "the notice is consumed once");
     }
 
+    #[test]
+    fn fixloop_set01_every_repair_initializes_remember_me() {
+        let repair = include_str!("settings_view.rs").split("fn repair_account_row(").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(repair.contains("!account.login.sign_again"));
+    }
+
+    #[test]
+    fn fixloop_set05_manage_accounts_dismisses_repair_before_opening_account() {
+        let manage = include_str!("settings_view.rs").split("fn manage_accounts(").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(manage.find("add_account_back").is_some_and(|end| end < manage.find("open_settings").unwrap()));
+        assert!(manage.contains("repair_login"));
+    }
+
     /// A shell in Settings on Out of office, the reply read into the server cache.
     fn shell_on_the_reply() -> super::Shell {
         use super::*;
@@ -2348,7 +2458,7 @@ mod tests {
             }));
             page.ai_saved = page.ai_form.clone();
             assert!(page.open_id(settings::page::AI));
-            let id = page.row_by_key("ai", "ai.c.openai.name").expect("the connection's name") as u32;
+            let id = page.control_id(page.row_by_key("ai", "ai.c.openai.name").expect("the connection's name"));
             let mut bmp = mdshared_text::Bitmap::new(1280, 800);
             let mut gfx = mdshared_ui::gfx::Gfx::new();
             page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,

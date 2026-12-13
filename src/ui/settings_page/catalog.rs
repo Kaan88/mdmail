@@ -374,7 +374,7 @@ impl<'a> Scopes<'a> {
     #[cfg(test)]
     fn keys_ready(mut self, ready: bool) -> Self { self.keys_ready = ready; self }
 
-    fn files(&self, section: &str) -> bool {
+    pub(super) fn files(&self, section: &str) -> bool {
         self.prefs.bool(crate::device_sync::ENABLED, false)
             && !self.prefs.bool(&format!("deviceSync.only.{section}"), false)
     }

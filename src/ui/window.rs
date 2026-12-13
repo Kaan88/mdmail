@@ -188,6 +188,8 @@ enum Target {
     StatusAction(u64),
     /// The close button of a toast (its key).
     ToastClose(u64),
+    ToastBody(u64),
+    OverlayBody,
     /// A part of the list's head or selection bar.
     ListHead(HeadPart),
     /// The empty list's button ("Go to Archive").
@@ -2969,7 +2971,7 @@ impl Shell {
         // the search field's hit comes before the title row's, which takes the rest of the row
         if f.search.is_some_and(|r| r.contains(x, y)) { return Some(Target::Search); }
         if f.title.contains(x, y) { return Some(Target::Title); }
-        if let Some(t) = self.toast_at(x, y) { return Some(t); }
+        if let Some(t) = self.painted_overlay_target(x, y, self.transfer_pointer_rects(cx)) { return Some(t); }
         // the mail view's own buttons: only while that view is what is drawn
         let mail = self.view == RailItem::Mail && !self.signed_out();
         // the error pane: its buttons; the rail, sidebar and the rest stay live, the list and
@@ -3081,7 +3083,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::StatusAction(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::StatusAction(_) | Target::ToastClose(_) | Target::ToastBody(_) | Target::OverlayBody | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -3478,6 +3480,7 @@ impl Shell {
             Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
             Target::StatusAction(key) => self.run_toast_action(cx, key),
             Target::ToastClose(k) => self.close_toast(k),
+            Target::ToastBody(_) | Target::OverlayBody => {}
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => {
                 if self.search_pending() {
@@ -5929,7 +5932,33 @@ impl App for Shell {
         }
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
-        let event = menu_key_as_shift_f10(event);
+        let mut event = menu_key_as_shift_f10(event);
+        if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
+        if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // Route painted overlays before any page or popup can react to the pointer.
+        if let Some(action) = self.overlay_pointer(&event, self.transfer_pointer_rects(cx)) {
+            self.tip_hide();
+            if matches!(event, Event::Press { .. }) {
+                self.go_armed = None;
+                self.ai_cancel_press();
+            }
+            if matches!(event, Event::Press { .. } | Event::Release { .. }) {
+                self.pressed = None;
+                self.rx.pressed_row = None;
+            }
+            self.drop_hover(cx);
+            cx.request_redraw_all();
+            match (action, &event) {
+                // Send cancellation through the usual pointer routing so the original control
+                // lets go, without offering a click to the overlay or anything beneath it.
+                (None, Event::Release { button, .. }) => event = Event::PressLost { button: *button },
+                (action, _) => {
+                    if let Some(target) = action { self.activate(cx, target); }
+                    self.after(cx);
+                    return;
+                }
+            }
+        }
         if self.cal_on() {
             if let Event::Press { x, y, .. } = event {
                 let f = self.frame(cx);
@@ -5964,9 +5993,6 @@ impl App for Shell {
             cx.cancel_timer(super::cal_dialogs::IMPORT_BAR_TIMER);
             cx.request_redraw_all();
         }
-        if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
-        // wherever the event goes, this is where the pointer is
-        if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // a page shown as a layer (Windows) has no window of its own: the pointer over it is its
         #[cfg(windows)]
         if self.page_pointer(cx, &event) { return; }
@@ -5974,6 +6000,18 @@ impl App for Shell {
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
+        if let Event::PointerMove { x, y } = event {
+            if let Some(target) = self.painted_overlay_target(x, y, self.transfer_pointer_rects(cx)) {
+                if self.hover != Some(target) {
+                    self.drop_hover(cx);
+                    self.hover = Some(target);
+                    cx.request_redraw_all();
+                }
+                cx.set_cursor(Cursor::Default);
+                self.after(cx);
+                return;
+            }
+        }
         // the specimen takes the pointer over the content while it shows (its live row lights)
         if self.specimen {
             let content = self.frame(cx).content;
@@ -6730,6 +6768,7 @@ impl App for Shell {
         if let Some(id) = self.focus.focused().filter(|id| !own_mark(id) && self.focus.ring_visible(*id)) {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
+        self.draw_hidden_approval(p, &f);
         self.sync_toasts(cx);
         self.refresh_files_preview_undo();
         let mut toast_page = self.toast_page(&f, w, h);

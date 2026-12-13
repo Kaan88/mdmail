@@ -84,6 +84,10 @@ pub(super) struct Overlays {
     pub pal: Option<PaletteHost>,
     pub sheet: Option<Sheet>,
     pub centre: Option<super::centre::Centre>,
+    pub approval_notice: Option<Rect>,
+    pub tooltip: Option<Rect>,
+    pub drop_refusal: Option<Rect>,
+    overlay_presses: Vec<(Button, Target)>,
     /// The sign-in form is the one "Add account" opened (Escape goes back).
     pub adding: bool,
 }
@@ -91,6 +95,134 @@ pub(super) struct Overlays {
 impl Overlays {
     /// A modal overlay is up (it has the keyboard and every press).
     pub fn modal(&self) -> bool { self.pal.is_some() || self.sheet.is_some() }
+}
+
+#[cfg(test)]
+mod mail_pointer_tests {
+    use super::*;
+
+    #[test]
+    fn r4_1_refusal_owns_clicks_above_a_context_menu_and_a_page() {
+        use crate::ui::window::reading::Cmd;
+        use mdshared_ui::submenu::MarkedNode;
+        for (width, height) in [(520, 480), (620, 620)] {
+            let mut shell = Shell::new(true);
+            let mut bmp = mdshared_text::Bitmap::new(width, height);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let (w, h) = (width as f32, height as f32);
+            shell.file_drop.refusal = Some("Close the open menu first, then drop the files again.");
+            shell.draw_file_drop_refusal(&mut p, w, h);
+            let mut menu = winmenu::WinMenu::tree(vec![MarkedNode::submenu(Item::new(Pick::Do(Cmd::Tag), "Tag"), vec![
+                MarkedNode::new(Item::new(Pick::Do(Cmd::Mail("archive".into())), "Archive")),
+            ])], (160.0, h - 48.0), 180.0, false);
+            menu.place(&mut p, Rect::new(0.0, 0.0, w, h), mdshared_ui::menu::Look::ROUNDED, false);
+            let row = menu.root().row_rect(0);
+            let (x, y) = (row.cx(), row.cy());
+            assert!(shell.ov.drop_refusal.unwrap().contains(x, y), "{row:?}");
+            shell.menu = Some(menu);
+            let press = Event::Press { x, y, button: Button::Left, clicks: 1 };
+            let release = Event::Release { x, y, button: Button::Left };
+            let armed = shell.overlay_pointer(&press, None);
+            shell.file_drop.refusal = None;
+            let released = shell.overlay_pointer(&release, None);
+            if released.is_none() { shell.menu.as_mut().unwrap().release(x, y); }
+            assert_eq!(shell.menu.as_ref().unwrap().depth_open(), 1, "the covered submenu opened at {w}×{h}");
+            assert_eq!((armed, released), (Some(None), Some(None)));
+
+            shell.menu = None;
+            shell.file_drop.refusal = Some("Close the open menu first, then drop the files again.");
+            shell.draw_file_drop_refusal(&mut p, w, h);
+            for event in [press, Event::Release { x, y: y - 100.0, button: Button::Left }] {
+                assert_eq!(shell.overlay_pointer(&event, None), Some(None));
+            }
+        }
+    }
+
+    #[test]
+    fn r3_2_file_drop_refusal_blocks_clicks_over_mail() {
+        let mut shell = Shell::new(true);
+        shell.file_drop.refusal = Some("Drop files onto an open draft to attach them.");
+        let mut bmp = mdshared_text::Bitmap::new(620, 620);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let r = shell.file_drop_refusal_rect(&mut p, 620., 620.).unwrap();
+        shell.draw_file_drop_refusal(&mut p, 620., 620.);
+        let press = Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 1 };
+        assert_eq!(shell.overlay_pointer(&press, None), Some(None));
+        shell.file_drop.refusal = None;
+        let release = Event::Release { x: r.cx(), y: r.cy(), button: Button::Left };
+        assert_eq!(shell.overlay_pointer(&release, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&press, None), None);
+    }
+
+    #[test]
+    fn r3_2_transfer_progress_body_blocks_clicks_over_mail() {
+        let mut shell = Shell::new(true);
+        shell.preview_transfer(super::super::mail_transfer::JobKind::Export);
+        let card = Rect::new(256., 64., 340., 66.);
+        let cancel = Rect::new(518., 75., 66., 30.);
+        let transfer = Some((card, cancel));
+        let press = |x, y| Event::Press { x, y, button: Button::Left, clicks: 1 };
+        assert_eq!(shell.overlay_pointer(&press(card.cx(), card.cy()), transfer), Some(None));
+        assert_eq!(shell.overlay_pointer(&Event::Release { x: 400., y: 500., button: Button::Left }, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&press(cancel.cx(), cancel.cy()), transfer), None);
+    }
+}
+
+impl Shell {
+    fn drop_refusal_at(&self, x: f32, y: f32) -> bool {
+        self.file_drop.refusal.is_some() && self.ov.drop_refusal.is_some_and(|r| r.contains(x, y))
+    }
+
+    pub(super) fn painted_overlay_target(&self, x: f32, y: f32, transfer: Option<(Rect, Rect)>) -> Option<Target> {
+        // Front to back, in the reverse order of the shell's paint. The drop refusal is
+        // painted after menus, popovers and dialogs. The other notices are beneath them.
+        if self.drop_refusal_at(x, y) { return Some(Target::OverlayBody); }
+        if self.popups().over(x, y) || self.centre_rect_now().contains(x, y) || self.modal_open() || self.cal_modal() { return None; }
+        if self.ov.tooltip.is_some_and(|r| r.contains(x, y)) { return Some(Target::OverlayBody); }
+        if let Some((_, cancel)) = transfer.filter(|(card, _)| card.contains(x, y)) {
+            return (!cancel.contains(x, y)).then_some(Target::OverlayBody);
+        }
+        // Calendar's open More menu sits above the toasts (#66)
+        if self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.more_contains(x, y)) { return None; }
+        self.toast_at(x, y).or_else(|| self.hidden_approval_hit(x, y).then_some(Target::OverlayBody))
+    }
+
+    /// Own the whole button sequence, even when a toast expires or the pointer leaves its card.
+    pub(super) fn overlay_pointer(&mut self, event: &Event, transfer: Option<(Rect, Rect)>) -> Option<Option<Target>> {
+        match *event {
+            Event::Focus(false) => self.ov.overlay_presses.clear(),
+            Event::Press { x, y, button, .. } => {
+                self.ov.overlay_presses.retain(|(held, _)| *held != button);
+                let target = self.painted_overlay_target(x, y, transfer)?;
+                self.ov.overlay_presses.push((button, target));
+                return Some(None);
+            }
+            Event::Release { x, y, button } => {
+                let hit = self.painted_overlay_target(x, y, transfer);
+                let Some(i) = self.ov.overlay_presses.iter().position(|(held, _)| *held == button) else {
+                    // The release is over a different element than the press. Neither can
+                    // activate: the new overlay never received the press.
+                    return hit.map(|_| None);
+                };
+                let (_, pressed) = self.ov.overlay_presses.swap_remove(i);
+                let action = (button == Button::Left && !matches!(pressed, Target::OverlayBody | Target::ToastBody(_))
+                    && hit == Some(pressed)).then_some(pressed);
+                return Some(action);
+            }
+            Event::PressLost { button } => {
+                let i = self.ov.overlay_presses.iter().position(|(held, _)| *held == button)?;
+                self.ov.overlay_presses.swap_remove(i);
+                return Some(None);
+            }
+            Event::PointerMove { .. } if !self.ov.overlay_presses.is_empty() => return Some(None),
+            Event::PointerMove { x, y } if self.drop_refusal_at(x, y) => return Some(None),
+            Event::Wheel { .. } if self.painted_overlay_target(self.pointer.0, self.pointer.1, transfer).is_some() => return Some(None),
+            _ => {}
+        }
+        None
+    }
 }
 
 /// The sheet's tab for a rail view (Mail, Calendar, Contacts, Files; the rest show Mail's).

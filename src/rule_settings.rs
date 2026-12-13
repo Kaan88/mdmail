@@ -28,12 +28,13 @@ pub struct Editor {
     scan: Option<(fx::Steps, String)>,
     placement: fx::Placement,
     preview: Option<Result<Vec<Value>, String>>,
+    preview_open: bool,
     preview_token: Arc<()>,
     scan_after_save: bool,
     token: Arc<()>,
     /// What the form held when it opened ([`Editor::fingerprint`]): typing is unsaved when it differs.
     start: String,
-    /// Close was pressed once with unsaved typing: the next press discards it.
+    /// The footer is asking for an explicit decision about the unsaved changes.
     close_asked: bool,
 }
 
@@ -54,12 +55,14 @@ impl Editor {
             extensions: k.sieve_ext.clone(),
             state: k.filter_state.clone(),
             pending: false, message: String::new(), scan: None, token: Arc::new(()),
-            placement, preview: None, preview_token: Arc::new(()), scan_after_save: false,
+            placement, preview: None, preview_open: false, preview_token: Arc::new(()), scan_after_save: false,
             start: String::new(), close_asked: false,
         };
         if k.demo {
             e.preview = Some(Ok(["Disk space low on orbit", "Disk space low on atlas", "Code review", "Receipt"].into_iter()
-                .map(|subject| json!({"subject": subject, "headers": {"subject": [subject]}})).collect()));
+                .enumerate().map(|(i, subject)| json!({"subject": subject, "headers": {"subject": [subject]},
+                    "from": [{"name": "Server monitoring", "email": "monitor@example.com"}],
+                    "receivedAt": format!("2026-11-{:02}T08:00:00Z", 25 - i)})).collect()));
         }
         e.start = e.fingerprint();
         e
@@ -182,6 +185,51 @@ mod tests {
     }
 
     #[test]
+    fn fixloop_set04_cancel_requires_an_explicit_discard_at_the_footer() {
+        let mut k = Cache::default();
+        k.filters_loaded = true;
+        press(&mut k, "new", vec![]);
+        edit(k.rule_editor.as_mut().unwrap(), "name", &json!("Draft"));
+        press(&mut k, "close", vec![]);
+        let mut shown = vec![];
+        rows(&k, &mut shown);
+        assert!(shown[shown.len()-3..].iter().any(|r| r.text == "Keep editing"));
+        assert_eq!(shown.last().unwrap().text, "Discard changes");
+        press(&mut k, "close", vec![]);
+        assert!(k.rule_editor.as_ref().unwrap().dirty());
+        press(&mut k, "keepEditing", vec![]);
+        assert_eq!(k.rule_editor.as_ref().unwrap().name, "Draft");
+        press(&mut k, "close", vec![]);
+        press(&mut k, "discard", vec![]);
+        assert!(k.rule_editor.is_none());
+    }
+
+    #[test]
+    fn fixloop_set10_show_uses_the_counted_sample_and_leaves_the_draft_open() {
+        let mut k = Cache::default();
+        k.filters_loaded = true;
+        press(&mut k, "new", vec![]);
+        let draft = k.rule_editor.as_mut().unwrap();
+        edit(draft, "condition.field:0", &json!(3));
+        edit(draft, "condition.value:0", &json!("disk"));
+        edit(draft, "name", &json!("Draft"));
+        let token = preview_token(&k).unwrap();
+        set_preview(&mut k, &token, Ok(vec![
+            json!({"subject":"Disk alert", "headers":{"subject":["Disk alert"]},
+                   "from":[{"name":"Ops","email":"ops@example.net"}], "receivedAt":"2026-12-01T08:00:00Z"}),
+            json!({"subject":"Receipt", "headers":{"subject":["Receipt"]}}),
+        ]));
+        let display = |k: &Cache| { let mut shown = vec![]; rows(k, &mut shown); shown };
+        assert!(display(&k).iter().any(|r| r.key == "server.rule.preview" && r.text == "Show"));
+        press(&mut k, "preview", vec![]);
+        let shown = display(&k);
+        assert!(shown.iter().any(|r| r.label == "Disk alert" && r.desc.contains("ops@example.net") && r.text.contains("2026")));
+        assert!(!shown.iter().any(|r| r.label == "Receipt"));
+        press(&mut k, "hidePreview", vec![]);
+        assert_eq!(k.rule_editor.as_ref().unwrap().name, "Draft");
+    }
+
+    #[test]
     fn save_and_scan_keeps_the_recent_mail_sample_and_accepts_an_in_flight_sample() {
         for sample_arrives_before_save in [true, false] {
             let mut k = Cache::default();
@@ -262,13 +310,14 @@ mod tests {
         let forms = server::unsaved_forms(&shared);
         assert_eq!(forms.iter().map(|f| f.save).collect::<Vec<_>>(), ["server.rule.save"]);
         let mut k = std::mem::take(&mut *shared.lock().unwrap());
-        // the first Close asks, an edit in between starts over, the second Close discards
+        // Cancel asks, editing resumes the draft, and only an explicit discard closes it.
         press(&mut k, "close", vec![]);
-        assert!(k.rule_editor.as_ref().unwrap().message.contains("not saved"));
+        assert!(k.rule_editor.as_ref().unwrap().close_asked);
         edit(k.rule_editor.as_mut().unwrap(), "condition.value:0", &json!("bills"));
+        assert!(!k.rule_editor.as_ref().unwrap().close_asked);
         press(&mut k, "close", vec![]);
         assert!(k.rule_editor.is_some());
-        press(&mut k, "close", vec![]);
+        press(&mut k, "discard", vec![]);
         assert!(k.rule_editor.is_none());
         // the asked Discard drops it too
         press(&mut k, "new", vec![]);
@@ -432,31 +481,56 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         if c.field == "header" {
             out.push(text(&format!("condition.header:{i}"), "Header name", "For example, List-Id.", &c.header));
         }
-        let hint = match fx::value_kind(c) {
-            "size" => "For example, 500K or 10M.",
+        let kind = fx::value_kind(c);
+        let hint = match kind {
+            "size" => "Enter bytes, or use a suffix such as 500K or 10M.",
             "types" => "Enter one or more file types, separated by commas.",
             "text" if c.cmp == "regex" => "Enter one regular expression.",
             "text" => "Separate multiple values with commas.",
             _ => "",
         };
-        if !hint.is_empty() { out.push(text(&format!("condition.value:{i}"), "Value", hint, &c.value)); }
+        let label = if kind == "size" { "Size (bytes)" } else { "Value" };
+        if !hint.is_empty() { out.push(text(&format!("condition.value:{i}"), label, hint, &c.value)); }
         if e.conditions.len() > 1 { out.push(button(&format!("condition.remove:{i}"), "", "", "Remove condition")); }
     }
     out.push(button("condition.add", "", "", "Add condition"));
-    let preview = if let Some(rule) = e.draft_conditions() {
-        match &e.preview {
-            None => "Checking recent mail…".into(),
-            Some(Err(_)) => "Could not check recent mail. Reopen the editor to retry.".into(),
-            Some(Ok(mail)) => match fx::preview_matches(&rule, mail) {
-                Some(matches) => format!("{} {} among {} recent messages (last 30 days).",
-                    matches.len(), if matches.len() == 1 { "message matches" } else { "messages match" }, mail.len()),
+    let conditions = e.draft_conditions();
+    let mut matches = None;
+    let preview = match (&conditions, &e.preview) {
+        (None, _) => "Complete the conditions to see how many messages match.".into(),
+        (_, None) => "Checking recent mail…".into(),
+        (_, Some(Err(_))) => "Could not check recent mail. Reopen the editor to retry.".into(),
+        (Some(rule), Some(Ok(mail))) => {
+            matches = fx::preview_matches(rule, mail);
+            match &matches {
+                Some(found) => format!("{} {} among {} recent messages (last 30 days).",
+                    found.len(), if found.len() == 1 { "message matches" } else { "messages match" }, mail.len()),
                 None => "These conditions are checked by the server when mail arrives.".into(),
             }
         }
-    } else {
-        "Complete the conditions to see how many messages match.".into()
     };
-    out.push(row("value", "server.rule.preview", &preview, "", "", false));
+    if let Some(found) = matches.filter(|found| !found.is_empty()) {
+        if e.preview_open {
+            out.push(button("hidePreview", &preview, "", "Hide"));
+            for message in found {
+                let senders = message["from"].as_array().into_iter().flatten().filter_map(|from| {
+                    let address = from["email"].as_str()?;
+                    Some(match from["name"].as_str().filter(|name| !name.is_empty()) {
+                        Some(name) => format!("{name} <{address}>"),
+                        None => address.to_owned(),
+                    })
+                }).collect::<Vec<_>>().join(", ");
+                let subject = message["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(No subject)");
+                let date = fx::local_day(&message["receivedAt"]);
+                out.push(row("value", "", subject, if senders.is_empty() { "Unknown sender" } else { &senders },
+                    if date.is_empty() { "Unknown date" } else { &date }, false));
+            }
+        } else {
+            out.push(button("preview", &preview, "", "Show"));
+        }
+    } else {
+        out.push(row("value", "server.rule.preview", &preview, "", "", false));
+    }
     for (i, a) in e.actions.iter().enumerate() {
         let heading = if i == 0 { "Then".to_owned() } else { format!("Action {}", i + 1) };
         out.push(row("section", "", &heading, "", "", false));
@@ -551,7 +625,13 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         out.push(toggle("scanAfterSave", "Also apply to existing messages", "Review matching Inbox messages after saving.", e.scan_after_save));
     }
     out.push(button("save", "", "", "Save filter"));
-    out.push(button("close", "", "", "Cancel"));
+    if e.close_asked {
+        out.push(row("value", "server.rule.discardPrompt", "Discard unsaved changes to this filter?", "", "", false));
+        out.push(button("keepEditing", "", "", "Keep editing"));
+        out.push(button("discard", "", "", "Discard changes"));
+    } else {
+        out.push(button("close", "", "", "Cancel"));
+    }
 }
 
 pub fn edit(e: &mut Editor, key: &str, value: &Value) {
@@ -645,13 +725,20 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
     let e = k.rule_editor.as_mut()?;
     if e.pending { return None; }
     if key == "close" {
-        // typing is not dropped without a question: the first press asks, the second discards
-        if e.dirty() && !e.close_asked {
+        if e.dirty() {
             e.close_asked = true;
-            e.message = "This filter has changes that are not saved. Press Close again to discard them, or Save.".into();
-            return None;
+        } else {
+            k.rule_editor = None;
         }
-        k.rule_editor = None;
+        return None;
+    }
+    if key == "keepEditing" { e.close_asked = false; return None; }
+    if key == "discard" {
+        if e.close_asked { k.rule_editor = None; }
+        return None;
+    }
+    if matches!(key, "preview" | "hidePreview") {
+        e.preview_open = key == "preview";
         return None;
     }
     if e.buttons(key) { return None; }

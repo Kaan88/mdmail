@@ -546,7 +546,15 @@ impl SignIn {
     pub fn server_hint(&self) -> (String, bool) {
         let server = self.text(Field::Server).trim();
         let hint = match self.discovery {
-            Discovery::Found { review: true, .. } => return (format!("Found {server} from your email. Check it, then press Sign in."), true),
+            Discovery::Found { review: true, .. } => {
+                let action = self.actions().into_iter().find(|(part, _)| *part == Part::SignIn);
+                let hint = if let Some((_, label)) = action {
+                    format!("Found {server} from your email. Check it, then press {label}.")
+                } else {
+                    format!("Found {server} from your email. Check it before continuing.")
+                };
+                return (hint, true);
+            }
             Discovery::Found { .. } => return (format!("Found {server} from your email"), true),
             _ if !server.is_empty() => "",
             Discovery::Looking(..) => "Searching for your mail server…",
@@ -1195,6 +1203,15 @@ mod tests {
         for email in ["robin", "robin@localhost", "robin@http:evil.com", "robin@evil.com/x", "robin@example.c", "robin@example.c0", "robin@example.co-"] {
             assert!(SignIn::new("", email).start_discovery().is_none());
         }
+    }
+
+    #[test]
+    fn fixloop_set15_discovery_names_the_current_signin_action() {
+        let mut form = SignIn::new("", "robin@example.com");
+        let (id, _, _) = form.start_discovery().unwrap();
+        assert!(form.discovery_landed(id, Some(("mail.example.com", crate::jmap::ProbeEvidence::Challenge)), 8));
+        form.start_code();
+        assert!(form.server_hint().0.ends_with("press Continue."));
     }
 
     #[test]

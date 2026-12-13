@@ -865,7 +865,9 @@ impl Shell {
 
     fn ai_reveal(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.frame(cx).assistant.w <= 0.0 {
-            self.status = "Widen the window to show the assistant.".as_warning();
+            if self.ai.log.pending.is_none() {
+                self.status = "Widen the window to show the assistant.".as_warning();
+            }
             return cx.request_redraw_all();
         }
         if self.ai.run.is_some() { self.ai_wake(cx); }
@@ -990,6 +992,30 @@ impl Shell {
             self.ai_wake(cx);
         }
         cx.request_redraw_all();
+    }
+
+    pub(super) fn draw_hidden_approval(&mut self, p: &mut Painter, frame: &Frame) {
+        self.ov.approval_notice = None;
+        if !self.ai_open_intent() || self.ai.log.pending.is_none() || frame.assistant.w > 0.0 { return; }
+        let room = frame.content;
+        let w = (room.w - 24.0).min(340.0);
+        if w <= 24.0 { return; }
+        let pal = &self.col.pal;
+        let (text, small) = (self.m.text, self.m.text_small);
+        let title = "Approval waiting";
+        let help = "Widen the window to open the assistant and review the request.";
+        let title_h = p.paragraph_height(Face::Semibold, text, w - 24.0, title);
+        let help_h = p.paragraph_height(Face::Ui, small, w - 24.0, help);
+        let height = title_h + help_h + 26.0;
+        let notice = Rect::new(room.right() - w - 12.0, (room.bottom() - height - 12.0).max(room.y), w, height);
+        self.ov.approval_notice = Some(notice);
+        p.frame(notice, self.m.radius, pal.popup, pal.popup_line);
+        p.paragraph(Face::Semibold, text, notice.x + 12.0, notice.y + 10.0, w - 24.0, title, pal.text);
+        p.paragraph(Face::Ui, small, notice.x + 12.0, notice.y + 14.0 + title_h, w - 24.0, help, pal.muted);
+    }
+
+    pub(super) fn hidden_approval_hit(&self, x: f32, y: f32) -> bool {
+        self.ov.approval_notice.is_some_and(|r| r.contains(x, y)) && self.ai_open_intent() && self.ai.log.pending.is_some()
     }
 
     pub(super) fn ai_preview_changed(&mut self, next_row: Option<&str>) {

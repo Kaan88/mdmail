@@ -206,7 +206,7 @@ impl Shell {
         }
         if let Some(d) = self.dock_tip_at(x, y) { return Some(d); }
         if self.view == RailItem::Settings {
-            if let Some(tip) = self.settings_page.as_ref().and_then(|p| p.folder_tip(x, y).or_else(|| p.calendar_tip(x, y)).or_else(|| p.filter_tip(x, y))) { return Some(tip); }
+            if let Some(tip) = self.settings_page.as_ref().and_then(|p| p.window_tip(x, y)) { return Some(tip); }
         }
         match self.view {
             RailItem::Calendar => {
@@ -366,12 +366,13 @@ impl Shell {
 
     /// Draws the tip that shows, over the content (before the dialogs, menus and popups).
     pub(super) fn draw_tip(&mut self, p: &mut Painter, w: f32, h: f32) -> Option<Rect> {
+        self.ov.tooltip = None;
         // Card geometry can change between pointer events, including before a waiting tip fires.
         if let Some(over) = self.tips.model.shown().or_else(|| self.tips.model.waiting())
             .filter(|over| over.key.starts_with(tip::FILTER_TIP))
         {
             if self.view == RailItem::Settings
-                && self.settings_page.as_ref().and_then(|page| page.filter_tip(self.pointer.0, self.pointer.1)).as_ref() != Some(over)
+                && self.settings_page.as_ref().and_then(|page| page.window_tip(self.pointer.0, self.pointer.1)).as_ref() != Some(over)
             {
                 self.tip_hide();
                 self.timers.cancel(Timer::Tip);
@@ -382,10 +383,12 @@ impl Shell {
         if tip.key.starts_with(tip::FILTER_SUMMARY_TIP) || tip.key.starts_with("comp:Chip(") {
             let bubble = mdshared_ui::overlay::Bubble::tip_wrapped(p, &tip.text, tip.anchor, w, h, 420.0);
             bubble.draw(p, &self.col.pal);
+            self.ov.tooltip = Some(bubble.rect());
             return Some(bubble.rect());
         }
         let tip = tip::tip(p, &tip.key, &tip.text, tip.anchor, w, h);
         tip.draw(p, &self.col.pal);
+        self.ov.tooltip = Some(tip.rect());
         Some(tip.rect())
     }
 }
@@ -410,6 +413,23 @@ pub(super) use crate::ui::composer::Part as CPartTip;
 mod tests {
     use super::*;
     use mdshared_ui::{gfx::Gfx, overlay::Bubble};
+
+    #[test]
+    fn r3_2_painted_tooltip_blocks_clicks_over_mail() {
+        let mut shell = Shell::new(true);
+        let mut bitmap = mdshared_text::Bitmap::new(620, 620);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let now = Instant::now();
+        shell.tips.model = Tooltip::new().with_delay(Duration::ZERO);
+        shell.tips.model.hover(now, over("mail".into(), "Mail".into(), Rect::new(160.0, 400.0, 20.0, 20.0)));
+        shell.tips.model.tick(now);
+        let r = shell.draw_tip(&mut p, 620., 620.).unwrap();
+        assert_eq!(shell.overlay_pointer(&Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 1 }, None), Some(None));
+        shell.tip_hide();
+        assert!(shell.draw_tip(&mut p, 620., 620.).is_none());
+        assert_eq!(shell.overlay_pointer(&Event::Release { x: 330., y: 500., button: Button::Left }, None), Some(None));
+    }
 
     #[test]
     fn review_filter_summary_tip_wraps_the_plain_text() {

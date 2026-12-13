@@ -78,6 +78,12 @@ impl Shell {
         Rect::new(card.right() - 78.0, card.y + 11.0, 66.0, 30.0)
     }
 
+    pub(super) fn transfer_pointer_rects(&self, cx: &Cx<'_, Msg>) -> Option<(Rect, Rect)> {
+        let job = self.fm.transfer.as_ref()?;
+        let button = if job.cancellable() { self.transfer_button(cx) } else { Rect::default() };
+        Some((self.transfer_card(cx), button))
+    }
+
     pub(super) fn draw_transfer(&self, cx: &Cx<'_, Msg>, p: &mut Painter) -> Option<Rect> {
         let job = self.fm.transfer.as_ref()?;
         let pal = self.col.pal;

@@ -15,8 +15,9 @@ impl Shell {
             }
             rd::NEW_TAG => {
                 let page = self.settings_page.as_mut().unwrap();
-                page.tag_name.clear();
-                page.folders_editor(Editor::NewTag, settings::TAG_NEW_NAME);
+                if !page.folders_editor(Editor::NewTag, settings::TAG_NEW_NAME) {
+                    self.ask_replace_settings_editor(crate::ui::settings_page::InlineEditorTarget::Folder(key.into()));
+                }
                 return true;
             }
             rd::SCAN => { self.scan_folder_tags(cx); return true; }
@@ -107,7 +108,9 @@ impl Shell {
                 }
             }
         };
-        self.settings_page.as_mut().unwrap().folders_editor(editor, &focus);
+        if !self.settings_page.as_mut().unwrap().folders_editor(editor, &focus) {
+            self.ask_replace_settings_editor(crate::ui::settings_page::InlineEditorTarget::Folder(key.into()));
+        }
         true
     }
 
@@ -150,8 +153,7 @@ impl Shell {
                     self.status = "The folder cannot go there.".as_warning();
                     return;
                 }
-                self.move_folder(cx, &id, &parent);
-                if let Some(page) = self.settings_page.as_mut() { page.close_folders_editor(); }
+                self.move_folder(cx, &id, &parent, true);
                 if self.demo { self.refresh_folder_settings(); }
             }
             (rd::SAVE, Some(Editor::Move { .. })) => self.status = "Choose a folder.".as_warning(),
@@ -346,11 +348,15 @@ impl Shell {
         let label = crate::ctxmenu::role_confirm_label(&boxes, id, target.as_ref().map(|_| role.as_str()), &account, &crate::retention::consent());
         let assignments = role_assignments(&boxes, &role, target.as_deref());
         if let Some(label) = label {
+            self.settings_commit_typing();
             if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::FOLDERS) {
-                page.folders_editor(Editor::Confirm {
-                    question: Question::Role { role, target, assignments },
+                if !page.folders_editor(Editor::Confirm {
+                    question: Question::Role { role: role.clone(), target: target.clone(), assignments },
                     title: "Change folder role?".into(), body: label, action: "Change role",
-                }, rd::CONFIRM);
+                }, rd::CONFIRM) {
+                    self.ask_replace_settings_editor(crate::ui::settings_page::InlineEditorTarget::FolderRole { role, target });
+                    cx.request_redraw_all();
+                }
             }
         } else {
             self.set_folder_role(cx, role, target, assignments);

@@ -202,8 +202,9 @@ impl Shell {
         Some(Rect::new((w - width) / 2.0, h - height - 16.0, width, height))
     }
 
-    pub(super) fn draw_file_drop_refusal(&self, p: &mut Painter, w: f32, h: f32) {
-        let (Some(note), Some(rect)) = (self.file_drop.refusal, self.file_drop_refusal_rect(p, w, h)) else { return };
+    pub(super) fn draw_file_drop_refusal(&mut self, p: &mut Painter, w: f32, h: f32) {
+        self.ov.drop_refusal = self.file_drop_refusal_rect(p, w, h);
+        let (Some(note), Some(rect)) = (self.file_drop.refusal, self.ov.drop_refusal) else { return };
         let text_width = (rect.w - 28.0).max(1.0);
         let pal = self.col.pal;
         p.frame(rect, self.m.radius, pal.popup, pal.popup_line);

@@ -14,6 +14,8 @@ use std::time::Duration;
 pub const SAVE: &str = "ai.save";
 /// The tab chooser's row.
 pub const TAB: &str = "ai.tab";
+pub(super) const MEMORY_SYNC: &str = "ai.memory.sync";
+pub(super) const ACTION_MODE: &str = "ai.actions";
 pub const ADD: &str = "ai.add";
 pub const SELECT: &str = "ai.select.";
 pub const MAKE_DEFAULT: &str = "ai.default.";
@@ -161,7 +163,7 @@ pub fn edit(form: &mut Settings, key: &str, value: Value) -> bool {
         ("ai.lookups", Value::Bool(v)) => form.lookups = v,
         ("ai.visible", Value::Bool(v)) => form.hidden = !v,
         ("ai.memory", Value::Bool(v)) => form.memory = v,
-        ("ai.actions", Value::Choice(i)) if i < ACTIONS.len() => form.actions = ACTIONS[i],
+        (ACTION_MODE, Value::Choice(i)) if i < ACTIONS.len() => form.actions = ACTIONS[i],
         ("ai.effort", Value::Choice(i)) if i < EFFORT.len() => form.effort = EFFORT[i].into(),
         (k, Value::Bool(on)) if k.starts_with("ai.show-model.") => {
             let model = &k["ai.show-model.".len()..];
@@ -253,7 +255,9 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     }
     if view.all || view.tab == Tab::Memory {
         rows.push(row("section", "", "Memory", "", ""));
-        rows.push(toggle("ai.memory", "Remember notes for later chats", "Notes are stored on this device for the active account.", s.memory));
+        rows.push(toggle("ai.memory", "Remember notes for later chats", "", s.memory));
+        rows.push(row("button", MEMORY_SYNC, "Notes are stored on this device for the active account.",
+            "", "Device sync"));
     }
     rows
 }
@@ -323,7 +327,7 @@ fn assistant_rows(s: &Settings) -> Vec<SettingRow> {
         choice("ai.effort", "Thinking effort", "How long supported Claude models may think before answering.", &["Model default", "Low", "Medium", "High", "Max"], EFFORT.iter().position(|e| *e == s.effort).unwrap_or(0)),
         row("text", "ai.translateTo", "Translate to", "Default language for translation.", &s.translate_to),
         toggle("ai.lookups", "Let the assistant look things up", "Includes mail, calendar and contacts.", s.lookups),
-        choice("ai.actions", "Actions", "Sending and deleting always ask for approval.", &["Off", "Ask first", "Automatic"], ACTIONS.iter().position(|a| *a == s.actions).unwrap_or(1)),
+        choice(ACTION_MODE, "Actions", "Sending and deleting always ask for approval.", &["Off", "Ask first", "Automatic"], ACTIONS.iter().position(|a| *a == s.actions).unwrap_or(1)),
         lines("ai.prompts", "Saved prompts", "One per line, as Name: what to ask. They appear in the assistant’s Actions menu.", &s.prompts),
         toggle("ai.visible", "Show the AI assistant", "Open it from the message menu or with Ctrl+Shift+Y.", !s.hidden),
     ]
@@ -342,6 +346,12 @@ mod tests {
         let row = rows(&settings, &View::default()).into_iter().find(|row| row.key == "ai.c.openai.key").unwrap();
         assert!(row.desc.contains("Re-enter") && row.desc.contains("no verified address"));
         assert!(row.text.is_empty());
+    }
+
+    #[test]
+    fn fixloop_set06_memory_identifies_the_sync_scope_and_links_the_control() {
+        let shown = rows(&Settings::default(), &View { tab: Tab::Memory, ..Default::default() });
+        assert!(shown.iter().any(|r| r.key == "ai.memory.sync"));
     }
 
     #[test]

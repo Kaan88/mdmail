@@ -28,6 +28,7 @@ const REMOVE_CATEGORY: &str = "contacts.manage.remove:";
 pub(super) struct View {
     editor: Option<Editor>,
     draft: String,
+    original: String,
     reveal: Option<String>,
     saving: Option<std::sync::Arc<()>>,
     feedback: Option<(String, bool, bool)>,
@@ -37,8 +38,30 @@ impl View {
     pub(super) fn saving(&self) -> bool {
         self.saving.is_some()
     }
+
+    pub(super) fn draft_save(&self) -> Option<&'static str> {
+        if self.saving() || self.draft == self.original { return None; }
+        match self.editor.as_ref()? {
+            Editor::NewBook => Some("server.book.create"),
+            Editor::RenameBook(_) | Editor::RenameCategory(_) => Some(SAVE),
+            _ => None,
+        }
+    }
+
+    pub(super) fn retain_draft(&mut self) {
+        if self.draft_save().is_none() && !self.saving() {
+            self.editor = None;
+            self.draft.clear();
+        }
+        self.reveal = self.editor.as_ref().and_then(Editor::field);
+    }
+
+    pub(super) fn discard_draft(&mut self) {
+        if !self.saving() { *self = Self::default(); }
+    }
 }
 
+#[derive(PartialEq, Eq)]
 enum Editor {
     NewBook,
     RenameBook(String),
@@ -74,6 +97,16 @@ impl Editor {
 pub(crate) enum Write {
     Book(BookChange),
     Category(Change),
+}
+
+#[derive(Debug)]
+pub(crate) enum ActionError {
+    Message(String),
+    ReplaceEditor,
+}
+
+impl From<&str> for ActionError {
+    fn from(message: &str) -> Self { Self::Message(message.into()) }
 }
 
 fn row(kind: &str, key: &str, title: &str, help: &str, text: &str) -> SettingRow {
@@ -390,40 +423,41 @@ impl Page {
         }
     }
 
-    pub(super) fn leave_contacts_editor(&mut self) {
-        self.contacts_view.editor = None;
-        self.contacts_view.draft.clear();
-        self.contacts_view.reveal = None;
-    }
-
     fn focus_contact_control(&mut self, key: String) {
         self.load();
         self.contacts_view.reveal = Some(key);
     }
 
     pub(super) fn reveal_contact_control(&mut self, p: &mut Painter, body: Rect) {
-        if let Some(key) = self.contacts_view.reveal.take() {
+        if let Some(key) = self.contacts_view.reveal.clone() {
             if let Some(i) = self.row_by_key(settings::page::CONTACTS, &key) {
+                self.contacts_view.reveal = None;
                 self.form.layout(p, body);
                 self.form.focus_row(self.control_id(i));
             }
         }
     }
 
-    fn start_contact_editor(&mut self, editor: Editor, name: String) {
+    fn start_contact_editor(&mut self, editor: Editor, name: String) -> Result<(), ActionError> {
+        let same = self.contacts_view.editor.as_ref() == Some(&editor);
+        if !same && self.contacts_view.draft_save().is_some() { return Err(ActionError::ReplaceEditor); }
         if !self.query.is_empty() {
             self.find.field_mut().set_text("");
             self.search("");
             self.find_focus = false;
         }
         let focus = editor.field().unwrap_or_else(|| CONFIRM.into());
-        self.contacts_view.editor = Some(editor);
-        self.contacts_view.draft = name;
-        self.contacts_view.feedback = None;
+        if !same {
+            self.contacts_view.editor = Some(editor);
+            self.contacts_view.original.clone_from(&name);
+            self.contacts_view.draft = name;
+            self.contacts_view.feedback = None;
+        }
         self.focus_contact_control(focus);
+        Ok(())
     }
 
-    pub(crate) fn contacts_action(&mut self, key: &str) -> Result<Option<Write>, String> {
+    pub(crate) fn contacts_action(&mut self, key: &str) -> Result<Option<Write>, ActionError> {
         if self.tab_id() != settings::page::CONTACTS || self.contacts_view.saving.is_some() {
             return Ok(None);
         }
@@ -432,7 +466,7 @@ impl Page {
             return Ok(None);
         }
         if matches!(key, SAVE | CONFIRM | "server.book.create") {
-            return self.contacts_submit(key);
+            return self.contacts_submit(key).map_err(ActionError::Message);
         }
         let cache = self.srv.clone().ok_or("Sign in to manage your contacts.")?;
         let k = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -484,7 +518,7 @@ impl Page {
             return Ok(None);
         };
         drop(k);
-        self.start_contact_editor(editor, draft);
+        self.start_contact_editor(editor, draft)?;
         Ok(None)
     }
 
@@ -676,6 +710,20 @@ mod tests {
         assert!(page.rows.iter().any(|r| r.label == "Sign in for address books"));
         assert!(!page.rows.iter().any(|r| r.key == NEW_BOOK));
         assert!(page.rows.iter().any(|r| r.key == "contacts.import"));
+    }
+
+    #[test]
+    fn pr70_2_contact_editor_refocus_and_replacement_keep_the_draft() {
+        let mut page = page();
+        page.contacts_action(NEW_BOOK).unwrap();
+        let i = index(&page, NEW_NAME);
+        page.apply(page.control_id(i), super::super::FormValue::Text("Personal archive 2026".into()));
+        page.contacts_action(NEW_BOOK).unwrap();
+        assert_eq!(page.contacts_view.draft, "Personal archive 2026");
+        assert_eq!(page.contacts_view.reveal.as_deref(), Some(NEW_NAME));
+        assert!(matches!(page.contacts_action("server.book.rename:work"), Err(ActionError::ReplaceEditor)));
+        assert_eq!(page.contacts_view.draft, "Personal archive 2026");
+        assert!(matches!(page.contacts_view.editor, Some(Editor::NewBook)));
     }
 
     #[test]

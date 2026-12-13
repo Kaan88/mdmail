@@ -1100,7 +1100,6 @@ impl Shell {
         if self.view != RailItem::Files || self.signed_out() { return false; }
         if matches!(event, Event::PointerMove { .. } | Event::PointerLeave) { self.files.retired_undo = None; }
         if !self.popups().any() {
-            if self.files_has_preview() && self.toast_event(cx, event) { return true; }
             if self.files_status_event(cx, event) { return true; }
             if self.files_preview_event(cx, event) { return true; }
         } else {

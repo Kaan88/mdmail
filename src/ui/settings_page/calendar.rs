@@ -29,12 +29,12 @@ const TIMED: [(&str, &str); 7] = [
 ];
 const ALL_DAY: [(&str, &str); 4] = [
     ("At 9:00 on the day", "PT9H"),
-    ("At 9:00 the day before", "-PT15H"),
+    ("9:00 previous day", "-PT15H"),
     ("2 days before", "-P2D"),
     ("1 week before", "-P1W"),
 ];
 
-fn presets(group: usize) -> &'static [(&'static str, &'static str)] {
+pub(super) fn presets(group: usize) -> &'static [(&'static str, &'static str)] {
     if group == 0 {
         &TIMED
     } else {
@@ -86,8 +86,8 @@ struct Hit {
     action: Action,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Editor {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Editor {
     New,
     Edit,
     Color,
@@ -102,6 +102,25 @@ struct Panel {
     before: Value,
     draft: Value,
     custom: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Draft {
+    panel: Option<Panel>,
+    saving: Option<Arc<()>>,
+    error: String,
+}
+
+impl Editor {
+    fn focus(self, id: &str) -> String {
+        match self {
+            Self::New => NAME.into(),
+            Self::Edit => format!("server.cal.rename:{id}"),
+            Self::Reminders => "calendar.add-alert:0".into(),
+            Self::Color => COLOR.into(),
+            Self::Delete => SAVE.into(),
+        }
+    }
 }
 
 impl Panel {
@@ -179,6 +198,22 @@ impl View {
         self.hits.clear();
         self.cards.clear();
     }
+}
+
+fn calendar_palette_fits(width: f32) -> bool {
+    use mdshared_ui::settings::{SWATCH, SWATCH_GAP};
+    let count = CAL_COLORS.len() as f32 + 1.0;
+    width >= count * SWATCH + (count - 1.0) * SWATCH_GAP + 82.0
+}
+
+pub(super) fn calendar_line_gap(p: &mut Painter, text: f32, small: f32) -> f32 {
+    (p.text_metrics(Face::Semibold, text).0 + p.text_metrics(Face::Ui, small).0) * 0.5 + 1.0
+}
+
+#[test]
+fn fixloop_set07_calendar_palette_has_a_bounded_narrow_layout() {
+    assert!(!calendar_palette_fits(390.0));
+    assert!(calendar_palette_fits(700.0));
 }
 
 fn palette_index(color: &str) -> usize {
@@ -289,14 +324,6 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
 
 pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
     rows.retain(|row| !advanced(row));
-}
-
-pub(super) fn stable_row(row: &SettingRow) -> bool {
-    matches!(row.kind.as_str(), "calendar-card" | "calendar-heading")
-        || matches!(row.key.as_str(), NAME | SAVE | COLOR | HEX | VISIBLE)
-        || row.key.starts_with("server.cal.rename:")
-        || row.key.starts_with("calendar.alert:")
-        || row.key.starts_with("calendar.add-alert:")
 }
 
 /// Build the searchable rows before disclosure or the Advanced switch removes anything.
@@ -583,15 +610,38 @@ impl Page {
         Some(order_of(&cache.calendars))
     }
 
-    fn calendar_open(&mut self, editor: Editor, id: &str) -> Act {
+    pub(super) fn calendar_draft_dirty(&self) -> bool {
+        self.calendar.saving.is_none() && self.calendar.panel.as_ref().is_some_and(|p| p.draft != p.before)
+    }
+
+    pub(super) fn take_calendar_draft(&mut self) -> Draft {
+        if !self.calendar_draft_dirty() && self.calendar.saving.is_none() { return Draft::default(); }
+        Draft { panel: self.calendar.panel.take(), saving: self.calendar.saving.take(), error: std::mem::take(&mut self.calendar.error) }
+    }
+
+    pub(super) fn adopt_calendar_draft(&mut self, draft: Draft) {
+        self.calendar.focus = draft.panel.as_ref().map(|p| p.editor.focus(&p.id));
+        self.calendar.panel = draft.panel;
+        self.calendar.saving = draft.saving;
+        self.calendar.error = draft.error;
+    }
+
+    pub(in crate::ui) fn calendar_open(&mut self, editor: Editor, id: &str) -> Act {
+        self.flush_deferred();
         if self.calendar_waits() {
             return Act::Say(self.wait_text().into());
         }
         if self.calendar.saving.is_some() {
             return Act::Redraw;
         }
-        if self.calendar.panel.is_some() {
-            return Act::Say("Save or cancel the open calendar editor first.".into());
+        if let Some(panel) = &self.calendar.panel {
+            if panel.editor == editor && panel.id == id {
+                self.calendar.focus = Some(editor.focus(id));
+                return Act::Redraw;
+            }
+            if self.calendar_draft_dirty() {
+                return Act::ReplaceInline(InlineEditorTarget::Calendar(editor, id.into()));
+            }
         }
         let Some(cache) = &self.srv else {
             return Act::None;
@@ -618,27 +668,25 @@ impl Page {
         }
         self.calendar.error.clear();
         self.calendar.panel = Some(Panel::new(editor, id, epoch, before));
-        self.calendar.focus = Some(match editor {
-            Editor::New => NAME.into(),
-            Editor::Edit => format!("server.cal.rename:{id}"),
-            Editor::Reminders => "calendar.add-alert:0".into(),
-            Editor::Color => COLOR.into(),
-            Editor::Delete => SAVE.into(),
-        });
+        self.calendar.focus = Some(editor.focus(id));
         self.load();
         Act::Redraw
     }
 
-    fn calendar_cancel_editor(&mut self) -> Act {
+    pub(super) fn calendar_cancel_editor(&mut self) -> Act {
+        self.calendar_discard_draft();
+        self.load();
+        Act::Redraw
+    }
+
+    pub(super) fn calendar_discard_draft(&mut self) {
         if self.calendar.saving.is_some() {
-            return Act::Redraw;
+            return;
         }
         if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
             self.calendar.error.clear();
-            self.load();
         }
-        Act::Redraw
     }
 
     pub(super) fn calendar_apply(&mut self, key: &str, value: &FormValue) -> Option<Act> {
@@ -745,7 +793,7 @@ impl Page {
         None
     }
 
-    fn calendar_save(&mut self) -> Act {
+    pub(super) fn calendar_save(&mut self) -> Act {
         if self.calendar.saving.is_some() {
             return Act::Redraw;
         }
@@ -963,10 +1011,13 @@ impl Page {
             return None;
         }
         if *key == KeyName::Escape {
+            if repeat { return Some(Act::None); }
             if self.calendar.cancel() {
                 return Some(Act::Redraw);
             }
             if self.calendar.panel.is_some() {
+                self.flush_deferred();
+                if self.calendar_draft_dirty() { return Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar)); }
                 return Some(self.calendar_cancel_editor());
             }
         }
@@ -1020,12 +1071,14 @@ impl Page {
             return;
         };
         let custom = self.calendar.panel.as_ref().and_then(|p| p.draft["color"].as_str()).unwrap_or("");
-        let colors = CAL_COLORS
+        let colors = if calendar_palette_fits(self.form_width) { CAL_COLORS
             .iter()
             .map(|(hex, _)| swatch(hex, [128; 3]))
             .chain(std::iter::once(swatch(custom, [128; 3])))
-            .collect();
-        self.form.show_as_swatches(self.control_id(row), colors);
+            .collect() } else { Vec::new() };
+        let id = self.control_id(row);
+        self.form.show_as_swatches(id, colors);
+        self.form.show_as_dropdown(id);
     }
 
     pub(super) fn calendar_pointer(&mut self, x: f32, y: f32) -> bool {
@@ -1068,6 +1121,7 @@ impl Page {
         let focus = if self.kb && !self.find_focus { self.form.focus_id() } else { None };
         let text = m.text;
         let small = m.text_small;
+        let line_gap = calendar_line_gap(p, text, small);
         let clip = p.clip(body);
         for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
             let Some(rect) = self.row_rect_of(i) else {
@@ -1274,9 +1328,9 @@ impl Page {
                         ""
                     };
                     let ink = if row.on && !grabbed { pal.text } else { pal.muted };
-                    p.text(Face::Semibold, text, x, if state.is_empty() { cy } else { cy - 7.0 }, &row.label, ink, width);
+                    p.text(Face::Semibold, text, x, if state.is_empty() { cy } else { cy - line_gap * 0.5 }, &row.label, ink, width);
                     if !state.is_empty() {
-                        p.text(Face::Ui, small, x, cy + 8.0, state, pal.muted, width);
+                        p.text(Face::Ui, small, x, cy + line_gap * 0.5, state, pal.muted, width);
                     }
                 }
             }
@@ -1386,6 +1440,70 @@ mod tests {
                 }])
             });
         (client, writes)
+    }
+
+    #[test]
+    fn r3_1_calendar_drafts_survive_same_account_settings_reopen() {
+        for (editor, id, key, value, property) in [
+            (Editor::New, "", NAME, FormValue::Text("Calendar draft R3".into()), "name"),
+            (Editor::Edit, "a", "server.cal.rename:a", FormValue::Text("Family draft".into()), "name"),
+            (Editor::Color, "a", COLOR, FormValue::Choice(2), "color"),
+        ] {
+            let mut original = page();
+            original.login = Some("first-account".into());
+            assert_eq!(original.calendar_open(editor, id), Act::Redraw);
+            original.calendar_apply(key, &value);
+            let changed = original.calendar.panel.as_ref().unwrap().draft[property].clone();
+            assert!(original.calendar_draft_dirty());
+            let mut restored = page();
+            restored.login = original.login.clone();
+            restored.adopt_unsaved(original.take_unsaved());
+            let panel = restored.calendar.panel.as_ref().expect("inline draft survived Mail → Settings");
+            assert_eq!((panel.editor, panel.id.as_str(), &panel.draft[property]), (editor, id, &changed));
+            assert!(restored.has_unsaved());
+            restored.begin_save();
+            assert!(matches!(restored.save_next_draft(), Some(Act::CalendarSave(..))));
+            restored.end_save();
+            let mut other = page();
+            other.login = Some("second-account".into());
+            other.adopt_unsaved(restored.take_unsaved());
+            assert!(other.calendar.panel.is_none());
+        }
+    }
+
+    #[test]
+    fn r3_3_escape_repeat_after_confirmation_keeps_the_calendar_draft() {
+        let mut page = page();
+        page.calendar_open(Editor::New, "");
+        page.calendar_apply(NAME, &FormValue::Text("Calendar draft R3".into()));
+        assert!(matches!(page.calendar_open(Editor::Edit, "a"), Act::ReplaceInline(_)));
+        // The window's save dialog consumed the first Escape. Deliver the held key's next event.
+        page.key_with_repeat(&KeyName::Escape, Mods::default(), None, true);
+        assert_eq!(page.calendar.panel.as_ref().unwrap().draft["name"], "Calendar draft R3");
+        page.key_with_repeat(&KeyName::Escape, Mods::default(), None, false);
+        assert!(page.calendar_draft_dirty(), "a fresh Escape needs an explicit decision too");
+    }
+
+    #[test]
+    fn r3_6_a_clean_calendar_editor_is_replaced_without_a_prompt() {
+        let mut page = page();
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Redraw);
+        assert_eq!(page.calendar_open(Editor::Edit, "a"), Act::Redraw);
+        let editor = page.calendar.panel.as_ref().unwrap();
+        assert_eq!((editor.editor, editor.id.as_str()), (Editor::Edit, "a"));
+    }
+
+    #[test]
+    fn pr70_2_repeat_new_calendar_refocuses_the_existing_editor() {
+        let mut page = page();
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Redraw);
+        page.calendar_apply(NAME, &FormValue::Text("Personal calendar".into()));
+        page.calendar.focus = None;
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Redraw);
+        assert_eq!(page.calendar.focus.as_deref(), Some(NAME));
+        assert_eq!(page.calendar.panel.as_ref().unwrap().draft["name"], "Personal calendar");
+        assert_eq!(page.calendar_open(Editor::Edit, "a"), Act::ReplaceInline(InlineEditorTarget::Calendar(Editor::Edit, "a".into())));
+        assert_eq!(page.calendar.panel.as_ref().unwrap().draft["name"], "Personal calendar");
     }
 
     #[test]

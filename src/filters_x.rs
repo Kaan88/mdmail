@@ -758,7 +758,7 @@ pub fn recent_for_preview(c: &Client) -> Result<Vec<Value>, String> {
     let result = c.call(json!([["Email/query", {"accountId": c.account, "filter": {"after": after},
         "sort": crate::jmap::list_sort(), "limit": 100}, "recent"]]))?;
     let ids = result.first().and_then(|r| r[1]["ids"].as_array()).ok_or("Could not read recent mail.")?;
-    let props = json!(["id", "from", "to", "cc", "subject", "headers"]);
+    let props = json!(["id", "from", "to", "cc", "subject", "receivedAt", "headers"]);
     let messages = c.get_all("Email/get", &c.account, ids, Some(&props))?;
     if messages.len() != ids.len() { return Err("Could not read recent mail.".into()); }
     Ok(messages.into_iter().map(preview_message).collect())
