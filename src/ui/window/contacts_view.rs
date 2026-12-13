@@ -455,18 +455,59 @@ impl Shell {
     /// Merging deletes the extra cards for good: the question comes first.
     fn contacts_merge_ask(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
         let Some(page) = &self.contacts.page else { return; };
+        if page.busy.is_some() { return; }
         let sets = page.merge_selections(n);
         if sets.is_empty() { return; }
-        self.ask_open(super::folder_menu::Ask::MergeContacts { sets });
+        let cards: Option<Vec<Vec<_>>> = sets.iter().map(|set| set.ids.iter().map(|id| contacts::card(id)).collect()).collect();
+        let Some(cards) = cards else { self.contacts_failed(cx, contacts_x::CONTACT_CHANGED.into()); return; };
+        if let Some(client) = self.live() {
+            self.contacts_job("Checking merge…");
+            std::thread::spawn(move || {
+                let result = contacts_x::review_survivors(Some(&client), &cards);
+                post::hop(move |sh, cx| {
+                    if !sh.is_live(&client) { return; }
+                    let Some(page) = sh.contacts.page.as_mut() else { return; };
+                    if page.busy.as_deref() != Some("Checking merge…") { return; }
+                    page.busy = None;
+                    if sh.view != RailItem::Contacts || sh.fm.ask.is_some() || page.merge_selections(n) != sets {
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    sh.contacts_show_merge(cx, sets, cards, result);
+                });
+            });
+            cx.request_redraw_all();
+        } else {
+            let result = contacts_x::review_survivors(None, &cards);
+            self.contacts_show_merge(cx, sets, cards, result);
+        }
+    }
+
+    fn contacts_show_merge(&mut self, cx: &mut Cx<'_, Msg>, selections: Vec<crate::contact_merge::Selection>, cards: Vec<Vec<Value>>, survivors: Result<Vec<usize>, String>) {
+        let reviewed: Result<Vec<_>, _> = survivors.and_then(|survivors| {
+            selections.into_iter().zip(&cards).zip(survivors)
+                .map(|((selection, cards), keep)| MergeReview::new(selection, cards, keep)).collect()
+        });
+        match reviewed {
+            Ok(sets) => self.ask_open(super::folder_menu::Ask::MergeContacts { sets }),
+            Err(error) => self.contacts_failed(cx, error),
+        }
         cx.request_redraw_all();
     }
 
-    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, wanted: Vec<crate::contact_merge::Selection>) {
+    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, wanted: Vec<MergeReview>) {
         let mut sets = Vec::new();
-        for selection in wanted {
-            let cards: Option<Vec<_>> = selection.ids.iter().map(|id| contacts::card(id)).collect();
+        for review in wanted {
+            let cards: Option<Vec<_>> = review.selection.ids.iter().map(|id| contacts::card(id)).collect();
             let Some(cards) = cards else { self.contacts_failed(cx, contacts_x::CONTACT_CHANGED.into()); return; };
-            sets.push((cards, selection.name_from));
+            let keep = if self.live().is_some() {
+                cards.iter().position(|card| card["id"] == review.books.keep_id)
+            } else { crate::contact_merge::survivor_index(&cards) };
+            if keep.is_none_or(|keep| !review.books.agrees(&cards, keep)) {
+                self.contacts_failed(cx, contacts_x::CONTACT_CHANGED.into());
+                return;
+            }
+            sets.push((cards, review.selection.name_from, review.books));
         }
         let count = sets.len();
         let said = format!("Merged {count} set{} of duplicates", if count == 1 { "" } else { "s" });
@@ -475,7 +516,10 @@ impl Shell {
                 self.contacts_job("Merging\u{2026}");
                 std::thread::spawn(move || {
                     let mut res = Ok(());
-                    for (cards, name) in &sets { res = contacts_x::merge_reviewed(&c, cards, name.as_deref()); if res.is_err() { break; } }
+                    for (cards, name, books) in &sets {
+                        res = contacts_x::merge_reviewed(&c, cards, name.as_deref(), Some(books));
+                        if res.is_err() { break; }
+                    }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, if e == contacts_x::DIFFERENT_GROUPS { e } else { format!("Could not merge: {e}") }) }
@@ -483,7 +527,7 @@ impl Shell {
                 });
             }
             None => {
-                for (cards, name) in &sets {
+                for (cards, name, _) in &sets {
                     match contacts_x::merge_plan(cards, &[], name.as_deref()) {
                         Ok(Some((update, destroy))) => demo_set(vec![], update.into_iter().collect(), destroy.iter().filter_map(|d| d.as_str().map(String::from)).collect()),
                         Ok(None) => {}
@@ -900,4 +944,41 @@ impl Shell {
             });
         });
     }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MergeReview {
+    pub selection: crate::contact_merge::Selection,
+    books: contacts_x::MergeBooks,
+    pub summary: String,
+}
+
+impl MergeReview {
+    pub(super) fn new(selection: crate::contact_merge::Selection, cards: &[Value], keep: usize) -> Result<Self, String> {
+        let books = contacts_x::MergeBooks::new(cards, keep)?;
+        let mut lines = Vec::new();
+        if let Some(named) = selection.name_from.as_deref().and_then(|id| cards.iter().find(|card| card["id"] == id)) {
+            lines.push(format!("Name to keep: {}", contacts::display_name(named)));
+        }
+        lines.push(format!("Keep: {}", merge_card_label(&cards[keep], cards)));
+        lines.extend(cards.iter().enumerate().filter(|(i, _)| *i != keep)
+            .map(|(_, card)| format!("Delete: {}", merge_card_label(card, cards))));
+        Ok(Self { selection, books, summary: lines.join("\n") })
+    }
+}
+
+fn merge_card_label(card: &Value, set: &[Value]) -> String {
+    let name = contacts::display_name(card);
+    let addresses = |card: &Value| card["emails"].as_object().into_iter().flat_map(|map| map.values())
+        .filter_map(|email| email["address"].as_str()).map(str::to_owned).collect::<Vec<_>>();
+    let shared: Vec<_> = set.iter().filter(|other| other["id"] != card["id"] && contacts::display_name(other) == name)
+        .flat_map(addresses).collect();
+    let emails = addresses(card);
+    let email = emails.iter().find(|email| !shared.iter().any(|other| other.eq_ignore_ascii_case(email))).or_else(|| emails.first());
+    let books: Vec<_> = card["addressBookIds"].as_object().into_iter().flatten()
+        .filter(|(_, on)| **on == true).map(|(id, _)| {
+            contacts::book_info(id).map(|(name, _)| name).unwrap_or_else(|| "Unknown address book".into())
+        }).collect();
+    let books = if books.is_empty() { "No address book".to_owned() } else { books.join(", ") };
+    [Some(name.as_str()), email.map(String::as_str).filter(|email| *email != name), Some(books.as_str())]
+        .into_iter().flatten().map(|part| part.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" · ")
 }

@@ -69,7 +69,7 @@ pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
-    MergeContacts { sets: Vec<crate::contact_merge::Selection> },
+    MergeContacts { sets: Vec<super::contacts_view::MergeReview> },
     /// A rule run over a folder would move mail to Trash (Bulwark askTrash): the folder, the
     /// rule's name, the scanned plan and its Email state, and how many go to Trash.
     RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
@@ -166,6 +166,7 @@ pub struct FolderUi {
     ask_hover: Option<AskHit>,
     ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
+    merge_scroll: Option<MergeScroll>,
     /// The question on screen, kept until its exit has played (`dialog::Shown`).
     pub(super) ask_shown: crate::ui::dialog::Shown,
     pub rename: Option<(Naming, Rename)>,
@@ -188,6 +189,21 @@ pub struct FolderUi {
     pub transfer: Option<super::mail_transfer::Job>,
     folder_menu_at: (f32, f32),
     reorder: Drag<String, FolderDrop>,
+}
+
+struct MergeScroll {
+    offset: f32,
+    extent: Option<kit::scroll::Extent>,
+    bar: kit::scroll::Scroll,
+}
+
+impl MergeScroll {
+    fn by(&mut self, by: f32) {
+        if let Some(extent) = &mut self.extent {
+            self.offset = (self.offset + by).clamp(0.0, (extent.content - extent.view).max(0.0) as f32);
+            extent.offset = self.offset.into();
+        }
+    }
 }
 
 fn same_folder_login(expected: &str, current: &str) -> bool {
@@ -933,6 +949,9 @@ impl Shell {
         self.fm.claude_reply = None;
         // a new question replaces the Settings one: its answer must not leave later
         self.fm.settings_leave = None;
+        self.fm.merge_scroll = matches!(a, Ask::MergeContacts { .. }).then(|| MergeScroll {
+            offset: 0.0, extent: None, bar: kit::scroll::Scroll::new("merge-confirm-bar"),
+        });
         self.fm.ask = Some(a);
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
@@ -975,12 +994,10 @@ impl Shell {
                 format!("\u{201c}{name}\u{201d} moves {} to Trash. You can restore {} from there.", if *trashed == 1 { "it" } else { "them" }, if *trashed == 1 { "it" } else { "them" }),
                 "Move to Trash"),
             Ask::MergeContacts { sets } => {
-                let title = if sets.len() == 1 { format!("Merge these {} contacts?", sets[0].ids.len()) }
+                let title = if sets.len() == 1 { format!("Merge these {} contacts?", sets[0].selection.ids.len()) }
                     else { format!("Merge {} sets of duplicate contacts?", sets.len()) };
-                let mut text = "The selected contacts in each set become one card and the extras are deleted from the address book.\nThis cannot be undone.".to_string();
-                if let Some(card) = sets.first().and_then(|s| s.name_from.as_deref()).and_then(crate::contacts::card) {
-                    text = format!("Name to keep: {}.\n{text}", crate::contacts::display_name(&card));
-                }
+                let mut text = sets.iter().map(|set| set.summary.as_str()).collect::<Vec<_>>().join("\n\n");
+                text.push_str("\n\nThis cannot be undone.");
                 (title, text, "Merge")
             }
             Ask::Contact(id) => {
@@ -1256,7 +1273,13 @@ impl Shell {
             self.fm.ask_hits.extend(confirm::save_hits(&rects).into_iter().map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
         }
-        let d = confirm::dialog_with(&title, &text, a.cancel_label(), yes, a.tone());
+        let mut d = confirm::dialog_with(&title, &text, a.cancel_label(), yes, a.tone());
+        if let Some(scroll) = &mut self.fm.merge_scroll {
+            d = d.width(540.0).scrolling_body(scroll.offset, scroll.bar.holding());
+            let extent = d.body_extent(p, win, self.m.text);
+            scroll.offset = extent.offset as f32;
+            scroll.extent = Some(extent);
+        }
         let look = confirm::look(self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
         let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), look);
         if let [cancel, ok] = rects[..] { self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)]; }
@@ -1264,6 +1287,14 @@ impl Shell {
 
     /// A closed question is still fading out (the pages stay parked under it).
     pub(super) fn ask_leaving(&self) -> bool { self.fm.ask.is_none() && self.fm.ask_shown.leaving() }
+
+    pub(super) fn merge_confirm_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let Some(scroll) = &mut self.fm.merge_scroll else { return };
+        if self.fm.ask.is_none() { scroll.bar.block(cx); return; }
+        let Some(extent) = scroll.extent else { return };
+        let out = scroll.bar.timer(cx, extent, name, extent.area);
+        if let Some(offset) = out.offset { scroll.by(offset as f32 - scroll.offset); }
+    }
 
     // ---------------- events ----------------
 
@@ -1275,6 +1306,27 @@ impl Shell {
             // a question that turns on deleting for good takes nothing for a moment after it shows
             if settling(&a, self.fm.ask_at.map(|t| t.elapsed())) && matches!(event, Event::Press { .. } | Event::Key(_) | Event::Release { .. } | Event::Text(_)) {
                 return true;
+            }
+            if let Some(scroll) = &mut self.fm.merge_scroll {
+                if let Some(extent) = scroll.extent {
+                    let out = scroll.bar.event(cx, extent, event, extent.area);
+                    if let Some(offset) = out.offset { scroll.by(offset as f32 - scroll.offset); }
+                    if out.taken { return true; }
+                    let by = match event {
+                        Event::Wheel { dy, .. } => Some(-*dy),
+                        Event::Key(k) => match k.name {
+                            Some(KeyName::PageDown) => Some(extent.view as f32 * 0.85),
+                            Some(KeyName::PageUp) => Some(-extent.view as f32 * 0.85),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(by) = by {
+                        scroll.by(by);
+                        cx.request_redraw_all();
+                        return true;
+                    }
+                }
             }
             match event {
                 Event::PointerMove { x, y } => {
@@ -1815,7 +1867,7 @@ mod careful_tests {
             (Ask::TagDelete("work".into()), Tone::Destructive),
             (Ask::Contact("c".into()), Tone::Destructive),
             (Ask::SavedSearchDelete { login: "l".into(), id: "i".into(), name: "Invoices".into() }, Tone::Destructive),
-            (Ask::MergeContacts { sets: vec![crate::contact_merge::Selection { ids: vec!["a".into(), "b".into()], name_from: None }] }, Tone::Careful),
+            (Ask::MergeContacts { sets: vec![] }, Tone::Careful),
             (Ask::Files(vec![("n".into(), false)]), Tone::Destructive),
             (Ask::Files(vec![("n".into(), true)]), Tone::Destructive),
             (Ask::Draft(1), Tone::Destructive),

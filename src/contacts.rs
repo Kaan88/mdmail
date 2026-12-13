@@ -402,7 +402,7 @@ pub const FAVOURITE: &str = "$favorite";
 pub fn is_favourite(c: &Value) -> bool { c["keywords"][FAVOURITE] == true }
 
 /// The categories of a card: its keywords but the favourite mark.
-fn keywords(c: &Value) -> Vec<String> {
+pub(crate) fn keywords(c: &Value) -> Vec<String> {
     keywords_all(c).into_iter().filter(|k| k != FAVOURITE).collect()
 }
 

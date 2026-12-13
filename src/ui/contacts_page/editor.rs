@@ -104,10 +104,10 @@ impl Editor {
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let book = crate::contacts::default_book_in(&writable);
         let initial = (form.clone(), fields.clone(), book.clone());
-        let categories: BTreeSet<_> = card.into_iter().flat_map(contacts_x::chips).collect();
+        let categories: BTreeSet<_> = card.into_iter().flat_map(crate::contacts::keywords).collect();
         let category_names = crate::contacts::cards().iter()
             .filter(|card| crate::contacts::source(card) == account)
-            .flat_map(contacts_x::chips).chain(categories.iter().cloned()).collect();
+            .flat_map(crate::contacts::keywords).chain(categories.iter().cloned()).collect();
         let mut e = Editor {
             orig: card.cloned(), fields, notes: crate::ui::caret::style(TextArea::with_text(&form.notes)).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, initial, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
@@ -246,7 +246,10 @@ impl Editor {
             return false;
         }
         if !name.is_empty() {
-            let name = name.to_owned();
+            let key = name.to_lowercase();
+            let name = self.categories.iter().chain(&self.category_names)
+                .find(|existing| existing.to_lowercase() == key)
+                .cloned().unwrap_or_else(|| name.to_owned());
             self.category_names.insert(name.clone());
             self.categories.insert(name);
             input.field_mut().clear();

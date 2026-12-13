@@ -9,7 +9,12 @@ use mdshared_ui::gfx::Wrap;
 use mdshared_ui::theme::Palette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Control { Close, Previous, Next, Download, Details, Fit, Actual, ZoomIn, ZoomOut, Rotate, MarkdownWidth, Image(usize) }
+enum Control { Close, Previous, Next, Download, Details, Fit, Actual, ZoomIn, ZoomOut, Rotate, More, MarkdownWidth, Image(usize) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewAction { Details, Rotate }
+
+fn compact_image_toolbar(width: f32) -> bool { width < 620.0 }
 
 #[derive(Default)]
 struct ImageView {
@@ -225,6 +230,20 @@ impl FilePreview {
         self.scroll = (self.scroll + by).clamp(0.0, self.scroll_limit);
     }
 
+    fn scroll_wheel(&mut self, dx: f32, dy: f32, shift: bool) {
+        if let Some(md) = self.md.as_mut().filter(|md| md.width > md.col.w) {
+            md.scroll_horizontal(if shift && dx == 0.0 { -dy } else { -dx });
+            if shift { return; }
+        }
+        self.wheel(-dy);
+    }
+
+    fn scale_label(&self, area: Rect, dpi: f32) -> Option<String> {
+        let size = self.image_size()?;
+        let zoom = self.image_view.zoom.unwrap_or_else(|| ImageView::fit(area, size, dpi));
+        Some(format!("{:.0}%", zoom * 100.0))
+    }
+
     fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, notice_height: f32, pal: &Palette) {
         self.hits.clear();
         self.text_extent = None;
@@ -234,6 +253,10 @@ impl FilePreview {
         let r = Rect::new(0.0, f.title.bottom(), window.w, (window.h - f.title.bottom()).max(0.0));
         let head = Rect::new(r.x, r.y, r.w, 52.0);
         let stage = Rect::new(r.x, head.bottom(), r.w, (r.h - head.h).max(1.0));
+        let strip_h = self.gallery_height();
+        let details = if self.details { stage.w.min(280.0) } else { 0.0 };
+        let mut body = Rect::new(stage.x + 64.0, stage.y + 14.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
+        if self.use_web { body.h = (r.bottom() - notice_height - body.y).clamp(0.0, body.h); }
         // a dark scrim over the dark theme, the page's own colour over the light one
         // (the title row is dimmed less: it stays readable, and its buttons are still the window's)
         let bar = Rect::new(0.0, 0.0, window.w, r.y);
@@ -243,11 +266,11 @@ impl FilePreview {
         p.icon(icons::IMAGE, 16.0, r.x + 26.0, head.cy(), pal.text);
         let pos = self.order.iter().position(|key| key == &self.key).map_or(1, |i| i + 1);
         let position = format!("{pos} of {} · {}", self.order.len(), self.sub);
-        let name_w = p.measure(Face::Semibold, 14.0, &self.name).min((r.w * 0.30).max(40.0));
-        p.text(Face::Semibold, 14.0, r.x + 43.0, head.cy(), &self.name, pal.text, name_w);
+        let compact = self.image() && compact_image_toolbar(r.w);
         let mut right = r.right() - 12.0;
         for (id, label, icon, w) in [
             (Control::Close, "Close", icons::CROSS, 32.0),
+            (Control::More, "More actions", icons::MORE, 32.0),
             (Control::Details, "Details", icons::INFO, 32.0),
             (Control::Download, "Download", icons::DOWNLOAD, 32.0),
             (Control::Rotate, "Rotate", icons::RELOAD, 32.0),
@@ -257,6 +280,7 @@ impl FilePreview {
             (Control::Fit, "Fit", "", 42.0),
         ] {
             if !self.image() && !matches!(id, Control::Close | Control::Details | Control::Download) { continue; }
+            if (id == Control::More && !compact) || (compact && matches!(id, Control::Rotate | Control::Details)) { continue; }
             right -= w;
             self.button(p, pal, id, Rect::new(right, head.y + 12.0, w, 32.0), label, icon, pointer);
             right -= 6.0;
@@ -268,18 +292,19 @@ impl FilePreview {
             self.button(p, pal, Control::MarkdownWidth, Rect::new(right, head.y + 12.0, w, 32.0), label, "", pointer);
             right -= 6.0;
         }
-        if let Some(zoom) = self.image_view.zoom.filter(|_| self.image() && r.w >= 620.0) {
-            p.text_right(Face::Ui, 12.0, right - 8.0, head.cy(), &format!("{:.0}%", zoom * 100.0), pal.muted);
-            right -= 68.0;
+        if let Some(label) = self.scale_label(body, p.scale) {
+            let label = format!("Zoom {label}");
+            p.text_right(Face::Ui, 12.0, right - 8.0, head.cy(), &label, pal.muted);
+            right -= p.measure(Face::Ui, 12.0, &label) + 16.0;
         }
+        let name_x = r.x + 43.0;
+        let name_w = p.measure(Face::Semibold, 14.0, &self.name)
+            .min((r.w * 0.30).max(40.0)).min((right - name_x).max(0.0));
+        p.text(Face::Semibold, 14.0, name_x, head.cy(), &self.name, pal.text, name_w);
         if r.w >= 580.0 {
             let x = r.x + 53.0 + name_w;
             p.text(Face::Ui, 12.0, x, head.cy(), &position, pal.muted, (right - x).max(0.0));
         }
-        let strip_h = self.gallery_height();
-        let details = if self.details { stage.w.min(280.0) } else { 0.0 };
-        let mut body = Rect::new(stage.x + 64.0, stage.y + 14.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
-        if self.use_web { body.h = (r.bottom() - notice_height - body.y).clamp(0.0, body.h); }
         self.slot = body;
         match &self.shown {
             Some(Shown::Image(image)) => {
@@ -668,6 +693,39 @@ fn swizzled(rgba: &mut Vec<u8>, drawn: &mut (u32, u32, f32), frame: &mdshared_md
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr68_5_markdown_wheel_keeps_both_axes() {
+        let mut preview = pdf_preview(1);
+        preview.shown = Some(Shown::Markdown("Demo".into(), false));
+        preview.md = Some(Md::new("Demo"));
+        let md = preview.md.as_mut().unwrap();
+        md.width = 1600.0;
+        md.col.w = 650.0;
+        preview.scroll_limit = 2000.0;
+        for _ in 0..3 { preview.scroll_wheel(-1.0, -240.0, false); }
+        assert_eq!(preview.scroll, 720.0);
+        assert_eq!(preview.md.as_ref().unwrap().left, 3.0);
+        preview.scroll_wheel(0.0, -240.0, true);
+        assert_eq!(preview.scroll, 720.0);
+        assert_eq!(preview.md.as_ref().unwrap().left, 243.0);
+    }
+
+    #[test]
+    fn pr68_8_custom_scale_is_visible_at_600_pixels() {
+        let mut preview = pdf_preview(1);
+        preview.shown = Some(Shown::Image(Arc::new(image::RgbaImage::new(1280, 800))));
+        preview.image_view.zoom = Some(0.37);
+        let mut bmp = mdshared_text::Bitmap::new(600, 550);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
+        let frame = crate::ui::layout::frame(600.0, 550.0, &Metrics::DEFAULT, &side, &list, None);
+        preview.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0),
+            &mut Page::new(false), 0.0, &mdshared_ui::theme::LIGHT);
+        assert_eq!(preview.scale_label(preview.slot, 1.0).as_deref(), Some("37%"));
+        assert!(preview.hits.iter().any(|(id, _)| *id == Control::More));
+        assert!(!preview.hits.iter().any(|(id, _)| matches!(id, Control::Details | Control::Rotate)));
+    }
 
     #[test]
     fn cal_10_image_opens_in_fit_mode_not_at_actual_size() {
@@ -1520,9 +1578,7 @@ impl Shell {
                     preview.image_zoom(cx.scale(), 1.25_f32.powf((dy / 120.0).clamp(-8.0, 8.0)), self.pointer);
                     cx.set_cursor(if preview.image_view.drag.is_some() { Cursor::Grabbing }
                         else if preview.can_grab(self.pointer, cx.scale()) { Cursor::Grab } else { Cursor::Default });
-                } else if let Some(md) = preview.md.as_mut().filter(|md| md.width > md.col.w && (*dx != 0.0 || cx.mods().shift)) {
-                    md.scroll_horizontal(if cx.mods().shift && *dx == 0.0 { -*dy } else { -*dx });
-                } else { preview.wheel(-dy); }
+                } else { preview.scroll_wheel(*dx, *dy, cx.mods().shift); }
                 None
             }
             Event::Key(k) if !k.repeat => match k.name {
@@ -1581,6 +1637,16 @@ impl Shell {
                 self.files_download(cx, &login, &key);
             }
             Control::Details => preview.details = !preview.details,
+            Control::More => {
+                let Some((_, anchor)) = preview.hits.iter().find(|(id, _)| *id == Control::More) else { return };
+                let items = vec![
+                    Item::new(Pick::FilePreview(preview.seq, PreviewAction::Details), "Details").checked(preview.details),
+                    Item::new(Pick::FilePreview(preview.seq, PreviewAction::Rotate), "Rotate"),
+                ];
+                let mut menu = Menu::new(items, anchor.x, anchor.bottom(), false).around(*anchor).min_width(160.0);
+                menu.set_high_contrast(cx.high_contrast());
+                self.menu = Some(menu.into());
+            }
             Control::ZoomIn => preview.image_zoom(cx.scale(), 1.25, self.pointer),
             Control::ZoomOut => preview.image_zoom(cx.scale(), 1.0 / 1.25, self.pointer),
             Control::Fit => preview.image_view = ImageView::default(),
@@ -1591,5 +1657,14 @@ impl Shell {
                 preview.image_view.pan = (0.0, 0.0);
             },
         }
+    }
+
+    pub(in crate::ui::window) fn files_preview_menu_chose(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, action: PreviewAction) {
+        if self.files.preview.as_ref().is_none_or(|preview| preview.seq != seq) { return; }
+        self.files_preview_control(cx, match action {
+            PreviewAction::Details => Control::Details,
+            PreviewAction::Rotate => Control::Rotate,
+        });
+        cx.request_redraw_all();
     }
 }

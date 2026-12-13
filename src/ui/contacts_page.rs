@@ -1865,9 +1865,11 @@ impl Page {
                 let reason_h = p.paragraph_height(Face::Ui, small, body_w, &reasons);
                 let rr = Rect::new(x, y, w, (56.0 + reason_h).max(76.0));
                 p.frame(rr, tk::RADIUS_CARD, cols.card_fill(), pal.line);
+                let include = Hit::DupInclude(g, i);
+                kit::fill(p, control_key(include), rr.inset(1.0), tk::RADIUS_CARD, pal.hover, pal.press, self.ix(include));
+                self.hits.push((include, rr));
                 let check = Rect::new(x + 2.0, y + 1.0, 36.0, rr.h - 2.0);
                 mdshared_ui::table::draw_check(p, &pal, check, mdshared_ui::check::Tick::new(included));
-                self.hits.push((Hit::DupInclude(g, i), check));
                 let choose = conflict && included && contact_merge::has_name(card);
                 let choice = if self.dupe_names.contains(id) { "Name chosen" } else { "Keep this name" };
                 let name_w = if choose { button::width(p, choice, button::Kind::Secondary) } else { 0.0 };
@@ -2160,6 +2162,53 @@ mod saved_read_tests {
         assert!(page.wheel(page.detail_area.cx(), page.detail_area.cy(), 60.0));
         let Mode::Edit(ed) = &page.mode else { panic!("editor") };
         assert_eq!(ed.scroll, 60.0);
+    }
+
+    #[test]
+    fn pr68_4_categories_come_only_from_enabled_keywords() {
+        let org = json!({"id":"studio","kind":"org","name":{"full":"Studio"},"keywords":{"Client":true,"$favorite":true,"Hidden":false}});
+        let person = json!({"id":"a","name":{"full":"Ada"}});
+        contacts::install(vec![], vec![org.clone(), person.clone()]);
+        let menu = |card: &Value| Editor::new(Some(card)).category_menu().into_iter()
+            .map(|(name, _, checked)| (name, checked)).collect::<Vec<_>>();
+        assert_eq!(menu(&org), [("Client".to_owned(), true)]);
+        assert_eq!(menu(&person), [("Client".to_owned(), false)]);
+        assert!(contacts_x::chips(&org).contains(&"Organisation".into()));
+    }
+
+    #[test]
+    fn pr68_6_category_entry_reuses_existing_case() {
+        let card = json!({"id":"a","name":{"full":"Ada"}});
+        let other = json!({"id":"b","name":{"full":"Bob"},"keywords":{"Fieldwork":true,"Équipe":true}});
+        contacts::install(vec![], vec![card.clone(), other]);
+        let mut editor = Editor::new(Some(&card));
+        for spelling in ["Fieldwork", "fieldwork", "éQUIPE"] {
+            editor.inputs.last_mut().unwrap().f.field_mut().set_text(spelling);
+            assert!(editor.add_category());
+        }
+        let (form, _) = editor.collect().unwrap();
+        assert_eq!(form.category_changes, [("Fieldwork".into(), true), ("Équipe".into(), true)]);
+    }
+
+    #[test]
+    fn pr68_9_duplicate_card_body_toggles_but_name_choice_is_separate() {
+        let mut page = page();
+        let card = |id, name| json!({"id":id,"name":{"full":name},"emails":{"e":{"address":"same@example.test"}}});
+        contacts::install(vec![], vec![card("a","Ada"), card("b","Lena")]);
+        contacts::set_filter("dupes:");
+        page.refresh();
+        draw(&mut page);
+        let row = page.rect_of(Hit::DupInclude(0, 0)).unwrap();
+        let at = (row.x + 130.0, row.cy());
+        assert!(page.pointer_move(at.0, at.1));
+        assert_eq!(page.hover, Some(Hit::DupInclude(0, 0)));
+        let name = page.rect_of(Hit::DupName(0, 0)).unwrap();
+        page.press(name.cx(), name.cy());
+        page.release(name.cx(), name.cy());
+        assert_eq!(page.merge_selections(Some(0))[0].ids.len(), 2);
+        page.press(at.0, at.1);
+        page.release(at.0, at.1);
+        assert!(page.merge_selections(Some(0)).is_empty());
     }
 
     #[test]

@@ -75,14 +75,39 @@ pub fn match_evidence(cards: &[Value]) -> Vec<Vec<String>> {
 
 pub fn has_name(card: &Value) -> bool { has_value(&card["name"]) }
 
+fn normalized_name(value: &str) -> String {
+    value.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Compare the recorded names by component role. Discovery can ignore roles, suffixes
+/// and accents, but those differences matter when one card's name will be discarded.
+fn recorded_name(card: &Value) -> (Vec<(String, String)>, String) {
+    let name = &card["name"];
+    let mut components: Vec<_> = name["components"].as_array().into_iter().flatten().filter_map(|part| {
+        let kind = match part["kind"].as_str().unwrap_or("") {
+            "separator" => return None,
+            "title" | "prefix" => "title",
+            "given2" | "middle" | "additional" => "given2",
+            "generation" | "suffix" => "generation",
+            other => other,
+        };
+        let value = normalized_name(part["value"].as_str()?);
+        (!value.is_empty()).then(|| (kind.to_owned(), value))
+    }).collect();
+    components.sort_by(|a, b| a.0.cmp(&b.0));
+    (components, normalized_name(name["full"].as_str().unwrap_or("")))
+}
+
 pub fn conflicting_names(cards: impl IntoIterator<Item = impl std::borrow::Borrow<Value>>) -> bool {
-    let mut names = cards.into_iter().filter_map(|card| {
-        let card = card.borrow();
-        if !has_name(card) { return None; }
-        let name = name_key(card);
-        Some(if name.is_empty() { fold(&crate::contacts::display_name(card)) } else { name })
-    });
-    names.next().is_some_and(|first| names.any(|name| name != first))
+    let mut names = cards.into_iter().map(|card| recorded_name(card.borrow()))
+        .filter(|(components, full)| !components.is_empty() || !full.is_empty());
+    let Some((first_parts, first_full)) = names.next() else { return false };
+    let mut full = (!first_full.is_empty()).then_some(first_full);
+    for (parts, candidate) in names {
+        if parts != first_parts { return true; }
+        if !candidate.is_empty() && full.get_or_insert_with(|| candidate.clone()) != &candidate { return true; }
+    }
+    false
 }
 
 /// Groups (indexes into `cards`) of likely duplicates: the same name, email or phone.
@@ -168,6 +193,11 @@ fn free_key(m: &Map<String, Value>, k: &str) -> String {
     (1..).map(|n| format!("{k}m{n}")).find(|x| !m.contains_key(x)).unwrap()
 }
 
+pub fn survivor_index(cards: &[Value]) -> Option<usize> {
+    cards.iter().enumerate().max_by_key(|(i, card)| (updated_at(card), std::cmp::Reverse(*i)))
+        .map(|(i, _)| i)
+}
+
 pub struct MergePlan {
     pub keep: Value,
     pub others: Vec<Value>,
@@ -178,9 +208,11 @@ pub struct MergePlan {
 }
 
 /// How the cards become one; the first stays when none says when it changed.
+#[cfg(test)]
 pub fn plan(cards: &[Value]) -> Option<MergePlan> { plan_keeping(cards, None) }
 
 pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan> {
+    let survivor = survivor.or_else(|| survivor_index(cards).and_then(|i| cards[i]["id"].as_str()));
     let mut order: Vec<(usize, &Value)> = cards.iter().enumerate().collect();
     order.sort_by_key(|(index, card)| (card["id"].as_str() != survivor, std::cmp::Reverse(updated_at(card)), *index));
     let keep = order.first()?.1.clone();
@@ -276,6 +308,22 @@ pub fn group_moves(groups: &[Value], keep: &Value, others: &[Value]) -> Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr68_1_fuzzy_discovery_never_approves_a_generation_conflict() {
+        let card = |id: &str, suffix: &str| json!({
+            "id":id, "name":{"full":"Jordan Reed","components":[
+                {"kind":"given","value":"Jordan"},{"kind":"surname","value":"Reed"},{"kind":"generation","value":suffix}]},
+            "emails":{"e":{"address":format!("{id}@demo.example")}}
+        });
+        let cards = [card("senior", "Sr."), card("junior", "Jr.")];
+        assert_eq!(find_groups(&cards), vec![vec![0, 1]]);
+        assert!(conflicting_names(&cards));
+        assert!(crate::contacts_x::merge_plan(&cards, &[], None).is_err());
+        let (update, deleted) = crate::contacts_x::merge_plan(&cards, &[], Some("junior")).unwrap().unwrap();
+        assert_eq!(update["senior"]["name"]["components"][2]["value"], "Jr.");
+        assert_eq!(deleted, vec![json!("junior")]);
+    }
 
     #[test]
     fn finds_groups_by_name_email_phone() {

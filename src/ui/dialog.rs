@@ -56,6 +56,7 @@ pub struct Dialog {
     /// The room a dialog's own content takes under the title, in place of the body text (0: the
     /// body text sets the height). A dialog with content draws it through [`Dialog::frame`].
     pub content_h: f32,
+    body_scroll: Option<(f32, bool)>,
     /// Drawn over another dialog or sheet: the lighter scrim.
     pub nested: bool,
     /// Escape answers the cancel (false: the window handles Escape itself).
@@ -82,7 +83,7 @@ pub struct Look { pub hover: Option<usize>, pub pressed: Option<usize>, pub focu
 
 impl Dialog {
     pub fn new(title: impl Into<String>, body: impl Into<String>) -> Dialog {
-        Dialog { title: title.into(), body: body.into(), buttons: Vec::new(), width: 420.0, content_h: 0.0, nested: false, escapes: true }
+        Dialog { title: title.into(), body: body.into(), buttons: Vec::new(), width: 420.0, content_h: 0.0, body_scroll: None, nested: false, escapes: true }
     }
 
     /// Adds a button; buttons stand by role, whatever order they were declared in.
@@ -97,6 +98,11 @@ impl Dialog {
 
     /// Reserves `h` for the dialog's own content under the title (the body text is not drawn).
     pub fn content(mut self, h: f32) -> Dialog { self.content_h = h; self }
+
+    pub fn scrolling_body(mut self, offset: f32, scrollbar_active: bool) -> Dialog {
+        self.body_scroll = Some((offset, scrollbar_active));
+        self
+    }
 
     /// Over another dialog or sheet: the lighter scrim.
     pub fn nested(mut self) -> Dialog { self.nested = true; self }
@@ -144,13 +150,31 @@ impl Dialog {
     /// The card and the footer's top, for a window `win` and text size `font`.
     fn card(&self, p: &mut Painter, win: Rect, font: f32) -> (Rect, f32, f32) {
         let base = overlay::dialog_card(self.width, 0.0, win.w, win.h);
-        let width = base.w - 2.0 * overlay::DIALOG_PAD;
+        let width = self.body_width(base.w - 2.0 * overlay::DIALOG_PAD);
         let title_size = 17.0 * font / super::metrics::Metrics::DEFAULT.text;
         let title_extra = ((title_size - 17.0) * 1.25).max(0.0);
         let body_h = if self.content_h > 0.0 { self.content_h } else { p.paragraph_height_wrapped(Face::Ui, font, width, &self.body, Wrap::Anywhere).max(20.0) };
         let height = self.head(title_extra) + body_h + 20.0 + overlay::DIALOG_FOOTER;
         let c = overlay::dialog_card(self.width, height, win.w, win.h);
         (Rect::new(c.x + win.x, c.y + win.y, c.w, c.h), title_size, title_extra)
+    }
+
+    fn body_width(&self, available: f32) -> f32 {
+        available - if self.body_scroll.is_some() { kit::scroll::GUTTER } else { 0.0 }
+    }
+
+    pub fn body_extent(&self, p: &mut Painter, win: Rect, font: f32) -> kit::scroll::Extent {
+        let (card, _, extra) = self.card(p, win, font);
+        let top = card.y + self.head(extra);
+        let body = Rect::new(card.x + overlay::DIALOG_PAD, top, card.w - 2.0 * overlay::DIALOG_PAD,
+            (card.bottom() - overlay::DIALOG_FOOTER - 8.0 - top).max(0.0));
+        self.body_extent_in(p, body, font)
+    }
+
+    fn body_extent_in(&self, p: &mut Painter, body: Rect, font: f32) -> kit::scroll::Extent {
+        let height = p.paragraph_height_wrapped(Face::Ui, font, self.body_width(body.w), &self.body, Wrap::Anywhere);
+        let offset = self.body_scroll.map_or(0.0, |(offset, _)| offset).clamp(0.0, (height - body.h).max(0.0));
+        kit::scroll::Extent::vertical(body, height, offset)
     }
 
     /// The buttons' rectangles, by index, given the footer's rectangle.
@@ -207,7 +231,14 @@ impl Dialog {
         if f.buttons.is_empty() && f.card.w == 0.0 { return Vec::new(); }
         if self.content_h <= 0.0 {
             let clip = p.clip(f.content);
-            p.paragraph_wrapped(Face::Ui, font, f.content.x, f.content.y, f.content.w, &self.body, pal.text, Wrap::Anywhere);
+            let scroll = self.body_scroll.map(|(_, active)| (self.body_extent_in(p, f.content, font), active));
+            let offset = scroll.map_or(0.0, |(extent, _)| extent.offset as f32);
+            p.paragraph_wrapped(Face::Ui, font, f.content.x, f.content.y - offset, self.body_width(f.content.w), &self.body, pal.text, Wrap::Anywhere);
+            if let Some((extent, active)) = scroll {
+                if let Some((track, thumb)) = extent.bar() {
+                    mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, active);
+                }
+            }
             p.restore(clip);
         }
         self.finish(p, pal, &f);

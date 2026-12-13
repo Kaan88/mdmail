@@ -15,7 +15,7 @@ enum Net { Confirm, Undo, Dirty }
 struct Row { command: &'static str, net: Net, file: &'static str, anchor: &'static str, must: &'static str }
 
 const TABLE: &[Row] = &[
-    Row { command: "Contacts: merge duplicates (one set or all)", net: Net::Confirm, file: "contacts_view.rs", anchor: "fn contacts_merge_ask", must: "Ask::MergeContacts" },
+    Row { command: "Contacts: merge duplicates (one set or all)", net: Net::Confirm, file: "contacts_view.rs", anchor: "fn contacts_show_merge", must: "Ask::MergeContacts" },
     Row { command: "Contacts: delete a contact", net: Net::Confirm, file: "contacts_view.rs", anchor: "Act::Delete(id) =>", must: "Ask::Contact" },
     Row { command: "Calendar: drag an event to a new time", net: Net::Undo, file: "calendar_view.rs", anchor: "fn cal_write(", must: "UndoOp::CalendarMove" },
     Row { command: "Tasks: tick off a repeating task", net: Net::Undo, file: "calendar_view.rs", anchor: "fn task_tick_undo(", must: "UndoOp::TaskReopen" },
@@ -85,12 +85,37 @@ fn a_drags_undo_belongs_to_its_account_and_says_undo() {
 #[test]
 fn the_merge_question_names_what_is_lost() {
     let sh = Shell::new(true);
-    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![crate::contact_merge::Selection::default(); 3] });
+    let cards = [json!({"id":"a"}), json!({"id":"b"})];
+    let review = super::contacts_view::MergeReview::new(crate::contact_merge::Selection {
+        ids: vec!["a".into(), "b".into()], name_from: None
+    }, &cards, 0).unwrap();
+    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![review.clone(); 3] });
     assert_eq!(title, "Merge 3 sets of duplicate contacts?");
     assert!(text.contains("cannot be undone"));
     assert_eq!(yes, "Merge");
-    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![crate::contact_merge::Selection { ids: vec!["a".into(), "b".into()], name_from: None }] });
+    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![review] });
     assert_eq!(one, "Merge these 2 contacts?");
+}
+
+#[test]
+fn pr68_2_confirmation_names_the_survivor_and_each_deletion() {
+    let sh = Shell::new(true);
+    crate::contacts::install(
+        vec![json!({"id":"work","name":"Work"}), json!({"id":"personal","name":"Personal"})],
+        vec![
+            json!({"id":"original","name":{"full":"Ada Fernwood"},"emails":{"e":{"address":"ada@home.example"},"own":{"address":"ada@work.example"}},"addressBookIds":{"work":true}}),
+            json!({"id":"extra","name":{"full":"Ada Fernwood"},"emails":{"e":{"address":"ada@home.example"}},"addressBookIds":{"personal":true}}),
+            json!({"id":"old","name":{"full":"Ada Fernwood"},"emails":{"e":{"address":"ada@old.example"}},"addressBookIds":{"work":true}}),
+        ],
+    );
+    let selection = crate::contact_merge::Selection { ids: vec!["original".into(), "extra".into(), "old".into()], name_from: None };
+    let cards: Vec<_> = selection.ids.iter().map(|id| crate::contacts::card(id).unwrap()).collect();
+    let keep = crate::contacts_x::review_survivors(None, std::slice::from_ref(&cards)).unwrap()[0];
+    let review = super::contacts_view::MergeReview::new(selection, &cards, keep).unwrap();
+    let (_, body, _) = sh.ask_words(&Ask::MergeContacts { sets: vec![review] });
+    assert!(body.contains("Keep: Ada Fernwood · ada@work.example · Work"), "{body}");
+    assert!(body.contains("Delete: Ada Fernwood · ada@home.example · Personal"), "{body}");
+    assert!(body.contains("Delete: Ada Fernwood · ada@old.example · Work"), "{body}");
 }
 
 #[test]

@@ -1178,7 +1178,8 @@ impl Page {
         let main = Rect::new(r.x, r.y, r.w - if docked { DETAILS_W } else { 0.0 }, r.h);
         self.detail_overlay = (self.details && !docked).then(|| {
             let width = r.w.min(DETAILS_W);
-            Rect::new(r.right() - width, r.y + CAL_H, width, (r.h - CAL_H).max(0.0))
+            let top = CAL_H + if self.edit.is_some() { EDIT_H } else { 0.0 };
+            Rect::new(r.right() - width, r.y + top, width, (r.h - top).max(0.0))
         });
         self.draw_calhead(p, pal, main, m);
         let mut y = main.y + CAL_H;
@@ -1962,6 +1963,27 @@ mod tests {
     /// An empty folder offers Upload where it says so (the sidebar's button is folded away in a
     /// narrow window); the trash and a search say a line and offer nothing. Narrow, no column
     /// runs off the view's edge.
+    #[test]
+    fn pr68_3_narrow_details_leave_both_inline_editors_clickable() {
+        let _prefs = crate::settings::CacheScope::new();
+        load();
+        let mut page = Page::new(false);
+        page.refresh();
+        page.details = true;
+        let mut bmp = mdshared_text::Bitmap::new(800, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Rect::new(105.0, 40.0, 695.0, 560.0);
+        for rename in [Some("file".to_string()), None] {
+            page.start_edit(rename, false, "Example");
+            page.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT, Rect::default(), area, &Metrics::DEFAULT, true);
+            assert!(page.details && page.rect_of(Hit::CloseDetails).is_some());
+            for hit in [Hit::Field, Hit::EditOk, Hit::EditCancel] {
+                let rect = page.rect_of(hit).unwrap();
+                assert_eq!(page.hit(rect.right() - 1.0, rect.cy()), Some(hit));
+            }
+        }
+    }
+
     #[test]
     fn cal_12_narrow_details_leave_the_table_at_full_width() {
         let _prefs = crate::settings::CacheScope::new();

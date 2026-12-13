@@ -3199,6 +3199,7 @@ impl Shell {
             Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
             Pick::File(t) => return self.files_tool(cx, t),
+            Pick::FilePreview(seq, action) => return self.files_preview_menu_chose(cx, seq, action),
             Pick::FileMove { login, keys, to } => return self.files_picker_move(cx, &login, &keys, &to),
             Pick::RuleFolder { key, editor, folder } => {
                 if let Some(folder) = folder { self.settings_rule_folder(cx, &key, &editor, &folder); }
@@ -5825,6 +5826,7 @@ impl App for Shell {
         if self.scrollbars_timer(cx, name) { return; }
         if name == "centre-bar" { self.centre_bar_timer(cx, name); return; }
         if name == "files-preview-bar" { self.files_preview_bar_timer(cx, name); return; }
+        if name == "merge-confirm-bar" { self.merge_confirm_timer(cx, name); return; }
         if self.page_scroll(cx, kit::scroll::Input::Timer(name)) { self.after(cx); return; }
         if name == super::reader_pane::EDGE_TIMER {
             if self.reader.edge_tick() {

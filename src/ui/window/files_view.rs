@@ -50,6 +50,7 @@ use crate::ui::files_page::{self, Act, Page};
 
 #[path = "files_preview.rs"]
 mod preview;
+pub(super) use preview::PreviewAction;
 use preview::FilePreview;
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
