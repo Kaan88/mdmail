@@ -120,11 +120,20 @@ pub struct Sent {
     pub title: String,
     pub of: String,
     pub fields: [String; 4],
-    pub doc: crate::rte::model::Doc,
+    body: composer::UndoSendBody,
+    omitted_image_recovery: Option<crate::recovery::Entry>,
     pub from_index: usize,
     pub priority: i8,
     pub classification: Option<crate::classification::Label>,
     pub from_override: Option<(String, String)>,
+    missing: Option<String>,
+    missing_files: Vec<(String, usize)>,
+    read_receipt: bool,
+    request_dsn: bool,
+    recovered_html: bool,
+    recovered_keywords: Vec<String>,
+    file_in: Option<(String, String)>,
+    disable_warnings: Vec<&'static str>,
     /// `compose`'s state (threading, attachments, identities) as it was sent.
     pub state: compose::Snapshot,
     /// Its writing habits, counted when the send can no longer be undone.
@@ -261,11 +270,6 @@ struct PendingSend {
     key: u64,
 }
 
-enum ApprovedSend {
-    OmitFailedImages(jmap::Outgoing, u64),
-    WithoutRecovery(jmap::Outgoing, u64),
-}
-
 /// The composer's window state that outlives one composer.
 #[derive(Default)]
 pub struct CompState {
@@ -286,8 +290,7 @@ pub struct CompState {
     undo_retry: HashMap<u64, Sent>,
     send_check: Option<PendingSend>,
     repeat_send: Option<PendingSend>,
-    recovery_send: Option<(jmap::Outgoing, u64)>,
-    image_omission_send: Option<(u64, jmap::Outgoing, u64)>,
+    recovery_send: Option<composer::ReviewedSend>,
     /// Counts sends: each send's own token (`Composer::sending`).
     pub send_seq: u64,
     /// Why the sending identities could not be read (the From row says it).
@@ -1539,28 +1542,11 @@ impl Shell {
             }
             CPart::WarnDont => if let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) { w.dont = !w.dont; w.focus = CPart::WarnDont; },
             CPart::WarnBack => {
-                self.comp.image_omission_send = None;
-                if let Some(k) = self.composer.as_mut() { k.warn = None; k.note.clear(); compose::clear_acks(); }
+                if let Some(k) = self.composer.as_mut() { k.cancel_send_warning(); }
             }
             CPart::WarnSend => {
-                let w = self.composer.as_mut().and_then(|k| k.warn.take());
-                if let Some(w) = w {
-                    if w.dont && !w.kind.key().is_empty() { crate::settings::set_pref(w.kind.key(), serde_json::Value::Bool(false)); }
-                    // "Send without the attachments": answered for this composer
-                    if w.kind == composer::WarnKind::Missing {
-                        if let Some(k) = self.composer.as_mut() {
-                            k.missing = None;
-                            k.missing_files.clear();
-                        }
-                    }
-                    if w.kind == composer::WarnKind::InlineImages {
-                        let Some((key, outgoing, delay)) = self.comp.image_omission_send.take() else { return };
-                        let Some(k) = self.composer.as_mut() else { return };
-                        k.sync_body();
-                        if compose::content_key(&k.saved_form()) != key { return self.compose_send(cx, w.at); }
-                        return self.compose_send_inner(cx, w.at, Some(ApprovedSend::OmitFailedImages(outgoing, delay)));
-                    }
-                    return self.compose_send(cx, w.at);
+                if let Some(send) = self.composer.as_mut().and_then(Composer::approve_send_warning) {
+                    return self.submit_validated(cx, send, false);
                 }
             }
             CPart::Schedule => {
@@ -2172,32 +2158,13 @@ impl Shell {
 
     /// Send now (`at` None) or at `at` (Unix ms, schedule send).
     pub(super) fn compose_send(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>) {
-        self.comp.recovery_send = None;
-        self.compose_send_inner(cx, at, None);
-    }
-
-    pub(super) fn send_without_recovery(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, key: u64, at: Option<i64>) {
-        let Some((outgoing, delay)) = self.comp.recovery_send.take() else { return };
-        let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) else { return };
-        k.sync_body();
-        if compose::content_key(&k.saved_form()) == key {
-            self.compose_send_inner(cx, at, Some(ApprovedSend::WithoutRecovery(outgoing, delay)));
-        } else {
-            k.note = "The draft changed. Review it before sending.".into();
-            k.note_error = true;
-            cx.request_redraw_all();
-        }
-    }
-
-    pub(super) fn cancel_send_without_recovery(&mut self) { self.comp.recovery_send = None; }
-
-    fn compose_send_inner(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>, approved: Option<ApprovedSend>) {
         if self.composer.as_ref().is_some_and(|k| k.sending.is_some()) { return; }
-        // nothing sends past the send warnings dialog but its own Send anyway (which closes it first)
+        // Only approval from the current dialog can advance a pending attempt.
         if self.composer.as_ref().is_some_and(composer::modal_open) {
             if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
             return cx.request_redraw_all();
         }
+        self.comp.recovery_send = None;
         if self.compose_offline() { return cx.request_redraw_all(); }
         self.upload_template_images(cx);
         // the answered message's attachments are still being carried in from its own account
@@ -2208,18 +2175,6 @@ impl Shell {
         }
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
             self.status = "Wait for the attachments to finish uploading.".as_info();
-            return cx.request_redraw_all();
-        }
-        // some of them could not be carried in: asked each time (Back to editing the default)
-        if let Some(why) = self.composer.as_ref().and_then(|k| k.missing.clone()) {
-            if let Some(k) = self.composer.as_mut() {
-                k.warn = Some(composer::SendWarn::missing(&format!("Not copied: {why}"), at));
-                k.note = format!("Not attached: {why}");
-                k.note_error = true;
-            }
-            self.menu = None;
-            if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
-            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
             return cx.request_redraw_all();
         }
         // no identities yet: the server would pick the sender; ask for them again instead
@@ -2239,120 +2194,135 @@ impl Shell {
             }
             return cx.request_redraw_all();
         }
-        let recovery_account = self.rec_account();
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
         k.sugg = None;
-        let send_anyway = matches!(approved, Some(ApprovedSend::WithoutRecovery(..)));
-        let reviewed = approved.is_some();
-        let check = match approved {
-            Some(ApprovedSend::OmitFailedImages(outgoing, delay) | ApprovedSend::WithoutRecovery(outgoing, delay)) => SendCheck::Go(outgoing, delay),
-            None => k.check_send(&crate::settings::Settings::load(), at),
-        };
-        match check {
+        match k.check_send(&crate::settings::Settings::load(), at) {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
             SendCheck::Stop(why) => {
                 k.busy = None;
-                k.warn = composer::SendWarn::classify(&why, at);
-                let modal = k.warn.is_some();
                 k.note = why; k.note_error = true;
                 // a quit waiting on this send (queued behind a save) is not going to happen
                 if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
-                // the dialog is modal: the keyboard comes into it from wherever it was (Ctrl+Enter
-                // sends from the list too), and a menu open behind it closes
-                if modal {
-                    self.menu = None;
-                    if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
-                }
             }
-            SendCheck::Go(mut o, delay) => {
-                if !reviewed {
-                    if let Some(warn) = k.clipboard_image_warning(at) {
-                        k.show_inline_image_warning(warn);
-                        k.busy = None;
-                        self.comp.image_omission_send = Some((compose::content_key(&k.saved_form()), o, delay));
-                        self.menu = None;
-                        if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
-                        if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
-                        return cx.request_redraw_all();
-                    }
+            SendCheck::Go(outgoing, delay, checks) => {
+                if let Some(send) = k.review_send(outgoing, delay, checks) {
+                    return self.submit_validated(cx, send, false);
                 }
-                if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
-                o.operation_scope = Some(k.recovery.clone());
-                let send_body = k.send_body_without_failed_images();
-                let original = send_body.as_ref().map(|_| compose::outgoing(&k.saved_form()));
-                let mut entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, original.as_ref().unwrap_or(&o));
-                if send_body.is_some() { k.keep_local_images(&mut entry); }
-                let write = if self.demo_out.fail_send_recovery {
-                    Err(std::io::Error::other("Recovery write refused by the demo"))
-                } else if matches!(self.session, Session::Live { .. }) { crate::recovery::put(entry) }
-                else { Ok(()) };
-                k.recovery_failed = write.is_err();
-                if write.is_err() && !send_anyway {
-                    k.busy = None;
-                    let gen = k.gen;
-                    let key = compose::content_key(&k.saved_form());
-                    self.comp.recovery_send = Some((o, delay));
-                    self.ask_open(super::folder_menu::Ask::SendWithoutRecovery { gen, key, at });
-                    if self.comp.quitting { self.quit_refused(cx, crate::recovery::WRITE_FAILED); }
-                    return cx.request_redraw_all();
-                }
-                k.busy = Some("Sending\u{2026}");
-                k.note.clear();
-                k.ghost = None;
-                let smart = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref(crate::smart_compose::PREF, true);
-                let spelling = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref("spellCheck", true);
-                let doc = send_body.unwrap_or_else(crate::rte::doc);
-                let written = (smart || spelling).then(|| {
-                    let text = crate::smart_compose::written_doc(&doc);
-                    if doc.blocks.iter().any(|block| block.signature) { return text; }
-                    let (_, address) = crate::recipients::split_mailbox(&o.from);
-                    let ids: Vec<_> = compose::from_list().iter().map(|entry| {
-                        let (name, email) = crate::recipients::split_mailbox(entry);
-                        (email, name)
-                    }).collect();
-                    let identity = o.identity_id.as_deref().filter(|_| o.from_override.is_none());
-                    crate::smart_compose::without_identity_signature(&text, identity, &address, &learning_signatures(&ids))
-                }).unwrap_or_default();
-                let style = smart.then(|| crate::smart_compose::observe(&written, &k.sender_name())).filter(|o| *o != Default::default());
-                let names = spelling.then(|| {
-                    let known = k.recipient_spellings(self.comp.rcpt.as_deref());
-                    crate::rte::spell::observe_names_with_known(&written, &known)
-                }).unwrap_or_default();
-                let snap = Sent {
-                    style_login: recovery_account.clone(),
-                    submission: String::new(),
-                    retry_key: 0,
-                    until: Instant::now(),
-                    title: k.title.clone(),
-                    of: k.of.clone(),
-                    fields: Fld::ALL.map(|f| k.text(f)),
-                    // the whole message: a folded quote is not in the text area
-                    doc,
-                    from_index: k.from_index,
-                    priority: k.priority,
-                    classification: k.classification,
-                    from_override: k.from_override.clone(),
-                    state: compose::snapshot(),
-                    style,
-                    names,
-                    after: AfterSend::plan(compose::answering(), k.file_in.as_ref().map(|(id, _)| id.clone()), archive_after_reply()),
-                };
-                let gen = crate::autosave::begin();
-                self.comp.send_seq += 1;
-                let seq = self.comp.send_seq;
-                k.sending = Some(seq);
-                let key = compose::content_key(&k.saved_form());
-                let pending = PendingSend { gen, seq, outgoing: o, delay, at, snap, review: None, resending: false, key };
-                match &self.session {
-                    Session::Live { client, .. } => self.run_live_send(cx, client.clone(), pending),
-                    Session::Demo { .. } if self.demo_out.unconfirmed_send =>
-                        self.offer_repeat_send(cx, pending, "demo-submission".into()),
-                    Session::Demo { .. } => self.run_demo_send(cx, pending),
-                    // guarded by `compose_offline`: nothing goes out
-                    Session::Restoring | Session::SignIn(_) => {}
-                }
+                k.busy = None;
+                self.menu = None;
+                if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
+                if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
             }
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn send_without_recovery(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, key: u64, _at: Option<i64>) {
+        let Some(send) = self.comp.recovery_send.take() else { return };
+        let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) else { return };
+        k.sync_body();
+        if k.send_review_key() == key {
+            self.submit_validated(cx, send, true);
+        } else {
+            k.note = "The draft changed. Review it before sending.".into();
+            k.note_error = true;
+            cx.request_redraw_all();
+        }
+    }
+
+    pub(super) fn cancel_send_without_recovery(&mut self) { self.comp.recovery_send = None; }
+
+    fn submit_validated(&mut self, cx: &mut Cx<'_, Msg>, send: composer::ReviewedSend, send_anyway: bool) {
+        if self.compose_offline() { return cx.request_redraw_all(); }
+        let composer::ReviewedSend { outgoing: mut o, delay, disable_warnings } = send;
+        let at = o.send_at;
+        let recovery_account = self.rec_account();
+        let Some(k) = self.composer.as_mut() else { return };
+        if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
+        o.operation_scope = Some(k.recovery.clone());
+        let body = k.undo_send_body();
+        let original = body.has_failed_images().then(|| compose::outgoing(&k.saved_form()));
+        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, original.as_ref().unwrap_or(&o));
+        let write = if self.demo_out.fail_send_recovery {
+            Err(std::io::Error::other("Recovery write refused by the demo"))
+        } else if matches!(self.session, Session::Live { .. }) {
+            let mut recovery = entry.clone();
+            body.keep_local_images(&mut recovery);
+            crate::recovery::put(recovery)
+        } else { Ok(()) };
+        k.recovery_failed = write.is_err();
+        if write.is_err() && !send_anyway {
+            k.busy = None;
+            let gen = k.gen;
+            let key = k.send_review_key();
+            self.comp.recovery_send = Some(composer::ReviewedSend { outgoing: o, delay, disable_warnings });
+            self.ask_open(super::folder_menu::Ask::SendWithoutRecovery { gen, key, at });
+            if self.comp.quitting { self.quit_refused(cx, crate::recovery::WRITE_FAILED); }
+            return cx.request_redraw_all();
+        }
+        k.busy = Some("Sending\u{2026}");
+        k.note.clear();
+        k.ghost = None;
+        let smart = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref(crate::smart_compose::PREF, true);
+        let spelling = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref("spellCheck", true);
+        let doc = &body.doc;
+        let written = (smart || spelling).then(|| {
+            let text = crate::smart_compose::written_doc(doc);
+            if doc.blocks.iter().any(|block| block.signature) { return text; }
+            let (_, address) = crate::recipients::split_mailbox(&o.from);
+            let ids: Vec<_> = compose::from_list().iter().map(|entry| {
+                let (name, email) = crate::recipients::split_mailbox(entry);
+                (email, name)
+            }).collect();
+            let identity = o.identity_id.as_deref().filter(|_| o.from_override.is_none());
+            crate::smart_compose::without_identity_signature(&text, identity, &address, &learning_signatures(&ids))
+        }).unwrap_or_default();
+        let style = smart.then(|| crate::smart_compose::observe(&written, &k.sender_name())).filter(|o| *o != Default::default());
+        let names = spelling.then(|| {
+            let known = k.recipient_spellings(self.comp.rcpt.as_deref());
+            crate::rte::spell::observe_names_with_known(&written, &known)
+        }).unwrap_or_default();
+        let snap = Sent {
+            style_login: recovery_account.clone(),
+            submission: String::new(),
+            retry_key: 0,
+            until: Instant::now(),
+            title: k.title.clone(),
+            of: k.of.clone(),
+            fields: Fld::ALL.map(|f| k.text(f)),
+            body,
+            omitted_image_recovery: original.is_some().then_some(entry),
+            from_index: k.from_index,
+            priority: k.priority,
+            classification: k.classification,
+            from_override: k.from_override.clone(),
+            missing: k.missing.clone(),
+            missing_files: k.missing_files.clone(),
+            read_receipt: k.read_receipt,
+            request_dsn: k.request_dsn,
+            recovered_html: k.recovered_html,
+            recovered_keywords: k.recovered_keywords.clone(),
+            file_in: k.file_in.clone(),
+            disable_warnings,
+            state: compose::snapshot(),
+            style,
+            names,
+            after: AfterSend::plan(compose::answering(), k.file_in.as_ref().map(|(id, _)| id.clone()), archive_after_reply()),
+        };
+        let gen = crate::autosave::begin();
+        self.comp.send_seq += 1;
+        let seq = self.comp.send_seq;
+        k.sending = Some(seq);
+        let key = compose::content_key(&k.saved_form());
+        let pending = PendingSend { gen, seq, outgoing: o, delay, at, snap, review: None, resending: false, key };
+        match &self.session {
+            Session::Live { client, .. } => self.run_live_send(cx, client.clone(), pending),
+            Session::Demo { .. } if self.demo_out.unconfirmed_send =>
+                self.offer_repeat_send(cx, pending, "demo-submission".into()),
+            Session::Demo { .. } => self.run_demo_send(cx, pending),
+            // guarded by `compose_offline`: nothing goes out
+            Session::Restoring | Session::SignIn(_) => {}
         }
         cx.request_redraw_all();
     }
@@ -2362,7 +2332,11 @@ impl Shell {
         let line = format!("from={} to={} cc={} bcc={} subject={} hold={} at={}", o.from, o.to, o.cc, o.bcc, o.subject, o.hold_seconds, o.send_at.unwrap_or(0));
         self.demo_out.sent.push(line);
         self.demo_out.sent_content.push(serde_json::json!({
-            "text": o.text, "html": o.html, "inline": o.inline.iter().map(|(cid, part)| serde_json::json!({
+            "text": o.text, "html": o.html,
+            "attachments": o.attachments.iter().map(|part| serde_json::json!({
+                "blobId": part.blob_id, "name": part.name, "size": part.size,
+            })).collect::<Vec<_>>(),
+            "inline": o.inline.iter().map(|(cid, part)| serde_json::json!({
                 "cid": cid, "blobId": part.blob_id, "name": part.name, "size": part.size,
             })).collect::<Vec<_>>(),
         }));
@@ -2474,6 +2448,7 @@ impl Shell {
         if ours || !late { crate::autosave::finish(gen, None); }
         match r {
             Ok(sub) => {
+                for pref in std::mem::take(&mut snap.disable_warnings) { settings::set_pref(pref, false.into()); }
                 if ours { self.composer_gone(cx, true); }
                 if late {
                     // the composer was given back: it stays, and says the message went
@@ -2613,7 +2588,6 @@ impl Shell {
         self.comp.send_check = None;
         self.comp.repeat_send = None;
         self.comp.recovery_send = None;
-        self.comp.image_omission_send = None;
     }
 
     /// The send was taken back: the server put the message back in Drafts as `draft` (its id).
@@ -2624,29 +2598,53 @@ impl Shell {
                 if !keep_undo { self.status = "Sending undone.".into(); }
                 // the reply leaves the open conversation again
                 self.conv_after_send(cx);
-                let mut o = compose::Opening::default();
-                [o.to, o.cc, o.bcc, o.subject] = u.fields.clone();
+                let recovery = u.omitted_image_recovery.map(|mut entry| {
+                    entry.id = crate::recovery::new_id();
+                    entry.draft_id = draft.as_ref().map(|d| d.id.clone());
+                    entry.draft_account = draft.as_ref().map(|d| d.account.clone());
+                    u.body.keep_local_images(&mut entry);
+                    let failed = crate::recovery::put(entry.clone()).is_err();
+                    (entry, failed)
+                });
                 if self.composer.is_some() {
-                    // opened meanwhile (the hop came late): the message stays in Drafts
-                    if !keep_undo { self.status = "Sending undone. The message is in Drafts.".into(); }
+                    // Another editor opened while the server was canceling the submission.
+                    if let Some((entry, failed)) = recovery {
+                        self.dock.recovered.push(entry);
+                        if !keep_undo {
+                            self.status = if failed { crate::recovery::WRITE_FAILED.as_error() }
+                                else { "Sending undone. Restore the full draft from the draft bar.".into() };
+                        }
+                    } else if !keep_undo { self.status = "Sending undone. The message is in Drafts.".into(); }
                     return cx.request_redraw_all();
                 }
-                // the composer again with what it was sent with: threading, attachments,
-                // identities and From; the draft is the one the server restored
+                let [to, cc, bcc, subject] = u.fields;
+                let o = compose::Opening { to, cc, bcc, subject, ..Default::default() };
+                // Reopen the editor with the original draft and the server's restored draft ID.
                 compose::restore(u.state);
                 let _ = compose::take_draft_id();
                 if let Some(location) = &draft { compose::set_draft_location(location, crate::autosave::gen()); }
-                crate::rte::set_doc(u.doc);
+                crate::rte::set_doc(u.body.doc.clone());
                 self.open_composer(cx, &u.title, &u.of, o, false);
                 if let Some(k) = self.composer.as_mut() {
+                    k.restore_undo_send_body_state(&u.body);
                     k.from_index = u.from_index;
                     k.priority = u.priority;
                     k.classification = u.classification;
                     k.from_override = u.from_override;
+                    k.missing = u.missing;
+                    k.missing_files = u.missing_files;
+                    k.read_receipt = u.read_receipt;
+                    k.request_dsn = u.request_dsn;
+                    k.recovered_html = u.recovered_html;
+                    k.recovered_keywords = u.recovered_keywords;
+                    k.file_in = u.file_in;
                     k.from_chosen = true;
                     k.from_addr = compose::from_address(u.from_index as i32);
                     k.from_id = compose::identity_id_at(u.from_index);
-                    if draft.is_some() {
+                    if let Some((entry, failed)) = recovery {
+                        k.recovery = entry.id;
+                        k.recovery_failed = failed;
+                    } else if draft.is_some() {
                         let f = k.saved_form();
                         crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
                     }

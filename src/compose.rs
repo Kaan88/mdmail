@@ -728,7 +728,6 @@ pub fn reset() {
         *s = State::default();
         (s.identities, s.identity_ids, s.identity_names, s.signatures) = keep;
     });
-    clear_acks();
     rte::set_doc(Doc::default());
 }
 
@@ -1621,95 +1620,55 @@ fn is_fill_in(inner: &str, ascii_bracket: bool) -> bool {
     caps || title || prompt
 }
 
-/// What the user asked for when the warning was raised: send now, or schedule at that time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Intent { Send, Schedule(i64) }
-
-/// How to confirm a held warning for this action. The plain Send button sends immediately, so a warning
-/// raised for a scheduled send must point at the Schedule send control instead.
-fn retry_advice(intent: Intent) -> &'static str {
-    match intent {
-        Intent::Send => "Press Send again to send anyway.",
-        Intent::Schedule(_) => "Choose Schedule send again for the same time to schedule anyway.",
-    }
-}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SendWarning { Confirm, Subject, Placeholder(Vec<String>), Attachment }
 
 /// Composer checks Bulwark runs before sending (attachment reminder, empty subject, placeholders).
-fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Intent) -> Option<String> {
+fn pre_send_warnings(o: &Outgoing, prefs: &crate::settings::Settings, at: Option<i64>) -> Vec<SendWarning> {
+    let mut warnings = Vec::new();
+    // Picking a time is the confirmation for scheduled send.
+    if at.is_none() && prefs.bool("sendConfirmation", false) {
+        warnings.push(SendWarning::Confirm);
+    }
     if prefs.bool("emptySubjectWarningEnabled", true) && o.subject.trim().is_empty() {
-        return Some(format!("The subject is empty. {}", retry_advice(intent)));
+        warnings.push(SendWarning::Subject);
     }
     if prefs.bool("placeholderWarningEnabled", true) {
         // only what the user wrote: not the quoted original
         let body: String = o.text.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join("\n");
         let found = find_placeholders(&o.subject, &body);
         if !found.is_empty() {
-            return Some(format!("Still to fill in: {}. {}", found.join(", "), retry_advice(intent)));
+            warnings.push(SendWarning::Placeholder(found));
         }
     }
     if prefs.bool("attachmentReminderEnabled", true) && o.attachments.is_empty() {
         let body: String = o.text.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join(" ").to_lowercase();
         if ["attached", "attachment", "enclosed", "anbei", "ekte", "ek'te", "pièce jointe", "adjunto"].iter().any(|k| body.contains(k)) {
-            return Some(format!("You mention an attachment but none is attached. {}", retry_advice(intent)));
+            warnings.push(SendWarning::Attachment);
         }
     }
-    None
-}
-
-thread_local! {
-    /// The last pre-send warning, the draft (fingerprint) and the action it was raised for. Pressing Send
-    /// again for the same draft AND the same action acknowledges the warning; any change to either makes the
-    /// check run again, so a hold from a scheduling attempt never authorises a plain Send (or another time).
-    static HELD: std::cell::Cell<Option<(u64, Intent)>> = const { std::cell::Cell::new(None) };
-    /// The draft (fingerprint) "Send this message now?" was asked for: the next Send of it goes on,
-    /// whatever the status line says by then (an autosave rewrites it).
-    static CONFIRM_ASKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// Forget every confirmed send warning (a new or reset composer, and "Back to editing" in the
-/// send warnings dialog: the next Send asks again).
-pub fn clear_acks() {
-    HELD.with(|h| h.set(None));
-    CONFIRM_ASKED.with(|c| c.set(None));
-}
-
-fn draft_fingerprint(o: &Outgoing) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&o.to, &o.cc, &o.bcc, &o.subject, &o.text).hash(&mut h);
-    for a in &o.attachments { a.name.hash(&mut h); }
-    h.finish()
-}
-
-/// The user has seen a warning for exactly this draft and this action.
-fn acknowledged(fp: u64, intent: Intent) -> bool {
-    HELD.with(|h| h.get()) == Some((fp, intent))
+    warnings
 }
 
 /// What a press of Send (or a scheduled time) leads to.
 #[derive(Clone)]
-pub enum SendCheck {
+pub(crate) enum SendCheck {
     /// A draft save is on its way: the send is queued behind it (it replaces that draft).
     Queued,
-    /// Not sent: the status line to show (a warning to confirm, or what is wrong).
+    /// Validation failed. Show this in the status line.
     Stop(String),
-    /// Send this message now (`send_at` set for a scheduled one), held for `delay` seconds of undo.
-    Go(Outgoing, u64),
+    /// Validated submission and all warnings that still need approval.
+    Go(Outgoing, u64, Vec<SendWarning>),
 }
 
-/// Bulwark's checks before a message goes out, staged: recipients, sendConfirmation, the
-/// composer's warnings. `at`: the scheduled time (Unix ms) or None to
-/// send now; `status`: the status line shown now (a second press after "Press Send again to send."
-/// confirms). What is typed in the recipient fields is committed to chips first (`f` changes:
-/// show its fields again).
+/// Validate recipients and gather all warnings for a send or schedule attempt.
 #[cfg(test)]
-pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, _status: &str) -> SendCheck {
+pub(crate) fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>) -> SendCheck {
     check_send_with_body(f, prefs, at, None)
 }
 
 /// `body` is a send-only projection when failed inline images need omission approval.
 pub(crate) fn check_send_with_body(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, body: Option<&Doc>) -> SendCheck {
-    let intent = at.map_or(Intent::Send, Intent::Schedule);
     if crate::autosave::in_flight() {
         // the draft is being saved: send once it is, so the send replaces that draft
         crate::autosave::queue(match at { Some(t) => crate::autosave::Queued::Schedule(t), None => crate::autosave::Queued::Send });
@@ -1733,27 +1692,14 @@ pub(crate) fn check_send_with_body(f: &mut Fields, prefs: &crate::settings::Sett
     if crate::jmap::parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).is_empty() {
         return SendCheck::Stop("Add at least one recipient.".into());
     }
-    let fp = draft_fingerprint(&o);
-    let warned = acknowledged(fp, intent);
-    // picking a time is the confirmation for a scheduled send
-    if at.is_none() && prefs.bool("sendConfirmation", false) && !warned && CONFIRM_ASKED.with(|c| c.get()) != Some(fp) {
-        CONFIRM_ASKED.with(|c| c.set(Some(fp)));
-        return SendCheck::Stop("Press Send again to send.".into());
-    }
     // the composer starts with the "by default" settings ticked (`Composer::new`), so a message unticked stays unticked
     if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
-    if !warned {
-        if let Some(warning) = pre_send_warning(&o, prefs, intent) {
-            HELD.with(|h| h.set(Some((fp, intent))));
-            return SendCheck::Stop(warning);
-        }
-    }
+    let warnings = pre_send_warnings(&o, prefs, at);
     let delay = prefs.prefs.get("sendDelaySeconds").and_then(|v| v.as_u64()).unwrap_or(5);
-    clear_acks();
     o.send_at = at;
     // undo send holds a message sent now; a scheduled one is held until its time instead
     if at.is_none() { o.hold_seconds = delay; }
-    SendCheck::Go(o, delay)
+    SendCheck::Go(o, delay, warnings)
 }
 
 /// The toast after a scheduled send was accepted.
@@ -2271,16 +2217,13 @@ line two"), "{t:?}");
     }
 
     #[test]
-    fn scheduled_warnings_name_the_schedule_control() {
-        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+    fn scheduled_warnings_keep_subject_review_but_skip_immediate_send_confirmation() {
+        let prefs = crate::settings::Settings::with_prefs([("sendConfirmation".into(), true.into())].into_iter().collect());
         let mut o = Outgoing::default();
         o.to = "a@b.c".into();
         o.text = "Hello".into();
-        let sending = pre_send_warning(&o, &prefs, Intent::Send).unwrap();
-        assert!(sending.contains("Press Send again to send"), "{sending}");
-        let scheduled = pre_send_warning(&o, &prefs, Intent::Schedule(1_000)).unwrap();
-        assert!(!scheduled.contains("Press Send"), "the Send button would send now: {scheduled}");
-        assert!(scheduled.contains("Schedule send again") && scheduled.contains("same time"), "{scheduled}");
+        assert_eq!(pre_send_warnings(&o, &prefs, None), [SendWarning::Confirm, SendWarning::Subject]);
+        assert_eq!(pre_send_warnings(&o, &prefs, Some(1_000)), [SendWarning::Subject]);
     }
 
     #[test]
@@ -2494,8 +2437,9 @@ mod gate_tests {
     fn send_commits_typed_recipients_and_holds_for_undo() {
         let mut f = Fields { subject: "Hi".into(), plain: true, from_index: -1, typed: ["bob@example.org".into(), String::new(), String::new()], ..Default::default() };
         let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
-        match check_send(&mut f, &prefs, None, "") {
-            SendCheck::Go(o, delay) => {
+        match check_send(&mut f, &prefs, None) {
+            SendCheck::Go(o, delay, warnings) => {
+                assert!(warnings.is_empty());
                 assert_eq!(o.hold_seconds, delay, "undo send holds it");
                 assert!(o.to.contains("bob@example.org"), "{}", o.to);
             }
@@ -2505,19 +2449,18 @@ mod gate_tests {
         assert!(f.typed[0].is_empty() && f.to.contains("bob@example.org"), "the typed address became a chip");
         // a scheduled send is held until its time, not for undo
         f.subject = "Hi again".into();
-        if let SendCheck::Go(o, _) = check_send(&mut f, &prefs, Some(4_000_000_000_000), "") { assert_eq!(o.hold_seconds, 0); assert!(o.send_at.is_some()); }
+        if let SendCheck::Go(o, _, _) = check_send(&mut f, &prefs, Some(4_000_000_000_000)) { assert_eq!(o.hold_seconds, 0); assert!(o.send_at.is_some()); }
     }
 
     #[test]
-    fn the_send_confirmation_survives_a_status_line_an_autosave_rewrote() {
+    fn each_new_send_attempt_requires_send_confirmation() {
         let mut f = Fields { subject: "Hi".into(), plain: true, from_index: -1, typed: ["bob@example.org".into(), String::new(), String::new()], ..Default::default() };
         let mut p = serde_json::Map::new();
         p.insert("sendConfirmation".into(), serde_json::json!(true));
         let prefs = crate::settings::Settings::with_prefs(p);
-        clear_acks();
-        assert!(matches!(check_send(&mut f, &prefs, None, ""), SendCheck::Stop(_)), "the first Send asks");
-        // the note says "Draft saved" by now: the second Send still goes on
-        assert!(matches!(check_send(&mut f, &prefs, None, "Draft saved 10:44"), SendCheck::Go(..)));
+        for _ in 0..2 {
+            assert!(matches!(check_send(&mut f, &prefs, None), SendCheck::Go(_, _, warnings) if warnings == [SendWarning::Confirm]));
+        }
     }
 
     #[test]
@@ -2526,23 +2469,6 @@ mod gate_tests {
         assert!(set_draft_id("d1", gen));
         assert!(!set_draft_id("d2", gen + 1));
         assert_eq!(take_draft_id().as_deref(), Some("d1"));
-    }
-    #[test]
-    fn editing_the_draft_after_a_hold_runs_every_check_again() {
-        HELD.with(|h| h.set(Some((1, Intent::Send))));
-        assert!(acknowledged(1, Intent::Send));
-        assert!(!acknowledged(2, Intent::Send));
-        clear_acks();
-    }
-
-    #[test]
-    fn changing_the_action_after_a_hold_runs_every_check_again() {
-        let scheduled = Intent::Schedule(1_000);
-        HELD.with(|h| h.set(Some((1, scheduled))));
-        assert!(!acknowledged(1, Intent::Send));
-        assert!(!acknowledged(1, Intent::Schedule(2_000)));
-        assert!(acknowledged(1, scheduled));
-        clear_acks();
     }
 
     #[test]
@@ -2560,18 +2486,6 @@ mod gate_tests {
         reset();
     }
 
-    #[test]
-    fn fingerprint_follows_every_part_of_the_draft() {
-        let base = Outgoing::default();
-        let f = |m: &dyn Fn(&mut Outgoing)| { let mut o = Outgoing::default(); m(&mut o); draft_fingerprint(&o) };
-        let b = draft_fingerprint(&base);
-        assert_ne!(b, f(&|o| o.to = "a@b.c".into()));
-        assert_ne!(b, f(&|o| o.cc = "a@b.c".into()));
-        assert_ne!(b, f(&|o| o.bcc = "a@b.c".into()));
-        assert_ne!(b, f(&|o| o.subject = "x".into()));
-        assert_ne!(b, f(&|o| o.text = "x".into()));
-        assert_eq!(b, f(&|_| {}));
-    }
 }
 
 /// The open composer is a new message (not a reply or forward).

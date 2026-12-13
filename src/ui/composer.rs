@@ -454,6 +454,7 @@ pub struct Composer {
     pub over_error: Option<String>,
     /// The send warnings dialog, while open.
     pub warn: Option<SendWarn>,
+    send_attempt: Option<SendAttempt>,
     image_review: ImageReviewPage,
     pub(super) dialog: Option<super::composer_dialog::Dialog>,
     pub(super) link_dialog: Option<LinkDialog>,
@@ -595,6 +596,7 @@ impl Composer {
             sub_address_edit: false,
             over_error: None,
             warn: None,
+            send_attempt: None,
             image_review: ImageReviewPage::default(),
             dialog: None,
             link_dialog: None,
@@ -1198,7 +1200,7 @@ impl Composer {
         })
     }
 
-    pub(super) fn show_inline_image_warning(&mut self, warn: SendWarn) {
+    fn show_send_warning(&mut self, warn: SendWarn) {
         self.image_review = ImageReviewPage::default();
         self.warn = Some(warn);
     }
@@ -1211,6 +1213,20 @@ impl Composer {
 
     pub(super) fn send_body_without_failed_images(&self) -> Option<crate::rte::model::Doc> {
         self.rich_body.as_ref()?.send_body_without_failed_images()
+    }
+
+    pub(super) fn undo_send_body(&self) -> UndoSendBody {
+        UndoSendBody {
+            doc: crate::rte::doc(),
+            failures: self.failed_images().map(|(cid, error)| (cid.into(), error.into())).collect(),
+            template_html: self.template_html,
+        }
+    }
+
+    fn failed_images(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.rich_body.iter().flat_map(|body| body.unresolved_images()).filter_map(|(img, error)| {
+            Some((img.cid.as_deref()?, error?))
+        })
     }
 
     pub(super) fn check_send(&mut self, prefs: &crate::settings::Settings, at: Option<i64>) -> compose::SendCheck {
@@ -1232,9 +1248,18 @@ impl Composer {
     }
 
     pub(super) fn restore_local_image_failures(&mut self, entry: &crate::recovery::Entry) {
+        self.restore_image_failures(entry.local_image_failures());
+    }
+
+    pub(super) fn restore_image_failures<'a>(&mut self, failures: impl IntoIterator<Item = (&'a str, &'a str)>) {
         if let Some(body) = &mut self.rich_body {
-            for (cid, error) in entry.local_image_failures() { body.note_image_failure(cid, error.to_string()); }
+            for (cid, error) in failures { body.note_image_failure(cid, error.to_string()); }
         }
+    }
+
+    pub(super) fn restore_undo_send_body_state(&mut self, body: &UndoSendBody) {
+        self.restore_image_failures(body.failures.iter().map(|(cid, error)| (cid.as_str(), error.as_str())));
+        self.template_html = body.template_html;
     }
 
     pub(super) fn body_composing(&self) -> bool {
@@ -2660,9 +2685,7 @@ impl WarnKind {
     }
 }
 
-/// The send warnings dialog (mockup compose-send-warnings): the warning `compose::check_send`
-/// stopped on, as a row, with "Back to editing" and "Send anyway". `compose` raises one warning at
-/// a time (its stages), so the dialog holds one row; the next stage's opens the dialog again.
+/// One warning in the send attempt. Each dialog approves only the warning it displays.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SendWarn {
     pub kind: WarnKind,
@@ -2680,6 +2703,36 @@ pub struct SendWarn {
     pub hover: Option<Part>,
     /// The dialog part the left button went down on (a click is a press and a release on it).
     pub pressed: Option<Part>,
+}
+
+struct SendAttempt {
+    key: u64,
+    send: ReviewedSend,
+    warnings: std::collections::VecDeque<SendWarn>,
+}
+
+pub(super) struct ReviewedSend {
+    pub outgoing: crate::jmap::Outgoing,
+    pub delay: u64,
+    pub disable_warnings: Vec<&'static str>,
+}
+
+pub(super) struct UndoSendBody {
+    pub doc: crate::rte::model::Doc,
+    failures: Vec<(String, String)>,
+    template_html: bool,
+}
+
+impl UndoSendBody {
+    pub(super) fn has_failed_images(&self) -> bool { !self.failures.is_empty() }
+
+    pub(super) fn keep_local_images(&self, entry: &mut crate::recovery::Entry) {
+        entry.keep_local_images(self.doc.blocks.iter().filter_map(|block| {
+            let crate::rte::model::Kind::Image(image) = &block.kind else { return None };
+            let (_, error) = self.failures.iter().find(|(cid, _)| image.cid.as_ref() == Some(cid))?;
+            Some((image, Some(error.as_str())))
+        }));
+    }
 }
 
 /// What the window does with an event while the send warnings dialog is up (`Composer::warn_event`).
@@ -2713,6 +2766,60 @@ impl ImageReviewPage {
 }
 
 impl Composer {
+    pub(super) fn send_review_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let fields = self.saved_form();
+        (compose::cheap_key(&fields), compose::content_key(&fields), &self.missing, &self.missing_files)
+            .hash(&mut hash);
+        for failure in self.failed_images() { failure.hash(&mut hash); }
+        hash.finish()
+    }
+
+    pub(super) fn review_send(&mut self, outgoing: crate::jmap::Outgoing, delay: u64, checks: Vec<compose::SendWarning>) -> Option<ReviewedSend> {
+        let at = outgoing.send_at;
+        let mut warnings = std::collections::VecDeque::new();
+        if let Some(why) = &outgoing.missing_attachments {
+            warnings.push_back(SendWarn::missing(&format!("Not copied: {why}"), at));
+        }
+        warnings.extend(checks.into_iter().map(|check| SendWarn::from_check(check, at)));
+        warnings.extend(self.clipboard_image_warning(at));
+        let send = ReviewedSend { outgoing, delay, disable_warnings: Vec::new() };
+        self.send_attempt = Some(SendAttempt { key: self.send_review_key(), send, warnings });
+        self.next_send_warning()
+    }
+
+    pub(super) fn approve_send_warning(&mut self) -> Option<ReviewedSend> {
+        let warning = self.warn.take()?;
+        self.sync_body();
+        let key = self.send_review_key();
+        let Some(attempt) = self.send_attempt.as_mut().filter(|attempt| attempt.key == key) else {
+            self.cancel_send_warning();
+            self.note = "The draft changed. Review it before sending.".into();
+            self.note_error = true;
+            return None;
+        };
+        if warning.dont && !warning.kind.key().is_empty() {
+            attempt.send.disable_warnings.push(warning.kind.key());
+        }
+        self.next_send_warning()
+    }
+
+    pub(super) fn cancel_send_warning(&mut self) {
+        self.warn = None;
+        self.send_attempt = None;
+        self.note.clear();
+    }
+
+    fn next_send_warning(&mut self) -> Option<ReviewedSend> {
+        if let Some(warning) = self.send_attempt.as_mut()?.warnings.pop_front() {
+            self.show_send_warning(warning);
+            return None;
+        }
+        let attempt = self.send_attempt.take()?;
+        Some(attempt.send)
+    }
+
     /// Every event while the send warnings dialog is up: it is modal, wherever the keyboard was
     /// (the list, the rail, the title row) and wherever the pointer is. Every key is the
     /// dialog's: Tab and the arrows move in it, Enter and Space press its focused button (Back to
@@ -2784,24 +2891,22 @@ impl Composer {
 }
 
 impl SendWarn {
-    /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
-    pub fn classify(text: &str, at: Option<i64>) -> Option<SendWarn> {
-        const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
-        let adv = ADVICE.iter().find(|a| text.ends_with(*a))?;
-        let body = text[..text.len() - adv.len()].trim().to_string();
-        let (kind, title, msg) = if *adv == ADVICE[2] && body.is_empty() {
-            (WarnKind::Confirm, "Send this message now?".to_string(), String::new())
-        } else if body.starts_with("The subject is empty") {
-            (WarnKind::Subject, "The subject is empty.".into(), String::new())
-        } else if body.starts_with("Still to fill in") {
-            (WarnKind::Placeholder, body.clone(), String::new())
-        } else if body.starts_with("You mention an attachment") {
-            (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into(), String::new())
+    fn image_omission_action(&self) -> (&'static str, Option<String>) {
+        let Some(at) = self.at.and_then(chrono::DateTime::from_timestamp_millis) else { return ("Send anyway", None); };
+        let local = at.with_timezone(&chrono::Local);
+        let when = crate::schedule::label(local, crate::settings::h12(), chrono::Local::now());
+        let zone = iana_time_zone::get_timezone().unwrap_or_else(|_| format!("UTC{}", local.offset()));
+        ("Schedule without these images", Some(format!("Delivery at {when} · {zone}")))
+    }
 
-        } else {
-            return None;
+    fn from_check(check: compose::SendWarning, at: Option<i64>) -> SendWarn {
+        let (kind, title) = match check {
+            compose::SendWarning::Confirm => (WarnKind::Confirm, "Send this message now?".into()),
+            compose::SendWarning::Subject => (WarnKind::Subject, "The subject is empty.".into()),
+            compose::SendWarning::Placeholder(found) => (WarnKind::Placeholder, format!("Still to fill in: {}.", found.join(", "))),
+            compose::SendWarning::Attachment => (WarnKind::Attachment, "Mentions an attachment, but no file is attached.".into()),
         };
-        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None })
+        SendWarn { kind, title, msg: String::new(), at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None }
     }
 
     /// The dialog's title.
@@ -2809,6 +2914,7 @@ impl SendWarn {
         match self.kind {
             WarnKind::Confirm => "Send this message?",
             WarnKind::Missing => "Send without the attachments?",
+            WarnKind::InlineImages if self.at.is_some() => "Schedule without the failed images?",
             WarnKind::InlineImages => "Send without the failed images?",
             _ => "Send this message anyway?",
         }
@@ -2846,14 +2952,17 @@ pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialo
 fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, w: &SendWarn, high_contrast: bool) {
     let Some(body) = c.rich_body.as_ref() else { return };
     const ROW: f32 = 66.0;
+    let (action, delivery) = w.image_omission_action();
+    let schedule_space = if delivery.is_some() { 22.0 } else { 0.0 };
     let count = body.failed_image_review().count();
     // Allow for the dialog margins, heading, paging controls and fixed footer.
-    let rows = ((window.h - 240.0) / ROW).floor().max(1.0) as usize;
+    let rows = ((window.h - 240.0 - schedule_space) / ROW).floor().max(1.0) as usize;
     let visible = rows.min(count);
     let paging = visible < count;
     let first = c.image_review.first.min(count - visible);
     c.image_review = ImageReviewPage { first, visible, count };
-    let dlg = warn_dialog(w.heading(), 36.0 + ROW * visible as f32 + if paging { 36.0 } else { 0.0 });
+    let height = 36.0 + schedule_space + ROW * visible as f32 + if paging { 36.0 } else { 0.0 };
+    let dlg = super::confirm::dialog_with(w.heading(), "", "Back to editing", action, super::confirm::Tone::Careful).width(WARN_W).content(height);
     let button_index = |part| match part { Part::WarnBack => Some(0), Part::WarnSend => Some(1), _ => None };
     let look = super::dialog::Look {
         disabled: 0, hover: w.hover.and_then(button_index), pressed: w.pressed.and_then(button_index),
@@ -2863,7 +2972,8 @@ fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &m
     let area = frame.content;
     let clip = p.clip(area);
     p.text(Face::Ui, tk::TEXT, area.x, area.y + 12.0, &w.title, pal.danger, area.w);
-    let mut y = area.y + 32.0;
+    if let Some(delivery) = delivery { p.text(Face::Ui, tk::TEXT, area.x, area.y + 28.0, &delivery, pal.text, area.w); }
+    let mut y = area.y + 32.0 + schedule_space;
     for (position, image, error) in body.failed_image_review().skip(first).take(visible) {
         let tile = Rect::new(area.x, y + 4.0, 64.0, 52.0);
         p.rbox(tile, tk::RADIUS_SM, pal.hover);
@@ -3936,6 +4046,146 @@ mod tests {
     }
 
     #[test]
+    fn pr69_r4_17_each_warning_requires_its_own_approval() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", ""));
+        c.set_body_text("Please see the attached floor plan.");
+        let failed = review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Attachment);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        let out = c.approve_send_warning().unwrap().outgoing;
+        assert!(c.approve_send_warning().is_none(), "a completed attempt can only submit once");
+        assert!(out.subject.is_empty() && out.to.contains("ada@example.com"));
+        assert!(out.attachments.is_empty() && out.inline.is_empty());
+        assert!(!out.html.unwrap_or_default().contains(&failed));
+    }
+
+    #[test]
+    fn pr69_r4_18_undo_send_restores_local_image_bytes_and_retry() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Correct the drawing"));
+        let failed = review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let kept = review_inline_image(&mut c, "Control.png", [0, 190, 190, 255], Ok("control-blob".into()));
+        c.sync_body();
+        let snapshot = c.undo_send_body();
+        let html = crate::rte::html::export(&snapshot.doc);
+        assert!(html.contains(&failed) && html.contains(&kept), "{html}");
+        crate::rte::set_doc(snapshot.doc.clone());
+        let mut reopened = Composer::new("New message", "", &opening("ada@example.com", "", "Correct the drawing"));
+        reopened.restore_undo_send_body_state(&snapshot);
+        let body = reopened.rich_body.as_ref().unwrap();
+        let (_, image, error) = body.failed_image_review().next().unwrap();
+        assert_eq!(image.cid.as_deref(), Some(failed.as_str()));
+        assert_eq!(error, "Upload refused");
+        assert_eq!(crate::rte::image_pixels(image).unwrap().get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert!(!reopened.upload_inline_image(&failed));
+        reopened.resolve_failed_clipboard_images(false);
+        assert!(reopened.upload_inline_image(&failed));
+    }
+
+    #[test]
+    fn pr69_r4_19_canceling_omission_keeps_the_missing_forwarded_file_warning() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("Forward", "", &opening("ada@example.com", "", "Meeting"));
+        c.missing = Some("minutes.pdf: the other account did not answer".into());
+        c.missing_files = vec![("minutes.pdf".into(), 42)];
+        review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Missing);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        c.cancel_send_warning();
+        c.set_text(Fld::Subject, "Updated meeting");
+        assert_eq!(c.saved_form().missing_files, [("minutes.pdf".into(), 42)]);
+        assert!(c.missing.as_deref().unwrap().contains("minutes.pdf"));
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Missing);
+        assert!(c.warn.as_ref().unwrap().msg.contains("minutes.pdf"));
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::InlineImages);
+        let out = c.approve_send_warning().unwrap().outgoing;
+        assert_eq!(out.subject, "Updated meeting");
+        assert!(out.attachments.is_empty() && out.inline.is_empty());
+        assert_eq!(c.saved_form().missing_files, [("minutes.pdf".into(), 42)]);
+    }
+
+    fn review_attempt(c: &mut Composer, prefs: &crate::settings::Settings, at: Option<i64>) -> Option<ReviewedSend> {
+        c.sync_body();
+        let compose::SendCheck::Go(out, delay, warnings) = c.check_send(prefs, at) else { panic!("draft failed validation") };
+        c.review_send(out, delay, warnings)
+    }
+
+    #[test]
+    fn editing_during_review_invalidates_prior_approvals() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", ""));
+        c.set_body_text("Please see the attached agenda.");
+        c.body_dirty = true;
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Attachment);
+        c.set_text(Fld::To, "sol@example.com");
+        assert!(c.approve_send_warning().is_none());
+        assert!(c.warn.is_none());
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+    }
+
+    #[test]
+    fn switching_from_a_canceled_schedule_to_send_computes_a_new_warning_set() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", ""));
+        c.set_body_text("Please see the enclosed agenda.");
+        c.body_dirty = true;
+        let prefs = crate::settings::Settings::with_prefs([("sendConfirmation".into(), true.into())].into_iter().collect());
+        assert!(review_attempt(&mut c, &prefs, Some(4_000_000_000_000)).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        c.warn.as_mut().unwrap().dont = true;
+        assert!(c.approve_send_warning().is_none());
+        c.cancel_send_warning();
+        assert!(review_attempt(&mut c, &prefs, None).is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Confirm);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Subject);
+        assert!(c.approve_send_warning().is_none());
+        assert_eq!(c.warn.as_ref().unwrap().kind, WarnKind::Attachment);
+        assert!(c.approve_send_warning().unwrap().disable_warnings.is_empty());
+    }
+
+    #[test]
+    fn send_review_key_changes_if_an_image_failure_changes() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Floor plan"));
+        let cid = review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        c.sync_body();
+        let key = c.send_review_key();
+        c.clipboard_image_result(&cid, &Err("Connection lost".into()));
+        assert_ne!(key, c.send_review_key());
+    }
+
+    #[test]
+    fn pr69_r4_21_scheduled_omission_names_the_action_and_delivery_time() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Floor plan"));
+        review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        let at = crate::schedule::parse_local("2027-01-12", "13:00").unwrap().timestamp_millis();
+        let warning = c.clipboard_image_warning(Some(at)).unwrap();
+        let (label, delivery) = warning.image_omission_action();
+        assert_eq!(label, "Schedule without these images");
+        let delivery = delivery.unwrap();
+        assert!(delivery.contains("13:00") || delivery.contains("1:00"), "{delivery}");
+        assert_eq!(c.clipboard_image_warning(None).unwrap().image_omission_action(), ("Send anyway", None));
+    }
+
+    #[test]
     fn pr69_r3_13_approving_omission_preserves_the_editable_draft() {
         let (_feature, _prefs) = rich_prefs();
         let mut c = Composer::new("New message", "", &opening("", "", ""));
@@ -3946,10 +4196,10 @@ mod tests {
         prefs.prefs.insert("emptySubjectWarningEnabled".into(), true.into());
         assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Stop(why) if why == "Add at least one recipient."));
         c.recip[0] = "ada@example.test".into();
-        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Stop(why) if why.starts_with("The subject is empty")));
-        compose::clear_acks();
+        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Go(_, _, warnings) if warnings.contains(&compose::SendWarning::Subject)));
         c.fields[Fld::Subject as usize].0.field_mut().set_text("Floor plan");
-        let compose::SendCheck::Go(out, _) = c.check_send(&prefs, None) else { panic!("draft failed validation") };
+        let compose::SendCheck::Go(out, _, warnings) = c.check_send(&prefs, None) else { panic!("draft failed validation") };
+        assert!(warnings.is_empty());
         assert!(c.clipboard_image_warning(None).is_some());
         let html = out.html.unwrap();
         assert!(!html.contains(&failed) && html.contains(&kept));
@@ -3983,7 +4233,7 @@ mod tests {
         for n in 0..5 {
             review_inline_image(&mut c, "Clipboard image.png", [n, 0, 0, 255], Err("Try again".into()));
         }
-        c.show_inline_image_warning(c.clipboard_image_warning(None).unwrap());
+        c.show_send_warning(c.clipboard_image_warning(None).unwrap());
         let mut bitmap = mdshared_text::Bitmap::new(520, 480);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
@@ -6877,14 +7127,12 @@ mod tests {
     }
 
     #[test]
-    fn send_warnings_are_told_from_errors() {
-        let w = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None).unwrap();
+    fn send_warning_kinds_have_their_own_preferences_and_safe_defaults() {
+        let w = SendWarn::from_check(compose::SendWarning::Subject, None);
         assert_eq!((w.kind, w.kind.key()), (WarnKind::Subject, "emptySubjectWarningEnabled"));
-        // a display name with a comma does not count twice: the parsed list decides
-        let w = SendWarn::classify("Press Send again to send.", None).unwrap();
+        let w = SendWarn::from_check(compose::SendWarning::Confirm, None);
         assert_eq!(w.kind, WarnKind::Confirm);
-        assert!(SendWarn::classify("Add at least one recipient.", None).is_none());
-        let mut w = SendWarn::classify("You mention an attachment but none is attached. Press Send again to send anyway.", None).unwrap();
+        let mut w = SendWarn::from_check(compose::SendWarning::Attachment, None);
         assert_eq!(w.focus, Part::WarnBack, "the default button is the safe one");
         w.step(true);
         assert_eq!(w.focus, Part::WarnSend);
@@ -6952,7 +7200,7 @@ mod tests {
     fn warned() -> Composer {
         crate::rte::set_doc(crate::rte::model::Doc::default());
         let mut c = Composer::new("New message", "", &opening("ivo@example.com", "", "Plans"));
-        c.warn = SendWarn::classify("The subject is empty. Press Send again to send anyway.", None);
+        c.warn = Some(SendWarn::from_check(compose::SendWarning::Subject, None));
         c.parts.push((Part::Close, Rect::new(900.0, 60.0, 32.0, 32.0)));
         c.parts.push((Part::Send, Rect::new(300.0, 700.0, 96.0, 32.0)));
         c.parts.push((Part::WarnDont, Rect::new(380.0, 400.0, 300.0, 32.0)));

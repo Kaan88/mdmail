@@ -12,6 +12,8 @@ partial, 55 deferred and 59 wont-do.
 1. **Rich composer (L).** Formatting, links, inline images and pasted images in the composer on the
    toolkit, and an editing path for rich external drafts with CID parts [N-004, G-058]. Planned;
    waits for the toolkit IME part.
+   Failed-image review pages advance on any wheel movement, even outside the list. Accumulate
+   wheel distance over the list while keeping page-sized keyboard and button steps [PR69-20].
 2. **AI panel accessibility (S).** The transcript supports selection and copy within a message,
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
