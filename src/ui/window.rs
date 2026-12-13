@@ -509,6 +509,26 @@ enum SearchScope {
 }
 
 impl SearchScope {
+    fn for_navigation(id: &str) -> Self {
+        if id == "__scheduled" { Self::Account } else { Self::Folder(id.to_owned()) }
+    }
+
+    fn live_route(&self) -> (crate::mail_scope::LocalView, Value) {
+        use crate::mail_scope::LocalView;
+        let mut route = json!({});
+        let view = match self {
+            Self::Account => LocalView::Account,
+            Self::Tag(id) => LocalView::Tag(id.clone()),
+            Self::Folder(id) if id == mail::STARRED => LocalView::Starred,
+            Self::Folder(id) => {
+                if let Some((login, account, folder)) = crate::shared_mail::folder_ref(id) {
+                    route = json!({"__sharedAccount": account, "__sharedLogin": login, "filter": {}});
+                    LocalView::Folder(folder.to_owned())
+                } else { LocalView::Folder(id.clone()) }
+            }
+        };
+        (view, route)
+    }
     #[cfg(test)]
     fn filter(&self, text: &str) -> Value {
         self.resolved_filter(&crate::gsearch::parse(text), Vec::new())
@@ -526,7 +546,6 @@ impl SearchScope {
                 let starred = if parsed.mailbox_role.is_some() { json!({"hasKeyword": "$flagged"}) } else { mail::starred_filter() };
                 crate::gsearch::and_all(vec![starred, mailbox_filter(parsed, conditions, None, mail::role_id)])
             }
-            Self::Folder(id) if id == "__scheduled" => mailbox_filter(parsed, conditions, None, mail::role_id),
             Self::Folder(id) => {
                 if let Some((login, account, folder)) = crate::shared_mail::folder_ref(id) {
                     let filter = mailbox_filter(parsed, conditions, Some(folder), |role| {
@@ -559,6 +578,45 @@ fn missing_mailbox_role_produces_zero_account_and_tag_writes() {
         assert_eq!(*written.lock().unwrap(), [("own-jmap".into(), "unread-inbox".into())]);
     }
     mail::install_mailboxes("fixture", "test-r3", vec![]);
+}
+
+#[test]
+fn scheduled_direct_and_retained_searches_exclude_spam_and_trash() {
+    for retained in [false, true] {
+        let mut shell = Shell::new(true);
+        shell.open = Some("__scheduled".into());
+        let scope = if retained { SearchScope::for_navigation("__scheduled") } else { shell.initial_search_scope() };
+        let (local, route) = scope.live_route();
+        let request = crate::mail_scope::Request { local: Some(local), query: crate::gsearch::parse("is:unread"), ..Default::default() };
+        let boxes = vec![json!({"id":"inbox","role":"inbox"}),json!({"id":"spam","role":"junk"}),json!({"id":"trash","role":"trash"})];
+        let m = |id, folder: &str| json!({"id":id,"mailboxIds":{folder:true},"keywords":{}});
+        let (source, writes) = crate::unified::scope_tests::fixture("scheduled-fixture", "fixture", boxes,
+            vec![m("inbox-hit","inbox"),m("spam-control","spam"),m("trash-control","trash")]);
+        let (page, _) = mail::fetch_view(&source.client, route, 50, &[], None, false, request).unwrap();
+        page.mail_scope.unwrap().prepare(&Default::default()).unwrap().write();
+        assert_eq!(*writes.lock().unwrap(), [("scheduled-fixture".into(), "inbox-hit".into())], "retained={retained}");
+        assert_eq!(page.emails.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["inbox-hit"]);
+    }
+}
+
+#[test]
+fn folder_navigation_retains_text_before_the_first_debounce() {
+    let _settings = crate::settings::CacheScope::new();
+    let mut shell = Shell::new(true);
+    shell.search.field_mut().set_text("subject:invoice");
+    assert!(shell.keep_search_on_navigation());
+    let retained = shell.retained_search(SearchScope::for_navigation("archive")).unwrap();
+    let (local, route) = retained.scope.live_route();
+    let req = crate::mail_scope::Request { local: Some(local), query: crate::gsearch::parse(&retained.text), ..Default::default() };
+    let message = |id, folder: &str, subject| json!({"id":id,"mailboxIds":{folder:true},"subject":subject,"keywords":{}});
+    let (source, writes) = crate::unified::scope_tests::fixture("navigation-fixture", "fixture",
+        vec![json!({"id":"inbox","role":"inbox"}),json!({"id":"archive","role":"archive"})],
+        vec![message("archive-hit","archive","invoice"),message("archive-control","archive","budget"),
+            message("inbox-control","inbox","invoice")]);
+    let (page, _) = mail::fetch_view(&source.client, route, 50, &[], None, false, req).unwrap();
+    page.mail_scope.unwrap().prepare(&Default::default()).unwrap().write();
+    assert_eq!(*writes.lock().unwrap(), [("navigation-fixture".into(), "archive-hit".into())]);
+    assert_eq!(page.emails.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["archive-hit"]);
 }
 
 #[test]
@@ -1858,15 +1916,15 @@ impl Shell {
         if changed { self.tab = Tab::All; }
         // Settings > Message list > Clear search when switching folders: off keeps the search and
         // runs it again in the folder opened (the same folder, or an emptied search, still clears)
-        let keep_search = changed && self.keep_search_on_navigation();
+        let retained = changed.then(|| self.retained_search(SearchScope::for_navigation(id))).flatten();
         // opened from its Favourites row: that row keeps the selection, the tree is not unfolded
         let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
         if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
         self.open_tag = None;
         if !from_favourite { self.reveal_selection(cx); }
-        if let Some(mut search) = self.searching.take_if(|_| keep_search) {
-            search.scope = SearchScope::Folder(id.to_string());
+        if let Some(search) = retained {
+            self.timers.cancel(Timer::Search);
             return self.load_search(cx, search);
         }
         if self.searching.take().is_some() || !self.search.text().is_empty() {
@@ -1878,7 +1936,7 @@ impl Shell {
     }
 
     fn open_tag(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let keep_search = self.open_tag.as_deref() != Some(id) && self.keep_search_on_navigation();
+        let retained = (self.open_tag.as_deref() != Some(id)).then(|| self.retained_search(SearchScope::Tag(id.to_owned()))).flatten();
         let key = Key::Tag(id.to_string());
         self.tree.outline.reveal(&key);
         self.tree.outline.select(&key);
@@ -1886,14 +1944,10 @@ impl Shell {
         self.open = None;
         self.open_tag = Some(id.to_string());
         self.tab = Tab::All;
-        if let Some(mut search) = self.searching.take() {
-            if keep_search {
-                search.scope = SearchScope::Tag(id.to_string());
-                return self.load_search(cx, search);
-            }
-        }
-        self.search.field_mut().set_text("");
         self.timers.cancel(Timer::Search);
+        if let Some(search) = retained { return self.load_search(cx, search); }
+        self.searching = None;
+        self.search.field_mut().set_text("");
         self.load_tag(cx, id);
     }
 
@@ -1906,8 +1960,16 @@ impl Shell {
     }
 
     fn keep_search_on_navigation(&self) -> bool {
-        self.searching.is_some() && !self.search.text().trim().is_empty()
+        !self.search.text().trim().is_empty()
             && !settings::Settings::load().bool("clearSearchOnFolderChange", false)
+    }
+
+    fn retained_search(&self, scope: SearchScope) -> Option<ActiveSearch> {
+        self.keep_search_on_navigation().then(|| {
+            let text = self.search.text().trim().to_owned();
+            let date_preset = self.search_preset_for(&text);
+            ActiveSearch { text, scope, date_preset }
+        })
     }
 
     fn demo_tag_list(&self, id: &str) -> Option<DemoList> {
@@ -1936,6 +1998,7 @@ impl Shell {
 
     fn load_view(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>, request: crate::mail_scope::Request) {
         self.ai_note_list_policy();
+        self.fm.mark_read_after_search = None;
         self.store_left_list();
         if matches!(self.fm.ask, Some(folder_menu::Ask::MarkRead { .. })) {
             self.fm.ask = None;
@@ -1964,6 +2027,9 @@ impl Shell {
         self.want_search_snippets();
         self.sched_list_read();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
+        if self.fm.mark_read_after_search.take() == Some(mail::list_generation()) && !self.search_pending() {
+            self.mark_all_read(cx);
+        }
         cx.request_redraw_all();
     }
 
@@ -2183,9 +2249,7 @@ impl Shell {
                 // the history is the profile's: not written by the demo
                 if record && !self.demo { crate::search_ui::searched(&self.rec_account(), &text); }
                 let scope = self.searching.as_ref().map_or_else(|| self.initial_search_scope(), |s| s.scope.clone());
-                let date_preset = self.searching.as_ref().and_then(|search| {
-                    search.date_preset.filter(|_| crate::gsearch::parse(&search.text).mail.after == crate::gsearch::parse(&text).mail.after)
-                });
+                let date_preset = self.search_preset_for(&text);
                 self.load_search(cx, ActiveSearch { text, scope, date_preset });
             }
         }
@@ -2193,6 +2257,13 @@ impl Shell {
 
     fn search_text(&self) -> Option<&str> {
         self.searching.as_ref().map(|search| search.text.as_str())
+    }
+
+    fn search_pending(&self) -> bool { search_step(self.search.text(), self.search_text()) != SearchStep::Nothing }
+
+    fn search_preset_for(&self, text: &str) -> Option<u8> {
+        let search = self.searching.as_ref()?;
+        search.date_preset.filter(|_| crate::gsearch::parse(&search.text).mail.after == crate::gsearch::parse(text).mail.after)
     }
 
     fn initial_search_scope(&self) -> SearchScope {
@@ -2224,23 +2295,11 @@ impl Shell {
                 Err(reason) => { request.reason.get_or_insert(reason); Vec::new() }
             }
         };
-        use crate::mail_scope::LocalView;
         let filter = if self.demo || unified {
             search.scope.resolved_filter(&request.query, tag_conditions)
         } else {
-            let mut route = json!({});
-            request.local = Some(match &search.scope {
-                SearchScope::Account => LocalView::Account,
-                SearchScope::Tag(id) => LocalView::Tag(id.clone()),
-                SearchScope::Folder(id) if id == mail::STARRED => LocalView::Starred,
-                SearchScope::Folder(id) if id == "__scheduled" => LocalView::Unscoped,
-                SearchScope::Folder(id) => {
-                    if let Some((login, account, folder)) = crate::shared_mail::folder_ref(id) {
-                        route = json!({"__sharedAccount": account, "__sharedLogin": login, "filter": {}});
-                        LocalView::Folder(folder.to_owned())
-                    } else { LocalView::Folder(id.clone()) }
-                }
-            });
+            let (view, route) = search.scope.live_route();
+            request.local = Some(view);
             route
         };
         if self.demo && crate::gsearch::empty_mail_scope(filter.get("filter").unwrap_or(&filter)) {
@@ -2281,12 +2340,11 @@ impl Shell {
                     .filter(|(folder, k)| demo::message(account, folder, *k, self.demo_now)["keywords"]["$flagged"] == true)
                     .collect() });
             }
-            let folder = (id != "__scheduled").then_some(id.as_str());
-            return Some(DemoList::Search { account, hits: run(folder) });
+            return Some(DemoList::Search { account, hits: run(Some(id)) });
         }
         let mut hits = run(None);
         if let SearchScope::Tag(id) = &search.scope {
-            hits.retain(|(folder, k)| mail::message_has_tag(&demo::message(account, folder, *k, self.demo_now), id));
+            hits.retain(|(folder, k)| crate::tags::has(&demo::message(account, folder, *k, self.demo_now), id));
         }
         Some(DemoList::Search { account, hits })
     }
@@ -2692,8 +2750,12 @@ impl Shell {
             if let Session::Live { client, .. } = &self.session { app::check_new_mail(client.clone()); }
             self.refresh_other_counts();
         }
-        // the list in step with `Email/queryChanges` (or reloaded), where it is: not reset
-        if r.list || (types.contains("UnifiedRefresh") && mail::showing_aggregate_mail()) { self.sync_list(); }
+        // A mailbox change may alter a search binding without changing the Email state.
+        if types.contains("Mailbox") && (mail::list_request().local.is_some() || mail::showing_unified()) && !mail::list_loading() {
+            self.reload_list();
+        } else if r.list || (types.contains("UnifiedRefresh") && mail::showing_aggregate_mail()) {
+            self.sync_list();
+        }
         cx.request_redraw_all();
     }
 
@@ -3351,6 +3413,10 @@ impl Shell {
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => {
+                if self.search_pending() {
+                    self.run_search(cx, false);
+                    return;
+                }
                 if let Some(text) = self.search_text() {
                     if mail::showing_unified() { return; }
                     let parsed = crate::gsearch::parse(text);
@@ -3439,7 +3505,7 @@ impl Shell {
         let a = match a {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
-            Pick::SearchChip(index) => return self.chip_removed(cx, list_head::HeadPart::Chip(index)),
+            Pick::SearchChip(term) => return self.remove_search_term(cx, term),
             Pick::ClearSearchFilters => return self.chip_removed(cx, list_head::HeadPart::ClearAll),
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
@@ -3997,7 +4063,12 @@ impl Shell {
             }
             FieldOutcome::Edited if self.cal_on() => self.cal_search(),
             FieldOutcome::Edited if self.title_search_edited(cx) => {}
-            FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
+            FieldOutcome::Edited => {
+                self.sx.closed = false;
+                self.sx.active = -1;
+                self.timers.arm(Timer::Search, cx.now());
+                cx.request_redraw_all();
+            }
             _ => {}
         }
         outcome.taken()

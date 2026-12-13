@@ -15,7 +15,7 @@ pub struct Request {
 
 /// An ordinary search's navigation scope, before resolving this account's mailbox roles.
 #[derive(Debug, Clone)]
-pub enum LocalView { Account, Folder(String), Starred, Tag(String), Unscoped }
+pub enum LocalView { Account, Folder(String), Starred, Tag(String) }
 
 impl Request {
     pub fn search(query: gsearch::Parsed, title: String, logins: &[oauth::LoginId]) -> Self {
@@ -62,8 +62,6 @@ impl Request {
     }
 }
 
-pub const TAG_PREFIXES: [&str; 2] = ["$label:", "$color:"];
-
 pub fn read_scope_text(scope: &str, query: &gsearch::Parsed) -> String {
     let mut details = format!("In {scope}");
     let mut filters = gsearch::chips(query).into_iter().filter(|(term, _, _)| {
@@ -87,12 +85,6 @@ pub fn add_read_accounts(details: String, accounts: impl IntoIterator<Item = imp
     if labels.is_empty() { details } else { format!("{details}\nAccounts: {}", labels.join(", ")) }
 }
 
-pub fn has_tag(message: &Value) -> bool {
-    message["keywords"].as_object().is_some_and(|keywords| keywords.iter().any(|(key, on)| {
-        *on == true && TAG_PREFIXES.iter().any(|prefix| key.strip_prefix(prefix).is_some_and(|id| !id.is_empty()))
-    }))
-}
-
 #[derive(Clone)]
 pub struct Source {
     pub route: unified::Source,
@@ -101,6 +93,13 @@ pub struct Source {
     pub no_tags: bool,
     pub routed_ids: bool,
     pub binding: Binding,
+    pub(crate) display_candidates: Option<Arc<DisplayCandidates>>,
+    pub(crate) cursor: Option<crate::unified::SourceCursor>,
+}
+
+pub(crate) struct DisplayCandidates {
+    email_state: String,
+    eligible: Vec<Value>,
 }
 
 #[derive(Clone, Default)]
@@ -126,7 +125,6 @@ impl Binding {
                             LocalView::Account | LocalView::Tag(_) => !query.include_trash_and_junk,
                             LocalView::Starred => true,
                             LocalView::Folder(_) => query.include_trash_and_junk,
-                            LocalView::Unscoped => false,
                         });
                     if uses_role {
                         let mut matching = boxes.iter().filter(|m| m["role"] == role);
@@ -157,7 +155,6 @@ impl Binding {
                         gsearch::global_filter(&query, starred, role_id)
                     }
                     LocalView::Folder(id) => gsearch::mailbox_filter(query, conditions, Some(id), role_id),
-                    LocalView::Unscoped => gsearch::mailbox_filter(query, conditions, None, role_id),
                 })
             }
             Self::Unified { selection, conditions } => {
@@ -230,23 +227,37 @@ impl Source {
         for id in ids {
             let message = id.as_str().and_then(|id| by_id.remove(id))
                 .ok_or("Couldn't verify the tags of every matching message. Refresh the list and try again.")?;
-            if (!self.no_tags || !has_tag(&message)) && (!unread || message["keywords"]["$seen"] != true) { eligible.push(message); }
+            if (!self.no_tags || !crate::tags::has_any(&message)) && (!unread || message["keywords"]["$seen"] != true) { eligible.push(message); }
         }
         Ok(eligible)
     }
 
     /// JMAP has no keyword-prefix filter. Apply the actual-keyword predicate before counting,
     /// grouping or taking a page. The unread planner uses the same predicate.
-    pub fn filtered_page(&self, pos: usize, limit: usize, collapse: bool, unread_first: Option<usize>)
-        -> Result<(unified::Page, usize), String>
+    pub fn filtered_page(&mut self, mut pos: usize, mut limit: usize, collapse: bool, unread_first: Option<usize>)
+        -> Result<(unified::Page, usize, bool), String>
     {
         let client = &self.route.client;
-        let ids = candidate_ids(client, &self.route.account, &self.filter)?;
-        let eligible = self.eligible(&ids, false)?;
+        let email_state = client.email_snapshot(&[], &["id"])?.0;
+        let mut restarted = false;
+        if self.display_candidates.as_ref().is_none_or(|snapshot| snapshot.email_state != email_state) {
+            let ids = candidate_ids(client, &self.route.account, &self.filter)?;
+            let eligible = self.eligible(&ids, false)?;
+            if client.email_snapshot(&[], &["id"])?.0 != email_state {
+                return Err("Mail changed while verifying the matching messages.".into());
+            }
+            self.display_candidates = Some(Arc::new(DisplayCandidates { email_state, eligible }));
+            if pos > 0 {
+                limit = limit.saturating_add(pos);
+                pos = 0;
+                restarted = true;
+            }
+        }
+        let eligible = &self.display_candidates.as_ref().unwrap().eligible;
         // Preserve query order within each section and count threads before limiting the page.
         let mut by_thread = HashMap::new();
         let mut groups: Vec<Vec<&Value>> = Vec::new();
-        for message in &eligible {
+        for message in eligible {
             let thread = collapse.then(|| crate::thread_rows::key(message)).flatten();
             let index = thread.map_or(groups.len(), |id| *by_thread.entry(id).or_insert(groups.len()));
             if index == groups.len() { groups.push(Vec::new()); }
@@ -279,7 +290,7 @@ impl Source {
         let messages = client.get_email_exact(&self.route.account, &selected, &jmap::email_list_properties())?;
         let mut by_id: HashMap<_, _> = messages.into_iter().filter_map(|m| Some((m["id"].as_str()?.to_owned(), m))).collect();
         let mut rows: Vec<_> = selected.iter().filter_map(|id| by_id.remove(id.as_str()?))
-            .filter(|m| m["keywords"].is_object() && !has_tag(m)).collect();
+            .filter(|m| m["keywords"].is_object() && !crate::tags::has_any(m)).collect();
         if rows.len() != selected.len() { return Err("The matching messages changed. Refresh the list and try again.".into()); }
         if collapse {
             let order: HashMap<_, _> = selected.iter().enumerate().map(|(i, id)| (id.as_str().unwrap(), i)).collect();
@@ -293,7 +304,7 @@ impl Source {
         }
         let section = section.saturating_sub(pos).min(rows.len());
         for row in rows.iter_mut().take(section) { row["__unreadSection"] = json!(true); }
-        Ok(((rows, total, threads), section))
+        Ok(((rows, total, threads), section, restarted))
     }
 }
 
@@ -330,6 +341,8 @@ pub struct ResolvedScope {
     pub request: Request,
     pub sources: Vec<Source>,
     pub failures: unified::SourceFailures,
+    /// Sources replaced by the most recent page. An ordinary list uses its only source key.
+    pub(crate) restarted: HashSet<String>,
 }
 
 impl std::fmt::Debug for ResolvedScope {
@@ -375,6 +388,7 @@ impl ResolvedScope {
             Ok(filter) => scope.sources.push(Source {
                 route: unified::Source { user: c.login_key().to_owned(), account: account.to_owned(), client, shared: shared.is_some() },
                 boxes, filter, binding, no_tags: scope.request.query.mail.untagged, routed_ids: shared.is_some(),
+                display_candidates: None, cursor: None,
             }),
             Err(reason) => scope.request.reason = Some(reason),
         }
@@ -389,8 +403,9 @@ impl ResolvedScope {
             route: unified::Source { account: client.account.clone(), client, user: login, shared },
             boxes, filter, no_tags: false, routed_ids: shared,
             binding: Binding::Folder { root: root.into(), tree },
+            display_candidates: None, cursor: None,
         };
-        Ok(Self { request: Request { title, ..Default::default() }, sources: vec![source], failures: HashMap::new() })
+        Ok(Self { request: Request { title, ..Default::default() }, sources: vec![source], ..Default::default() })
     }
 
     pub fn can_write(&self) -> bool {
@@ -479,11 +494,23 @@ impl ReadPlan {
         if binding_changed || plan.count() != confirmed { return ReadOutcome::Reconfirm(plan); }
         // Check the earlier snapshots again after the other accounts have been read. The
         // conditional updates also guard changes that occur after this barrier.
-        for ((source, _), state) in plan.targets.iter().zip(&checked) {
-            match source.route.client.email_snapshot(&[], &["id"]) {
-                Ok((current, _)) if &current == state => {}
+        for ((source, ids), state) in plan.targets.iter().zip(&checked) {
+            let client = &source.route.client;
+            let verified = if source.route.shared || !matches!(source.binding, Binding::Filter) {
+                client.read_scope_snapshot().and_then(|(boxes, current)| {
+                    if source.binding.resolve(&boxes, &source.filter)? != source.filter {
+                        return Err("A mailbox role or folder selection changed during verification. Run Mark all as read again.".into());
+                    }
+                    if source.route.shared {
+                        crate::shared_mail::validate_read_ids_in(client, ids, &boxes)?;
+                    }
+                    Ok(current)
+                })
+            } else { client.email_snapshot(&[], &["id"]).map(|(current, _)| current) };
+            match verified {
+                Ok(current) if &current == state => {}
                 Ok(_) => return ReadOutcome::Blocked("Mail changed during verification. Run Mark all as read again.".into()),
-                Err(error) => return ReadOutcome::Blocked(error),
+                Err(error) => return ReadOutcome::Blocked(format!("{}: {error}", client.username)),
             }
         }
         let (tx, rx) = std::sync::mpsc::channel();

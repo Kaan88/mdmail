@@ -180,6 +180,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 pub struct FolderUi {
     pub ask: Option<Ask>,
     pub(super) pending_read: Option<(u64, String, super::list_head::PendingRead)>,
+    pub(super) mark_read_after_search: Option<u64>,
     pub(super) claude_reply: Option<std::sync::mpsc::Sender<bool>>,
     ask_login: String,
     empty_request: u64,

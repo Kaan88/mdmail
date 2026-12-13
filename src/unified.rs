@@ -555,6 +555,7 @@ pub fn resolved_sources(mut scope: ResolvedScope, sources: Vec<Source>, view: Vi
             Ok((binding, filter)) => {
                 scope.sources.push(crate::mail_scope::Source {
                     route: src, boxes, filter, no_tags: scope.request.query.mail.untagged, routed_ids: true, binding,
+                    display_candidates: None, cursor: None,
                 });
             }
             Err(reason) => {
@@ -574,37 +575,79 @@ pub fn resolve_view(request: Request, view: View) -> ResolvedScope {
     resolved_sources(ResolvedScope { request, failures, ..Default::default() }, sources, view)
 }
 
-pub fn page_resolved(mut scope: ResolvedScope, pos: &HashMap<String, usize>, limits: &HashMap<String, usize>, limit: usize, collapse: bool)
+pub fn page_resolved(scope: ResolvedScope, pos: &HashMap<String, usize>, limits: &HashMap<String, usize>, limit: usize, collapse: bool)
     -> (Page, ResolvedScope)
 {
-    let handles: Vec<_> = std::mem::take(&mut scope.sources).into_iter().map(|src| {
+    page_resolved_with(scope, pos, limits, limit, collapse, Arc::default())
+}
+
+#[derive(Clone)]
+pub(crate) struct SourceCursor {
+    anchor: String,
+    state: Option<String>,
+    loaded: usize,
+    total: usize,
+}
+
+pub(crate) fn page_resolved_with(mut scope: ResolvedScope, pos: &HashMap<String, usize>, limits: &HashMap<String, usize>, limit: usize, collapse: bool,
+    loaded: Arc<HashSet<String>>) -> (Page, ResolvedScope)
+{
+    scope.restarted.clear();
+    let handles: Vec<_> = std::mem::take(&mut scope.sources).into_iter().map(|mut src| {
         let key = src.route.key();
         let p = pos.get(&key).copied().unwrap_or(0);
         let l = limits.get(&key).copied().unwrap_or(limit).max(1);
+        let loaded = loaded.clone();
         let job = std::thread::spawn(move || {
-            let route = &src.route;
-            let page = if crate::gsearch::empty_mail_scope(&src.filter) {
-                Ok(Default::default())
+            let ((mut rows, count, threads), restarted) = if crate::gsearch::empty_mail_scope(&src.filter) {
+                (Page::default(), false)
             } else if src.no_tags {
-                let ((mut emails, total, threads), _) = src.filtered_page(if collapse { 0 } else { p }, if collapse { p + l } else { l }, collapse, None)?;
-                decorate_source_rows(&mut emails, &route.client, &route.user, None, &src.boxes, &src.filter, collapse);
-                remember_boxes(&route.key(), src.boxes.clone());
-                let threads = threads.into_iter().map(|(id, n)| (row_id(&route.user, None, &id), n)).collect();
-                Ok((emails, total, threads))
-            } else { source_list(&route.client, &route.user, None, src.boxes.clone(), &src.filter, p, l, collapse) };
-            page.map(|page| (src, page))
+                let (page, _, restarted) = src.filtered_page(p, l, collapse, None)?;
+                (page, restarted)
+            } else { source_query_page(&mut src, p, l, collapse, &loaded)? };
+            let route = &src.route;
+            decorate_source_rows(&mut rows, &route.client, &route.user, route.shared.then_some(route.account.as_str()), &src.boxes, &src.filter, collapse);
+            remember_boxes(&route.key(), src.boxes.clone());
+            let threads: HashMap<_, _> = threads.into_iter().map(|(id, n)| (src.row_id(&id), n)).collect();
+            Ok::<_, String>((src, (rows, count, threads), restarted))
         });
         (key, job)
     }).collect();
     let (mut emails, mut total, mut threads) = (Vec::new(), 0, HashMap::new());
     for (key, job) in handles {
         match job.join().unwrap_or_else(|_| Err("Could not read mail.".into())) {
-            Ok((src, (rows, count, sizes))) => { scope.sources.push(src); emails.extend(rows); total += count; threads.extend(sizes); }
+            Ok((src, (rows, count, sizes), restarted)) => {
+                if restarted { scope.restarted.insert(key); }
+                scope.sources.push(src); emails.extend(rows); total += count; threads.extend(sizes);
+            }
             Err(error) => { scope.failures.insert(key, error); }
         }
     }
     merge_sorted(&mut emails);
     ((emails, total, threads), scope)
+}
+
+fn source_query_page(src: &mut crate::mail_scope::Source, pos: usize, limit: usize, collapse: bool, loaded: &HashSet<String>)
+    -> Result<(Page, bool), String>
+{
+    let c = &src.route.client;
+    let prior = src.cursor.as_ref().filter(|_| pos > 0);
+    let offset = prior.map_or(pos, |cursor| cursor.loaded);
+    let next = c.list_page_recent(src.filter.clone(), offset, prior.map(|cursor| cursor.anchor.as_str()), limit, collapse);
+    let restarted = pos > 0 && match &next {
+        Err(error) => error == crate::jmap::LIST_PAGE_STALLED,
+        Ok(page) => page.emails.iter().any(|m| m["id"].as_str().is_some_and(|id| loaded.contains(&src.row_id(id))))
+            || (page.emails.is_empty() && offset < page.total)
+            || prior.is_some_and(|cursor| cursor.state != page.query_state || cursor.total != page.total),
+    };
+    let page = if restarted {
+        c.list_page_recent(src.filter.clone(), 0, None, offset.saturating_add(limit), collapse)?
+    } else { next? };
+    let start = if restarted { 0 } else { offset };
+    if let Some(anchor) = page.emails.last().and_then(|m| m["id"].as_str()) {
+        src.cursor = Some(SourceCursor { anchor: anchor.into(), state: page.query_state, loaded: start + page.emails.len(), total: page.total });
+    } else if restarted { src.cursor = None; }
+    Ok(((page.emails, page.total, page.threads), restarted))
 }
 
 /// One page of a source's inbox (optionally narrowed by a text search).
@@ -618,43 +661,19 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
     Ok((emails, total, threads, unread))
 }
 
-pub fn fetch_shared(c: &Client, login: &str, account: &str, filter: &Value, position: usize, limit: usize, collapse: bool) -> Result<Page, String> {
-    if login != login_of(c) || !c.account_has("urn:ietf:params:jmap:mail", account) {
+pub fn fetch_shared(c: &Client, login: &str, account: &str, filter: &Value, position: usize, anchor: Option<&str>, limit: usize, collapse: bool)
+    -> Result<crate::jmap::ListPage, String>
+{
+    if !c.account_has("urn:ietf:params:jmap:mail", account) {
         return Err("This mailbox is no longer shared with the active login.".into());
     }
-    let boxes = mailboxes_of(c, account)?;
-    source_list(c, login, Some(account), boxes, filter, position, limit, collapse)
-}
-
-fn source_list(c: &Client, login: &str, shared: Option<&str>, boxes: Vec<Value>, filter: &Value, position: usize, limit: usize, collapse: bool) -> Result<Page, String> {
-    let account = shared.unwrap_or(&c.account);
-    let (mut emails, total, threads) = if collapse {
-        // Re-read the source's loaded prefix on paging. A raw offset by displayed
-        // row count would split long threads and repeat them on the next page.
-        source_conversations(c, account, filter, position + limit)?
-    } else {
-        let r = c.call(json!([
-        ["Email/query", {"accountId": account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
-            "position": position, "limit": limit, "calculateTotal": true}, "0"],
-        ["Email/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
-            "properties": crate::jmap::email_list_properties()}, "1"],
-        ["Thread/get", {"accountId": account, "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}}, "2"]
-    ]))?;
-        let incomplete = "The server did not return the complete mailbox page.";
-        if r.len() != 3 { return Err(incomplete.into()); }
-        let total = r[0][1]["total"].as_u64().ok_or(incomplete)? as usize;
-        let ids = crate::jmap::list_query_ids(&r[0][1], Some(position), limit)?;
-        let emails = r[1][1]["list"].as_array().ok_or(incomplete)?;
-        crate::jmap::validate_email_ids(ids, emails)?;
-        (emails.clone(), total, r[2][1]["list"].as_array().cloned().unwrap_or_default())
-    };
-    let threads = threads.iter().filter_map(|t| {
-        Some((row_id(login, shared, t["id"].as_str()?), t["emailIds"].as_array()?.len()))
-    }).collect();
-    decorate_source_rows(&mut emails, c, login, shared, &boxes, filter, collapse);
-    remember_boxes(&source_key(login, shared), boxes);
-    if collapse { merge_sorted(&mut emails); }
-    Ok((emails, total, threads))
+    let client = c.scoped(account);
+    let boxes = client.mailboxes()?;
+    let mut page = client.list_page(filter.clone(), position, anchor.map(real_id), limit, collapse)?;
+    decorate_source_rows(&mut page.emails, &client, login, Some(account), &boxes, filter, collapse);
+    remember_boxes(&source_key(login, Some(account)), boxes);
+    page.threads = page.threads.into_iter().map(|(id, n)| (row_id(login, Some(account), &id), n)).collect();
+    Ok(page)
 }
 
 fn decorate_source_rows(emails: &mut [Value], c: &Client, login: &str, shared: Option<&str>, boxes: &[Value], filter: &Value, collapse: bool) {
@@ -674,44 +693,6 @@ fn decorate_source_rows(emails: &mut [Value], c: &Client, login: &str, shared: O
             }
         }
     }
-}
-
-/// Read enough messages for a page of conversations. Grouping is local to this
-/// JMAP account. The count query needs no Email/get and supplies the exact total.
-fn source_conversations(c: &Client, account: &str, filter: &Value, limit: usize) -> Result<(Vec<Value>, usize, Vec<Value>), String> {
-    let r = c.call(json!([["Email/query", {"accountId": account, "filter": filter,
-        "collapseThreads": true, "limit": 0, "calculateTotal": true}, "count"]]))?;
-    let total = r[0][1]["total"].as_u64().ok_or("The server did not return a conversation count.")? as usize;
-    let mut rows = vec![];
-    let mut seen = HashSet::new();
-    let mut pos = 0;
-    let mut queried = HashSet::new();
-    while rows.len() < total.min(limit) {
-        let r = c.call(json!([
-            ["Email/query", {"accountId": account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
-                "position": pos, "limit": limit.min(c.max_get()).max(1)}, "0"],
-            ["Email/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
-                "properties": crate::jmap::email_list_properties()}, "1"]
-        ]))?;
-        if r.len() != 2 { return Err("The server returned an incomplete conversation page.".into()); }
-        let ids = r[0][1]["ids"].as_array().ok_or("The server returned no conversation message IDs.")?;
-        if ids.is_empty() || ids.iter().any(|id| !queried.insert(id.clone())) {
-            return Err("The server returned an incomplete conversation page.".into());
-        }
-        pos += ids.len();
-        let mut page = r[1][1]["list"].as_array().cloned().ok_or("The server returned an incomplete conversation page.")?;
-        crate::jmap::validate_email_ids(ids, &page)?;
-        // Group in the query's chronological order so an older pinned reply
-        // cannot take the lead.
-        let order: HashMap<_, _> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
-        page.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
-        rows.extend(page.into_iter().filter(|m| crate::thread_rows::key(m).is_none_or(|t| seen.insert(t.to_string())))
-            .take(total.min(limit) - rows.len()));
-    }
-    let tids: Vec<_> = seen.into_iter().map(Value::from).collect();
-    let threads = c.get_all("Thread/get", account, &tids, None)?;
-    c.fill_conversations(account, filter, &mut rows, &threads, r[0][1]["queryState"].as_str())?;
-    Ok((rows, total, threads))
 }
 
 /// Give a fetched message its unified row id (the server id stays in `__id`) and source.
@@ -806,7 +787,17 @@ pub(crate) mod scope_tests {
 
     type Writes = Arc<Mutex<Vec<(String, String)>>>;
     #[derive(Default)]
-    struct Changes { broken_get: u8, role_moved: bool, already_read: Option<String>, boxes: Option<Vec<Value>> }
+    struct Changes {
+        broken_get: u8,
+        role_moved: bool,
+        already_read: Option<String>,
+        boxes: Option<Vec<Value>>,
+        arrival: Option<Value>,
+        on_query: Option<Box<dyn Fn() + Send>>,
+        keyword_reads: usize,
+        anchors: Vec<String>,
+        stall_next_anchor: bool,
+    }
 
     pub(crate) fn fixture(account: &str, login: &str, boxes: Vec<Value>, messages: Vec<Value>) -> (Source, Writes) {
         fixture_with_failure(account, login, boxes, messages, Arc::default())
@@ -824,7 +815,10 @@ pub(crate) mod scope_tests {
         let messages = Mutex::new(messages);
         let c = Client::fake("https://scope.example.test", &account, &[], move |request| {
             let mut messages = messages.lock().unwrap();
-            let change = change.lock().unwrap();
+            let mut change = change.lock().unwrap();
+            if let Some(new) = &change.arrival {
+                if !messages.iter().any(|m| m["id"] == new["id"]) { messages.insert(0, new.clone()); }
+            }
             if let Some(m) = messages.iter_mut().find(|m| m["id"].as_str() == change.already_read.as_deref()) {
                 m["keywords"]["$seen"] = json!(true);
             }
@@ -839,15 +833,23 @@ pub(crate) mod scope_tests {
                     "Mailbox/get" => json!({"list": boxes}),
                     "Email/query" => {
                         if offline.load(std::sync::atomic::Ordering::Relaxed) { return Err("Fixture list temporarily unavailable.".into()); }
+                        if let Some(run) = &change.on_query { run(); }
                         let hits: Vec<_> = messages.iter().filter(|m| fixture_match(&args["filter"], m)).cloned().collect();
                         let total = hits.len();
-                        found = hits.into_iter().skip(args["position"].as_u64().unwrap_or(0) as usize)
+                        let position = if let Some(anchor) = args["anchor"].as_str() {
+                            change.anchors.push(anchor.into());
+                            hits.iter().position(|m| m["id"] == anchor).unwrap() + args["anchorOffset"].as_u64().unwrap_or(0) as usize
+                        } else { args["position"].as_u64().unwrap_or(0) as usize };
+                        found = hits.into_iter().skip(position)
                             .take(args["limit"].as_u64().unwrap_or(5000) as usize).collect();
-                        json!({"ids": found.iter().map(|m| &m["id"]).collect::<Vec<_>>(), "total": total})
+                        if args["anchor"].is_string() && std::mem::take(&mut change.stall_next_anchor) { found.clear(); }
+                        json!({"ids": found.iter().map(|m| &m["id"]).collect::<Vec<_>>(), "total": total,
+                            "position":position, "queryState":if change.arrival.is_some() { "with-arrival" } else { "initial" }})
                     }
                     "Email/get" => { let mut rows: Vec<Value> = args["ids"].as_array().map_or_else(|| found.clone(), |ids| {
                         ids.iter().filter_map(|id| messages.iter().find(|m| &m["id"] == id).cloned()).collect()
-                    }); if change.broken_get == 1 { rows.clear(); }
+                    }); if args["properties"] == json!(["id", "keywords", "threadId"]) { change.keyword_reads += rows.len(); }
+                        if change.broken_get == 1 { rows.clear(); }
                         if change.broken_get == 2 && rows.len() > 1 { rows[1] = rows[0].clone(); }
                         json!({"state": "fixture-state", "list": rows}) },
                     "Thread/get" => json!({"list": []}),
@@ -879,10 +881,121 @@ pub(crate) mod scope_tests {
         }
         if let Some(subject) = filter["subject"].as_str() {
             let actual = message["subject"].as_str().unwrap_or_default();
-            return if let Some(phrase) = subject.strip_prefix('"').and_then(|s| s.strip_suffix('"')) { actual.contains(phrase) }
+            return if let Some(phrase) = subject.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                actual.contains(&phrase.replace("\\\"", "\"").replace("\\\\", "\\"))
+            }
                 else { subject.split_whitespace().all(|word| actual.contains(word)) };
         }
+        if let Some(term) = filter["text"].as_str() {
+            return ["subject", "body"].iter().any(|field| message[field].as_str().is_some_and(|s| s.contains(term.trim_matches('"'))));
+        }
         crate::thread_rows::matches(filter, message).expect("fixture filter must be evaluable")
+    }
+
+    #[test]
+    fn role_change_in_another_accounts_preflight_blocks_every_write() {
+        let inbox = json!({"id":"inbox","role":"inbox"});
+        let project = json!({"id":"project"});
+        let msg = |id, folder: &str| json!({"id":id,"mailboxIds":{folder:true},"keywords":{}});
+        let personal_change = Arc::new(Mutex::new(Changes::default()));
+        let work_change = Arc::new(Mutex::new(Changes::default()));
+        let (personal, personal_writes) = controlled("personal-r7", "personal", vec![inbox.clone(), project], vec![
+            msg("P1","inbox"), msg("P2","project")], Arc::default(), personal_change.clone());
+        let (work, work_writes) = controlled("work-r7", "work", vec![inbox.clone()], vec![msg("W1","inbox")], Arc::default(), work_change.clone());
+        let (_, scope) = displayed(vec![personal, work], "", View::AllMail, 50);
+        let plan = scope.prepare(&HashSet::from([scope.sources[0].row_id("P1"), scope.sources[1].row_id("W1")])).unwrap();
+        assert_eq!(plan.count(), 3);
+        work_change.lock().unwrap().on_query = Some(Box::new(move || personal_change.lock().unwrap().boxes =
+            Some(vec![inbox.clone(), json!({"id":"project","role":"archive"})])));
+        let outcome = plan.execute();
+        assert_eq!(*personal_writes.lock().unwrap(), []);
+        assert_eq!(*work_writes.lock().unwrap(), []);
+        assert!(matches!(outcome, crate::mail_scope::ReadOutcome::Blocked(_)));
+    }
+
+    #[test]
+    fn paged_cache_acquires_a_verified_scope_at_the_loaded_depth() {
+        use crate::mail;
+        let _settings = crate::settings::CacheScope::new();
+        crate::settings::with_live(|s| { s.prefs.insert("disableThreading".into(), json!(true)); s.save(); });
+        let messages = (0..130).map(|i| json!({"id":format!("m{i:03}"),"mailboxIds":{"inbox":true},"keywords":{}})).collect();
+        let (src, writes) = fixture("cached-r7", "fixture", vec![json!({"id":"inbox","role":"inbox"})], messages);
+        let load = mail::start_view(json!({"inMailbox":"inbox"}), Default::default());
+        let first = mail::fetch_view(&src.client, load.filter.clone(), 50, &[], None, false, Default::default()).unwrap();
+        let mut cached = first.clone();
+        cached.0.mail_scope = None;
+        mail::list_loaded(&src.client, load.generation, Ok(cached)).unwrap().unwrap();
+        mail::note_cached_shown(load.generation);
+        let next = mail::start_more().unwrap();
+        mail::more_loaded(&next, mail::fetch_more(&src.client, &next));
+        mail::list_refreshed(&src.client, load.generation, Ok(first));
+        assert_eq!(mail::list_ids(), (0..100).map(|i| format!("m{i:03}")).collect::<Vec<_>>());
+        assert_eq!(mail::list_counts(), (130, 100));
+        assert_eq!(*writes.lock().unwrap(), []);
+        mail::list_scope().expect("writable scope").prepare(&HashSet::new()).unwrap().write();
+        assert_eq!(*writes.lock().unwrap(), (0..130).map(|i| ("cached-r7".into(), format!("m{i:03}"))).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn no_tags_reuses_validated_membership_for_display_but_checks_writes_again() {
+        use crate::mail;
+        let _settings = crate::settings::CacheScope::new();
+        crate::settings::with_live(|s| { s.prefs.insert("disableThreading".into(), json!(true)); s.save(); });
+        for unified in [false, true] {
+            let change = Arc::new(Mutex::new(Changes::default()));
+            let messages = (0..120).map(|i| json!({"id":format!("m{i:03}"),"mailboxIds":{"inbox":true},
+                "keywords":if i % 6 == 0 {json!({"$color:blue":true})} else {json!({})}})).collect();
+            let (src, writes) = controlled("untagged-r7","fixture",vec![json!({"id":"inbox","role":"inbox"})],messages,Arc::default(),change.clone());
+            let req = Request { query: crate::gsearch::parse("is:untagged"), ..Default::default() };
+            let filter = if unified { json!({"unified":true}) } else { json!({"inMailbox":"inbox"}) };
+            let load = mail::start_view(filter.clone(), req.clone());
+            let first = if unified {
+                let ((emails,total,threads), scope) = displayed(vec![src.clone()], "is:untagged", View::Inboxes, 50);
+                (crate::jmap::ListPage { emails,total,threads,mail_scope:Some(Arc::new(scope)),..Default::default() }, 0)
+            } else { mail::fetch_view(&src.client, filter, 50, &[], None, false, req).unwrap() };
+            mail::list_loaded(&src.client,load.generation,Ok(first)).unwrap().unwrap();
+            let next = mail::start_more().unwrap();
+            mail::more_loaded(&next, mail::fetch_more(&src.client,&next));
+            assert_eq!(change.lock().unwrap().keyword_reads, 120, "unified={unified}");
+            let expected: Vec<_> = (0..120).filter(|i| i % 6 != 0).map(|i| format!("m{i:03}")).collect();
+            let mut listed: Vec<_> = mail::list_ids().iter().map(|id| real_id(id).to_owned()).collect();
+            listed.sort_unstable();
+            assert_eq!(listed, expected);
+            mail::list_scope().unwrap().prepare(&HashSet::new()).unwrap().write();
+            assert_eq!(change.lock().unwrap().keyword_reads, 360);
+            assert_eq!(*writes.lock().unwrap(), expected.into_iter().map(|id| ("untagged-r7".into(),id)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn unified_paging_reconciles_an_arrival_and_reaches_every_exact_id() {
+        use crate::mail;
+        let _settings = crate::settings::CacheScope::new();
+        crate::settings::with_live(|s| { s.prefs.insert("disableThreading".into(), json!(true)); s.save(); });
+        for view in [View::Inboxes, View::AllMail, View::Unread, View::Starred] {
+            let changes = Arc::new(Mutex::new(Changes::default()));
+            let msg = |id, received| json!({"id":id,"receivedAt":received,"mailboxIds":{"inbox":true},"keywords":{"$flagged":true}});
+            let messages = (0..80).map(|i| msg(format!("m{i:03}"), "2025-01-01T00:00:00Z")).collect();
+            let (src, writes) = controlled("paging-r7", "fixture", vec![json!({"id":"inbox","role":"inbox"})], messages, Arc::default(), changes.clone());
+            let load = mail::start_view(json!({"unified":true}), Default::default());
+            let ((emails,total,threads), scope) = displayed(vec![src.clone()], "", view, 50);
+            let first = crate::jmap::ListPage { emails,total,threads,mail_scope:Some(Arc::new(scope)),..Default::default() };
+            mail::list_loaded(&src.client,load.generation,Ok((first,0))).unwrap().unwrap();
+            {
+                let mut change = changes.lock().unwrap();
+                change.arrival = Some(msg("NEW".into(), "2026-01-01T00:00:00Z"));
+                change.stall_next_anchor = matches!(view, View::Unread | View::Starred);
+            }
+            let next = mail::start_more().unwrap();
+            mail::more_loaded(&next, mail::fetch_more(&src.client,&next));
+            assert_eq!(mail::list_counts(), (81,81));
+            assert!(mail::start_more().is_none());
+            assert_eq!(changes.lock().unwrap().anchors, ["m049"]);
+            let expected: Vec<_> = std::iter::once("NEW".into()).chain((0..80).map(|i| format!("m{i:03}"))).collect();
+            assert_eq!(mail::list_ids().iter().map(|id| real_id(id).to_owned()).collect::<Vec<_>>(), expected);
+            mail::list_scope().unwrap().prepare(&HashSet::new()).unwrap().write();
+            assert_eq!(*writes.lock().unwrap(), expected.into_iter().map(|id| ("paging-r7".into(),id)).collect::<Vec<_>>());
+        }
     }
 
     fn review_source(change: Arc<Mutex<Changes>>, offline: Arc<std::sync::atomic::AtomicBool>) -> (Source, Writes) {
@@ -1137,7 +1250,7 @@ pub(crate) mod scope_tests {
         let page = crate::mail::fetch_more(&src.client, &more).unwrap().0;
         assert_eq!(page.total, 90);
         assert_eq!(page.emails.iter().filter(|m| m["__unreadSection"] == true).count(), 25);
-        assert!(page.emails.iter().all(|m| !crate::mail_scope::has_tag(m)));
+        assert!(page.emails.iter().all(|m| !crate::tags::has_any(m)));
         crate::mail::list_scope().unwrap().prepare(&HashSet::new()).unwrap().write();
         assert_eq!(*writes.lock().unwrap(), (0..120).filter(|i| i%4!=0).map(|i| ("paged".into(),format!("m{i:03}"))).collect::<Vec<_>>());
     }
@@ -1517,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_folder_groups_locally_and_stamps_every_action_member() {
+    fn a_shared_folder_stamps_every_action_member_of_an_anchored_conversation() {
         let row = |id: &str, day: usize| json!({"id": id, "threadId": "thread",
             "mailboxIds": {"box": true}, "receivedAt": format!("2026-12-{day:02}T10:00:00Z")});
         let mut c = Client::fake("https://mail.example.test", "own", &[], move |calls| {
@@ -1526,16 +1639,13 @@ mod tests {
                 assert_eq!(args["accountId"], "shared");
                 let result = match call[0].as_str().unwrap() {
                     "Mailbox/get" => json!({"list": [{"id": "box", "role": "inbox"}]}),
-                    "Email/query" if args["limit"] == 0 => {
-                        assert_eq!(args["collapseThreads"], true);
-                        json!({"ids": [], "total": 1})
-                    }
                     "Email/query" => {
-                        assert!(args.get("collapseThreads").is_none());
+                        assert_eq!(args["collapseThreads"], true);
+                        assert_eq!(args["anchor"], "prev");
                         assert_eq!(args["filter"], json!({"inMailbox": "box"}));
-                        json!({"ids": ["new", "old"]})
+                        json!({"ids": ["new"], "position": 1, "total": 2})
                     }
-                    "Email/get" if args.get("#ids").is_some() => json!({"list": [row("old", 1), row("new", 2)]}),
+                    "Email/get" if args.get("#ids").is_some() => json!({"list": [row("new", 2)]}),
                     "Email/get" => {
                         assert_eq!(args["ids"], json!(["old"]));
                         json!({"list": [row("old", 1)]})
@@ -1549,14 +1659,14 @@ mod tests {
         c.session["accounts"]["shared"]["accountCapabilities"]["urn:ietf:params:jmap:mail"] = json!({});
         c.set_live_session(c.session.clone());
         let login = c.login_key().to_owned();
-        let (rows, total, counts) = fetch_shared(&c, &login, "shared", &json!({"inMailbox":"box"}), 0, 50, true).unwrap();
+        let page = fetch_shared(&c, &login, "shared", &json!({"inMailbox":"box"}), 1, Some("prev"), 50, true).unwrap();
         let rep = row_id(&login, Some("shared"), "new");
         let old = row_id(&login, Some("shared"), "old");
-        assert_eq!(total, 1);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["id"], rep);
-        assert_eq!(counts[&row_id(&login, Some("shared"), "thread")], 2);
-        assert_eq!(crate::thread_rows::action_ids(&rows, std::slice::from_ref(&rep)), [rep.clone(), old]);
+        assert_eq!(page.total, 2);
+        assert_eq!(page.emails.len(), 1);
+        assert_eq!(page.emails[0]["id"], rep);
+        assert_eq!(page.threads[&row_id(&login, Some("shared"), "thread")], 2);
+        assert_eq!(crate::thread_rows::action_ids(&page.emails, std::slice::from_ref(&rep)), [rep.clone(), old]);
     }
 
     #[test]

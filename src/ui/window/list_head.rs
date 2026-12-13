@@ -206,7 +206,11 @@ impl Shell {
     }
 
     fn mark_all_read_allowed(&self) -> bool {
-        if mail::list_loading() || self.conn.down() || mail::list_scope_reason().is_some() { return false; }
+        if self.conn.down() { return false; }
+        if self.search_pending() {
+            return matches!(self.session, Session::Live { .. } | Session::Demo { .. });
+        }
+        if mail::list_loading() || mail::list_scope_reason().is_some() { return false; }
         let filter = mail::list_filter();
         match &self.session {
             Session::Live { client } => mail::list_scope().is_some_and(|scope| scope.can_write()) &&
@@ -219,6 +223,13 @@ impl Shell {
     }
 
     pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.search_pending() {
+            self.run_search(cx, false);
+            if mail::list_loading() {
+                self.fm.mark_read_after_search = Some(mail::list_generation());
+                return;
+            }
+        }
         if !self.mark_all_read_allowed() || self.fm.pending_read.is_some() { return; }
         let generation = mail::list_generation();
         let loaded = self.loaded_mark_read_ids();
@@ -290,6 +301,10 @@ impl Shell {
             let plan = resolve().and_then(|scope| scope.prepare(&loaded));
             post::hop(move |sh, cx| {
                 if !sh.is_live(&client) || mail::list_generation() != generation || sh.fm.ask.is_some() { return; }
+                if displayed.is_some() && sh.search_pending() {
+                    sh.run_search(cx, false);
+                    return;
+                }
                 if displayed.as_ref().is_some_and(|scope| !mail::list_scope().is_some_and(|current| Arc::ptr_eq(&current, scope))) {
                     sh.status = "The list changed. Run Mark all as read again.".as_warning();
                     return cx.request_redraw_all();
@@ -338,6 +353,10 @@ impl Shell {
         let Some((generation, details, pending)) = self.fm.pending_read.take() else { return; };
         if !yes || generation != mail::list_generation() {
             return cx.request_redraw_all();
+        }
+        if matches!(&pending, PendingRead::Live(Some(_), _) | PendingRead::Demo(..)) && self.search_pending() {
+            self.run_search(cx, false);
+            return;
         }
         match pending {
             PendingRead::Live(scope, plan) => {
@@ -533,7 +552,7 @@ impl Shell {
         if self.selection_bar() { return self.draw_selection_bar(p, head); }
         let pal = self.col.pal;
         let m = self.m;
-        if self.searching.is_some() { return self.draw_results_head(p, head); }
+        if self.searching.is_some() || !self.search.text().trim().is_empty() { return self.draw_results_head(p, head); }
         let name = self.list_title();
         let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
         let tabs = if self.tabs_shown() {
@@ -591,7 +610,7 @@ impl Shell {
         p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), "Results", pal.text, tw + 1.0);
         self.head_geo.push((HeadPart::Name, nr));
         let (total, _) = mail::list_counts();
-        let found = if mail::list_loading() { "Searching\u{2026}".to_string() }
+        let found = if self.search_pending() || mail::list_loading() { "Searching\u{2026}".to_string() }
             else if mail::list_scope().is_some_and(|scope| !scope.failures.is_empty()) { format!("{} found · Partial results", fmt_count(total)) }
             else { format!("{} found in {}", fmt_count(total), self.search_scope_title()) };
         p.text(Face::Ui, m.text_small, nr.right() + 6.0, head.cy(), &found, pal.muted, head.w - tw - 140.0);

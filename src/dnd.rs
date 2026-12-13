@@ -47,8 +47,7 @@ pub fn mail_drop_action(t: &MailDrop, msgs: &[Value]) -> Option<(String, Vec<Str
             (!ids.is_empty()).then(|| (format!("move:{f}"), ids))
         }
         MailDrop::Tag(tag) => {
-            let kw = format!("$label:{tag}");
-            let all = !msgs.is_empty() && msgs.iter().all(|m| m["keywords"][kw.as_str()] == true);
+            let all = !msgs.is_empty() && msgs.iter().all(|m| crate::tags::has(m, tag));
             let ids: Vec<String> = msgs.iter().filter_map(id).collect();
             (!ids.is_empty()).then(|| (format!("{}:{tag}", if all { "untag" } else { "tag" }), ids))
         }

@@ -114,11 +114,7 @@ pub fn tokenize(raw: &str) -> Vec<Token> {
             let key: String = ch[i..j].iter().collect();
             let mut k = j + 1;
             if at(k) == Some('"') {
-                k += 1;
-                let vs = k;
-                while k < ch.len() && ch[k] != '"' { k += 1; }
-                let value: String = ch[vs..k].iter().collect();
-                if k < ch.len() { k += 1; }
+                let (value, k) = read_phrase(&ch, k);
                 out.push(Token { key: Some(key.to_lowercase()), value, quoted: true, original: ch[start..k].iter().collect() });
                 i = k;
                 continue;
@@ -137,10 +133,7 @@ pub fn tokenize(raw: &str) -> Vec<Token> {
             continue;
         }
         if ch[i] == '"' {
-            let mut k = i + 1;
-            while k < ch.len() && ch[k] != '"' { k += 1; }
-            let value: String = ch[i + 1..k].iter().collect();
-            if k < ch.len() { k += 1; }
+            let (value, k) = read_phrase(&ch, i);
             out.push(Token { key: None, value, quoted: true, original: ch[start..k].iter().collect() });
             i = k;
             continue;
@@ -154,13 +147,46 @@ pub fn tokenize(raw: &str) -> Vec<Token> {
     out
 }
 
+fn read_phrase(chars: &[char], start: usize) -> (String, usize) {
+    let mut i = start + 1;
+    let mut value = String::new();
+    while let Some(&ch) = chars.get(i) {
+        i += 1;
+        match ch {
+            '"' => break,
+            '\\' if chars.get(i).is_some_and(|next| matches!(next, '"' | '\'' | '\\')) => {
+                value.push(chars[i]);
+                i += 1;
+            }
+            _ => value.push(ch),
+        }
+    }
+    (value, i)
+}
+
+fn encode_phrase(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len() + 2);
+    encoded.push('"');
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\'' | '\\') { encoded.push('\\'); }
+        encoded.push(ch);
+    }
+    encoded.push('"');
+    encoded
+}
+
+pub fn field_value(value: &str) -> String {
+    if value.contains(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\\')) { encode_phrase(value) }
+    else { value.to_owned() }
+}
+
 pub fn parse(raw: &str) -> Parsed {
     let mut p = Parsed { raw: raw.to_string(), ..Default::default() };
     let mut text: Vec<String> = vec![];
     let mut push = |p: &mut Parsed, v: &str, quoted: bool| {
         let t = v.trim();
         if t.is_empty() { return; }
-        text.push(if quoted { format!("\"{t}\"") } else { t.to_string() });
+        text.push(if quoted { encode_phrase(t) } else { t.to_string() });
         p.terms.push(t.to_lowercase());
     };
     for tok in tokenize(raw) {
@@ -277,12 +303,10 @@ pub fn split_search_text(raw: &str) -> Vec<String> {
     while i < ch.len() {
         if ch[i].is_whitespace() { i += 1; continue; }
         if ch[i] == '"' {
-            let mut k = i + 1;
-            while k < ch.len() && ch[k] != '"' { k += 1; }
-            let phrase: String = ch[i + 1..k].iter().collect();
+            let (phrase, end) = read_phrase(&ch, i);
             let phrase = phrase.trim();
-            if !phrase.is_empty() { parts.push(format!("\"{phrase}\"")); }
-            i = (k + 1).min(ch.len());
+            if !phrase.is_empty() { parts.push(encode_phrase(phrase)); }
+            i = end;
             continue;
         }
         let mut k = i;
@@ -337,13 +361,10 @@ fn day_bound(d: &str, end: bool) -> Option<String> {
     Some(local.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// The keyword prefixes a tag is stored under (TAG_KEYWORD_PREFIXES).
-const TAG_KEYWORD_PREFIXES: [&str; 2] = ["$label:", "$color:"];
-
 /// "No tags": one `notKeyword` per known tag and prefix (untaggedConditions); JMAP cannot ask
 /// for "no keyword starting with".
 pub fn untagged_conditions(tag_ids: &[String]) -> Vec<Value> {
-    tag_ids.iter().flat_map(|id| TAG_KEYWORD_PREFIXES.iter().map(move |pre| json!({"notKeyword": format!("{pre}{id}")}))).collect()
+    tag_ids.iter().flat_map(|id| crate::tags::keywords(id).map(|keyword| json!({"notKeyword": keyword}))).collect()
 }
 
 /// The mail conditions of a parsed query (buildJMAPFilter), without the folder scope; the
@@ -366,8 +387,7 @@ pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
     } else {
         for (key, value, phrase) in &p.field_terms {
             if *phrase {
-                let escaped = value.replace('\\', "\\\\").replace('\'', "\\'").replace('"', "\\\"");
-                c.push(json!({*key: format!("\"{escaped}\"")}));
+                c.push(json!({*key: encode_phrase(value)}));
             } else { c.extend(text_conditions(value, key)); }
         }
     }

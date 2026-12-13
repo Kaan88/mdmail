@@ -1194,6 +1194,31 @@ impl Client {
         Ok((state.into(), list.clone()))
     }
 
+    /// The final scope check reads the mailbox selection and Email state in the same request.
+    pub(crate) fn read_scope_snapshot(&self) -> R<(Vec<Value>, String)> {
+        let reply = self.call(json!([
+            ["Mailbox/get", {"accountId": self.account, "ids": null, "properties": MAILBOX_PROPERTIES}, "m"],
+            ["Email/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "e"],
+        ]))?;
+        let boxes = reply.iter().find(|r| r[0] == "Mailbox/get" && r[2] == "m")
+            .and_then(|r| r[1]["list"].as_array()).ok_or("The server did not confirm the mailbox selection.")?;
+        if boxes.len() >= self.max_get() {
+            // A capped Mailbox/get needs a paged read. Check its state again together
+            // with Email state so an intervening mailbox change invalidates the result.
+            let (boxes, mailbox_state) = self.mailboxes_with_state()?;
+            let reply = self.call(json!([
+                ["Mailbox/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "m"],
+                ["Email/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "e"],
+            ]))?;
+            let state = reply.iter().find(|r| r[0] == "Mailbox/get" && r[2] == "m").and_then(|r| r[1]["state"].as_str());
+            if state.is_none() || state != mailbox_state.as_deref() {
+                return Err("The mailboxes changed during verification. Run Mark all as read again.".into());
+            }
+            return Ok((boxes, read_state_at(&reply, "e")?));
+        }
+        Ok((boxes.clone(), read_state_at(&reply, "e")?))
+    }
+
     /// None is an explicit stateMismatch. The caller must re-read before another attempt.
     pub(crate) fn email_set_in_state(&self, state: &str, mut args: Value) -> R<Option<Value>> {
         args["accountId"] = json!(self.account);
@@ -1273,6 +1298,10 @@ impl Client {
         self.list_page_sorted(filter, position, anchor, limit, self.folder_list_sort(collapse), collapse)
     }
 
+    pub(crate) fn list_page_recent(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize, collapse: bool) -> R<ListPage> {
+        self.list_page_sorted(filter, position, anchor, limit, list_sort(), collapse)
+    }
+
     fn folder_list_sort(&self, collapse: bool) -> Value {
         let mut sort = list_sort();
         // For a collapsed query the pin ranks the thread, leaving the newest
@@ -1315,7 +1344,7 @@ impl Client {
             }
             if r.len() != 3 { return Err("The server returned an incomplete list page.".into()); }
             let states = &r[1..];
-            let ids = list_query_ids(&r[0][1], anchor.is_none().then_some(position), limit)?;
+            let ids = list_page_ids(&r[0][1], position, limit, anchor)?;
             let mut emails = self.get_email_exact(&self.account, ids, &props)?;
             for m in &mut emails { self.annotate_sender(m, false); }
             let order: HashMap<&str, usize> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
@@ -1355,7 +1384,7 @@ impl Client {
         if let Some(err) = r.iter().find(|x| x[0] == "error") { return Err(method_error(&err[1])); }
         if r.len() != 3 { return Err("The server returned an incomplete list page.".into()); }
         let mut emails = r[1][1]["list"].as_array().cloned().ok_or("The server returned an incomplete list page.")?;
-        let ids = list_query_ids(&r[0][1], anchor.is_none().then_some(position), limit)?;
+        let ids = list_page_ids(&r[0][1], position, limit, anchor)?;
         validate_email_ids(ids, &emails)?;
         let order: HashMap<_, _> = ids.iter().enumerate().filter_map(|(i, id)| Some((id.as_str()?, i))).collect();
         emails.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
@@ -3913,6 +3942,23 @@ pub(crate) fn validate_email_ids(ids: &[Value], rows: &[Value]) -> R<()> {
     }
     if !expected.is_empty() { return Err(bad.into()); }
     Ok(())
+}
+
+fn read_state_at(replies: &[Value], call_id: &str) -> R<String> {
+    replies.iter().find(|r| r[0] == "Email/get" && r[2] == call_id)
+        .and_then(|r| r[1]["state"].as_str()).map(str::to_owned)
+        .ok_or_else(|| "The server did not return the message state.".into())
+}
+
+pub(crate) const LIST_PAGE_STALLED: &str = "The anchored mail page did not advance.";
+
+fn list_page_ids<'a>(query: &'a Value, position: usize, limit: usize, anchor: Option<&str>) -> R<&'a [Value]> {
+    if anchor.is_some() && limit > 0 && query["ids"].as_array().is_some_and(Vec::is_empty)
+        && query["total"].as_u64().is_some_and(|total| query["position"].as_u64().unwrap_or(position as u64) < total)
+    {
+        return Err(LIST_PAGE_STALLED.into());
+    }
+    list_query_ids(query, anchor.is_none().then_some(position), limit)
 }
 
 pub(crate) fn list_query_ids(query: &Value, position: Option<usize>, limit: usize) -> R<&[Value]> {

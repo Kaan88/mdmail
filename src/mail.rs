@@ -25,6 +25,8 @@ struct ListState {
     generation: u64,
     /// States of what is loaded, for Email/queryChanges + Email/changes + Thread/changes.
     sync: Option<SyncStates>,
+    /// State of the paged query, even when the server cannot calculate deltas.
+    query_state: Option<String>,
     syncing: bool,
     sync_again: bool,
     /// Rows at the top that are the unread-first section (0 = not an unread-first list).
@@ -564,17 +566,11 @@ pub fn patch_mailboxes(f: impl FnOnce(&mut Vec<Value>)) {
 // ---------------- tags ----------------
 
 pub fn tag_filter(id: &str) -> Value {
-    let conditions = crate::mail_scope::TAG_PREFIXES.map(|prefix| json!({"hasKeyword": format!("{prefix}{id}")}));
+    let conditions = crate::tags::keywords(id).map(|keyword| json!({"hasKeyword": keyword}));
     json!({"operator": "OR", "conditions": conditions})
 }
 
-pub fn message_has_tag(message: &Value, id: &str) -> bool {
-    crate::mail_scope::TAG_PREFIXES.iter().any(|prefix| message["keywords"][format!("{prefix}{id}")] == true)
-}
-
-pub(crate) fn tag_id(keyword: &str) -> Option<&str> {
-    crate::mail_scope::TAG_PREFIXES.iter().find_map(|prefix| keyword.strip_prefix(prefix))
-}
+use crate::tags::{has as message_has_tag, id_of_keyword as tag_id};
 
 fn required_tag(filter: &Value) -> Option<&str> {
     if let Some(id) = filter["hasKeyword"].as_str().and_then(tag_id) { return Some(id); }
@@ -870,12 +866,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
     let kw = &m["keywords"];
     let id = m["id"].as_str().unwrap_or("").to_string();
     let tag_ids: std::collections::BTreeSet<&str> = crate::thread_rows::members(m)
-        .flat_map(|m| m["keywords"].as_object().into_iter().flat_map(|o| o.iter()))
-        .filter_map(|(k, on)| {
-            if crate::thread_rows::is_conversation(m) {
-                (*on == true).then(|| crate::mail_scope::TAG_PREFIXES.iter().find_map(|prefix| k.strip_prefix(prefix))).flatten()
-            } else { k.strip_prefix("$label:") }
-        }).collect();
+        .flat_map(crate::tags::message_ids).collect();
     let login = crate::unified::parse_row(&id).map_or(ctx.login.as_str(), |(login, _, _)| login);
     let defs = ctx.tdefs.get(login).unwrap_or(&ctx.default_tags);
     let tags: Vec<Color> = tag_ids.iter().map(|k| tag_color(defs, k)).collect();
@@ -1233,11 +1224,11 @@ pub fn fetch_view(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_
         page.mail_scope = Some(Arc::new(scope));
         return Ok((page, 0));
     }
-    let scope = crate::mail_scope::ResolvedScope::local(c, &filter, request)?;
-    let (mut page, section) = match scope.sources.first() {
+    let mut scope = crate::mail_scope::ResolvedScope::local(c, &filter, request)?;
+    let (mut page, section) = match scope.sources.first_mut() {
         None => (Default::default(), 0),
         Some(source) if source.no_tags => {
-            let (page, section) = filtered_local_page(source, 0, n, collapse, unread_first)?;
+            let (page, section, _) = filtered_local_page(source, 0, n, collapse, unread_first)?;
             (plain(page), section)
         }
         Some(source) => fetch_list(c, resolved_filter(filter, source), n, loaded, unread_first, collapse)?,
@@ -1253,8 +1244,8 @@ fn resolved_filter(mut filter: Value, source: &crate::mail_scope::Source) -> Val
     } else { source.filter.clone() }
 }
 
-fn filtered_local_page(src: &crate::mail_scope::Source, pos: usize, n: usize, collapse: bool, unread_first: Option<usize>) -> Result<(crate::unified::Page, usize), String> {
-    let ((mut rows, total, threads), section) = src.filtered_page(pos, n, collapse, unread_first)?;
+fn filtered_local_page(src: &mut crate::mail_scope::Source, pos: usize, n: usize, collapse: bool, unread_first: Option<usize>) -> Result<(crate::unified::Page, usize, bool), String> {
+    let ((mut rows, total, threads), section, restarted) = src.filtered_page(pos, n, collapse, unread_first)?;
     let route = &src.route;
     if route.shared {
         let key = route.key();
@@ -1265,7 +1256,7 @@ fn filtered_local_page(src: &crate::mail_scope::Source, pos: usize, n: usize, co
             }
         }
     }
-    Ok(((rows, total, threads), section))
+    Ok(((rows, total, threads), section, restarted))
 }
 
 fn fetch_unread_conversations(c: &Client, filter: &Value, size: usize, n: usize) -> Result<(crate::jmap::ListPage, usize), String> {
@@ -1339,16 +1330,7 @@ fn fetch(c: &Client, filter: Value, n: usize, loaded: &[Value], collapse: bool) 
 fn scoped_list_page(c: &Client, filter: Value, position: usize, anchor: Option<&str>, limit: usize, collapse: bool) -> Page {
     let Some(account) = filter["__sharedAccount"].as_str() else { return c.list_page(filter, position, anchor, limit, collapse); };
     let login = filter["__sharedLogin"].as_str().ok_or("The shared mailbox has no login.")?;
-    if collapse {
-        return crate::unified::fetch_shared(c, login, account, &filter["filter"], position, limit, true).map(plain);
-    }
-    if !c.account_has("urn:ietf:params:jmap:mail", account) { return Err("This mailbox is no longer shared.".into()); }
-    let scoped = c.scoped(account);
-    let mut page = scoped.list_page(filter["filter"].clone(), position, anchor.map(crate::unified::real_id), limit, false)?;
-    let source = crate::unified::source_key(login, Some(account));
-    for row in &mut page.emails { crate::unified::tag_row(row, login, Some(account), &source); }
-    page.threads = page.threads.into_iter().map(|(id, n)| (crate::unified::row_id(login, Some(account), &id), n)).collect();
-    Ok(page)
+    crate::unified::fetch_shared(c, login, account, &filter["filter"], position, anchor, limit, collapse)
 }
 
 #[cfg(test)]
@@ -1764,6 +1746,7 @@ pub fn start_view(filter: Value, request: crate::mail_scope::Request) -> ListLoa
         // the rows and states still belong to the previous list: a sync before the first page
         // arrives must not run the new filter against them
         l.sync = None;
+        l.query_state = None;
         l.loading = true;
         l.unread_first = unread_first_size(&filter);
         (l.generation, l.unread_first)
@@ -1789,7 +1772,8 @@ pub fn list_loaded(c: &Client, generation: u64, res: Result<(crate::jmap::ListPa
                         l.filter = resolved_filter(l.filter.clone(), source);
                     }
                 }
-                l.sync = states_of(c, &p); *l.emails_mut() = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
+                l.sync = states_of(c, &p); l.query_state = p.query_state;
+                *l.emails_mut() = p.emails; l.total = p.total; l.threads = p.threads; l.section = section;
                 Ok(l.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
             }
             Err(e) => { l.emails_mut().clear(); l.total = 0; l.section = 0; l.sync = None; Err(e) }
@@ -1865,6 +1849,11 @@ pub fn list_refreshed(c: &Client, generation: u64, res: Result<(crate::jmap::Lis
     // (a newer view of the list - a sync, a reload - cleared `cached`: it wins over this answer)
     if LIST.with(|l| { let l = l.borrow(); l.cached.is_none_or(|c| c.1 != l.actions) }) { return false; }
     if res.is_err() { return false; }
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        l.cached = None;
+        l.syncs += 1;
+    });
     list_loaded(c, generation, res).is_some()
 }
 
@@ -1915,9 +1904,14 @@ fn retain_selection(st: &mut ListState, before: &[Value]) {
 pub struct MoreLoad {
     generation: u64,
     removals: u64,
+    syncs: u64,
     filter: Value,
+    request: crate::mail_scope::Request,
     pos: usize,
     anchor: Option<String>,
+    total: usize,
+    query_state: Option<String>,
+    loaded: Arc<HashSet<String>>,
     unified: Option<HashMap<String, usize>>,
     scope: Option<Arc<crate::mail_scope::ResolvedScope>>,
     collapse: bool,
@@ -1943,7 +1937,10 @@ pub fn start_more() -> Option<MoreLoad> {
             let anchor = l.emails.iter().rev().filter_map(|m| m["id"].as_str()).find(|i| !l.extra.contains(*i)).map(String::from);
             (l.filter.clone(), server_len(&l), anchor)
         };
-        Some(MoreLoad { generation: l.generation, removals: l.removals, filter, pos, anchor, unified, scope: l.scope.clone(), collapse: l.collapse, unread_first: l.unread_first })
+        let loaded = l.emails.iter().filter_map(|m| m["id"].as_str()).filter(|id| !l.extra.contains(*id)).map(str::to_owned).collect();
+        Some(MoreLoad { generation: l.generation, removals: l.removals, syncs: l.syncs, filter, request: l.request.clone(), pos, anchor,
+            total: l.total, query_state: l.query_state.clone(), loaded: Arc::new(loaded),
+            unified, scope: l.scope.clone(), collapse: l.collapse, unread_first: l.unread_first })
     })
 }
 
@@ -1952,10 +1949,18 @@ pub type MorePage = Result<(crate::jmap::ListPage, crate::unified::SourceFailure
 /// Fetch the next page (blocking: a worker thread).
 pub fn fetch_more(c: &Client, m: &MoreLoad) -> MorePage {
     if m.unified.is_none() {
-        if let Some(source) = m.scope.as_ref().and_then(|scope| scope.sources.first()).filter(|source| source.no_tags) {
-            let replace = m.unread_first.is_some() || (m.collapse && source.route.shared);
-            let (pos, size) = if replace { (0, m.pos.saturating_add(page_size())) } else { (m.pos, page_size()) };
-            return filtered_local_page(source, pos, size, m.collapse, m.unread_first).map(|(page, _)| (plain(page), HashMap::new()));
+        if let Some(mut scope) = m.scope.as_deref().cloned() {
+            scope.restarted.clear();
+            if let Some(source) = scope.sources.first_mut().filter(|source| source.no_tags) {
+                let (pos, size) = if m.unread_first.is_some() { (0, m.pos.saturating_add(page_size())) } else { (m.pos, page_size()) };
+                let (page, _, restarted) = filtered_local_page(source, pos, size, m.collapse, m.unread_first)?;
+                if restarted { scope.restarted.insert(source.route.key()); }
+                let mut page = plain(page);
+                page.mail_scope = Some(Arc::new(scope));
+                return Ok((page, HashMap::new()));
+            }
+        } else {
+            return restart_local_page(c, m);
         }
     }
     if let Some(size) = m.unread_first {
@@ -1968,7 +1973,7 @@ pub fn fetch_more(c: &Client, m: &MoreLoad) -> MorePage {
         // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
         Some(pos) => {
             let scope = m.scope.as_deref().ok_or("The list scope is unavailable.")?.clone();
-            let (page, scope) = crate::unified::page_resolved(scope, pos, &HashMap::new(), page_size(), m.collapse);
+            let (page, scope) = crate::unified::page_resolved_with(scope, pos, &HashMap::new(), page_size(), m.collapse, m.loaded.clone());
             let failures = scope.failures.clone();
             let mut page = plain(page);
             page.mail_scope = Some(Arc::new(scope));
@@ -1980,9 +1985,28 @@ pub fn fetch_more(c: &Client, m: &MoreLoad) -> MorePage {
             if let Some(source) = m.scope.as_ref().and_then(|scope| scope.sources.first()) {
                 if m.unread_first.is_none() { filter = resolved_filter(filter, source); }
             }
-            scoped_list_page(c, filter, m.pos, m.anchor.as_deref(), page_size(), m.collapse).map(|page| (page, HashMap::new()))
+            let page = match scoped_list_page(c, filter, m.pos, m.anchor.as_deref(), page_size(), m.collapse) {
+                Err(error) if error == crate::jmap::LIST_PAGE_STALLED => return restart_local_page(c, m),
+                result => result?,
+            };
+            if page.total != m.total || page.query_state != m.query_state
+                || page.emails.iter().any(|mrow| mrow["id"].as_str().is_some_and(|id| m.loaded.contains(id)))
+                || (page.emails.is_empty() && m.pos < page.total) {
+                return restart_local_page(c, m);
+            }
+            Ok((page, HashMap::new()))
         }
     }
+}
+
+/// Verify a cached or shifted query through the requested scroll depth before using it for actions.
+fn restart_local_page(c: &Client, m: &MoreLoad) -> MorePage {
+    let (mut page, _) = fetch_view(c, m.filter.clone(), m.pos.saturating_add(page_size()), &[], m.unread_first, m.collapse, m.request.clone())?;
+    if let Some(scope) = page.mail_scope.as_mut() {
+        let scope = Arc::make_mut(scope);
+        scope.restarted.insert(crate::unified::source_key(c.login_key(), m.filter["__sharedAccount"].as_str()));
+    }
+    Ok((page, HashMap::new()))
 }
 
 /// What a landed page asks of the rows.
@@ -2002,19 +2026,21 @@ pub fn more_loaded(m: &MoreLoad, res: MorePage) -> (MoreLanded, Option<String>) 
         let mut l = l.borrow_mut();
         if l.generation != m.generation { return (MoreLanded::Dropped, None); }
         l.loading = false;
-        if l.removals != m.removals { return (MoreLanded::Dropped, None); }
+        if l.removals != m.removals || l.syncs != m.syncs { return (MoreLanded::Dropped, None); }
         let (mut p, failures) = match res {
             Ok(result) => result,
             Err(error) => { l.scope = None; return (MoreLanded::Rebuild, Some(error)); }
         };
-        if let Some(scope) = p.mail_scope.take() { l.scope = Some(scope); }
+        let restarted = p.mail_scope.as_ref().map(|scope| &scope.restarted);
         let error = (!failures.is_empty()).then(|| crate::unified::source_errors(&failures));
         *l.by_id.get_mut() = None;
         // a page of another list state: the rows no longer form one snapshot, so the next sync
         // re-queries in full
-        if l.sync.as_ref().map(|s| Some(&s.query)) != Some(p.query_state.as_ref()) { l.sync = None; }
+        if l.query_state != p.query_state { l.sync = None; }
+        l.query_state = p.query_state.take();
         let before = l.emails.len();
-        let replaced = m.unread_first.is_some() || (m.collapse && (m.unified.is_some() || m.filter["__sharedAccount"].is_string()));
+        let replaced = m.unread_first.is_some()
+            || (m.unified.is_none() && restarted.is_some_and(|sources| !sources.is_empty()));
         let landed = if replaced {
             if !failures.is_empty() {
                 p.emails.extend(l.emails.iter().filter(|row| {
@@ -2030,8 +2056,21 @@ pub fn more_loaded(m: &MoreLoad, res: MorePage) -> (MoreLanded, Option<String>) 
             MoreLanded::Rebuild
         } else if l.filter["unified"] == true {
             // merge cursor: rows from every source, re-ordered by time
+            let before = restarted.filter(|sources| !sources.is_empty()).map(|sources| {
+                let before = l.emails.clone();
+                l.emails.retain(|m| m["__src"].as_str().is_none_or(|key| !sources.contains(key)));
+                l.threads.retain(|id, _| crate::unified::parse_row(id).is_none_or(|(login, account, _)| {
+                    !sources.contains(&crate::unified::source_key(login, account))
+                }));
+                before
+            });
             l.emails.extend(p.emails);
             crate::unified::merge_sorted(&mut l.emails);
+            if let Some(before) = before {
+                retain_selection(&mut l, &before);
+                let fresh = l.emails.clone();
+                restore_kept(&mut l, before, &fresh);
+            }
             MoreLanded::Rebuild
         } else {
             let identity = |m: &Value| {
@@ -2046,6 +2085,13 @@ pub fn more_loaded(m: &MoreLoad, res: MorePage) -> (MoreLanded, Option<String>) 
             // the page appended after the loaded rows: build only those
             if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(before) }
         };
+        if let Some(scope) = p.mail_scope.take() {
+            if l.filter["unified"] != true {
+                if let Some(source) = scope.sources.first() { l.filter = resolved_filter(l.filter.clone(), source); }
+            }
+            l.scope = Some(scope);
+            l.cached = None;
+        }
         l.total = if error.is_some() { l.total.max(p.total) } else { p.total };
         l.threads.extend(p.threads);
         (landed, error)
@@ -2118,6 +2164,7 @@ pub fn sync_landed(c: &Client, j: SyncJob, res: Result<Option<crate::jmap::ListD
                 // cached bodies take the new keywords; what left the list or a changed thread is re-read
                 crate::bodycache::with(|b| b.on_sync(&c.account_scope(), d.emails.iter(), &d.removed, &d.destroyed_threads));
                 retain_selection(st, &j.loaded);
+                st.query_state = Some(d.query_state.clone());
                 st.sync = Some(SyncStates { account: s.account.clone(), query: d.query_state, email: d.email_state, thread: d.thread_state });
                 release_due(st, j.seq);
                 (false, again)
@@ -2159,6 +2206,7 @@ pub fn reload_landed(c: &Client, j: &ReloadJob, res: Result<(crate::jmap::ListPa
             }
             l.cached = None;
             l.sync = states_of(c, &p);
+            l.query_state = p.query_state;
             let fresh = p.emails.clone();
             let before = std::mem::replace(l.emails_mut(), p.emails);
             l.total = p.total; l.threads = p.threads; l.section = section;
@@ -3696,6 +3744,32 @@ mod tests {
 
     fn list_state(emails: Vec<serde_json::Value>) -> ListState {
         ListState { emails, total: 100, threads: HashMap::new(), ..Default::default() }
+    }
+
+    #[test]
+    fn imported_color_tags_match_list_reader_drop_and_discovery() {
+        let load = start_list(tag_filter("blue"));
+        let make = |id, keywords| json!({"id": id, "mailboxIds":{"inbox":true}, "keywords": keywords});
+        let legacy = make("color", json!({"$color:blue":true}));
+        let both = make("both", json!({"$label:blue":true,"$color:blue":true}));
+        let off = make("off", json!({"$color:blue":false}));
+        let messages = vec![legacy.clone(), both.clone(), off];
+        list_landed_local(load.generation, crate::jmap::ListPage { total: 3, emails: messages.clone(), ..Default::default() });
+        let names: HashMap<_, _> = list_rows().into_iter().filter(|m| !m.id.is_empty()).map(|m| (m.id, m.tag_names)).collect();
+        assert_eq!(names["color"], ["Blue"]);
+        assert_eq!(names["both"], ["Blue"]);
+        assert!(names["off"].is_empty());
+        assert_eq!(crate::ui::reader_pane::tag_chips(&legacy).iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["Blue"]);
+        assert_eq!(crate::ui::reader_pane::tag_chips(&both).len(), 1);
+        assert_eq!(crate::dnd::mail_drop_action(&crate::dnd::MailDrop::Tag("blue".into()), &[legacy, both]),
+            Some(("untag:blue".into(), vec!["color".into(), "both".into()])));
+        assert_eq!(crate::tags::discover(&messages).found, [("blue".into(), 2)]);
+        let (source, writes) = crate::unified::scope_tests::fixture("tagged-r7", "fixture",
+            vec![json!({"id":"inbox","role":"inbox"})], messages);
+        let (page, _) = fetch_view(&source.client, tag_filter("blue"), 50, &[], None, false, Default::default()).unwrap();
+        assert_eq!(page.emails.iter().filter_map(|m| m["id"].as_str()).collect::<Vec<_>>(), ["color", "both"]);
+        page.mail_scope.unwrap().prepare(&Default::default()).unwrap().write();
+        assert_eq!(*writes.lock().unwrap(), [("tagged-r7".into(),"color".into()), ("tagged-r7".into(),"both".into())]);
     }
 
     #[test]

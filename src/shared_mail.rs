@@ -104,7 +104,7 @@ fn source_rights(action: &str, read_after: bool) -> &'static [&'static str] {
         "delete" if read_after => &["mayRemoveItems", "maySetSeen"],
         "spam" | "notspam" => &["mayRemoveItems", "maySetKeywords"],
         "delete" | "archive" | "move" => &["mayRemoveItems"],
-        a if mail::action_keyword(a).is_some_and(|(keyword, _)| mail::tag_id(&keyword).is_some()) => &["maySetKeywords"],
+        a if mail::action_keyword(a).is_some_and(|(keyword, _)| crate::tags::id_of_keyword(&keyword).is_some()) => &["maySetKeywords"],
         a if a.starts_with("move:") || a.starts_with("movein:") || a.starts_with("moveto:") => &["mayRemoveItems"],
         _ => &[],
     }

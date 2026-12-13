@@ -229,8 +229,6 @@ fn draw_panel_field(p: &mut Painter, pal: &mdshared_ui::theme::Palette, small: f
     r
 }
 
-fn quoted(v: &str) -> String { if v.contains(char::is_whitespace) { format!("\"{v}\"") } else { v.to_string() } }
-
 /// What a term of the search text is to the Filters panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind { Keep, Words, Op(usize), After, Attach, Read, Star, Untagged }
@@ -324,7 +322,7 @@ fn compose(raw: &str, init: &Controls, cur: &Controls) -> String {
             Kind::Words => Some(cur.words.trim().to_string()).filter(|w| !w.is_empty()),
             Kind::Op(i) => {
                 let v = cur.ops[i as usize].trim();
-                op_value_ok(i as usize, v).then(|| format!("{}:{}", FIELD_OPS[i as usize], quoted(v)))
+                op_value_ok(i as usize, v).then(|| format!("{}:{}", FIELD_OPS[i as usize], gsearch::field_value(v)))
             }
             Kind::After => cur.after.as_ref().map(|a| format!("after:{a}")),
             Kind::Read => match cur.read { State::On => Some("is:unread".into()), State::Off => Some("is:read".into()), _ => None },
@@ -350,7 +348,7 @@ fn compose(raw: &str, init: &Controls, cur: &Controls) -> String {
             if value == old.value.trim() { out.push(t.original); }
             else if !value.is_empty() {
                 out.push(match k {
-                    Kind::Op(i) => format!("{}:{}", FIELD_OPS[i], quoted(value)),
+                    Kind::Op(i) => format!("{}:{}", FIELD_OPS[i], gsearch::field_value(value)),
                     Kind::After => format!("after:{value}"),
                     _ => value.to_owned(),
                 });
@@ -421,15 +419,60 @@ mod tests {
     }
 
     fn assert_editor_scope(query: &str, messages: Vec<serde_json::Value>, wanted: &str) {
+        assert_editor_ids(query, messages, &[wanted]);
+    }
+
+    fn assert_editor_ids(query: &str, messages: Vec<serde_json::Value>, wanted: &[&str]) {
         use crate::mail_scope::{LocalView, Request};
         use serde_json::json;
         let (source, writes) = crate::unified::scope_tests::fixture("editor-account", "fixture",
             vec![json!({"id":"inbox","role":"inbox"}), json!({"id":"spam","role":"junk"})], messages);
         let request = Request { query: gsearch::parse(query), local: Some(LocalView::Account), ..Default::default() };
         let (page, _) = mail::fetch_view(&source.client, json!({}), 50, &[], None, false, request).unwrap();
-        assert_eq!(page.emails.iter().filter_map(|m| m["id"].as_str()).collect::<Vec<_>>(), [wanted]);
+        assert_eq!(page.emails.iter().filter_map(|m| m["id"].as_str()).collect::<Vec<_>>(), wanted);
         page.mail_scope.unwrap().prepare(&Default::default()).unwrap().write();
-        assert_eq!(*writes.lock().unwrap(), [("editor-account".into(), wanted.into())]);
+        assert_eq!(*writes.lock().unwrap(), wanted.iter().map(|id| ("editor-account".into(), (*id).into())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn filters_submit_the_current_field_before_debounce() {
+        let mut shell = Shell::new(true);
+        shell.searching = Some(ActiveSearch { text: "in:spam is:unread".into(), scope: SearchScope::Account, date_preset: None });
+        shell.search.field_mut().set_text("in:spam is:unread subject:no-such-phrase");
+        let mut panel = shell.filters_panel();
+        let query = panel.query(0).unwrap();
+        assert_editor_ids(&query, vec![serde_json::json!({"id":"spam-control","subject":"invoice","mailboxIds":{"spam":true},"keywords":{}})], &[]);
+        assert_eq!(panel.fields[F_SUBJECT].text(), "no-such-phrase");
+    }
+
+    #[test]
+    fn subject_paste_keeps_literal_quotes_and_backslashes_in_one_predicate() {
+        use serde_json::json;
+        let phrase = r#"Your "invoice" for November \ Finance"#;
+        let mut panel = Panel::new("");
+        panel.fields[F_SUBJECT].field_mut().set_text(phrase);
+        let query = panel.query(0).unwrap();
+        let parsed = gsearch::parse(&query);
+        assert_eq!(parsed.text, "");
+        assert_eq!(parsed.field_values("subject").collect::<Vec<_>>(), [phrase]);
+        assert_eq!(Panel::new(&query).fields[F_SUBJECT].text(), phrase);
+        assert_editor_ids(&query, vec![
+            json!({"id":"title","subject":phrase,"mailboxIds":{"inbox":true},"keywords":{}}),
+            json!({"id":"body-control","subject":"Your report","body":phrase,"mailboxIds":{"inbox":true},"keywords":{}}),
+        ], &["title"]);
+    }
+
+    #[test]
+    fn filters_clear_removes_all_editable_predicates_but_keeps_saved_name() {
+        let mut panel = Panel::saved("in:spam tag:Blue is:unread subject:one subject:two after:2020-01-01", "saved", "Keep name");
+        panel.clear();
+        assert_eq!(panel.query(0).as_deref(), Some(""));
+        assert_eq!(panel.name_text(), "Keep name");
+        assert!(panel.fields[N_FIELDS..].iter().all(|field| field.text().is_empty()));
+        assert_editor_ids(&panel.query(0).unwrap(), vec![
+            serde_json::json!({"id":"plain-inbox","mailboxIds":{"inbox":true},"keywords":{}}),
+            serde_json::json!({"id":"tagged-spam","mailboxIds":{"spam":true},"keywords":{"$color:blue":true}}),
+        ], &["plain-inbox"]);
     }
 
     fn roundtrip(raw: &str) -> String { let c = Controls::of(raw); compose(raw, &c, &c) }
@@ -612,9 +655,7 @@ impl Panel {
 
     fn clear(&mut self) {
         for field in self.fields.iter_mut().take(F_NAME) { field.field_mut().set_text(""); }
-        for (extra, field) in self.init.extra.iter().zip(&mut self.fields[N_FIELDS..]) {
-            if extra.kind != Kind::Keep { field.field_mut().set_text(""); }
-        }
+        for field in &mut self.fields[N_FIELDS..] { field.field_mut().set_text(""); }
         self.date = 0; self.custom_after = None; self.read = State::Any; self.attach = false; self.star = State::Any; self.untagged = false;
     }
 
@@ -913,16 +954,21 @@ impl Shell {
 
     /// Opens the panel on the running search (or what is typed).
     pub(super) fn open_filters(&mut self, cx: &mut Cx<'_, Msg>) {
-        let raw = self.search_text().unwrap_or_else(|| self.search.text());
-        let mut panel = Panel::new(raw);
-        if let Some(preset) = self.searching.as_ref().and_then(|search| search.date_preset) {
-            panel.date = preset;
-        }
-        self.sx.panel = Some(panel);
+        self.run_search(cx, false);
+        self.sx.panel = Some(self.filters_panel());
         self.sx.closed = true;
         self.sx.geo = None;
         self.focus.blur();
         cx.request_redraw_all();
+    }
+
+    fn filters_panel(&self) -> Panel {
+        let raw = self.search.text();
+        let mut panel = Panel::new(raw);
+        if let Some(preset) = self.search_preset_for(raw) {
+            panel.date = preset;
+        }
+        panel
     }
 
     pub(super) fn close_filters(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -1268,6 +1314,7 @@ impl Shell {
 
     /// The chips of the running search (operators typed or set in the panel).
     pub(super) fn result_chips(&self) -> Vec<search_ui::SearchChip> {
+        if self.search_pending() { return search_ui::chips_for(&gsearch::parse(self.search.text())); }
         if self.searching.is_none() { return Vec::new(); }
         search_ui::chips_for(&mail::list_request().query)
     }
@@ -1275,7 +1322,7 @@ impl Shell {
     /// The height the chip row takes under the results' head (0 without chips).
     pub(super) fn chip_row_h(&self) -> f32 {
         if self.conn_stale() { 28.0 }
-        else if self.searching.is_some() && !self.result_chips().is_empty() { 28.0 }
+        else if !self.result_chips().is_empty() { 28.0 }
         else if self.retention_note().is_some() { 28.0 } else { 0.0 }
     }
 
@@ -1314,13 +1361,12 @@ impl Shell {
 
     /// A chip removed, or all of them: the search text without those terms, run again.
     pub(super) fn chip_removed(&mut self, cx: &mut Cx<'_, Msg>, part: list_head::HeadPart) {
-        let Some(text) = self.search_text() else { return };
         let new = match part {
-            list_head::HeadPart::ClearAll => search_ui::without_all_operators(text),
+            list_head::HeadPart::ClearAll => search_ui::without_all_operators(self.search.text()),
             list_head::HeadPart::Chip(i) => {
                 let chips = self.result_chips();
                 let Some(chip) = chips.get(i) else { return };
-                chip.term.remove(text)
+                return self.remove_search_term(cx, chip.term);
             }
             _ => return,
         };
@@ -1328,10 +1374,16 @@ impl Shell {
         self.run_search(cx, false);
     }
 
+    pub(super) fn remove_search_term(&mut self, cx: &mut Cx<'_, Msg>, term: gsearch::ChipTerm) {
+        let new = term.remove(self.search.text());
+        self.search.field_mut().set_text(&new);
+        self.run_search(cx, false);
+    }
+
     pub(super) fn chip_overflow_menu(&mut self, cx: &mut Cx<'_, Msg>, rect: Rect) {
         let mut items: Vec<_> = self.result_chips().iter().enumerate()
             .filter(|(i, _)| self.head_rect(list_head::HeadPart::Chip(*i)).is_none())
-            .map(|(i, chip)| Item::new(Pick::SearchChip(i), menu::escape_access(&chip_text(chip))).icon(icons::CROSS))
+            .map(|(_, chip)| Item::new(Pick::SearchChip(chip.term), menu::escape_access(&chip_text(chip))).icon(icons::CROSS))
             .collect();
         if self.head_rect(list_head::HeadPart::ClearAll).is_none() {
             items.push(Item::new(Pick::ClearSearchFilters, "Clear filters").sep());

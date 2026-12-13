@@ -587,7 +587,7 @@ pub fn tag_hits(account: usize, tag: &str, now: i64) -> Vec<(String, usize)> {
         (0..total(account, &id)).map(move |k| (id.clone(), k))
     }).filter_map(|(id, k)| {
         let m = message(account, &id, k, now);
-        crate::mail::message_has_tag(&m, tag).then(|| (m["receivedAt"].as_str().unwrap_or("").to_string(), id, k))
+        crate::tags::has(&m, tag).then(|| (m["receivedAt"].as_str().unwrap_or("").to_string(), id, k))
     }).collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     hits.into_iter().map(|(_, id, k)| (id, k)).collect()
@@ -640,7 +640,7 @@ fn search_terms(account: usize, login: &str, p: &crate::gsearch::Parsed, now: i6
             && p.mail.has_attachment.is_none_or(|a| (m["hasAttachment"] == true) == a)
             && p.mail.unread.is_none_or(|u| (m["keywords"]["$seen"] != true) == u)
             && p.mail.starred.is_none_or(|s| (m["keywords"]["$flagged"] == true) == s)
-            && (!p.mail.untagged || !crate::mail_scope::has_tag(&m))
+            && (!p.mail.untagged || !crate::tags::has_any(&m))
             && tag_conditions.iter().all(|f| crate::thread_rows::matches(f, &m) == Some(true))
             && p.mail.after.as_ref().is_none_or(|a| day.as_str() >= a.as_str())
             && p.mail.before.as_ref().is_none_or(|b| day.as_str() <= b.as_str());

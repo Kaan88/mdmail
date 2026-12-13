@@ -339,8 +339,7 @@ pub fn tag_chips(m: &Value) -> Vec<(Rgb, String)> {
     let login = m["id"].as_str().and_then(crate::unified::parse_row)
         .map_or_else(crate::mail::view_login, |(login, _, _)| login.to_owned());
     let defs = crate::tags::defs_for(&login);
-    let Some(kw) = m["keywords"].as_object() else { return Vec::new() };
-    let mut out: Vec<(Rgb, String)> = defs.iter().filter(|d| kw.contains_key(&format!("$label:{}", d.id))).map(|d| {
+    let mut out: Vec<(Rgb, String)> = defs.iter().filter(|d| crate::tags::has(m, &d.id)).map(|d| {
         let c = crate::tags::color_rgb(&d.color);
         ([(c >> 16) as u8, (c >> 8) as u8, c as u8], if d.label.is_empty() { d.id.clone() } else { d.label.clone() })
     }).collect();

@@ -296,7 +296,7 @@ fn owner_stalwart_forward_keeps_only_the_receiving_servers_results() {
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
-    SearchChip(usize),
+    SearchChip(crate::gsearch::ChipTerm),
     ClearSearchFilters,
     Acct(Acct),
     Do(Cmd),
@@ -1875,7 +1875,7 @@ impl Shell {
     pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan) {
         if self.demo {
             if matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
-            let tags: Vec<_> = mail::action_keywords(&plan.action).into_iter().filter(|(key, _)| mail::tag_id(key).is_some()).collect();
+            let tags: Vec<_> = mail::action_keywords(&plan.action).into_iter().filter(|(key, _)| crate::tags::id_of_keyword(key).is_some()).collect();
             let tag_move = self.open_tag.is_some() && !plan.permanent && mail::uses_move_scope(&plan.action);
             for (keyword, on) in &tags { demo::edit_tags(&plan.ids, keyword, *on); }
             if tag_move { demo::move_tagged(&plan.ids, &plan.action, &plan.move_scope, &plan.archive_mode, self.demo_now); }
@@ -3255,7 +3255,7 @@ impl Shell {
             "tag" => {
                 let id = rest.trim();
                 let ids = self.targets(false);
-                let on = ids.first().and_then(|i| mail::email(i)).is_some_and(|m| mail::message_has_tag(&m, id));
+                let on = ids.first().and_then(|i| mail::email(i)).is_some_and(|m| crate::tags::has(&m, id));
                 self.act(cx, ids, &format!("{}:{id}", if on { "untag" } else { "tag" }), false);
                 format!("ok {}", self.rx.last)
             }
@@ -3387,7 +3387,7 @@ fn tag_of(id: &Pick) -> Option<String> {
     (verb == "tag" || verb == "untag").then(|| tag.to_string())
 }
 
-fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| mail::message_has_tag(m, tag)) }
+fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| crate::tags::has(m, tag)) }
 
 fn activates_draft(mode: OpenMode, message: &Value, parked: impl FnOnce() -> bool) -> bool {
     mode == OpenMode::Activate && message["keywords"]["$draft"] == true && (parked() || crate::compose::composer_draft(message))
@@ -3439,7 +3439,7 @@ fn delayed_read_refreshes_the_visible_command_without_inverting_a_captured_choic
 
 fn menu_has_tag(message: Option<&Value>, tag: &str, from_list: bool) -> bool {
     if from_list {
-        message.is_some_and(|m| crate::thread_rows::members(m).any(|member| mail::message_has_tag(member, tag)))
+        message.is_some_and(|m| crate::thread_rows::members(m).any(|member| crate::tags::has(member, tag)))
     } else {
         has_tag(message, tag)
     }
