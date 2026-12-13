@@ -1,0 +1,11 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:91a16ff2-3059-4010-bdff-000000000001
+N:Shaw;Robin;;;
+FN:Robin Shaw
+EMAIL:robin@example.org
+TEL;TYPE=WORK:+1 604 555 0199
+TEL;TYPE=CELL:+1 604 555 0186
+RELATED;TYPE=spouse:urn:uuid:91a16ff2-3059-4010-bdff-000000000003
+END:VCARD

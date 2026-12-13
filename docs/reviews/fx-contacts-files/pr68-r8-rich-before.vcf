@@ -1,0 +1,21 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:2b8162fd-3714-5d55-b427-ebf184f82d63
+N:Shaw;Robin;;;
+FN:Robin Shaw
+EMAIL;TYPE=WORK;PREF=1:robin@example.org
+EMAIL;TYPE=WORK;PREF=2:robin@example.org
+TEL;TYPE=CELL;PREF=1:+1 (604) 555-0186
+TEL;TYPE=CELL;PREF=2:+1 (604) 555-0186
+ORG:Shoreline Design;Design
+ADR;TYPE=HOME:;;21 Oak Street;Victoria;BC;;Canada
+ADR;TYPE=WORK:;;500 Office Road;Victoria;BC;;Canada
+ADR;TYPE=HOME:;;21 Oak Street;Victoria;BC;V8V 1A1;Canada
+ADR;TYPE=WORK:;;500 Office Road;Victoria;BC;;Canada
+BDAY:19870411
+URL:https://office.example/contact
+NOTE:Call after lunch
+GEO:geo:48.4284,-123.3656
+GEO:geo:48.428400,-123.365600
+END:VCARD

@@ -63,7 +63,7 @@ fn the_merge_runs_only_after_its_question_is_answered_yes() {
         calls += read(file).matches(".contacts_merge(").count();
     }
     assert_eq!(calls, 1, "contacts_merge is reached from the confirm dialog only");
-    assert!(read("folder_menu.rs").contains("Ask::MergeContacts { sets } => self.contacts_merge(cx, sets)"));
+    assert!(read("folder_menu.rs").contains("Ask::MergeContacts { sets, skipped } => self.contacts_merge(cx, sets, skipped)"));
 }
 
 #[test]
@@ -89,11 +89,11 @@ fn the_merge_question_names_what_is_lost() {
     let review = super::contacts_view::MergeReview::new(crate::contact_merge::Selection {
         ids: vec!["a".into(), "b".into()], name_from: None
     }, &cards, 0).unwrap();
-    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![review.clone(); 3] });
+    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![review.clone(); 3], skipped: vec![] });
     assert_eq!(title, "Merge 3 sets of duplicate contacts?");
     assert!(text.contains("cannot be undone"));
     assert_eq!(yes, "Merge");
-    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![review] });
+    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![review], skipped: vec![] });
     assert_eq!(one, "Merge these 2 contacts?");
 }
 
@@ -110,9 +110,9 @@ fn pr68_2_confirmation_names_the_survivor_and_each_deletion() {
     );
     let selection = crate::contact_merge::Selection { ids: vec!["original".into(), "extra".into(), "old".into()], name_from: None };
     let cards: Vec<_> = selection.ids.iter().map(|id| crate::contacts::card(id).unwrap()).collect();
-    let keep = crate::contacts_x::review_survivors(None, std::slice::from_ref(&cards)).unwrap()[0];
+    let keep = crate::contacts_x::review_merges(None, &[(&cards, None)], &[]).remove(0).unwrap();
     let review = super::contacts_view::MergeReview::new(selection, &cards, keep).unwrap();
-    let (_, body, _) = sh.ask_words(&Ask::MergeContacts { sets: vec![review] });
+    let (_, body, _) = sh.ask_words(&Ask::MergeContacts { sets: vec![review], skipped: vec![] });
     assert!(body.contains("Keep: Ada Fernwood · ada@work.example · Work"), "{body}");
     assert!(body.contains("Delete: Ada Fernwood · ada@home.example · Personal"), "{body}");
     assert!(body.contains("Delete: Ada Fernwood · ada@old.example · Work"), "{body}");

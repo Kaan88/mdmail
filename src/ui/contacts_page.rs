@@ -238,6 +238,8 @@ pub struct Page {
     saved_reads: std::collections::HashMap<String, SavedRead>,
     favs: std::collections::HashSet<String>,
     dupes: Vec<Vec<Value>>,
+    merge_blocks: Vec<(contact_merge::Selection, String)>,
+    merge_report: Vec<String>,
     excluded_dupes: std::collections::HashSet<String>,
     dupe_names: std::collections::HashSet<String>,
     folded: std::collections::HashSet<String>,
@@ -290,7 +292,7 @@ impl Page {
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, note_retry: false, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
-            excluded_dupes: Default::default(), dupe_names: Default::default(),
+            excluded_dupes: Default::default(), dupe_names: Default::default(), merge_blocks: vec![], merge_report: vec![],
             bars: ["contacts-side-bar", "contacts-list-bar", "contacts-detail-bar"].map(super::kit::scroll::Scroll::new),
             side_height: 0.0, list_height: 0.0,
             side_area: Rect::default(), single: false, detail_open: false, list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
@@ -319,6 +321,7 @@ impl Page {
         }
         if self.sel.as_ref().is_some_and(|s| !self.saved_reads.contains_key(s) && !self.rows.iter().any(|r| &r.id == s)) { self.sel = None; }
         if self.sel.is_none() && self.group.is_none() && !self.editing() { self.sel = self.rows.first().map(|r| r.id.clone()); }
+        self.merge_blocks.clear();
         if self.filter() == "dupes:" { self.dupes = contacts_x::dupe_groups(); } else { self.dupes.clear(); }
         if let Some(g) = &self.group { if contacts::group_name(g).is_empty() { self.group = None; } }
         self.load_detail();
@@ -456,6 +459,7 @@ impl Page {
                 self.sel = None;
                 self.excluded_dupes.clear();
                 self.dupe_names.clear();
+                self.merge_report.clear();
                 self.detail_scroll = 0.0;
                 self.refresh();
                 Act::Reload
@@ -1811,25 +1815,52 @@ impl Page {
             .cloned().collect()
     }
 
-    fn dupe_selection(&self, group: usize) -> Option<contact_merge::Selection> {
-        let selected = self.selected_dupes(group);
-        if !matches!(contact_merge::find_groups(&selected).as_slice(), [ids] if ids.len() == selected.len()) { return None; }
+    fn dupe_selection(&self, selected: &[Value]) -> Option<contact_merge::Selection> {
+        if !matches!(contact_merge::find_groups(selected).as_slice(), [ids] if ids.len() == selected.len()) { return None; }
         let ids: Vec<_> = selected.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect();
         let name_from = ids.iter().find(|id| self.dupe_names.contains(id.as_str())).cloned();
-        if name_from.is_none() && contact_merge::conflicting_names(&selected) { return None; }
         Some(contact_merge::Selection { ids, name_from })
     }
 
-    pub fn merge_selections(&self, group: Option<usize>) -> Vec<contact_merge::Selection> {
+    fn merge_block(&self, selection: &contact_merge::Selection, cards: &[Value]) -> Option<String> {
+        if let Some((_, reason)) = self.merge_blocks.iter().find(|(blocked, _)| blocked == selection) {
+            return Some(reason.clone());
+        }
+        contacts_x::merge_plan(cards, &[], selection.name_from.as_deref()).err()
+    }
+
+    pub fn merge_candidates(&self, group: Option<usize>) -> Vec<contact_merge::Selection> {
         match group {
-            Some(group) => self.dupe_selection(group).into_iter().collect(),
-            None if self.can_merge_all() => (0..self.dupes.len()).filter_map(|g| self.dupe_selection(g)).collect(),
+            Some(group) => self.merge_selections(Some(group)),
+            None if self.can_merge_all() => self.dupes.iter().filter_map(|cards| self.dupe_selection(cards)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn merge_selections(&self, group: Option<usize>) -> Vec<contact_merge::Selection> {
+        let enabled = |cards: &[Value]| {
+            self.dupe_selection(cards).filter(|selection| self.merge_block(selection, cards).is_none())
+        };
+        match group {
+            Some(group) => enabled(&self.selected_dupes(group)).into_iter().collect(),
+            None if self.excluded_dupes.is_empty() => {
+                self.dupes.iter().filter_map(|cards| enabled(cards)).collect()
+            }
             None => Vec::new(),
         }
     }
 
     fn can_merge_all(&self) -> bool {
-        self.excluded_dupes.is_empty() && !self.dupes.iter().any(|cards| contact_merge::conflicting_names(cards))
+        !self.merge_selections(None).is_empty()
+    }
+
+    pub(crate) fn set_merge_blocks(&mut self, blocks: Vec<(contact_merge::Selection, String)>) {
+        self.merge_blocks = blocks;
+    }
+
+    pub(crate) fn show_merge_report(&mut self, lines: Vec<String>) {
+        self.merge_report = lines;
+        self.detail_scroll = 0.0;
     }
 
     fn draw_dupes(&mut self, p: &mut Painter, cols: &Colours, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
@@ -1846,6 +1877,11 @@ impl Page {
         };
         p.text(Face::Semibold, tk::TEXT_PAGE_TITLE, x, y + 16.0, "Duplicates", pal.text, w);
         y += 40.0;
+        for line in &self.merge_report {
+            let height = p.paragraph_height_wrapped(Face::Ui, text, w, line, Wrap::Anywhere);
+            p.paragraph_wrapped(Face::Ui, text, x, y, w, line, pal.text, Wrap::Anywhere);
+            y += height + 8.0;
+        }
         if self.dupes.is_empty() {
             p.text(Face::Ui, text, x, y + 10.0, "No duplicate contacts found.", pal.muted, w);
             return y + 30.0;
@@ -1862,19 +1898,25 @@ impl Page {
             let labels = contacts_x::duplicate_labels(cards);
             let selected = self.selected_dupes(g);
             let conflict = contact_merge::conflicting_names(&selected);
-            let enabled = self.dupe_selection(g).is_some();
+            let selection = self.dupe_selection(&selected);
+            let block = selection.as_ref().and_then(|selection| self.merge_block(selection, &selected));
+            let enabled = selection.is_some() && block.is_none();
             let merge = Hit::DupMerge(g);
             let label = format!("Merge {}", selected.len());
             let mw = button::width(p, &label, button::Kind::Secondary);
             let mr = Rect::new(x + w - mw, y, mw, 28.0);
             kit::button(p, &pal, control_key(merge), mr, None, &label, kit::Role::Secondary, self.ix(merge).disabled(!enabled));
             if let Some(rect) = visible(mr).filter(|_| enabled) { self.hits.push((merge, rect)); }
-            let hint = if selected.len() < 2 { "Select at least two cards" }
-                else if conflict && !enabled { "Choose which name to keep" }
-                else if !enabled { "Selected cards must share a match" }
-                else { "Uncheck any card to leave it separate" };
-            p.text(Face::Ui, small, x, mr.cy(), hint, pal.muted, (w - mw - 8.0).max(0.0));
-            y += 36.0;
+            let needs_name = conflict && selection.as_ref().is_some_and(|selection| selection.name_from.is_none());
+            let hint = if needs_name { "Choose which name to keep".into() }
+                else if let Some(reason) = block { format!("Not mergeable · {reason}") }
+                else if selected.len() < 2 { "Select at least two cards".into() }
+                else if !enabled { "Selected cards must share a match".into() }
+                else { "Uncheck any card to leave it separate".into() };
+            let hint_w = (w - mw - 8.0).max(1.0);
+            let hint_h = p.paragraph_height_wrapped(Face::Ui, small, hint_w, &hint, Wrap::Anywhere);
+            p.paragraph_wrapped(Face::Ui, small, x, y + (28.0 - hint_h).max(0.0) / 2.0, hint_w, &hint, pal.muted, Wrap::Anywhere);
+            y += 36.0_f32.max(hint_h + 8.0);
             for (i, ((card, matches), label)) in cards.iter().zip(evidence).zip(labels).enumerate() {
                 let Some(id) = card["id"].as_str() else { continue };
                 let included = !self.excluded_dupes.contains(id);
@@ -2162,6 +2204,30 @@ mod saved_read_tests {
         page.open_import(ImportPlan::default());
         let Mode::Import(review) = &page.mode else { panic!("import review") };
         assert_eq!(review.destination(), Some(&("personal".into(), "Personal".into())));
+    }
+
+    #[test]
+    fn pr68_r8_2_merge_all_only_offers_sets_that_can_merge() {
+        let mut page = page();
+        let card = |id, name, email, kind, gender| json!({"id":id,"kind":kind,"name":{"full":name},
+            "emails":{"e":{"address":email}},"speakToAs":{"grammaticalGender":gender}});
+        contacts::install(vec![], vec![
+            card("a","Dana","dana@example.test","individual","neutral"),
+            card("b","Dana","dana@example.test","individual","neutral"),
+            card("c","Robin","robin@example.test","individual","neutral"),
+            card("d","Robin","robin@example.test","org","neutral"),
+            card("e","Zoe","zoe@example.test","individual","feminine"),
+            card("f","Zoe","zoe@example.test","individual","masculine"),
+        ]);
+        contacts::set_filter("dupes:");
+        page.refresh();
+        draw(&mut page);
+        let selected = page.merge_selections(None);
+        assert_eq!(selected.len(), 1, "{selected:?}");
+        assert_eq!(selected[0].ids, ["a", "b"]);
+        let robin = page.dupes.iter().position(|cards| cards.iter().any(|card| card["id"] == "d")).unwrap();
+        assert!(page.rect_of(Hit::DupMerge(robin)).is_none());
+        assert!(page.merge_selections(Some(robin)).is_empty());
     }
 
     #[test]

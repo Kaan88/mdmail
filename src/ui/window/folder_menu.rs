@@ -69,7 +69,7 @@ pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
-    MergeContacts { sets: Vec<super::contacts_view::MergeReview> },
+    MergeContacts { sets: Vec<super::contacts_view::MergeReview>, skipped: Vec<(String, String)> },
     /// A rule run over a folder would move mail to Trash (Bulwark askTrash): the folder, the
     /// rule's name, the scanned plan and its Email state, and how many go to Trash.
     RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
@@ -993,7 +993,7 @@ impl Shell {
                 format!("Move {trashed} {} to Trash?", if *trashed == 1 { "message" } else { "messages" }),
                 format!("\u{201c}{name}\u{201d} moves {} to Trash. You can restore {} from there.", if *trashed == 1 { "it" } else { "them" }, if *trashed == 1 { "it" } else { "them" }),
                 "Move to Trash"),
-            Ask::MergeContacts { sets } => {
+            Ask::MergeContacts { sets, .. } => {
                 let title = if sets.len() == 1 { format!("Merge these {} contacts?", sets[0].selection.ids.len()) }
                     else { format!("Merge {} sets of duplicate contacts?", sets.len()) };
                 let mut text = sets.iter().map(|set| set.summary.as_str()).collect::<Vec<_>>().join("\n\n");
@@ -1204,7 +1204,7 @@ impl Shell {
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
-            Ask::MergeContacts { sets } => self.contacts_merge(cx, sets),
+            Ask::MergeContacts { sets, skipped } => self.contacts_merge(cx, sets, skipped),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
@@ -1867,7 +1867,7 @@ mod careful_tests {
             (Ask::TagDelete("work".into()), Tone::Destructive),
             (Ask::Contact("c".into()), Tone::Destructive),
             (Ask::SavedSearchDelete { login: "l".into(), id: "i".into(), name: "Invoices".into() }, Tone::Destructive),
-            (Ask::MergeContacts { sets: vec![] }, Tone::Careful),
+            (Ask::MergeContacts { sets: vec![], skipped: vec![] }, Tone::Careful),
             (Ask::Files(vec![("n".into(), false)]), Tone::Destructive),
             (Ask::Files(vec![("n".into(), true)]), Tone::Destructive),
             (Ask::Draft(1), Tone::Destructive),

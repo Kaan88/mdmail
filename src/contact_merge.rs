@@ -102,7 +102,7 @@ pub fn review_name(card: &Value) -> String {
 }
 
 fn normalized_name(value: &str) -> String {
-    value.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    folded(value)
 }
 
 /// Compare the recorded names by component role. Discovery can ignore roles, suffixes
@@ -308,6 +308,7 @@ fn matches_text(field: &str, property: &str, a: &str, b: &str) -> bool {
         },
         "address" if field == "emails" => display_text(&a.to_lowercase()) == display_text(&b.to_lowercase()),
         "name" if matches!(field, "organizations" | "titles" | "nicknames") => folded(a) == folded(b),
+        "full" | "value" if field == "name" => normalized_name(a) == normalized_name(b),
         "label" | "service" | "language" | "languageTag" | "countryCode" => folded(a) == folded(b),
         "kind" if field == "addresses" && matches!((a, b), ("apartment", "extension") | ("extension", "apartment")) => true,
         "value" | "full" | "fullAddress" | "street" | "locality" | "region" | "postcode" | "country" |
@@ -316,19 +317,131 @@ fn matches_text(field: &str, property: &str, a: &str, b: &str) -> bool {
             (Ok(a), Ok(b)) => a == b,
             _ => a == b,
         },
-        "coordinates" | "timeZone" | "mediaType" | "level" | "kind" | "@type" |
+        "coordinates" => same_coordinates(a, b),
+        "timeZone" | "mediaType" | "level" | "kind" | "@type" |
         "id" | "uid" | "blobId" | "organizationId" => a == b,
         _ => display_text(a) == display_text(b),
     }
 }
 
-/// Merge only missing members. An explicit conflicting value anywhere in an
-/// entry rejects the entire candidate, leaving both original entries intact.
+/// Compare decimal notation without rounding distinct values to the same float.
+fn decimal_parts(value: &str) -> Option<(bool, String, i64)> {
+    let value = value.trim();
+    let negative = value.starts_with('-');
+    let digits = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let (digits, exponent) = match digits.split_once(['e', 'E']) {
+        Some((digits, exponent)) => (digits, exponent.parse::<i64>().ok()?),
+        None => (digits, 0),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if !whole.bytes().chain(fraction.bytes()).all(|c| c.is_ascii_digit())
+        || whole.is_empty() && fraction.is_empty() { return None; }
+    let digits = format!("{whole}{fraction}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() { return Some((false, String::new(), 0)); }
+    let significant = digits.trim_end_matches('0');
+    let exponent = exponent.checked_sub(fraction.len() as i64)?
+        .checked_add((digits.len() - significant.len()) as i64)?;
+    Some((negative, significant.to_owned(), exponent))
+}
+
+fn same_decimal(a: &str, b: &str) -> bool {
+    a == b || decimal_parts(a).is_some_and(|parts| decimal_parts(b) == Some(parts))
+}
+
+fn coordinate_parts(value: &str) -> (&str, Vec<(&str, &str)>) {
+    let value = value.get(..4).filter(|part| part.eq_ignore_ascii_case("geo:"))
+        .map_or(value, |_| &value[4..]);
+    let mut parts = value.split(';');
+    let coordinates = parts.next().unwrap_or_default();
+    let parameters: Vec<_> = parts.collect();
+    if !coordinates.contains(',') && parameters.iter().all(|part| !part.contains('=')) {
+        return (value, Vec::new()); // legacy semicolon-delimited coordinates
+    }
+    let mut parameters: Vec<_> = parameters.into_iter()
+        .map(|part| part.split_once('=').unwrap_or((part, ""))).collect();
+    parameters.sort_unstable();
+    (coordinates, parameters)
+}
+
+fn same_coordinates(a: &str, b: &str) -> bool {
+    let (a, a_params) = coordinate_parts(a);
+    let (b, b_params) = coordinate_parts(b);
+    let a: Vec<_> = a.split([',', ';']).collect();
+    let b: Vec<_> = b.split([',', ';']).collect();
+    matches!(a.len(), 2 | 3) && a.len() == b.len() && a_params.len() == b_params.len()
+        && a.iter().zip(b).all(|(a, b)| decimal_parts(a).is_some() && same_decimal(a, b))
+        && a_params.iter().zip(b_params).all(|((key, a), (other, b))| *key == other && match *key {
+            "u" => same_decimal(a, b),
+            "crs" => a.eq_ignore_ascii_case(b),
+            _ => *a == b,
+        })
+}
+
+fn missing(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(value) => value.trim().is_empty(),
+        Value::Array(values) => values.is_empty(),
+        Value::Object(values) => values.is_empty(),
+        _ => false,
+    }
+}
+
+const LABEL_SEPARATOR: &str = " · ";
+
+fn merge_decoration(property: &str, kept: &Value, incoming: &Value) -> Option<Value> {
+    match property {
+        "pref" | "rank" => Some(if incoming.as_f64().is_some_and(|rank| kept.as_f64().is_none_or(|prior| rank < prior)) {
+            incoming.clone()
+        } else { kept.clone() }),
+        "label" if kept.is_string() && incoming.is_string() => {
+            // JSContact has one display label. Keep all spellings that describe a
+            // distinct label in that field, including on a subsequent merge.
+            let mut labels = Vec::new();
+            for label in [kept, incoming].into_iter().filter_map(Value::as_str).flat_map(|label| label.split(LABEL_SEPARATOR)) {
+                if !labels.iter().any(|prior: &&str| folded(prior) == folded(label)) { labels.push(label); }
+            }
+            Some(json!(labels.join(LABEL_SEPARATOR)))
+        }
+        "label" | "labels" | "contexts" => {
+            Some(match (kept, incoming) {
+                (Value::Object(a), Value::Object(b)) => {
+                    let mut merged = a.clone();
+                    for (key, value) in b {
+                        let prior = merged.entry(key.clone()).or_insert(Value::Null);
+                        if missing(prior) || *value == true { *prior = value.clone(); }
+                    }
+                    Value::Object(merged)
+                }
+                (Value::Array(a), Value::Array(b)) => {
+                    let mut merged = a.clone();
+                    for value in b {
+                        if !merged.iter().any(|prior| prior == value || prior.as_str().zip(value.as_str())
+                            .is_some_and(|(a, b)| folded(a) == folded(b))) { merged.push(value.clone()); }
+                    }
+                    Value::Array(merged)
+                }
+                _ => kept.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Fill missing members and combine decoration. A conflicting substantive
+/// value rejects the pair, leaving both original entries intact.
 fn merge_values(field: &str, property: &str, kept: &Value, incoming: &Value) -> Option<Value> {
-    if kept == incoming || incoming.is_null() { return Some(kept.clone()); }
-    if kept.is_null() { return Some(incoming.clone()); }
+    if kept == incoming || missing(incoming) { return Some(kept.clone()); }
+    if missing(kept) { return Some(incoming.clone()); }
+    if let Some(merged) = merge_decoration(property, kept, incoming) { return Some(merged); }
     match (kept, incoming) {
         (Value::String(a), Value::String(b)) => matches_text(field, property, a, b).then(|| kept.clone()),
+        (Value::Number(a), Value::Number(b)) => {
+            let a = a.to_string();
+            let b = b.to_string();
+            same_decimal(&a, &b).then(|| kept.clone())
+        }
         (Value::Object(a), Value::Object(b)) => {
             let mut merged = a.clone();
             for (key, value) in b {
@@ -381,9 +494,32 @@ fn address_parts(entry: &Value) -> HashMap<&str, Vec<String>> {
     parts
 }
 
+fn merge_postal_components(kept: &[Value], incoming: &[Value]) -> Option<Vec<Value>> {
+    let mut result = kept.to_vec();
+    let mut next = 0;
+    let mut added = Vec::new();
+    for part in incoming {
+        let identity = postal_part(part)?;
+        let matches = |prior: &Value| postal_part(prior).as_ref() == Some(&identity);
+        if let Some(at) = result.iter().skip(next).position(matches).map(|at| next + at) {
+            let merged = merge_values("addresses", "components", &result[at], part)?;
+            let added_len = added.len();
+            result.splice(at..at, added.drain(..));
+            result[at + added_len] = merged;
+            next = at + added_len + 1;
+        } else {
+            if result[..next].iter().any(matches) { return None; }
+            added.push(part.clone());
+        }
+    }
+    result.splice(next..next, added);
+    Some(result)
+}
+
 fn merge_address(kept: &Value, incoming: &Value) -> Option<Value> {
     use crate::contacts_x::address_display;
     use crate::vcard::formatted_address;
+    if missing(kept) || missing(incoming) { return merge_values("addresses", "", kept, incoming); }
     let a = address_parts(kept);
     let b = address_parts(incoming);
     // Compare roles independently, including when a legacy flat field is
@@ -400,17 +536,34 @@ fn merge_address(kept: &Value, incoming: &Value) -> Option<Value> {
         let b = folded(&address_display(incoming));
         if !a.is_empty() && !b.is_empty() && a != b { return None; }
     }
-    merge_values("addresses", "", kept, incoming)
+    if let Some(merged) = merge_values("addresses", "", kept, incoming) { return Some(merged); }
+    // Fill missing postal routing information on the same street destination.
+    // A house, suite or PO box is part of the destination itself.
+    if !a.get("name").is_some_and(|street| b.get("name") == Some(street)) { return None; }
+    if a.keys().chain(b.keys()).any(|kind| !matches!(*kind, "locality" | "region" | "postcode" | "country")
+        && a.get(kind) != b.get(kind)) { return None; }
+    let components = merge_postal_components(kept["components"].as_array()?, incoming["components"].as_array()?)?;
+    let mut kept = kept.clone();
+    let mut incoming = incoming.clone();
+    kept["components"] = Value::Array(components);
+    incoming.as_object_mut()?.remove("components");
+    merge_values("addresses", "", &kept, &incoming)
 }
 
 fn merge_entry(field: &str, kept: &Value, incoming: &Value) -> Option<Value> {
     match field {
         "addresses" => merge_address(kept, incoming),
         "onlineServices" => {
+            // For imports without a service field the label may be the only
+            // provider identifier. With a service present it can decorate it.
+            if let (None, None, Some(a), Some(b)) = (text_at(kept, "service"), text_at(incoming, "service"),
+                text_at(kept, "label"), text_at(incoming, "label")) {
+                if folded(a) != folded(b) { return None; }
+            }
             for (named, other) in [(kept, incoming), (incoming, kept)] {
                 if let (Some(service), None, Some(label)) =
                     (text_at(named, "service"), text_at(other, "service"), text_at(other, "label")) {
-                    if folded(service) != folded(label) { return None; }
+                    if !label.split(LABEL_SEPARATOR).any(|label| folded(service) == folded(label)) { return None; }
                 }
             }
             // A bare handle written in the URI slot stands in for a missing URI.
@@ -571,7 +724,7 @@ impl MergeEntries {
 
     fn merge_map(&mut self, field: &'static str, into: &mut Value, from: &Value, ids: &mut EntryIds, patches: &[Translation]) {
         let Some(from) = from.as_object().filter(|entries| !entries.is_empty()) else { return; };
-        if into.is_null() { *into = json!({}); }
+        if missing(into) { *into = json!({}); }
         let Some(into) = into.as_object_mut() else {
             self.conflict.get_or_insert_with(|| field.into());
             return;
@@ -637,7 +790,7 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
             }
         }
         if other["speakToAs"]["pronouns"].as_object().is_some_and(|map| !map.is_empty()) {
-            if result["speakToAs"].is_null() { result["speakToAs"] = json!({}); }
+            if missing(&result["speakToAs"]) { result["speakToAs"] = json!({}); }
             if result["speakToAs"].is_object() {
                 merger.merge_map("speakToAs/pronouns", &mut result["speakToAs"]["pronouns"], &other["speakToAs"]["pronouns"], &mut ids, &patches);
             } else {
@@ -668,9 +821,7 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
                 if let Some(salutation) = value.as_object_mut() { salutation.remove("pronouns"); }
             }
             if value.is_null() { continue; }
-            if field == "name" && !has_value(&result[key]) && has_value(&value) {
-                result[key] = value;
-            } else if let Some(merged) = merge_values(field, field, &result[key], &value) {
+            if let Some(merged) = merge_values(field, field, &result[key], &value) {
                 result[key] = merged;
             } else if field != "name" || !ask_for_name {
                 // A name conflict is handled by the existing explicit name choice.
@@ -689,40 +840,186 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
     Some(MergePlan { keep, others, patch, result, conflict: merger.conflict })
 }
 
-/// The keys a group's `members` may list a card under.
-pub fn member_keys(c: &Value) -> Vec<String> {
-    let mut k = vec![];
-    if let Some(u) = c["uid"].as_str().filter(|u| !u.is_empty()) {
-        k.push(u.to_string());
-        k.push(match u.strip_prefix("urn:uuid:") { Some(b) => b.to_string(), None => format!("urn:uuid:{u}") });
-    }
-    if let Some(id) = c["id"].as_str() { k.push(id.to_string()); }
-    k
+fn reference_key(value: &str) -> &str {
+    value.strip_prefix("urn:uuid:").unwrap_or(value)
 }
 
-/// The groups listing a merged-away card, with their new `members`: those out, the kept card in.
-pub fn group_moves(groups: &[Value], keep: &Value, others: &[Value]) -> Vec<(String, Value)> {
-    let other_keys: std::collections::HashSet<String> = others.iter().flat_map(member_keys).collect();
-    let keep_keys = member_keys(keep);
-    let mut out = vec![];
-    for g in groups {
-        let Some(m) = g["members"].as_object() else { continue };
-        let listed: Vec<&String> = m.iter().filter(|(k, v)| **v == true && other_keys.contains(*k)).map(|(k, _)| k).collect();
-        if listed.is_empty() { continue; }
-        let mut members = m.clone();
-        for k in listed { members.remove(k); }
-        if !keep_keys.iter().any(|k| members.get(k) == Some(&json!(true))) {
-            let k = keep["uid"].as_str().filter(|u| !u.is_empty()).or(keep["id"].as_str()).unwrap_or("").to_string();
-            members.insert(k, json!(true));
-        }
-        out.push((g["id"].as_str().unwrap_or("").to_string(), Value::Object(members)));
+struct ReferenceKeys<'a> {
+    obsolete: std::collections::HashSet<&'a str>,
+    kept: std::collections::HashSet<&'a str>,
+    target: Option<&'a str>,
+}
+
+impl<'a> ReferenceKeys<'a> {
+    fn new(field: &str, keep: &'a Value, others: &'a [Value]) -> Self {
+        let keys = |card: &'a Value| {
+            [text_at(card, "uid"), (field == "members").then(|| text_at(card, "id")).flatten()]
+                .into_iter().flatten()
+        };
+        let kept: std::collections::HashSet<_> = keys(keep).map(reference_key).collect();
+        let obsolete = others.iter().flat_map(keys).map(reference_key).filter(|key| !kept.contains(key)).collect();
+        let target = keys(keep).next();
+        Self { obsolete, kept, target }
     }
-    out
+
+    fn replace_map(&self, field: &str, map: &mut Map<String, Value>) -> Option<()> {
+        let old_keys: Vec<_> = map.keys().filter(|key| self.obsolete.contains(reference_key(key))).cloned().collect();
+        if old_keys.is_empty() { return Some(()); }
+        let target = self.target?;
+        let target = map.keys().find(|key| self.kept.contains(reference_key(key))).map_or(target, String::as_str).to_owned();
+        for old in old_keys {
+            let value = map.remove(&old)?;
+            let prior = map.entry(target.clone()).or_insert(Value::Null);
+            *prior = if field == "members" && (*prior == true || value == true) { json!(true) }
+                else { merge_values(field, "", prior, &value)? };
+        }
+        Some(())
+    }
+}
+
+/// Build the reference changes before any card can be deleted. A collision in
+/// a relation or its localization must be resolved without dropping either value.
+pub fn reference_patch(card: &Value, keep: &Value, others: &[Value]) -> Result<Map<String, Value>, String> {
+    let mut patch = Map::new();
+    let mut localized = card["localizations"].clone();
+    for field in ["relatedTo", "members"] {
+        let keys = ReferenceKeys::new(field, keep, others);
+        let blocked = || format!("Could not preserve {field} references on {}.", crate::contacts::display_name(card));
+        let mut base = card[field].clone();
+        if let Some(map) = base.as_object_mut() { keys.replace_map(field, map).ok_or_else(blocked)?; }
+        if base != card[field] { patch.insert(field.to_owned(), base.clone()); }
+
+        for paths in localized.as_object_mut().into_iter().flat_map(|langs| langs.values_mut()).filter_map(Value::as_object_mut) {
+            if let Some(map) = paths.get_mut(field).and_then(Value::as_object_mut) {
+                keys.replace_map(field, map).ok_or_else(blocked)?;
+            }
+            let prefix = format!("{field}/");
+            let moves: Vec<_> = paths.keys().filter_map(|path| {
+                let tail = path.strip_prefix(&prefix)?;
+                let (key, child) = tail.split_once('/').unwrap_or((tail, ""));
+                let decoded = key.replace("~1", "/").replace("~0", "~");
+                keys.obsolete.contains(reference_key(&decoded)).then_some((path.clone(), child.to_owned()))
+            }).collect();
+            if moves.is_empty() { continue; }
+            let target = base.as_object().and_then(|map| map.keys().find(|key| keys.kept.contains(reference_key(key))))
+                .map(String::as_str).or(keys.target).ok_or_else(blocked)?;
+            for (old, child) in moves {
+                let mut new = entry_path(field, target);
+                if !child.is_empty() { new.push('/'); new.push_str(&child); }
+                let value = paths.remove(&old).expect("existing localization path");
+                let prior = paths.entry(new).or_insert(Value::Null);
+                *prior = merge_values(field, child.rsplit('/').next().unwrap_or(""), prior, &value).ok_or_else(blocked)?;
+            }
+        }
+    }
+    if localized != card["localizations"] { patch.insert("localizations".into(), localized); }
+    Ok(patch)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr68_r8_1_reference_rewrite_updates_member_aliases_and_localized_paths() {
+        let kept = json!({"id":"keep","uid":"https://example.org/keep"});
+        let removed = json!({"id":"old","uid":"https://example.org/old"});
+        let third = json!({"id":"third","members":{"old":true,"https://example.org/keep":true},
+            "relatedTo":{"https://example.org/old":{"relation":{"colleague":true}}},
+            "localizations":{"fr":{"relatedTo/https:~1~1example.org~1old/relation":{"friend":true},
+                "name/full":"Camille"}}});
+        let patch = reference_patch(&third, &kept, &[removed]).unwrap();
+        assert_eq!(patch["members"], json!({"https://example.org/keep":true}));
+        assert_eq!(patch["relatedTo"], json!({"https://example.org/keep":{"relation":{"colleague":true}}}));
+        assert_eq!(patch["localizations"], json!({"fr":{
+            "relatedTo/https:~1~1example.org~1keep/relation":{"friend":true},"name/full":"Camille"}}));
+    }
+
+    #[test]
+    fn pr68_r8_3_case_folded_names_match_in_review_and_merge() {
+        let card = |id, full, given, surname, phone| json!({"id":id,"name":{"full":full,
+            "components":[{"kind":"given","value":given},{"kind":"surname","value":surname}]},
+            "phones":{"p":{"number":phone}}});
+        let cards = [card("a","Robin Shaw","Robin","Shaw","+1 604 555 0186"),
+            card("b","ROBIN SHAW","ROBIN","SHAW","+1 604 555 0199")];
+        assert!(!conflicting_names(&cards));
+        for keep in ["a", "b"] {
+            let result = plan_keeping(&cards, Some(keep)).unwrap();
+            assert_eq!(result.conflict, None);
+            assert_eq!(result.result["name"], result.keep["name"]);
+            assert_eq!(entries(&result.result, "phones").len(), 2);
+        }
+    }
+
+    #[test]
+    fn pr68_r8_4_empty_postal_members_and_missing_postcode_are_filled() {
+        let component = |kind, value| json!({"kind":kind,"value":value});
+        in_both_orders(
+            json!({"id":"a","addresses":{
+                "formatted":{"full":"42 Maple Road","components":[],"timeZone":""},
+                "home":{"components":[component("name","21 Oak Street"),component("locality","Victoria"),component("country","Canada")],"extra":{}}}}),
+            json!({"id":"b","addresses":{
+                "structured":{"components":[component("name","42 Maple Road")],"timeZone":"America/Vancouver"},
+                "home":{"components":[component("name","21 Oak Street"),component("locality","Victoria"),component("postcode","V8V 1A1"),component("country","Canada")],"extra":{"source":"address book"}}}}),
+            |result| {
+                let addresses = entries(result, "addresses");
+                assert_eq!(addresses.len(), 2, "{addresses:?}");
+                let maple = addresses.iter().find(|entry| entry["full"] == "42 Maple Road").unwrap();
+                assert_eq!(maple["components"], json!([component("name","42 Maple Road")]));
+                assert_eq!(maple["timeZone"], "America/Vancouver");
+                let oak = addresses.iter().find(|entry| entry["extra"]["source"] == "address book").unwrap();
+                assert!(oak["components"].as_array().unwrap().contains(&component("postcode","V8V 1A1")));
+            });
+        in_both_orders(
+            json!({"id":"a","addresses":[],"speakToAs":"","name":{"components":[],"phoneticSystem":"ipa"}}),
+            json!({"id":"b","addresses":{"a":{"street":"42 Maple Road"}},
+                "speakToAs":{"pronouns":{"p":{"pronouns":"she/her"}}},"name":{"full":"Casey Monroe"}}),
+            |result| {
+                assert_eq!(result["addresses"]["a"]["street"], "42 Maple Road");
+                assert_eq!(result["speakToAs"]["pronouns"]["p"]["pronouns"], "she/her");
+                assert_eq!(result["name"]["full"], "Casey Monroe");
+                assert_eq!(result["name"]["phoneticSystem"], "ipa");
+            });
+    }
+
+    #[test]
+    fn pr68_r8_5_best_rank_and_decorations_merge_for_the_same_destination() {
+        in_both_orders(
+            json!({"id":"a","emails":{"e":{"address":"robin@example.org","pref":1,"contexts":{"work":true,"private":false},"label":"Desk"}},
+                "phones":{"p":{"number":"+1 (604) 555-0186","pref":1,"rank":2,"labels":["Desk"]}}}),
+            json!({"id":"b","emails":{"e":{"address":"ROBIN@example.org","pref":2,"contexts":{"private":true},"label":"Direct"}},
+                "phones":{"p":{"number":"tel:+1-604-555-0186","pref":2,"rank":1,"labels":["desk","Direct"]}}}),
+            |result| {
+                let emails = entries(result, "emails");
+                let phones = entries(result, "phones");
+                assert_eq!(emails.len(), 1, "{emails:?}");
+                assert_eq!(phones.len(), 1, "{phones:?}");
+                assert_eq!(emails[0]["pref"], 1);
+                assert_eq!(emails[0]["contexts"], json!({"work":true,"private":true}));
+                assert_eq!(emails[0]["label"].as_str().unwrap().split(" · ").collect::<std::collections::BTreeSet<_>>(),
+                    ["Desk", "Direct"].into_iter().collect());
+                assert_eq!(phones[0]["pref"], 1);
+                assert_eq!(phones[0]["rank"], 1);
+                assert_eq!(phones[0]["labels"].as_array().unwrap().len(), 2);
+            });
+    }
+
+    #[test]
+    fn pr68_r8_6_numeric_coordinates_merge_without_losing_altitude_or_parameters() {
+        let address = |coordinates, accuracy| json!({"street":"500 Office Road","coordinates":coordinates,"accuracy":accuracy});
+        in_both_orders(
+            json!({"id":"a","addresses":{"work":address("geo:48.4284,-123.3656,8;u=5",json!(4))}}),
+            json!({"id":"b","addresses":{
+                "equivalent":address("geo:48.428400,-123.365600,8.00;u=5.0",json!(4.0)),
+                "other-altitude":address("geo:48.4284,-123.3656,9;u=5",json!(4)),
+                "other-uncertainty":address("geo:48.4284,-123.3656,8;u=6",json!(4))}}),
+            |result| {
+                let addresses = entries(result, "addresses");
+                assert_eq!(addresses.len(), 3, "{addresses:?}");
+                assert!(addresses.iter().any(|entry| entry["coordinates"] == "geo:48.4284,-123.3656,9;u=5"));
+                assert!(addresses.iter().any(|entry| entry["coordinates"] == "geo:48.4284,-123.3656,8;u=6"));
+            });
+    }
 
     fn in_both_orders(a: Value, b: Value, check: impl Fn(&Value)) {
         let cards = [a, b];
@@ -800,8 +1097,10 @@ mod tests {
                 assert_eq!(related.len(), 3, "{related:?}");
                 assert!(related.values().any(|r| r["relation"] == json!({"friend":true,"colleague":true})));
                 let emails = entries(result,"emails");
-                assert_eq!(emails.len(), 2);
-                assert!(emails.iter().any(|e| display_text(e["label"].as_str().unwrap()) == "Réception"));
+                assert_eq!(emails.len(), 1);
+                let labels: Vec<_> = emails[0]["label"].as_str().unwrap().split(LABEL_SEPARATOR).map(display_text).collect();
+                assert_eq!(labels.len(), 2);
+                assert!(labels.contains(&"Réception".into()) && labels.contains(&"Loading dock".into()));
             });
     }
 
@@ -1104,8 +1403,7 @@ mod tests {
                 .filter(|email| email["address"] == "daily@demo.example")
                 .map(|email| email["pref"].as_u64().unwrap()).collect();
             daily_ranks.sort_unstable();
-            // Explicitly different ranks are separate entries under the no-conflict rule.
-            assert_eq!(daily_ranks, [1, 3]);
+            assert_eq!(daily_ranks, [1]);
             assert!(crate::vcard::generate(&[merged.result]).contains("EMAIL;PREF=1:daily@demo.example"));
         }
     }
@@ -1124,10 +1422,9 @@ mod tests {
             "conflicting":{"address":"river@demo.example","label":"Office desk","contexts":{"work":false},"pref":4}},
             "phones":{"distinct":{"number":"+1-415-555-0119 ext. 2"}}});
         let merged = plan(&[a, b, c]).unwrap().result;
-        assert_eq!(merged["emails"].as_object().unwrap().len(), 3);
+        assert_eq!(merged["emails"].as_object().unwrap().len(), 2);
         assert_eq!(merged["emails"]["e"]["contexts"], json!({"work":true,"private":true}));
-        assert_eq!(merged["emails"]["e"]["label"], "Direct");
-        assert_eq!(merged["emails"]["conflicting"]["contexts"]["work"], false);
+        assert_eq!(merged["emails"]["e"]["label"], "Direct · Office desk");
         assert_eq!(merged["emails"]["e"]["extra"]["tag"], "kept");
         assert_eq!(merged["emails"]["e"]["pref"], 2);
         assert_eq!(merged["phones"].as_object().unwrap().len(), 2);
@@ -1257,12 +1554,8 @@ mod tests {
         assert!(p2.patch["media"].is_object());
         assert_eq!(p2.patch["emails"]["e1"]["address"], "ANN@x.org");
 
-        let groups = vec![json!({"id": "g1", "kind": "group", "members": {"ub": true, "other": true}}), json!({"id": "g2", "kind": "group", "members": {"x": true}})];
-        let moves = group_moves(&groups, &c, &[b]);
-        assert_eq!(moves.len(), 1);
-        assert_eq!(moves[0].0, "g1");
-        assert!(moves[0].1.get("ub").is_none());
-        assert_eq!(moves[0].1["c"], true);
-        assert_eq!(moves[0].1["other"], true);
+        let group = json!({"id": "g1", "kind": "group", "members": {"ub": true, "other": true}});
+        let patch = reference_patch(&group, &c, &[b]).unwrap();
+        assert_eq!(patch["members"], json!({"c":true,"other":true}));
     }
 }

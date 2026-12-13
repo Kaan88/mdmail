@@ -1,0 +1,10 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:6087ae5b-c38b-5e56-976f-ee80109f06a4
+KIND:individual
+N:West;Zoe;;;
+FN:Zoe West
+EMAIL;TYPE=WORK:zoe@harbour.example
+TEL;TYPE=CELL:+1 604 555 0186
+END:VCARD
