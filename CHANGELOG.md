@@ -7,8 +7,18 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-Sign in again keeps the same account entry when you switch methods, and synced All mail changes update the sidebar and open list.
+Redesigned settings for Account, Password & sign-in, Folders & tags, Out of office, Calendar and Contacts, livelier filter dragging, and fixes for signing in again and All mail sync.
 
+- Settings: Account, Password & sign-in, Folders & tags, Out of office, Calendar and Contacts are redesigned as one centred column, with editors that open in place and deletes that ask on the row. Nothing the old pages offered is gone.
+- One "Show advanced settings" switch at the foot of the settings sidebar now covers every page. It stays on this computer, and settings search still finds the hidden rows.
+- Settings pages leave room after the last box and keep the boxes clear of the scrollbar. The account you're editing stays in the page header. The storage chip at the top of each page is replaced by a short note on the rows stored somewhere other than the rest of the page, such as "Only on this computer". The settings icon is now a gear.
+- Account: one card per signed-in account, addresses and signatures edited in place, and new unified Unread and Starred lists.
+- Password & sign-in: app passwords and API keys open in place and show the new credential once with Copy; mail-app connection details can be copied.
+- Folders & tags: move a folder from Settings, and find tags used in your mail that aren't in your tag list yet.
+- Out of office: preview the automatic reply, and discard a half-typed forwarding address without losing the message.
+- Calendar: default reminders for each calendar, and drag, the arrows or Alt+Up/Down to reorder calendars.
+- Contacts: rename or remove contact categories across all your contacts, and a preview of the contact list order.
+- Filters: a dragged filter lifts and follows the pointer, the others slide aside, and a faded slot shows where it will land. Conditions and actions read as one line of If/Then text, with the full text on hover.
 - Sign in again with a different method for the same account to keep its settings and drafts.
 - All mail and unified mailbox changes from device sync or Inbox settings sync now refresh the sidebar and any open All mail or All inboxes list.
 
