@@ -6,7 +6,8 @@ use crate::identities as ids;
 
 /// The recipients the suggestions are made for (Bulwark: the To field).
 pub fn recipients(to: &str) -> Vec<String> {
-    crate::jmap::parse_addresses(to).iter().filter_map(|a| a["email"].as_str().map(String::from)).collect()
+    use crate::recipients::{expand, is_valid_email, parse_list};
+    expand(&parse_list(to)).into_iter().map(|entry| entry.email).filter(|email| is_valid_email(email)).collect()
 }
 
 /// From as it reads with `tag` (`base` is the identity's address).
@@ -21,8 +22,18 @@ pub fn help_text() -> String {
 
 /// The five most recent tags and the tags suggested for the To field.
 pub fn offered(to: &str) -> (Vec<String>, Vec<String>) {
-    let recent = ids::recent_tags(crate::settings::snapshot().get(ids::KEY_SUB_TAGS));
-    (recent.into_iter().take(5).collect(), ids::suggestions_for(&recipients(to)))
+    let prefs = crate::settings::snapshot();
+    let history = prefs.get(ids::KEY_SUB_TAGS);
+    let recipients = recipients(to);
+    let remembered = recipients.iter().filter_map(|r| ids::extract_domain(r)).flat_map(|domain| {
+        history.and_then(|v| v["tagSuggestions"][domain].as_array()).into_iter().flatten().rev()
+            .filter_map(|tag| tag.as_str().map(str::to_owned))
+    });
+    let mut seen = std::collections::HashSet::new();
+    let mut unique = |tag: &String| ids::tag_error(tag).is_none() && seen.insert(tag.to_ascii_lowercase());
+    let suggested = remembered.chain(ids::suggestions_for(&recipients)).filter(&mut unique).take(5).collect();
+    let recent = ids::recent_tags(history).into_iter().filter(unique).take(5).collect();
+    (recent, suggested)
 }
 
 /// Take tag `t` (trimmed) for the message: an error when it is no valid tag, else it is the
@@ -40,3 +51,15 @@ pub fn use_tag(t: &str, to: &str) -> Result<(), String> {
 
 /// "Clear" in the helper: the message goes out from the identity's own address.
 pub fn clear_tag() { crate::compose::set_sub_tag(""); }
+
+#[test]
+fn pr69_10_remembered_domain_tags_come_first_and_are_unique() {
+    let _prefs = crate::settings::CacheScope::new();
+    crate::settings::set_pref(ids::KEY_SUB_TAGS, serde_json::json!({
+        "recentTags": ["unrelated", "northstar"],
+        "tagSuggestions": {"workshop.example": ["northstar", "workshop", "northstar"]}
+    }));
+    let (_, tags) = offered("Ada <ada@workshop.example>");
+    assert_eq!(&tags[..3], ["northstar", "workshop", "newsletter"]);
+    assert_eq!(tags.iter().filter(|tag| *tag == "northstar").count(), 1);
+}

@@ -956,6 +956,7 @@ impl Shell {
         self.focus.focus(Fid::Comp(super::super::composer::Part::Body));
         let picked: Vec<Value> = keys.iter().filter_map(|k| files::node(k)).filter(|n| !files::is_dir(n) && n["blobId"].is_string()).collect();
         if picked.is_empty() { return; }
+        if let Some(k) = self.composer.as_mut() { k.retain_draft(); }
         let att = |n: &Value, blob: String| crate::jmap::Attachment {
             blob_id: blob,
             name: n["name"].as_str().unwrap_or("file").to_string(),

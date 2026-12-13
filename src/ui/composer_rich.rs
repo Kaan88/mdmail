@@ -1,8 +1,8 @@
 //! The opt-in compose body. The RTE editor owns the document and its history. Toolkit
 //! layouts map its per-block UTF-8 positions to what is drawn in the viewport.
 use std::{
-    cell::OnceCell,
-    collections::hash_map::DefaultHasher,
+    cell::{OnceCell, RefCell},
+    collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
     ops::Range,
     rc::Rc,
@@ -26,9 +26,73 @@ use mdshared_ui::{
 
 use crate::rte::{
     editor::{EditKind, Editor},
-    model::{Align, Doc, Kind, Pos, Sel},
+    model::{Align, Block, Doc, ImageData, Kind, Pos, Sel},
     quote::clean,
 };
+
+thread_local! {
+    // X11 and Wayland can request the copied data after the copy command returns.
+    static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+}
+
+fn with_clipboard<T>(action: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
+    CLIPBOARD.with(|slot| {
+        let mut clipboard = slot.borrow_mut();
+        if clipboard.is_none() { *clipboard = arboard::Clipboard::new().ok(); }
+        clipboard.as_mut().map(action)
+    })
+}
+
+fn clipboard_can_paste((text, html, bitmap): (bool, bool, bool), plain: bool) -> bool {
+    text || !plain && (html || bitmap)
+}
+
+pub(super) fn clipboard_paste_availability() -> (bool, bool) {
+    #[cfg(windows)]
+    let formats = crate::platform::clipboard_formats();
+    #[cfg(not(windows))]
+    let formats = with_clipboard(|clipboard| {
+        let text = clipboard.get_text().is_ok();
+        let html = !text && clipboard.get().html().is_ok();
+        let bitmap = !text && !html && clipboard.get_image().is_ok();
+        (text, html, bitmap)
+    }).unwrap_or_default();
+    (clipboard_can_paste(formats, false), clipboard_can_paste(formats, true))
+}
+
+// A rich clipboard fragment can hold a base64-encoded inline image as well as text.
+const MAX_CLIPBOARD_HTML: usize = crate::jmap::DEFAULT_MAX_UPLOAD.div_ceil(3) * 4 + mdshared_ui::textarea::MAX_PASTE_BYTES;
+
+struct ClipboardSelection {
+    html: String,
+    plain: String,
+    image: Option<ImageData>,
+}
+
+impl ClipboardSelection {
+    fn publish(self) -> bool {
+        #[cfg(windows)]
+        if let Some(image) = self.image.as_ref() {
+            if let Some(bytes) = image.bytes.as_ref() {
+                if image.mime == "image/png" {
+                    return crate::platform::copy_clipboard_png(&self.html, &self.plain, bytes);
+                }
+                if let Some(pixels) = crate::rte::image_pixels(image) {
+                    use image::ImageEncoder;
+                    let mut png = Vec::new();
+                    if image::codecs::png::PngEncoder::new(&mut png).write_image(
+                        pixels.as_raw(), pixels.width(), pixels.height(), image::ExtendedColorType::Rgba8,
+                    ).is_ok() {
+                        return crate::platform::copy_clipboard_png(&self.html, &self.plain, &png);
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = self.image;
+        with_clipboard(|clipboard| clipboard.set_html(self.html, Some(self.plain)).is_ok()).unwrap_or(false)
+    }
+}
 
 #[derive(Default)]
 struct Projection {
@@ -58,7 +122,11 @@ impl Projection {
                 out.text.push_str(&run.text);
             }
             let mut hash = DefaultHasher::new();
-            block.hash(&mut hash);
+            if let Kind::Image(image) = &block.kind {
+                (&image.cid, image.width, image.height, image.size, &image.alt).hash(&mut hash);
+            } else {
+                block.hash(&mut hash);
+            }
             out.revisions.push(hash.finish());
         }
         let mut hash = DefaultHasher::new();
@@ -212,6 +280,11 @@ pub(super) struct RichBody {
     ime: ime::Composer,
     ime_cancel_pending: bool,
     oversized_paste: bool,
+    clipboard_image_unavailable: bool,
+    pasted_image: bool,
+    image_blobs: HashMap<String, String>,
+    downloaded_images: HashMap<String, Arc<Vec<u8>>>,
+    image_failures: HashMap<String, String>,
     affinity: Affinity,
     heights: Vec<Option<f32>>,
     tops: Vec<f32>,
@@ -230,9 +303,11 @@ impl RichBody {
         // a reply's or forward's original is one atomic block of the document: drawn as its
         // text in quote ink, removed whole by Backspace or a selection, kept verbatim otherwise
         let quotes = doc.blocks.iter().filter(|b| matches!(b.kind, Kind::Quoted { .. })).count();
-        if quotes == 0 { return crate::rte::model::rich_surface_supported(doc); }
-        quotes == 1 && doc.blocks.iter().filter(|b| !matches!(b.kind, Kind::Quoted { .. })).all(|b| {
-            crate::rte::model::rich_surface_supported(&Doc { blocks: vec![b.clone()] })
+        !doc.blocks.is_empty() && quotes <= 1 && doc.blocks.iter().all(|b| match &b.kind {
+            Kind::Quoted { .. } => true,
+            Kind::Image(image) => !b.signature && image.cid.is_some()
+                && (image.blob_id.is_some() || image.bytes.is_some()),
+            _ => crate::rte::model::rich_surface_supported(&Doc { blocks: vec![b.clone()] }),
         })
     }
 
@@ -241,7 +316,127 @@ impl RichBody {
     }
 
     /// The whole document.
-    pub(super) fn full_doc(&self) -> Doc { self.editor.doc.clone() }
+    pub(super) fn full_doc(&self) -> Doc {
+        let mut doc = self.editor.doc.clone();
+        for block in &mut doc.blocks {
+            if let Kind::Image(image) = &mut block.kind {
+                if let Some(blob) = image.cid.as_ref().and_then(|cid| self.image_blobs.get(cid)) {
+                    image.blob_id = Some(blob.clone());
+                }
+            }
+        }
+        doc
+    }
+
+    pub(super) fn has_image(&self, cid: Option<&str>, pending: bool) -> bool {
+        self.editor.doc.blocks.iter().any(|block| matches!(&block.kind, Kind::Image(image)
+            if image.cid.as_deref().is_some_and(|id| cid.is_none_or(|cid| cid == id)
+                && (!pending || (image.bytes.is_some() && image.blob_id.is_none()
+                    && !self.image_blobs.contains_key(id) && !self.image_failures.contains_key(id))))))
+    }
+
+    pub(super) fn unresolved_images(&self) -> impl Iterator<Item = (&ImageData, Option<&str>)> {
+        self.editor.doc.blocks.iter().filter_map(|block| {
+            let Kind::Image(image) = &block.kind else { return None };
+            let cid = image.cid.as_ref()?;
+            (image.bytes.is_some() && image.blob_id.is_none() && !self.image_blobs.contains_key(cid))
+                .then(|| (image, self.image_failures.get(cid).map(String::as_str)))
+        })
+    }
+
+    pub(super) fn failed_image_review(&self) -> impl Iterator<Item = (usize, &ImageData, &str)> {
+        self.editor.doc.blocks.iter().filter_map(|block| match &block.kind {
+            Kind::Image(image) => Some(image),
+            _ => None,
+        }).enumerate().filter_map(|(index, image)| {
+            Some((index + 1, image, self.image_failure(image)?))
+        })
+    }
+
+    fn image_failure(&self, image: &ImageData) -> Option<&str> {
+        image.bytes.as_ref()?;
+        let cid = image.cid.as_deref()?;
+        if image.blob_id.is_some() || self.image_blobs.contains_key(cid) { return None; }
+        self.image_failures.get(cid).map(String::as_str)
+    }
+
+    pub(super) fn send_body_without_failed_images(&self) -> Option<Doc> {
+        let failed: std::collections::HashSet<&str> = self.unresolved_images()
+            .filter_map(|(image, error)| error.and(image.cid.as_deref())).collect();
+        if failed.is_empty() { return None; }
+        let mut doc = self.full_doc();
+        doc.blocks.retain(|block| !matches!(&block.kind, Kind::Image(image)
+            if image.blob_id.is_none() && image.cid.as_deref().is_some_and(|cid| failed.contains(cid))));
+        doc.fix();
+        Some(doc)
+    }
+
+    pub(super) fn inline_previews(&self) -> Vec<(String, String, String)> {
+        self.editor.doc.blocks.iter().filter_map(|block| {
+            let Kind::Image(image) = &block.kind else { return None };
+            let cid = image.cid.as_ref()?;
+            if image.bytes.is_some() || self.downloaded_images.contains_key(cid) { return None; }
+            Some((cid.clone(), image.blob_id.clone()?, image.mime.clone()))
+        }).collect()
+    }
+
+    pub(super) fn set_inline_bytes(&mut self, cid: &str, bytes: Vec<u8>) {
+        self.downloaded_images.insert(cid.to_string(), Arc::new(bytes));
+        self.invalidate_image_height(cid);
+    }
+
+    fn invalidate_image_height(&mut self, cid: &str) {
+        for (block, height) in self.editor.doc.blocks.iter().zip(&mut self.heights) {
+            if matches!(&block.kind, Kind::Image(image) if image.cid.as_deref() == Some(cid)) { *height = None; }
+        }
+    }
+
+    fn image_with_bytes<'a>(&self, image: &'a ImageData) -> std::borrow::Cow<'a, ImageData> {
+        if image.bytes.is_none() {
+            if let Some(bytes) = image.cid.as_ref().and_then(|cid| self.downloaded_images.get(cid)) {
+                return std::borrow::Cow::Owned(ImageData { bytes: Some(bytes.clone()), ..image.clone() });
+            }
+        }
+        std::borrow::Cow::Borrowed(image)
+    }
+
+    pub(super) fn note_image_blob(&mut self, cid: &str, blob: &str) {
+        if self.image_failures.remove(cid).is_some() { self.invalidate_image_height(cid); }
+        self.image_blobs.insert(cid.to_string(), blob.to_string());
+    }
+
+    pub(super) fn note_image_failure(&mut self, cid: &str, error: String) {
+        self.image_failures.insert(cid.to_string(), error);
+        self.invalidate_image_height(cid);
+    }
+
+    pub(super) fn inherit_image_state(&mut self, old: &mut Self) {
+        let retained: std::collections::HashSet<&str> = self.editor.doc.blocks.iter().filter_map(|b| match &b.kind {
+            Kind::Image(image) => image.cid.as_deref(),
+            _ => None,
+        }).collect();
+        self.image_blobs = old.image_blobs.drain().filter(|(cid, _)| retained.contains(cid.as_str())).collect();
+        self.image_failures = old.image_failures.drain().filter(|(cid, _)| retained.contains(cid.as_str())).collect();
+        self.downloaded_images = old.downloaded_images.drain().filter(|(cid, _)| retained.contains(cid.as_str())).collect();
+    }
+
+    pub(super) fn resolve_failed_images(&mut self, remove: bool) {
+        let failed: Vec<String> = self.unresolved_images().filter_map(|(image, error)| error.and(image.cid.clone())).collect();
+        for cid in failed.into_iter().rev() {
+            if remove { self.remove_image(&cid); }
+            else {
+                self.image_failures.remove(&cid);
+                self.invalidate_image_height(&cid);
+            }
+        }
+    }
+
+    pub(super) fn remove_image(&mut self, cid: &str) {
+        if let Some(index) = self.editor.doc.blocks.iter().position(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_deref() == Some(cid))) {
+            self.editor.edit_text(Sel { anchor: Pos::new(index, 0), focus: Pos::new(index + 1, 0) }, "", EditKind::Other);
+            self.changed();
+        }
+    }
 
     pub(super) fn spelling_quote_regions(&self) -> Arc<[String]> {
         self.projected.quote_regions.get_or_init(|| crate::rte::spell::document_quote_regions(&self.editor.doc).collect()).clone()
@@ -266,6 +461,13 @@ impl RichBody {
         let q = self.quote_index()?;
         let lead = crate::rte::quote::island_start(&self.editor.doc).unwrap_or(q);
         Some((self.projected.starts[lead].saturating_sub(1), self.projected.range(q).end))
+    }
+
+    pub(super) fn intersects_image(&self, range: &Range<usize>) -> bool {
+        self.editor.doc.blocks.iter().enumerate().any(|(i, b)| {
+            matches!(b.kind, Kind::Image(_)) && self.projected.starts[i] < range.end
+                && self.projected.starts[i + 1] > range.start
+        })
     }
 
     /// Fold or open the quote. Not an edit of the text: not an undo step.
@@ -297,6 +499,11 @@ impl RichBody {
             ime: ime::Composer::new(),
             ime_cancel_pending: false,
             oversized_paste: false,
+            clipboard_image_unavailable: false,
+            pasted_image: false,
+            image_blobs: HashMap::new(),
+            downloaded_images: HashMap::new(),
+            image_failures: HashMap::new(),
             affinity: Affinity::Downstream,
             tops: Vec::new(),
             geometry: None,
@@ -577,6 +784,9 @@ impl RichBody {
     }
 
     fn row_height(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> f32 {
+        if let Kind::Image(image) = &self.editor.doc.blocks[index].kind {
+            return image_preview_size(&self.image_with_bytes(image), style.area.rect.w).1 + self.image_row_spacing(image);
+        }
         let ink = style.colors.placeholder;
         match self.quote_layout(gfx, style, index, ink) {
             Some(quote) => quote.height(),
@@ -586,6 +796,9 @@ impl RichBody {
 
     fn height(&self, style: Style, i: usize) -> f32 {
         self.heights[i].unwrap_or_else(|| {
+            if let Kind::Image(image) = &self.editor.doc.blocks[i].kind {
+                return fit_image_preview(image.width.max(96), image.height.max(96), style.area.rect.w).1 + self.image_row_spacing(image);
+            }
             let text = &self.projected.text[self.projected.range(i)];
             let size = self.row_size(style, i);
             let chars_per_line = ((style.area.rect.w - 8.0 - self.row_gutter(style, i)) / (size * 0.55)).max(1.0);
@@ -593,6 +806,10 @@ impl RichBody {
                 text.split('\n').map(|line| (line.len() as f32 / chars_per_line).ceil().max(1.0)).sum::<f32>();
             lines * size * super::composer::BODY_LINE
         })
+    }
+
+    fn image_row_spacing(&self, image: &ImageData) -> f32 {
+        8.0 + if self.image_failure(image).is_some() { 22.0 } else { 0.0 }
     }
 
     fn update_tops(&mut self, style: Style, composition: Option<(usize, usize, f32)>) {
@@ -778,6 +995,26 @@ impl RichBody {
                     block::draw(p, &quote, view.x + QUOTE_INSET, y, &colors, &[], None);
                 }
             }
+            if let Kind::Image(image) = &self.editor.doc.blocks[i].kind {
+                let image = self.image_with_bytes(image);
+                let (w, h) = image_preview_size(&image, view.w);
+                let failed = self.image_failure(&image).is_some();
+                let rect = Rect::new(x, y + if failed { 24.0 } else { 2.0 }, w, h);
+                let all = self.editor.sel.start() <= Pos::new(i, 0) && self.editor.sel.end() >= Pos::new(i + 1, 0);
+                let radius = super::tokens::RADIUS_SM;
+                if all { p.rbox(rect.inset(-1.0), radius, palette.accent); }
+                if failed {
+                    p.icon(super::icons::IMAGE, 14.0, x + 7.0, y + 11.0, palette.danger);
+                    let label = format!("Upload failed · {}", image.name);
+                    p.text(area.face, super::tokens::TEXT_SMALL, x + 20.0, y + 11.0, &label, palette.danger, view.w - 28.0);
+                }
+                if let Some(pixels) = crate::rte::image_pixels(&image) {
+                    p.image(pixels.as_raw(), pixels.width(), pixels.height(), rect, radius, 1.0);
+                } else {
+                    p.rbox(rect, radius, palette.hover);
+                    p.icon(super::icons::IMAGE, 16.0, rect.cx(), rect.cy(), palette.muted);
+                }
+            }
             block::draw(p, &layout, x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
             rows.push(Row { range, x, y, layout });
         }
@@ -951,6 +1188,9 @@ impl RichBody {
         if range.is_empty() {
             let (index, at) = self.caret();
             let kind = &self.editor.doc.blocks[index].kind;
+            if kind.is_atomic() && !backward {
+                return self.edit(self.projected.starts[index]..self.projected.starts[index + 1], "", EditKind::Other, true);
+            }
             if backward && at.offset == 0 && (kind.is_list() || matches!(kind, Kind::Heading(_) | Kind::Quote)) {
                 self.editor.backspace(word);
                 self.changed();
@@ -979,12 +1219,12 @@ impl RichBody {
     }
 
     pub(super) fn menu(&mut self, action: MenuAction) -> Outcome {
-        use mdshared_ui::platform;
         match action {
             MenuAction::Undo | MenuAction::Redo => {
                 let changed = if action == MenuAction::Undo { self.editor.undo() } else { self.editor.redo() };
                 if changed {
                     self.changed();
+                    self.pasted_image |= self.has_image(None, true);
                 }
                 edit_outcome(changed)
             }
@@ -994,17 +1234,137 @@ impl RichBody {
             }
             MenuAction::Copy | MenuAction::Cut => {
                 let range = self.selection();
-                if range.is_empty() || !platform::set_clipboard_text(&self.text()[range.clone()]) {
+                if self.editor.selected_blocks().iter().any(|b| matches!(&b.kind, Kind::Image(i) if self.image_with_bytes(i).bytes.is_none())) {
+                    self.clipboard_image_unavailable = true;
+                    return Outcome::Redraw;
+                }
+                let Some(selection) = self.clipboard_selection() else { return Outcome::Taken; };
+                if !selection.publish() {
                     return Outcome::Taken;
                 }
                 edit_outcome(action == MenuAction::Cut && self.replace(range, ""))
             }
-            MenuAction::Paste => platform::clipboard_text().map_or(Outcome::Taken, |text| self.paste_plain(&text)),
+            MenuAction::Paste => self.paste_clipboard(crate::compose::plain_text_only()),
         }
     }
 
+    fn clipboard_selection(&self) -> Option<ClipboardSelection> {
+        use base64::Engine;
+        let range = self.selection();
+        if range.is_empty() { return None; }
+        let selected = self.editor.selected_blocks();
+        let mut only = selected.iter().filter(|block| block.kind.is_atomic() || !block.is_empty());
+        let image = only.next().and_then(|block| match &block.kind {
+            Kind::Image(image) if only.next().is_none() => Some(self.image_with_bytes(image).into_owned()),
+            _ => None,
+        });
+        let atomic = selected.iter().any(|block| block.kind.is_atomic());
+        let blocks = selected.into_iter().map(|block| match &block.kind {
+            Kind::Quoted { text, .. } => Block::para(text),
+            Kind::Image(image) => {
+                let image = self.image_with_bytes(image);
+                let Some(bytes) = image.bytes.as_ref() else { return Block::para(&image.alt); };
+                let src = format!("data:{};base64,{}", image.mime, base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()));
+                Block::new(Kind::Image(ImageData { src, cid: None, ..image.into_owned() }))
+            }
+            _ => block,
+        }).collect();
+        let doc = Doc { blocks };
+        let plain = if atomic { crate::rte::html::to_text(&doc) } else { self.text()[range].to_string() };
+        Some(ClipboardSelection { html: crate::rte::html::export(&doc), plain, image })
+    }
+
+    pub(super) fn paste_clipboard(&mut self, plain: bool) -> Outcome {
+        #[cfg(windows)]
+        if !clipboard_can_paste(crate::platform::clipboard_formats(), plain) { return Outcome::Taken; }
+        with_clipboard(|clipboard| {
+            if !plain {
+                let html = clipboard.get().html().ok();
+                if let Some(html) = html.as_deref().filter(|html| html.len() <= MAX_CLIPBOARD_HTML) {
+                    if self.paste_html(html) { return Outcome::Edited; }
+                }
+                if let Ok(image) = clipboard.get_image() {
+                    if self.paste_image(image) { return Outcome::Edited; }
+                }
+                if let Ok(text) = clipboard.get_text() { return self.paste_plain(&text); }
+                if self.oversized_paste || html.is_some_and(|html| html.len() > MAX_CLIPBOARD_HTML) {
+                    self.oversized_paste = true;
+                    return Outcome::Redraw;
+                }
+                return Outcome::Taken;
+            }
+            clipboard.get_text().ok().map_or(Outcome::Taken, |text| self.paste_plain(&text))
+        }).unwrap_or(Outcome::Taken)
+    }
+
+    fn paste_html(&mut self, html: &str) -> bool {
+        use crate::rte::{clipboard_fragment, html::safe_html_link};
+        let mut blocks = crate::rte::html::import(&clipboard_fragment(html));
+        let mut has_image = false;
+        // Only local image bytes can become a new MIME part. Never import the original CID or
+        // fetch a resource referred to by clipboard HTML.
+        blocks.retain_mut(|block| {
+            if let Kind::Image(image) = &mut block.kind {
+                let Some(new) = crate::rte::clipboard_encoded_image(image) else { return false; };
+                *image = new;
+                has_image = true;
+                return true;
+            }
+            if block.kind.is_atomic() { return false; }
+            if !matches!(block.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote) {
+                block.kind = Kind::Para;
+            }
+            block.signature = false;
+            for run in &mut block.runs {
+                run.text = clean(&run.text);
+                if run.marks.link.as_ref().is_some_and(|link| !safe_html_link(link)
+                    || link.split_once(':').is_some_and(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("cid"))) {
+                    run.marks.link = None;
+                }
+            }
+            true
+        });
+        if blocks.iter().flat_map(|b| &b.runs).map(|r| r.text.len()).sum::<usize>() > mdshared_ui::textarea::MAX_PASTE_BYTES {
+            self.oversized_paste = true;
+            return false;
+        }
+        if !has_image && blocks.iter().all(Block::is_empty) { return false; }
+        if has_image {
+            let mut content = blocks.iter().filter(|b| b.kind.is_atomic() || !b.is_empty());
+            if let Some(Block { kind: Kind::Image(image), .. }) = content.next() {
+                if content.next().is_none() {
+                    let image = image.clone();
+                    self.pasted_image = self.apply_format(|editor| editor.insert_image(image));
+                    return self.pasted_image;
+                }
+            }
+        }
+        let structure = blocks.first().is_some_and(|b| b.kind != Kind::Para || b.align != Align::Left);
+        let changed = self.apply_format(|editor| {
+            if structure {
+                editor.insert_template_blocks(blocks);
+            } else {
+                editor.insert_blocks(blocks);
+            }
+        });
+        self.pasted_image |= changed && has_image;
+        changed
+    }
+
+    fn paste_image(&mut self, image: arboard::ImageData<'_>) -> bool {
+        let Some(image) = crate::rte::clipboard_image(image) else { return false; };
+        self.pasted_image = self.apply_format(|editor| editor.insert_image(image));
+        self.pasted_image
+    }
+
+    pub(super) fn take_pasted_image(&mut self) -> bool { std::mem::take(&mut self.pasted_image) }
+
     pub(super) fn take_oversized_paste(&mut self) -> bool {
         std::mem::take(&mut self.oversized_paste)
+    }
+
+    pub(super) fn take_clipboard_image_unavailable(&mut self) -> bool {
+        std::mem::take(&mut self.clipboard_image_unavailable)
     }
 
     pub(super) fn paste_plain(&mut self, text: &str) -> Outcome {
@@ -1018,6 +1378,7 @@ impl RichBody {
     fn key(&mut self, gfx: &mut Gfx, style: Style, key: &KeyPress) -> Outcome {
         use KeyName::*;
         let mods = key.mods;
+        if paste_plain_shortcut(key) { return self.paste_clipboard(true); }
         if let Some(action) = editing_shortcut(key) {
             return self.menu(action);
         }
@@ -1209,11 +1570,27 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
             ('a', false) => Some(MenuAction::SelectAll),
             ('x', false) => Some(MenuAction::Cut),
             ('c', false) => Some(MenuAction::Copy),
-            ('v', _) => Some(MenuAction::Paste),
+            ('v', false) => Some(MenuAction::Paste),
             _ => None,
         },
         _ => None,
     }
+}
+
+fn paste_plain_shortcut(key: &KeyPress) -> bool {
+    key.mods.ctrl && key.mods.shift && !key.mods.alt && matches!(key.name, Some(KeyName::Char('v' | 'V')))
+}
+
+fn image_preview_size(image: &ImageData, room: f32) -> (f32, f32) {
+    let (w, h) = if image.width > 0 && image.height > 0 { (image.width, image.height) }
+        else { crate::rte::image_dims(image).unwrap_or((96, 32)) };
+    fit_image_preview(w, h, room)
+}
+
+fn fit_image_preview(w: u32, h: u32, room: f32) -> (f32, f32) {
+    let (w, h) = (w as f32, h as f32);
+    let scale = 1.0f32.min((room - 8.0).max(1.0) / w).min(144.0 / h);
+    (w * scale, h * scale)
 }
 
 /// This toolkit pin omits Insert from KeyName. Route its two clipboard chords as their
@@ -1372,6 +1749,113 @@ mod tests {
     }
 
     #[test]
+    fn comp15_paste_as_plain_text_has_its_own_shortcut() {
+        use mdshared_ui::keys::Mods;
+        let paste = KeyPress { name: Some(KeyName::Char('v')), mods: Mods { ctrl: true, ..Mods::default() }, text: None, repeat: false };
+        let plain = KeyPress { mods: Mods { shift: true, ..paste.mods }, ..paste.clone() };
+        assert_eq!(editing_shortcut(&paste), Some(MenuAction::Paste));
+        assert_ne!(editing_shortcut(&plain), editing_shortcut(&paste));
+        assert!(paste_plain_shortcut(&plain));
+    }
+
+    #[test]
+    fn comp15_clipboard_html_round_trips_links_and_drops_unsafe_content() {
+        let _mode = crate::compose::RichEditorScope::enabled();
+        let mut source = RichBody::new(Doc { blocks: crate::rte::html::import(
+            r#"<p><a href="https://example.com/agenda"><strong>Agenda</strong></a></p>"#,
+        ) });
+        source.select(0..6);
+        let ClipboardSelection { html, plain, .. } = source.clipboard_selection().unwrap();
+        assert_eq!(plain, "Agenda");
+        assert!(html.contains(r#"href="https://example.com/agenda""#));
+        let mut body = RichBody::new(Doc::from_text("See "));
+        body.select(4..4);
+        assert!(body.paste_html(&html));
+        assert!(body.paste_html(r#"<script>do not paste</script><p><img src="https://example.com/pixel"><a href="javascript:alert(1)"> safe text</a></p>"#));
+        let html = crate::rte::html::export(&body.full_doc());
+        assert!(html.contains(r#"href="https://example.com/agenda""#));
+        assert!(html.contains("<strong>Agenda</strong>"));
+        assert!(html.contains("safe text"));
+        for stripped in ["do not paste", "<img", "javascript:"] { assert!(!html.contains(stripped), "{html}"); }
+        let mut text = RichBody::new(Doc::default());
+        assert_eq!(text.paste_plain(&plain), Outcome::Edited);
+        assert_eq!(text.text(), "Agenda");
+        assert!(!crate::rte::html::export(&text.full_doc()).contains("href="));
+    }
+
+    #[test]
+    fn comp15_bitmap_is_an_inline_png_and_its_upload_survives_undo_redo() {
+        let mut body = RichBody::new(Doc::default());
+        assert!(body.paste_image(arboard::ImageData {
+            width: 2, height: 1, bytes: vec![255, 0, 0, 255, 0, 0, 255, 255].into(),
+        }));
+        assert!(body.take_pasted_image());
+        let doc = body.full_doc();
+        let [(cid, blob, mime, name, _)] = &crate::rte::inline_images_of(&doc)[..] else { panic!("expected one inline image") };
+        assert!(blob.is_none());
+        assert_eq!((mime.as_str(), name.as_str()), ("image/png", "Clipboard image.png"));
+        assert_eq!(body.menu(MenuAction::Undo), Outcome::Edited);
+        assert!(crate::rte::inline_images_of(&body.full_doc()).is_empty());
+        body.note_image_blob(cid, "uploaded-clipboard-image");
+        assert_eq!(body.menu(MenuAction::Redo), Outcome::Edited);
+        assert!(!body.has_image(None, true));
+        let doc = body.full_doc();
+        assert_eq!(crate::rte::inline_images_of(&doc)[0].1.as_deref(), Some("uploaded-clipboard-image"));
+        assert!(crate::rte::html::export(&doc).contains(&format!("cid:{cid}")));
+        body.remove_image(cid);
+        assert!(crate::rte::inline_images_of(&body.full_doc()).is_empty());
+    }
+
+    #[test]
+    fn pr69_3_clipboard_range_ending_at_a_folded_quote_excludes_it() {
+        let _mode = crate::compose::RichEditorScope::enabled();
+        let doc = Doc { blocks: vec![Block::para("My reply"), Block::new(Kind::Quoted {
+            html: "<p>Hidden message</p>".into(), text: "Hidden message".into(), open: false, cite: true,
+        }), Block::para("")] };
+        let mut body = RichBody::new(doc);
+        body.select(0..9);
+        let ClipboardSelection { html, plain, .. } = body.clipboard_selection().unwrap();
+        assert!(!html.contains("Hidden message"), "{html}");
+        assert_eq!(crate::rte::html::html_text(&html).trim_end(), plain.trim_end());
+        assert!(body.replace(0..9, ""));
+        assert!(body.full_doc().blocks.iter().any(|b| matches!(&b.kind, Kind::Quoted { text, .. } if text == "Hidden message")));
+    }
+
+    #[test]
+    fn pr69_4_selected_png_round_trips_from_cut_to_an_inline_part() {
+        let _mode = crate::compose::RichEditorScope::enabled();
+        let mut body = RichBody::new(Doc::default());
+        let pixels = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        assert!(body.paste_image(arboard::ImageData { width: 2, height: 1, bytes: pixels.clone().into() }));
+        body.select(0..1);
+        let ClipboardSelection { html, image, .. } = body.clipboard_selection().unwrap();
+        assert!(image.is_some());
+        assert!(body.replace(0..1, ""));
+        assert!(crate::rte::inline_images_of(&body.full_doc()).is_empty());
+        assert!(body.paste_html(&html));
+        let doc = body.full_doc();
+        let images = crate::rte::inline_images_of(&doc);
+        assert_eq!(images.len(), 1);
+        let cid = &images[0].0;
+        let Kind::Image(image) = &doc.blocks[0].kind else { panic!("expected the pasted image") };
+        assert_eq!(crate::rte::image_pixels(image).unwrap().as_raw(), &pixels);
+        body.note_image_blob(cid, "moved-image");
+        crate::rte::set_doc(body.full_doc());
+        let out = crate::compose::outgoing(&crate::compose::Fields { plain: false, ..Default::default() });
+        assert_eq!(out.inline[0].1.blob_id, "moved-image");
+    }
+
+    #[test]
+    fn pr69_7_bitmap_and_html_enable_paste_without_enabling_plain_paste() {
+        for formats in [(false, true, false), (false, false, true)] {
+            assert!(clipboard_can_paste(formats, false));
+            assert!(!clipboard_can_paste(formats, true));
+        }
+        assert!(clipboard_can_paste((true, false, false), true));
+        assert!(!clipboard_can_paste((false, false, false), false));
+    }
+
+    #[test]
     fn projection_round_trips_paragraph_separators_soft_breaks_and_utf8() {
         use crate::rte::model::Block;
         let doc = Doc { blocks: vec![Block::para("a\né"), Block::para(""), Block::para("👩‍🔬z")] };
@@ -1425,6 +1909,23 @@ mod tests {
             colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
             link: [0, 0, 0],
         }
+    }
+
+    #[test]
+    fn pr69_r3_16_backspace_before_a_folded_quote_preserves_it() {
+        let mut body = RichBody::new(Doc { blocks: vec![Block::para("My reply"), Block::new(Kind::Quoted {
+            html: "<p>Original message</p>".into(), text: "Original message".into(), open: false, cite: true,
+        }), Block::para("")] });
+        let mut gfx = Gfx::new();
+        let at = body.projected.starts[1];
+        body.select(at..at);
+        assert!(body.delete(&mut gfx, style(), true, false));
+        assert!(crate::rte::html::export(&body.full_doc()).contains("Original message"));
+        assert_eq!(body.editor.sel.focus, Pos::new(0, "My reply".len()));
+        let at = body.projected.starts[body.quote_index().unwrap()];
+        body.select(at..at);
+        assert!(body.delete(&mut gfx, style(), false, false));
+        assert!(!crate::rte::html::export(&body.full_doc()).contains("Original message"));
     }
 
     #[test]

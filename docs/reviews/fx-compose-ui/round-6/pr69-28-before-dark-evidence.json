@@ -1,0 +1,104 @@
+[
+  {
+    "point": "initial",
+    "saveCount": 0,
+    "status": "A draft that was not saved last time was recovered.",
+    "parked": [],
+    "editor": false,
+    "recovered": 1,
+    "ask": "None",
+    "disk": [
+      {
+        "id": "floor",
+        "subject": "Floor plan",
+        "html": "<p></p><img src=\"cid:floor@example.test\" alt=\"Floor plan.png\">",
+        "images": [
+          {
+            "cid": "floor@example.test",
+            "bytes": 1069,
+            "sha256": "c2b6ffe82957bb541440f960d90c536e635abb10888bb66582ea2bd8fe9634f6",
+            "error": null
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "point": "parked",
+    "saveCount": 0,
+    "status": "Recovered drafts restored: they are being saved to Drafts.",
+    "parked": [
+      {
+        "subject": "Floor plan",
+        "inline": false,
+        "save": "Unsaved",
+        "attachments": 0,
+        "from": "robin@example.com",
+        "fromId": "",
+        "draft": null
+      }
+    ],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": [
+      {
+        "id": "floor",
+        "subject": "Floor plan",
+        "html": "<p></p><img src=\"cid:floor@example.test\" alt=\"Floor plan.png\">",
+        "images": [
+          {
+            "cid": "floor@example.test",
+            "bytes": 1069,
+            "sha256": "c2b6ffe82957bb541440f960d90c536e635abb10888bb66582ea2bd8fe9634f6",
+            "error": null
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "point": "window-close",
+    "saveCount": 0,
+    "status": "Saving the drafts before quitting…",
+    "parked": [
+      {
+        "subject": "Floor plan",
+        "inline": false,
+        "save": "Unsaved",
+        "attachments": 0,
+        "from": "robin@example.com",
+        "fromId": "",
+        "draft": null
+      }
+    ],
+    "editor": false,
+    "recovered": 0,
+    "ask": "None",
+    "disk": [
+      {
+        "id": "floor",
+        "subject": "Floor plan",
+        "html": "<p></p><img src=\"cid:floor@example.test\" alt=\"Floor plan.png\">",
+        "images": [
+          {
+            "cid": "floor@example.test",
+            "bytes": 1069,
+            "sha256": "c2b6ffe82957bb541440f960d90c536e635abb10888bb66582ea2bd8fe9634f6",
+            "error": null
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "point": "opened-and-uploaded",
+    "saveCount": 1,
+    "status": "Saving or sending takes too long.",
+    "parked": [],
+    "editor": true,
+    "recovered": 0,
+    "ask": "None",
+    "disk": []
+  }
+]

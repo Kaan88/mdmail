@@ -5715,6 +5715,14 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        // A toast gets the pointer before the page, except over Calendar's open More menu.
+        let over_calendar_more = self.cal_on() && popup::event_point(&event, self.pointer)
+            .is_some_and(|(x, y)| self.cal.page.as_ref().is_some_and(|p| p.more_contains(x, y)));
+        if toast_first(self.modal_open() || self.cal_modal(), popup_owns_pointer) && !over_calendar_more && self.toast_event(cx, &event) {
+            self.ai_cancel_press();
+            self.after(cx);
+            return;
+        }
         if self.menu.is_none() && !composer_modal && self.view == RailItem::Mail
             && self.composer_body_menu_event(cx, &event)
         {
@@ -5767,13 +5775,6 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        // A toast over Calendar gets the pointer before the page, except over its open More menu.
-        let over_calendar_more = self.cal_on() && popup::event_point(&event, self.pointer)
-            .is_some_and(|(x, y)| self.cal.page.as_ref().is_some_and(|p| p.more_contains(x, y)));
-        if self.cal_on() && !self.cal_modal() && !popup_owns_pointer && !over_calendar_more && self.toast_event(cx, &event) {
-            self.after(cx);
-            return;
-        }
         if self.menu.is_none() && !composer_modal && !self.signed_out() && self.calendar_event(cx, &event) {
             self.after(cx);
             return;
@@ -5791,13 +5792,6 @@ impl App for Shell {
             return;
         }
         if self.menu.is_none() && !composer_modal && self.signed_out() && self.signin_event(cx, &event) {
-            self.after(cx);
-            return;
-        }
-        // Overlays have first refusal. In particular, a toast action must be hit-tested
-        // before the assistant, which is drawn under the toast stack.
-        if self.ai.open && !popup_owns_pointer && self.toast_event(cx, &event) {
-            self.ai_cancel_press();
             self.after(cx);
             return;
         }
@@ -6605,6 +6599,8 @@ mod light_page_tests {
     }
 }
 
+fn toast_first(modal: bool, popup_owns_pointer: bool) -> bool { !modal && !popup_owns_pointer }
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6644,6 +6640,13 @@ mod tests {
         assert_eq!(sh.retained_check_reader(), None);
     }
 
+    #[test]
+    fn pr69_r6_26_visible_toast_gets_pointer_before_composer() {
+        assert!(super::toast_first(false, false), "an open mail composer is below the toast");
+        assert!(!super::toast_first(false, true), "a covering popup still owns the pointer");
+        let events = include_str!("window.rs").split("impl App for Shell").nth(1).unwrap();
+        assert!(events.find("self.toast_event(cx, &event)").unwrap() < events.find("self.composer_event(cx, &event)").unwrap());
+    }
     #[test]
     fn a_dialog_that_opens_mid_drag_lets_go_of_the_list_and_tree_bars() {
         use super::*;

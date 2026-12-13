@@ -19,6 +19,16 @@ use std::path::{Path, PathBuf};
 type AttachmentRef = (String, String, String, usize);
 type InlineRef = (String, String, String, String, usize);
 
+/// Encoded image bytes held locally until the mail account has a MIME blob for them.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct LocalImage {
+    cid: String,
+    name: String,
+    mime: String,
+    data: String,
+    error: Option<String>,
+}
+
 /// One recovered draft.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
@@ -53,6 +63,7 @@ pub struct Entry {
     pub draft_signature: Option<(usize, usize)>,
     // None means a legacy entry or malformed metadata. It cannot replace a server draft.
     pub inline: Option<Vec<InlineRef>>,
+    local_images: Vec<LocalImage>,
     pub in_reply_to: Vec<String>,
     pub references: Vec<String>,
     pub answering: Option<String>,
@@ -88,11 +99,43 @@ impl Entry {
             inline: Some(o.inline.iter().map(|(cid, part)| {
                 (cid.clone(), part.blob_id.clone(), part.name.clone(), part.mime.clone(), part.size)
             }).collect()),
+            local_images: Vec::new(),
             in_reply_to: o.in_reply_to.clone(), references: o.references.clone(), answering: o.answering.clone(), forwarding: o.forwarding,
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
             draft_id: o.replaces_draft.clone(), draft_account: o.mail_account.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
             missing: o.missing_attachments.clone(), unavailable: Vec::new(), missing_files: o.missing_files.clone(),
+        }
+    }
+
+    pub(crate) fn keep_local_images<'a>(&mut self, images: impl Iterator<Item = (&'a crate::rte::model::ImageData, Option<&'a str>)>) {
+        use base64::Engine;
+        self.local_images = images.filter_map(|(image, error)| Some(LocalImage {
+            cid: image.cid.clone()?,
+            name: image.name.clone(),
+            mime: image.mime.clone(),
+            data: base64::engine::general_purpose::STANDARD.encode(image.bytes.as_ref()?.as_slice()),
+            error: error.map(str::to_string),
+        })).collect();
+    }
+
+    pub(crate) fn local_image_failures(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.local_images.iter().filter_map(|image| Some((image.cid.as_str(), image.error.as_deref()?)))
+    }
+
+    fn restore_local_images(&self, doc: &mut crate::rte::model::Doc) {
+        use base64::Engine;
+        for block in &mut doc.blocks {
+            let crate::rte::model::Kind::Image(image) = &mut block.kind else { continue };
+            if image.blob_id.is_some() { continue; }
+            let Some(local) = self.local_images.iter().find(|local| image.cid.as_deref() == Some(local.cid.as_str())) else { continue };
+            if local.data.len() > crate::jmap::DEFAULT_MAX_UPLOAD.div_ceil(3) * 4 { continue; }
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&local.data) else { continue };
+            if bytes.is_empty() || bytes.len() > crate::jmap::DEFAULT_MAX_UPLOAD { continue; }
+            image.size = bytes.len();
+            image.bytes = Some(std::sync::Arc::new(bytes));
+            image.name.clone_from(&local.name);
+            image.mime.clone_from(&local.mime);
         }
     }
 
@@ -116,7 +159,8 @@ impl Entry {
         if self.reassigned {
             let doc = self.html.as_deref().map_or_else(plain, |source| {
                 let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
-                doc.blocks.retain(|block| !matches!(block.kind, Kind::Image(_)));
+                self.restore_local_images(&mut doc);
+                doc.blocks.retain(|block| !matches!(&block.kind, Kind::Image(image) if image.bytes.is_none()));
                 if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
                 doc
             });
@@ -187,13 +231,14 @@ impl Entry {
         let mut doc = Doc { blocks: html::import_with_quotes(&html::clean_draft_html(source)) };
         if let Some(lines) = self.draft_signature { html::restore_signature_lines(&mut doc, lines); }
         let mut quoted = crate::compose::bind_inline(&mut doc, &inline);
+        self.restore_local_images(&mut doc);
         let rendered = html::rich_cid_references(&html::export(&doc));
         quoted.retain(|(cid, _)| rendered.contains(cid));
         let mut owned: HashSet<String> = quoted.iter().map(|(cid, _)| cid.clone()).collect();
         owned.extend(doc.blocks.iter().filter_map(|b| {
             let Kind::Image(image) = &b.kind else { return None; };
             let cid = image.cid.as_ref()?;
-            (image.blob_id.is_some() && rendered.contains(cid)).then(|| cid.clone())
+            ((image.blob_id.is_some() || image.bytes.is_some()) && rendered.contains(cid)).then(|| cid.clone())
         }));
         if rendered.iter().any(|cid| !owned.contains(cid)) || cids.iter().any(|cid| !owned.contains(cid)) {
             // An absent reference in the original quote can be discarded. A recorded
@@ -275,7 +320,11 @@ impl Entry {
         }
         let forward_cid_attachments = self.forward_cid_attachments.iter()
             .filter(|cid| inline.iter().any(|(id, _)| id == *cid)).cloned().collect();
-        let missing_files = self.files_for_restore(&omitted_quotes);
+        let local: HashSet<_> = doc.blocks.iter().filter_map(|block| match &block.kind {
+            crate::rte::model::Kind::Image(image) if image.bytes.is_some() => image.cid.as_deref(),
+            _ => None,
+        }).collect();
+        let missing_files = self.files_for_restore(&omitted_quotes, &local);
         Outgoing {
             operation_scope: Some(self.id.clone()),
             rich_compose: Some(self.rich_origin),
@@ -305,7 +354,7 @@ impl Entry {
         refs
     }
 
-    fn files_for_restore(&self, omitted_quotes: &HashSet<String>) -> Vec<(String, usize)> {
+    fn files_for_restore(&self, omitted_quotes: &HashSet<String>, local: &HashSet<&str>) -> Vec<(String, usize)> {
         let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
         let mut files = self.missing_files.clone();
         if self.reassigned {
@@ -319,7 +368,7 @@ impl Entry {
             if let Some(html) = self.html.as_deref() {
                 let mut seen = HashSet::new();
                 for cid in crate::rte::html::rich_cid_references(html) {
-                    if !omitted_quotes.contains(&cid)
+                    if !omitted_quotes.contains(&cid) && !local.contains(cid.as_str())
                         && self.inline.iter().flatten().all(|(id, ..)| crate::rte::html::content_id(id) != cid)
                         && seen.insert(cid.clone()) { files.push((cid, 0)); }
                 }
@@ -340,7 +389,7 @@ impl Entry {
             "to": self.to, "cc": self.cc, "bcc": self.bcc, "subject": self.subject, "text": self.text,
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
-            "html": self.html, "inline": self.inline, "draftSignature": self.draft_signature,
+            "html": self.html, "inline": self.inline, "localImages": self.local_images, "draftSignature": self.draft_signature,
             "draftId": self.draft_id, "draftAccount": self.draft_account, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
             "classification": self.classification.map(crate::classification::Label::name),
         })
@@ -414,6 +463,7 @@ impl Entry {
             attachments: attachments.clone().unwrap_or_else(|| if partial { vec![AttachmentRef::default()] } else { Vec::new() }),
             unavailable, missing_files,
             html: v["html"].as_str().map(String::from),
+            local_images: serde_json::from_value(v["localImages"].clone()).unwrap_or_default(),
             draft_signature: serde_json::from_value(v["draftSignature"].clone()).ok(),
             inline: if partial {
                 v["inline"].as_array().map(|parts| {
@@ -437,6 +487,23 @@ impl Entry {
             missing: v["missingAttachments"].as_str().map(String::from),
         })
     }
+}
+
+#[test]
+fn pr69_5_local_recovery_restores_failed_image_bytes_and_error() {
+    let _rich = crate::compose::RichEditorScope::enabled();
+    let image = crate::rte::clipboard_image(arboard::ImageData { width: 1, height: 1, bytes: vec![5, 6, 7, 255].into() }).unwrap();
+    let cid = image.cid.clone().unwrap();
+    let doc = crate::rte::model::Doc { blocks: vec![crate::rte::model::Block::new(crate::rte::model::Kind::Image(image.clone()))] };
+    let out = Outgoing { html: Some(crate::rte::html::export(&doc)), rich_compose: Some(true), ..Default::default() };
+    let mut entry = Entry::from_outgoing("local-image", "account", "Draft", "", 0, &out);
+    entry.keep_local_images([(&image, Some("Upload refused"))].into_iter());
+    let restored = Entry::from_json(&entry.to_json()).unwrap();
+    let (doc, _, _) = restored.document();
+    let crate::rte::model::Kind::Image(image_back) = &doc.blocks[0].kind else { panic!("image lost") };
+    assert_eq!(image_back.bytes, image.bytes);
+    assert_eq!(restored.local_image_failures().collect::<Vec<_>>(), [(cid.as_str(), "Upload refused")]);
+    assert!(restored.to_outgoing().missing_files.is_empty());
 }
 
 fn recovery_shape_valid(v: &Value) -> bool {
