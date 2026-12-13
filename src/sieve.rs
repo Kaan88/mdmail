@@ -383,6 +383,11 @@ fn action_ok(a: &Value) -> bool {
     keys_within(a, &["type", "value", "mailboxId", "keepCopy"]) && a["type"].as_str().is_some_and(|t| ACTION_TYPES.contains(&t))
 }
 
+pub(crate) fn has_duplicate_rule_ids(rules: &[Value]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    rules.iter().filter_map(|r| r["id"].as_str()).any(|id| !seen.insert(id))
+}
+
 /// What Bulwark's parser accepts as its own metadata, limited to what this editor writes back as
 /// it reads: an unknown rule field, comparator or action, or an unknown key of the auto-reply,
 /// its forwarding or its audience, locks the script (F32).
@@ -391,6 +396,7 @@ fn metadata_ok(m: &Value) -> bool {
     if !(m["version"] == 1 || m["version"] == 2) { return false; }
     if o.keys().any(|k| !KNOWN_KEYS.contains(&k.as_str())) { return false; }
     let Some(rules) = m["rules"].as_array() else { return false };
+    if has_duplicate_rule_ids(rules) { return false; }
     let bound_ok = |x: &Value, k: &str| x.get(k).is_none_or(|v| v.as_str().and_then(period_boundary).is_some());
     if !rules.iter().all(|r| bound_ok(r, "activeFrom") && bound_ok(r, "activeUntil")) { return false; }
     let rule_ok = |r: &Value| r.is_object()
@@ -498,10 +504,14 @@ fn condition(c: &Value, req: &mut Vec<&'static str>) -> String {
     }
 }
 
-fn actions(acts: &[Value], use_mbid: bool, req: &mut Vec<&'static str>) -> Vec<String> {
+/// Set flags before filing or forwarding so those actions take the updated flags with them.
+/// The remaining actions retain their script order, including explicit stops.
+pub(crate) fn ordered_actions(acts: &[Value]) -> impl Iterator<Item = &Value> {
     let is_flag = |a: &Value| matches!(a["type"].as_str(), Some("mark_read" | "star" | "add_label"));
-    let mut ordered: Vec<&Value> = acts.iter().filter(|a| is_flag(a)).collect();
-    ordered.extend(acts.iter().filter(|a| !is_flag(a)));
+    acts.iter().filter(move |a| is_flag(a)).chain(acts.iter().filter(move |a| !is_flag(a)))
+}
+
+fn actions(acts: &[Value], use_mbid: bool, req: &mut Vec<&'static str>) -> Vec<String> {
     let target = |a: &Value, req: &mut Vec<&'static str>| {
         let path = format!("\"{}\"", esc(a["value"].as_str().unwrap_or("")));
         match a["mailboxId"].as_str().filter(|m| use_mbid && !m.is_empty()) {
@@ -509,7 +519,7 @@ fn actions(acts: &[Value], use_mbid: bool, req: &mut Vec<&'static str>) -> Vec<S
             None => path,
         }
     };
-    ordered.iter().filter_map(|a| {
+    ordered_actions(acts).filter_map(|a| {
         let v = esc(a["value"].as_str().unwrap_or(""));
         Some(match a["type"].as_str()? {
             "move" => { req.push("fileinto"); format!("fileinto {};", target(a, req)) }

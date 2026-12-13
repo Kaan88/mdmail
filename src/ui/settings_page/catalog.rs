@@ -141,6 +141,12 @@ pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
     for text in row.options.iter().chain(matches!(row.kind.as_str(), "button" | "value" | "account-card").then_some(&row.text)) {
         name.push(' '); name.push_str(text);
     }
+    if let Some(summary) = &row.filter_summary {
+        for span in summary.conditions.iter().chain(&summary.actions) {
+            name.push(' ');
+            name.push_str(span.text());
+        }
+    }
     // An account row keeps its email and server in `desc`; they name the account.
     if row.key.starts_with("accounts.remove.") { name.push(' '); name.push_str(&row.desc); }
     if row.kind == "meter" && row.label == "Storage usage" { name.push_str(" quota"); }

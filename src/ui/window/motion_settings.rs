@@ -142,6 +142,7 @@ impl Shell {
             self.sfx.rows_before = None;
         }
         let hot = &mut self.sfx.hot;
+        if page.filter_reordering() { hot.full = true; }
         let key = (page.tab_id().to_string(), page.scroll_key(split));
         if hot.key.as_ref().is_some_and(|k| *k != key) { hot.full = true; }
         hot.key = Some(key);
@@ -188,6 +189,7 @@ impl Shell {
         let tag = mdshared_ui::anim::Id::new(SETTINGS_GROUP);
         let moving = cx.anim().group_deadlines().iter().any(|&(g, _)| g == tag);
         if let Some(page) = self.settings_page.as_ref() {
+            if moving && page.filter_reordering() { cx.animating(f.content); return; }
             if let Some(r) = hot_damage(&self.sfx.hot, page, self.settings_side(), f.side, Instant::now()) { cx.animating(r); return; }
         }
         if moving { cx.animating(fx::union(f.side, f.content)); }

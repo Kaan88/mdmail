@@ -64,7 +64,7 @@ pub fn location(c: &Client, r: &notify::MailRef, fresh: bool) -> notify::Locatio
 fn s(v: &str) -> String { v.into() }
 
 fn row(kind: &str, key: &str, label: &str, desc: &str) -> crate::ui_types::SettingRow {
-    crate::ui_types::SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: Default::default(), index: 0, on: false, text: s("") }
+    crate::ui_types::SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), ..Default::default() }
 }
 
 /// Rows of the Desktop app page and the Updates section of About (Bulwark desktop-os-settings.tsx,

@@ -544,6 +544,16 @@ const ARCHIVE_USING: [&str; 2] = ["urn:ietf:params:jmap:core", "urn:stalwart:jma
 
 pub type Shared = Arc<Mutex<Cache>>;
 
+const DUPLICATE_RULE_IDS: &str = "Some filters share the same ID. Open Edit as code (Sieve) to fix the IDs.";
+
+impl Cache {
+    pub(crate) fn rule_lock_reason(&self) -> Option<&'static str> {
+        if crate::sieve::has_duplicate_rule_ids(&self.rules) { Some(DUPLICATE_RULE_IDS) }
+        else if self.rules_locked { Some("These filters use options the rules editor does not recognise. The server still runs the script below.") }
+        else { None }
+    }
+}
+
 /// Forget everything the pages cached, secrets first: Settings was closed, or the account signed
 /// out or changed. The security page's epoch moves on, so a job or load still running for the old
 /// account drops its answer instead of writing it into the next page.
@@ -579,7 +589,7 @@ fn keep_vacation(g: &mut Cache, old: Cache) {
 
 fn s(v: &str) -> String { String::from(v) }
 pub(crate) fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> SettingRow {
-    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: vec![], index: 0, on, text: s(text) }
+    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), on, text: s(text), ..Default::default() }
 }
 
 /// The Account page's storage lines (Bulwark account-settings.tsx "Storage usage"): a "meter" row
@@ -818,8 +828,10 @@ pub(crate) fn update_rules(c: &Client, cache: &Shared, state: &str, base: &Value
         let script = read_filter_script(c)?;
         if script.state != state { return Err("The script changed on the server. Reopen the filter to see the latest version.".into()); }
         let parsed = crate::sieve::parse(&script.text);
+        let rules = parsed.metadata["rules"].as_array();
+        if rules.is_some_and(|rules| crate::sieve::has_duplicate_rule_ids(rules)) { return Err(DUPLICATE_RULE_IDS.into()); }
         if parsed.locked { return Err("The script changed and its filters can no longer be edited here.".into()); }
-        let rules = parsed.metadata["rules"].as_array().ok_or("The script has no editable filters.")?;
+        let rules = rules.ok_or("The script has no editable filters.")?;
         if let Some(id) = base["id"].as_str() {
             if rules.iter().find(|r| r["id"] == id) != Some(base) {
                 return Err("This filter changed on the server. Cancel and reopen the filter to see the latest version.".into());
@@ -1177,18 +1189,19 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         "vacation" => return Some(vacation_rows(&k, out)),
         "filters" => {
             out.push(row("section", "", "Filters", "", "", false));
-            if !k.rules_locked && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
+            let locked = k.rule_lock_reason();
+            if locked.is_none() && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
                 out.push(row("empty", "", "No filters yet", "Add a filter to act on incoming mail.", "filter", false));
             }
-            if k.rules_locked {
+            if let Some(reason) = locked {
                 if k.filters_loaded { out.push(row("section", "server.rule.toolbar", "Your filters", "", "", false)); }
-                out.push(row("value", "", "Edit the mail filter script", "These filters use options the rules editor does not recognise. The server still runs the script below.", "", false));
+                out.push(row("value", "", "Edit the mail filter script", reason, "", false));
             } else if k.filters_loaded || k.demo || k.rule_editor.is_some() {
                 crate::rule_settings::rows(&k, &mut out);
             } else if !k.error.is_empty() {
                 out.push(row("button", "server.rule.reload", "Filters and folders", "Read the filters and available folders again.", "Retry", false));
             }
-            if k.rule_editor.is_some() { return Some(out); }
+            if locked.is_none() && k.rule_editor.is_some() { return Some(out); }
             server_rules_rows(&k, &mut out);
             out.push(row("section", "", "Script", "The mail filter script your server runs (advanced).", "", false));
             if let Some(script) = crate::vacation::target_script(&k.scripts) {
@@ -1412,15 +1425,16 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
             if let Some(show) = value.as_bool() { k.rules_compact = !show; }
             return None;
         }
+        if k.rule_lock_reason().is_some() { return None; }
         if let Some(id) = field.strip_prefix("toggle:") {
-            if k.demo && !k.rules_locked {
+            if k.demo {
                 if let Some(rule) = k.rules.iter_mut().find(|r| r["id"] == id) {
                     rule["enabled"] = value.clone();
                     k.script_text = crate::sieve::generate(&k.rules, "");
                 }
                 return None;
             }
-            if !k.filters_loaded || k.rules_locked { return None; }
+            if !k.filters_loaded { return None; }
             let id = id.to_string();
             let base = k.rules.iter().find(|r| r["id"] == id)?.clone();
             let state = k.filter_state.clone();
@@ -1718,7 +1732,7 @@ pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)
         "server.cal" => (&k.calendars, "calendar", "This also deletes all events in the calendar.", |v| v["isDefault"] != true),
         "server.book" => (&k.books, "address book", "This also deletes all contacts in the address book.", |v| v["isDefault"] != true),
         "server.tpl" => (&k.templates, "template", "Existing messages are kept.", |_| true),
-        "server.rule" if !k.rules_locked => (&k.rules, "rule", "The filter will stop acting on incoming mail.", |_| true),
+        "server.rule" if k.rule_lock_reason().is_none() => (&k.rules, "rule", "The filter will stop acting on incoming mail.", |_| true),
         _ => return None,
     };
     let item = items.iter().find(|v| !id.is_empty() && v["id"] == id && eligible(v))?;
@@ -1734,6 +1748,7 @@ pub fn confirmed_delete(key: &str, cache: &Shared) -> Option<crate::security::Jo
 
 pub fn rule_delete_state(key: &str, k: &Cache) -> Option<String> {
     let id = key.strip_prefix("server.rule.delete:")?;
+    if k.rule_lock_reason().is_some() { return None; }
     Some(k.rule_editor.as_ref().filter(|e| e.id() == Some(id))
         .map(|e| &e.state).unwrap_or(&k.filter_state).clone())
 }
@@ -1741,7 +1756,7 @@ pub fn rule_delete_state(key: &str, k: &Cache) -> Option<String> {
 pub fn confirmed_rule_delete(key: &str, cache: &Shared, state: String) -> Option<crate::security::Job> {
     let id = key.strip_prefix("server.rule.delete:")?.to_string();
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if k.rules_locked || !k.filters_loaded { return None; }
+    if k.rule_lock_reason().is_some() || !k.filters_loaded { return None; }
     let base = k.rules.iter().find(|r| r["id"] == id)?.clone();
     Some(Box::new(move |c, cache| {
         update_rules(c, cache, &state, &base, |rules| rules.iter().filter(|r| r["id"] != id).cloned().collect())?;
@@ -2040,7 +2055,7 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if fwd_unsaved(&k) {
         out.push(UnsavedForm { page: crate::settings::page::VACATION, save: "server.vacation.forwardSave", label: "Forward to" });
     }
-    if !k.rules_locked && k.rule_editor.as_ref().is_some_and(|e| e.dirty()) {
+    if k.rule_lock_reason().is_none() && k.rule_editor.as_ref().is_some_and(|e| e.dirty()) {
         out.push(UnsavedForm { page: crate::settings::page::FILTERS, save: "server.rule.save", label: "Filter" });
     }
     if !k.id_busy && form_dirty(&k) {

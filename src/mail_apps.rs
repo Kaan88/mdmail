@@ -112,7 +112,7 @@ pub fn fetch(base: &str, address: &str) -> Option<MailApps> {
 /// gives the text behind number n).
 pub fn rows(apps: &Option<MailApps>, user: &str, loading: bool) -> Vec<SettingRow> {
     let row = |kind: &str, key: &str, label: &str, desc: &str, text: &str| SettingRow {
-        kind: kind.into(), key: key.into(), label: label.into(), desc: desc.into(), options: vec![], index: 0, on: false, text: text.into() };
+        kind: kind.into(), key: key.into(), label: label.into(), desc: desc.into(), text: text.into(), ..Default::default() };
     let mut out = vec![row("section", "", "Use your mail in other apps", "Thunderbird, Apple Mail, Outlook and phone mail apps can use these settings. Use an app password in place of your normal password.", "")];
     let shown = apps.as_ref().map(|a| a.username.as_str()).filter(|u| !u.is_empty()).unwrap_or(user);
     if !shown.is_empty() {

@@ -168,6 +168,8 @@ pub fn caption(b: mdshared_ui::chrome::WinButton, maximized: bool) -> String {
 /// (a tip under a rail button would cover the next one). The window's key names such controls
 /// with this prefix.
 pub const BESIDE: &str = "side:";
+pub(crate) const FILTER_TIP: &str = "filter-";
+pub(crate) const FILTER_SUMMARY_TIP: &str = "filter-summary-";
 
 /// The tip for `text` (from [`text`]: the name, then the key) at `anchor` in a `win_w` x `win_h`
 /// window: the toolkit's tooltip with a greyed shortcut (`Bubble::tip_shortcut`: its card, shadow,

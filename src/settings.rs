@@ -953,7 +953,7 @@ pub fn parse_retention(s: &str) -> Retention {
 }
 
 fn row(kind: &str, key: &str, label: &str, desc: &str) -> SettingRow {
-    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: vec![], index: 0, on: false, text: s("") }
+    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), ..Default::default() }
 }
 
 fn select(key: &str, label: &str, desc: &str, opts: &[&str], index: i32) -> SettingRow {

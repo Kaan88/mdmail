@@ -560,11 +560,11 @@ impl Shell {
             let saved = text.clone();
             self.settings_server_job(Box::new(move |c, _| {
                 crate::server_settings::save_raw_script(c, &text, &before)
-            }), Some((saved, save)));
+            }), Some((saved, save)), None);
             return;
         }
         match crate::server_settings::edit(key, &value, &self.srv) {
-            Some(job) => self.settings_server_job(Box::new(move |c, _| job(c)), None),
+            Some(job) => self.settings_server_job(Box::new(move |c, _| job(c)), None, None),
             // kept in the page until a button sends it (a new rule's fields, a typed password)
             None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
         }
@@ -680,10 +680,11 @@ impl Shell {
 
     /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
     /// again. The demo has no server: it says so.
-    fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<(String, Arc<()>)>) {
+    fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>) {
         let Session::Live { client, .. } = &self.session else {
             self.status = "Not in the demo: this is saved on the server.".as_warning();
             if let (Some(p), Some((_, save))) = (self.settings_page.as_mut(), script) { p.finish_script_save(&save, None); }
+            if let (Some(p), Some(drop)) = (self.settings_page.as_mut(), filter_drop) { p.filter_drop_finished(&drop); }
             return;
         };
         let (c, srv) = (client.clone(), self.srv.clone());
@@ -698,6 +699,10 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { sh.fm.settings_write_failed = true; }
                 if !sh.is_live(&c) {
+                    if let (Some(p), Some(drop)) = (sh.settings_page.as_mut(), &filter_drop) {
+                        p.filter_drop_finished(drop);
+                        cx.request_redraw_all();
+                    }
                     if let (Some(p), Some((_, save))) = (sh.settings_page.as_mut(), script) {
                         if p.finish_script_save(&save, None) {
                             sh.status = "The session changed before the save could be confirmed.".as_warning();
@@ -721,6 +726,7 @@ impl Shell {
                     if let Some((text, save)) = script {
                         p.finish_script_save(&save, ok.then_some(text.as_str()));
                     }
+                    if let Some(drop) = filter_drop { p.filter_drop_finished(&drop); }
                     if p.tab_id() == tab { p.load(); }
                 }
                 cx.request_redraw_all();
@@ -956,7 +962,7 @@ impl Shell {
                 None => crate::server_settings::confirmed_delete(key, cache),
             };
             if let Some(job) = job {
-                self.settings_server_job(job, None);
+                self.settings_server_job(job, None, None);
                 return;
             }
         }
@@ -1173,6 +1179,7 @@ impl Shell {
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let client = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                 let Some(page) = self.settings_page.as_mut() else { return };
+                if page.filter_drop_pending() && matches!(k.split(':').next(), Some("server.rule.up" | "server.rule.down" | "server.rule.above" | "server.rule.drop")) { return; }
                 if page.waits_for_key(k) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);
@@ -1197,8 +1204,9 @@ impl Shell {
                     page.find.field_mut().set_text("");
                     page.search("");
                 }
+                let drop = job.as_ref().and_then(|_| page.filter_drop_started(k));
                 page.load();
-                if let Some(job) = job { self.settings_server_job(job, None); }
+                if let Some(job) = job { self.settings_server_job(job, None, drop); }
             }
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
             "a11y.reset" => self.ask_open(super::folder_menu::Ask::A11yReset),
@@ -1330,7 +1338,7 @@ impl Shell {
                 } else if waiting {
                     self.status = sp::SERVER_WAIT.as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
-                    self.settings_server_job(job, None);
+                    self.settings_server_job(job, None, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
                     p.load();
                     p.security_action_done(k);
@@ -1740,6 +1748,10 @@ impl Shell {
                 self.settings_act(cx, action);
                 return false;
             }
+            Event::PointerLeave => {
+                if page.filter_pointer_left() { cx.request_redraw(content); }
+                return false;
+            }
             Event::Wheel { dy, .. } if ours(self.pointer.0, self.pointer.1) => {
                 if page.wheel(self.pointer.0, self.pointer.1, -dy) { cx.request_redraw(content); }
                 return true;
@@ -1750,6 +1762,10 @@ impl Shell {
                 let combo_key = page.combo_activation_key(&name, k.mods);
                 // Leave the other function keys with the window.
                 if matches!(name, KeyName::F(_)) && !combo_key { return false; }
+                if name == KeyName::Escape && page.cancel_filter_drag() {
+                    cx.request_redraw(content);
+                    return true;
+                }
                 if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
                 if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
                 page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat)
