@@ -104,6 +104,14 @@ planned, or delete it:
 
 ## Future todos (owner decisions, 2026-12-05)
 
+- **Servo reader experiment (very future, owner 2026-12-14).** Try Servo (crates.io `servo`, 0.9.0 in
+  December 2026) as an optional HTML backend for the reader, behind a feature flag, next to WebView2,
+  WKWebView and WebKitGTK (`src/ui/webview.rs`, the `MailWeb` interface). Servo is embeddable but not yet
+  stable: 0.x with monthly releases and no API promise, a heavy build through its `mach` tool, and its
+  book still calls webview embedding work in progress. Start with a 3–6 agent-hour spike: build it as a
+  plain cargo dependency and render 10–20 real mails to images, measuring binary size and memory. Then
+  decide on a Windows-only reader experiment (about 20–40 agent hours; all systems with cards and file
+  previews about 60–100). Linux gains most, since it would drop WebKitGTK.
 - **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as
   sanitised HTML source.
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret
