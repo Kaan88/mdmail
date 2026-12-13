@@ -39,17 +39,6 @@ pub(super) fn search_target(rows: &[SettingRow], q: &str) -> Option<usize> {
 }
 
 pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>) {
-    if let Some(account) = rows.iter().position(|row| row.key == "settings.account") {
-        if let Some(sign_in) = rows.iter().position(|row| row.kind == "section" && row.label == "Sign-in") {
-            let end = rows.iter().enumerate().skip(sign_in + 1).find(|(_, row)| row.kind == "section")
-                .map_or(rows.len(), |(i, _)| i);
-            if account < sign_in {
-                let mut switch = rows.remove(account);
-                switch.label = "Settings account".into();
-                rows.insert(end - 1, switch);
-            }
-        }
-    }
     // The section action shares its title row. Keep the section in the search model and
     // use its space to separate the preceding list from this heading.
     for i in 1..rows.len() {
@@ -59,7 +48,6 @@ pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>) {
             rows[i - 1].options.push("heading-action".into());
         }
     }
-    rows.push(SettingRow { kind: "section".into(), desc: " ".into(), ..Default::default() });
 }
 
 pub(super) fn controls(row: &SettingRow) -> Option<RowControls> {
@@ -229,7 +217,8 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let id = page.control_id(i);
             if matches!(data.kind.as_str(), "text" | "password") {
                 p.text(Face::Semibold, 13.0, x, row.cy() - 8.0, &data.label, pal.text, w);
-                p.text(Face::Ui, 11.5, x, row.cy() + 8.0, &data.desc, pal.muted, w);
+                let help = page.scope_help(&data.key, &data.desc);
+                p.text(Face::Ui, 11.5, x, row.cy() + 8.0, help.as_deref().unwrap_or(&data.desc), pal.muted, w);
             } else if is_create(&data.key) || data.key == "server.sec.secret.done" {
                 let disabled = page.form.disabled_reason(id).is_some();
                 if let Some(reason) = page.form.disabled_reason(id) {

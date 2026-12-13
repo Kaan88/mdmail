@@ -322,7 +322,7 @@ impl RailItem {
             RailItem::Admin => i::SHIELD,
             RailItem::Assistant => i::SPARKLE,
             RailItem::Notifications => i::BELL,
-            RailItem::Settings => i::GEAR,
+            RailItem::Settings => i::SETTINGS_GEAR,
             RailItem::Account => i::USER,
         }
     }

@@ -1067,7 +1067,7 @@ impl Shell {
                 let Some(anchor) = self.settings_page.as_ref().and_then(|page| {
                     if page.tab_id() == crate::settings::page::ACCOUNT {
                         page.control_rect_of(page.row_by_key(page.tab_id(), key)?, None)
-                    } else { page.row_rect_for_key(key) }
+                    } else { page.header_account_anchor() }
                 }) else { return };
                 let items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, account)| {
                     Item::new(Pick::SettingsAccount(account.login.key.clone()), mdshared_ui::menu::escape_access(&account.name))
@@ -1700,7 +1700,9 @@ impl Shell {
                 // the I-beam over the search, the multi-line editor and the text rows
                 if ours(x, y) {
                     let in_lines = page.lines_area(self.m.text, scale).is_some_and(|a| a.rect.contains(x, y));
-                    let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) } else { page.filter_cursor(x, y).or_else(|| page.form.pointer_cursor_at(x, y)) };
+                    let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) }
+                        else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) { Some(Cursor::Hand) }
+                        else { page.filter_cursor(x, y).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }
                 if a == Act::None { return ours(x, y); }
