@@ -185,7 +185,7 @@ pub fn summary(r: &Value) -> String {
 
 fn condition_labels(r: &Value) -> Vec<String> {
     conds_of(r).iter().map(|c| {
-        let f = FIELDS.iter().find(|x| x.0 == c.field).map(|x| x.1).unwrap_or("If");
+        let f = field_label(c);
         match c.field.as_str() {
             "all" => "Every message".to_string(),
             "header" => format!("{} {} {}", c.header, cmp_label(&c.cmp), c.value),
@@ -197,28 +197,89 @@ fn condition_labels(r: &Value) -> Vec<String> {
 
 fn action_labels(r: &Value) -> Vec<String> {
     acts_of(r).iter().map(|a| {
-        let l = ACTS.iter().find(|x| x.0 == a.kind).map(|x| x.1).unwrap_or("act");
+        let l = action_label(a);
         let copy = if a.kind == "forward" && a.keep_copy { " (keep a copy)" } else { "" };
         if a.value.is_empty() { l.to_string() } else { format!("{l} {}{copy}", a.value) }
     }).collect()
 }
 
-pub const STOP_PILL: &str = "Stops later filters";
+fn field_label(c: &Cond) -> &'static str {
+    FIELDS.iter().find(|x| x.0 == c.field).map(|x| x.1).unwrap_or("If")
+}
 
-/// The empty entry separates the If and Then lines.
-pub fn card_pills(rule: &Value, show: bool) -> Vec<String> {
-    if !show { return vec![]; }
-    let mut pills = Vec::new();
-    let join = if rule["matchType"] == "any" { "or" } else { "and" };
-    for label in condition_labels(rule) {
-        if !pills.is_empty() { pills.push(join.into()); }
-        pills.push(label.trim().into());
+fn action_label(a: &Act) -> &'static str {
+    ACTS.iter().find(|x| x.0 == a.kind).map(|x| x.1).unwrap_or("act")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardSummary {
+    pub conditions: Vec<SummarySpan>,
+    pub actions: Vec<SummarySpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SummarySpan {
+    Plain(String),
+    Accent(String),
+    Stop,
+}
+
+impl SummarySpan {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Plain(text) | Self::Accent(text) => text,
+            Self::Stop => "Stops later filters",
+        }
     }
-    pills.push(String::new());
-    pills.extend(action_labels(rule).into_iter().filter(|a| a != "Don't apply later filters"));
-    if stops(rule) { pills.push(STOP_PILL.into()); }
-    if let Some(day) = rule["activeUntil"].as_str() { pills.push(format!("Active through {}", local_day(&json!(day)))); }
-    pills
+}
+
+pub fn card_summary(rule: &Value) -> CardSummary {
+    use SummarySpan::{Accent, Plain, Stop};
+    let mut conditions = Vec::new();
+    let join = if rule["matchType"] == "any" { " or " } else { " and " };
+    for (i, c) in conds_of(rule).iter().enumerate() {
+        if i > 0 { conditions.push(Plain(join.into())); }
+        let (field, comparison, value) = match c.field.as_str() {
+            "all" => ("Every message", "", ""),
+            "attachment" if c.cmp == "has_any" => ("Has an attachment", "", ""),
+            "header" if !c.header.is_empty() => (c.header.as_str(), cmp_label(&c.cmp), c.value.as_str()),
+            _ => (field_label(c), cmp_label(&c.cmp), c.value.as_str()),
+        };
+        conditions.push(Accent(field.into()));
+        if !comparison.is_empty() { conditions.push(Plain(format!(" {comparison}"))); }
+        if value.is_empty() { continue; }
+        let alternatives = rule["conditions"][i]["value"].as_array();
+        if let Some(alternatives) = alternatives {
+            let mut values = alternatives.iter().filter_map(Value::as_str);
+            if let Some(first) = values.next() {
+                conditions.push(Plain(" (".into()));
+                conditions.push(Accent(format!("“{first}”")));
+                for value in values {
+                    conditions.push(Plain(" or ".into()));
+                    conditions.push(Accent(format!("“{value}”")));
+                }
+                conditions.push(Plain(")".into()));
+            }
+        } else {
+            conditions.push(Accent(format!(" “{value}”")));
+        }
+    }
+    let mut actions = Vec::new();
+    for a in acts_of(rule).iter().filter(|a| a.kind != "stop") {
+        if !actions.is_empty() { actions.push(Plain(", ".into())); }
+        actions.push(Accent(action_label(a).into()));
+        if !a.value.is_empty() { actions.push(Accent(format!(" “{}”", a.value))); }
+        if a.kind == "forward" && a.keep_copy && !a.value.is_empty() { actions.push(Plain(" (keep a copy)".into())); }
+    }
+    if stops(rule) {
+        if !actions.is_empty() { actions.push(Plain(" · ".into())); }
+        actions.push(Stop);
+    }
+    if let Some(day) = rule["activeUntil"].as_str() {
+        let sep = if actions.is_empty() { "" } else { " · " };
+        actions.push(Plain(format!("{sep}Active through {}", local_day(&json!(day)))));
+    }
+    CardSummary { conditions, actions }
 }
 
 /// The rules with `id` moved one place up (-1) or down (+1).
@@ -937,6 +998,41 @@ mod tests {
         let p = build_rule(&Value::Null, None, "", false, &c, &a, &f, false, false, "2026-05-01", "").unwrap();
         assert!(p["activeFrom"].is_string());
         assert!(p.get("activeUntil").is_none());
+    }
+
+    #[test]
+    fn card_summary_preserves_alternatives_actions_and_stop() {
+        let rule = json!({
+            "matchType": "all",
+            "conditions": [
+                {"field": "from", "comparator": "contains", "value": ["alpha, beta", "tea"]},
+                {"field": "header", "headerName": "List-Id", "comparator": "is", "value": "projects"},
+                {"field": "attachment", "comparator": "has_any"},
+                {"field": "size", "comparator": "greater_than", "value": 1024}
+            ],
+            "actions": [
+                {"type": "move", "value": "Work/Projects"},
+                {"type": "forward", "value": "test@example.net", "keepCopy": true},
+                {"type": "stop"}
+            ],
+            "stopProcessing": true,
+            "activeUntil": "2030-06-15T12:00:00Z"
+        });
+        let summary = card_summary(&rule);
+        let plain = |spans: &[SummarySpan]| spans.iter().map(SummarySpan::text).collect::<String>();
+        assert_eq!(plain(&summary.conditions), "From contains (“alpha, beta” or “tea”) and List-Id is exactly “projects” and Has an attachment and Size is greater than “1024”");
+        assert_eq!(summary.conditions[0], SummarySpan::Accent("From".into()));
+        assert_eq!(summary.conditions[1], SummarySpan::Plain(" contains".into()));
+        assert_eq!(summary.conditions[3], SummarySpan::Accent("“alpha, beta”".into()));
+        assert_eq!(summary.actions[0], SummarySpan::Accent("Move to folder".into()));
+        assert_eq!(summary.actions.iter().filter(|s| **s == SummarySpan::Stop).count(), 1);
+        let day = local_day(&rule["activeUntil"]);
+        assert_eq!(plain(&summary.actions), format!("Move to folder “Work/Projects”, Forward to “test@example.net” (keep a copy) · Stops later filters · Active through {day}"));
+
+        let mut any = rule;
+        any["matchType"] = json!("any");
+        any["conditions"] = json!([{"field": "all"}, {"field": "subject", "comparator": "regex", "value": "[a,b]"}]);
+        assert_eq!(plain(&card_summary(&any).conditions), "Every message or Subject matches regex “[a,b]”");
     }
 
     #[test]

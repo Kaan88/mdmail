@@ -396,7 +396,7 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
             }).unwrap_or_default();
             let mut card = row("rule", id, fx::rule_name(r), &fx::summary(r), &warning, r["enabled"] != false);
             card.index = i as i32;
-            card.options = fx::card_pills(r, !k.rules_compact);
+            card.filter_summary = (!k.rules_compact).then(|| Box::new(fx::card_summary(r)));
             out.push(card);
         }
         return;

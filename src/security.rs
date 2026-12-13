@@ -540,7 +540,7 @@ impl State {
 
 fn s(v: &str) -> String { String::from(v) }
 fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> SettingRow {
-    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: vec![], index: 0, on, text: s(text) }
+    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), on, text: s(text), ..Default::default() }
 }
 
 fn credential_desc(c: &Credential) -> String {

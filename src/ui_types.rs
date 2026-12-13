@@ -13,6 +13,7 @@ pub struct SettingRow {
     pub index: i32,
     pub on: bool,
     pub text: String,
+    pub filter_summary: Option<Box<crate::filters_x::CardSummary>>,
 }
 
 pub(crate) fn secret_setting(key: &str) -> bool {

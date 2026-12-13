@@ -900,7 +900,7 @@ impl Page {
                         && row.desc.is_empty() && row.key.is_empty() { continue; }
                     if row.key == filters::CODE { row.kind = "filter-code".into(); }
                     let spaces = if row.kind == "rule" {
-                        usize::from(!row.options.is_empty()) + usize::from(!row.text.is_empty())
+                        usize::from(row.filter_summary.is_some()) + usize::from(!row.text.is_empty())
                             + usize::from(self.filters.confirming(&row.key))
                     } else { 0 };
                     cards.push(row);
@@ -1174,7 +1174,11 @@ impl Page {
                 || (old.key.is_empty() && old.label != new.label)
         });
         if !same_page { self.filters.dismiss_delete(); }
-        if !same_page || ids_changed || self.rows.len() != rows.len() { self.filters.invalidate(); }
+        if !same_page || ids_changed || self.rows.len() != rows.len() {
+            let keep_landing = same_page && tab == settings::page::FILTERS && self.query.is_empty()
+                && rows.iter().any(|r| r.kind == "rule");
+            self.filters.invalidate(keep_landing);
+        }
         let mut controls: Vec<_> = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
             .filter_map(|(i, r)| {
                 let row = form_row(self.editor_ids.get(&r.key).copied().unwrap_or(i as u32), r)?;
@@ -2939,7 +2943,7 @@ impl Page {
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
         if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
-        if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small); }
+        if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, super::caret::clip(r, body)); }

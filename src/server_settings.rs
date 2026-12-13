@@ -579,7 +579,7 @@ fn keep_vacation(g: &mut Cache, old: Cache) {
 
 fn s(v: &str) -> String { String::from(v) }
 pub(crate) fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> SettingRow {
-    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), options: vec![], index: 0, on, text: s(text) }
+    SettingRow { kind: s(kind), key: s(key), label: s(label), desc: s(desc), on, text: s(text), ..Default::default() }
 }
 
 /// The Account page's storage lines (Bulwark account-settings.tsx "Storage usage"): a "meter" row
