@@ -160,6 +160,16 @@ impl View {
         )
     }
 
+    fn position(&self, key: &str) -> Option<usize> {
+        let id = key.strip_prefix("calset:")?;
+        self.order.iter().position(|(key, _)| key == id)
+    }
+
+    fn arrow_availability(&self, key: &str) -> (bool, bool) {
+        let position = self.position(key);
+        (position.is_some_and(|index| index > 0), position.is_some_and(|index| index + 1 < self.order.len()))
+    }
+
     pub(super) fn cancel(&mut self) -> bool {
         self.drag.take().is_some() | self.press.cancel()
     }
@@ -528,21 +538,25 @@ impl View {
     }
 }
 
-fn card_actions(row: &SettingRow) -> &'static [Action] {
-    if row.index == 1 {
-        &[Action::Edit, Action::Reminders, Action::Color, Action::Visible, Action::Up, Action::Down]
-    } else {
-        &[
-            Action::Edit,
-            Action::Reminders,
-            Action::Color,
-            Action::Visible,
-            Action::Default,
-            Action::Delete,
-            Action::Up,
-            Action::Down,
-        ]
-    }
+fn card_actions(row: &SettingRow, (up, down): (bool, bool)) -> impl Iterator<Item = Action> + Clone {
+    let is_default = row.index == 1;
+    [
+        Action::Edit,
+        Action::Reminders,
+        Action::Color,
+        Action::Visible,
+        Action::Default,
+        Action::Delete,
+        Action::Up,
+        Action::Down,
+    ]
+    .into_iter()
+    .filter(move |action| match action {
+        Action::Default | Action::Delete => !is_default,
+        Action::Up => up,
+        Action::Down => down,
+        _ => true,
+    })
 }
 
 impl Page {
@@ -885,12 +899,11 @@ impl Page {
             Action::Default => Act::Button(format!("server.cal.default:{id}")),
             Action::Visible => Act::Server(format!("server.cal.visible:{id}"), json!(!row.on)),
             Action::Up | Action::Down => {
-                let order = self.calendar.order.clone();
-                let Some(index) = order.iter().position(|(key, _)| key == &id) else {
+                let Some(index) = self.calendar.position(&row.key) else {
                     return Act::Say(CHANGED.into());
                 };
                 let gap = if hit.action == Action::Up { index.saturating_sub(1) } else { index + 2 };
-                self.calendar_move(order, &id, gap)
+                self.calendar_move(self.calendar.order.clone(), &id, gap)
             }
             _ => Act::Redraw,
         }
@@ -960,20 +973,21 @@ impl Page {
         let row = self.form_row_index(self.form.focus_id()?)?;
         let setting = self.rows.get(row)?;
         if setting.kind == "calendar-card" {
-            let actions = card_actions(setting);
+            let mut actions = card_actions(setting, self.calendar.arrow_availability(&setting.key));
+            let count = actions.clone().count();
             let action = match key {
-                KeyName::Up => Action::Up,
-                KeyName::Down => Action::Down,
+                KeyName::Up if mods.alt => Action::Up,
+                KeyName::Down if mods.alt => Action::Down,
                 KeyName::Left | KeyName::Right if !mods.alt => {
-                    let step = if *key == KeyName::Right { 1 } else { actions.len() - 1 };
-                    self.calendar.card_action = (self.calendar.card_action + step) % actions.len();
+                    let step = if *key == KeyName::Right { 1 } else { count - 1 };
+                    self.calendar.card_action = (self.calendar.card_action + step) % count;
                     self.kb = true;
                     return Some(Act::Redraw);
                 }
                 KeyName::Enter if mods.alt => Action::Edit,
                 KeyName::Delete => Action::Delete,
                 KeyName::Space => Action::Visible,
-                KeyName::Enter => actions[self.calendar.card_action % actions.len()],
+                KeyName::Enter => actions.nth(self.calendar.card_action % count)?,
                 _ => return None,
             };
             self.kb = true;
@@ -1087,7 +1101,7 @@ impl Page {
             p.restore(clip);
             return;
         }
-        let count = self.rows.iter().filter(|r| r.kind == "calendar-card").count();
+        let count = self.calendar.order.len();
         for (i, row) in self.rows.iter().enumerate() {
             if !matches!(row.kind.as_str(), "calendar-card" | "calendar-heading" | "calendar-days") {
                 continue;
@@ -1205,7 +1219,6 @@ impl Page {
                     p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
                     p.rbox(Rect::new(dot.cx() - 7.0, cy - 7.0, 14.0, 14.0), 7.0, rgb);
                     toggle::draw_toggle(p, pal, switch, &Toggle::new(row.on), toggle::Look::default());
-                    let selected = card_actions(row)[self.calendar.card_action % card_actions(row).len()];
                     self.calendar.hits.extend(
                         [(Action::Grip, grip), (Action::Color, dot), (Action::Visible, switch)]
                             .into_iter()
@@ -1213,14 +1226,14 @@ impl Page {
                     );
                     let mut right = switch.x - 3.0;
                     if (hovered || focused) && !grabbed {
-                        let ordinal = self.calendar.cards.len();
+                        let (up, down) = self.calendar.arrow_availability(&row.key);
                         for (action, icon, shown, enabled) in [
                             (Action::Delete, icons::DELETE, row.index == 0, true),
                             (Action::Default, icons::STAR, row.index == 0, true),
                             (Action::Reminders, icons::BELL, true, true),
                             (Action::Edit, icons::EDIT, true, true),
-                            (Action::Down, icons::DOWN, rect.w >= 390.0, ordinal < count),
-                            (Action::Up, icons::UP, rect.w >= 390.0, ordinal > 1),
+                            (Action::Down, icons::DOWN, rect.w >= 390.0, down),
+                            (Action::Up, icons::UP, rect.w >= 390.0, up),
                         ] {
                             if !shown {
                                 continue;
@@ -1237,10 +1250,13 @@ impl Page {
                             right = r.x;
                         }
                         if focused {
-                            if let Some((_, r)) =
-                                self.calendar.hits.iter().find(|(hit, _)| hit.row == i && hit.action == selected)
-                            {
-                                mdshared_ui::focus::draw_ring(p, pal, *r, 4.0);
+                            let mut actions = card_actions(row, (up, down));
+                            if let Some(selected) = actions.nth(self.calendar.card_action % actions.clone().count()) {
+                                if let Some((_, r)) =
+                                    self.calendar.hits.iter().find(|(hit, _)| hit.row == i && hit.action == selected)
+                                {
+                                    mdshared_ui::focus::draw_ring(p, pal, *r, 4.0);
+                                }
                             }
                         }
                     }
@@ -1578,6 +1594,76 @@ mod tests {
         assert!(sent.lock().unwrap().is_empty());
         assert_eq!(crate::reminders::offset_ms(ALL_DAY[0].1), Some(9 * 60 * 60 * 1000));
         assert_eq!(crate::reminders::offset_ms(ALL_DAY[1].1), Some(-15 * 60 * 60 * 1000));
+    }
+
+    #[test]
+    fn calendar_row_arrows_follow_each_cards_position() {
+        let _prefs = CacheScope::new();
+        let mut page = page();
+        draw(&mut page, 900);
+
+        let arrow = |page: &Page, key: &str, action| {
+            page.calendar
+                .hits
+                .iter()
+                .find(|(hit, _)| page.rows[hit.row].key == key && hit.action == action)
+                .map(|(_, rect)| *rect)
+        };
+        for (key, up, down) in [("calset:a", false, true), ("calset:b", true, true), ("calset:c", true, false)] {
+            let row = page.row_by_key("calendar", key).unwrap();
+            let rect = page.row_rect_of(row).unwrap();
+            page.pointer_move(rect.cx(), rect.cy());
+            draw(&mut page, 900);
+            assert_eq!(arrow(&page, key, Action::Up).is_some(), up, "Up on {key}");
+            assert_eq!(arrow(&page, key, Action::Down).is_some(), down, "Down on {key}");
+        }
+
+        assert!(page.form.focus_row(control(&page, "calset:a")));
+        page.key(&KeyName::Left, Mods::default(), None); // Edit wraps to Down.
+        page.key(&KeyName::Left, Mods::default(), None); // The unavailable Up is skipped.
+        assert_eq!(
+            page.key(&KeyName::Enter, Mods::default(), None),
+            Act::Server("server.cal.visible:a".into(), json!(false))
+        );
+
+        let rect = page.row_rect_of(page.row_by_key("calendar", "calset:b").unwrap()).unwrap();
+        page.pointer_move(rect.cx(), rect.cy());
+        draw(&mut page, 900);
+        let up = arrow(&page, "calset:b", Action::Up).unwrap();
+        page.press(up.cx(), up.cy(), Mods::default(), 1);
+        let Act::CalendarSave(key, data) = page.release(up.cx(), up.cy()) else {
+            panic!("second-row Up must save a reorder");
+        };
+        assert_eq!(key, "server.cal.order");
+        assert_eq!(data["id"], "b");
+        assert_eq!(data["gap"], 0);
+    }
+
+    #[test]
+    fn calendar_plain_arrows_move_focus_and_alt_arrows_reorder() {
+        let _prefs = CacheScope::new();
+        let mut page = page();
+        draw(&mut page, 900);
+        let middle = control(&page, "calset:b");
+        assert!(page.form.focus_row(middle));
+        for (key, next) in [(KeyName::Up, "calset:a"), (KeyName::Down, "calset:c")] {
+            assert_eq!(page.key(&key, Mods::default(), None), Act::Redraw, "plain {key:?}");
+            assert_eq!(page.form.focus_id(), Some(control(&page, next)));
+            assert!(page.calendar_save_token().is_none());
+            assert!(page.form.focus_row(middle));
+        }
+        let alt = Mods { alt: true, ..Mods::default() };
+        for (key, gap) in [(KeyName::Up, 0), (KeyName::Down, 3)] {
+            let Act::CalendarSave(method, data) = page.key(&key, alt, None) else {
+                panic!("Alt+{key:?} must save a reorder");
+            };
+            assert_eq!(method, "server.cal.order");
+            assert_eq!(data["id"], "b");
+            assert_eq!(data["gap"], gap);
+            assert_eq!(page.form.focus_id(), Some(middle));
+            let token = page.calendar_save_token().unwrap();
+            page.calendar_save_finished(&token, &Ok(()));
+        }
     }
 
     #[test]
