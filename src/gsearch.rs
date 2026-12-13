@@ -368,23 +368,58 @@ pub fn has_remote_query(p: &Parsed, scope: Scope) -> bool {
     scope == Scope::Mail && (p.mail != MailFilters::default() || p.mailbox_role.is_some())
 }
 
-/// The removable chips of a mail search: (operator key, label, value) for each operator in force.
-pub fn chips(p: &Parsed) -> Vec<(&'static str, String, String)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTerm {
+    Operator(&'static str),
+    Attachment,
+    Read,
+    Star,
+    Untagged,
+    Mailbox,
+}
+
+impl ChipTerm {
+    pub fn matches(self, token: &Token) -> bool {
+        let value = token.value.trim().to_ascii_lowercase();
+        let key = token.key.as_deref();
+        match self {
+            Self::Operator(op) => key == Some(op) && match op {
+                "after" | "before" => valid_date(&value),
+                "larger" | "smaller" => size_bytes(&value).is_some(),
+                _ => !value.is_empty(),
+            },
+            Self::Attachment => key == Some("has") && matches!(value.as_str(), "attachment" | "attachments" | "file"),
+            Self::Read => key == Some("is") && matches!(value.as_str(), "read" | "unread"),
+            Self::Star => key == Some("is") && matches!(value.as_str(), "starred" | "flagged" | "unstarred"),
+            Self::Untagged => matches!((key, value.as_str()), (Some("is"), "untagged") | (Some("has"), "notag" | "notags")),
+            Self::Mailbox => key == Some("in") && matches!(value.as_str(), "trash" | "bin" | "junk" | "spam"),
+        }
+    }
+
+    pub fn remove(self, query: &str) -> String {
+        tokenize(query).into_iter().filter(|token| !self.matches(token))
+            .map(|token| token.original).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The removable chips of a mail search: (condition, label, value) for each condition in force.
+pub fn chips(p: &Parsed) -> Vec<(ChipTerm, String, String)> {
+    use ChipTerm::*;
     let m = &p.mail;
     let mut v = vec![];
-    if let Some(x) = &m.from { v.push(("from", "From".into(), x.clone())); }
-    if let Some(x) = &m.to { v.push(("to", "To".into(), x.clone())); }
-    if let Some(x) = &m.subject { v.push(("subject", "Subject".into(), x.clone())); }
-    if let Some(x) = &m.body { v.push(("body", "Body".into(), x.clone())); }
-    if m.has_attachment == Some(true) { v.push(("has", "Attachments".into(), "Yes".into())); }
-    if let Some(x) = &m.after { v.push(("after", "After".into(), x.clone())); }
-    if let Some(x) = &m.before { v.push(("before", "Before".into(), x.clone())); }
-    match m.unread { Some(true) => v.push(("is", "Unread".into(), String::new())), Some(false) => v.push(("is", "Read".into(), String::new())), None => {} }
-    match m.starred { Some(s) => v.push(("is", "Starred".into(), if s { "Yes".into() } else { "No".into() })), None => {} }
-    if let Some(b) = m.min_size { v.push(("larger", "Larger than".into(), kb_label(b))); }
-    if let Some(b) = m.max_size { v.push(("smaller", "Smaller than".into(), kb_label(b))); }
-    if m.untagged { v.push(("is", "No tags".into(), String::new())); }
-    if let Some(r) = p.mailbox_role { v.push(("in", "In".into(), if r == "trash" { "Trash".into() } else { "Spam".into() })); }
+    if let Some(x) = &m.from { v.push((Operator("from"), "From".into(), x.clone())); }
+    if let Some(x) = &m.to { v.push((Operator("to"), "To".into(), x.clone())); }
+    if let Some(x) = &m.subject { v.push((Operator("subject"), "Subject".into(), x.clone())); }
+    if let Some(x) = &m.body { v.push((Operator("body"), "Body".into(), x.clone())); }
+    if m.has_attachment == Some(true) { v.push((Attachment, "Attachments".into(), "Yes".into())); }
+    if let Some(x) = &m.after { v.push((Operator("after"), "After".into(), x.clone())); }
+    if let Some(x) = &m.before { v.push((Operator("before"), "Before".into(), x.clone())); }
+    match m.unread { Some(true) => v.push((Read, "Unread".into(), String::new())), Some(false) => v.push((Read, "Read".into(), String::new())), None => {} }
+    match m.starred { Some(s) => v.push((Star, "Starred".into(), if s { "Yes".into() } else { "No".into() })), None => {} }
+    if let Some(b) = m.min_size { v.push((Operator("larger"), "Larger than".into(), kb_label(b))); }
+    if let Some(b) = m.max_size { v.push((Operator("smaller"), "Smaller than".into(), kb_label(b))); }
+    if m.untagged { v.push((Untagged, "No tags".into(), String::new())); }
+    if let Some(r) = p.mailbox_role { v.push((Mailbox, "In".into(), if r == "trash" { "Trash".into() } else { "Spam".into() })); }
     v
 }
 
@@ -826,9 +861,19 @@ mod tests {
     #[test]
     fn chips_follow_operators() {
         let c = chips(&parse("from:ann is:unread has:attachment in:junk"));
-        let keys: Vec<&str> = c.iter().map(|x| x.0).collect();
-        assert_eq!(keys, vec!["from", "has", "is", "in"]);
+        let keys: Vec<_> = c.iter().map(|x| x.0).collect();
+        assert_eq!(keys, vec![ChipTerm::Operator("from"), ChipTerm::Attachment, ChipTerm::Read, ChipTerm::Mailbox]);
         assert_eq!(c[0].2, "ann");
+    }
+
+    #[test]
+    fn removing_a_chip_preserves_other_conditions_with_the_same_operator() {
+        let query = r#"is:unread is:flagged has:"notag" has:file is:untagged is:anything "is:read""#;
+        assert_eq!(ChipTerm::Untagged.remove(query), r#"is:unread is:flagged has:file is:anything "is:read""#);
+        assert_eq!(ChipTerm::Attachment.remove(query), r#"is:unread is:flagged has:"notag" is:untagged is:anything "is:read""#);
+        assert_eq!(ChipTerm::Star.remove(query), r#"is:unread has:"notag" has:file is:untagged is:anything "is:read""#);
+        assert_eq!(ChipTerm::Operator("before").remove("before:tomorrow before:2025-09-30"),
+            "before:tomorrow");
     }
 
     #[test]

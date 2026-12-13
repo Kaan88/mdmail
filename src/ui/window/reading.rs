@@ -102,7 +102,7 @@ fn the_spam_banner_uses_the_qualified_row_for_its_junk_action() {
     let row = crate::unified::row_id(login, Some(account), "email");
     let key = crate::unified::source_key(login, Some(account));
     let mut shell = Shell::new(true);
-    shell.searching = Some("mail".into());
+    shell.searching = Some(ActiveSearch { text: "mail".into(), scope: SearchScope::Account });
     mail::install_mailboxes("active", "test", vec![json!({"id": "collision", "role": "inbox"})]);
     crate::unified::remember_boxes(&key, vec![json!({"id": "collision", "role": "junk"})]);
     let msg = json!({"id": "email", "mailboxIds": {"collision": true}});
@@ -293,6 +293,7 @@ pub enum Pick {
     Edit(mdshared_ui::textarea::MenuAction),
     SettingsAccount(String),
     SettingsTag { login: String, tag: String, choice: usize },
+    SearchDate(u8),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }
@@ -3658,7 +3659,7 @@ mod search_action_tests {
     fn search_from_trash() -> Shell {
         let mut shell = Shell::new(true);
         shell.open = Some("tr".into());
-        shell.searching = Some("meeting".into());
+        shell.searching = Some(ActiveSearch { text: "meeting".into(), scope: SearchScope::Account });
         shell
     }
 

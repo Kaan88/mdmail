@@ -89,15 +89,6 @@ impl Shell {
     /// Whether the open list has tabs (the scheduled view has none).
     pub(super) fn tabs_shown(&self) -> bool { self.open.as_deref() != Some("__scheduled") && self.searching.is_none() }
 
-    /// The search text a list asks for: `text` with the tab's predicate added.
-    pub(super) fn with_tab(&self, text: Option<String>) -> Option<String> {
-        match (text, self.tab.predicate().filter(|_| self.tabs_shown())) {
-            (t, None) => t,
-            (Some(t), Some(p)) => Some(format!("{t} {p}")),
-            (None, Some(p)) => Some(p.to_string()),
-        }
-    }
-
     /// Where the active tab's underline belongs (x, width), from the last frame's tab places.
     pub(super) fn tab_underline_target(&self) -> Option<(f32, f32)> {
         let r = self.head_geo.iter().find(|(part, _)| *part == HeadPart::Tab(self.tab)).map(|(_, r)| *r)?;
@@ -132,9 +123,10 @@ impl Shell {
 
     /// The list shown again from the top (a tab, refresh in the demo).
     pub(super) fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.searching.is_some() {
-            self.searching = None;
-            self.run_search(cx, false);
+        if let Some(search) = self.searching.clone() {
+            self.load_search(cx, search);
+        } else if let Some(id) = self.open_tag.clone() {
+            self.load_tag(cx, &id);
         } else if let Some(id) = self.open.clone() {
             let filter = self.folder_list_filter(&id);
             let demo = self.demo_tabbed(DemoList::Folder(id));
@@ -175,6 +167,7 @@ impl Shell {
 
     fn mark_all_read_allowed(&self) -> bool {
         let filter = mail::list_filter();
+        if filter["unified"] == true { return true; }
         if let (Session::Live { client }, Some(account)) = (&self.session, filter["__sharedAccount"].as_str()) {
             return crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter["filter"]).is_ok();
         }
@@ -187,6 +180,48 @@ impl Shell {
         let filter = mail::list_filter();
         let virtual_list = mail::is_virtual(&filter);
         match &self.session {
+            Session::Live { client } if filter["unified"] == true => {
+                let client = client.clone();
+                let view = crate::unified::View::from_filter(&filter);
+                let text = filter["text"].as_str().map(str::to_owned);
+                let users = crate::unified::users();
+                self.status = "Marking as read…".as_info();
+                std::thread::spawn(move || {
+                    let (marked, failures) = crate::unified::mark_read(view, text, users);
+                    crate::unified::refresh_counts();
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&client) { return; }
+                        sh.status = if failures.is_empty() {
+                            marked_note(marked).into()
+                        } else {
+                            let note = if marked == 0 { "Could not mark the view as read.".into() } else { marked_note(marked) };
+                            format!("{note} {}", crate::unified::source_errors(&failures)).as_warning()
+                        };
+                        sh.reload_folders_from(false);
+                        sh.reload_list();
+                        cx.request_redraw_all();
+                    });
+                });
+            }
+            Session::Demo { account } if filter["unified"] == true || self.open_tag.is_some() => {
+                if let Some(DemoList::Search(hits)) = &self.demo_list {
+                    let account = *account;
+                    let n = demo::mark_hits_read(account, hits, self.demo_now);
+                    let counts = demo::mailboxes(account);
+                    mail::patch_mailboxes(|boxes| {
+                        for b in boxes {
+                            if let Some(count) = counts.iter().find(|c| c["id"] == b["id"]) {
+                                b["unreadEmails"] = count["unreadEmails"].clone();
+                                b["unreadThreads"] = count["unreadThreads"].clone();
+                            }
+                        }
+                    });
+                    crate::listcache::with(|cache| cache.clear());
+                    self.folders_changed(cx);
+                    self.relist(cx);
+                    self.status = marked_note(n).into();
+                }
+            }
             Session::Live { .. } if !virtual_list || filter["__sharedAccount"].is_string() => {
                 if let Some(account) = filter["__sharedAccount"].as_str() {
                     self.mark_query_read(cx, Some(account), filter["filter"].clone());
@@ -334,10 +369,7 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         if self.searching.is_some() { return self.draw_results_head(p, head); }
-        let name = match &self.searching {
-            Some(t) => format!("Results for \u{201c}{t}\u{201d}"),
-            None => self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default(),
-        };
+        let name = self.list_title();
         let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
         let tabs = if self.tabs_shown() {
             let mut order = vec![self.tab];
@@ -394,7 +426,8 @@ impl Shell {
         p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), "Results", pal.text, tw + 1.0);
         self.head_geo.push((HeadPart::Name, nr));
         let (total, _) = mail::list_counts();
-        let found = if mail::list_loading() { "Searching\u{2026}".to_string() } else { format!("{} found in All folders", fmt_count(total)) };
+        let found = if mail::list_loading() { "Searching\u{2026}".to_string() }
+            else { format!("{} found in {}", fmt_count(total), self.search_scope_title()) };
         p.text(Face::Ui, m.text_small, nr.right() + 6.0, head.cy(), &found, pal.muted, head.w - tw - 140.0);
         let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
         self.icon_button(p, more, HeadPart::More, icons::MORE);
@@ -404,6 +437,36 @@ impl Shell {
         let look = button::Look { hovered: self.hover == Some(t), pressed: self.pressed == Some(t), open: self.sx.panel.is_some() || !self.result_chips().is_empty(), ..Default::default() };
         button::draw_with_icon(p, &pal, r, Some(icons::FILTER), "Filters", button::Kind::Subtle, look);
         self.head_geo.push((HeadPart::Filters, r));
+    }
+
+    pub(super) fn list_title(&self) -> String {
+        if let Some(id) = &self.open_tag {
+            return self.tree.label(&Key::Tag(id.clone()));
+        }
+        self.open.as_deref().and_then(|id| self.tree.folder(id)).map(|f| f.name.clone()).unwrap_or_default()
+    }
+
+    fn search_scope_title(&self) -> String {
+        let Some(search) = self.searching.as_ref() else { return String::new() };
+        let parsed = crate::gsearch::parse(&search.text);
+        if let SearchScope::Folder(id) = &search.scope {
+            if crate::unified::is_folder(id) {
+                return self.tree.label(&Key::Folder(id.clone()));
+            }
+        }
+        if let Some(role) = parsed.mailbox_role {
+            if mail::role_id(role).is_some() { return if role == "trash" { "Trash" } else { "Spam" }.into(); }
+        }
+        match &search.scope {
+            SearchScope::Account => "All folders".into(),
+            SearchScope::Tag(id) => self.tree.label(&Key::Tag(id.clone())),
+            SearchScope::Folder(id) if id == "__scheduled" => "All folders".into(),
+            SearchScope::Folder(id) => {
+                let name = self.tree.label(&Key::Folder(id.clone()));
+                if parsed.include_trash_and_junk && id != mail::STARRED { format!("{name} or Spam/Trash") }
+                else { name }
+            }
+        }
     }
 
     fn draw_selection_bar(&mut self, p: &mut Painter, head: Rect) {

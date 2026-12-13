@@ -6,11 +6,14 @@
 //! `mail::install_mailboxes` (then `mail::folder_rows`, as after a real folder load) and
 //! Email/get objects in a `jmap::ListPage` for `mail::list_landed_local`.
 //!
-//! Every message is a pure function of (account, folder, index), so a page is made when it is
-//! asked for and nothing is stored; the folder counts are counted from the same function.
+//! Pages are generated from (account, folder, index) on demand. Whole-view read marks are kept
+//! in memory so later pages and folder counts reflect the write.
 use crate::jmap::ListPage;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+
+static READ_MARKS: LazyLock<Mutex<HashMap<String, HashSet<usize>>>> = LazyLock::new(Mutex::default);
 
 /// Whether the demo source may run: asked for, in an automation run, on a profile that is not
 /// the user's own.
@@ -115,6 +118,7 @@ pub fn mailboxes(account: usize) -> Vec<Value> {
         let mut unread = (0..n).filter(|&k| !seen(account, &id, k, role)).count();
         // the mockups' counts (12 in the Inbox, 2 drafts, 3 in Spam)
         if mockups() && account == 0 { unread = super::demo_mock::TREE.iter().find(|t| t.0 == key).map(|t| t.5).unwrap_or(unread); }
+        unread = unread.saturating_sub(READ_MARKS.lock().unwrap().get(&id).map_or(0, HashSet::len));
         json!({
             "id": id,
             "name": name,
@@ -207,6 +211,14 @@ fn gap_secs(n: usize) -> i64 { (2 * 365 * 24 * 3600 / n.max(1) as i64).clamp(600
 /// Message `k` (0 is the newest) of a folder, as Email/get returns it, received relative to
 /// `now` (seconds since the epoch).
 pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
+    let mut message = fixture_message(account, mailbox, k, now);
+    if READ_MARKS.lock().unwrap().get(mailbox).is_some_and(|marks| marks.contains(&k)) {
+        message["keywords"]["$seen"] = json!(true);
+    }
+    message
+}
+
+fn fixture_message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     if account == 0 && is_mock_inbox(mailbox) {
         let n = super::demo_mock::ROWS.len();
         if k < n { return super::demo_mock::message(k, mailbox, now); }
@@ -269,6 +281,14 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     });
     if role == "inbox" && k < SPECIALS { special(&mut v, k, me); }
     v
+}
+
+pub fn mark_hits_read(account: usize, hits: &[(String, usize)], now: i64) -> usize {
+    let mut marks = READ_MARKS.lock().unwrap();
+    hits.iter().filter(|(id, k)| {
+        fixture_message(account, id, *k, now)["keywords"]["$seen"] != true
+            && marks.entry(id.clone()).or_default().insert(*k)
+    }).count()
 }
 
 /// The demo's suggestion sources: its people as contacts, a group of three, and two addresses
@@ -526,6 +546,19 @@ pub fn search(account: usize, text: &str, now: i64, folder: Option<&str>) -> Vec
             }
         }
     }
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|(_, id, k)| (id, k)).collect()
+}
+
+pub fn tag_hits(account: usize, tag: &str, now: i64) -> Vec<(String, usize)> {
+    let keyword = crate::mail::tag_keyword(tag);
+    let mut hits: Vec<_> = tree_of(account).iter().flat_map(|(key, ..)| {
+        let id = mailbox_id(account, key);
+        (0..total(account, &id)).map(move |k| (id.clone(), k))
+    }).filter_map(|(id, k)| {
+        let m = message(account, &id, k, now);
+        (m["keywords"][&keyword] == true).then(|| (m["receivedAt"].as_str().unwrap_or("").to_string(), id, k))
+    }).collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     hits.into_iter().map(|(_, id, k)| (id, k)).collect()
 }

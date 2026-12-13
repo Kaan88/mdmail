@@ -74,65 +74,27 @@ pub fn searched(login: &str, text: &str) {
 
 // ---------------- chips ----------------
 
-/// One removable chip: `key` is `q:<operator>` for the search text, `sf:<field>` for the panel.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// One removable condition in the query.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SearchChip {
-    pub key: String,
+    pub term: gsearch::ChipTerm,
     pub label: String,
     pub value: String,
 }
 
-/// The advanced search panel's fields.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SearchFields {
-    pub from: String,
-    pub to: String,
-    pub subject: String,
-    pub body: String,
-    pub after: String,
-    pub before: String,
-    pub min: String,
-    pub max: String,
-    pub unread: bool,
-    pub starred: bool,
-    pub attach: bool,
+pub fn chips(search: &str) -> Vec<SearchChip> {
+    gsearch::chips(&gsearch::parse(search)).into_iter()
+        .map(|(term, label, value)| SearchChip { term, label, value }).collect()
 }
 
-/// One chip per operator in the search text and per field of the filter panel (when active).
-pub fn chips(search: &str, panel: Option<&SearchFields>) -> Vec<SearchChip> {
-    let p = gsearch::parse(search);
-    let mut chips: Vec<SearchChip> = gsearch::chips(&p).into_iter()
-        .map(|(k, l, v)| SearchChip { key: format!("q:{k}"), label: l.into(), value: v.into() }).collect();
-    if let Some(f) = panel {
-        for (k, l, v) in [("from", "From", &f.from), ("to", "To", &f.to), ("subject", "Subject", &f.subject), ("body", "Body", &f.body),
-                          ("after", "After", &f.after), ("before", "Before", &f.before), ("min", "Larger than (KB)", &f.min), ("max", "Smaller than (KB)", &f.max)] {
-            if !v.trim().is_empty() { chips.push(SearchChip { key: format!("sf:{k}"), label: l.into(), value: v.trim().into() }); }
-        }
-        if f.unread { chips.push(SearchChip { key: "sf:unread".into(), label: "Unread".into(), value: "".into() }); }
-        if f.starred { chips.push(SearchChip { key: "sf:starred".into(), label: "Starred".into(), value: "Yes".into() }); }
-        if f.attach { chips.push(SearchChip { key: "sf:attach".into(), label: "Attachments".into(), value: "Yes".into() }); }
-    }
-    chips
-}
-
-/// The search text with every query operator removed ("Clear all").
+/// The search text with every query operator removed ("Clear filters").
 pub fn without_all_operators(search: &str) -> String {
-    let p = gsearch::parse(search);
-    let mut q = search.to_string();
-    for (k, _, _) in gsearch::chips(&p) { q = gsearch::without_operator(&q, k); }
-    if p.include_trash_and_junk { q = gsearch::without_operator(&q, "is"); }
-    q
-}
-
-/// Clears the panel field a `sf:` chip stands for.
-pub fn clear_field(f: &mut SearchFields, k: &str) {
-    match k {
-        "from" => f.from.clear(), "to" => f.to.clear(), "subject" => f.subject.clear(),
-        "body" => f.body.clear(), "after" => f.after.clear(), "before" => f.before.clear(),
-        "min" => f.min.clear(), "max" => f.max.clear(),
-        "unread" => f.unread = false, "starred" => f.starred = false, "attach" => f.attach = false,
-        _ => {}
-    }
+    let chips = chips(search);
+    gsearch::tokenize(search).into_iter().filter(|token| {
+        let expand = token.key.as_deref() == Some("is")
+            && matches!(token.value.trim().to_ascii_lowercase().as_str(), "any" | "anything");
+        !expand && !chips.iter().any(|chip| chip.term.matches(token))
+    }).map(|token| token.original).collect::<Vec<_>>().join(" ")
 }
 
 // ---------------- SearchSnippet/get ----------------

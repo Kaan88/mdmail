@@ -1363,7 +1363,7 @@ pub(crate) fn folder_filter_for(mailbox: Option<String>, text: Option<String>) -
 /// default scope is (that one is for new searches); All inboxes keeps its merged inboxes.
 pub(crate) fn folder_search_filter(mailbox: Option<String>, text: Option<String>) -> Value {
     match (mailbox, text) {
-        (Some(m), Some(t)) if m == unified::FOLDER_ID || m == shared_mail::ALL_MAIL || shared_mail::is_shared(&m) => mail::folder_filter(&m, Some(&t)),
+        (Some(m), Some(t)) if unified::is_folder(&m) || shared_mail::is_shared(&m) => mail::folder_filter(&m, Some(&t)),
         (m, Some(t)) => search_filter(m.as_deref(), &t, "folder"),
         (m, None) => folder_filter_for(m, None),
     }

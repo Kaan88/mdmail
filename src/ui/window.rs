@@ -376,7 +376,8 @@ pub struct Shell {
     reading: bool,
     toolbar: ToolbarAt,
     /// The search the list shows (None: the folder's own list).
-    searching: Option<String>,
+    searching: Option<ActiveSearch>,
+    open_tag: Option<String>,
     /// The list's tab (All / Unread / Starred).
     tab: Tab,
     /// The list head's parts as last drawn (their widths follow the text).
@@ -491,6 +492,31 @@ enum SearchStep {
     /// The text was emptied: the folder's own list again.
     Restore,
     Run(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveSearch {
+    text: String,
+    scope: SearchScope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchScope {
+    Account,
+    Folder(String),
+    Tag(String),
+}
+
+impl SearchScope {
+    fn filter(&self, text: &str) -> Value {
+        match self {
+            Self::Account => crate::search_filter(None, text, "all"),
+            Self::Folder(id) => crate::folder_search_filter(Some(id.clone()), Some(text.to_string())),
+            Self::Tag(id) => json!({"operator": "AND", "conditions": [
+                mail::tag_filter(id), crate::search_filter(None, text, "all"),
+            ]}),
+        }
+    }
 }
 
 /// The step for the field's `text` when `running` is the search the list shows.
@@ -614,6 +640,7 @@ impl Shell {
             reading: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
+            open_tag: None,
             tab: Tab::All,
             head_geo: Vec::new(),
             head_menu: None,
@@ -1312,6 +1339,7 @@ impl Shell {
         self.reader.clear(0);
         self.reading = false;
         self.searching = None;
+        self.open_tag = None;
         self.writes_stale = Default::default();
         self.preload_for.clear();
         self.head_menu = None;
@@ -1743,10 +1771,12 @@ impl Shell {
         // An aggregate folder can disappear after a settings change.
         if self.open.as_ref().is_some_and(|id| self.tree.folder(id).is_none()
             && crate::unified::is_folder(id))
+            || self.open_tag.as_ref().is_some_and(|id| self.tree.tag(id).is_none())
         {
             if let Some(id) = inbox_id { self.open_folder(cx, &id); }
             else {
                 self.open = None;
+                self.open_tag = None;
                 mail::forget_list();
                 self.mlist.replace(Vec::new());
                 self.close_reader(cx);
@@ -1769,8 +1799,7 @@ impl Shell {
         }
     }
 
-    /// Opens a folder: selects it in the tree and loads its first page into the list state. A
-    /// search running is left (the folder's own list shows).
+    /// Opens a folder and moves a retained search into it.
     fn open_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         // another folder starts on All
         let changed = self.open.as_deref() != Some(id);
@@ -1783,12 +1812,11 @@ impl Shell {
         let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
         if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
+        self.open_tag = None;
         if !from_favourite { self.reveal_selection(cx); }
-        if keep_search {
-            let text = self.searching.clone().unwrap_or_default();
-            let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
-            let hits = self.demo_search(&text, true);
-            return self.load_list(cx, filter, hits);
+        if let Some(mut search) = self.searching.take_if(|_| keep_search) {
+            search.scope = SearchScope::Folder(id.to_string());
+            return self.load_search(cx, search);
         }
         if self.searching.take().is_some() || !self.search.text().is_empty() {
             self.search.field_mut().set_text("");
@@ -1798,13 +1826,39 @@ impl Shell {
         self.load_list(cx, self.folder_list_filter(id), Some(demo));
     }
 
+    fn open_tag(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let key = Key::Tag(id.to_string());
+        self.tree.outline.reveal(&key);
+        self.tree.outline.select(&key);
+        self.reveal_selection(cx);
+        self.open = None;
+        self.searching = None;
+        self.open_tag = Some(id.to_string());
+        self.tab = Tab::All;
+        self.search.field_mut().set_text("");
+        self.timers.cancel(Timer::Search);
+        self.load_tag(cx, id);
+    }
+
+    fn load_tag(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let mut filter = mail::tag_filter(id);
+        if let Some(predicate) = self.tab.predicate() {
+            filter = json!({"operator": "AND", "conditions": [filter, crate::gsearch::mailbox_search_filter(predicate, None, mail::role_id)]});
+        }
+        let demo = match self.session {
+            Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::tag_hits(account, id, self.demo_now)))),
+            _ => None,
+        };
+        self.load_list(cx, filter, demo);
+    }
+
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
         self.ai_note_list_policy();
         self.store_left_list();
         let load = mail::start_list(filter);
-        crate::search_ui::highlight_query(self.searching.as_deref().unwrap_or_default());
+        crate::search_ui::highlight_query(self.search_text().unwrap_or_default());
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
         self.mlist.replace(Vec::new());
@@ -2029,30 +2083,64 @@ impl Shell {
     /// or the folder's own list comes back when the text was emptied.
     pub(super) fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
         self.timers.cancel(Timer::Search);
-        match search_step(self.search.text(), self.searching.as_deref()) {
+        match search_step(self.search.text(), self.search_text()) {
             SearchStep::Nothing => {}
             SearchStep::Restore => {
                 self.searching = None;
                 if let Some(id) = self.open.clone() { self.open_folder(cx, &id); }
+                else if let Some(id) = self.open_tag.clone() { self.load_tag(cx, &id); }
             }
             SearchStep::Run(text) => {
                 // the history is the profile's: not written by the demo
                 if record && !self.demo { crate::search_ui::searched(&self.rec_account(), &text); }
-                self.searching = Some(text.clone());
-                let filter = crate::folder_filter_for(self.open.clone(), self.with_tab(Some(text.clone())));
-                let hits = self.demo_search(&text, settings::str_pref("searchDefaultScope", "all") == "folder");
-                self.load_list(cx, filter, hits);
+                let scope = self.searching.as_ref().map_or_else(|| self.initial_search_scope(), |s| s.scope.clone());
+                self.load_search(cx, ActiveSearch { text, scope });
             }
         }
     }
 
-    fn demo_search(&self, text: &str, folder_only: bool) -> Option<DemoList> {
-        let Session::Demo { account } = self.session else { return None };
-        let folder = self.open.as_deref().filter(|f| folder_only && !matches!(*f, "__scheduled" | mail::STARRED));
-        if let Some(unified) = folder.filter(|id| crate::unified::is_folder(id)) {
-            return Some(self.demo_tabbed(DemoList::Search(demo::unified_hits(account, unified, self.demo_now, Some(text)))));
+    fn search_text(&self) -> Option<&str> {
+        self.searching.as_ref().map(|search| search.text.as_str())
+    }
+
+    fn initial_search_scope(&self) -> SearchScope {
+        if let Some(id) = &self.open_tag { return SearchScope::Tag(id.clone()); }
+        match self.open.as_deref() {
+            Some(id) if crate::unified::is_folder(id) || crate::shared_mail::is_shared(id)
+                || (id != "__scheduled" && settings::str_pref("searchDefaultScope", "all") == "folder") =>
+                SearchScope::Folder(id.to_string()),
+            _ => SearchScope::Account,
         }
-        Some(self.demo_tabbed(DemoList::Search(demo::search(account, text, self.demo_now, folder))))
+    }
+
+    fn load_search(&mut self, cx: &mut Cx<'_, Msg>, search: ActiveSearch) {
+        let filter = search.scope.filter(&search.text);
+        self.searching = Some(search);
+        let hits = self.searching.as_ref().and_then(|search| self.demo_search(search));
+        self.load_list(cx, filter, hits);
+    }
+
+    fn demo_search(&self, search: &ActiveSearch) -> Option<DemoList> {
+        let Session::Demo { account } = self.session else { return None };
+        let text = &search.text;
+        if let SearchScope::Folder(id) = &search.scope {
+            if crate::unified::is_folder(id) {
+                return Some(DemoList::Search(demo::unified_hits(account, id, self.demo_now, Some(text))));
+            }
+            if id == mail::STARRED {
+                return Some(DemoList::Search(demo::search(account, text, self.demo_now, None).into_iter()
+                    .filter(|(folder, k)| demo::message(account, folder, *k, self.demo_now)["keywords"]["$flagged"] == true)
+                    .collect()));
+            }
+            let folder = (id != "__scheduled").then_some(id.as_str());
+            return Some(DemoList::Search(demo::search(account, text, self.demo_now, folder)));
+        }
+        let mut hits = demo::search(account, text, self.demo_now, None);
+        if let SearchScope::Tag(id) = &search.scope {
+            let keyword = mail::tag_keyword(id);
+            hits.retain(|(folder, k)| demo::message(account, folder, *k, self.demo_now)["keywords"][&keyword] == true);
+        }
+        Some(DemoList::Search(hits))
     }
 
     /// Escape in the search field: the text goes, and with it the results.
@@ -3103,7 +3191,7 @@ impl Shell {
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
             Target::Fold => self.toggle_fold(cx),
             Target::Strip(i) => {
-                if let Some(Key::Folder(id)) = self.tree.strip().get(i).cloned() { self.open_folder(cx, &id); }
+                if let Some(key) = self.tree.strip().get(i).cloned() { self.open_tree_item(cx, key); }
             }
             Target::Tool(t) => self.tool(cx, t),
             Target::Part(p) => self.reader_part(cx, p),
@@ -3115,7 +3203,7 @@ impl Shell {
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => {
-                if let Some(text) = self.searching.as_deref() {
+                if let Some(text) = self.search_text() {
                     if mail::showing_unified() { return; }
                     let parsed = crate::gsearch::parse(text);
                     let query = if parsed.include_trash_and_junk || parsed.mailbox_role.is_some() {
@@ -3146,7 +3234,7 @@ impl Shell {
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
             Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.open_folder(cx, &id); }
-            Key::Tag(_) => { self.tree.outline.select(&row.id); }
+            Key::Tag(id) => self.open_tag(cx, id),
         }
         self.finish_tree_press(cx);
     }
@@ -3156,6 +3244,14 @@ impl Shell {
         self.focus.focus(Fid::Tree);
         self.focus.pointer_used();
         cx.request_redraw_all();
+    }
+
+    fn open_tree_item(&mut self, cx: &mut Cx<'_, Msg>, key: Key) {
+        match key {
+            Key::Folder(id) | Key::Favourite(id) => self.open_folder(cx, &id),
+            Key::Tag(id) => self.open_tag(cx, &id),
+            _ => {}
+        }
     }
 
     fn open_menu(&mut self, anchor: Rect, window_h: f32, high_contrast: bool) {
@@ -3226,6 +3322,7 @@ impl Shell {
                 return;
             }
             Pick::SettingsTag { login, tag, choice } => return self.settings_tag_pick(cx, &login, &tag, choice),
+            Pick::SearchDate(date) => return self.pick_search_date(cx, date),
             Pick::Admin(i) => return self.admin_range(cx, i),
         };
         match a {
@@ -3418,9 +3515,9 @@ impl Shell {
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
-                    Some(Key::Folder(id) | Key::Favourite(id)) => self.open_folder(cx, &id),
                     Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
-                    _ => {}
+                    Some(key) => self.open_tree_item(cx, key),
+                    None => {}
                 }
                 return;
             }
@@ -3431,8 +3528,7 @@ impl Shell {
             self.reveal_selection(cx);
             // moving the selection opens the folder, as Bulwark's sidebar does on a click
             if self.tree.outline.selected() != before.as_ref() {
-                let id = match self.tree.outline.selected() { Some(Key::Folder(id) | Key::Favourite(id)) => Some(id.clone()), _ => None };
-                if let Some(id) = id { self.open_folder(cx, &id); }
+                if let Some(key) = self.tree.outline.selected().cloned() { self.open_tree_item(cx, key); }
             }
         }
     }
@@ -3447,7 +3543,7 @@ impl Shell {
             (KeyName::End, _) => strip.len().saturating_sub(1),
             _ => return,
         };
-        if let Some(Key::Folder(id)) = strip.get(to).cloned() { self.open_folder(cx, &id); }
+        if let Some(key) = strip.get(to).cloned() { self.open_tree_item(cx, key); }
     }
 
     /// Keys in the message list: the cursor moves (with Shift the selection runs), Ctrl+A
@@ -4290,7 +4386,7 @@ impl Shell {
         });
         // the list and the reader (U4b): a second object, the macro's recursion has a limit
         let more = json!({
-            "searching": self.searching,
+            "searching": self.search_text(),
             "list_rows": self.mlist.rows.len(),
             "list_scroll": self.mlist.scroll(),
             "list_visible": self.mlist.visible_rows().first().zip(self.mlist.visible_rows().last()).map(|(a, b)| [*a, *b]),
@@ -4969,10 +5065,10 @@ impl Shell {
                 skeleton::list(p, &self.col, &m, body, self.mlist.row_h(), m.list_head, &self.fx.list_shape, phase);
             }
         } else if empty {
-            let folder = self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default();
+            let folder = self.list_title();
             let (glyph, heading, text, extra) = if self.searching.is_some() && mail::showing_unified() {
                 (icons::SEARCH, "No results", "Try different words.".into(), states::Extra::None)
-            } else if let Some(query) = &self.searching {
+            } else if let Some(query) = self.search_text() {
                 let parsed = crate::gsearch::parse(query);
                 let scoped = parsed.include_trash_and_junk || parsed.mailbox_role.is_some();
                 let (icon, label) = if scoped { (icons::CROSS, "Clear filters") } else { (icons::SEARCH, "Include Spam and Trash") };
@@ -6188,6 +6284,7 @@ impl App for Shell {
         self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); }
         self.sync_ime(cx);
+        if self.sx.panel.is_some() { self.draw_search_pop(cx, p, &f); }
         // the window's menu comes and goes with the kit's motion: entering from this frame's pixels
         // under it, the same over native content and over an HTML message's still (`kit::menu`)
         let menu_k = kit::key("window-menu");
@@ -6216,7 +6313,8 @@ impl App for Shell {
                 if t > 0.0 { leaving.draw(p, &pal, Rect::new(0.0, 0.0, w, h), t); } else { self.fx.menu_leaving = None; }
             }
         }
-        if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
+        if self.menu.is_none() && self.sx.panel.is_none() { self.draw_search_pop(cx, p, &f); }
+        else { self.sx.geo = None; }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_sched(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());

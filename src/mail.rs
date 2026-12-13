@@ -538,11 +538,17 @@ pub fn patch_mailboxes(f: impl FnOnce(&mut Vec<Value>)) {
 
 // ---------------- tags ----------------
 
+pub fn tag_keyword(id: &str) -> String { format!("$label:{id}") }
+
+pub fn tag_filter(id: &str) -> Value {
+    json!({"hasKeyword": tag_keyword(id)})
+}
+
 pub fn tag_counts(c: &Client) -> HashMap<String, usize> {
     let defs = crate::tags::defs_for(c.login_key());
     if defs.is_empty() { return HashMap::new(); }
     let calls: Vec<Value> = defs.iter().enumerate().map(|(i, t)| json!(["Email/query", {
-        "accountId": c.account, "filter": {"hasKeyword": format!("$label:{}", t.id)}, "limit": 0, "calculateTotal": true
+        "accountId": c.account, "filter": tag_filter(&t.id), "limit": 0, "calculateTotal": true
     }, format!("t{i}")])).collect();
     // Client::request splits the batch by maxCallsInRequest
     match c.request(Value::Array(calls)) {

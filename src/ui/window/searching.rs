@@ -81,7 +81,14 @@ pub(super) struct PopGeo {
 /// From/To, Subject/Body, Has the words, Date/Read and Before/size rows, the choices row, Save
 /// as and the buttons (all as `draw_filters` steps through them).
 const PANEL_W: f32 = 440.0;
-const PANEL_H: f32 = 1.0 + 16.0 + (20.0 + 12.0) + 5.0 * 60.0 + 42.0 + 60.0 + 28.0 + 16.0 + 1.0;
+const PANEL_TOP: f32 = 1.0 + 16.0 + 20.0 + 12.0;
+const VALIDATION_H: f32 = 16.0;
+const PANEL_FIELDS: f32 = 5.0 * 60.0 + VALIDATION_H + 42.0 + 60.0;
+const PANEL_FOOT: f32 = 28.0 + 16.0 + 1.0;
+const PANEL_H: f32 = PANEL_TOP + PANEL_FIELDS + PANEL_FOOT;
+const DATE_RANGES: [(&str, Option<i64>); 4] = [
+    ("Any time", None), ("Past week", Some(7)), ("Past month", Some(30)), ("Past year", Some(365)),
+];
 
 /// The panel's text fields, in `Panel::fields` order. The first seven write an operator
 /// (`FIELD_OPS`), Has the words writes free text and Save as names the saved search.
@@ -103,8 +110,6 @@ const FIELD_IDS: [&str; N_FIELDS] = [
     "mdmail.field.filters-before", "mdmail.field.filters-larger", "mdmail.field.filters-smaller", "mdmail.field.filters-words",
     "mdmail.field.filters-name",
 ];
-/// The labels the panel draws over the operator fields (`FIELD_OPS` order).
-const FIELD_LABELS: [&str; N_OPS] = ["From", "To", "Subject", "Body", "Before", "Larger than (KB)", "Smaller than (KB)"];
 const FIELD_HINTS: [&str; N_FIELDS] = [
     "Name or address", "Name or address", "Words in the subject", "Words in the body",
     "YYYY-MM-DD", "KB", "KB", "Words in the message", "Name it to save this search",
@@ -149,6 +154,8 @@ pub(super) struct Panel {
     raw: String,
     init: Controls,
     pub rect: Rect,
+    fields_rect: Rect,
+    scroll: f32,
     geo: Vec<(PHit, Rect)>,
     hover: Option<PHit>,
     ring: bool,
@@ -203,11 +210,6 @@ impl SearchUi {
 #[allow(clippy::too_many_arguments)]
 fn draw_panel_field(p: &mut Painter, pal: &mdshared_ui::theme::Palette, small: f32, x: f32, y: f32, w: f32, label: &str, field: &mut FramedField, focused: bool, ring: bool) -> Rect {
     p.text(Face::Ui, small, x, y + 8.0, label, pal.muted, w);
-    // a Before or size value the search cannot use says so (it is left out of the search)
-    let which = FIELD_LABELS.iter().position(|l| *l == label);
-    if which.is_some_and(|i| !field.text().trim().is_empty() && !op_value_ok(i, field.text())) {
-        p.text_right(Face::Ui, small, x + w, y + 8.0, "Not valid", pal.danger);
-    }
     let r = Rect::new(x, y + 20.0, w, 28.0);
     let look = FieldLook { focused, ..FieldLook::default() };
     super::super::fieldstyle::draw_blinking(p, pal, r, field, look, ring);
@@ -424,7 +426,8 @@ impl Panel {
             date: 0, custom_after: p.mail.after.clone(),
             read: match p.mail.unread { Some(true) => 1, Some(false) => 2, None => 0 },
             attach: p.mail.has_attachment == Some(true), starred: p.mail.starred == Some(true), untagged: init.untagged,
-            raw: raw.to_string(), init, rect: Rect::default(), geo: Vec::new(), hover: None, ring: false, press: Default::default(),
+            raw: raw.to_string(), init, rect: Rect::default(), fields_rect: Rect::default(), scroll: 0.0,
+            geo: Vec::new(), hover: None, ring: false, press: Default::default(),
         }
     }
 
@@ -439,16 +442,36 @@ impl Panel {
     fn name_text(&self) -> &str { self.fields[F_NAME as usize].text() }
 
     fn date_label(&self) -> String {
-        match (self.date, &self.custom_after) {
-            (1, _) => "Past week".into(), (2, _) => "Past month".into(), (3, _) => "Past year".into(),
-            (_, Some(d)) => format!("After {d}"),
-            _ => "Any time".into(),
+        if let Some(d) = &self.custom_after { format!("After {d}") }
+        else { DATE_RANGES[self.date as usize].0.into() }
+    }
+
+    fn invalid_hint(&self, field: u8) -> Option<&'static str> {
+        let hint = match field {
+            F_BEFORE => "Use YYYY-MM-DD",
+            F_LARGER | F_SMALLER => "Enter a size in KB",
+            _ => return None,
+        };
+        let text = self.fields[field as usize].text();
+        (!text.trim().is_empty() && !op_value_ok(field as usize, text)).then_some(hint)
+    }
+
+    fn focus_field(&mut self, field: u8) {
+        self.focus = Some(field);
+        if let Some((_, r)) = self.geo.iter().find(|(hit, _)| *hit == PHit::Field(field)) {
+            let above = r.y - 20.0 - self.fields_rect.y;
+            let padding = if self.invalid_hint(field).is_some() { VALIDATION_H } else { 4.0 };
+            let below = r.bottom() + padding - self.fields_rect.bottom();
+            let delta = if above < 0.0 { above } else { below.max(0.0) };
+            self.scroll = (self.scroll + delta).clamp(0.0, self.scroll_limit());
         }
     }
 
+    fn scroll_limit(&self) -> f32 { (PANEL_FIELDS - self.fields_rect.h).max(0.0) }
+
     /// What the controls say now (`now`: seconds since the epoch).
     fn controls(&self, now: i64) -> Controls {
-        let days = match self.date { 1 => Some(7), 2 => Some(30), 3 => Some(365), _ => None };
+        let days = DATE_RANGES[self.date as usize].1;
         let after = match days {
             Some(d) => chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0).map(|t| (t.date_naive() - chrono::Duration::days(d)).format("%Y-%m-%d").to_string()),
             None => self.custom_after.clone(),
@@ -458,7 +481,14 @@ impl Panel {
     }
 
     /// The search text for the controls: the terms they own are changed in place, all others stay.
-    fn query(&self, now: i64) -> String { compose(&self.raw, &self.init, &self.controls(now)) }
+    fn query(&mut self, now: i64) -> Option<String> {
+        if let Some(field) = TAB_ORDER.into_iter().find(|&f| self.invalid_hint(f).is_some()) {
+            self.ring = true;
+            self.focus_field(field);
+            return None;
+        }
+        Some(compose(&self.raw, &self.init, &self.controls(now)))
+    }
 
     fn clear(&mut self) {
         for f in self.fields.iter_mut().take(F_NAME as usize) { f.field_mut().set_text(""); }
@@ -479,7 +509,9 @@ impl Panel {
     }
 
     fn at(&self, x: f32, y: f32) -> Option<PHit> {
-        self.geo.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
+        self.geo.iter().find(|(hit, r)| r.contains(x, y) && (matches!(hit,
+            PHit::Clear | PHit::Save | PHit::Cancel | PHit::Search) || self.fields_rect.contains(x, y)))
+            .map(|(h, _)| *h)
     }
 }
 
@@ -758,8 +790,8 @@ impl Shell {
 
     /// Opens the panel on the running search (or what is typed).
     pub(super) fn open_filters(&mut self, cx: &mut Cx<'_, Msg>) {
-        let raw = self.searching.clone().unwrap_or_else(|| self.search.text().to_string());
-        self.sx.panel = Some(Panel::new(&raw));
+        let raw = self.search_text().unwrap_or_else(|| self.search.text());
+        self.sx.panel = Some(Panel::new(raw));
         self.sx.closed = true;
         self.sx.geo = None;
         self.focus.blur();
@@ -772,9 +804,10 @@ impl Shell {
     }
 
     fn apply_filters(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(panel) = self.sx.panel.take() else { return };
+        let Some(panel) = self.sx.panel.as_mut() else { return };
         let now = if self.demo { self.demo_now } else { chrono::Utc::now().timestamp() };
-        let q = panel.query(now);
+        let Some(q) = panel.query(now) else { return cx.request_redraw_all(); };
+        self.sx.panel = None;
         self.search.field_mut().set_text(&q);
         self.run_search(cx, true);
         cx.request_redraw_all();
@@ -784,7 +817,15 @@ impl Shell {
     fn panel_press(&mut self, cx: &mut Cx<'_, Msg>, h: PHit) {
         let Some(panel) = self.sx.panel.as_mut() else { return };
         match h {
-            PHit::Date => { panel.date = (panel.date + 1) % 4; if panel.date > 0 { panel.custom_after = None; } }
+            PHit::Date => {
+                let Some((_, anchor)) = panel.geo.iter().find(|(hit, _)| *hit == PHit::Date) else { return };
+                let items = DATE_RANGES.iter().enumerate().map(|(i, (label, _))|
+                    Item::new(Pick::SearchDate(i as u8), *label).checked(panel.custom_after.is_none() && i == panel.date as usize))
+                    .collect();
+                let mut menu = Menu::new(items, anchor.x, anchor.bottom(), false).around(*anchor).min_width(anchor.w);
+                menu.set_high_contrast(cx.high_contrast());
+                self.menu = Some(menu.into());
+            }
             PHit::Read(n) => panel.read = n,
             PHit::Attach => panel.attach = !panel.attach,
             PHit::Starred => panel.starred = !panel.starred,
@@ -798,11 +839,20 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(super) fn pick_search_date(&mut self, cx: &mut Cx<'_, Msg>, date: u8) {
+        if let Some(panel) = self.sx.panel.as_mut() {
+            panel.date = date;
+            panel.custom_after = None;
+            cx.request_redraw_all();
+        }
+    }
+
     /// The panel's Save search (or Update saved search): its search text under the name, then it runs.
     fn save_panel_search(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(panel) = self.sx.panel.as_ref() else { return };
+        let Some(panel) = self.sx.panel.as_mut() else { return };
         let now = if self.demo { self.demo_now } else { chrono::Utc::now().timestamp() };
-        let (query, name, editing) = (panel.query(now), panel.name_text().to_string(), panel.editing.clone());
+        let Some(query) = panel.query(now) else { return cx.request_redraw_all(); };
+        let (name, editing) = (panel.name_text().to_string(), panel.editing.clone());
         if self.demo { self.status = "Saved searches are not kept in the demo.".as_info(); return cx.request_redraw_all(); }
         let login = self.rec_account();
         let done = match &editing {
@@ -878,7 +928,15 @@ impl Shell {
                 if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); cx.request_redraw_all(); }
                 true
             }
-            Event::Wheel { .. } => true,
+            Event::Wheel { dy, .. } => {
+                if panel.rect.contains(self.pointer.0, self.pointer.1) {
+                    panel.scroll = (panel.scroll - dy).clamp(0.0, panel.scroll_limit());
+                    panel.hover = None;
+                    panel.press.cancel();
+                    cx.request_redraw_all();
+                }
+                true
+            }
             Event::Key(k) => {
                 panel.ring = true;
                 if let Some((f, i, r)) = panel.focused_field() {
@@ -896,7 +954,8 @@ impl Shell {
                         let order: Vec<Option<u8>> = std::iter::once(None).chain(TAB_ORDER.iter().map(|f| Some(*f))).collect();
                         let at = order.iter().position(|o| *o == panel.focus).unwrap_or(0);
                         let n = if k.mods.shift { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() };
-                        panel.focus = order[n];
+                        if let Some(field) = order[n] { panel.focus_field(field); }
+                        else { panel.focus = None; }
                     }
                     _ => return true,
                 }
@@ -912,21 +971,27 @@ impl Shell {
         let (pal, m) = (self.col.pal, self.m);
         let (w, h) = cx.size();
         let fp = self.sx.panel.as_ref().map(|k| (k.focus, k.ring)).unwrap_or((None, false));
-        let pw = PANEL_W;
+        let pw = PANEL_W.min(w - 16.0);
         // under the Filters button, its right edge to the panel's (kept in the window)
         let (x, y) = match self.head_rect(list_head::HeadPart::Filters) {
             Some(btn) => filters_panel_origin(btn, (w, h), (pw, PANEL_H)),
-            None => (f.list.x + 8.0, f.list.y + m.pane_head + 3.0),
+            None => {
+                let y = (f.list.y + m.pane_head + 3.0).min((h - PANEL_H - 8.0).max(8.0));
+                ((f.list.x + 8.0).min(w - pw - 8.0), y)
+            }
         };
         let ix = x + 1.0 + 16.0;
         let iw = pw - 2.0 - 32.0;
         let mut cy = y + 1.0 + 16.0;
         let mut geo: Vec<(PHit, Rect)> = Vec::new();
-        let ph: f32 = PANEL_H;
-        let rect = Rect::new(x, y, pw, ph.min(h - y - 8.0));
+        let rect = Rect::new(x, y, pw, PANEL_H.min(h - y - 8.0));
         crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
         p.frame(rect, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         let Some(panel) = self.sx.panel.as_mut() else { return };
+        let footer_y = rect.bottom() - PANEL_FOOT;
+        let fields_y = y + PANEL_TOP;
+        panel.fields_rect = Rect::new(x + 1.0, fields_y, pw - 2.0, (footer_y - fields_y).max(0.0));
+        panel.scroll = panel.scroll.min(panel.scroll_limit());
         let (px, py) = (self.pointer.0, self.pointer.1);
         let hover = panel.hover;
         // title and Clear
@@ -936,7 +1001,8 @@ impl Shell {
         p.text(Face::Ui, m.text_small, clear.x, clear.cy(), "Clear", pal.accent, cw + 1.0);
         if hover == Some(PHit::Clear) { p.fill(Rect::new(clear.x, clear.bottom() - 4.0, cw, 1.0), pal.accent); }
         geo.push((PHit::Clear, clear.inset(-4.0)));
-        cy += 20.0 + 12.0;
+        cy = fields_y - panel.scroll;
+        let clip = p.clip(panel.fields_rect);
         // the text fields, in rows: From | To, Subject | Body, Has the words
         let col = (iw - 12.0) / 2.0;
         let rows: [&[(u8, &str)]; 3] = [&[(F_FROM, "From"), (F_TO, "To")], &[(F_SUBJECT, "Subject"), (F_BODY, "Body")], &[(F_WORDS, "Has the words")]];
@@ -949,7 +1015,7 @@ impl Shell {
             }
             cy += 48.0 + 12.0;
         }
-        // Date (a dropdown that steps through its choices) and Read (a segment)
+        // Date range menu and Read segment.
         p.text(Face::Ui, m.text_small, ix, cy + 8.0, "Date", pal.muted, col);
         let d = Rect::new(ix, cy + 20.0, col, 28.0);
         geo.push((PHit::Date, d));
@@ -974,9 +1040,12 @@ impl Shell {
         for (k, (which, label)) in [(F_BEFORE, "Before"), (F_LARGER, "Larger than (KB)"), (F_SMALLER, "Smaller than (KB)")].into_iter().enumerate() {
             let fx = ix + k as f32 * (c3 + 12.0);
             let r = draw_panel_field(p, &pal, m.text_small, fx, cy, c3, label, &mut panel.fields[which as usize], fp.0 == Some(which), fp.1);
+            if let Some(hint) = panel.invalid_hint(which) {
+                p.text(Face::Ui, m.text_small, fx, r.bottom() + 9.0, hint, pal.danger, c3);
+            }
             geo.push((PHit::Field(which), r));
         }
-        cy += 48.0 + 12.0;
+        cy += 48.0 + 12.0 + VALIDATION_H;
         // the choices, side by side
         for (k, (label, hit, on)) in [("Has attachment", PHit::Attach, panel.attach), ("Starred", PHit::Starred, panel.starred), ("No tags", PHit::Untagged, panel.untagged)].into_iter().enumerate() {
             let row = Rect::new(ix + k as f32 * (c3 + 12.0), cy, c3, 30.0);
@@ -989,8 +1058,15 @@ impl Shell {
         // the name a search is saved under
         let nr = draw_panel_field(p, &pal, m.text_small, ix, cy, iw, "Save as", &mut panel.fields[F_NAME as usize], fp.0 == Some(F_NAME), fp.1);
         geo.push((PHit::Field(F_NAME), nr));
-        cy += 48.0 + 12.0;
+        p.restore(clip);
+        if panel.scroll_limit() > 0.0 {
+            let fields = panel.fields_rect;
+            let ratio = fields.h / PANEL_FIELDS;
+            p.rbox(Rect::new(fields.right() - 7.0, fields.y + panel.scroll * ratio, 3.0, fields.h * ratio),
+                2.0, pal.line);
+        }
         // Save search, Cancel and Search
+        cy = footer_y;
         let save_label = if panel.editing.is_some() { "Update saved search" } else { "Save search" };
         let vw = button::width(p, save_label, button::Kind::Secondary);
         let sw = button::width(p, "Search", button::Kind::Primary);
@@ -1026,7 +1102,7 @@ impl Shell {
 
     /// The chips of the running search (operators typed or set in the panel).
     pub(super) fn result_chips(&self) -> Vec<search_ui::SearchChip> {
-        match &self.searching { Some(t) => search_ui::chips(t, None), None => Vec::new() }
+        self.search_text().map_or_else(Vec::new, search_ui::chips)
     }
 
     /// The height the chip row takes under the results' head (0 without chips).
@@ -1071,24 +1147,14 @@ impl Shell {
 
     /// A chip removed, or all of them: the search text without those terms, run again.
     pub(super) fn chip_removed(&mut self, cx: &mut Cx<'_, Msg>, part: list_head::HeadPart) {
-        let Some(text) = self.searching.clone() else { return };
-        let chips = self.result_chips();
+        let Some(text) = self.search_text() else { return };
         let new = match part {
-            list_head::HeadPart::ClearAll => search_ui::without_all_operators(&text),
-            list_head::HeadPart::Chip(i) => match chips.get(i as usize).and_then(|c| c.key.strip_prefix("q:").map(String::from)) {
-                // "is:" holds unread and starred: a chip takes its own term out
-                Some(op) if op == "is" => {
-                    let label = chips[i as usize].label.clone();
-                    let drop = |t: &gsearch::Token| t.key.as_deref() == Some("is") && match label.as_str() {
-                        "Unread" => t.value.eq_ignore_ascii_case("unread"),
-                        "Read" => t.value.eq_ignore_ascii_case("read"),
-                        _ => matches!(t.value.to_lowercase().as_str(), "starred" | "flagged" | "unstarred"),
-                    };
-                    gsearch::tokenize(&text).into_iter().filter(|t| !drop(t)).map(|t| t.original).collect::<Vec<_>>().join(" ")
-                }
-                Some(op) => gsearch::without_operator(&text, &op),
-                None => return,
-            },
+            list_head::HeadPart::ClearAll => search_ui::without_all_operators(text),
+            list_head::HeadPart::Chip(i) => {
+                let chips = self.result_chips();
+                let Some(chip) = chips.get(i as usize) else { return };
+                chip.term.remove(text)
+            }
             _ => return,
         };
         self.search.field_mut().set_text(&new);

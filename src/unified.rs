@@ -414,7 +414,7 @@ pub fn shared_accounts(session: &Value, own: &str) -> Vec<String> {
 
 /// Users the unified view spans (Bulwark: every connected login with unifiedCrossAccount,
 /// else only the active one).
-fn users() -> Vec<String> {
+pub(crate) fn users() -> Vec<String> {
     let active = active_user();
     if !cross_account() { return if active.is_empty() { vec![] } else { vec![active] }; }
     let mut all: Vec<String> = crate::oauth::login_keys();
@@ -457,8 +457,12 @@ fn dedupe(srcs: Vec<Source>) -> Vec<Source> {
 }
 
 fn dedupe_by<T, K: std::hash::Hash + Eq>(items: Vec<T>, shared: impl Fn(&T) -> bool, key: impl Fn(&T) -> K) -> Vec<T> {
-    let mut seen: HashSet<K> = items.iter().filter(|s| !shared(s)).map(&key).collect();
-    items.into_iter().filter(|s| !shared(s) || seen.insert(key(s))).collect()
+    let own: HashSet<K> = items.iter().filter(|s| !shared(s)).map(&key).collect();
+    let mut seen = HashSet::new();
+    items.into_iter().filter(|s| {
+        let key = key(s);
+        (!shared(s) || !own.contains(&key)) && seen.insert(key)
+    }).collect()
 }
 
 /// Mailboxes of a JMAP account through a login's client.
@@ -486,11 +490,9 @@ fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Op
     crate::shared_mail::all_folder_ids(prefs, &src.client.account_scope(), Some(&src.client))
 }
 
-/// One page of a source's inbox (optionally narrowed by a text search).
-fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, view: View) -> Result<SourcePage, String> {
-    let boxes = mailboxes_of(&src.client, &src.account)?;
-    let inbox = inbox_of(&boxes);
-    let unread = inbox.and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
+/// A source's exact view filter, reused for paging and whole-view writes.
+fn source_filter(src: &Source, boxes: &[Value], text: Option<&str>, view: View) -> Result<Option<Value>, String> {
+    let inbox = inbox_of(boxes);
     let filter = if !matches!(view, View::Inboxes) {
         let mut conditions = Vec::new();
         let mut prefs = crate::settings::Settings::load();
@@ -500,7 +502,7 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
             });
         }
         let configured = configured_all_folders(&prefs, src);
-        let Some(scope) = all_mail_scope(&boxes, configured) else { return Ok((vec![], 0, HashMap::new(), unread)); };
+        let Some(scope) = all_mail_scope(boxes, configured) else { return Ok(None); };
         conditions.push(scope);
         conditions.extend(view.keyword());
         if let Some(t) = text {
@@ -520,6 +522,14 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
             None => json!({"inMailbox": inbox_id}),
         }
     };
+    Ok(Some(filter))
+}
+
+/// One page of a source's inbox (optionally narrowed by a text search).
+fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, view: View) -> Result<SourcePage, String> {
+    let boxes = mailboxes_of(&src.client, &src.account)?;
+    let unread = inbox_of(&boxes).and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
+    let Some(filter) = source_filter(src, &boxes, text, view)? else { return Ok((vec![], 0, HashMap::new(), unread)); };
     let (emails, total, threads) = source_list(&src.client, &src.user, src.shared.then_some(src.account.as_str()), boxes, &filter, position, limit, collapse)?;
     Ok((emails, total, threads, unread))
 }
@@ -656,6 +666,50 @@ pub fn source_errors(failures: &SourceFailures) -> String {
     let mut messages: Vec<_> = failures.values().map(String::as_str).collect();
     messages.sort_unstable();
     messages.join("; ")
+}
+
+/// Discover the same accounts as the unified list. Serialize each write with that account's
+/// ordinary mail actions, then report successful updates and failures together.
+pub fn mark_read(view: View, text: Option<String>, users: Vec<String>) -> (usize, SourceFailures) {
+    let (sources, mut failures) = discover_sources(users, client, crate::oauth::login_label);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for source in dedupe(sources) {
+        let label = crate::oauth::login_label(&source.user);
+        let key = source.key();
+        let client = source.client.clone();
+        let text = text.clone();
+        let tx = tx.clone();
+        crate::writeq::other(crate::writeq::global(), &client, move |c| {
+            let boxes = mailboxes_of(c, &source.account)?;
+            let Some(filter) = source_filter(&source, &boxes, text.as_deref(), view)? else { return Ok((0, None)); };
+            mark_matching_read(c, filter)
+        }, move |result| { let _ = tx.send((key, label, result)); });
+    }
+    drop(tx);
+    let mut marked = 0;
+    for (key, label, result) in rx {
+        let error = match result {
+            Ok((n, error)) => { marked += n; error }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error { failures.insert(key, format!("{label}: {error}")); }
+    }
+    (marked, failures)
+}
+
+fn mark_matching_read(c: &Client, filter: Value) -> Result<(usize, Option<String>), String> {
+    let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
+    // Collect the IDs before writing so changing the unread set cannot shift later query pages.
+    // An OR across the account's mailboxes already returns each message once.
+    let ids = c.query_all("Email/query", &c.account, json!({"filter": filter}))?;
+    let mut seen = HashSet::new();
+    let updates: Vec<_> = ids.iter().filter_map(Value::as_str).filter(|id| seen.insert(*id))
+        .map(|id| (id.to_string(), json!({"keywords/$seen": true}))).collect();
+    let refused = c.email_set_report(&updates, &[]);
+    let error = refused.first().map(|(_, reason)| {
+        format!("Could not mark {} as read ({reason}).", refused.len())
+    });
+    Ok((updates.len().saturating_sub(refused.len()), error))
 }
 
 pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, view: View)
@@ -1010,12 +1064,45 @@ mod tests {
             ("a", "s1", "A", false),  // a's own
             ("b", "s1", "B", false),  // b's own
             ("b", "s1", "A", true),   // a's account shared with b: a's own wins
+            ("d", "s1", "A", false),  // second login for the same account
             ("a", "s1", "G", true),   // the same group via login a: dropped
             ("c", "s2", "G", true),   // same id on another server: kept
         ];
         let out = dedupe_by(v, |x| x.3, |x| (x.1, x.2));
         let got: Vec<(&str, &str)> = out.iter().map(|x| (x.0, x.2)).collect();
         assert_eq!(got, vec![("b", "G"), ("a", "A"), ("b", "B"), ("c", "G")]);
+    }
+
+    #[test]
+    fn mark_read_pages_before_writing_and_reports_partial_refusals() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let calls = queries.clone();
+        let c = Client::fake("https://fixture.test", "a", &[], move |request| {
+            let call = &request[0];
+            let args = &call[1];
+            assert_eq!(args["accountId"], "a");
+            if call[0] == "Email/query" {
+                assert_eq!(args["filter"], json!({"operator": "AND", "conditions": [
+                    {"inMailbox": "inbox"}, {"notKeyword": "$seen"},
+                ]}));
+                let pos = args["position"].as_u64().unwrap();
+                calls.lock().unwrap().push(pos);
+                let ids = if pos == 0 { json!(["first", "duplicate"]) } else { json!(["duplicate", "last"]) };
+                Ok(vec![json!(["Email/query", {"ids": ids, "total": 4}, call[2]])])
+            } else {
+                assert_eq!(call[0], "Email/set");
+                assert_eq!(*calls.lock().unwrap(), vec![0, 2]);
+                assert_eq!(args["update"], json!({
+                    "first": {"keywords/$seen": true}, "duplicate": {"keywords/$seen": true},
+                    "last": {"keywords/$seen": true},
+                }));
+                Ok(vec![json!(["Email/set", {"updated": {"first": null, "duplicate": null},
+                    "notUpdated": {"last": {"type": "forbidden"}}}, call[2]])])
+            }
+        });
+        let (marked, warning) = mark_matching_read(&c, json!({"inMailbox": "inbox"})).unwrap();
+        assert_eq!(marked, 2);
+        assert!(warning.unwrap().contains("Could not mark 1 as read"));
     }
 
     #[test]

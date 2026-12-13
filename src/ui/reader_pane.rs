@@ -1573,7 +1573,23 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         rows.last_mut().unwrap().push(i);
     }
     let btn_h = rows.len() as f32 * bh + (rows.len() as f32 - 1.0) * bgap;
-    let total = 96.0 + gap + 24.0 + gap + 20.0 + gap + btn_h + gap + 20.0;
+    let size = m.text_small;
+    let parts = [(true, "Shift"), (false, " + click selects a range, "), (true, "Ctrl"), (false, " + click adds one"),
+        (false, ", "), (true, "Ctrl"), (true, "A"), (false, select_all_hint(crate::mail::has_more()))];
+    let line_width = |p: &mut Painter, line: &[(bool, &str)]| -> f32 {
+        line.iter().map(|(key, label)| {
+            let text = p.measure(Face::Ui, size, label);
+            if *key { (text + 14.0).max(24.0) + 3.0 } else { text }
+        }).sum()
+    };
+    let lines = if line_width(p, &parts) <= area.w - 16.0 {
+        vec![&parts[..]]
+    } else if line_width(p, &parts[..4]) <= area.w - 16.0 {
+        vec![&parts[..4], &parts[5..]]
+    } else {
+        vec![&parts[..2], &parts[2..4], &parts[5..]]
+    };
+    let total = 96.0 + gap + 24.0 + gap + 20.0 + gap + btn_h + gap + 24.0 * lines.len() as f32 - 4.0;
     let mut y = (area.cy() - total / 2.0).max(area.y + 8.0);
     // the stack of three cards, 90 x 60 each, 12 px apart both ways, in a 120 x 96 box
     let bx = area.cx() - 60.0;
@@ -1606,22 +1622,31 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         y += bh + bgap;
     }
     y += gap - bgap;
-    // the keys: "Shift + click selects a range, Ctrl + click adds one, Ctrl A selects all"
-    let size = m.text_small;
-    let key = |p: &mut Painter, x: f32, label: &str| -> f32 {
-        let w = (p.measure(Face::Ui, size, label) + 14.0).max(24.0);
-        let k = Rect::new(x, y, w, 20.0);
-        p.frame(k, tk::RADIUS_SM, pal.hover, pal.line);
-        p.text_center(Face::Ui, size, k, label, pal.text);
-        w
-    };
-    let parts: [(bool, &str); 8] = [(true, "Shift"), (false, " + click selects a range, "), (true, "Ctrl"), (false, " + click adds one, "),
-        (true, "Ctrl"), (true, "A"), (false, " selects all"), (false, "")];
-    let width: f32 = parts.iter().map(|(k, t)| if *k { (p.measure(Face::Ui, size, t) + 14.0).max(24.0) + 3.0 } else { p.measure(Face::Ui, size, t) }).sum();
-    let mut x = area.cx() - width / 2.0;
-    for (is_key, t) in parts {
-        if is_key { x += key(p, x, t) + 3.0; } else { x += p.text(Face::Ui, size, x, y + 10.0, t, pal.muted, area.w); }
+    for line in lines {
+        let mut x = area.cx() - line_width(p, line) / 2.0;
+        for &(is_key, label) in line {
+            if is_key {
+                let w = (p.measure(Face::Ui, size, label) + 14.0).max(24.0);
+                let key = Rect::new(x, y, w, 20.0);
+                p.frame(key, tk::RADIUS_SM, pal.hover, pal.line);
+                p.text_center(Face::Ui, size, key, label, pal.text);
+                x += w + 3.0;
+            } else {
+                x += p.text(Face::Ui, size, x, y + 10.0, label, pal.muted, area.w);
+            }
+        }
+        y += 24.0;
     }
+}
+
+fn select_all_hint(has_more: bool) -> &'static str {
+    if has_more { " selects loaded messages" } else { " selects all" }
+}
+
+#[test]
+fn selection_hint_names_loaded_rows_when_more_exist() {
+    assert_eq!(select_all_hint(true), " selects loaded messages");
+    assert_eq!(select_all_hint(false), " selects all");
 }
 
 /// A card's fill (the mockups' `--card-fill`: the field on light, the bar on dark).
