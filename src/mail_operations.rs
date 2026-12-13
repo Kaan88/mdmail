@@ -62,7 +62,6 @@ fn draft_fields(o: &Outgoing) -> Value {
     if !o.missing_files.is_empty() { fields["missingFiles"] = json!(o.missing_files); }
     if o.rich_compose == Some(true) { fields["richDraft"] = json!(o.forward_cid_attachments); }
     if !o.body_origins.is_empty() { fields["bodyOrigins"] = json!(o.body_origins); }
-    if !o.plain_image_parts.is_empty() { fields["plainImageParts"] = json!(o.plain_image_parts); }
     fields
 }
 

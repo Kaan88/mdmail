@@ -2,6 +2,8 @@ use super::*;
 use crate::{jmap, recovery::Entry, rte::{self, html, model::Doc}};
 use serde_json::{json, Value};
 
+const PUNCTUATED_IMAGES: &str = "<p>Pictures</p><img src=\"cid:dir/image%25.png\"><img src=\"CID:dir%2Fimage.png\">";
+
 fn wire(out: &jmap::Outgoing, draft: bool) -> Value {
     jmap::build_email_object(out, &json!({"email":"self@example.test"}), "fixture-box", draft, "self@example.test").unwrap()
 }
@@ -94,7 +96,7 @@ fn compatibility_edges(rows: &mut Vec<Value>) {
     rows.push(json!({"case":"reader stylesheet and conditional CID", "refs":html::cid_references(html_source),
         "reader":html::replace_cid(html_source, "logo", "data:image/png;base64,AA==")}));
 
-    let img = "<p>Pictures</p><img src=\"cid:dir/image%25.png\"><img src=\"CID:dir%2Fimage.png\">";
+    let img = PUNCTUATED_IMAGES;
     rows.push(json!({"case":"CID URL punctuation and case", "refs":html::cid_references(img), "gate":html::plain_image_draft(img),
         "images":html::image_cids(img), "html":html::export(&Doc { blocks:html::import(img) })}));
     let draft = json!({"id":"punctuation","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":img}},
@@ -254,7 +256,7 @@ fn flag_off_matches_dfca648_outgoing() {
         ] {
             let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == plain).unwrap();
             for kind in ["send", "draft"] {
-                let mut part = json!({
+                let part = json!({
                     "blobId":"quoted-blob", "type":"image/png", "name":file, "disposition":"attachment"
                 });
                 if plain {
@@ -262,7 +264,6 @@ fn flag_off_matches_dfca648_outgoing() {
                     let text = row[kind]["bodyValues"]["t"]["value"].as_str().unwrap();
                     row[kind]["bodyValues"]["t"]["value"] = json!(text.replacen(source, &format!("{source}\n{caption}"), 1));
                     if kind == "draft" {
-                        part["cid"] = json!("quoted-image");
                         let header = format!("header:{}:asText", jmap::SIGNATURE_HEADER);
                         if let Some((start, end)) = row[kind][&header].as_str().and_then(|range| range.split_once('-')) {
                             let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap());
@@ -278,8 +279,8 @@ fn flag_off_matches_dfca648_outgoing() {
                 }
             }
         }
-        for (case, blob, name, cid) in [("formatted reopened reply", "quoted-blob", "Quoted.png", "quoted-image"),
-            ("CID image", "photo-blob", "Photo.png", "photo")] {
+        for (case, blob, name) in [("formatted reopened reply", "quoted-blob", "Quoted.png"),
+            ("CID image", "photo-blob", "Photo.png")] {
             let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == true).unwrap();
             for kind in ["send", "draft"] {
                 let mail = &mut row[kind];
@@ -288,11 +289,25 @@ fn flag_off_matches_dfca648_outgoing() {
                 if case == "formatted reopened reply" {
                     parts.push(json!({"blobId":"pdf-blob","type":"application/pdf","name":"Agenda.pdf","disposition":"attachment"}));
                 }
-                let mut part = json!({"blobId":blob,"type":"image/png","name":name,"disposition":"attachment"});
-                if kind == "draft" { part["cid"] = json!(cid); }
-                parts.push(part);
+                parts.push(json!({"blobId":blob,"type":"image/png","name":name,"disposition":"attachment"}));
                 mail["bodyStructure"] = json!({"type":"multipart/mixed","subParts":parts});
             }
+        }
+        // An untouched draft keeps the MIME alternatives supplied by the fixture.
+        let saved_reply = golden.iter().find(|row| row["case"] == "signed reply line-break join redo"
+            && row["plain_text_only"] == false).unwrap()["draft"]["bodyValues"]["h"]["value"]
+            .as_str().unwrap().replacen("Hi<strong>", "<strong>Hi</strong><strong>", 1);
+        for row in golden.iter_mut().filter(|row| row["case"] == "formatted reopened reply") {
+            for kind in ["send", "draft"] {
+                row[kind]["bodyValues"]["t"]["value"] = message()["bodyValues"]["t"]["value"].clone();
+                if row["plain_text_only"] == false { row[kind]["bodyValues"]["h"]["value"] = json!(saved_reply); }
+            }
+        }
+        let row = golden.iter_mut().find(|row| row["case"] == "CID URL punctuation draft MIME").unwrap();
+        for kind in ["send", "draft"] {
+            row[kind]["bodyValues"]["h"]["value"] = json!(PUNCTUATED_IMAGES);
+            row[kind]["bodyStructure"]["subParts"][1]["subParts"].as_array_mut().unwrap().push(
+                json!({"blobId":"escaped-image","type":"image/png","name":"Escaped.png","disposition":"inline","cid":"dir%2Fimage.png"}));
         }
         let golden = serde_json::to_string_pretty(&golden).unwrap() + "\n";
         if actual != golden {

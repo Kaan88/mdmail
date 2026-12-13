@@ -48,6 +48,12 @@ $scenarios = @{
     'r31-reply' = 'expanded_plain_reply_keeps_the_other_image_after_delete_and_undo'
     'r32' = 'saved_plain_forward_keeps_imported_and_authored_text_distinct'
     'r33' = 'authored_block_quote_warns_before_send'
+    'r34' = 'plain_forward_prefix_trim_keeps_both_named_photos'
+    'r34-reply' = 'plain_reply_prefix_trim_keeps_both_named_photos'
+    'r35' = 'plain_editable_table_copy_keeps_pdf_and_photos'
+    'r36' = 'untouched_rich_forward_sends_the_saved_mime_alternatives'
+    'r36-plain' = 'untouched_forward_reopened_plain_sends_its_saved_text'
+    'r37' = 'caption_correction_and_attachment_undo_are_independent'
 }
 
 function Command([string]$Line) {
@@ -172,6 +178,103 @@ foreach ($id in $Finding) {
         Ready
 
         switch ($id) {
+            { $_ -match '^r3[4-7]($|-)' } {
+                if ($id -notmatch '^r36') { Step 'composer pref plainTextMode on' }
+                $source = '[{"id":"a0-inbox-m3","subject":"Thursday briefing","from":[{"email":"robin@example.org"}],"to":[{"email":"pat@example.org"}],"cc":[{"email":"team@example.org"}],"bcc":[{"email":"blind@example.org"}],"htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":"<p>Original {{source_code}}.</p><img src=\"cid:map@test\" alt=\"Map\"><img src=\"cid:plan@test\" alt=\"Plan\"><p>End of brief.</p>"}},"attachments":[{"cid":"map@test","blobId":"map","name":"client-map.png","type":"image/png","size":430},{"cid":"plan@test","blobId":"plan","name":"team-plan.png","type":"image/png","size":550},{"blobId":"agenda","name":"agenda.pdf","type":"application/pdf","size":330}]}]' | ConvertFrom-Json
+                $expected = @('agenda.pdf','client-map.png','team-plan.png')
+                $expectedText = $null
+                $expectedHtml = $null
+                if ($id -eq 'r35') {
+                    $source.id = 'a0-drafts-m0'
+                    $source | Add-Member -NotePropertyName keywords -NotePropertyValue @{'$draft'=$true}
+                    $source.bodyValues.h.value = '<table><tr><td>Thursday briefing</td></tr></table>' + $source.bodyValues.h.value
+                    Step 'click 108 193'
+                    Ready
+                    OpenFixture (ConvertTo-Json -InputObject @($source) -Depth 15 -Compress) 'a0-drafts-m0'
+                    Step 'key Tab'
+                    Step 'key Enter'
+                    Ready
+                    Check ((State).title -eq 'Editable draft copy') 'The table draft did not open as an editable copy'
+                } else {
+                    if ($id -match '^r36') {
+                        $source | Add-Member -NotePropertyName textBody -NotePropertyValue @(@{partId='t';type='text/plain'})
+                        $source.bodyValues | Add-Member -NotePropertyName t -NotePropertyValue @{value="Original {{source_code}}.`nTelephone fallback: 020 7946 0123."}
+                    }
+                    OpenFixture (ConvertTo-Json -InputObject @($source) -Depth 15 -Compress) 'a0-inbox-m3'
+                    if ($id -eq 'r34-reply') {
+                        Step 'tool reply'
+                        Ready
+                        Step 'composer quote'
+                        $expected = @('client-map.png','team-plan.png')
+                    } else {
+                        Step 'tool forward'
+                        WaitForwardComposer
+                    }
+                    Step 'composer set to pat@example.org'
+                    Step 'composer set cc team@example.org'
+                    Step 'composer set bcc blind@example.org'
+                    if ($id -match '^r34') {
+                        SelectBody '[Map]' -AtStart
+                        Step 'key Ctrl+Shift+Home'
+                        Step 'key Delete'
+                    } elseif ($id -match '^r36') {
+                        $draft = Command 'composer draft-wire' | ConvertFrom-Json
+                        $alternative = $draft.bodyStructure.subParts[0].subParts
+                        $related = $alternative[1].subParts
+                        $draft | Add-Member -NotePropertyName id -NotePropertyValue 'a0-drafts-m0'
+                        $draft | Add-Member -NotePropertyName textBody -NotePropertyValue @($alternative[0])
+                        $draft | Add-Member -NotePropertyName htmlBody -NotePropertyValue @($related[0])
+                        $draft | Add-Member -NotePropertyName attachments -NotePropertyValue @(@($related | Select-Object -Skip 1) + @($draft.bodyStructure.subParts | Select-Object -Skip 1))
+                        $expectedText = $draft.bodyValues.t.value
+                        Check ($expectedText -match '020 7946 0123') 'The saved text alternative lacks its original fallback'
+                        if ($id -eq 'r36') { $expectedHtml = $draft.bodyValues.h.value -creplace '<!--/?bb-[^>]*-->', '' }
+                        Step 'composer close'
+                        Ready
+                        if ($id -eq 'r36-plain') { Step 'composer pref plainTextMode on' }
+                        Step 'click 108 193'
+                        Ready
+                        OpenFixture (ConvertTo-Json -InputObject @($draft) -Depth 20 -Compress) 'a0-drafts-m0'
+                        Check ((State).title -eq 'Draft') 'The saved forward did not reopen'
+                    } else {
+                        $body = (State).body
+                        $start = [Text.Encoding]::UTF8.GetByteCount($body.Substring(0, $body.IndexOf('[Map]') + 1))
+                        Step "composer select-body $start $($start + 1)"
+                        Step 'type m'
+                        Ready
+                        Check ((State).body -cmatch '\[map\]') 'The caption correction did not land'
+                    }
+                }
+                Ready
+                if ($id -ne 'r36') {
+                    Check ((((State).attachments | Sort-Object) -join ',') -ceq (($expected | Sort-Object) -join ',')) 'The tray has the wrong files'
+                }
+                Shot
+                if ($id -eq 'r37') {
+                    $row = [array]::IndexOf((State).attachments, 'client-map.png')
+                    Step "composer remove-file $row"
+                    Check ((State).attachments -notcontains 'client-map.png') 'The attachment close button did not remove the file'
+                    Step 'composer blur'
+                    Step 'key Ctrl+z'
+                    Ready
+                    Check ((State).attachments -contains 'client-map.png' -and (State).body -cmatch '\[map\]') 'Undo should restore the file and preserve the caption edit'
+                    Shot 'pr67-37-undo-after'
+                }
+                Step 'composer send'
+                Ready
+                Check (!(State).open) 'Send did not reach the demo outbox on the first attempt'
+                $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                Check ($entry.to -eq 'pat@example.org' -and $entry.cc -eq 'team@example.org' -and $entry.bcc -eq 'blind@example.org') 'The accepted envelope changed'
+                Check ((($entry.attachments | Sort-Object) -join ',') -ceq (($expected | Sort-Object) -join ',')) 'The accepted filenames changed'
+                if ($id -eq 'r36') {
+                    Check ($entry.text -ceq $expectedText -and $entry.html -ceq $expectedHtml) 'The accepted MIME alternatives changed on reopen'
+                } else {
+                    Check (!$entry.html) 'The accepted plain message included HTML'
+                    if ($id -eq 'r36-plain') { Check ($entry.text -ceq $expectedText) 'Reopening in plain mode changed the saved text part' }
+                    elseif ($id -match '^r34') { Check ($entry.text.StartsWith('[Map]') -and $entry.text -match 'End of brief') 'The accepted text did not match the trimmed body' }
+                    else { Check ($entry.text -match '\[Map\]' -and $entry.text -match 'End of brief') 'The accepted text lost the caption or the ending' }
+                }
+                if ($id -match '^r36') { Shot "pr67-$($id.Substring(1))-sent-after" }
+            }
             'r30' {
                 Step 'composer pref plainTextMode on'
                 Step 'click 108 193'
@@ -236,7 +339,7 @@ foreach ($id in $Finding) {
                     SelectBody '[Map]'
                     Step 'key Delete'
                     Ready
-                    Check ((State).attachments -notcontains 'map.png' -and (State).attachments -contains 'private-plan.png') 'Delete must remove only the selected image'
+                    Check ((State).attachments -contains 'map.png' -and (State).attachments -contains 'private-plan.png') 'Deleting text must keep both files'
                     Shot
                     Step 'key Ctrl+z'
                     Ready
@@ -249,7 +352,7 @@ foreach ($id in $Finding) {
                 $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
                 $original = if ($id -eq 'r30-forward') { 'Original:' } else { 'See: Original:' }
                 Check ($entry.to -eq 'pat@example.org' -and $entry.text -match "$original \{\{project_code\}\}" -and $entry.text -match '\[Timeline\]' -and $entry.text -match 'End of brief' -and !$entry.html -and $entry.attachments -contains 'private-plan.png') 'The accepted message lost text, recipient, or its surviving image'
-                Check (($entry.attachments -contains 'map.png') -eq ($id -in 'r30-forward','r32') -and ($entry.attachments -contains 'agenda.pdf') -eq ($id -ne 'r31-reply')) 'The accepted filenames differ from the tray'
+                Check (($entry.attachments -contains 'map.png') -and ($entry.attachments -contains 'agenda.pdf') -eq ($id -ne 'r31-reply')) 'The accepted filenames differ from the tray'
             }
             'r33' {
                 Step 'composer new pat@example.org'

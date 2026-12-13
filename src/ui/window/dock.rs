@@ -866,11 +866,9 @@ impl Shell {
             let (doc, quoted_inline, complete) = e.document();
             kept_original |= (!complete || e.reassigned) && e.draft_id.is_some();
             let out = e.to_outgoing();
-            let mut attachments = out.attachments.clone();
-            for (index, _) in out.plain_image_parts.iter().rev() { attachments.remove(*index); }
             compose::set_recovered(compose::Recovered {
                 in_reply_to: e.in_reply_to.clone(), references: e.references.clone(), answering: out.answering.clone(),
-                forwarding: e.forwarding, attachments,
+                forwarding: e.forwarding, attachments: out.attachments.clone(),
                 draft_id: out.replaces_draft.clone(), draft_account: out.mail_account.clone(), quoted_inline,
             });
             compose::assistant_origins(out.assistant_origins.clone());

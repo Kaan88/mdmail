@@ -35,6 +35,8 @@ pub struct QuoteView {
     hidden: String,
     /// Ranges relative to the quote section, whether it is visible or folded.
     spans: Vec<OriginSpan>,
+    /// Origins of visible text outside the quote, in textarea coordinates.
+    outside: Vec<OriginSpan>,
     /// The text area's text when the offsets were last made right.
     last: String,
     /// The last fold or unfold, before and after: an undo or redo of it brings the text back to
@@ -51,6 +53,7 @@ struct Snap {
     end: usize,
     hidden: String,
     spans: Vec<OriginSpan>,
+    outside: Vec<OriginSpan>,
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +191,12 @@ fn lift_origins(quote: &Origin, block: &Block) -> Vec<OriginSpan> {
     let rendered = render(quote);
     let source = origin::quote_origins(block, &quote.html, &quote.text);
     origin::append(&mut spans, origin::project_quote(&quote.text, &source, &rendered), prefix);
+    spans
+}
+
+fn outside_origins(prefix: &[Block], tail: &[Block], tail_at: usize) -> Vec<OriginSpan> {
+    let mut spans = origin::projected(&Doc { blocks: prefix.to_vec() });
+    origin::append(&mut spans, origin::projected(&Doc { blocks: tail.to_vec() }), tail_at);
     spans
 }
 
@@ -454,7 +463,8 @@ impl QuoteView {
         };
         let tail_at = text.len() - tail_body.len();
         let spans = lift_origins(&origin, &blocks[qi]);
-        let q = QuoteView { origin, open, at: a.len(), end, hidden, spans, last: text.clone(), toggled: None };
+        let outside = outside_origins(&blocks[..ls], tail, tail_at);
+        let q = QuoteView { origin, open, at: a.len(), end, hidden, spans, outside, last: text.clone(), toggled: None };
         (text, Some(q), tail_at)
     }
 
@@ -477,7 +487,9 @@ impl QuoteView {
             (with_gap(format!("{a}{tail_text}"), a.len()), a.len(), section)
         };
         let spans = lift_origins(&origin, &blocks[qi]);
-        let q = QuoteView { origin, open, at: a.len(), end, hidden, spans, last: text.clone(), toggled: None };
+        let tail_at = text.len() - tail_text.len().saturating_sub(1);
+        let outside = outside_origins(&blocks[..ls], tail, tail_at);
+        let q = QuoteView { origin, open, at: a.len(), end, hidden, spans, outside, last: text.clone(), toggled: None };
         (text, Some(q))
     }
 
@@ -518,6 +530,7 @@ impl QuoteView {
             if let Some(s) = hit {
                 (self.open, self.at, self.end, self.hidden) = (s.open, s.at, s.end, s.hidden);
                 self.spans = s.spans;
+                self.outside = s.outside;
                 self.last = text.to_string();
                 self.toggled = Some(t);
                 return;
@@ -553,10 +566,16 @@ impl QuoteView {
         self.at = if crossed { line_end(text, r.2) } else { line_end(text, at) };
         self.end = if self.open { floor(text, shift(self.end, r, false)).max(self.at) } else { self.at };
         if self.open {
-            let mut spans = Vec::new();
-            origin::append(&mut spans, std::mem::take(&mut self.spans), old_at);
-            origin::edit(&mut spans, r);
-            self.spans = origin::slice(&spans, self.at..text.len());
+            origin::append(&mut self.outside, std::mem::take(&mut self.spans), old_at);
+            self.outside.sort_by_key(|span| span.range.start);
+            origin::edit(&mut self.outside, r);
+            let quote_end = self.at + self.parts(text).1.len();
+            self.spans = origin::slice(&self.outside, self.at..quote_end);
+            let mut outside = origin::slice(&self.outside, 0..self.at);
+            origin::append(&mut outside, origin::slice(&self.outside, quote_end..text.len()), quote_end);
+            self.outside = outside;
+        } else {
+            origin::edit(&mut self.outside, r);
         }
     }
 
@@ -569,7 +588,8 @@ impl QuoteView {
     }
 
     fn snap(&self, text: &str) -> Snap {
-        Snap { text: text.to_string(), open: self.open, at: self.at, end: self.end, hidden: self.hidden.clone(), spans: self.spans.clone() }
+        Snap { text: text.to_string(), open: self.open, at: self.at, end: self.end, hidden: self.hidden.clone(),
+            spans: self.spans.clone(), outside: self.outside.clone() }
     }
 
     /// The text before the section, the section, the text after it.
@@ -601,7 +621,9 @@ impl QuoteView {
         let at = a.len();
         let new = with_gap(format!("{a}{b}"), at);
         let caret = caret.min(at);
+        let projection = (at, at + s.len(), new.len() - b.len());
         self.hidden = s.to_string();
+        origin::edit(&mut self.outside, projection);
         self.at = at;
         self.end = at;
         self.open = false;
@@ -620,6 +642,7 @@ impl QuoteView {
         let rest = &text[at..];
         let rest = if !rest.trim().is_empty() && rest.starts_with("\n\n") { &rest[1..] } else { rest };
         let new = format!("{}{}{}", &text[..at], self.hidden, rest);
+        origin::edit(&mut self.outside, (at, text.len() - rest.len(), new.len() - rest.len()));
         self.end = at + self.hidden.len();
         self.hidden.clear();
         self.at = at;
@@ -634,9 +657,12 @@ impl QuoteView {
         let mut v = self.clone();
         v.track(text);
         let (a, s, b) = v.parts(text);
-        let mut blocks = Doc::from_text(a).blocks;
+        let mut blocks = origin::plain_doc(a, &origin::slice(&v.outside, 0..a.len())).blocks;
         blocks.extend(v.section_blocks(s));
-        if !b.is_empty() { blocks.extend(Doc::from_text(b.strip_prefix('\n').unwrap_or(b)).blocks); }
+        if !b.is_empty() {
+            let tail = b.strip_prefix('\n').unwrap_or(b);
+            blocks.extend(origin::plain_doc(tail, &origin::slice(&v.outside, text.len() - tail.len()..text.len())).blocks);
+        }
         let mut d = Doc { blocks };
         d.fix();
         d

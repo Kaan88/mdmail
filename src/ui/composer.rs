@@ -393,6 +393,7 @@ pub struct Composer {
     template_html: bool,
     template_edits: Vec<TemplateEdit>,
     body_doc_step: Option<StepId>,
+    attachment_undo_steps: Vec<(Option<StepId>, String)>,
     body_step_before: Option<RichSnapshot>,
     quote_folds: Vec<QuoteFoldStep>,
     pending_quote_fold: Option<crate::rte::quote::FoldAnchor>,
@@ -570,6 +571,7 @@ impl Composer {
             template_edits: Vec::new(),
             writing_base: None,
             body_doc_step: None,
+            attachment_undo_steps: Vec::new(),
             body_step_before: None,
             quote_folds: Vec::new(),
             pending_quote_fold: None,
@@ -1262,10 +1264,27 @@ impl Composer {
 
     pub(super) fn body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
         use mdshared_ui::textarea::MenuAction;
+        if action == MenuAction::Undo && self.undo_tray_removal() { return true; }
         if matches!(action, MenuAction::Undo | MenuAction::Redo) && self.template_history(action == MenuAction::Redo) {
             return true;
         }
         self.native_body_menu_action(action)
+    }
+
+    pub(super) fn remove_tray_file(&mut self, index: usize) {
+        if compose::plain_text_only() && compose::attachment_name(index).is_some() {
+            self.seal_body_edit();
+            self.attachment_undo_steps.push((self.writing_state(), self.body.text().to_owned()));
+        }
+        compose::remove_attachment(index);
+    }
+
+    pub(super) fn undo_tray_removal(&mut self) -> bool {
+        let ready = self.attachment_undo_steps.last().is_some_and(|(step, text)|
+            *step == self.writing_state() && text == self.body.text());
+        if !ready || !compose::undo_attachment_removal() { return false; }
+        self.attachment_undo_steps.pop();
+        true
     }
 
     fn native_body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
@@ -1509,7 +1528,7 @@ impl Composer {
             subject: self.input(Fld::Subject).to_string(),
             typed: [self.input(Fld::To).to_string(), self.input(Fld::Cc).to_string(), self.input(Fld::Bcc).to_string()],
             from_index: self.from_index as i32,
-            plain,
+            plain: plain && (compose::plain_text_only() || !compose::keeps_saved_html()),
             from_custom: self.from_override.is_some(),
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
@@ -4203,6 +4222,169 @@ mod tests {
     }
 
     #[test]
+    fn round7_plain_prefix_trim_keeps_all_image_files() {
+        let _prefs = crate::settings::CacheScope::new();
+        let _legacy = compose::RichEditorScope::for_mode(false);
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+        let source = round7_photo_source("<p>Original {{source_code}}.</p>");
+        for kind in [compose::ComposeKind::Forward, compose::ComposeKind::Reply] {
+            let opening = compose::start(kind, Some(&source), "", &[]);
+            let mut composer = Composer::new("Quote", "", &opening);
+            if kind == compose::ComposeKind::Reply { composer.toggle_quote(); }
+            composer.sync_body();
+            let caption = composer.body.text().find("[Map]").unwrap();
+            assert!(composer.replace_body_range(0..caption, ""));
+            composer.sync_body();
+            let fields = Fields { to: "pat@example.org".into(), ..composer.form() };
+            let out = compose::outgoing(&fields);
+            assert!(out.text.starts_with("[Map]") && out.html.is_none(), "{kind:?}: {}", out.text);
+            let files: Vec<_> = out.attachments.iter().map(|file| file.name.as_str()).collect();
+            assert!(files.contains(&"client-map.png") && files.contains(&"team-plan.png"), "{kind:?}: {files:?}");
+            let prefs = crate::settings::Settings::with_prefs(Default::default());
+            assert!(matches!(compose::check_send(&mut fields.clone(), &prefs, None, ""), compose::SendCheck::Go(..)));
+        }
+    }
+
+    #[test]
+    fn round7_plain_editable_copy_keeps_photos_and_ordinary_files() {
+        let _prefs = crate::settings::CacheScope::new();
+        let _legacy = compose::RichEditorScope::for_mode(false);
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+        let source = round7_photo_source("<table><tr><td>Agenda</td></tr></table>");
+        let opening = compose::start_editable_copy(&source);
+        let composer = Composer::new("Editable draft copy", "", &opening);
+        let files: Vec<_> = compose::attachment_rows().into_iter().map(|row| row.0).collect();
+        assert_eq!(files, ["agenda.pdf", "client-map.png", "team-plan.png"]);
+        let out = compose::outgoing(&composer.form());
+        assert_eq!(out.to, "pat@example.org");
+        assert!(out.html.is_none());
+        assert_eq!(out.attachments.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), files);
+    }
+
+    #[test]
+    fn round7_untouched_reopen_uses_saved_alternatives_and_source_origins() {
+        let _prefs = crate::settings::CacheScope::new();
+        let _rich = compose::RichEditorScope::enabled();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        let mut source = round7_photo_source("<p>Original {{source_code}}.</p>");
+        source["textBody"] = serde_json::json!([{"partId":"t","type":"text/plain"}]);
+        source["bodyValues"]["t"] = serde_json::json!({"value":"Original {{source_code}}.\nTelephone fallback: 020 7946 0123.\n"});
+        let opening = compose::start(compose::ComposeKind::Forward, Some(&source), "", &[]);
+        let composer = Composer::new("Forward", "", &opening);
+        let fields = Fields { to: "pat@example.org".into(), ..composer.saved_form() };
+        let saved = compose::outgoing(&fields);
+        let mut fetched = crate::jmap::build_email_object(&saved, &serde_json::json!({"email":"robin@example.org"}), "drafts", true, "robin@example.org").unwrap();
+        let structure = &fetched["bodyStructure"]["subParts"];
+        let related = &structure[0]["subParts"][1]["subParts"];
+        let mut files = related.as_array().unwrap()[1..].to_vec();
+        files.extend_from_slice(&structure.as_array().unwrap()[1..]);
+        fetched["attachments"] = serde_json::json!(files);
+        fetched["textBody"] = serde_json::json!([{"partId":"t","type":"text/plain"}]);
+        fetched["htmlBody"] = serde_json::json!([{"partId":"h","type":"text/html"}]);
+        for plain in [false, true] {
+            crate::settings::set_pref("plainTextMode", serde_json::json!(plain));
+            let (opening, _) = compose::start_draft(&fetched);
+            let mut composer = Composer::new("Draft", "", &opening);
+            if !plain { assert!(crate::rte::html::to_text(&crate::rte::doc()).contains("[Map]")); }
+            let mut fields = composer.form();
+            let out = compose::outgoing(&fields);
+            assert_eq!(out.text, saved.text);
+            assert_eq!(out.html.as_ref(), if plain { None } else { saved.html.as_ref() });
+            let prefs = crate::settings::Settings::with_prefs(Default::default());
+            let checked = compose::check_send(&mut fields, &prefs, None, "");
+            assert!(matches!(checked, compose::SendCheck::Go(..)), "plain={plain}, origins={:?}: {}", out.body_origins, match checked {
+                compose::SendCheck::Stop(ref reason) => reason, _ => "draft validation failed",
+            });
+            assert!(composer.replace_body_range(0..0, "New note. "));
+            composer.sync_body();
+            let mut edited = composer.form();
+            let out = compose::outgoing(&edited);
+            assert!(out.text.starts_with("New note.") && out.text.contains("Telephone fallback: 020 7946 0123."));
+            assert!(matches!(compose::check_send(&mut edited, &prefs, None, ""), compose::SendCheck::Go(..)));
+        }
+    }
+
+    #[test]
+    fn round7_editing_html_only_words_preserves_the_independent_plain_text() {
+        let _prefs = crate::settings::CacheScope::new();
+        let _rich = compose::RichEditorScope::enabled();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        let draft = serde_json::json!({
+            "subject":"Telephone", "to":[{"email":"pat@example.org"}],
+            "textBody":[{"partId":"t","type":"text/plain"}], "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"t":{"value":"Hello\nTelephone fallback: 020 7946 0123.\nClosing"},
+                "h":{"value":"<p>Hello</p><p>Office contact details</p><p>Closing</p>"}}
+        });
+        for copy in [false, true] {
+            let mut draft = draft.clone();
+            let opening = if copy {
+                draft["bodyValues"]["h"]["value"] = serde_json::json!("<form><input></form><p>Hello</p><p>Office contact details</p><p>Closing</p>");
+                assert!(!compose::composer_draft(&draft));
+                compose::start_editable_copy(&draft)
+            } else { compose::start_draft(&draft).0 };
+            let mut composer = Composer::new("Draft", "", &opening);
+            let start = composer.body.text().find("contact").unwrap();
+            assert!(composer.replace_body_range(start..start + "contact".len(), "telephone"));
+            composer.sync_body();
+            let out = compose::outgoing(&composer.form());
+            assert_eq!(out.text, draft["bodyValues"]["t"]["value"].as_str().unwrap());
+            assert!(out.html.as_deref().is_some_and(|html| crate::rte::html::html_text(html).contains("Office telephone details")),
+                "copy={copy}: {:?}", out.html);
+            let start = composer.body.text().find("telephone").unwrap();
+            assert!(composer.replace_body_range(start..start + "telephone".len(), "{{deadline}}"));
+            composer.sync_body();
+            let mut fields = composer.form();
+            let prefs = crate::settings::Settings::with_prefs(Default::default());
+            assert!(matches!(compose::check_send(&mut fields, &prefs, None, ""), compose::SendCheck::Stop(reason) if reason.contains("{{deadline}}")));
+        }
+    }
+
+    #[test]
+    fn round7_plain_caption_edits_never_add_or_remove_files() {
+        let _prefs = crate::settings::CacheScope::new();
+        let _legacy = compose::RichEditorScope::for_mode(false);
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+        let source = round7_photo_source("<p>Original text.</p>");
+        let opening = compose::start(compose::ComposeKind::Forward, Some(&source), "", &[]);
+        let mut composer = Composer::new("Forward", "", &opening);
+        let m = composer.body.text().find("[Map]").unwrap() + 1;
+        assert!(composer.replace_body_range(m..m + 1, "m"));
+        composer.sync_body();
+        assert!(compose::attachment_rows().iter().any(|row| row.0 == "client-map.png"));
+        assert!(composer.replace_body_range(0..composer.body.text().len(), "Public update."));
+        composer.sync_body();
+        assert_eq!(compose::outgoing(&composer.form()).attachments.len(), 3);
+        let map = compose::attachment_rows().iter().position(|row| row.0 == "client-map.png").unwrap();
+        composer.remove_tray_file(map);
+        assert_eq!(compose::outgoing(&composer.form()).attachments.len(), 2);
+        assert!(composer.undo_body());
+        assert_eq!(compose::outgoing(&composer.form()).attachments.len(), 3);
+
+        let saved = compose::outgoing(&composer.saved_form());
+        let mut fetched = crate::jmap::build_email_object(&saved, &serde_json::json!({"email":"robin@example.org"}), "drafts", true, "robin@example.org").unwrap();
+        let parts = fetched["bodyStructure"]["subParts"].as_array().unwrap();
+        assert!(parts[1..].iter().all(|part| part["disposition"] == "attachment" && part["cid"].is_null()));
+        fetched["attachments"] = serde_json::json!(parts[1..]);
+        fetched["textBody"] = serde_json::json!([{"partId":"t","type":"text/plain"}]);
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        let _rich = compose::RichEditorScope::enabled();
+        let (opening, _) = compose::start_draft(&fetched);
+        let reopened = Composer::new("Draft", "", &opening);
+        let out = compose::outgoing(&reopened.form());
+        assert!(out.inline.is_empty());
+        assert_eq!(out.attachments.len(), 3);
+    }
+
+    fn round7_photo_source(intro: &str) -> serde_json::Value {
+        serde_json::json!({"subject":"Thursday briefing", "from":[{"email":"robin@example.org"}],
+            "to":[{"email":"pat@example.org"}], "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":format!("{intro}<img src=\"cid:map@test\" alt=\"Map\"><img src=\"cid:plan@test\" alt=\"Plan\"><p>End of brief.</p>")}},
+            "attachments":[{"cid":"map@test","blobId":"map","name":"client-map.png","type":"image/png"},
+                {"cid":"plan@test","blobId":"plan","name":"team-plan.png","type":"image/png"},
+                {"blobId":"agenda","name":"agenda.pdf","type":"application/pdf"}]})
+    }
+
+    #[test]
     fn round6_reopening_inline_draft_honors_pinned_plain_mode() {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(true));
@@ -4223,7 +4405,7 @@ mod tests {
     }
 
     #[test]
-    fn round6_plain_quote_edits_keep_unedited_image_nodes_and_undo_restores_them() {
+    fn round6_plain_quote_edits_and_undo_leave_both_files_in_the_tray() {
         let _prefs = crate::settings::CacheScope::new();
         let _legacy = compose::RichEditorScope::for_mode(false);
         crate::settings::set_pref("plainTextMode", serde_json::json!(true));
@@ -4249,7 +4431,7 @@ mod tests {
             let start = c.body.text().find("[Map]").unwrap();
             assert!(c.replace_body_range(start..start + "[Map]".len(), ""));
             c.sync_body();
-            assert_eq!(names(&c), ["timeline.png"], "{kind:?}: {:?}", crate::rte::doc());
+            assert_eq!(names(&c), ["map.png", "timeline.png"], "{kind:?}");
             assert!(c.undo_body());
             c.body_dirty = true;
             c.sync_body();
@@ -4295,8 +4477,9 @@ mod tests {
                     assert_eq!(sent.attachments.len() + sent.inline.len(), 1, "plain mode: {plain}, text: {:?}", sent.text);
                 } else {
                     assert_eq!(sent.text, "Public meeting moved to Friday.");
-                    assert!(compose::attachment_rows().is_empty());
-                    assert!(sent.attachments.is_empty() && sent.inline.is_empty());
+                    assert_eq!(compose::attachment_rows().len(), usize::from(plain));
+                    assert_eq!(sent.attachments.len(), usize::from(plain));
+                    assert!(sent.inline.is_empty());
                 }
             }
         }
@@ -4786,8 +4969,8 @@ mod tests {
         crate::settings::set_pref("plainTextMode", json!(true));
         let opening = compose::start(compose::ComposeKind::Forward, Some(&message), "self@example.test", &[]);
         let (carried_regular, carried_inline) = compose::take_carried();
-        assert_eq!(carried_regular.len(), 1);
-        assert_eq!(carried_inline.len(), 2);
+        assert_eq!(carried_regular.len(), 3);
+        assert!(carried_inline.is_empty());
         compose::put_carried(carried_regular, carried_inline);
         let mut c = Composer::new("Forward", "", &opening);
         assert!(c.replace_body_range(0..0, "Forward the files."));

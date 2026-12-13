@@ -1457,6 +1457,12 @@ impl Shell {
     /// Enter and Tab, Escape, Backspace over the chips; Enter and Escape in the find bar.
     fn composer_field_key(&mut self, cx: &mut Cx<'_, Msg>, focused: Option<CPart>, kp: &KeyPress) -> bool {
         let Some(name) = kp.name.clone() else { return false };
+        if kp.mods.ctrl && !kp.mods.alt && !kp.mods.shift && matches!(name, KeyName::Char('z' | 'Z'))
+            && matches!(focused, Some(CPart::Body | CPart::AttRemove(_)))
+            && self.composer.as_mut().is_some_and(Composer::undo_tray_removal) {
+            cx.request_redraw_all();
+            return true;
+        }
         if kp.mods.ctrl || kp.mods.alt { return false; }
         let src = self.comp.rcpt.clone();
         let Some(k) = self.composer.as_mut() else { return false };
@@ -1680,8 +1686,10 @@ impl Shell {
                 }
             }
             CPart::AttRemove(i) => {
-                compose::remove_attachment(i as usize);
-                if let Some(k) = self.composer.as_mut() { k.note.clear(); }
+                if let Some(k) = self.composer.as_mut() {
+                    k.remove_tray_file(i as usize);
+                    k.note.clear();
+                }
             }
             CPart::Chip(f, i) => if let Some(k) = self.composer.as_mut() { k.armed = Some((f, i as usize)); },
             CPart::ChipX(f, i) => if let Some(k) = self.composer.as_mut() { k.remove_chip(f, i as usize); },
@@ -3434,6 +3442,10 @@ impl Shell {
                 "ok".into()
             }
             "discard" => { self.composer_act(cx, CPart::Discard); "ok".into() }
+            "remove-file" if self.demo => match arg.parse::<u16>() {
+                Ok(row) => { self.composer_act(cx, CPart::AttRemove(row)); "ok".into() }
+                Err(_) => "usage: composer remove-file ROW".into(),
+            },
             "attach" => { self.composer_act(cx, CPart::Attach); "ok".into() }
             // a demo attachment by name and size in KB (the demo only: nothing is read or uploaded)
             "attachdemo" => {

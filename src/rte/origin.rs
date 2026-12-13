@@ -34,6 +34,12 @@ pub(crate) fn imported(range: Range<usize>) -> OriginSpan {
     OriginSpan { range, origin: TextOrigin::Imported }
 }
 
+pub(crate) fn detach_images(spans: &mut [OriginSpan]) {
+    for span in spans {
+        if matches!(span.origin, TextOrigin::Image(_)) { span.origin = TextOrigin::Imported; }
+    }
+}
+
 /// Update a projection after an edit. Inserted text is authored. Editing the label of an
 /// image removes that node, while an edit at either edge leaves the node intact.
 pub(crate) fn edit(spans: &mut Vec<OriginSpan>, (start, old_end, new_end): (usize, usize, usize)) {
@@ -155,7 +161,10 @@ pub(crate) fn unproject_quote(projected: &str, spans: &[OriginSpan], text: &str)
 pub(crate) fn projected(doc: &Doc) -> Vec<OriginSpan> {
     let mut spans = Vec::new();
     let mut at = 0;
+    let mut body_end = 0;
     for (i, part) in super::html::text_parts(doc) {
+        let visible = part.trim_end_matches('\n');
+        if !visible.is_empty() { body_end = at + visible.len(); }
         let block = &doc.blocks[i];
         match &block.kind {
             Kind::Quoted { html, text, .. } => append(&mut spans,
@@ -177,7 +186,7 @@ pub(crate) fn projected(doc: &Doc) -> Vec<OriginSpan> {
         }
         at += part.len() + 1;
     }
-    spans
+    slice(&spans, 0..body_end)
 }
 
 pub(crate) fn has_annotations(doc: &Doc) -> bool {
@@ -188,12 +197,33 @@ pub(crate) fn has_annotations(doc: &Doc) -> bool {
 /// Reapply an origin projection to a server draft whose text part matches the export.
 pub(crate) fn restore(doc: &mut Doc, text: &str, spans: &[OriginSpan]) {
     if super::html::to_text(doc) != text { return; }
+    apply_projection(doc, spans, None);
+}
+
+/// Keep the origins of matching text without replacing the rich editor's view of
+/// a quote with its distinct plain alternative.
+pub(crate) fn restore_saved(doc: &mut Doc, saved: &str, spans: &[OriginSpan]) {
+    let rendered = super::html::to_text(doc);
+    let (start, saved_end, rendered_end) = super::quote::edit_region(saved, &rendered);
+    if saved == rendered {
+        apply_projection(doc, spans, None);
+    } else {
+        let mut matching = slice(spans, 0..start);
+        append(&mut matching, slice(spans, saved_end..saved.len()), rendered_end);
+        apply_projection(doc, &matching, Some(start..rendered_end));
+    }
+}
+
+fn apply_projection(doc: &mut Doc, spans: &[OriginSpan], independent: Option<Range<usize>>) {
     let mut offset = 0;
     for (i, part) in super::html::text_parts(doc) {
         let block = &mut doc.blocks[i];
-        let spans = slice(spans, offset..offset + part.len());
+        let end = offset + part.len();
+        let spans = slice(spans, offset..end);
         if let Kind::Quoted { text, .. } = &block.kind {
-            block.quote_origins = Some(unproject_quote(&part, &spans, text));
+            if !independent.as_ref().is_some_and(|range| range.start < end && range.end > offset) {
+                block.quote_origins = Some(unproject_quote(&part, &spans, text));
+            }
         } else if !block.kind.is_atomic() {
             for run in &mut block.runs { run.marks.origin = TextOrigin::Authored; }
             let mut run_offset = 0;
@@ -208,7 +238,7 @@ pub(crate) fn restore(doc: &mut Doc, text: &str, spans: &[OriginSpan]) {
             }
             mark_block(block, &local);
         }
-        offset += part.len() + 1;
+        offset = end + 1;
     }
 }
 
