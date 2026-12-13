@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 /// How close to the end of the loaded rows the view may come before the next page is asked for.
 pub const MORE_AHEAD: usize = 15;
 const ROW_ACTION_ARM_MS: u64 = 300;
+const ROW_ACTION_PENDING_OPACITY: f32 = 0.25;
 const DENSE_MARK_OFFSET: f32 = 13.0;
 
 /// A group of rows under one heading (none: a list with no date groups).
@@ -619,6 +620,8 @@ pub struct Look {
     pub blocked_buttons: Vec<RowAction>,
     /// A frozen demo clock repaints only when automation asks for a frame.
     pub live_action_clock: bool,
+    /// The window's effective motion policy, including the system preference.
+    pub animate_actions: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,8 +630,8 @@ pub enum RowAction { More, Delete, Star, Read, Archive, Tag, Spam, CopyCode }
 impl RowAction {
     fn needs_dwell(self) -> bool {
         match self {
-            Self::Delete | Self::Archive | Self::Spam | Self::Star | Self::Read => true,
-            Self::More | Self::Tag | Self::CopyCode => false,
+            Self::Delete | Self::Archive | Self::Spam => true,
+            Self::Star | Self::Read | Self::More | Self::Tag | Self::CopyCode => false,
         }
     }
 
@@ -824,11 +827,17 @@ impl PaintedAction {
             .filter(|&elapsed| elapsed < Duration::from_millis(ROW_ACTION_ARM_MS))
     }
 
-    fn opacity(&self, now: Instant) -> f32 {
+    fn opacity(&self, now: Instant, animate: bool) -> f32 {
         let Some(elapsed) = self.pending_elapsed(now) else { return 1.0 };
+        if !animate { return ROW_ACTION_PENDING_OPACITY; }
         let progress = elapsed.as_secs_f32() / Duration::from_millis(ROW_ACTION_ARM_MS).as_secs_f32();
         // Leave a visible last step at the boundary after blending to 8-bit pixels.
-        0.25 + 0.73 * progress
+        ROW_ACTION_PENDING_OPACITY + 0.73 * progress
+    }
+
+    fn redraw_in(&self, now: Instant, animate: bool) -> Option<Duration> {
+        let remaining = Duration::from_millis(ROW_ACTION_ARM_MS) - self.pending_elapsed(now)?;
+        Some(if animate { remaining.min(Duration::from_millis(16)) } else { remaining })
     }
 }
 
@@ -936,7 +945,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                     let pointed = hot && look.button_hot == Some(action);
                     for part in &list.painted_actions[first..] {
                         let clip = p.clip(part.visible);
-                        let alpha = part.opacity(now);
+                        let alpha = part.opacity(now, look.animate_actions);
                         let ground = (alpha < 1.0).then(|| p.snapshot(rect));
                         if !blocked && (pointed || (controls.floating && action != RowAction::More)) {
                             p.rbox(rect, tk::RADIUS_SM, if pointed { pal.press } else { pal.popup });
@@ -946,9 +955,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                         if let Some(ground) = ground { p.fade(&ground, alpha); }
                         p.restore(clip);
 
-                        if let Some(elapsed) = part.pending_elapsed(now).filter(|_| look.live_action_clock) {
-                            let remaining = Duration::from_millis(ROW_ACTION_ARM_MS) - elapsed;
-                            super::kit::redraw_at(rect, now + remaining.min(Duration::from_millis(16)));
+                        if let Some(delay) = part.redraw_in(now, look.animate_actions).filter(|_| look.live_action_clock) {
+                            super::kit::redraw_at(rect, now + delay);
                         }
                     }
                     if action == RowAction::More && look.button_focus == Some(i) {
@@ -1226,7 +1234,7 @@ mod tests {
                         let mut previous_alpha = 0.0;
                         for ms in [0, 120, 299, 300, 500] {
                             let now = start + Duration::from_millis(ms);
-                            let alpha = list.painted_actions[0].opacity(now);
+                            let alpha = list.painted_actions[0].opacity(now, true);
                             let armed = list.action_accepts_press(0, action, point, point, now);
                             assert_eq!(alpha == 1.0, armed, "{action:?} at {ms} ms in {height}px, {corner:?}, More={more}");
                             assert_eq!(armed, ms >= 300);
@@ -1235,7 +1243,7 @@ mod tests {
                         }
                         let keyboard = std::mem::take(&mut list.painted_actions);
                         record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, None);
-                        assert_eq!(list.painted_actions[0].opacity(start), 1.0);
+                        assert_eq!(list.painted_actions[0].opacity(start, true), 1.0);
                         assert!(list.action_accepts_press(0, action, point, point, start));
                         list.painted_actions.clear();
                         record_painted_action(&mut list.painted_actions, &keyboard, &id, action, button, button, None);
@@ -1267,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn pr65_23_star_and_read_wait_for_the_same_dwell_but_menus_do_not() {
+    fn pr65_24_star_read_and_menus_are_fully_visible_immediately() {
         let mut list = list(&[("", 1)], 200.0);
         let id = list.rows[0].id.clone();
         let rect = Rect::new(300.0, 50.0, 26.0, 22.0);
@@ -1276,12 +1284,39 @@ mod tests {
         for action in [RowAction::Star, RowAction::Read, RowAction::More, RowAction::Tag] {
             list.painted_actions.clear();
             record_painted_action(&mut list.painted_actions, &[], &id, action, rect, rect, Some(start));
-            let menu = matches!(action, RowAction::More | RowAction::Tag);
-            for ms in [0, 40, 120, 299, 300, 500] {
+            for ms in [0, 120, 240] {
                 let now = start + Duration::from_millis(ms);
-                assert_eq!(list.action_accepts_press(0, action, point, point, now), menu || ms >= 300, "{action:?} at {ms} ms");
-                assert_eq!(list.painted_actions[0].opacity(now) == 1.0, menu || ms >= 300);
+                assert!(list.action_accepts_press(0, action, point, point, now), "{action:?} at {ms} ms");
+                assert_eq!(list.painted_actions[0].opacity(now, true), 1.0);
+                assert_eq!(list.painted_actions[0].redraw_in(now, true), None);
             }
+        }
+    }
+
+    #[test]
+    fn pr65_25_reduce_motion_holds_the_pending_opacity_and_wakes_at_arm_time() {
+        let start = Instant::now();
+        let action = PaintedAction {
+            id: "message".into(), action: RowAction::Delete,
+            bounds: Rect::default(), visible: Rect::default(), since: Some(start),
+        };
+        let pending = action.opacity(start, false);
+        assert!(pending > 0.0 && pending < 1.0);
+        let mut last_fade = 0.0;
+        for ms in [0, 120, 240, 299] {
+            let now = start + Duration::from_millis(ms);
+            let remaining = Duration::from_millis(300 - ms);
+            assert_eq!(action.opacity(now, false), pending, "Reduce motion at {ms} ms");
+            assert_eq!(action.redraw_in(now, false), Some(remaining));
+            let fade = action.opacity(now, true);
+            assert!(fade > last_fade && fade < 1.0);
+            assert_eq!(action.redraw_in(now, true), Some(remaining.min(Duration::from_millis(16))));
+            last_fade = fade;
+        }
+        for animate in [false, true] {
+            let armed = start + Duration::from_millis(300);
+            assert_eq!(action.opacity(armed, animate), 1.0);
+            assert_eq!(action.redraw_in(armed, animate), None);
         }
     }
 

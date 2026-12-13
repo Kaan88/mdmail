@@ -47,6 +47,9 @@ partial, 55 deferred and 59 wont-do.
    already occupies can show “Move to Inbox.” Releasing reports “Already in Inbox” and moves
    nothing. The drag caption and highlight should use the same move eligibility as release
    [PR65-12].
+8. **Sender overlap with Star (accepted Low).** A quick click aimed at the sender can star the
+   message when the hover-revealed Star button has already painted over the text. Star and the
+   read toggle respond immediately for pointer triage [PR65-23, PR65-24].
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].

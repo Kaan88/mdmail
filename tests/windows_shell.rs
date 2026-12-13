@@ -341,6 +341,43 @@ fn pr65_17_early_clicks_open_the_sender_and_300_ms_enables_delete() {
 }
 
 #[test]
+fn pr65_24_star_and_read_act_immediately_without_opening_the_message() {
+    let mut test = PointerDemo::start();
+    test.density(3);
+    test.actions(Some(1), false);
+    let (row_x, row_y, _) = test.row_coordinates(DELIA);
+    for ms in [0, 120, 240] {
+        for (action, was_unread, expected_unread) in [("Star", true, true), ("Read", true, false), ("Read", false, true)] {
+            test.send(&format!("act-row unstar {DELIA}"));
+            let initial_read = if was_unread { "unread!" } else { "read!" };
+            test.send(&format!("act-row {initial_read} {DELIA}"));
+            let before = test.controls();
+            assert_eq!(before["unread"], was_unread);
+            assert_eq!(before["flagged"], false);
+
+            let button = before["buttons"].as_array().unwrap().iter()
+                .find(|part| part["action"] == action).unwrap();
+            let (x, y) = (&button["x"], &button["y"]);
+            test.send("hover 680 100");
+            test.send("row-action-clock start");
+            test.repaint();
+            test.send(&format!("hover {} {}", row_x + 215.0, row_y + 48.0));
+            test.repaint();
+            test.send(&format!("hover {x} {y}"));
+            test.send(&format!("row-action-clock {ms}"));
+            test.send(&format!("click {x} {y}"));
+
+            let after = test.controls();
+            assert_eq!(after["flagged"], action == "Star", "{action} at {ms} ms");
+            assert_eq!(after["unread"], expected_unread, "{action} at {ms} ms");
+            let shell = test.state("shell");
+            assert!(shell["reader_id"].is_null(), "{action} at {ms} ms opened the message");
+            assert_eq!(shell["selected"], json!([]));
+        }
+    }
+}
+
+#[test]
 fn pr65_16_delete_painted_for_keyboard_focus_accepts_the_first_click() {
     let mut test = PointerDemo::start();
     test.density(0);
