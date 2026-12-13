@@ -590,6 +590,20 @@ impl Shell {
         self.folder_write_status(move |c| run(c).map(|()| done), demo_status);
     }
 
+    pub(super) fn delete_tag_definition(&mut self, cx: &mut Cx<'_, Msg>, id: &str) -> bool {
+        let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
+        let mut defs = crate::tags::defs_for(&login);
+        if let Err(e) = crate::tags::remove(&mut defs, id) {
+            self.status = e.as_error();
+            return false;
+        }
+        crate::tags::save_for(&login, &defs);
+        self.status = "Tag deleted".into();
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        self.folders_changed(cx);
+        true
+    }
+
     /// Like [`Self::folder_write`], for a move that can be put back: the toast offers Undo with each
     /// folder's old place (`undo`: the `Mailbox/set` patches that restore it).
     pub(super) fn folder_write_undoable(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static, done: String, undo: Vec<(String, Value)>) {
@@ -681,11 +695,11 @@ impl Shell {
     /// it is (its parent's other children stay), and "Top level" unless it is there.
     fn open_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, login: &str, id: &str) {
         let list = mail::mailboxes();
-        let gone: HashSet<String> = crate::folders::subtree(&list, id).into_iter().collect();
         let parent = list.iter().find(|m| m["id"] == id).and_then(|m| m["parentId"].as_str()).unwrap_or("").to_string();
         let mut rows: Vec<(String, String, i32, &'static str)> = Vec::new();
-        if !parent.is_empty() { rows.push((TOP.to_string(), "Top level".to_string(), 0, icons::FOLDER)); }
-        rows.extend(mail::folder_rows().iter().filter(|f| !gone.contains(&f.id) && !mail::is_virtual_folder(&f.id))
+        if crate::folders::can_move_folder(&list, id, "") { rows.push((TOP.to_string(), "Top level".to_string(), 0, icons::FOLDER)); }
+        rows.extend(mail::folder_rows().iter().filter(|f| !mail::is_virtual_folder(&f.id)
+            && (f.id == parent || crate::folders::can_move_folder(&list, id, &f.id)))
             .map(|f| (f.id.clone(), f.name.clone(), f.depth, folder_icon(&f.icon))));
         let destination = |to| Pick::Folder(login.into(), FCmd::MoveTo(id.into(), to));
         let picker = super::reading::folder_picker(rows.into_iter().map(|(to, name, depth, icon)| {
@@ -710,7 +724,12 @@ impl Shell {
         if let Some(p) = &parent { self.tree.outline.reveal(&Key::Folder(p.clone())); self.tree.outline.expand(&Key::Folder(p.clone())); }
         let where_ = if target.is_empty() { "the top level".to_string() } else { self.tree.label(&Key::Folder(target.to_string())) };
         let id2 = id.to_string();
-        self.folder_write_undoable(move |c| c.move_mailbox(&id2, parent.as_deref()), format!("{name} moved to {where_}"), undo);
+        self.folder_write_undoable(move |c| {
+            if !crate::folders::can_move_folder(&c.mailboxes()?, &id2, parent.as_deref().unwrap_or("")) {
+                return Err("The folder cannot go there.".into());
+            }
+            c.move_mailbox(&id2, parent.as_deref())
+        }, format!("{name} moved to {where_}"), undo);
     }
 
     // ---------------- the confirm dialog ----------------
@@ -1151,20 +1170,7 @@ impl Shell {
             }
             Ask::Retention { .. } => {}
             Ask::RuleTrash { folder, name, steps, state, .. } => self.apply_rule_on_folder(cx, folder, name, steps, state),
-            Ask::TagDelete(id) => {
-                // the tags are this login's, and the list only: no message is touched
-                let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
-                let mut defs = crate::tags::defs_for(&login);
-                match crate::tags::remove(&mut defs, &id) {
-                    Ok(()) => {
-                        crate::tags::save_for(&login, &defs);
-                        self.status = "Tag deleted".into();
-                        if let Some(p) = self.settings_page.as_mut() { p.load(); }
-                        self.folders_changed(cx);
-                    }
-                    Err(e) => self.status = e.as_error(),
-                }
-            }
+            Ask::TagDelete(id) => { self.delete_tag_definition(cx, &id); }
             Ask::SavedSearchDelete { login, id, .. } => {
                 let done = if self.demo { Ok(true) } else { crate::saved_searches::remove(&login, &id) };
                 self.sx.stale();

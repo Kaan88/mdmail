@@ -683,6 +683,14 @@ impl Shell {
     /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
     /// again. The demo has no server: it says so.
     fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>) {
+        self.settings_server_job_for(job, script, filter_drop, None);
+    }
+
+    pub(super) fn settings_folder_job(&mut self, job: crate::security::Job, folder: Arc<()>) {
+        self.settings_server_job_for(job, None, None, Some(folder));
+    }
+
+    fn settings_server_job_for(&mut self, job: crate::security::Job, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>, folder: Option<Arc<()>>) {
         let Session::Live { client, .. } = &self.session else {
             self.status = "Not in the demo: this is saved on the server.".as_warning();
             if let (Some(p), Some((_, save))) = (self.settings_page.as_mut(), script) { p.finish_script_save(&save, None); }
@@ -729,6 +737,12 @@ impl Shell {
                         p.finish_script_save(&save, ok.then_some(text.as_str()));
                     }
                     if let Some(drop) = filter_drop { p.filter_drop_finished(&drop); }
+                    if let Some(token) = folder {
+                        if p.folders_view.saving.as_ref().is_some_and(|save| Arc::ptr_eq(save, &token)) {
+                            p.folders_view.saving = None;
+                            if ok { p.close_folders_editor(); }
+                        }
+                    }
                     if p.tab_id() == tab { p.load(); }
                 }
                 cx.request_redraw_all();
@@ -1086,6 +1100,7 @@ impl Shell {
     }
 
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if self.folders_page_button(cx, key) { return; }
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
             return;
@@ -1793,7 +1808,7 @@ impl Shell {
                 if ours(x, y) {
                     let in_lines = page.lines_area(self.m.text, scale).is_some_and(|a| a.rect.contains(x, y));
                     let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) }
-                        else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) { Some(Cursor::Hand) }
+                        else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) || page.folder_hit(x, y).is_some() { Some(Cursor::Hand) }
                         else { page.filter_cursor(x, y).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }

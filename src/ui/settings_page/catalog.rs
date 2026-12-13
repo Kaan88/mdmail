@@ -62,8 +62,8 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Script", "Sieve active script edit the mail filter script"),
         ],
         settings::page::FOLDERS => &[
-            ("Email tags", "new tag tag name rename tag colour color delete tag"),
-            ("Your folders", "new folder create rename delete folder folder subscription counter folder message count folder icon"),
+            ("Email tags", "new tag tag name rename tag colour color delete tag custom hex swatches palette find unrecognised tags unrecognized scan messages add tag"),
+            ("Your folders", "new folder create rename delete folder folder subscription counter folder message count folder icon move folder parent new subfolder place inside"),
             ("Standard folder roles", "inbox drafts sent trash archive spam junk"),
         ],
         settings::page::COMPOSING => &[("Email templates", "templates new template edit template delete template save template placeholders favourite Bulwark")],
@@ -381,14 +381,15 @@ impl<'a> Scopes<'a> {
         let key = row.key.as_str();
         if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details" | "account-card")
             || key == super::account::SEARCH_FOLDERS
-            || matches!(key, "settings.account" | super::ai::TAB) || key.starts_with(super::ai::SELECT) {
+            || matches!(key, "settings.account" | "folders.parent" | "folders.tag.hex" | super::ai::TAB)
+            || key.starts_with(super::ai::SELECT) {
             return None;
         }
         let (pref, account) = match key {
             crate::trustbook::TEXT_KEY => return Some(Account),
             "all-mail:all:" => (crate::shared_mail::ALL_VIEW, false),
             key if key.starts_with("all-mail:") => (crate::shared_mail::ALL_FOLDERS, true),
-            key if key.starts_with("tag.") => ("emailKeywords", true),
+            key if key.starts_with("tag.") || key.starts_with("folders.tag.edit:") => ("emailKeywords", true),
             key if key.starts_with("other-address.") => ("myOtherAddresses", true),
             key if key.starts_with("folder.icon:") => ("folderIcons", true),
             key if key.starts_with("folder.counter:") => ("folderCountModes", true),
