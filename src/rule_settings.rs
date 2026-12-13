@@ -305,7 +305,7 @@ fn folder_action(e: &Editor, key: &str) -> Option<usize> {
 }
 
 pub(crate) fn folder_choices(k: &Cache, key: &str) -> Option<(Arc<()>, Vec<(String, String)>)> {
-    let e = k.rule_editor.as_ref().filter(|_| !k.rules_locked)?;
+    let e = k.rule_editor.as_ref().filter(|_| k.rule_lock_reason().is_none())?;
     let i = folder_action(e, key)?;
     let mut choices = e.folders.clone();
     if !e.actions[i].mailbox.is_empty() { choices.push((String::new(), "Clear folder".into())); }
@@ -313,7 +313,8 @@ pub(crate) fn folder_choices(k: &Cache, key: &str) -> Option<(Arc<()>, Vec<(Stri
 }
 
 pub(crate) fn choose_folder(k: &mut Cache, key: &str, token: &Arc<()>, folder: &str) -> bool {
-    let Some(e) = k.rule_editor.as_mut().filter(|e| !k.rules_locked && Arc::ptr_eq(&e.token, token)) else { return false };
+    if k.rule_lock_reason().is_some() { return false; }
+    let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, token)) else { return false };
     let Some(i) = folder_action(e, key) else { return false };
     if !folder.is_empty() && !e.folders.iter().any(|(id, _)| id == folder) { return false; }
     e.actions[i].mailbox = folder.to_owned();
@@ -394,9 +395,10 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
             let warning = fx::blocker(&k.rules[..i], r).map(|b| {
                 format!("“{}” (no. {}) catches this mail first and stops.", fx::rule_name(&k.rules[b]), b + 1)
             }).unwrap_or_default();
-            let mut card = row("rule", id, fx::rule_name(r), &fx::summary(r), &warning, r["enabled"] != false);
+            let summary = fx::card_summary(r);
+            let mut card = row("rule", id, fx::rule_name(r), &summary.description(), &warning, r["enabled"] != false);
             card.index = i as i32;
-            card.filter_summary = (!k.rules_compact).then(|| Box::new(fx::card_summary(r)));
+            card.filter_summary = (!k.rules_compact).then(|| Box::new(summary));
             out.push(card);
         }
         return;
@@ -606,7 +608,7 @@ pub fn edit(e: &mut Editor, key: &str, value: &Value) {
 }
 
 pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option<Job> {
-    if k.rules_locked || !(k.filters_loaded || k.demo) { return None; }
+    if k.rule_lock_reason().is_some() || !(k.filters_loaded || k.demo) { return None; }
     if let Some((verb, argument)) = key.split_once(':') {
         if matches!(verb, "up" | "down" | "drop" | "above") {
             if k.rule_editor.is_some() { return None; }

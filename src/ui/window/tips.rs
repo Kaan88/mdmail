@@ -348,8 +348,25 @@ impl Shell {
     }
 
     /// Draws the tip that shows, over the content (before the dialogs, menus and popups).
-    pub(super) fn draw_tip(&self, p: &mut Painter, w: f32, h: f32) -> Option<Rect> {
+    pub(super) fn draw_tip(&mut self, p: &mut Painter, w: f32, h: f32) -> Option<Rect> {
+        // Card geometry can change between pointer events, including before a waiting tip fires.
+        if let Some(over) = self.tips.model.shown().or_else(|| self.tips.model.waiting())
+            .filter(|over| over.key.starts_with(tip::FILTER_TIP))
+        {
+            if self.view == RailItem::Settings
+                && self.settings_page.as_ref().and_then(|page| page.filter_tip(self.pointer.0, self.pointer.1)).as_ref() != Some(over)
+            {
+                self.tip_hide();
+                self.timers.cancel(Timer::Tip);
+                return None;
+            }
+        }
         let tip = self.tips.model.shown()?;
+        if tip.key.starts_with(tip::FILTER_SUMMARY_TIP) {
+            let bubble = mdshared_ui::overlay::Bubble::tip_wrapped(p, &tip.text, tip.anchor, w, h, 420.0);
+            bubble.draw(p, &self.col.pal);
+            return Some(bubble.rect());
+        }
         let tip = tip::tip(p, &tip.key, &tip.text, tip.anchor, w, h);
         tip.draw(p, &self.col.pal);
         Some(tip.rect())
@@ -358,3 +375,67 @@ impl Shell {
 
 /// The composer's parts, as the tips name them.
 pub(super) use crate::ui::composer::Part as CPartTip;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdshared_ui::{gfx::Gfx, overlay::Bubble};
+
+    #[test]
+    fn review_filter_summary_tip_wraps_the_plain_text() {
+        let mut shell = Shell::new(true);
+        let mut bitmap = mdshared_text::Bitmap::new(640, 480);
+        let mut gfx = Gfx::new();
+        let p = &mut Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let text = format!("If Subject contains “{}”", "urgent  billing details ".repeat(14));
+        let anchor = Rect::new(170.0, 160.0, 220.0, 20.0);
+        let now = Instant::now();
+        shell.tips.model = Tooltip::new().with_delay(std::time::Duration::ZERO);
+        shell.tips.model.hover(now, over("filter-summary-1-If".into(), text.clone(), anchor));
+        shell.tips.model.tick(now);
+        let expected = Bubble::tip_wrapped(p, &text, anchor, 640.0, 480.0, 420.0).rect();
+        assert!(expected.h > 40.0);
+        assert_eq!(shell.draw_tip(p, 640.0, 480.0), Some(expected));
+    }
+
+    #[test]
+    fn review_motion_hides_stored_filter_hover_tip() {
+        let mut shell = Shell::new(true);
+        let shared = crate::server_settings::Shared::default();
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.demo = true;
+            cache.rules = crate::rule_settings::demo_rules();
+        }
+        let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
+        page.srv = Some(shared);
+        page.server_ready = true;
+        assert!(page.open_id(crate::settings::page::FILTERS));
+        let mut bitmap = mdshared_text::Bitmap::new(1000, 960);
+        let mut gfx = Gfx::new();
+        let p = &mut Painter::new(&mut bitmap, &mut gfx, 1.0);
+        page.draw_page(p, &shell.col.pal, Rect::new(0.0, 0.0, 1000.0, 960.0), &shell.m, false, &mut mdshared_ui::anim::Animator::new());
+        let body = page.body_rect();
+        let (x, y, over_grip) = (body.y as i32..body.bottom() as i32).find_map(|y| {
+            let x = body.x + 18.0;
+            let tip = page.filter_tip(x, y as f32)?;
+            tip.text.starts_with("Drag to reorder").then_some((x, y as f32, tip))
+        }).expect("fixture's first card grip");
+        page.press(x, y, Mods::default(), 1);
+        assert!(page.filter_reordering());
+        shell.settings_page = Some(page);
+        shell.view = RailItem::Settings;
+        shell.pointer = (x, y);
+        let now = Instant::now();
+        shell.tips.model = Tooltip::new().with_delay(std::time::Duration::ZERO);
+        shell.tips.model.hover(now, Some(over_grip.clone()));
+        shell.tips.model.tick(now);
+        assert!(shell.draw_tip(p, 1000.0, 960.0).is_none());
+        assert!(shell.tips.model.shown().is_none());
+        shell.tips.model = Tooltip::new();
+        shell.tips.model.hover(now, Some(over_grip));
+        assert!(shell.tips.model.waiting().is_some());
+        assert!(shell.draw_tip(p, 1000.0, 960.0).is_none());
+        assert!(shell.tips.model.waiting().is_none());
+    }
+}

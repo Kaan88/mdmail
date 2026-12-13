@@ -1,6 +1,6 @@
 use super::{Act, Page};
 use crate::filters_x::SummarySpan;
-use crate::ui::{icons, press::Press, states::mix, tokens};
+use crate::ui::{icons, press::Press, states::mix, tips::{FILTER_SUMMARY_TIP, FILTER_TIP}, tokens};
 use mdshared_ui::{
     anim::{fluent, Animator, Id, Motion},
     controls::button,
@@ -25,6 +25,8 @@ enum Action {
 }
 
 impl Action {
+    fn reorders(self) -> bool { matches!(self, Self::Grip | Self::Up | Self::Down | Self::Above) }
+
     fn title(self) -> &'static str {
         match self {
             Self::New => "New filter",
@@ -53,6 +55,7 @@ struct Hit {
 #[derive(Clone, Copy)]
 struct Card {
     row: usize,
+    slot: usize,
     number: usize,
     track: Id,
     head: Rect,
@@ -60,13 +63,12 @@ struct Card {
     warning_bottom: f32,
     rect: Rect,
     surface: Rect,
-    offset: (f32, f32),
+    offset: f32,
 }
 
 impl Card {
     fn painted(self, mut rect: Rect) -> Rect {
-        rect.x += self.offset.0;
-        rect.y += self.offset.1;
+        rect.y += self.offset;
         rect
     }
 }
@@ -74,11 +76,11 @@ impl Card {
 struct Drag {
     row: usize,
     start_y: f32,
-    grab: (f32, f32),
+    grab_y: f32,
 }
 
 impl Drag {
-    fn top_left(&self, x: f32, y: f32) -> (f32, f32) { (x - self.grab.0, y - self.grab.1) }
+    fn top(&self, y: f32) -> f32 { y - self.grab_y }
 }
 
 #[derive(Clone, Copy)]
@@ -88,10 +90,11 @@ struct Gap {
 }
 
 impl Gap {
-    fn shift(self, number: usize, from: usize, stride: f32) -> f32 {
-        if (self.number..from).contains(&number) { stride }
-        else if (from + 1..self.number).contains(&number) { -stride }
-        else { 0.0 }
+    fn moved_slot(self, slot: usize, from: usize) -> usize {
+        if slot == from { self.number - usize::from(self.number > from) }
+        else if (self.number..from).contains(&slot) { slot + 1 }
+        else if (from + 1..self.number).contains(&slot) { slot - 1 }
+        else { slot }
     }
 
     fn slot_top(self, from: usize, stride: f32) -> f32 {
@@ -101,15 +104,13 @@ impl Gap {
 
 struct DropPreview {
     key: String,
-    token: Arc<()>,
     gap: usize,
     from: usize,
-    pending: bool,
 }
 
 struct Landing {
     track: Id,
-    release: Option<(f32, f32)>,
+    release: Option<f32>,
     drop: Option<DropPreview>,
 }
 
@@ -128,8 +129,9 @@ pub(super) struct FilterList {
     pointer: Option<(f32, f32)>,
     drag: Option<Drag>,
     landing: Option<Landing>,
+    pending_drop: Option<Arc<()>>,
     lifted: Option<Id>,
-    seed: Vec<(Id, (f32, f32))>,
+    seed: Vec<(Id, f32)>,
     delete: Option<DeleteQuestion>,
     summary_tips: Vec<(usize, &'static str, Rect, String)>,
 }
@@ -164,10 +166,10 @@ impl FilterList {
         }
         let source = self.cards.iter().find(|c| c.row == drag.row)?;
         let gap = self.cards.iter().find(|c| y < c.rect.cy()).map_or_else(
-            || Gap { number: last.number + 1, top: last.surface.bottom() + self.card_spacing() },
-            |c| Gap { number: c.number, top: c.surface.y },
+            || Gap { number: last.slot + 1, top: last.surface.bottom() + self.card_spacing() },
+            |c| Gap { number: c.slot, top: c.surface.y },
         );
-        (gap.number != source.number && gap.number != source.number + 1).then_some(gap)
+        (gap.number != source.slot && gap.number != source.slot + 1).then_some(gap)
     }
 
     fn card_spacing(&self) -> f32 {
@@ -192,7 +194,7 @@ impl FilterList {
         if !keep_landing { self.landing = None; }
         if self.landing.is_none() { self.seed.clear(); }
         // A structural change supersedes any preview of the old order.
-        if let Some(drop) = self.landing.as_mut().and_then(|l| l.drop.as_mut()) { drop.pending = false; }
+        if let Some(landing) = &mut self.landing { landing.drop = None; }
         self.cards.clear();
         self.hits.clear();
         self.summary_tips.clear();
@@ -207,21 +209,21 @@ impl FilterList {
         let drag = self.drag.as_ref().and_then(|drag| {
             let (x, y) = self.pointer?;
             let source = *self.cards.iter().find(|c| c.row == drag.row)?;
-            Some((source, drag.top_left(x, y), self.gap(drag, x, y)))
+            Some((source, drag.top(y), self.gap(drag, x, y)))
         });
         let spacing = self.card_spacing();
         let landing = self.landing.as_mut().and_then(|landing| {
             let source = *self.cards.iter().find(|c| c.track == landing.track)?;
-            let drop = landing.drop.as_ref().filter(|drop| drop.pending && source.number == drop.from);
+            let drop = landing.drop.as_ref().filter(|drop| self.pending_drop.is_some() && source.slot == drop.from);
             // Recompute the preview from the current slots if the form has scrolled.
             let gap = drop.map(|drop| Gap {
                 number: drop.gap,
-                top: self.cards.iter().find(|c| c.number == drop.gap)
+                top: self.cards.iter().find(|c| c.slot == drop.gap)
                     .map_or_else(|| self.cards.last().unwrap().surface.bottom() + spacing, |c| c.surface.y),
             });
             Some((source, landing.release.take(), gap))
         });
-        let Some((source, top_left, gap)) = drag.map(|(source, pos, gap)| (source, Some(pos), gap)).or(landing) else {
+        let Some((source, top, gap)) = drag.map(|(source, pos, gap)| (source, Some(pos), gap)).or(landing) else {
             self.landing = None;
             self.seed.clear();
             return (None, None);
@@ -234,29 +236,32 @@ impl FilterList {
         for card in &mut self.cards {
             let base = card.surface.y - first.surface.y;
             let is_source = card.track == source.track;
-            let start = top_left.filter(|_| is_source).map(|(x, y)| (x - first.surface.x, y - first.surface.y));
+            let start = top.filter(|_| is_source).map(|y| y - first.surface.y);
             if let Some(pos) = start { anim.set(card.track, pos); }
             let position = if let Some(pos) = start.filter(|_| drag.is_some()) {
                 pos
             } else {
                 let target = gap.map_or(base, |g| {
-                    if is_source { g.slot_top(source.number, stride) - first.surface.y }
-                    else { base + g.shift(card.number, source.number, stride) }
+                    if is_source { g.slot_top(source.slot, stride) - first.surface.y }
+                    else { base + (g.moved_slot(card.slot, source.slot) as f32 - card.slot as f32) * stride }
                 });
-                let pos = anim.value_from(card.track, (0.0, base), (0.0, target), REORDER);
+                let pos = anim.value_from(card.track, base, target, REORDER);
                 let running = !anim.settled(card.track);
                 moving |= running;
                 lifted |= is_source && running;
                 pos
             };
-            card.offset = (position.0, position.1 - base);
+            card.offset = position - base;
+            if drag.is_none() {
+                if let Some(gap) = gap { card.number = gap.moved_slot(card.slot, source.slot); }
+            }
         }
         if drag.is_none() && !moving && gap.is_none() {
             self.landing = None;
             for card in &self.cards { anim.forget(card.track); }
         }
         let ghost = gap.filter(|_| drag.is_some()).map(|gap| {
-            Rect::new(source.rect.x, gap.slot_top(source.number, stride) + 3.0, source.rect.w, source.rect.h)
+            Rect::new(source.rect.x, gap.slot_top(source.slot, stride) + 3.0, source.rect.w, source.rect.h)
         });
         (lifted.then_some(source.track), ghost)
     }
@@ -291,16 +296,20 @@ impl Page {
     }
 
     pub(in crate::ui) fn filter_drop_started(&mut self, key: &str) -> Option<Arc<()>> {
-        let drop = self.filters.landing.as_mut()?.drop.as_mut().filter(|drop| drop.key == key)?;
-        drop.pending = true;
-        Some(drop.token.clone())
+        self.filters.landing.as_ref()?.drop.as_ref().filter(|drop| drop.key == key)?;
+        let token = Arc::new(());
+        self.filters.pending_drop = Some(token.clone());
+        Some(token)
     }
 
     pub(in crate::ui) fn filter_drop_finished(&mut self, token: &Arc<()>) {
-        if let Some(drop) = self.filters.landing.as_mut().and_then(|l| l.drop.as_mut()) {
-            if Arc::ptr_eq(&drop.token, token) { drop.pending = false; }
+        if self.filters.pending_drop.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, token)) {
+            self.filters.pending_drop = None;
+            if let Some(landing) = &mut self.filters.landing { landing.drop = None; }
         }
     }
+
+    pub(in crate::ui) fn filter_drop_pending(&self) -> bool { self.filters.pending_drop.is_some() }
 
     pub(super) fn filter_press(&mut self, x: f32, y: f32) -> Option<Act> {
         if !self.filter_card_list() || self.dropdown_open() { return None; }
@@ -312,16 +321,16 @@ impl Page {
             }
             return None;
         };
+        if self.filter_drop_pending() && hit.action.reorders() { return Some(Act::Redraw); }
         self.kb = false;
         self.form.focus_row(hit.row as u32);
         self.filters.pointer = Some((x, y));
         if hit.action == Action::Grip {
             let card = self.filters.cards.iter().find(|c| c.row == hit.row)?;
-            let painted = card.painted(card.surface);
-            self.filters.drag = Some(Drag { row: hit.row, start_y: y, grab: (x - painted.x, y - painted.y) });
+            self.filters.drag = Some(Drag { row: hit.row, start_y: y, grab_y: y - card.painted(card.surface).y });
             self.filters.landing = None;
             let origin = self.filters.cards.first()?.surface.y;
-            self.filters.seed = self.filters.cards.iter().map(|c| (c.track, (c.offset.0, c.painted(c.surface).y - origin))).collect();
+            self.filters.seed = self.filters.cards.iter().map(|c| (c.track, c.painted(c.surface).y - origin)).collect();
         } else {
             self.filters.press.arm(Some(hit));
         }
@@ -329,18 +338,19 @@ impl Page {
     }
 
     pub(super) fn filter_release(&mut self, x: f32, y: f32) -> Option<Act> {
+        if !self.filter_card_list() {
+            return self.filters.cancel().then_some(Act::Redraw);
+        }
         if let Some(drag) = self.filters.drag.take() {
             self.filters.pointer = Some((x, y));
             let Some(card) = self.filters.cards.iter().find(|c| c.row == drag.row) else { return Some(Act::Redraw) };
             let drop = self.filters.gap(&drag, x, y).map(|gap| DropPreview {
                 key: format!("server.rule.drop:{}:{}", gap.number, self.rows[drag.row].key),
-                token: Arc::new(()),
                 gap: gap.number,
-                from: card.number,
-                pending: false,
+                from: card.slot,
             });
             let action = drop.as_ref().map_or(Act::Redraw, |drop| Act::Button(drop.key.clone()));
-            self.filters.landing = Some(Landing { track: card.track, release: Some(drag.top_left(x, y)), drop });
+            self.filters.landing = Some(Landing { track: card.track, release: Some(drag.top(y)), drop });
             return Some(action);
         }
         self.filters.press.armed()?;
@@ -349,6 +359,7 @@ impl Page {
     }
 
     fn filter_activate(&mut self, hit: Hit) -> Act {
+        if self.filter_drop_pending() && hit.action.reorders() { return Act::Redraw; }
         let Some(row) = self.rows.get(hit.row) else { return Act::None };
         match hit.action {
             Action::Grip | Action::Card => Act::Redraw,
@@ -440,16 +451,16 @@ impl Page {
     }
 
     pub(in crate::ui) fn filter_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
-        if !self.filter_card_list() || self.filters.drag.is_some() { return None; }
+        if !self.filter_card_list() || self.filter_reordering() { return None; }
         if let Some(hit) = self.filters.at(x, y) {
             let anchor = self.filters.hits.iter().find(|(h, _)| *h == hit)?.1;
-            return Some(Over { key: format!("filter-{}-{}", hit.row, hit.action as u8), text: hit.action.title().into(), anchor });
+            return Some(Over { key: format!("{FILTER_TIP}{}-{}", hit.row, hit.action as u8), text: hit.action.title().into(), anchor });
         }
         if !self.filters.body.contains(x, y) { return None; }
         let card = self.filters.card_at(x, y)?;
         let (row, label, anchor, text) = self.filters.summary_tips.iter()
             .find(|(row, _, rect, _)| *row == card.row && rect.contains(x, y))?;
-        Some(Over { key: format!("filter-summary-{row}-{label}"), text: text.clone(), anchor: *anchor })
+        Some(Over { key: format!("{FILTER_SUMMARY_TIP}{row}-{label}"), text: text.clone(), anchor: *anchor })
     }
 
     pub(super) fn draw_filters(&mut self, p: &mut Painter, pal: &Palette, text: f32, small: f32, anim: &mut Animator) {
@@ -515,7 +526,7 @@ impl Page {
             let number = rule.index as usize;
             let surface = Rect::new(head.x, head.y, head.w, tail.bottom() - head.y);
             let track = Id::new(("filter-card", rule.key.as_str()));
-            self.filters.cards.push(Card { row: i, number, track, head, tail, warning_bottom, rect, surface, offset: (0.0, 0.0) });
+            self.filters.cards.push(Card { row: i, slot: number, number, track, head, tail, warning_bottom, rect, surface, offset: 0.0 });
         }
 
         let reordering = self.filter_reordering();
@@ -555,6 +566,7 @@ impl Page {
         let hovered = self.filters.pointer.is_some_and(|(x, y)| body.contains(x, y) && rect.contains(x, y));
         let focused = self.kb && !self.find_focus && self.form.focus_id() == Some(i as u32);
         let dragging = self.filters.drag.is_some();
+        let pending = self.filter_drop_pending();
         let line = if focused || lifted { pal.accent } else if hovered { pal.popup_line } else { pal.line };
         let ink = if rule.on { pal.text } else { pal.muted };
         if !reordering { p.fill(card.surface, pal.page); }
@@ -566,7 +578,7 @@ impl Page {
         p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
         let switch = Rect::new(grip.right() + 3.0, cy - 10.0, 36.0, 20.0);
         toggle::draw_toggle(p, pal, switch, &Toggle::new(rule.on), toggle::Look::default());
-        self.filters.hits.push((Hit { action: Action::Grip, row: i }, grip));
+        if !pending { self.filters.hits.push((Hit { action: Action::Grip, row: i }, grip)); }
         self.filters.hits.push((Hit { action: Action::Toggle, row: i }, switch));
         let nx = switch.right() + 10.0;
         let name_x = nx + 25.0;
@@ -576,6 +588,7 @@ impl Page {
                 (Action::Down, icons::DOWN, number + 1 < count), (Action::Up, icons::UP, number > 0)];
             for (action, icon, enabled) in actions {
                 let r = Rect::new(right - 25.0, cy - 12.0, 25.0, 24.0);
+                let enabled = enabled && !(pending && action.reorders());
                 let hot = self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
                 if hot && enabled { p.rbox(r, tokens::RADIUS, pal.hover); }
                 p.icon(icon, 14.0, r.cx(), r.cy(), if enabled { pal.text } else { mix(pal.muted, pal.page, 0.55) });
@@ -595,9 +608,11 @@ impl Page {
                 }
             }
         }
-        if !rule.text.is_empty() {
+        // The shadow analysis describes the committed order. Keep its space in the preview
+        // and restore the warning when the server's order is known.
+        if !rule.text.is_empty() && !pending {
             let top = if rule.filter_summary.is_some() { head.bottom() + 42.0 } else { head.bottom() + 2.0 };
-            let note = Rect::new(rect.x + 10.0, top, (rect.w - 20.0).max(0.0), (card.warning_bottom + card.offset.1 - top - 8.0).clamp(18.0, 24.0));
+            let note = Rect::new(rect.x + 10.0, top, (rect.w - 20.0).max(0.0), (card.warning_bottom + card.offset - top - 8.0).clamp(18.0, 24.0));
             p.frame(note, tokens::RADIUS, pal.warn_bg, mix(pal.warn, pal.warn_bg, 0.52));
             p.icon(icons::WARN, 14.0, note.x + 12.0, note.cy(), pal.warn);
             let text = Action::Above.title();
@@ -909,15 +924,15 @@ mod tests {
         page.press(grip.cx(), grip.cy(), Mods::default(), 1);
         assert!(!tick(&mut page, &mut anim, now, 1));
         assert_eq!(page.filters.lifted, Some(source.track));
-        assert_eq!(card(&page, "family").offset, (0.0, 0.0));
+        assert_eq!(card(&page, "family").offset, 0.0);
 
         let (x, y) = (grip.cx() + 12.0, target.rect.y + 8.0);
         page.pointer_move(x, y);
         assert!(tick(&mut page, &mut anim, now, 10));
-        assert_eq!(card(&page, "family").offset, (12.0, y - grip.cy()));
-        assert_eq!(card(&page, "reviews").offset.1, 0.0);
+        assert_eq!(card(&page, "family").offset, y - grip.cy());
+        assert_eq!(card(&page, "reviews").offset, 0.0);
         assert!(tick(&mut page, &mut anim, now, 60));
-        let slide = card(&page, "reviews").offset.1;
+        let slide = card(&page, "reviews").offset;
         assert!(slide > 0.0 && slide < source.surface.h);
         assert_eq!(page.filters.gap(page.filters.drag.as_ref().unwrap(), x, y).unwrap().number, 0);
 
@@ -926,13 +941,14 @@ mod tests {
         run(&mut page, &shared, action);
         assert!(tick(&mut page, &mut anim, now, 61));
         assert_eq!(card(&page, "family").number, 0);
-        assert_eq!(card(&page, "family").offset.0, 12.0);
+        let start = card(&page, "family").offset.abs();
+        assert!(start > 0.0);
         assert!(tick(&mut page, &mut anim, now, 111));
-        assert!((0.0..12.0).contains(&card(&page, "family").offset.0));
+        assert!((0.0..start).contains(&card(&page, "family").offset.abs()));
         for ms in [161, 211, 261] { tick(&mut page, &mut anim, now, ms); }
         assert!(!tick(&mut page, &mut anim, now, 311));
         assert!(!page.filter_reordering());
-        assert!(page.filters.cards.iter().all(|c| c.offset == (0.0, 0.0)));
+        assert!(page.filters.cards.iter().all(|c| c.offset == 0.0));
     }
 
     #[test]
@@ -948,13 +964,13 @@ mod tests {
         page.press(grip.cx(), grip.cy(), Mods::default(), 1);
         page.pointer_move(grip.cx(), target.rect.y + 8.0);
         assert!(!tick(&mut page, &mut anim, now, 0));
-        assert_eq!(card(&page, "reviews").offset.1, source.surface.y - target.surface.y);
-        assert_eq!(card(&page, "family").offset.1, target.rect.y + 8.0 - grip.cy());
+        assert_eq!(card(&page, "reviews").offset, source.surface.y - target.surface.y);
+        assert_eq!(card(&page, "family").offset, target.rect.y + 8.0 - grip.cy());
         let action = page.release(grip.cx(), target.rect.y + 8.0);
         run(&mut page, &shared, action);
         assert!(!tick(&mut page, &mut anim, now, 16));
         assert!(!page.filter_reordering());
-        assert_eq!(card(&page, "family").offset, (0.0, 0.0));
+        assert_eq!(card(&page, "family").offset, 0.0);
         assert_eq!(card(&page, "family").number, 0);
     }
 
@@ -975,21 +991,22 @@ mod tests {
         let Act::Button(key) = page.release(grip.cx(), y) else { panic!("expected drop"); };
         let token = page.filter_drop_started(&key).unwrap();
         for ms in [1, 51, 101, 151, 201] { tick(&mut page, &mut anim, now, ms); }
-        assert_eq!(card(&page, "family").offset.1, target.surface.y - source.surface.y);
-        assert_eq!(card(&page, "family").number, 1, "only the preview moved");
+        assert_eq!(card(&page, "family").offset, target.surface.y - source.surface.y);
+        assert_eq!(card(&page, "family").number, 0);
+        assert_eq!(card(&page, "family").slot, 1, "only the preview moved");
         page.filter_drop_finished(&token);
         assert!(tick(&mut page, &mut anim, now, 202));
         assert!(tick(&mut page, &mut anim, now, 252));
         let moving = card(&page, "family");
-        assert!((-source.surface.h..0.0).contains(&moving.offset.1));
+        assert!((-source.surface.h..0.0).contains(&moving.offset));
         let painted_grip = hit_rect(&page, "family", Action::Grip);
         page.press(painted_grip.cx(), painted_grip.cy(), Mods::default(), 1);
         tick(&mut page, &mut anim, now, 253);
-        assert!((card(&page, "family").offset.1 - moving.offset.1).abs() < 0.01);
+        assert!((card(&page, "family").offset - moving.offset).abs() < 0.01);
         assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(!matches!(page.release(grip.cx(), y), Act::Button(_)));
         for ms in [254, 304, 354, 404, 454] { tick(&mut page, &mut anim, now, ms); }
-        assert_eq!(card(&page, "family").offset, (0.0, 0.0));
+        assert_eq!(card(&page, "family").offset, 0.0);
         page.press(grip.cx(), grip.cy(), Mods::default(), 1);
         page.pointer_move(grip.cx(), y);
         assert!(page.filter_pointer_left());
@@ -1015,5 +1032,94 @@ mod tests {
         page.load();
         draw(&mut page);
         assert!(page.filters.summary_tips.is_empty());
+    }
+
+    #[test]
+    fn review_pending_drop_suspends_relative_reordering() {
+        let mut page = page_with_cache(&demo());
+        let grip = hit_rect(&page, "disk", Action::Grip);
+        let target = card(&page, "server").rect.y + 8.0;
+        page.press(grip.cx(), grip.cy(), Mods::default(), 1);
+        let Act::Button(key) = page.release(grip.cx(), target) else { panic!("expected drop") };
+        let token = page.filter_drop_started(&key).unwrap();
+        page.pointer_move(grip.cx(), target);
+        draw(&mut page);
+        let mods = Mods { alt: true, ..Default::default() };
+        for key in [KeyName::Up, KeyName::Down] {
+            assert!(!matches!(page.key(&key, mods, None), Act::Button(_)));
+        }
+        assert!(page.filters.hits.iter().all(|(h, _)| !matches!(h.action, Action::Up | Action::Down | Action::Above | Action::Grip)));
+        assert_eq!(card(&page, "disk").number, 2, "the painted number follows the preview");
+        assert_eq!(page.rows[card(&page, "disk").row].index, 3, "the saved order is still authoritative");
+        page.filter_drop_finished(&token);
+        draw(&mut page);
+        assert!(page.filters.hits.iter().any(|(h, _)| h.action == Action::Above));
+        assert!(matches!(page.key(&KeyName::Up, mods, None), Act::Button(_)));
+    }
+
+    #[test]
+    fn review_duplicate_ids_disable_structured_editing_but_leave_script_available() {
+        let shared = demo();
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.filters_loaded = true;
+            cache.rules[1]["id"] = json!("reviews");
+            cache.script_text = crate::sieve::generate(&cache.rules, "");
+            let parsed = crate::sieve::parse(&cache.script_text);
+            assert!(parsed.locked);
+            assert_eq!(parsed.metadata["rules"][1]["id"], "reviews");
+        }
+        assert!(server_settings::delete_prompt("server.rule.delete:reviews", &shared).is_none());
+        assert!(server_settings::confirmed_rule_delete("server.rule.delete:reviews", &shared, String::new()).is_none());
+        for key in ["server.rule.up:reviews", "server.rule.drop:5:reviews", "server.rule.edit:reviews"] {
+            assert!(server_settings::button(key, &shared).is_none());
+        }
+        assert!(server_settings::edit("server.rule.toggle:reviews", &json!(false), &shared).is_none());
+        {
+            let cache = shared.lock().unwrap();
+            assert!(cache.rule_editor.is_none());
+            assert_eq!(cache.rules[0]["enabled"], true);
+            assert_eq!(cache.rules[1]["id"], "reviews");
+        }
+        let mut page = page_with_cache(&shared);
+        assert!(page.filters.cards.is_empty());
+        assert!(page.rows.iter().any(|r| r.desc.contains("share the same ID")));
+        assert_eq!(page.key(&KeyName::Char('e'), Mods { ctrl: true, shift: true, ..Default::default() }, None), Act::Redraw);
+        assert!(page.lines.is_some());
+    }
+
+    #[test]
+    fn review_opening_script_cancels_the_held_drag_before_release() {
+        let shared = demo();
+        shared.lock().unwrap().filters_loaded = true;
+        let mut page = page_with_cache(&shared);
+        let grip = hit_rect(&page, "disk", Action::Grip);
+        let y = card(&page, "reviews").rect.y + 7.0;
+        page.press(grip.cx(), grip.cy(), Mods::default(), 1);
+        page.pointer_move(grip.cx(), y);
+        assert_eq!(page.key(&KeyName::Char('e'), Mods { ctrl: true, shift: true, ..Default::default() }, None), Act::Redraw);
+        assert!(page.lines.is_some());
+        assert!(!matches!(page.release(grip.cx(), y), Act::Button(_)));
+        assert!(page.filters.drag.is_none());
+    }
+
+    #[test]
+    fn review_search_matches_short_words_in_expanded_summary() {
+        let mut page = page_with_cache(&demo());
+        page.search("disk");
+        assert!(page.rows.iter().any(|r| r.kind == "rule" && r.key == "server"));
+    }
+
+    #[test]
+    fn review_lifted_card_stays_in_the_column() {
+        let mut page = page_with_cache(&demo());
+        let grip = hit_rect(&page, "disk", Action::Grip);
+        let original = card(&page, "disk");
+        page.press(grip.cx(), grip.cy(), Mods::default(), 1);
+        page.pointer_move(grip.cx() + 90.0, grip.cy() - 60.0);
+        draw(&mut page);
+        let lifted = card(&page, "disk");
+        assert_eq!(lifted.painted(lifted.rect).x, original.rect.x);
+        assert_eq!(lifted.painted(lifted.rect).y, original.rect.y - 60.0);
     }
 }

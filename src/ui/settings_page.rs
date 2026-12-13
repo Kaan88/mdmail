@@ -1951,6 +1951,7 @@ impl Page {
                 }
                 match r.kind.as_str() {
                     "textarea" | "details" | "filter-code" => {
+                        if r.key == filters::CODE { self.filters.invalidate(false); }
                         let mut area = crate::ui::caret::style(TextArea::with_text(&r.text)).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
                         if r.kind == "details" {
                             area = area.read_only(true);

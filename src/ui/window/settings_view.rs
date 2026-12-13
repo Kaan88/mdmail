@@ -1179,6 +1179,7 @@ impl Shell {
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let client = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                 let Some(page) = self.settings_page.as_mut() else { return };
+                if page.filter_drop_pending() && matches!(k.split(':').next(), Some("server.rule.up" | "server.rule.down" | "server.rule.above" | "server.rule.drop")) { return; }
                 if page.waits_for_key(k) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);

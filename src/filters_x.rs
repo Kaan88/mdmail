@@ -77,10 +77,19 @@ pub fn conds_of(rule: &Value) -> Vec<Cond> {
 }
 
 pub fn acts_of(rule: &Value) -> Vec<Act> {
-    rule["actions"].as_array().map(|a| a.iter().map(|x| Act {
+    rule["actions"].as_array().into_iter().flatten().map(action_of).collect()
+}
+
+fn action_of(x: &Value) -> Act {
+    Act {
         kind: x["type"].as_str().unwrap_or("move").into(), value: x["value"].as_str().unwrap_or("").into(),
         mailbox: x["mailboxId"].as_str().unwrap_or("").into(), keep_copy: x["keepCopy"] == true,
-    }).collect()).unwrap_or_default()
+    }
+}
+
+fn actions_in_script_order(rule: &Value) -> impl Iterator<Item = Act> + '_ {
+    let actions = rule["actions"].as_array().map_or(&[][..], Vec::as_slice);
+    crate::sieve::ordered_actions(actions).map(action_of)
 }
 
 fn valid_email(e: &str) -> bool {
@@ -217,6 +226,14 @@ pub struct CardSummary {
     pub actions: Vec<SummarySpan>,
 }
 
+impl CardSummary {
+    pub fn description(&self) -> String {
+        let conditions = self.conditions.iter().map(SummarySpan::text).collect::<String>();
+        let actions = self.actions.iter().map(SummarySpan::text).collect::<String>();
+        format!("{conditions} → {actions}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SummarySpan {
     Plain(String),
@@ -265,13 +282,24 @@ pub fn card_summary(rule: &Value) -> CardSummary {
         }
     }
     let mut actions = Vec::new();
-    for a in acts_of(rule).iter().filter(|a| a.kind != "stop") {
-        if !actions.is_empty() { actions.push(Plain(", ".into())); }
-        actions.push(Accent(action_label(a).into()));
+    let mut stopped = false;
+    for a in actions_in_script_order(rule) {
+        if a.kind == "stop" && !stopped {
+            if !actions.is_empty() { actions.push(Plain(" · ".into())); }
+            actions.push(Stop);
+            stopped = true;
+            continue;
+        }
+        if matches!(actions.last(), Some(Stop)) {
+            actions.push(Plain(" · Will not run: ".into()));
+        } else if !actions.is_empty() {
+            actions.push(Plain(", ".into()));
+        }
+        actions.push(Accent(action_label(&a).into()));
         if !a.value.is_empty() { actions.push(Accent(format!(" “{}”", a.value))); }
         if a.kind == "forward" && a.keep_copy && !a.value.is_empty() { actions.push(Plain(" (keep a copy)".into())); }
     }
-    if stops(rule) {
+    if !stopped && rule["stopProcessing"] == true {
         if !actions.is_empty() { actions.push(Plain(" · ".into())); }
         actions.push(Stop);
     }
@@ -998,6 +1026,19 @@ mod tests {
         let p = build_rule(&Value::Null, None, "", false, &c, &a, &f, false, false, "2026-05-01", "").unwrap();
         assert!(p["activeFrom"].is_string());
         assert!(p.get("activeUntil").is_none());
+    }
+
+    #[test]
+    fn review_summary_follows_sieve_order_and_marks_actions_after_stop() {
+        let rule = json!({"id":"r", "name":"Test", "conditions":[{"field":"all"}], "stopProcessing":true,
+            "actions":[{"type":"stop"}, {"type":"move","value":"Archive"}, {"type":"mark_read"}, {"type":"keep"}]});
+        let script = crate::sieve::generate(&[rule.clone()], "");
+        assert!(script.find("addflag").unwrap() < script.find("stop;").unwrap());
+        assert!(script.find("stop;").unwrap() < script.find("fileinto \"Archive\";").unwrap());
+        let summary = card_summary(&rule);
+        assert_eq!(summary.actions.iter().map(SummarySpan::text).collect::<String>(),
+            "Mark as read · Stops later filters · Will not run: Move to folder “Archive”, Keep in inbox");
+        assert!(summary.description().ends_with("Will not run: Move to folder “Archive”, Keep in inbox"));
     }
 
     #[test]
