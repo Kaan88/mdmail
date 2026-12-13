@@ -153,11 +153,22 @@ enum AskHit { Yes, No, SaveEditor(crate::ui::confirm::SaveChoice) }
 fn bulk_dialog_keeps_full_scope_and_filters_in_wrapped_body() {
     let shell = Shell::new(true);
     let query = crate::gsearch::parse("account:robin@example.com is:untagged");
-    let scope = crate::mail_scope::read_scope_text("All inboxes · robin@example.com", &query);
-    let a = Ask::MarkRead { scope, count: 17 };
+    let login = crate::oauth::LoginId::from_entry(&json!({"loginId":"robin","user":"robin@example.com"}));
+    let (source, writes) = crate::unified::scope_tests::fixture("robin-mail", "robin", vec![json!({"id":"inbox","role":"inbox"})], vec![
+        json!({"id":"plain","mailboxIds":{"inbox":true},"keywords":{}}),
+        json!({"id":"tagged","mailboxIds":{"inbox":true},"keywords":{"$label:other":true}}),
+    ]);
+    let request = crate::mail_scope::Request::search(query, "All inboxes".into(), &[login]);
+    let resolved = crate::unified::resolved_sources(crate::mail_scope::ResolvedScope { request, ..Default::default() }, vec![source], crate::unified::View::Inboxes);
+    let plan = resolved.prepare(&Default::default()).unwrap();
+    let scope = crate::mail_scope::read_scope_text(&resolved.request.title, &resolved.request.query);
+    let a = Ask::MarkRead { scope, count: plan.count() };
     let (title, body, _) = shell.ask_words(&a);
-    assert_eq!(title, "Mark 17 messages as read?");
+    assert_eq!(title, "Mark 1 message as read?");
     assert!(body.contains("All inboxes") && body.contains("robin@example.com") && body.contains("No tags"));
+    assert_eq!(*writes.lock().unwrap(), []);
+    assert_eq!(plan.write().0, 1);
+    assert_eq!(*writes.lock().unwrap(), [("robin-mail".into(), "plain".into())]);
 }
 
 /// What a rename field names.

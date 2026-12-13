@@ -906,6 +906,8 @@ pub(crate) mod scope_tests {
             let changes = Arc::new(Mutex::new(Changes { broken_get, ..Default::default() }));
             let (src, writes) = review_source(changes.clone(), Arc::default());
             let request = Request { query: crate::gsearch::parse("in:spam"), ..Default::default() };
+            let local = crate::mail::fetch_view(&src.client, json!({"inMailbox":"spam"}), 50, &[], None, collapse, request.clone(), None);
+            assert!(local.is_err());
             let scope = resolved_sources(ResolvedScope { request, ..Default::default() }, vec![src], View::Inboxes);
             let (_, scope) = page_resolved(scope, &HashMap::new(), &HashMap::new(), 50, collapse);
             changes.lock().unwrap().broken_get = 0;
