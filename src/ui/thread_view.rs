@@ -74,6 +74,12 @@ pub struct Conv {
     pub main: usize,
 }
 
+#[derive(Debug)]
+pub(super) struct CardView {
+    cards: Vec<(String, bool, bool)>,
+    focus: Option<String>,
+}
+
 impl Conv {
     /// The conversation of `cards` (any order), opened on message `main_id`.
     pub fn new(mut cards: Vec<Card>, main_id: &str) -> Conv {
@@ -108,6 +114,24 @@ impl Conv {
 
     /// The expanded cards, oldest first.
     pub fn opened(&self) -> Vec<usize> { (0..self.len()).filter(|&i| self.is_open(i)).collect() }
+
+    pub(super) fn save_view(&self) -> CardView {
+        CardView {
+            cards: self.cards.iter().enumerate().map(|(i, card)|
+                (card.id.clone(), self.is_open(i), self.is_folded(i))).collect(),
+            focus: self.cards.get(self.focus).map(|card| card.id.clone()),
+        }
+    }
+
+    pub(super) fn restore_view(&mut self, view: CardView) {
+        for (id, open, folded) in view.cards {
+            if let Some(i) = self.index_of(&id) {
+                self.open[i] = open && (!self.cards[i].draft || i == self.main);
+                self.folded[i] = folded && !self.open[i];
+            }
+        }
+        if let Some(i) = view.focus.as_deref().and_then(|id| self.index_of(id)) { self.focus = i; }
+    }
 
     /// The lines of the conversation, top to bottom.
     pub fn entries(&self) -> Vec<Entry> {

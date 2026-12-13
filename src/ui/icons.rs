@@ -65,6 +65,8 @@ pub const BRIEFCASE: &str = "M2 5h12v8H2zM6 5V3h4v2M2 8.5h12M7 8.5v1h2v-1";
 pub const MESSAGE: &str = "M2.5 3h11v8.5H7L4 14v-2.5H2.5zM5 6h6M5 8.5h4";
 /// invented
 pub const INBOX: &str = "M2 9.5l1.8-6a.6 .6 0 0 1 .6-.5h7.2a.6 .6 0 0 1 .6 .5L14 9.5V13a.5 .5 0 0 1-.5 .5h-11A.5 .5 0 0 1 2 13zM2 9.5h3.5l1 1.8h3l1-1.8H14";
+/// The back edge of a combined sidebar view's stacked glyph.
+pub const COMBINED_VIEW_MARK: &str = "M2 10V4a1 1 0 0 1 1-1h7";
 /// invented
 pub const STAR: &str = "M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z";
 /// invented

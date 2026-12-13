@@ -23,9 +23,13 @@ use mdshared_ui::sections::{Entry, Sections};
 use mdshared_ui::select::Selection;
 use mdshared_ui::theme::Palette;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// How close to the end of the loaded rows the view may come before the next page is asked for.
 pub const MORE_AHEAD: usize = 15;
+const ROW_ACTION_ARM_MS: u64 = 300;
+const ROW_ACTION_PENDING_OPACITY: f32 = 0.25;
+const DENSE_MARK_OFFSET: f32 = 13.0;
 
 /// A group of rows under one heading (none: a list with no date groups).
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +60,8 @@ pub struct MessageList {
     tick_at: std::cell::Cell<Option<usize>>,
     /// A ticked row pressed on its tick: it leaves the selection on release (`release_tick`).
     untick: Option<usize>,
+    /// The row buttons actually drawn, including keyboard-revealed buttons.
+    painted_actions: Vec<PaintedAction>,
     row_h: f32,
     row_scale: f32,
     head_h: f32,
@@ -108,6 +114,7 @@ impl MessageList {
             sel: Selection::new(),
             tick_at: std::cell::Cell::new(None),
             untick: None,
+            painted_actions: Vec::new(),
             row_h,
             row_scale: 1.0,
             head_h,
@@ -201,9 +208,12 @@ impl MessageList {
         Some(Rect::new(r.x + 6.0 + 14.0, r.y + pad + 2.0, side, side))
     }
 
-    /// The avatar of row `r` in `area` holds `(x, y)` (with 4 px around it): where a click checks.
-    pub fn on_avatar(&self, area: Rect, r: usize, x: f32, y: f32) -> bool {
-        self.row_rect(area, r).and_then(|b| self.avatar_rect(b)).is_some_and(|a| a.inset(-4.0).contains(x, y))
+    /// The avatar or, in check mode, the dense check area.
+    pub fn on_tick(&self, area: Rect, r: usize, x: f32, y: f32) -> bool {
+        let Some(rect) = self.row_rect(area, r) else { return false };
+        if let Some(avatar) = self.avatar_rect(rect) { return avatar.inset(-4.0).contains(x, y); }
+        self.checks()
+            && Rect::new(rect.x + DENSE_MARK_OFFSET - 7.0, rect.cy() - 7.0, 14.0, 14.0).contains(x, y)
     }
 
     /// Lays out the gaps under the rows they sit above: each gap is extra height on its row's
@@ -264,6 +274,7 @@ impl MessageList {
     /// The list's rows are another list's now (a folder, a search): at the top, nothing
     /// selected.
     pub fn replace(&mut self, rows: Vec<Mail>) {
+        self.painted_actions.clear();
         self.replaced = true;
         self.sel.reset();
         self.checking = false;
@@ -425,8 +436,7 @@ impl MessageList {
             Entry::Heading(g) => Some(Hit::Heading(g)),
             Entry::Row { .. } => {
                 let r = self.row_of_entry(e)?;
-                // on the avatar (Bulwark's check): the click that follows checks the row (see `click`)
-                if self.avatar_rect(self.row_box(area, e)).is_some_and(|a| a.inset(-4.0).contains(x, y)) { self.tick_at.set(Some(r)); }
+                if self.on_tick(area, r, x, y) { self.tick_at.set(Some(r)); }
                 Some(Hit::Row(r))
             }
         }
@@ -503,7 +513,7 @@ impl MessageList {
     /// leaves the selection. True when the selection changed.
     pub fn release_tick(&mut self, area: Rect, x: f32, y: f32) -> bool {
         let Some(r) = self.untick.take() else { return false };
-        let on = self.on_avatar(area, r, x, y);
+        let on = self.on_tick(area, r, x, y);
         if on && self.sel.contains(r) { self.sel.toggle(r); }
         if self.sel.is_empty() { self.checking = false; }
         on
@@ -512,8 +522,21 @@ impl MessageList {
     /// Whether the press now on row `r` is on its tick (the click acts on the tick, not the row).
     pub fn tick_armed(&self, r: usize) -> bool { self.tick_at.get() == Some(r) }
 
-    /// A press that is not a left click (the context menu): the tick under it means nothing.
-    pub fn forget_tick(&self) { self.tick_at.set(None); }
+    /// A cancelled or non-left press cannot change the checks.
+    pub fn forget_tick(&mut self) {
+        self.tick_at.set(None);
+        self.untick = None;
+    }
+
+    pub fn action_accepts_press(&self, index: usize, action: RowAction, point: (f32, f32), pointer: (f32, f32), now: Instant) -> bool {
+        let Some(row) = self.rows.get(index) else { return false };
+        let visible = || self.painted_actions.iter().filter(|part| part.id == row.id && part.action == action);
+        let Some(part) = visible().find(|part| part.visible.contains(point.0, point.1)) else { return false };
+        visible().any(|p| p.bounds == part.bounds && p.visible.contains(pointer.0, pointer.1))
+            && part.pending_elapsed(now).is_none()
+    }
+
+    pub fn clear_action_paint(&mut self) { self.painted_actions.clear(); }
 
     pub fn select_all(&mut self) { self.sel.select_all(self.rows.len()); }
 
@@ -595,12 +618,23 @@ pub struct Look {
     pub button_hot: Option<RowAction>,
     pub button_focus: Option<usize>,
     pub blocked_buttons: Vec<RowAction>,
+    /// A frozen demo clock repaints only when automation asks for a frame.
+    pub live_action_clock: bool,
+    /// The window's effective motion policy, including the system preference.
+    pub animate_actions: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowAction { More, Delete, Star, Read, Archive, Tag, Spam, CopyCode }
 
 impl RowAction {
+    fn needs_dwell(self) -> bool {
+        match self {
+            Self::Delete | Self::Archive | Self::Spam => true,
+            Self::Star | Self::Read | Self::More | Self::Tag | Self::CopyCode => false,
+        }
+    }
+
     fn from_pref(key: &str) -> Option<Self> {
         Some(match key {
             "delete" => Self::Delete, "star" => Self::Star, "markRead" => Self::Read,
@@ -632,6 +666,23 @@ pub struct RowControls {
     actions: Vec<RowAction>,
 }
 
+const ACTION_W: f32 = 26.0;
+const ACTION_PITCH: f32 = ACTION_W + 2.0;
+const LEFT_ACTION_GAP: f32 = 8.0;
+
+#[test]
+fn compact_hover_leaves_room_for_the_subject_and_offers_more() {
+    let controls = RowControls { more: false, floating: false, corner: "top-right".into(),
+        actions: vec![RowAction::Delete, RowAction::Star, RowAction::Read, RowAction::Archive] };
+    let row = Rect::new(0.0, 0.0, 382.0, 26.0);
+    let metrics = Metrics::default();
+    let parts = controls.parts(row, &metrics, true);
+    assert_eq!(parts.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [RowAction::More, RowAction::Star, RowAction::Delete]);
+    let geo = super::skeleton::row_geo(row, &metrics);
+    let end = parts.last().unwrap().1.x - 4.0;
+    assert!(end - geo.text_x - compact_sender_width(geo.b.w) - 12.0 >= 120.0);
+}
+
 impl RowControls {
     pub fn load() -> Self {
         use crate::settings;
@@ -646,12 +697,58 @@ impl RowControls {
 
     pub fn shows_more(&self) -> bool { self.more }
 
+    fn floats_left(&self) -> bool { self.floating && self.corner.ends_with("left") }
+
+    fn compact_subject_x(&self, geo: &super::skeleton::RowGeo) -> f32 {
+        geo.text_x + (compact_sender_width(geo.b.w) + 12.0).min((geo.right - geo.text_x - 80.0).max(0.0))
+    }
+
+    fn compact_action_counts(&self, geo: &super::skeleton::RowGeo, m: &Metrics) -> (usize, bool) {
+        let sender = self.compact_subject_x(geo) - geo.text_x;
+        let scale = m.text_scale.max(1.0);
+        let available = if self.floats_left() {
+            // Keep enough of the fixed sender column visible beside the revealed buttons.
+            let room = sender - 12.0 - 52.0 * scale - LEFT_ACTION_GAP;
+            (((room + 2.0) / ACTION_PITCH).floor() as usize).max(usize::from(!self.more))
+        } else {
+            let gap = if self.more { 6.0 } else { 4.0 };
+            let room = geo.right - geo.text_x - sender - 120.0 * scale - gap;
+            let slots = (((room + 2.0) / ACTION_PITCH).floor() as usize).max(1);
+            slots - usize::from(self.more)
+        };
+        let overflow = !self.more && self.actions.len() > available;
+        (self.actions.len().min(available - usize::from(overflow)), overflow)
+    }
+
+    fn compact_text_left(&self, geo: &super::skeleton::RowGeo, m: &Metrics, show_actions: bool) -> f32 {
+        if !geo.dense || !self.floats_left() || !show_actions { return geo.text_x; }
+        let (actions, overflow) = self.compact_action_counts(geo, m);
+        let slots = actions + usize::from(overflow);
+        let lane = if slots == 0 { 0.0 } else { slots as f32 * ACTION_PITCH - 2.0 + LEFT_ACTION_GAP };
+        geo.text_x + lane
+    }
+
     fn parts(&self, r: Rect, m: &Metrics, hot: bool) -> Vec<(RowAction, Rect)> {
         let geo = super::skeleton::row_geo(r, m);
         let b = geo.b;
         let h = (b.h - 4.0).clamp(14.0, 26.0);
-        let w = 26.0;
+        let w = ACTION_W;
         let top = if geo.dense { b.cy() } else { geo.lines[0] };
+        if geo.dense && hot {
+            let (count, overflow) = self.compact_action_counts(&geo, m);
+            let actions = self.actions.iter().copied().take(count).chain(overflow.then_some(RowAction::More));
+            let y = if !self.floating { top - h / 2.0 }
+                else if self.corner.starts_with("bottom") { b.bottom() - h - 2.0 }
+                else { b.y + 2.0 };
+            let mut parts: Vec<_> = if self.floats_left() {
+                actions.enumerate().map(|(i, action)| (action, Rect::new(geo.text_x + i as f32 * ACTION_PITCH, y, w, h))).collect()
+            } else {
+                let right = geo.right - if self.more { w + 4.0 } else { 0.0 };
+                actions.rev().enumerate().map(|(i, action)| (action, Rect::new(right - w - i as f32 * ACTION_PITCH, y, w, h))).collect()
+            };
+            if self.more { parts.push((RowAction::More, Rect::new(geo.right - w, top - h / 2.0, w, h))); }
+            return parts;
+        }
         let mut right = geo.right;
         let mut parts = Vec::new();
         if self.more {
@@ -660,9 +757,10 @@ impl RowControls {
             right -= 4.0;
         }
         if hot {
-            let count = self.actions.len().min(((b.w - 90.0).max(0.0) / (w + 2.0)) as usize);
+            let room = if self.floats_left() { right - geo.text_x } else { b.w - 90.0 };
+            let count = self.actions.len().min((room / ACTION_PITCH) as usize);
             let total = count as f32 * (w + 2.0);
-            let left = if self.floating && self.corner.ends_with("left") { b.x + 11.0 } else { right - total };
+            let left = if self.floats_left() { geo.text_x } else { right - total };
             let y = if self.floating && self.corner.starts_with("bottom") { b.bottom() - h - 3.0 } else { top - h / 2.0 };
             parts.extend(self.actions.iter().take(count).enumerate().map(|(i, a)| (*a, Rect::new(left + i as f32 * (w + 2.0), y, w, h))));
         }
@@ -690,6 +788,11 @@ impl RowControls {
         if action == RowAction::CopyCode { return self.code_rect(r, m, row); }
         self.parts(r, m, true).into_iter().find(|(a, _)| *a == action).map(|(_, rect)| rect)
     }
+
+    pub fn action_menu_anchor(&self, r: Rect, m: &Metrics, row: &Mail, action: RowAction, width: f32) -> (f32, f32) {
+        let button = self.rect_of(r, m, row, action).unwrap_or(r);
+        ((button.right() - width).max(r.x), button.bottom())
+    }
 }
 
 impl Look {
@@ -701,6 +804,69 @@ impl Look {
 
 fn col(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
+fn compact_sender_width(row_width: f32) -> f32 { (row_width * 0.32).min(244.0) }
+
+fn compact_columns(controls: &RowControls, geo: &super::skeleton::RowGeo, m: &Metrics, show_actions: bool) -> (f32, f32) {
+    (controls.compact_text_left(geo, m, show_actions), controls.compact_subject_x(geo))
+}
+
+#[derive(Clone)]
+struct PaintedAction {
+    id: String,
+    action: RowAction,
+    bounds: Rect,
+    visible: Rect,
+    /// First hover paint at these pixels. Keyboard-revealed controls start ready.
+    since: Option<Instant>,
+}
+
+impl PaintedAction {
+    fn pending_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.since.filter(|_| self.action.needs_dwell())
+            .map(|since| now.saturating_duration_since(since))
+            .filter(|&elapsed| elapsed < Duration::from_millis(ROW_ACTION_ARM_MS))
+    }
+
+    fn opacity(&self, now: Instant, animate: bool) -> f32 {
+        let Some(elapsed) = self.pending_elapsed(now) else { return 1.0 };
+        if !animate { return ROW_ACTION_PENDING_OPACITY; }
+        let progress = elapsed.as_secs_f32() / Duration::from_millis(ROW_ACTION_ARM_MS).as_secs_f32();
+        // Leave a visible last step at the boundary after blending to 8-bit pixels.
+        ROW_ACTION_PENDING_OPACITY + 0.73 * progress
+    }
+
+    fn redraw_in(&self, now: Instant, animate: bool) -> Option<Duration> {
+        let remaining = Duration::from_millis(ROW_ACTION_ARM_MS) - self.pending_elapsed(now)?;
+        Some(if animate { remaining.min(Duration::from_millis(16)) } else { remaining })
+    }
+}
+
+fn outside(r: Rect, damage: Rect) -> impl Iterator<Item = Rect> {
+    let pieces = match mdshared_ui::a11y::clip(r, damage) {
+        None => [r, Rect::default(), Rect::default(), Rect::default()],
+        Some(cut) => [
+            Rect::new(r.x, r.y, r.w, cut.y - r.y),
+            Rect::new(r.x, cut.bottom(), r.w, r.bottom() - cut.bottom()),
+            Rect::new(r.x, cut.y, cut.x - r.x, cut.h),
+            Rect::new(cut.right(), cut.y, r.right() - cut.right(), cut.h),
+        ],
+    };
+    pieces.into_iter().filter(|piece| piece.w > 0.0 && piece.h > 0.0)
+}
+
+/// Keep the first paint time at pixels that still show the same button. A newly exposed
+/// portion starts its own dwell, even if a different part of the button was visible before.
+fn record_painted_action(parts: &mut Vec<PaintedAction>, previous: &[PaintedAction], id: &str, action: RowAction, bounds: Rect, visible: Rect, since: Option<Instant>) {
+    let mut fresh = vec![visible];
+    for old in previous.iter().filter(|old| old.id == id && old.action == action && old.bounds == bounds) {
+        if let Some(overlap) = mdshared_ui::a11y::clip(visible, old.visible) {
+            parts.push(PaintedAction { visible: overlap, ..old.clone() });
+            fresh = fresh.into_iter().flat_map(|rect| outside(rect, overlap)).collect();
+        }
+    }
+    parts.extend(fresh.into_iter().map(|visible| PaintedAction { id: id.to_owned(), action, bounds, visible, since }));
+}
+
 /// A rounded avatar tile with the sender's letters, as the mockups draw it.
 pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: &str) {
     p.rbox(r, (r.w * 0.23).round(), cols.tile(name));
@@ -709,7 +875,7 @@ pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: 
 }
 
 /// Draws the rows the view shows in `area`, the sticky heading over them and the scrollbar.
-pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut MessageList, look: &Look, sender_look: &super::senders::Look, pointer_in: bool) {
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut MessageList, look: &Look, sender_look: &super::senders::Look, pointer_in: bool, now: Instant) {
     let pal = cols.pal;
     list.set_view(area.h);
     let clip = p.clip(area);
@@ -718,6 +884,18 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     let checks = list.checks();
     let ctx = list.ctx_row();
     let controls = RowControls::load();
+    let list_row = Rect::new(area.x, area.y, area.w, 26.0 * m.text_scale.max(1.0));
+    let compact_geo = super::skeleton::row_geo(list_row, m);
+    let compact_text = [compact_columns(&controls, &compact_geo, m, false), compact_columns(&controls, &compact_geo, m, true)];
+    let (x0, y0, x1, y1) = clip;
+    let damage = Rect::new(x0 as f32 / p.scale, y0 as f32 / p.scale, (x1 - x0) as f32 / p.scale, (y1 - y0) as f32 / p.scale);
+    let previous = std::mem::take(&mut list.painted_actions);
+    list.painted_actions.extend(previous.iter().flat_map(|part| outside(part.visible, damage)
+        .map(|visible| PaintedAction { visible, ..part.clone() })));
+    let sticky = list.sticky(area);
+    let top = sticky.as_ref().map_or(area.y, |(_, r)| area.y.max(r.bottom()));
+    let visible = Rect::new(area.x, top, (area.w - 8.0).max(0.0), (area.bottom() - top).max(0.0));
+    let paint = mdshared_ui::a11y::clip(damage, visible);
     for e in list.sections.visible() {
         let r = list.row_box(area, e);
         match list.sections.entry(e) {
@@ -730,27 +908,66 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let check = look.check_of(i, checks && selected);
                 let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, checks, check, ctx: ctx == Some(i), avatar_hot: look.avatar_hot == Some(i) };
                 let row = &list.rows[i];
-                let parts = controls.parts(r, m, hot || cursor || look.button_focus == Some(i));
-                let right = parts.iter().filter(|(action, _)| *action == RowAction::More || !controls.floating)
+                let keyboard_actions = cursor || look.button_focus == Some(i);
+                let show_actions = hot || keyboard_actions;
+                let parts = controls.parts(r, m, show_actions);
+                let geo = super::skeleton::row_geo(r, m);
+                let replace_status = geo.dense && !parts.is_empty() && show_actions;
+                let left_actions = geo.dense && controls.floats_left();
+                let (left, subject_x) = if geo.dense {
+                    compact_text[usize::from(show_actions)]
+                } else {
+                    let left = parts.iter().filter(|(action, rect)| controls.floats_left() && *action != RowAction::More
+                        && rect.y <= geo.lines[0] && rect.bottom() > geo.lines[0])
+                        .map(|(_, rect)| rect.right() + 8.0).fold(geo.text_x, f32::max);
+                    (left, geo.text_x)
+                };
+                let right = parts.iter().filter(|(action, _)| {
+                    if left_actions { controls.more && *action == RowAction::More }
+                    else { geo.dense || *action == RowAction::More || !controls.floating }
+                })
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
                 let code = controls.code_rect(r, m, row);
+                if let (Some(rect), Some(clip)) = (code, paint) {
+                    if let Some(hit) = mdshared_ui::a11y::clip(rect, clip) {
+                        record_painted_action(&mut list.painted_actions, &previous, &row.id, RowAction::CopyCode, rect, hit, None);
+                    }
+                }
                 super::kit::animate(p, super::kit::key(("list-row", row.list_key())), r, super::kit::Ix::of(hot, look.pressed), |p, h, pr| {
-                    draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, right, code, controls.more);
+                    draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, (left, subject_x, right), code, controls.more, replace_status);
                 });
                 for (action, rect) in parts {
+                    let Some(hit) = paint.and_then(|clip| mdshared_ui::a11y::clip(rect, clip)) else { continue };
+                    let pending_from = hot.then_some(now);
+                    let first = list.painted_actions.len();
+                    record_painted_action(&mut list.painted_actions, &previous, &row.id, action, rect, hit, pending_from);
                     let blocked = hot && look.blocked_buttons.contains(&action);
-                    if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
-                        p.rbox(rect, tk::RADIUS_SM, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
+                    let pointed = hot && look.button_hot == Some(action);
+                    for part in &list.painted_actions[first..] {
+                        let clip = p.clip(part.visible);
+                        let alpha = part.opacity(now, look.animate_actions);
+                        let ground = (alpha < 1.0).then(|| p.snapshot(rect));
+                        if !blocked && (pointed || (controls.floating && action != RowAction::More)) {
+                            p.rbox(rect, tk::RADIUS_SM, if pointed { pal.press } else { pal.popup });
+                        }
+                        let ink = if blocked { pal.faint } else if action == RowAction::Star && row.flagged { tk::STAR } else { pal.muted };
+                        p.icon(action.icon(), 14.0, rect.cx(), rect.cy(), ink);
+                        if let Some(ground) = ground { p.fade(&ground, alpha); }
+                        p.restore(clip);
+
+                        if let Some(delay) = part.redraw_in(now, look.animate_actions).filter(|_| look.live_action_clock) {
+                            super::kit::redraw_at(rect, now + delay);
+                        }
                     }
-                    if action == RowAction::More && look.button_focus == Some(i) { mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0); }
-                    let ink = if blocked { pal.faint } else if action == RowAction::Star && row.flagged { tk::STAR } else { pal.muted };
-                    p.icon(action.icon(), 14.0, rect.cx(), rect.cy(), ink);
+                    if action == RowAction::More && look.button_focus == Some(i) {
+                        mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0);
+                    }
                 }
             }
             None => {}
         }
     }
-    if let Some((g, r)) = list.sticky(area) {
+    if let Some((g, r)) = sticky {
         let text = match g { Stuck::Group(g) => list.groups.get(g).and_then(|g| g.heading.clone()).unwrap_or_default(), Stuck::Ghost(k) => list.ghosts[k].1.clone() };
         draw_heading(p, &pal, m, r, &text);
     }
@@ -825,7 +1042,7 @@ fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, lett
 /// (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines; below 40 px the one-line
 /// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
 fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState, sender_look: &super::senders::Look,
-            line_one_right: f32, code: Option<Rect>, more: bool) {
+    line_one: (f32, f32, f32), code: Option<Rect>, more: bool, replace_status: bool) {
     let pal = cols.pal;
     let geo = super::skeleton::row_geo(r, m);
     let (dense, b) = (geo.dense, geo.b);
@@ -849,7 +1066,11 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // the unread dot, left 4 at the middle of the row (the open row keeps it too); a checked
     // one-line row (no avatar to turn) shows a small check there instead
     if dense && st.check > 0.0 {
-        p.icon(icons::CHECK, 10.0, b.x + 7.0, b.cy(), mix(base, pal.accent, st.check));
+        p.icon(icons::CHECK, 10.0, r.x + DENSE_MARK_OFFSET, b.cy(), mix(base, pal.accent, st.check));
+    } else if dense && st.checks && st.avatar_hot {
+        let mark = Rect::new(r.x + DENSE_MARK_OFFSET - 5.0, b.cy() - 5.0, 10.0, 10.0);
+        p.outline(mark, tk::RADIUS_TRACK, pal.accent);
+        if row.unread { p.rbox(mark.inset(3.0), tk::RADIUS_TRACK, pal.accent); }
     } else if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), tk::RADIUS_XS, pal.accent); }
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
@@ -857,23 +1078,17 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let snippets = crate::search_ui::segments(&row.id);
     let subject = || match_text(&row.subject, snippets.as_ref().map(|s| s.0.as_slice()), true);
     let preview = || match_text(&row.preview, snippets.as_ref().map(|s| s.1.as_slice()), false);
-    let right = geo.right.min(line_one_right);
+    let (sender_x, sx, right) = line_one;
+    let right = geo.right.min(right);
     if dense {
         let size = if r.h < 30.0 * m.text_scale.max(1.0) { m.text_small } else { m.text };
         let y = b.cy();
-        let x = b.x + 14.0;
-        let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
-        // the kit's `.mrow.dense` is a flex row with a 12 px gap: the clip, the star and the time sit 12 apart
-        let mx = marks(p, &pal, row, right - tw - 12.0, y, 25.0);
-        // the sender column is 160 px (`.mrow.dense .from`) whatever the marks and the time take, so the
-        // subjects line up; the subject is what gives way (the kit's flex shrink)
-        let col_w = 160.0_f32.min((mx - x - 12.0).max(0.0));
-        p.text(strong, size, x, y, &sender, sender_c, col_w);
-        let sx = x + col_w + 12.0;
+        let mx = if replace_status { right } else { compact_status(p, &pal, m, row, sx, right, y) };
+        p.text(strong, size, sender_x, y, &sender, sender_c, (sx.min(mx) - sender_x - 12.0).max(0.0));
         let room = (mx - sx).max(0.0);
         if room > 0.0 {
             let (text, hits) = subject();
-            let sw = draw_hit_text(p, &pal, strong, size, sx, y, &text, pal.text, room.min(((b.w - 26.0) * 0.48).max(80.0)), &hits);
+            let sw = draw_hit_text(p, &pal, strong, size, sx, y, &text, pal.text, room, &hits);
             let px = sx + sw + 12.0;
             if mx - px > 40.0 {
                 let (text, hits) = preview();
@@ -883,7 +1098,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         return;
     }
     let [y1, y2, y3] = geo.lines;
-    // the avatar, or its check (kit `.av.check`) in the same place: the text never moves
+    // The avatar and its check share the same tile beside the text and quick actions.
     let x = geo.text_x;
     // the letters of the first two words, as the reader and the switcher draw them
     let pic = (st.check <= 0.0 && !st.avatar_hot).then(|| sender_look.picture(&row.avatar_sender)).flatten();
@@ -891,7 +1106,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
-    p.text(strong, m.text, x, y1, &sender, sender_c, (mx - x - 4.0).max(0.0));
+    p.text(strong, m.text, sender_x, y1, &sender, sender_c, (mx - sender_x - 4.0).max(0.0));
     let right = geo.right - if more { 30.0 } else { 0.0 };
     // line 2: subject and the conversation's size
     let mut sx = right;
@@ -962,26 +1177,33 @@ pub(super) fn draw_hit_text(p: &mut Painter, pal: &Palette, face: Face, size: f3
 }
 
 /// The star and the clip, right to left from `mx`; answers where they end.
+fn compact_status(p: &mut Painter, pal: &Palette, m: &Metrics, row: &Mail, subject: f32, right: f32, y: f32) -> f32 {
+    const STEP: f32 = 21.0;
+    const GAP: f32 = 8.0;
+    let mark_width = row_marks(pal, row).count() as f32 * STEP;
+    let date_room = (right - subject - mark_width - GAP).max(0.0);
+    let time = p.measure(Face::Ui, m.text_small, &row.time).min(date_room);
+    let right = if time > 0.0 {
+        p.text(Face::Ui, m.text_small, right - time, y, &row.time, pal.muted, time);
+        right - time - GAP
+    } else { right };
+    marks(p, pal, row, right, y, STEP)
+}
+
+fn row_marks(pal: &Palette, row: &Mail) -> impl Iterator<Item = (&'static str, Rgb)> {
+    [
+        (row.pinned, mdshared_ui::glyph::PIN, pal.accent),
+        (row.flagged, icons::STAR, tk::STAR),
+        (row.attach, icons::CLIP, pal.muted),
+        (row.conversation.is_some() && row.answered, icons::REPLY, pal.muted),
+        (row.conversation.is_some() && row.forwarded, icons::FWD, pal.muted),
+    ].into_iter().filter_map(|(on, icon, ink)| on.then_some((icon, ink)))
+}
+
 fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: f32) -> f32 {
-    if row.pinned {
-        p.icon(mdshared_ui::glyph::PIN, 13.0, mx - 6.0, y, pal.accent);
+    for (icon, ink) in row_marks(pal, row) {
+        p.icon(icon, 13.0, mx - 6.0, y, ink);
         mx -= step;
-    }
-    if row.flagged {
-        p.icon(icons::STAR, 13.0, mx - 6.0, y, tk::STAR);
-        mx -= step;
-    }
-    if row.attach {
-        p.icon(icons::CLIP, 13.0, mx - 6.0, y, pal.muted);
-        mx -= step;
-    }
-    if row.conversation.is_some() {
-        for (on, icon) in [(row.answered, icons::REPLY), (row.forwarded, icons::FWD)] {
-            if on {
-                p.icon(icon, 13.0, mx - 6.0, y, pal.muted);
-                mx -= step;
-            }
-        }
     }
     mx
 }
@@ -989,6 +1211,300 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pr65_21_hover_action_opacity_tracks_arming_in_every_layout() {
+        use RowAction::{Archive, Delete, Spam};
+        let mut list = list(&[("", 1)], 200.0);
+        let id = list.rows[0].id.clone();
+        let metrics = Metrics::default();
+        let start = Instant::now();
+        for height in [26.0, 32.0, 78.0, 86.0] {
+            for corner in [None, Some("top-left"), Some("top-right"), Some("bottom-left"), Some("bottom-right")] {
+                for more in [false, true] {
+                    let controls = RowControls { more, floating: corner.is_some(), corner: corner.unwrap_or("").into(),
+                        actions: vec![Delete, Archive, Spam] };
+                    let row = Rect::new(285.0, 193.0, 995.0, height);
+                    for action in [Delete, Archive, Spam] {
+                        let button = controls.rect_of(row, &metrics, &list.rows[0], action).unwrap();
+                        let point = (button.cx(), button.cy());
+                        list.painted_actions.clear();
+                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, Some(start));
+                        let mut previous_alpha = 0.0;
+                        for ms in [0, 120, 299, 300, 500] {
+                            let now = start + Duration::from_millis(ms);
+                            let alpha = list.painted_actions[0].opacity(now, true);
+                            let armed = list.action_accepts_press(0, action, point, point, now);
+                            assert_eq!(alpha == 1.0, armed, "{action:?} at {ms} ms in {height}px, {corner:?}, More={more}");
+                            assert_eq!(armed, ms >= 300);
+                            if ms <= 300 { assert!(alpha > previous_alpha, "the button should fade in"); }
+                            previous_alpha = alpha;
+                        }
+                        let keyboard = std::mem::take(&mut list.painted_actions);
+                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, None);
+                        assert_eq!(list.painted_actions[0].opacity(start, true), 1.0);
+                        assert!(list.action_accepts_press(0, action, point, point, start));
+                        list.painted_actions.clear();
+                        record_painted_action(&mut list.painted_actions, &keyboard, &id, action, button, button, None);
+                        assert!(!list.action_accepts_press(0, action, point, point, start), "changing focus must not skip an active hover dwell");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr65_22_clicking_the_same_dense_tick_rechecks_only_that_row() {
+        for height in [26.0, 32.0] {
+            let mut list = MessageList::new(height, 28.0);
+            let area = Rect::new(285.0, 80.0, 382.0, 620.0);
+            list.set_view(area.h);
+            list.replace(rows(&[("", 50)]));
+            list.select_all();
+            let row = list.row_rect(area, 2).unwrap();
+            let point = (row.x + DENSE_MARK_OFFSET, row.cy());
+            for expected in [49, 50] {
+                assert_eq!(list.hit(area, point.0, point.1), Some(Hit::Row(2)));
+                list.click(2, Mods::default());
+                list.release_tick(area, point.0, point.1);
+                assert_eq!(list.selected_count(), expected, "check at {height}px");
+                assert_eq!(list.sel.iter().collect::<Vec<_>>(), (0..50).filter(|i| *i != 2 || expected == 50).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn pr65_24_star_read_and_menus_are_fully_visible_immediately() {
+        let mut list = list(&[("", 1)], 200.0);
+        let id = list.rows[0].id.clone();
+        let rect = Rect::new(300.0, 50.0, 26.0, 22.0);
+        let point = (rect.cx(), rect.cy());
+        let start = Instant::now();
+        for action in [RowAction::Star, RowAction::Read, RowAction::More, RowAction::Tag] {
+            list.painted_actions.clear();
+            record_painted_action(&mut list.painted_actions, &[], &id, action, rect, rect, Some(start));
+            for ms in [0, 120, 240] {
+                let now = start + Duration::from_millis(ms);
+                assert!(list.action_accepts_press(0, action, point, point, now), "{action:?} at {ms} ms");
+                assert_eq!(list.painted_actions[0].opacity(now, true), 1.0);
+                assert_eq!(list.painted_actions[0].redraw_in(now, true), None);
+            }
+        }
+    }
+
+    #[test]
+    fn pr65_25_reduce_motion_holds_the_pending_opacity_and_wakes_at_arm_time() {
+        let start = Instant::now();
+        let action = PaintedAction {
+            id: "message".into(), action: RowAction::Delete,
+            bounds: Rect::default(), visible: Rect::default(), since: Some(start),
+        };
+        let pending = action.opacity(start, false);
+        assert!(pending > 0.0 && pending < 1.0);
+        let mut last_fade = 0.0;
+        for ms in [0, 120, 240, 299] {
+            let now = start + Duration::from_millis(ms);
+            let remaining = Duration::from_millis(300 - ms);
+            assert_eq!(action.opacity(now, false), pending, "Reduce motion at {ms} ms");
+            assert_eq!(action.redraw_in(now, false), Some(remaining));
+            let fade = action.opacity(now, true);
+            assert!(fade > last_fade && fade < 1.0);
+            assert_eq!(action.redraw_in(now, true), Some(remaining.min(Duration::from_millis(16))));
+            last_fade = fade;
+        }
+        for animate in [false, true] {
+            let armed = start + Duration::from_millis(300);
+            assert_eq!(action.opacity(armed, animate), 1.0);
+            assert_eq!(action.redraw_in(armed, animate), None);
+        }
+    }
+
+    #[test]
+    fn pr65_17_destructive_quick_actions_require_300_ms_of_visible_time() {
+        let mut list = list(&[("", 1)], 200.0);
+        let id = list.rows[0].id.clone();
+        let metrics = Metrics::default();
+        let first_frame = Instant::now();
+        let mut early = Vec::new();
+        for height in [26.0, 32.0, 78.0, 86.0] {
+            for corner in [None, Some("top-left"), Some("top-right"), Some("bottom-left"), Some("bottom-right")] {
+                for more in [false, true] {
+                    let controls = RowControls { more, floating: corner.is_some(), corner: corner.unwrap_or("").into(),
+                        actions: vec![RowAction::Delete, RowAction::Archive, RowAction::Spam] };
+                    let row = Rect::new(285.0, 193.0, 995.0, height);
+                    for action in [RowAction::Delete, RowAction::Archive, RowAction::Spam] {
+                        let button = controls.rect_of(row, &metrics, &list.rows[0], action).unwrap();
+                        let point = (button.cx(), button.cy());
+                        list.painted_actions.clear();
+                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, Some(first_frame));
+                        for ms in [16, 40, 299, 300, 301] {
+                            let accepted = list.action_accepts_press(0, action, point, point, first_frame + Duration::from_millis(ms));
+                            if accepted != (ms >= 300) { early.push((height, corner, more, action, ms)); }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(early.is_empty(), "{} incorrect decisions. First cases: {:?}", early.len(), &early[..early.len().min(6)]);
+    }
+
+    #[test]
+    fn pr65_17_repaint_preserves_dwell_only_where_the_same_action_was_visible() {
+        let mut list = list(&[("", 2)], 200.0);
+        let id = list.rows[0].id.clone();
+        let bounds = Rect::new(10.0, 10.0, 26.0, 22.0);
+        let upper = Rect::new(10.0, 10.0, 26.0, 11.0);
+        let start = Instant::now();
+        let later = start + Duration::from_millis(280);
+        let now = start + Duration::from_millis(300);
+        let first = (20.0, 15.0);
+        let exposed = (20.0, 25.0);
+        let mut previous = Vec::new();
+        record_painted_action(&mut previous, &[], &id, RowAction::Delete, bounds, upper, Some(start));
+        record_painted_action(&mut list.painted_actions, &previous, &id, RowAction::Delete, bounds, bounds, Some(later));
+        assert!(list.action_accepts_press(0, RowAction::Delete, first, first, now));
+        assert!(!list.action_accepts_press(0, RowAction::Delete, exposed, exposed, now));
+        assert!(!list.action_accepts_press(0, RowAction::Delete, first, (0.0, 0.0), now));
+        assert!(!list.action_accepts_press(1, RowAction::Delete, first, first, now));
+        list.clear_action_paint();
+        record_painted_action(&mut list.painted_actions, &[], &id, RowAction::Delete, bounds, bounds, Some(later));
+        assert!(!list.action_accepts_press(0, RowAction::Delete, first, first, now));
+
+        for action in [RowAction::More, RowAction::Tag] {
+            list.clear_action_paint();
+            record_painted_action(&mut list.painted_actions, &[], &id, action, bounds, bounds, Some(now));
+            assert!(!list.action_accepts_press(0, action, first, (0.0, 0.0), now));
+            assert!(list.action_accepts_press(0, action, first, first, now));
+        }
+    }
+
+    #[test]
+    fn pr65_18_pressing_a_dense_tick_keeps_the_other_49_checks() {
+        for height in [26.0, 32.0] {
+            let mut list = MessageList::new(height, 28.0);
+            let area = Rect::new(285.0, 80.0, 382.0, 620.0);
+            list.set_view(area.h);
+            list.replace(rows(&[("", 50)]));
+            list.select_all();
+            let row = list.row_rect(area, 2).unwrap();
+            let (x, y) = (row.x + 13.0, row.cy());
+            assert_eq!(list.hit(area, x, y), Some(Hit::Row(2)));
+            list.click(2, Mods::default());
+            assert!(list.release_tick(area, x, y), "the painted checkmark must be clickable at {height}px");
+            assert_eq!(list.selected_count(), 49);
+            assert!(!list.sel.contains(2));
+            list.hit(area, row.x + 24.0, y);
+            list.click(2, Mods::default());
+            assert_eq!(list.sel.single(), Some(2), "the neighbouring sender still opens the row");
+        }
+    }
+
+    #[test]
+    fn pr65_19_compact_status_reserves_all_marks_with_persistent_more() {
+        let metrics = Metrics::default();
+        let palette = Colours::new(false).pal;
+        let mut bmp = mdshared_text::Bitmap::new(400, 55);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let controls = compact_left_controls(true);
+        for height in [26.0, 32.0] {
+            let rect = Rect::new(0.0, 0.0, 382.0, height);
+            let geo = super::super::skeleton::row_geo(rect, &metrics);
+            let more = controls.more_rect(rect, &metrics).unwrap();
+            let right = more.x - 4.0;
+            let marked = Mail { time: "Yesterday".into(), flagged: true, attach: true,
+                answered: true, conversation: Some("thread".into()), ..Mail::default() };
+            let plain = Mail { time: marked.time.clone(), ..Mail::default() };
+            let subject = controls.compact_subject_x(&geo);
+            let end = |p: &mut Painter, row: &Mail| compact_status(p, &palette, &metrics, row, subject, right, geo.b.cy());
+            let plain_end = end(&mut painter, &plain);
+            let marked_end = end(&mut painter, &marked);
+            assert_eq!(plain_end - marked_end, 3.0 * 21.0, "reserve a star, paperclip, and reply mark at {height}px");
+        }
+    }
+
+    #[test]
+    fn pr65_20_tag_picker_hangs_from_the_left_floating_tag_button() {
+        for more in [false, true] {
+            let mut controls = compact_left_controls(more);
+            controls.actions.push(RowAction::Tag);
+            let metrics = Metrics::default();
+            let row = Rect::new(285.0, 193.0, 995.0, 26.0);
+            let message = Mail::default();
+            let button = controls.rect_of(row, &metrics, &message, RowAction::Tag).unwrap();
+            let (x, y) = controls.action_menu_anchor(row, &metrics, &message, RowAction::Tag, 260.0);
+            assert_eq!(y, button.bottom());
+            assert!((x..x + 260.0).contains(&button.cx()), "the picker belongs below Tag (persistent More={more})");
+        }
+    }
+
+    fn compact_left_controls(more: bool) -> RowControls {
+        RowControls {
+            more,
+            floating: true,
+            corner: "top-left".into(),
+            actions: vec![RowAction::Delete, RowAction::Star, RowAction::Read, RowAction::Archive],
+        }
+    }
+
+    #[test]
+    fn compact_left_actions_leave_room_for_the_hovered_sender() {
+        let controls = compact_left_controls(false);
+        let metrics = Metrics::default();
+        let row = Rect::new(285.0, 193.0, 382.0, 26.0);
+        let geo = super::super::skeleton::row_geo(row, &metrics);
+        let sender_x = controls.compact_text_left(&geo, &metrics, true);
+        let parts = controls.parts(row, &metrics, true);
+        assert!(controls.parts(row, &metrics, false).is_empty());
+        assert!(parts.iter().any(|(action, _)| *action == RowAction::Delete));
+        assert!(parts.iter().all(|(_, button)| button.right() < sender_x), "left buttons must end before the hovered sender starts");
+        assert_eq!(controls.hit(row, &metrics, &Mail::default(), true, sender_x + 12.0, row.cy()), None);
+    }
+
+    #[test]
+    fn pr65_14_compact_subject_column_ignores_status_width_and_hover() {
+        let metrics = Metrics::default();
+        for more in [false, true] {
+            let controls = compact_left_controls(more);
+            for height in [26.0, 32.0] {
+                let row = Rect::new(285.0, 193.0, 382.0, height);
+                let geo = super::super::skeleton::row_geo(row, &metrics);
+                let other = super::super::skeleton::row_geo(Rect::new(row.x, row.bottom(), row.w, row.h), &metrics);
+                let (sender, subject) = compact_columns(&controls, &geo, &metrics, false);
+                let (hovered_sender, hovered_subject) = compact_columns(&controls, &geo, &metrics, true);
+                assert_eq!(sender, geo.text_x, "the idle sender starts at the usual left inset");
+                assert_eq!(subject, hovered_subject, "hover must not move the subject column");
+                assert_eq!(subject, compact_columns(&controls, &other, &metrics, false).1, "rows share a subject column");
+                assert!(hovered_subject - hovered_sender >= 60.0, "the action lane leaves room for the sender");
+            }
+        }
+    }
+
+    #[test]
+    fn pr65_11_persistent_more_keeps_its_idle_rectangle() {
+        let controls = compact_left_controls(true);
+        let metrics = Metrics::default();
+        let row = Rect::new(285.0, 193.0, 995.0, 26.0);
+        let message = Mail::default();
+        let idle = controls.more_rect(row, &metrics).unwrap();
+        let hovered = controls.rect_of(row, &metrics, &message, RowAction::More).unwrap();
+        assert_eq!(idle, hovered);
+        assert_eq!(controls.hit(row, &metrics, &message, true, idle.cx(), idle.cy()), Some(RowAction::More));
+    }
+
+    #[test]
+    fn pr65_11_left_overflow_menu_anchors_below_its_button() {
+        let controls = compact_left_controls(false);
+        let metrics = Metrics::default();
+        let row = Rect::new(285.0, 193.0, 382.0, 26.0);
+        let message = Mail::default();
+        assert!(controls.more_rect(row, &metrics).is_none(), "the overflow button only appears on hover");
+        let button = controls.rect_of(row, &metrics, &message, RowAction::More).unwrap();
+        let (x, y) = controls.action_menu_anchor(row, &metrics, &message, RowAction::More, 240.0);
+        assert_eq!(y, button.bottom());
+        assert!((x..x + 240.0).contains(&button.cx()), "the popup should open beneath the clicked button");
+    }
 
     fn rows(spec: &[(&str, usize)]) -> Vec<Mail> {
         let mut out = Vec::new();
@@ -1195,7 +1711,7 @@ mod tests {
         l.replace(rows(&[("", 5)]));
         let area = Rect::new(0.0, 0.0, 300.0, 400.0);
         let r = l.row_rect(area, 1).unwrap();
-        assert!(!l.on_avatar(area, 1, r.x + 26.0, r.cy()));
+        assert!(!l.on_tick(area, 1, r.x + 26.0, r.cy()));
         l.hit(area, r.x + 26.0, r.cy());
         l.click(1, Mods::default());
         assert!(!l.checks());

@@ -102,7 +102,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The setting that shows the sidebar's account head (lane C's settings row; off by default).
 const HEAD_KEY: &str = "sidebarAccountHead";
@@ -248,6 +248,13 @@ impl Account {
     }
 }
 
+struct CheckedReader {
+    generation: u64,
+    id: String,
+    conversation: Option<super::thread_view::CardView>,
+    scroll: f64,
+}
+
 pub struct Shell {
     m: Metrics,
     #[cfg(target_os = "macos")]
@@ -281,6 +288,7 @@ pub struct Shell {
     shared: crate::Shared,
     tree: FolderTree,
     tree_scroll: f32,
+    strip_scroll: f32,
     /// The folder tree's scrollbar, and the strip it ran in when last drawn (none: no tree).
     tree_bar: kit::scroll::Scroll,
     tree_bar_at: Option<Rect>,
@@ -327,9 +335,8 @@ pub struct Shell {
     avatar_over: Option<usize>,
     /// How many messages the demo's `arrive` made (their ids).
     arrived: usize,
-    /// The message the reader showed when check mode took it over (several checked: the summary);
-    /// leaving check mode opens it again, so Escape goes back to where the user was.
-    checks_return: Option<String>,
+    /// The reader view behind the check summary, scoped to this visit to the list.
+    checks_return: Option<CheckedReader>,
     menu: Option<winmenu::WinMenu>,
     /// The message body's own menu (`window/body_ctx.rs`).
     body: crate::ui::body_menu::BodyUi,
@@ -505,7 +512,11 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenMode { Activate, LayoutPreview }
+enum OpenMode { Activate, LayoutPreview, RestoreChecks }
+
+impl OpenMode {
+    fn selection_starts_read_and_receipt(self) -> bool { self == Self::Activate }
+}
 
 impl Shell {
     pub(crate) fn oauth_storage_warning(&mut self, cx: &mut Cx<'_, Msg>, key: &str, warning: &str) {
@@ -552,6 +563,7 @@ impl Shell {
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
             tree_scroll: 0.0,
+            strip_scroll: 0.0,
             tree_bar: kit::scroll::Scroll::new(TREE_BAR_TIMER),
             tree_bar_at: None,
             list_bar_at: None,
@@ -825,6 +837,9 @@ impl Shell {
         let before = self.focus.focused();
         self.responsive = responsive;
         self.compact_side_open = false;
+        if self.folded() && !was_folded {
+            self.reveal_strip_selection(self.frame(cx).side);
+        }
         self.hover = None;
         self.pressed = None;
         self.side.release();
@@ -1305,6 +1320,7 @@ impl Shell {
         self.fm = Default::default();
         crate::ui::dialog::restart(kit::key("folder-ask"));
         mail::cancel_permanent_delete();
+        self.checks_return = None;
         self.mlist.replace(Vec::new());
         self.reader_closed();
         self.reader.clear_recipients();
@@ -1796,6 +1812,7 @@ impl Shell {
         if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
         if !from_favourite { self.reveal_selection(cx); }
+        if self.folded() { self.reveal_strip_selection(self.frame(cx).side); }
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
             let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
@@ -1819,6 +1836,7 @@ impl Shell {
         crate::search_ui::highlight_query(self.searching.as_deref().unwrap_or_default());
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
+        self.checks_return = None;
         self.mlist.replace(Vec::new());
         if self.reader.guard.current().is_none() { self.ai_context_changed(cx); }
         self.close_reader(cx);
@@ -2134,27 +2152,49 @@ impl Shell {
     }
 
     fn selection_changed_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        if !self.mlist.checks() && (mode != OpenMode::RestoreChecks || self.list_only()) {
+            self.checks_return = None;
+        }
         if self.list_only() { return; }
-        // check mode (an avatar, x, Space): one checked row does not open; the reader keeps the
-        // message it shows (Bulwark), several show their summary as before
+        // One check leaves the reader on the previously viewed message and the bulk target
+        // on the checked row. Returning from the summary restores the same combination.
         if self.mlist.checking() && self.mlist.selected_count() == 1 {
-            if matches!(self.reader.shown, rp::Shown::Many(_)) { self.close_reader_for(cx, mode); }
+            if matches!(self.reader.shown, rp::Shown::Many(_)) {
+                if let Some(id) = self.retained_check_reader().map(str::to_owned) {
+                    self.open_selected_message(cx, &id, OpenMode::RestoreChecks);
+                } else { self.close_reader_for(cx, mode); }
+            }
             return;
         }
         // several checked: the summary takes the reader; the message it showed is remembered
         if self.mlist.checks() {
-            if let Some(id) = self.reader.guard.current() { self.checks_return = Some(id.to_string()); }
-        } else if self.mlist.selected_count() == 1 {
-            self.checks_return = None;
+            if let Some(id) = self.reader.guard.current() {
+                if self.reader.is_ready() || self.retained_check_reader() != Some(id) {
+                    self.checks_return = Some(CheckedReader {
+                        generation: mail::list_generation(),
+                        id: id.to_owned(),
+                        conversation: self.reader.conv.as_ref().map(super::thread_view::Conv::save_view),
+                        scroll: self.reader.check_scroll_offset(),
+                    });
+                }
+            }
         }
         match self.mlist.single().map(|m| m.id.clone()) {
-            Some(id) if self.reader.guard.is_open(&id) => self.refresh_retained_header(),
-            Some(id) => {
-                let activate = mode == OpenMode::Activate;
-                self.open_message_in(cx, &id, activate, activate, mode);
+            Some(id) if self.reader.guard.is_open(&id) => {
+                if self.reader.is_ready() { self.checks_return = None; }
+                self.refresh_retained_header();
             }
-            None => self.close_reader_for(cx, mode),
+            Some(id) => self.open_selected_message(cx, &id, mode),
+            None => {
+                if !self.mlist.checks() { self.checks_return = None; }
+                self.close_reader_for(cx, mode);
+            }
         }
+    }
+
+    fn open_selected_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str, mode: OpenMode) {
+        let automatic = mode.selection_starts_read_and_receipt();
+        self.open_message_in(cx, id, automatic, automatic, mode);
     }
 
     /// Opens message `id` in the reader: the list's copy for the header at once, the full
@@ -2169,7 +2209,7 @@ impl Shell {
 
     fn reader_context_changed(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode, next_row: Option<&str>) {
         match mode {
-            OpenMode::Activate => self.ai_context_changed(cx),
+            OpenMode::Activate | OpenMode::RestoreChecks => self.ai_context_changed(cx),
             OpenMode::LayoutPreview => self.ai_preview_changed(next_row),
         }
     }
@@ -2608,6 +2648,7 @@ impl Shell {
             self.side.toggle_collapse(Side::A);
             self.timers.arm(Timer::SaveLayout, cx.now());
         }
+        if self.folded() { self.reveal_strip_selection(self.frame(cx).side); }
         self.hover = None;
         cx.request_redraw_all();
     }
@@ -2673,8 +2714,7 @@ impl Shell {
                 if self.own_side_drawn() { return None; }
                 if s.compose.contains(x, y) { return Some(Target::Compose); }
                 if s.unfold.contains(x, y) { return Some(Target::Fold); }
-                return (0..self.tree.strip().len()).map(|i| (i, self.strip_rect(s.items, i)))
-                    .find(|(_, r)| r.contains(x, y) && r.bottom() <= s.items.bottom()).map(|(i, _)| Target::Strip(i));
+                return self.strip_at(s.items, x, y).map(Target::Strip);
             }
             let s = self.side_parts(f.side);
             if s.head.contains(x, y) { return Some(Target::Head); }
@@ -3469,7 +3509,7 @@ impl Shell {
 
     fn strip_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName) {
         let strip = self.tree.strip();
-        let at = self.tree.outline.selected().and_then(|s| strip.iter().position(|k| k == s));
+        let at = strip.iter().position(|key| self.tree.strip_selected(key));
         let to = match (name, at) {
             (KeyName::Down, Some(i)) => (i + 1).min(strip.len().saturating_sub(1)),
             (KeyName::Up, Some(i)) => i.saturating_sub(1),
@@ -3550,8 +3590,7 @@ impl Shell {
     /// `x` / Space in the list: the cursor's row checked or unchecked (check mode).
     fn toggle_check(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.mlist.toggle_check() {
-            if !self.mlist.checks() { self.restore_open_row(); }
-            self.selection_changed(cx);
+            self.check_selection_changed(cx);
         }
     }
 
@@ -3571,17 +3610,30 @@ impl Shell {
     pub(super) fn leave_checks(&mut self, cx: &mut Cx<'_, Msg>) {
         self.mlist.sel.clear();
         self.mlist.end_checks();
-        self.restore_open_row();
-        self.selection_changed(cx);
+        self.check_selection_changed(cx);
     }
 
-    /// Nothing checked any more: the row of the message the reader still shows is selected (not
-    /// opened again, not scrolled to).
-    fn restore_open_row(&mut self) {
-        let back = self.checks_return.take();
-        if !self.mlist.sel.is_empty() { return; }
-        let Some(r) = self.command_reader_id().or(back.as_deref().filter(|_| self.reader_shown())).and_then(|id| self.mlist.index_of(id)) else { return };
-        self.mlist.sel.select_only(r);
+    fn retained_check_reader(&self) -> Option<&str> {
+        let saved = self.checks_return.as_ref()?;
+        (saved.generation == mail::list_generation() && self.mlist.index_of(&saved.id).is_some()).then_some(&saved.id)
+    }
+
+    /// When the last check goes away, return selection to the reader's row without scrolling it.
+    fn check_selection_changed(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.mlist.sel.is_empty() && self.reader_shown() {
+            let index = self.command_reader_id().or_else(|| self.retained_check_reader())
+                .and_then(|id| self.mlist.index_of(id));
+            if let Some(r) = index { self.mlist.sel.select_only(r); }
+        }
+        self.selection_changed_for(cx, OpenMode::RestoreChecks);
+    }
+
+    /// A checked avatar released on its tick removes the check and leaves the reader in sync.
+    fn finish_list_tick(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
+        if !self.mlist.release_tick(self.list_body(&self.frame(cx)), x, y) { return false; }
+        self.check_selection_changed(cx);
+        cx.request_redraw_all();
+        true
     }
 
     /// A page (a native child) took the keyboard (`into`), or gave it back: a click into a page
@@ -4125,6 +4177,17 @@ impl Shell {
                 format!("dark {}", self.rx.theme_hold.as_ref().map_or(self.dark(), |(c, _)| c.pal.dark))
             }
             "theme" => "usage: theme light|dark|system|warm|cool".into(),
+            "row-action-clock" if self.demo && self.background => {
+                if rest == "start" {
+                    self.rx.row_action_clock = Some(cx.now());
+                    self.mlist.clear_action_paint();
+                    cx.request_redraw_all();
+                    "ok".into()
+                } else if let Some((now, ms)) = self.rx.row_action_clock.zip(rest.parse::<u64>().ok()) {
+                    self.rx.row_action_clock = now.checked_add(Duration::from_millis(ms));
+                    if self.rx.row_action_clock.is_some() { "ok".into() } else { "error clock overflow".into() }
+                } else { "usage: row-action-clock start|MS_TO_ADVANCE".into() }
+            }
             "hover" | "click" | "rclick" | "down" | "up" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
@@ -4178,7 +4241,7 @@ impl Shell {
             // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
             "undo" => self.undo_command(cx, rest),
             // the sidebar: its rows and rects, the confirm dialog's answer, the drag's state
-            "tree" | "list-rows" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
+            "tree" | "list-rows" | "list-controls" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
             // palette, sheet, centre: open (or close) the overlays, for the shots
             "palette" => { self.palette_toggle(cx); "ok".into() }
             "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }
@@ -4565,8 +4628,8 @@ impl Shell {
             Fid::Fold => Some(self.side_parts(f.side).fold),
             Fid::Tree if self.folded() => {
                 let s = layout::strip_parts(f.side, &self.m);
-                let i = self.tree.outline.selected().and_then(|k| self.tree.strip().iter().position(|x| x == k))?;
-                Some(self.strip_rect(s.items, i))
+                let i = self.tree.strip().iter().position(|key| self.tree.strip_selected(key))?;
+                rp::clip_to_view(self.strip_rect(s.items, i)?, s.items)
             }
             Fid::Tree => {
                 let area = self.side_parts(f.side).tree;
@@ -4667,8 +4730,45 @@ impl Shell {
     }
 
     /// Where the folded strip's button `i` is (its group breaks counted).
-    fn strip_rect(&self, items: Rect, i: usize) -> Rect {
-        layout::strip_item(items, &self.m, i, self.tree.strip_breaks(i))
+    fn strip_rect(&self, items: Rect, i: usize) -> Option<Rect> {
+        let entries = self.tree.strip_entries();
+        let (breaks, _) = entries.get(i)?;
+        Some(self.scrolled_strip_rect(items, i, *breaks, self.strip_scroll.min(self.strip_limit(items, &entries))))
+    }
+
+    fn scrolled_strip_rect(&self, items: Rect, i: usize, breaks: usize, scroll: f32) -> Rect {
+        let mut rect = layout::strip_item(items, &self.m, i, breaks);
+        rect.y -= scroll;
+        rect
+    }
+
+    fn strip_scroll_limit(&self, items: Rect) -> f32 {
+        self.strip_limit(items, &self.tree.strip_entries())
+    }
+
+    fn strip_limit(&self, items: Rect, entries: &[(usize, Key)]) -> f32 {
+        let Some((breaks, _)) = entries.last() else { return 0.0 };
+        (layout::strip_item(items, &self.m, entries.len() - 1, *breaks).bottom() - items.bottom()).max(0.0)
+    }
+
+    fn strip_at(&self, items: Rect, x: f32, y: f32) -> Option<usize> {
+        if !items.contains(x, y) { return None; }
+        let entries = self.tree.strip_entries();
+        let scroll = self.strip_scroll.min(self.strip_limit(items, &entries));
+        entries.iter().enumerate().position(|(i, (breaks, _))| self.scrolled_strip_rect(items, i, *breaks, scroll).contains(x, y))
+    }
+
+    fn scroll_strip(&mut self, dy: f32, items: Rect) {
+        let max = self.strip_scroll_limit(items);
+        self.strip_scroll = (self.strip_scroll.min(max) - dy).clamp(0.0, max);
+    }
+
+    fn reveal_strip_selection(&mut self, side: Rect) {
+        let items = layout::strip_parts(side, &self.m).items;
+        let Some(i) = self.tree.strip().iter().position(|key| self.tree.strip_selected(key)) else { return };
+        let Some(rect) = self.strip_rect(items, i) else { return };
+        let dy = if rect.y < items.y { items.y - rect.y } else { (items.bottom() - rect.bottom()).min(0.0) };
+        self.scroll_strip(dy, items);
     }
 
     fn avatar(&self, p: &mut Painter, r: Rect, name: &str) {
@@ -4822,7 +4922,8 @@ impl Shell {
                 Key::Folder(fid) | Key::Favourite(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
                     // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
-                    p.icon(folder_icon(&folder.icon), m.icon, icon_cx, b.cy(), if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, fid, &folder.icon, m.icon, icon_cx, b.cy(),
+                        if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
                     let unread = self.tree.unread(&row.id);
                     let count = if !row.expanded && row.has_children && unread > folder.unread as i64 { unread.to_string() } else { folder.count.clone() };
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Semibold, m.text_small, &count) + 8.0 };
@@ -4877,16 +4978,18 @@ impl Shell {
         let m = self.m;
         let s = layout::strip_parts(f.side, &m);
         self.draw_compose(p, s.compose, true);
-        let strip = self.tree.strip();
+        let strip = self.tree.strip_entries();
+        let scroll = self.strip_scroll.min(self.strip_limit(s.items, &strip));
         let clip = p.clip(s.items);
-        for (i, k) in strip.iter().enumerate() {
-            let r = self.strip_rect(s.items, i);
+        for (i, (breaks, k)) in strip.iter().enumerate() {
+            let r = self.scrolled_strip_rect(s.items, i, *breaks, scroll);
             if r.y > s.items.bottom() { break; }
-            if i > 0 && self.tree.strip_breaks(i) > self.tree.strip_breaks(i - 1) {
+            if r.bottom() <= s.items.y { continue; }
+            if i > 0 && *breaks > strip[i - 1].0 {
                 // the group break: a 28 px line, 7 above the button (the kit's .hr, margin 6)
                 p.fill(Rect::new(s.items.cx() - 14.0, r.y - 7.0, 28.0, 1.0), pal.line);
             }
-            let selected = self.tree.outline.selected() == Some(k);
+            let selected = self.tree.strip_selected(k);
             self.button_fill(p, r, Target::Strip(i), selected);
             if self.tree.ctx() == Some(k) { ctxtarget::mark(p, &self.col.pal, r, 6.0); }
             // carried mail over it: the drop target lights up, as in the tree
@@ -4902,7 +5005,7 @@ impl Shell {
                 }
                 Key::Folder(id) => {
                     let folder = self.tree.folder(id).cloned().unwrap_or_default();
-                    p.icon(folder_icon(&folder.icon), m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, id, &folder.icon, m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
                     let inbox = mail::mailbox_role(id) == "inbox";
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
@@ -4933,12 +5036,13 @@ impl Shell {
         p.restore(clip);
     }
 
-    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator) {
+    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator, now: Instant) {
         let pal = self.col.pal;
         let m = self.m;
         // click areas of the mail view are drawn again by it, or gone
         self.empty_btn = None;
         self.retry_btns.clear();
+        if !self.list_shown() || self.conn_pane() { self.mlist.clear_action_paint(); }
         p.fill(f.content, pal.page);
         let centre = |p: &mut Painter, r: Rect, lines: &[(&str, Face, Rgb)]| {
             let mut y = r.cy() - (lines.len() as f32 - 1.0) * 11.0;
@@ -4982,7 +5086,7 @@ impl Shell {
         };
         senders.access.update();
         if self.list_shown() && meets(damage, f.list) {
-            crate::avatars::paint(crate::avatars::Surface::List, || self.draw_list_pane(p, f, &senders));
+            crate::avatars::paint(crate::avatars::Surface::List, || self.draw_list_pane(p, f, &senders, now, anim.animates()));
         }
         if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
             crate::avatars::clear_surface(crate::avatars::Surface::Reader);
@@ -5029,7 +5133,7 @@ impl Shell {
     }
 
     /// The list pane: its head (the folder's name or the search, the counts), the rows.
-    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame, senders: &super::senders::Look) {
+    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame, senders: &super::senders::Look, now: Instant, animate_actions: bool) {
         let pal = self.col.pal;
         let m = self.m;
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
@@ -5048,14 +5152,20 @@ impl Shell {
         let button_focus = self.focus.is_focused(Fid::RowActions).then(|| self.mlist.sel.cursor()).flatten();
         let (px, py) = self.content_pointer();
         self.mlist.set_avatar(m.list_avatar);
-        let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
+        let avatar_hot = hover.filter(|&r| self.mlist.on_tick(body, r, px, py));
         let blocked_buttons = hover.map(|i| self.row_blocked_buttons(i)).unwrap_or_default();
-        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
+        let look = mlist::Look {
+            hover, pressed: self.pressed == self.hover && hover.is_some(),
+            ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List),
+            checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons,
+            live_action_clock: self.rx.row_action_clock.is_none(), animate_actions,
+        };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
         self.list_bar_at = (!empty && !loading).then_some(body);
-        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in); }
+        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in, now); }
+        else { self.mlist.clear_action_paint(); }
         // the mockups' loading and empty states (A5): a skeleton of the real rows once the load
         // is due (before that the page stays blank: a fast load never shows one)
         if loading {
@@ -5148,6 +5258,17 @@ fn rgb_of(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
 fn fmt_count(n: usize) -> String { mdshared_app::fmt::count(n as u64) }
 
+fn draw_sidebar_folder_icon(p: &mut Painter, id: &str, code: &str, size: f32, x: f32, y: f32, ink: Rgb) {
+    let glyph = folder_icon(code);
+    if crate::unified::is_folder(id) {
+        // A second outline peeks out behind the base icon, away from the unread badge.
+        p.icon(icons::COMBINED_VIEW_MARK, size, x, y, ink);
+        p.icon(glyph, size * 0.78, x + size * 0.10, y + size * 0.11, ink);
+    } else {
+        p.icon(glyph, size, x, y, ink);
+    }
+}
+
 /// The line icon for a folder row's icon (`mail::Folder::icon`, the old Segoe glyph codes).
 pub(super) fn folder_icon(code: &str) -> &'static str {
     match code {
@@ -5172,6 +5293,7 @@ pub(super) fn folder_icon(code: &str) -> &'static str {
         "\u{E7B3}" => icons::EYE,
         "\u{E8BD}" => icons::MESSAGE,
         "\u{E119}" => icons::MAIL,
+        "\u{E8C3}" => icons::UNREAD,
         _ => icons::FOLDER,
     }
 }
@@ -5702,7 +5824,7 @@ impl App for Shell {
                 }
                 let t = self.target(cx, x, y);
                 // the pointer onto or off an avatar (same row): its check affordance comes or goes
-                let av = match t { Some(Target::ListRow(r)) if self.mlist.on_avatar(self.list_body(&f), r, x, y) => Some(r), _ => None };
+                let av = match t { Some(Target::ListRow(r)) if self.mlist.on_tick(self.list_body(&f), r, x, y) => Some(r), _ => None };
                 if av != self.avatar_over {
                     for r in [self.avatar_over, av].into_iter().flatten() { if let Some(rr) = self.mlist.row_rect(self.list_body(&f), r) { cx.request_redraw(rr); } }
                     self.avatar_over = av;
@@ -5727,16 +5849,23 @@ impl App for Shell {
                 // an event's edge in the calendar's time grid: a drag there resizes it
                 let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));
                 // the reader header's clickable parts (and the star beside the sender): a hand
-                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Details | rp::Part::Star));
+                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Details | rp::Part::CardDetails(_) | rp::Part::Star));
                 cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else if hand { Cursor::Hand } else { Cursor::Default });
             }
             Event::PointerLeave => {
                 self.avatar_over = None;
                 let old = self.hover.take();
                 self.redraw_targets(cx, old, None);
+                self.last_move = popup::AWAY;
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
-                let t = self.target(cx, x, y);
+                let mut t = self.target(cx, x, y);
+                if let Some(Target::RowControl(i, action)) = t {
+                    let now = self.rx.row_action_clock.unwrap_or_else(|| cx.now());
+                    if !self.mlist.action_accepts_press(i, action, (x, y), self.last_move, now) {
+                        t = Some(Target::ListRow(i));
+                    }
+                }
                 self.rx.pressed_row = match t {
                     Some(Target::RowControl(i, _)) => self.mlist.rows.get(i).map(|row| row.id.clone()),
                     _ => None,
@@ -5753,8 +5882,7 @@ impl App for Shell {
                     Some(Target::Title) => cx.drag_window(),
                     Some(Target::ListRow(r)) => {
                         self.focus.focus(Fid::List);
-                        // a drag may start here; on a row of a selection of several the click
-                        // waits for the release (a drag takes the whole selection)
+                        // A plain click waits for release so a possible drag never opens mail.
                         let row = self.mlist.row_rect(self.list_body(&f), r).unwrap_or_default();
                         if clicks == 1 && self.drag_press(x, y, r, cx.mods(), row) {
                         } else {
@@ -5848,7 +5976,7 @@ impl App for Shell {
                 if self.reader.release() { cx.request_redraw(f.reader); }
                 // a checked row's avatar released where it was pressed: the row is unchecked (the
                 // last one ends check mode, the open message's row selected again)
-                if self.mlist.release_tick(self.list_body(&f), x, y) { self.restore_open_row(); self.selection_changed(cx); cx.request_redraw_all(); }
+                self.finish_list_tick(cx, x, y);
                 if let Some(t) = self.pressed.take() {
                     let same_row = match t {
                         Target::ListRow(i) | Target::RowControl(i, _) => self.mlist.rows.get(i).is_some_and(|row| Some(&row.id) == self.rx.pressed_row.as_ref()),
@@ -5881,6 +6009,13 @@ impl App for Shell {
                     }
                 } else if self.reader_shown() && f.reader.contains(px, py) {
                     if self.reader.wheel(dx, dy) { cx.request_redraw(f.reader); }
+                } else if self.has_folders() && self.folded() && !self.own_side_drawn() {
+                    let strip = layout::strip_parts(f.side, &self.m).items;
+                    if strip.contains(px, py) {
+                        self.scroll_strip(dy, strip);
+                        self.hover = self.target(cx, px, py);
+                        cx.request_redraw(f.side);
+                    }
                 } else if self.has_folders() && !self.folded() && tree.contains(px, py) {
                     self.scroll_tree(dy, tree.h);
                     self.hover = self.target(cx, px, py);
@@ -5894,6 +6029,7 @@ impl App for Shell {
                 self.side.release();
                 self.list.release();
                 self.reader.release();
+                self.mlist.forget_tick();
                 self.pressed = None;
                 cx.request_redraw_all();
             }
@@ -6217,7 +6353,8 @@ impl App for Shell {
             let page_side = meets(damage, f.side) && !self.settings_side() && !self.folded() && !self.signed_out() && self.page_draws_side();
             if meets(damage, f.mail_area()) || page_side || assistant_bar.is_some_and(|bar| meets(damage, bar)) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
-                self.draw_content(p, &f, damage, focused, hc, cx.anim());
+                let now = self.rx.row_action_clock.unwrap_or_else(|| cx.now());
+                self.draw_content(p, &f, damage, focused, hc, cx.anim(), now);
                 if let Some(Fid::ListHead(part)) = self.focus.focused() {
                     if self.head_hidden.contains(&part) {
                         self.move_layout_focus(Fid::ListHead(HeadPart::More));
@@ -6470,6 +6607,43 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pr65_7_check_restore_suppresses_automatic_receipts() {
+        use super::*;
+        let client = Arc::new(jmap::Client::fake("https://mx.example.test", "restore-reader", &[], |_| unreachable!()));
+        let message = json!({
+            "id": "restore-reader-receipt",
+            "keywords": {},
+            "from": [{"email": "sender@example.test"}],
+            "headers": [{"name": "Disposition-Notification-To", "value": "sender@example.test"}],
+        });
+        let prefs = Arc::new(json!({"readReceiptResponse": "always"}).as_object().unwrap().clone());
+        let id = message["id"].as_str().unwrap();
+        let followup = |mode: OpenMode| {
+            crate::reader::loaded(client.clone(), &message, id, &prefs, mode.selection_starts_read_and_receipt())
+        };
+        assert!(followup(OpenMode::Activate).auto_receipt.is_some(), "a normal open is eligible to send");
+        assert!(followup(OpenMode::RestoreChecks).auto_receipt.is_none(), "restoring the reader must not queue a receipt");
+    }
+
+    #[test]
+    fn pr65_9_saved_reader_expires_with_its_list_generation() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        let first = mail::start_list(json!({"inMailbox": "inbox"}));
+        sh.mlist.replace(vec![mail::Mail { id: "retained".into(), ..Default::default() }]);
+        sh.checks_return = Some(CheckedReader {
+            generation: first.generation, id: "retained".into(), conversation: None, scroll: 0.0,
+        });
+        assert_eq!(sh.retained_check_reader(), Some("retained"));
+
+        let second = mail::start_list(json!({"inMailbox": "archive"}));
+        assert_ne!(second.generation, first.generation);
+        // A message may be in both scopes. Its presence does not make the old reader current.
+        assert!(sh.mlist.index_of("retained").is_some());
+        assert_eq!(sh.retained_check_reader(), None);
+    }
+
     #[test]
     fn a_dialog_that_opens_mid_drag_lets_go_of_the_list_and_tree_bars() {
         use super::*;

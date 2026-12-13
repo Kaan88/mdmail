@@ -19,6 +19,8 @@ use crate::ui::press::Pressed;
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
 
+pub(super) const TAG_PICKER_WIDTH: f32 = 260.0;
+
 pub(super) fn fill_security(head: &mut rp::Head, id: &str, m: &Value, client: Option<&jmap::Client>, demo: bool) {
     let (auth, headers) = if let Some(c) = client {
         crate::reader::message_checks(id, m, c)
@@ -458,6 +460,8 @@ pub struct Rx {
     pub menu_expand: bool,
     menu_threads: std::collections::HashMap<String, String>,
     pub pressed_row: Option<String>,
+    /// Override for demo automation to test the quick-action dwell without real sleeps.
+    pub row_action_clock: Option<Instant>,
     pub reader_fixture: bool,
     pub place: Option<Place>,
     /// "Open anyway?" about a risky attachment, while it is up.
@@ -1077,6 +1081,9 @@ impl Shell {
         let me = self.me();
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
+        let saved = if mode == OpenMode::RestoreChecks && self.retained_check_reader() == Some(id) {
+            self.checks_return.take()
+        } else { None };
         match res {
             // a draft opens in the composer (Bulwark), unless one is open already; only the active
             // login's own account (a unified row of another login or a shared account would be
@@ -1092,7 +1099,7 @@ impl Shell {
             Ok((m, thread, prepared)) => {
                 let unread = m["keywords"]["$seen"] != true;
                 self.rx.cards.start_read_tracking(plan);
-                self.show_body(cx, id, m, thread, prepared, client, may_send_receipt);
+                self.show_body(cx, id, m, thread, prepared, client, may_send_receipt, saved);
                 if unread && self.reader.conv.is_none() { self.mark_when_shown(cx, id, plan); }
             }
             Err(_) => self.reader_closed(),
@@ -1114,7 +1121,8 @@ impl Shell {
         }
     }
 
-    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>, may_send_receipt: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn show_body(&mut self, cx: &mut Cx<'_, Msg>, id: &str, m: Arc<Value>, thread: Vec<Value>, prepared: Option<crate::Prepared>, client: Option<Arc<jmap::Client>>, may_send_receipt: bool, saved: Option<CheckedReader>) {
         if let Some(head) = self.reader.head.as_mut() {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
@@ -1149,7 +1157,9 @@ impl Shell {
         if let Some(f) = followup { self.followup(f); }
         // the conversation as cards in date order (`window/thread_web.rs`); first, so the page
         // takes the card's colour
-        self.conv_open(cx, id, &thread, false);
+        let (scroll, cards) = saved.map_or((None, None), |saved| (Some(saved.scroll), saved.conversation));
+        self.conv_open(cx, id, &thread, false, cards);
+        if let Some(scroll) = scroll { self.reader.restore_check_scroll(scroll); }
         self.reader.html = has_html && self.web_ok(cx);
         if self.reader.html { self.show_page(); } else {
             // the text shows: no page of an earlier message counts as on screen (its ground is
@@ -1210,14 +1220,16 @@ impl Shell {
             if let Some(verdict) = verdict.filter(|v| *v != "clean" && !self.rx.closed.contains("spam")) {
                 let junk = self.acting_role(std::slice::from_ref(id)) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
-                let (severity, title) = if verdict == "spam" {
-                    (Severity::Error, "Spam verdict: this message is likely spam")
-                } else { (Severity::Warning, "Spam verdict: this message looks suspicious") };
+                let (severity, title, message) = if verdict == "spam" {
+                    (Severity::Error, "Likely spam", "The mail server flagged this message as likely spam.")
+                } else {
+                    (Severity::Warning, "Suspicious message", "The mail server flagged this message as suspicious.")
+                };
                 v.push(BannerView {
                     key: "spam".into(),
                     severity,
                     title: title.into(),
-                    message: String::new(),
+                    message: message.into(),
                     actions: vec![(a.into(), l.into(), true)],
                     closable: true,
                 });
@@ -2270,8 +2282,8 @@ impl Shell {
         let items = self.tag_rows(&ids, from_list);
         if items.is_empty() { return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
-        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0)
+        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - TAG_PICKER_WIDTH).max(8.0), at.1 + 6.0) };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(TAG_PICKER_WIDTH)
             .with_filter("Tag as…").with_filter_undo();
         m.set_high_contrast(cx.high_contrast());
         self.set_menu_targets(ids, from_list);
@@ -2742,6 +2754,7 @@ impl Shell {
             Part::Sender => self.sender_menu(cx),
             // The recipient line and the visible link toggle the same details.
             Part::ToMe | Part::Details => self.reader.toggle_recipients(),
+            Part::CardDetails(key) => self.reader.toggle_card_details(key),
             // each card's buttons answer that message; the reply bar answers the newest
             Part::CardReply(i) => self.card_answer(cx, Kind::Reply, i as usize),
             Part::QuickReply => self.quick_reply(cx),

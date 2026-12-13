@@ -562,6 +562,8 @@ pub enum Part {
     ToMe,
     /// The visible "Show details" / "Hide details" link beside the recipients.
     Details,
+    /// A conversation message's details link, using its stable reader-local message key.
+    CardDetails(usize),
     /// In a conversation, card `i`'s reply and more buttons, and the quick reply bar.
     CardReply(u16),
     CardMore(u16),
@@ -691,15 +693,18 @@ struct Geo {
     content_h: f32,
     /// The other expanded cards' text bodies (content px), for selecting.
     card_bodies: Vec<(String, Rect)>,
+    attachment_tips: HashMap<Part, String>,
 }
 
 #[derive(Clone, Debug)]
 struct DetailValue {
-    key: (usize, usize),
+    key: DetailKey,
     rect: Rect,
     text: String,
     lines: Vec<Line>,
 }
+
+type DetailKey = (Option<usize>, (usize, usize));
 
 /// The reader's edge scroll timer (a selection drag held past the view's top or bottom) and its period.
 pub const EDGE_TIMER: &str = "mdmail.reader.edge";
@@ -749,10 +754,11 @@ pub struct Reader {
     /// The messages whose header shows its full To/Cc list (the "to me" line was clicked);
     /// a message just opened starts folded.
     recips_open: HashSet<String>,
+    detail_messages: Vec<String>,
     pub brand_tip: Option<String>,
     pub card_brand_tips: HashMap<u16, String>,
     detail_text: SelectableText,
-    detail_selected: Option<(usize, usize)>,
+    detail_selected: Option<DetailKey>,
     /// The open message's conversation as cards (two or more messages); None: one message.
     pub conv: Option<Conv>,
     /// The bodies of the other expanded cards, by message id.
@@ -792,6 +798,8 @@ pub struct Reader {
     /// Where the scroll glides to (the window's animator moves it there), and where it was
     /// when the glide began.
     pub scroll_goal: Option<f32>,
+    /// A restored offset may be beyond the initial layout until the expanded pages have measured.
+    checks_scroll: Option<f64>,
     pub scroll_from: Option<f32>,
     /// The page's picture, drawn in the slot while the view is parked (a popup, a screenshot).
     pub still: Option<(u32, u32, Vec<u8>)>,
@@ -844,6 +852,7 @@ impl Reader {
             banners: Vec::new(),
             unsub_tip: None,
             recips_open: HashSet::new(),
+            detail_messages: Vec::new(),
             brand_tip: None,
             card_brand_tips: HashMap::new(),
             detail_text: SelectableText::new(),
@@ -865,6 +874,7 @@ impl Reader {
             sel_card: None,
             reveal_new: None,
             scroll_goal: None,
+            checks_scroll: None,
             scroll_from: None,
             still: None,
             show_still: false,
@@ -917,6 +927,7 @@ impl Reader {
         self.sel_card = None;
         self.reveal_new = None;
         self.scroll_goal = None;
+        self.checks_scroll = None;
         self.scroll_from = None;
         self.geo.cards.clear();
         self.geo.card_bodies.clear();
@@ -951,6 +962,7 @@ impl Reader {
     pub fn landed(&mut self, seq: u64, id: &str, res: Result<&Value, String>, me: &[String], hide_inline: bool) -> bool {
         if !self.guard.accepts(seq, id) { return false; }
         self.clear_detail_selection();
+        self.geo.detail_values.retain(|v| v.key.0.is_some());
         match res {
             Ok(m) => {
                 self.head = Some(head_of(m, me));
@@ -999,6 +1011,7 @@ impl Reader {
             self.set_body_text(text);
         }
         self.geo.lines_for = None;
+        self.checks_scroll = None;
         self.scroll.set_offset((0.0, 0.0));
     }
 
@@ -1025,18 +1038,43 @@ impl Reader {
 
     /// The header's "to me" line was clicked: show or fold the full recipient list. Kept per
     /// message, so another open (or this one again) finds its own state.
-    pub fn clear_recipients(&mut self) { self.recips_open.clear(); }
+    pub fn clear_recipients(&mut self) {
+        self.clear_detail_selection();
+        self.recips_open.clear();
+        self.detail_messages.clear();
+    }
 
     pub fn toggle_recipients(&mut self) {
         let Some(id) = self.guard.current().map(str::to_string) else { return };
-        if self.recips_open.remove(&id) { self.clear_detail_selection(); }
-        else { self.recips_open.insert(id); }
+        self.toggle_message_details(id, None);
+    }
+
+    pub fn toggle_card_details(&mut self, key: usize) {
+        let Some(id) = self.detail_messages.get(key).cloned() else { return };
+        let Some(i) = self.conv.as_ref().and_then(|c| c.cards.iter().position(|card| card.id == id)) else { return };
+        self.anchor_card(i);
+        self.toggle_message_details(id, Some(key));
+    }
+
+    fn toggle_message_details(&mut self, id: String, owner: Option<usize>) {
+        if self.recips_open.remove(&id) {
+            if self.detail_selected.is_some_and(|(key, _)| key == owner) {
+                self.clear_detail_selection();
+            }
+            self.geo.detail_values.retain(|v| v.key.0 != owner);
+        } else { self.recips_open.insert(id); }
+    }
+
+    fn card_detail_key(&mut self, id: &str) -> usize {
+        if let Some(key) = self.detail_messages.iter().position(|saved| saved == id) { return key; }
+        let key = self.detail_messages.len();
+        self.detail_messages.push(id.into());
+        key
     }
 
     fn clear_detail_selection(&mut self) {
         if self.detail_selected.is_some() { self.release(); }
         self.detail_selected = None;
-        self.geo.detail_values.clear();
     }
 
     /// The toolbar button at a point.
@@ -1071,6 +1109,16 @@ impl Reader {
 
     pub fn part_rect(&self, p: Part) -> Option<Rect> {
         self.geo.parts.iter().filter(|(part, _)| *part == p).find_map(|(_, r)| clip_to_view(*r, self.geo.view))
+    }
+
+    pub(super) fn card_details_probe(&self, id: &str) -> (bool, Option<[f32; 2]>) {
+        let at = self.detail_messages.iter().position(|saved| saved == id)
+            .and_then(|key| self.part_rect(Part::CardDetails(key)));
+        (self.recips_open.contains(id), at.map(|r| [r.cx(), r.cy()]))
+    }
+
+    pub fn attachment_tip(&self, part: Part) -> Option<&str> {
+        self.geo.attachment_tips.get(&part).map(String::as_str)
     }
 
     /// Where the HTML view goes this frame (on screen, clipped to the view); None when the body
@@ -1215,6 +1263,7 @@ impl Reader {
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
+        self.checks_scroll = None;
         self.scroll.set_offset((0.0, f64::from(off)));
         self.drag(x, y);
         true
@@ -1271,6 +1320,7 @@ impl Reader {
         let Some((y, h)) = span else { return };
         let oy = self.scroll.offset().1 as f32;
         let off = tv::reveal(y, y + h, oy, self.geo.view.h, self.geo.content_h);
+        self.checks_scroll = None;
         self.anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
@@ -1284,6 +1334,7 @@ impl Reader {
     }
 
     pub(super) fn scroll_to(&mut self, offset: f64) {
+        self.checks_scroll = None;
         self.open_scroll = false;
         self.anchor = None;
         self.reveal_new = None;
@@ -1294,6 +1345,7 @@ impl Reader {
 
     /// The wheel scrolls the pane; a held card lets go.
     pub fn wheel(&mut self, dx: f32, dy: f32) -> bool {
+        self.checks_scroll = None;
         // the keyboard's ring does not follow a wheel: the action keys go back to the open message
         self.kb_focus = false;
         self.anchor = None;
@@ -1305,6 +1357,7 @@ impl Reader {
 
     /// A scroll key (arrows, pages, Home, End); a held card lets go.
     pub fn scroll_key(&mut self, name: mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
+        self.checks_scroll = None;
         self.anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
@@ -1313,6 +1366,13 @@ impl Reader {
     }
 
     // ---------------- the conversation ----------------
+
+    pub(super) fn check_scroll_offset(&self) -> f64 { self.checks_scroll.unwrap_or(self.scroll.offset().1) }
+
+    pub(super) fn restore_check_scroll(&mut self, offset: f64) {
+        self.open_scroll = false;
+        self.checks_scroll = Some(offset);
+    }
 
     /// How far card `i`'s row is in (a divider that unfolded lets its rows grow in): 0..1.
     pub fn row(&self, i: usize) -> f32 { self.row_frac.get(&i).copied().unwrap_or(1.0) }
@@ -1350,6 +1410,7 @@ impl Reader {
     /// Holds card `i` where it is in the view now: its header stays put while it opens or closes
     /// and while bodies above it load.
     pub fn anchor_card(&mut self, i: usize) {
+        self.checks_scroll = None;
         let oy = self.scroll.offset().1 as f32;
         if let Some(&(_, top, ..)) = self.geo.cards.iter().find(|(c, ..)| *c == i) { self.anchor = Some((i, top - oy)); }
     }
@@ -1357,6 +1418,7 @@ impl Reader {
     /// Scrolls the least that brings card `i`'s header into view (the keyboard went there), and
     /// holds it there.
     pub fn reveal_card(&mut self, i: usize) {
+        self.checks_scroll = None;
         let Some(&(_, top, head, _)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return };
         let oy = self.scroll.offset().1 as f32;
         let off = tv::reveal(top - 8.0, head + 8.0, oy, self.geo.view.h, self.geo.content_h);
@@ -1844,6 +1906,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     rd.geo.view = view;
     rd.geo.parts.clear();
     rd.geo.detail_values.clear();
+    rd.geo.attachment_tips.clear();
     rd.geo.web = None;
     rd.geo.cards.clear();
     rd.geo.card_bodies.clear();
@@ -1857,6 +1920,12 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // (kit .tmsg.collapsed: 10 + 28 + 10 and the 1 px border = 50 high, 8 apart; .tmore 16 high)
     let row_h = 50.0;
     let main_i = rd.conv.as_ref().map(|c| c.main).unwrap_or(0);
+    if let Some((Some(owner), _)) = rd.detail_selected {
+        let open = rd.detail_messages.get(owner).zip(rd.conv.as_ref()).is_some_and(|(id, c)| {
+            c.cards.iter().enumerate().any(|(i, card)| card.id == *id && c.is_open(i))
+        });
+        if !open { rd.clear_detail_selection(); }
+    }
     // in a conversation the open message's card opens and closes like the others: its body shows
     // while it is open (or on its way), its page only once the card stands still
     let main_frac = if conv { rd.frac(main_i) } else { 1.0 };
@@ -1891,11 +1960,12 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the body's column: in a conversation 59 px into the card, as the mock has it (x 742)
     let bx = if conv { pad + 59.0 } else { m.body_x.min((w / 4.0).max(pad)) };
     let bw = (w - bx - if conv { pad + 15.0 } else { pad }).max(80.0);
+    let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused, senders: sender_look };
     // the cards above the open message's: where each starts and how tall it is now
     let mut places: Vec<(f32, f32)> = vec![(0.0, 0.0); entries.len()];
     let mut layouts: HashMap<usize, CardLayout> = HashMap::new();
     for (k, e) in entries.iter().enumerate().take(main_at) {
-        let h = entry_height(p, m, rd, *e, bw, &mut layouts);
+        let h = entry_height(p, cols, m, rd, *e, &geo_c, &mut layouts);
         places[k] = (y, h);
         y += h + 8.0 * rd.row(e.first());
     }
@@ -1926,10 +1996,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             for (i, (_, label, _)) in b.actions.iter().enumerate() {
                 bar = bar.action_with(i as u32, label.clone(), if i == 0 { infobar::ActionKind::Secondary } else { infobar::ActionKind::Subtle });
             }
-            bar = bar.inline_actions(true);
-            // the spam and remote-images bars wrap their message beside the buttons (the mock's
-            // .ib-actions at the right), and fall back to the bottom row when that is too narrow
-            if b.key == "spam" || b.key == "images" { bar = bar.side_actions(true); }
+            // Spam keeps the full width for its explanation and places the action below it.
+            bar = bar.inline_actions(b.key != "spam");
+            if b.key == "images" { bar = bar.side_actions(true); }
         }
         bar
     }).collect();
@@ -1980,7 +2049,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the cards under it, then the quick reply bar (62 high)
     let mut ya = card_top + card_h + 8.0;
     for (k, e) in entries.iter().enumerate().skip(main_at + 1) {
-        let h = entry_height(p, m, rd, *e, bw, &mut layouts);
+        let h = entry_height(p, cols, m, rd, *e, &geo_c, &mut layouts);
         places[k] = (ya, h);
         ya += h + 8.0 * rd.row(e.first());
     }
@@ -2005,7 +2074,12 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         };
         rd.geo.cards.push((e.first(), t, head_end, t + h));
     }
-    if conv { settle_scroll(rd, view.h, content_h); }
+    if let Some(offset) = rd.checks_scroll.filter(|_| rd.reveal_new.is_none() && rd.scroll_goal.is_none()) {
+        rd.scroll.set_offset((0.0, offset));
+    } else if conv {
+        rd.checks_scroll = None;
+        settle_scroll(rd, view.h, content_h);
+    }
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
     // in from there, so the slot starts that much to the left
     // a page wider than that column (a fixed-width newsletter) takes the reader's full width
@@ -2061,7 +2135,6 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         rd.geo.tools = buttons.into_iter().filter_map(|(t, r)| clip_to_view(to_screen(r), view).map(|r| (t, r))).collect();
         rd.geo.hidden_tools = hidden;
     }
-    let geo_c = CardGeo { w, pad, bx, bw, view, focused: look.focused, senders: sender_look };
     rd.brand_tip = None;
     rd.card_brand_tips.clear();
     rd.card_page_w = bw + WEB_MARGIN;
@@ -2072,7 +2145,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let main_card = Rect::new(pad, card_top, w - 2.0 * pad, card_h);
     // the open message's card, collapsed: a row like the others
     if conv && main_frac <= 0.0 {
-        rd.clear_detail_selection();
+        if rd.detail_selected.is_some_and(|(owner, _)| owner.is_none()) { rd.clear_detail_selection(); }
         draw_row(p, cols, m, rd, main_i, main_card, &geo_c, to_screen);
     } else {
         // part way open or closed: its content is cut at the card's edge
@@ -2094,10 +2167,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             star.x - 12.0
         };
         draw_sender_header(p, cols, m, rd, &head, &geo_c,
-            FromLine { av, tx, date_right, card: None, visible: !conv || av.y < main_card.bottom() }, to_screen);
+            FromLine { av, tx, date_right, card: None, card_details: None, visible: !conv || av.y < main_card.bottom() }, to_screen);
         if let Some((items, _)) = details {
             let panel = Rect::new(detail_x, from_y + meta.height, panel_w, 0.0);
-            draw_details(p, cols, m, rd, items, panel, &geo_c, to_screen);
+            draw_details(p, cols, m, rd, &items, panel, &geo_c, None, to_screen);
         }
         // With details open, only the sender row can collapse the card.
         if conv {
@@ -2205,7 +2278,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 let (c, r) = (i % cols_n, i / cols_n);
                 let card = Rect::new(ax + c as f32 * (m.att_w + 12.0), att_y + 30.0 + r as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
                 let hot = rd.hover_part == Some(Part::Att(i as u16));
-                att_card(p, cols, m, card, a, hot, true);
+                if att_card(p, cols, m, card, a, hot, true) {
+                    rd.geo.attachment_tips.insert(Part::Att(i as u16), a.name.clone());
+                }
                 // the buttons (kit `.btn.xs.icon`): download, then more, 28 wide each
                 let more = Rect::new(card.right() - 6.0 - tk::BTN_H_SMALL, card.cy() - tk::BTN_H_SMALL / 2.0, tk::BTN_H_SMALL, tk::BTN_H_SMALL);
                 let save = Rect::new(more.x - 4.0 - tk::BTN_H_SMALL, card.cy() - tk::BTN_H_SMALL / 2.0, tk::BTN_H_SMALL, tk::BTN_H_SMALL);
@@ -2302,7 +2377,7 @@ fn on_screen(r: Rect, view: Rect) -> bool {
     clip_to_view(r, view).is_some()
 }
 
-fn clip_to_view(r: Rect, view: Rect) -> Option<Rect> {
+pub(super) fn clip_to_view(r: Rect, view: Rect) -> Option<Rect> {
     let x = r.x.max(view.x);
     let y = r.y.max(view.y);
     let w = r.right().min(view.right()) - x;
@@ -2315,12 +2390,8 @@ struct FromLine {
     tx: f32,
     date_right: f32,
     card: Option<u16>,
+    card_details: Option<usize>,
     visible: bool,
-}
-
-fn sender_header_height(m: &Metrics, head: &Head) -> f32 {
-    let lines = if !head.to.is_empty() && !head.cc.is_empty() { 3.0 } else { 2.0 };
-    lines * 18.0 * m.text_scale.max(1.0)
 }
 
 const HEADER_ACTION_H: f32 = 32.0;
@@ -2399,9 +2470,9 @@ impl DetailText {
     }
 }
 
-enum DetailItem<'a> {
+enum DetailItem {
     Rule(f32),
-    Label { text: &'a str, section: bool, rect: Rect },
+    Label { text: String, section: bool, rect: Rect },
     Value {
         key: (usize, usize), value: DetailText, rect: Rect, layout: Layout<mdshared_ui::gfx::Brush>,
         chip: Option<(DetailChip, Rect)>,
@@ -2410,7 +2481,7 @@ enum DetailItem<'a> {
 
 /// Place the two pairs of sections on aligned rows and give Spam analysis its own full row.
 /// Below the width needed for two useful columns, keep the same reading order in one column.
-fn layout_details<'a>(p: &Painter, cols: &Colours, m: &Metrics, d: &'a Details, width: f32, hc: bool) -> (Vec<DetailItem<'a>>, f32) {
+fn layout_details(p: &Painter, cols: &Colours, m: &Metrics, d: &Details, width: f32, hc: bool) -> (Vec<DetailItem>, f32) {
     let pal = cols.pal;
     let scale = m.text_scale.max(1.0);
     let gap = 30.0;
@@ -2432,7 +2503,7 @@ fn layout_details<'a>(p: &Painter, cols: &Colours, m: &Metrics, d: &'a Details, 
             items.push(DetailItem::Rule(yy));
             yy += 10.0;
         }
-        items.push(DetailItem::Label { text: name, section: true, rect: Rect::new(x, yy, w, pitch) });
+        items.push(DetailItem::Label { text: (*name).into(), section: true, rect: Rect::new(x, yy, w, pitch) });
         yy += pitch + 3.0;
         let label_w = (110.0 * scale).min(w * 0.44);
         let row_inset = (label_w + 8.0).min(w * 0.55);
@@ -2513,7 +2584,7 @@ fn layout_details<'a>(p: &Painter, cols: &Colours, m: &Metrics, d: &'a Details, 
                 chip_row_h = chip_row_h.max(box_h);
                 xx
             } else {
-                items.push(DetailItem::Label { text: label, section: false,
+                items.push(DetailItem::Label { text: label.clone(), section: false,
                     rect: Rect::new(x, yy + pad_y, label_w, pitch) });
                 x + row_inset
             };
@@ -2527,25 +2598,26 @@ fn layout_details<'a>(p: &Painter, cols: &Colours, m: &Metrics, d: &'a Details, 
     (items, bottom)
 }
 
-fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, items: Vec<DetailItem<'_>>,
-    area: Rect, g: &CardGeo<'_>, to_screen: impl Fn(Rect) -> Rect) {
+fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, items: &[DetailItem],
+    area: Rect, g: &CardGeo<'_>, owner: Option<usize>, to_screen: impl Fn(Rect) -> Rect) {
     let pal = cols.pal;
     let hc = g.senders.high_contrast;
     let small = m.text_small - m.text_scale.max(1.0);
     let at = |r: Rect| Rect::new(r.x + area.x, r.y + area.y, r.w, r.h);
     for item in items {
         match item {
-            DetailItem::Rule(y) => p.fill(at(Rect::new(0.0, y, area.w, 1.0)), pal.line),
+            DetailItem::Rule(y) => p.fill(at(Rect::new(0.0, *y, area.w, 1.0)), pal.line),
             DetailItem::Label { text, section, rect } => {
-                let r = at(rect);
-                if section {
+                let r = at(*rect);
+                if *section {
                     p.text(Face::Semibold, small, r.x, r.cy(), &text.to_ascii_uppercase(), pal.muted, r.w);
                 } else {
                     p.text(Face::Ui, m.text_small, r.x, r.cy(), text, pal.muted, r.w);
                 }
             }
             DetailItem::Value { key, value, rect, layout, chip } => {
-                let r = at(rect);
+                let key = (owner, *key);
+                let r = at(*rect);
                 let screen = to_screen(r);
                 let visible = on_screen(screen, g.view);
                 let active = rd.detail_selected == Some(key) && rd.detail_text.text() == value.text;
@@ -2554,7 +2626,7 @@ fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i
                 if active { rd.detail_text.set_lines(&lines); }
                 if !visible { continue; }
                 if let Some((chip, bounds)) = chip {
-                    let bounds = at(bounds);
+                    let bounds = at(*bounds);
                     let (fill, line, ink) = chip.severity.map_or((pal.field, pal.line, pal.muted), |s| {
                         let colors = infobar::severity_colors_in(s, &pal, hc);
                         (colors.fill, colors.line, colors.ink)
@@ -2571,7 +2643,7 @@ fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i
                     paint_detail_text(p, r, &layout);
                     p.restore(clip);
                 }
-                rd.geo.detail_values.push(DetailValue { key, rect: screen, text: value.text, lines });
+                rd.geo.detail_values.push(DetailValue { key, rect: screen, text: value.text.clone(), lines });
             }
         }
     }
@@ -2670,16 +2742,16 @@ fn header_meta(p: &mut Painter, m: &Metrics, head: &Head, room: f32, full_w: f32
 /// Draw the same sender identity in the main message and in expanded conversation cards.
 fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, head: &Head,
     g: &CardGeo<'_>, line: FromLine, to_screen: impl Fn(Rect) -> Rect) {
-    let FromLine { av, tx, date_right, card, visible } = line;
+    let FromLine { av, tx, date_right, card, card_details, visible } = line;
     let pal = cols.pal;
     let top = av.y;
     let pitch = 18.0 * m.text_scale.max(1.0);
     let y = top + pitch / 2.0;
     let meta_y = y + pitch;
     let hc = g.senders.high_contrast;
-    // the open message's sender and its "to me" line are clickable (the window's reader_part);
-    // a conversation card's header collapses the card instead, so it is not
-    let open = card.is_none() && rd.recipients_open();
+    let open = if let Some(key) = card_details {
+        rd.recips_open.contains(&rd.detail_messages[key])
+    } else { card.is_none() && rd.recipients_open() };
     let pic = (visible && on_screen(to_screen(av), g.view)).then(|| g.senders.picture(&head.avatar_sender)).flatten();
     super::senders::avatar(p, cols, av, &head.from, &head.initials, pic.as_ref());
     let brand_tip = pic.and_then(|p| p.brand_tip);
@@ -2725,7 +2797,8 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     p.text(Face::Ui, m.text_small, date_right - date_w, if date_below { meta_y } else { y }, &head.date, pal.muted, date_w);
     let inner_pad = if rd.conv.is_some() || card.is_some() { 15.0 } else { 0.0 };
     let full_w = (g.w - tx - g.pad - inner_pad).max(1.0);
-    let meta = header_meta(p, m, head, room, full_w, open, card.is_none() && (rd.is_ready() || open));
+    let meta = header_meta(p, m, head, room, full_w, open,
+        card_details.is_some() || (card.is_none() && (rd.is_ready() || open)));
     let link_reserve = meta.link.filter(|(_, _, below)| !below)
         .map_or(0.0, |(_, w, _)| w + if meta.label.is_empty() { 0.0 } else { 10.0 });
     let badge_reserve = meta.badge.map_or(0.0, |(_, w)| w + 8.0);
@@ -2744,10 +2817,11 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
         let (x, yy) = if below { (tx, meta_y + if meta.cc { 2.0 * pitch } else { pitch }) }
             else { (next_x + if next_x > tx { 10.0 } else { 0.0 }, meta_y) };
         let r = Rect::new(x, yy - pitch / 2.0, width, pitch);
-        let ink = if rd.hover_part == Some(Part::Details) { pal.text } else { pal.accent };
+        let part = card_details.map_or(Part::Details, Part::CardDetails);
+        let ink = if rd.hover_part == Some(part) { pal.text } else { pal.accent };
         let drawn = p.text(Face::Ui, m.text_small, x, yy, label, ink, (width - 16.0).max(1.0));
         if width >= 16.0 { p.icon(if open { icons::UP } else { icons::DOWN }, 12.0, x + drawn + 9.0, yy, ink); }
-        rd.geo.parts.push((Part::Details, to_screen(r)));
+        rd.geo.parts.push((part, to_screen(r)));
         if !below { next_x = r.right(); }
     }
     if let Some((label, width)) = meta.badge {
@@ -2756,10 +2830,10 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
 }
 
 /// Where the parts of an expanded card (not the open message's) go, from its top.
-#[derive(Clone, Debug, Default)]
 struct CardLayout {
     head_h: f32,
-    lines_h: f32,
+    meta_h: f32,
+    details: Vec<DetailItem>,
     images_y: Option<f32>,
     body_y: f32,
     body_h: f32,
@@ -2769,11 +2843,16 @@ struct CardLayout {
     full: f32,
 }
 
-fn card_layout(p: &mut Painter, m: &Metrics, b: &CardBody, bw: f32) -> CardLayout {
-    let lines_h = sender_header_height(m, &b.head);
-    let head_h = 15.0 + lines_h.max(32.0) + 6.0;
-    let mut y = head_h + 4.0;
+fn card_layout(p: &mut Painter, cols: &Colours, m: &Metrics, b: &CardBody, g: &CardGeo, open: bool) -> CardLayout {
+    let bw = g.bw;
     let ready = b.state == Shown::Ready;
+    let room = (g.w - g.pad - 95.0 - g.bx).max(0.0);
+    let meta_h = header_meta(p, m, &b.head, room, (g.w - g.bx - g.pad - 15.0).max(1.0), open, ready).height;
+    let (details, details_h) = if open {
+        layout_details(p, cols, m, &b.head.details, (g.w - 2.0 * (g.pad + 15.0)).max(1.0), g.senders.high_contrast)
+    } else { (Vec::new(), 0.0) };
+    let head_h = 15.0 + meta_h.max(32.0) + 6.0;
+    let mut y = head_h + details_h + 4.0;
     let images_y = (ready && b.html && b.images_blocked).then(|| { let v = y; y += 30.0 + 8.0; v });
     let body_y = y;
     let body_h = match &b.state {
@@ -2786,16 +2865,17 @@ fn card_layout(p: &mut Painter, m: &Metrics, b: &CardBody, bw: f32) -> CardLayou
     let pill_y = (ready && !b.html && b.quote_at.is_some()).then(|| { let v = y + 8.0; y += 28.0; v });
     let cols_n = ((bw + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
     let att_y = (!b.atts.is_empty()).then(|| { let v = y + 10.0; y += 10.0 + 30.0 + b.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0); v });
-    CardLayout { head_h, lines_h, images_y, body_y, body_h, pill_y, att_y, cols_n, full: y + 15.0 }
+    CardLayout { head_h, meta_h, details, images_y, body_y, body_h, pill_y, att_y, cols_n, full: y + 15.0 }
 }
 
 /// How tall a line of the conversation (not the open message's card) is this frame.
-fn entry_height(p: &mut Painter, m: &Metrics, rd: &Reader, e: Entry, bw: f32, layouts: &mut HashMap<usize, CardLayout>) -> f32 {
+fn entry_height(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &Reader, e: Entry, g: &CardGeo, layouts: &mut HashMap<usize, CardLayout>) -> f32 {
     let Entry::Card(i) = e else { return 16.0 };
     let frac = rd.frac(i);
     if frac <= 0.0 { return 50.0 * rd.row(i); }
-    let Some(b) = rd.conv.as_ref().and_then(|c| c.cards.get(i)).and_then(|c| rd.cards.get(&c.id)) else { return 50.0 };
-    let l = card_layout(p, m, b, bw);
+    let Some(card) = rd.conv.as_ref().and_then(|c| c.cards.get(i)) else { return 50.0 };
+    let Some(b) = rd.cards.get(&card.id) else { return 50.0 };
+    let l = card_layout(p, cols, m, b, g, b.state == Shown::Ready && rd.recips_open.contains(&card.id));
     let h = tv::between(50.0, l.full, frac);
     layouts.insert(i, l);
     h
@@ -2897,10 +2977,19 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
     let (top, tx) = (r.y + 15.0, g.bx);
     let av = Rect::new(r.x + 15.0, top, 32.0, 32.0);
     let date_right = card_buttons(p, m, &pal, rd, i, Rect::new(r.right() - 15.0 - 32.0, top, 32.0, 32.0), to_screen);
+    let card_details = (b.state == Shown::Ready).then(|| rd.card_detail_key(&id));
     draw_sender_header(p, cols, m, rd, &b.head, g,
-        FromLine { av, tx, date_right, card: Some(i as u16), visible: av.y < r.bottom() }, &to_screen);
+        FromLine { av, tx, date_right, card: Some(i as u16), card_details, visible: av.y < r.bottom() }, |part| {
+            let screen = to_screen(part);
+            clip_to_view(screen, to_screen(r)).unwrap_or_default()
+        });
+    if still && !l.details.is_empty() {
+        let panel = Rect::new(r.x + 15.0, top + l.meta_h, (r.w - 30.0).max(1.0), 0.0);
+        draw_details(p, cols, m, rd, &l.details, panel, g, card_details, to_screen);
+    }
     // a click on the header collapses the card (its buttons come first)
-    rd.geo.parts.push((Part::Thread(i as u16), to_screen(Rect::new(r.x, r.y, r.w, l.head_h.min(r.h)))));
+    let collapse_h = if l.details.is_empty() { l.head_h } else { 15.0 + 18.0 * m.text_scale.max(1.0) };
+    rd.geo.parts.push((Part::Thread(i as u16), to_screen(Rect::new(r.x, r.y, r.w, collapse_h.min(r.h)))));
     // its page's remote pictures are blocked: a quiet line offers them
     if let Some(iy) = l.images_y {
         let strip = Rect::new(tx, r.y + iy, g.bw, 30.0);
@@ -2973,8 +3062,11 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
             let (c, row) = (k % l.cols_n, k / l.cols_n);
             let card = Rect::new(tx + c as f32 * (m.att_w + 12.0), ay + 30.0 + row as f32 * (m.att_h + 10.0), m.att_w, m.att_h);
             let hot = rd.hover_part == Some(Part::CardAtt(i as u16, k as u16));
-            att_card(p, cols, m, card, a, hot, false);
-            rd.geo.parts.push((Part::CardAtt(i as u16, k as u16), to_screen(card)));
+            let part = Part::CardAtt(i as u16, k as u16);
+            if att_card(p, cols, m, card, a, hot, false) {
+                rd.geo.attachment_tips.insert(part, a.name.clone());
+            }
+            rd.geo.parts.push((part, to_screen(card)));
         }
     }
     p.restore(cl);
@@ -2994,7 +3086,7 @@ fn quote_pill(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, h
 
 /// An attachment card: the picture's thumbnail or the kind's tile, the name and the size (with
 /// `buttons`, room is left at the right for its save and more buttons).
-fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow, hot: bool, buttons: bool) {
+fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow, hot: bool, buttons: bool) -> bool {
     let pal = cols.pal;
     p.frame(card, m.radius + 2.0, if hot { pal.hover } else { card_fill(&pal) }, pal.line);
     let side = (card.h - 14.0).min(36.0);
@@ -3009,8 +3101,34 @@ fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow
     let end = if buttons { card.right() - 6.0 - tk::BTN_H_SMALL - 4.0 - tk::BTN_H_SMALL } else { card.right() - 8.0 };
     let tw = (end - tile.right() - 14.0).max(10.0);
     let scale = m.text_scale.max(1.0);
-    p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0 * scale, &a.name, pal.text, tw);
+    let name = attachment_label(&a.name, tw, |text| p.measure(Face::Ui, m.text, text));
+    p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0 * scale, &name, pal.text, tw);
     p.text(Face::Ui, m.text_caption, tile.right() + 10.0, card.cy() + 9.0 * scale, &a.size, pal.muted, tw);
+    name != a.name
+}
+
+fn attachment_label(name: &str, width: f32, mut measure: impl FnMut(&str) -> f32) -> std::borrow::Cow<'_, str> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if measure(name) <= width { return name.into(); }
+    let (base, suffix) = name.rfind('.').filter(|&dot| dot > 0 && dot + 1 < name.len())
+        .map_or((name, ""), |dot| name.split_at(dot));
+    let (base, suffix) = if measure(&format!("…{suffix}")) <= width { (base, suffix) } else { (name, "") };
+    let mut boundaries: Vec<_> = base.grapheme_indices(true).map(|(at, _)| at).collect();
+    boundaries.push(base.len());
+    let count = boundaries.len() - 1;
+    let candidate = |kept: usize| {
+        let left = boundaries[kept.div_ceil(2)];
+        let right = boundaries[count - kept / 2];
+        format!("{}…{}{suffix}", &base[..left], &base[right..])
+    };
+    let (mut fits, mut too_many) = (0, count);
+    while fits + 1 < too_many {
+        let mid = (fits + too_many) / 2;
+        if measure(&candidate(mid)) <= width { fits = mid; }
+        else { too_many = mid; }
+    }
+    candidate(fits).into()
 }
 
 /// The quoted reply in a text body, as the mock has it: a bar and small muted text drawn over
@@ -3194,9 +3312,39 @@ mod tests {
         rd.opening("a", None, &[]);
         if ready { rd.shown = Shown::Ready; }
         if open { rd.toggle_recipients(); }
-        let line = FromLine { av: Rect::new(20.0, 20.0, 32.0, 32.0), tx: 70.0, date_right, card, visible: true };
+        let card_details = card.filter(|_| ready).map(|_| rd.card_detail_key("earlier"));
+        let line = FromLine { av: Rect::new(20.0, 20.0, 32.0, 32.0), tx: 70.0, date_right, card, card_details, visible: true };
         draw_sender_header(&mut p, &cols, &m, &mut rd, head, &g, line, |r| r);
         rd.geo.parts
+    }
+
+    #[test]
+    fn earlier_expanded_message_offers_its_own_details() {
+        let parts = header_geometry(&head_with("ann@example.test"), Some(0), false, 505.0, true);
+        assert!(parts.iter().any(|(part, _)| matches!(part, Part::CardDetails(_))));
+
+        let mut rd = Reader::new();
+        rd.opening("main", None, &[]);
+        let cards = ["earlier", "another", "main"].map(|id| tv::Card { id: id.into(), ..Default::default() });
+        rd.conv = Some(Conv::new(cards.clone().to_vec(), "main"));
+        let first = rd.card_detail_key("earlier");
+        let second = rd.card_detail_key("another");
+        rd.toggle_card_details(first);
+        assert!(rd.recips_open.contains("earlier"));
+        assert!(!rd.recips_open.contains("another") && !rd.recipients_open());
+        rd.conv = Some(Conv::new(vec![cards[1].clone(), cards[0].clone(), cards[2].clone()], "main"));
+        rd.toggle_card_details(second);
+        rd.toggle_card_details(first);
+        assert!(rd.recips_open.contains("another") && !rd.recips_open.contains("earlier"));
+    }
+
+    #[test]
+    fn attachment_label_elides_the_basename_and_keeps_the_extension() {
+        let width = |text: &str| text.chars().count() as f32;
+        assert_eq!(attachment_label("Budget-2026.xlsx", 12.0, width), "Bud…026.xlsx");
+        assert_eq!(attachment_label("invite.ics", 10.0, width), "invite.ics");
+        assert_eq!(attachment_label("README", 5.0, width), "RE…ME");
+        assert_eq!(attachment_label("a\u{301}bcdef.pdf", 8.0, width), "a\u{301}…f.pdf");
     }
 
     #[test]
@@ -3454,7 +3602,7 @@ mod tests {
         rd.geo.view = viewport;
         p.offset(3.0, 7.0);
         p.clip(viewport);
-        draw_details(&mut p, &normal, &m, &mut rd, items, area, &g, |r| r);
+        draw_details(&mut p, &normal, &m, &mut rd, &items, area, &g, None, |r| r);
         assert!(rd.press(viewport.x + 2.0, viewport.cy(), Mods::default(), 1));
         rd.release();
         rd.selection_text().select_all();
@@ -3463,7 +3611,7 @@ mod tests {
         let paints = [&normal, &contrast].map(|cols| {
             let (items, _) = layout_details(&p, cols, &m, &details, area.w, false);
             DETAIL_TEXT_PAINTS.set(0);
-            draw_details(&mut p, cols, &m, &mut rd, items, area, &g, |r| r);
+            draw_details(&mut p, cols, &m, &mut rd, &items, area, &g, None, |r| r);
             DETAIL_TEXT_PAINTS.get()
         });
         assert_eq!(paints, [1, 2], "one base paint, plus one visible highlight pass in high contrast");
