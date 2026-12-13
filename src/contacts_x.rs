@@ -417,15 +417,26 @@ pub fn build_card(orig: Option<&Value>, f: &Form, fields: &[Field]) -> Result<Ma
         if !unchanged { e.insert("date".into(), parse_date_text(a)?); }
         Ok(Some(e))
     })?);
-    let (set, clear): (Vec<_>, Vec<_>) = f.category_changes.iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case(crate::contacts::FAVOURITE))
-        .map(|(name, add)| (name.as_str(), *add)).partition(|(_, add)| *add);
-    if !set.is_empty() || !clear.is_empty() {
-        let set: Vec<_> = set.into_iter().map(|(name, _)| name).collect();
-        let clear: Vec<_> = clear.into_iter().map(|(name, _)| name).collect();
-        out.insert("keywords".into(), crate::contacts::keywords_with(orig.unwrap_or(&Value::Null), &set, &clear));
+    if let Some(keywords) = changed_categories(orig.unwrap_or(&Value::Null), &f.category_changes) {
+        out.insert("keywords".into(), keywords);
     }
     Ok(out)
+}
+
+fn changed_categories(card: &Value, changes: &[(String, bool)]) -> Option<Value> {
+    use crate::contacts::{category_key, keywords, keywords_with, FAVOURITE};
+    let mut touched = std::collections::BTreeMap::new();
+    for (name, on) in changes.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(FAVOURITE)) {
+        let choice = touched.entry(category_key(name)).or_insert(None);
+        if *on && choice.is_none() { *choice = Some(name.as_str()); }
+    }
+    if touched.is_empty() { return None; }
+    let set: Vec<_> = touched.values().filter_map(|name| *name).collect();
+    let prior = keywords(card);
+    let clear: Vec<_> = prior.iter().map(String::as_str).filter(|name| {
+        touched.get(&category_key(name)).is_some_and(|selected| *selected != Some(*name))
+    }).collect();
+    Some(keywords_with(card, &set, &clear))
 }
 
 /// Update only changed properties and map entries. Keep the other rows out of the request,
@@ -459,14 +470,23 @@ pub fn patch_contact(orig: &Value, card: &mut Map<String, Value>) {
 
 pub(crate) const CONTACT_CHANGED: &str = "This contact was changed elsewhere. Reload to see the changes, then edit again.";
 
-fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<String, Value>) -> Result<Vec<Value>, String> {
+fn update_contact(c: &Client, account: &str, id: &str, orig: &Value, patch: Map<String, Value>, category_changes: &[(String, bool)]) -> Result<Vec<Value>, String> {
+    use crate::contacts::{category_key, keywords};
+    use std::collections::BTreeSet;
     let paths: Vec<_> = patch.keys().map(|path| format!("/{path}")).collect();
+    let touched: BTreeSet<_> = category_changes.iter().map(|(name, _)| category_key(name)).collect();
+    let category_aliases = |card: &Value| {
+        keywords(card).into_iter().filter(|name| touched.contains(&category_key(name))).collect::<BTreeSet<_>>()
+    };
+    let original_aliases = category_aliases(orig);
     for attempt in 0..2 {
         let (live, state) = crate::contacts::read_card(c, account, id)?;
         let live = live.ok_or("That contact is gone.")?;
         // An absent key is part of the opening snapshot too. A concurrent add can
         // pick the same map key, even if both editors started with no entries.
-        if paths.iter().any(|ptr| orig.pointer(ptr) != live.pointer(ptr)) {
+        // An alias added under a different spelling can collide without sharing a JSON path.
+        if paths.iter().any(|ptr| orig.pointer(ptr) != live.pointer(ptr))
+            || (!touched.is_empty() && category_aliases(&live) != original_aliases) {
             return Err(CONTACT_CHANGED.into());
         }
         #[cfg(test)]
@@ -776,7 +796,7 @@ pub fn save_contact(c: &Client, orig: Option<&Value>, f: &Form, fields: &[Field]
                 let mut patch = card.clone();
                 patch_contact(orig.expect("an update has an original card"), &mut patch);
                 if patch.is_empty() { return Ok(crate::calendar::ns(&c.account_for(CAP), &acc, id)); }
-                update_contact(c, &acc, id, orig.expect("an update has an original card"), patch)?
+                update_contact(c, &acc, id, orig.expect("an update has an original card"), patch, &f.category_changes)?
             }
             None => {
                 let mut cc = card.clone();
@@ -844,11 +864,81 @@ pub fn dupe_groups() -> Vec<Vec<Value>> {
     }).collect()
 }
 
-pub fn card_summary(c: &Value) -> String {
+pub fn card_summary(c: &Value) -> Vec<String> {
     let mut bits: Vec<String> = entries(c, "emails").iter().filter_map(|(_, e)| e["address"].as_str().map(String::from)).collect();
     bits.extend(entries(c, "phones").iter().filter_map(|(_, p)| p["number"].as_str().map(String::from)));
     if let Some(u) = c["updated"].as_str().and_then(|s| s.get(..10)) { bits.push(format!("changed {u}")); }
-    bits.join(" · ")
+    bits
+}
+
+pub struct DuplicateLabel {
+    pub name: String,
+    pub book: String,
+    pub details: Vec<String>,
+}
+
+impl DuplicateLabel {
+    pub fn confirmation_line(&self) -> String {
+        std::iter::once(&self.name).chain(&self.details).chain([&self.book])
+            .map(String::as_str).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn label_values(card: &Value, map: &str, property: &str) -> Vec<String> {
+    card[map].as_object().into_iter().flat_map(|values| values.values())
+        .filter_map(|entry| entry[property].as_str()).map(one_line).filter(|s| !s.is_empty()).collect()
+}
+
+/// Give each candidate an identifiable label, even for records that share a name, email
+/// and address book. Prefer contact data that the user can recognize.
+pub fn duplicate_labels(cards: &[Value]) -> Vec<DuplicateLabel> {
+    use std::collections::{BTreeSet, HashMap};
+    let mut labels: Vec<_> = cards.iter().map(|card| {
+        let name = one_line(&crate::contact_merge::review_name(card));
+        let books: Vec<_> = card["addressBookIds"].as_object().into_iter().flatten()
+            .filter(|(_, on)| **on == true).map(|(id, _)| crate::contacts::book_info(id)
+                .map(|(name, _)| one_line(&name)).unwrap_or_else(|| "Unknown address book".into())).collect();
+        let book = if books.is_empty() { "No address book".into() } else { books.join(", ") };
+        DuplicateLabel { name, book, details: vec![] }
+    }).collect();
+    let emails: Vec<_> = cards.iter().map(|card| label_values(card, "emails", "address")).collect();
+    let mut frequency = HashMap::new();
+    for (label, emails) in labels.iter().zip(&emails) {
+        for email in emails.iter().map(|email| email.to_lowercase()).collect::<BTreeSet<_>>() {
+            *frequency.entry((label.name.to_lowercase(), email)).or_insert(0) += 1;
+        }
+    }
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, (label, emails)) in labels.iter_mut().zip(&emails).enumerate() {
+        let name = label.name.to_lowercase();
+        let email = emails.iter().find(|email| frequency[&(name.clone(), email.to_lowercase())] == 1)
+            .or_else(|| emails.first());
+        label.details.extend(email.filter(|email| **email != label.name).cloned());
+        groups.entry(label.confirmation_line().to_lowercase()).or_default().push(i);
+    }
+    for collided in groups.values().filter(|group| group.len() > 1) {
+        let details: Vec<Vec<_>> = collided.iter().map(|&i| {
+            let card = &cards[i];
+            label_values(card, "phones", "number").into_iter()
+                .chain(label_values(card, "organizations", "name"))
+                .chain(label_values(card, "titles", "name")).collect()
+        }).collect();
+        let mut frequency = HashMap::new();
+        for row in &details {
+            for detail in row.iter().map(|value| value.to_lowercase()).collect::<BTreeSet<_>>() {
+                *frequency.entry(detail).or_insert(0) += 1;
+            }
+        }
+        for (&i, row) in collided.iter().zip(details) {
+            let unique = row.into_iter().find(|detail| frequency[&detail.to_lowercase()] == 1);
+            labels[i].details.push(unique.unwrap_or_else(|| format!("Card {}", cards[i]["id"].as_str().unwrap_or_default())));
+        }
+    }
+    labels
 }
 
 pub fn dupe_ids() -> std::collections::HashSet<String> {
@@ -1091,6 +1181,9 @@ pub fn import_batch(cards: &[Value], dupes: &[usize], skip: bool, book: &str) ->
     cards.iter().enumerate().filter(|(i, card)| !crate::contacts::is_group(card) && !(skip && dupes.contains(i))).map(|(_, c)| {
         let mut c = c.clone();
         let o = c.as_object_mut().unwrap();
+        if let Some(keywords) = o.get_mut("keywords").and_then(Value::as_object_mut) {
+            crate::contacts::deduplicate_category_keys(keywords);
+        }
         o.remove("id");
         o.insert("addressBookIds".into(), json!({ book: true }));
         if !o.contains_key("uid") { o.insert("uid".into(), json!(new_uid())); }

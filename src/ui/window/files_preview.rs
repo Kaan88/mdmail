@@ -254,8 +254,13 @@ impl FilePreview {
         let head = Rect::new(r.x, r.y, r.w, 52.0);
         let stage = Rect::new(r.x, head.bottom(), r.w, (r.h - head.h).max(1.0));
         let strip_h = self.gallery_height();
-        let details = if self.details { stage.w.min(280.0) } else { 0.0 };
-        let mut body = Rect::new(stage.x + 64.0, stage.y + 14.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
+        let image = self.image();
+        let lone_image = image && self.order.len() <= 1;
+        let details = if self.details {
+            (if image { stage.w * 0.32 } else { stage.w }).min(280.0)
+        } else { 0.0 };
+        let side_pad = if lone_image { 14.0 } else { 64.0 };
+        let mut body = Rect::new(stage.x + side_pad, stage.y + 14.0, (stage.w - details - 2.0 * side_pad).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
         if self.use_web { body.h = (r.bottom() - notice_height - body.y).clamp(0.0, body.h); }
         // a dark scrim over the dark theme, the page's own colour over the light one
         // (the title row is dimmed less: it stays readable, and its buttons are still the window's)
@@ -365,6 +370,7 @@ impl FilePreview {
             (Control::Previous, false, body.x - 64.0, icons::CHEV_LEFT),
             (Control::Next, true, body.right() + 24.0, icons::CHEV_RIGHT),
         ] {
+            if lone_image { break; }
             let rect = Rect::new(x, y, 40.0, 40.0);
             let enabled = self.neighbour(next).is_some();
             let ix = kit::Ix::of(rect.contains(pointer.0, pointer.1), self.pressed == Some(control)).disabled(!enabled);
@@ -725,6 +731,22 @@ mod tests {
         assert_eq!(preview.scale_label(preview.slot, 1.0).as_deref(), Some("37%"));
         assert!(preview.hits.iter().any(|(id, _)| *id == Control::More));
         assert!(!preview.hits.iter().any(|(id, _)| matches!(id, Control::Details | Control::Rotate)));
+    }
+
+    #[test]
+    fn pr68_r3_5_lone_image_keeps_room_for_fit_with_details_at_minimum_width() {
+        let mut preview = pdf_preview(1);
+        preview.shown = Some(Shown::Image(Arc::new(image::RgbaImage::new(1280, 800))));
+        preview.use_web = false;
+        preview.details = true;
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
+        let frame = crate::ui::layout::frame(520.0, 480.0, &Metrics::DEFAULT, &side, &list, None);
+        preview.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0),
+            &mut Page::new(false), 0.0, &mdshared_ui::theme::LIGHT);
+        assert!(preview.slot.w >= 320.0, "image has only {} px", preview.slot.w);
+        assert!(!preview.hits.iter().any(|(id, _)| matches!(id, Control::Previous | Control::Next)));
     }
 
     #[test]

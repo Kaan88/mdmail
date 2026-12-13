@@ -222,7 +222,7 @@ pub(crate) fn apply(c: &Client, change: Change) -> Result<Report, String> {
         return Err("This contacts account is read-only.".into());
     }
     let (old, new, confirmed) = match &change {
-        Change::Rename { old, new } if !new.trim().is_empty() && new != FAVOURITE && old != new => {
+        Change::Rename { old, new } if !new.trim().is_empty() && !new.eq_ignore_ascii_case(FAVOURITE) && old != new => {
             (old, Some(new.as_str()), None)
         }
         Change::Rename { .. } => return Err("Enter a different category name.".into()),

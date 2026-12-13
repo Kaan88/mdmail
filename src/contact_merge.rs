@@ -75,6 +75,32 @@ pub fn match_evidence(cards: &[Value]) -> Vec<Vec<String>> {
 
 pub fn has_name(card: &Value) -> bool { has_value(&card["name"]) }
 
+/// What the user is choosing in duplicate review. A display name can omit parts of the
+/// structured name, such as the generation, that the merge will actually retain.
+pub fn review_name(card: &Value) -> String {
+    let name = &card["name"];
+    let mut parts: Vec<_> = name["components"].as_array().into_iter().flatten().filter_map(|part| {
+        let order = match part["kind"].as_str().unwrap_or("") {
+            "separator" => return None,
+            "title" | "prefix" => 0,
+            "given" => 1,
+            "given2" | "middle" | "additional" => 2,
+            "surname" | "surname2" => 3,
+            "generation" | "suffix" => 4,
+            _ => 5,
+        };
+        let value = part["value"].as_str()?.trim();
+        (!value.is_empty()).then_some((order, value))
+    }).collect();
+    if name["isOrdered"] != true { parts.sort_by_key(|(order, _)| *order); }
+    let structured = parts.into_iter().map(|(_, value)| value).collect::<Vec<_>>().join(" ");
+    let Some(full) = name["full"].as_str().map(str::trim).filter(|full| !full.is_empty()) else {
+        return if structured.is_empty() { crate::contacts::display_name(card) } else { structured };
+    };
+    if structured.is_empty() || full.split_whitespace().eq(structured.split_whitespace()) { full.to_owned() }
+    else { format!("{full} ({structured})") }
+}
+
 fn normalized_name(value: &str) -> String {
     value.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -265,6 +291,9 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
                 result["media"][nk] = m.clone();
             }
         }
+    }
+    if let Some(keywords) = result.get_mut("keywords").and_then(Value::as_object_mut) {
+        crate::contacts::deduplicate_category_keys(keywords);
     }
     let mut patch = Map::new();
     for key in MULTI.iter().chain(SINGLE.iter()).chain(["keywords", "media"].iter()) {

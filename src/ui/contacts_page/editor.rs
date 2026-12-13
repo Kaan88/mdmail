@@ -21,7 +21,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::textarea::{Area, AreaColors, Outcome as AreaOutcome, TabKey, TextArea};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const BAR_H: f32 = 44.0;
 const FOOT_H: f32 = 52.0;
@@ -73,7 +73,7 @@ pub struct Editor {
     pub groups: Vec<(String, String, bool, bool)>,
     categories: BTreeSet<String>,
     initial_categories: BTreeSet<String>,
-    category_names: BTreeSet<String>,
+    category_names: BTreeMap<String, String>,
     category_draft: String,
     pub error: Option<String>,
     pub scroll: f32,
@@ -104,10 +104,14 @@ impl Editor {
         let has_photo = card.is_some_and(|c| c["media"].as_object().is_some_and(|m| m.values().any(|x| x["kind"] == "photo")));
         let book = crate::contacts::default_book_in(&writable);
         let initial = (form.clone(), fields.clone(), book.clone());
-        let categories: BTreeSet<_> = card.into_iter().flat_map(crate::contacts::keywords).collect();
-        let category_names = crate::contacts::cards().iter()
-            .filter(|card| crate::contacts::source(card) == account)
-            .flat_map(crate::contacts::keywords).chain(categories.iter().cloned()).collect();
+        let mut category_names: BTreeMap<_, _> = crate::contacts::category_catalog(
+            crate::contacts::cards().iter().filter(|card| crate::contacts::source(card) == account),
+        ).into_iter().map(|(key, (name, _))| (key, name)).collect();
+        let categories: BTreeSet<_> = card.into_iter().flat_map(crate::contacts::keywords).map(|name| {
+            let key = crate::contacts::category_key(&name);
+            category_names.entry(key.clone()).or_insert(name);
+            key
+        }).collect();
         let mut e = Editor {
             orig: card.cloned(), fields, notes: crate::ui::caret::style(TextArea::with_text(&form.notes)).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, initial, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
@@ -226,13 +230,18 @@ impl Editor {
     }
 
     pub(super) fn toggle_category(&mut self, name: String) {
-        if !self.categories.remove(&name) { self.categories.insert(name); }
+        let key = crate::contacts::category_key(&name);
+        if self.category_names.contains_key(&key) && !self.categories.remove(&key) {
+            self.categories.insert(key);
+        }
     }
 
     pub(super) fn category_menu(&self) -> Vec<(String, MenuCmd, bool)> {
-        self.category_names.iter().map(|name| {
-            (name.clone(), MenuCmd::Category(name.clone()), self.categories.contains(name))
-        }).collect()
+        let mut menu: Vec<_> = self.category_names.iter().map(|(key, name)| {
+            (name.clone(), MenuCmd::Category(name.clone()), self.categories.contains(key))
+        }).collect();
+        menu.sort_by(|a, b| a.0.cmp(&b.0));
+        menu
     }
 
     pub(super) fn add_category(&mut self) -> bool {
@@ -246,12 +255,9 @@ impl Editor {
             return false;
         }
         if !name.is_empty() {
-            let key = name.to_lowercase();
-            let name = self.categories.iter().chain(&self.category_names)
-                .find(|existing| existing.to_lowercase() == key)
-                .cloned().unwrap_or_else(|| name.to_owned());
-            self.category_names.insert(name.clone());
-            self.categories.insert(name);
+            let key = crate::contacts::category_key(name);
+            self.category_names.entry(key.clone()).or_insert_with(|| name.to_owned());
+            self.categories.insert(key);
             input.field_mut().clear();
             self.category_draft.clear();
         }
@@ -284,8 +290,10 @@ impl Editor {
                 let has_name = !card["name"].is_null() || !card["organizations"].is_null();
                 if !has_name && card["emails"].is_null() { let m = "Add a name, an organisation or an email address.".to_string(); self.error = Some(m.clone()); return Err(m); }
                 let mut form = self.form.clone();
-                form.category_changes = self.categories.difference(&self.initial_categories).map(|name| (name.clone(), true))
-                    .chain(self.initial_categories.difference(&self.categories).map(|name| (name.clone(), false))).collect();
+                form.category_changes = self.categories.difference(&self.initial_categories)
+                    .map(|key| (self.category_names[key].clone(), true))
+                    .chain(self.initial_categories.difference(&self.categories).map(|key| (self.category_names[key].clone(), false))).collect();
+                form.category_changes.sort_by(|a, b| a.0.cmp(&b.0));
                 Ok((form, self.fields.clone()))
             }
             Err(e) => { self.error = Some(e.clone()); Err(e) }
@@ -509,7 +517,7 @@ impl Editor {
         let can_choose = !self.category_names.is_empty();
         let label = if !can_choose { "No categories yet".to_string() }
             else if self.categories.is_empty() { "Choose categories".to_string() }
-            else { self.categories.iter().cloned().collect::<Vec<_>>().join(", ") };
+            else { self.categories.iter().map(|key| self.category_names[key].as_str()).collect::<Vec<_>>().join(", ") };
         p.frame(chosen, tk::RADIUS, pal.field, if hot(Hit::EdCategories) { pal.accent } else { pal.line });
         p.text(Face::Ui, text, chosen.x + 10.0, chosen.cy(), &label, if can_choose { pal.text } else { pal.muted }, (chosen.w - 34.0).max(0.0));
         if can_choose {

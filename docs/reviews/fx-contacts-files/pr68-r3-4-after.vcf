@@ -1,0 +1,9 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:ff713360-f80f-4c26-a994-ea08a8a7a77c
+N:Lake;Robin;;;Sr.
+FN:Robin Lake Sr.
+EMAIL:shortname0@demo.example
+EMAIL:shortname1@demo.example
+END:VCARD

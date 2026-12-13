@@ -119,6 +119,35 @@ fn pr68_2_confirmation_names_the_survivor_and_each_deletion() {
 }
 
 #[test]
+fn pr68_r3_4_confirmation_identifies_the_chosen_structured_name() {
+    let card = |id, suffix| json!({"id":id, "name":{"full":"Robin Lake","components":[
+        {"kind":"title","value":"Dr."},{"kind":"given","value":"Robin"},
+        {"kind":"surname","value":"Lake"},{"kind":"generation","value":suffix}
+    ]}});
+    let cards = [card("jr", "Jr."), card("sr", "Sr.")];
+    let selection = crate::contact_merge::Selection { ids: vec!["jr".into(), "sr".into()], name_from: Some("sr".into()) };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.contains("Name to keep: Robin Lake (Dr. Robin Lake Sr.)"), "{}", review.summary);
+    assert!(review.summary.contains("Keep: Robin Lake (Dr. Robin Lake Jr.)"), "{}", review.summary);
+}
+
+#[test]
+fn pr68_r3_2_same_book_phone_duplicates_have_distinct_labels() {
+    crate::contacts::install(vec![json!({"id":"w","name":"Work"})], vec![]);
+    let card = |id, phone| json!({"id":id,"name":{"full":"Lee Park"},
+        "addressBookIds":{"w":true},"phones":{"p":{"number":phone}}});
+    let cards = [card("a", "+1 555 0101"), card("b", "+1 555 0102")];
+    let selection = crate::contact_merge::Selection { ids: vec!["a".into(), "b".into()], name_from: None };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.contains("Keep: Lee Park · +1 555 0101 · Work"), "{}", review.summary);
+    assert!(review.summary.contains("Delete: Lee Park · +1 555 0102 · Work"), "{}", review.summary);
+    let identical = [card("a", "+1 555 0101"), card("b", "+1 555 0101")];
+    let labels = crate::contacts_x::duplicate_labels(&identical);
+    assert!(labels[0].confirmation_line().contains("Card a"));
+    assert!(labels[1].confirmation_line().contains("Card b"));
+}
+
+#[test]
 fn a_changed_contact_editor_asks_before_it_closes_and_a_clean_one_does_not() {
     use crate::ui::contacts_page::{Act, Mode, Page};
     use mdshared_ui::keys::{KeyName, Mods};

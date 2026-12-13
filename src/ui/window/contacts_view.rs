@@ -955,30 +955,17 @@ pub(super) struct MergeReview {
 impl MergeReview {
     pub(super) fn new(selection: crate::contact_merge::Selection, cards: &[Value], keep: usize) -> Result<Self, String> {
         let books = contacts_x::MergeBooks::new(cards, keep)?;
+        let labels = contacts_x::duplicate_labels(cards);
         let mut lines = Vec::new();
-        if let Some(named) = selection.name_from.as_deref().and_then(|id| cards.iter().find(|card| card["id"] == id)) {
-            lines.push(format!("Name to keep: {}", contacts::display_name(named)));
+        if let Some(named) = selection.name_from.as_deref().and_then(|id| cards.iter().position(|card| card["id"] == id)) {
+            let name = &labels[named].name;
+            let ambiguous = labels.iter().enumerate().any(|(i, label)| i != named && label.name == *name);
+            let choice = if ambiguous { labels[named].confirmation_line() } else { name.clone() };
+            lines.push(format!("Name to keep: {choice}"));
         }
-        lines.push(format!("Keep: {}", merge_card_label(&cards[keep], cards)));
-        lines.extend(cards.iter().enumerate().filter(|(i, _)| *i != keep)
-            .map(|(_, card)| format!("Delete: {}", merge_card_label(card, cards))));
+        lines.push(format!("Keep: {}", labels[keep].confirmation_line()));
+        lines.extend(labels.iter().enumerate().filter(|(i, _)| *i != keep)
+            .map(|(_, label)| format!("Delete: {}", label.confirmation_line())));
         Ok(Self { selection, books, summary: lines.join("\n") })
     }
-}
-
-fn merge_card_label(card: &Value, set: &[Value]) -> String {
-    let name = contacts::display_name(card);
-    let addresses = |card: &Value| card["emails"].as_object().into_iter().flat_map(|map| map.values())
-        .filter_map(|email| email["address"].as_str()).map(str::to_owned).collect::<Vec<_>>();
-    let shared: Vec<_> = set.iter().filter(|other| other["id"] != card["id"] && contacts::display_name(other) == name)
-        .flat_map(addresses).collect();
-    let emails = addresses(card);
-    let email = emails.iter().find(|email| !shared.iter().any(|other| other.eq_ignore_ascii_case(email))).or_else(|| emails.first());
-    let books: Vec<_> = card["addressBookIds"].as_object().into_iter().flatten()
-        .filter(|(_, on)| **on == true).map(|(id, _)| {
-            contacts::book_info(id).map(|(name, _)| name).unwrap_or_else(|| "Unknown address book".into())
-        }).collect();
-    let books = if books.is_empty() { "No address book".to_owned() } else { books.join(", ") };
-    [Some(name.as_str()), email.map(String::as_str).filter(|email| *email != name), Some(books.as_str())]
-        .into_iter().flatten().map(|part| part.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" · ")
 }
