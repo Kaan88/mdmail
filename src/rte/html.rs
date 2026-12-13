@@ -1628,10 +1628,16 @@ pub const MAX_QUOTE_DEPTH: usize = 100;
 /// Text of an HTML fragment with the blockquote depth kept: a line inside two blockquotes gets
 /// "> > " in front, as a mail client writes it in text/plain.
 pub fn html_text_nested(h: &str) -> String {
-    quote_text_nested(h, false)
+    quote_text_nested(h, false, false)
 }
 
-fn quote_text_nested(h: &str, preserve_empty_tail: bool) -> String {
+/// Editable copies represent generated image descriptions as quotations from the source.
+/// The quote prefix survives plain drafting, with the description still readable.
+pub(crate) fn html_text_for_copy(h: &str) -> String {
+    quote_text_nested(h, false, true)
+}
+
+fn quote_text_nested(h: &str, preserve_empty_tail: bool, quote_images: bool) -> String {
     const OPEN: char = '\u{E000}';
     const CLOSE: char = '\u{E001}';
     let lower = h.to_ascii_lowercase();
@@ -1674,10 +1680,11 @@ fn quote_text_nested(h: &str, preserve_empty_tail: bool) -> String {
             t if t == OPEN.to_string() => { depth += 1; marks.push_str("> "); }
             t if t == CLOSE.to_string() => { if depth > 0 { depth -= 1; marks.truncate(depth * 2); } }
             _ => {
+                let prefix = if quote_images && depth == 0 && matches!(b.kind, Kind::Image(_)) { "> " } else { marks.as_str() };
                 let t = to_text(&Doc { blocks: vec![b] });
                 for l in t.split('\n') {
                     // RFC 3676: one "> " per level, ">" alone for an empty line
-                    out.push(if depth == 0 { l.to_string() } else if l.is_empty() { marks.trim_end().to_string() } else { format!("{marks}{l}") });
+                    out.push(if prefix.is_empty() { l.to_string() } else if l.is_empty() { prefix.trim_end().to_string() } else { format!("{prefix}{l}") });
                 }
             }
         }
@@ -1836,7 +1843,7 @@ fn import_message(h: &str, omit_quotes: bool) -> Vec<Block> {
             let inner = inner.strip_prefix("<div>").and_then(|i| i.strip_suffix("</div>")).unwrap_or(inner).to_string();
             let mut blocks = import_part(&h[..a]);
             while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
-            blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail), html: inner, open: true, cite: false }));
+            blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false), html: inner, open: true, cite: false }));
             let tail = import_part(&h[b + fc.len()..]);
             if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
             return blocks;
@@ -1867,7 +1874,7 @@ fn import_message(h: &str, omit_quotes: bool) -> Vec<Block> {
     while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
     if let Some(t) = attr.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) { blocks.push(Block::para(&t)); }
     let inner = h[inner_start..end].to_string();
-    blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail), html: inner, open, cite: true }));
+    blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false), html: inner, open, cite: true }));
     let tail = import_part(&h[after..]);
     if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
     blocks

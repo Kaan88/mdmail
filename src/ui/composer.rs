@@ -312,13 +312,18 @@ pub(super) struct TemplateState {
     show_cc: bool,
     sender: TemplateSender,
     html: bool,
+    history: Option<TemplateBodyStep>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemplateBodyStep { Rich(u64), Text(StepId) }
 
 struct TemplateEdit {
     before: TemplateState,
     after: TemplateState,
     recipients_committed: bool,
     undone: bool,
+    history: Option<TemplateBodyStep>,
 }
 
 fn unique_template_chips(chips: &str) -> Vec<crate::recipients::Recipient> {
@@ -619,6 +624,7 @@ impl Composer {
             body_rect: Rect::default(),
         };
         composer.sync_rich_preview();
+        compose::sync_attachment_tray(composer.form().plain);
         composer
     }
 
@@ -856,6 +862,7 @@ impl Composer {
     }
 
     pub(super) fn template_state(&mut self) -> TemplateState {
+        self.seal_body_edit();
         self.sync_body();
         TemplateState {
             doc: crate::rte::doc(),
@@ -865,6 +872,7 @@ impl Composer {
             show_cc: self.show_cc,
             sender: self.template_sender(),
             html: self.template_html,
+            history: self.template_body_step(false),
         }
     }
 
@@ -873,19 +881,39 @@ impl Composer {
             *chips = crate::recipients::format_list(&unique_template_chips(chips));
         }
         let after = self.template_state();
+        let history = after.history.filter(|step| Some(*step) != before.history);
+        self.prune_rich_template_history();
         self.template_edits.retain(|edit| !edit.undone);
-        if self.template_edits.len() == 32 { self.template_edits.remove(0); }
-        self.template_edits.push(TemplateEdit { before, after, recipients_committed: false, undone: false });
+        self.template_edits.push(TemplateEdit { before, after, recipients_committed: false, undone: false, history });
+    }
+
+    fn template_body_step(&self, redo: bool) -> Option<TemplateBodyStep> {
+        if let Some(rich) = &self.rich_body {
+            return rich.editor.history_step(redo).map(TemplateBodyStep::Rich);
+        }
+        (if redo { self.body.redo_head() } else { self.body.undo_head() }).map(TemplateBodyStep::Text)
+    }
+
+    fn prune_rich_template_history(&mut self) {
+        let editor = self.rich_body.as_ref().map(|body| &body.editor);
+        self.template_edits.retain(|edit| match edit.history {
+            Some(TemplateBodyStep::Rich(id)) => editor.is_some_and(|editor| editor.has_history_step(id)),
+            _ => true,
+        });
     }
 
     fn template_history(&mut self, redo: bool) -> bool {
         if self.template_edits.is_empty() { return false; }
         self.sync_body();
+        self.prune_rich_template_history();
         let doc = crate::rte::doc();
+        let native_step = self.template_body_step(redo);
         let index = if redo { self.template_edits.iter().position(|edit| edit.undone) }
             else { self.template_edits.iter().rposition(|edit| !edit.undone) };
         let Some(index) = index else { return false; };
         let edit = &mut self.template_edits[index];
+        let native = edit.history.is_some();
+        if native && edit.history != native_step { return false; }
         let (from, to) = if redo { (&mut edit.before, &edit.after) } else { (&mut edit.after, &edit.before) };
         // Pending template image uploads update blob IDs without adding an edit.
         let same_body = doc.blocks.len() == from.doc.blocks.len() && doc.blocks.iter().zip(&from.doc.blocks).all(|(now, saved)| {
@@ -906,10 +934,13 @@ impl Composer {
         if from.doc != to.doc {
             use mdshared_ui::textarea::MenuAction;
             let action = if redo { MenuAction::Redo } else { MenuAction::Undo };
-            self.native_body_menu_action(action);
-            self.body_dirty = true;
-            self.sync_body();
-            if crate::rte::doc() != to.doc {
+            if native {
+                self.native_body_menu_action(action);
+                self.body_dirty = true;
+                self.sync_body();
+            }
+            // A matching rich-editor step already restored the document and its history.
+            if !(native && self.rich_body.is_some()) && crate::rte::doc() != to.doc {
                 compose::commit_rich_document(to.doc);
                 self.reload_body();
             }
@@ -1049,16 +1080,19 @@ impl Composer {
                 }
                 UndoEvent::Sealed(_) => {}
                 UndoEvent::Dropped(id, DropReason::StepCap | DropReason::ByteCap) => {
+                    self.template_edits.retain(|edit| edit.history != Some(TemplateBodyStep::Text(id)));
                     // The new oldest step can still undo to the state after the one just trimmed.
                     let old = self.writing_base.replace(id);
                     self.writing_edits.retain(|(key, ..)| *key != old);
                     self.quote_folds.retain(|fold| fold.id != id);
                 }
                 UndoEvent::Dropped(id, DropReason::NewEdit) => {
+                    self.template_edits.retain(|edit| edit.history != Some(TemplateBodyStep::Text(id)));
                     self.writing_edits.retain(|(key, ..)| *key != Some(id));
                     self.quote_folds.retain(|fold| fold.id != id);
                 }
                 UndoEvent::Dropped(_, DropReason::Cleared) => {
+                    self.template_edits.retain(|edit| !matches!(edit.history, Some(TemplateBodyStep::Text(_))));
                     self.writing_base = None;
                     self.writing_edits.clear();
                     self.body_doc_step = None;
@@ -1527,6 +1561,11 @@ impl Composer {
 
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
+        self.sync_body_document();
+        compose::sync_attachment_tray(self.form().plain);
+    }
+
+    fn sync_body_document(&mut self) {
         if !compose::rich_editor_enabled() { return self.sync_legacy_body(); }
         use crate::rte::quote::{self, QuoteView};
         if !self.body_dirty { return; }
@@ -1758,6 +1797,7 @@ impl Composer {
     // Keep the native undo steps and the rich model aligned when several edits arrive
     // between autosaves. Ordinary unformatted input still syncs at the usual boundaries.
     pub(super) fn sync_formatted_body(&mut self) {
+        if self.body_dirty && compose::plain_text_only() { return self.sync_body(); }
         if !compose::rich_editor_enabled() || !self.body_dirty { return; }
         if self.pending_quote_fold.is_some() { self.sync_body(); return; }
         if self.rich_body.is_some() {
@@ -1783,7 +1823,16 @@ impl Composer {
             self.body_dirty = false;
             return;
         }
-        if let Some((_, doc, quote, _)) = self.writing_edits.iter().rev().find(|(id, ..)| *id == self.writing_state()) {
+        let step = self.writing_state();
+        let previous = std::mem::replace(&mut self.body_doc_step, step);
+        if step != previous {
+            let doc = crate::rte::doc();
+            if doc.blocks.iter().any(|b| matches!(b.kind, crate::rte::model::Kind::Quoted { .. })) {
+                let (_, quote) = crate::rte::quote::QuoteView::lift(&self.writing_projection(&doc, self.body.text()));
+                self.keep_body_snapshot(previous, &doc, quote.as_ref());
+            }
+        }
+        if let Some((_, doc, quote, _)) = self.writing_edits.iter().rev().find(|(id, ..)| *id == step) {
             let body = self.body.text();
             let (visible, _) = crate::rte::quote::QuoteView::lift(&self.writing_projection(doc, body));
             if crate::rte::quote::clean(&visible).trim_end_matches('\n') == body.trim_end_matches('\n') {
@@ -2146,6 +2195,7 @@ impl Composer {
         let note_error = self.note_error;
         let mut current = 0;
         self.seal_body_edit();
+        let mut templates = std::mem::take(&mut self.template_edits);
         while self.body.undo() {
             self.take_body_undo_events();
             self.body_dirty = true;
@@ -2165,14 +2215,14 @@ impl Composer {
             let mapped = |at: usize| {
                 if at <= start { at } else if at >= end { after + at - end } else { start }
             };
-            revisions.push((doc, text, quote, mapped(selection.start)..mapped(selection.end)));
+            revisions.push((self.body.undo_head(), doc, text, quote, mapped(selection.start)..mapped(selection.end)));
             if !self.body.redo() { break; }
             self.take_body_undo_events();
             self.body_dirty = true;
             self.sync_body();
         }
         let mut steps_after = 0;
-        for (i, (doc, text, quote, selection)) in revisions.into_iter().enumerate() {
+        for (i, (old_step, doc, text, quote, selection)) in revisions.into_iter().enumerate() {
             let changed = if i == 0 {
                 self.set_textarea_body(&text);
                 self.pending_quote_fold = None;
@@ -2183,6 +2233,11 @@ impl Composer {
                 self.take_body_undo_events();
                 changed
             };
+            if let Some(old_step) = old_step {
+                for edit in templates.iter_mut().filter(|edit| edit.history == Some(TemplateBodyStep::Text(old_step))) {
+                    edit.history = if changed { self.body.undo_head().map(TemplateBodyStep::Text) } else { None };
+                }
+            }
             if i > current && changed { steps_after += 1; }
             self.body.select_range(selection);
             self.keep_body_snapshot(self.writing_state(), &doc, quote.as_ref());
@@ -2197,6 +2252,7 @@ impl Composer {
             self.body_dirty = true;
             self.sync_body();
         }
+        self.template_edits = templates;
         self.note = note;
         self.note_error = note_error;
         self.images_dirty.set(true);
@@ -3171,6 +3227,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
 /// bar, borderless form rows on hairlines, the body on the page, the attachment tray and the
 /// footer). Returns the body's caret (for the input method) when the body has the keyboard.
 fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
+    if c.body_dirty && compose::plain_text_only() { c.sync_body(); }
     let pal = &cols.pal;
     p.fill(area, pal.page);
     c.parts.clear();
@@ -4103,6 +4160,77 @@ mod tests {
     }
 
     #[test]
+    fn round5_forward_sends_only_visible_tray_files_and_current_inline_images() {
+        use serde_json::json;
+        use mdshared_ui::textarea::MenuAction;
+        let message = json!({"subject":"Payroll", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Private figures</p><img src=\"cid:payroll@photo\">"}},
+            "attachments":[{"cid":"payroll@photo","blobId":"chart","type":"image/png","name":"payroll-chart.png"}]});
+        let _prefs = crate::settings::CacheScope::new();
+        for plain in [false, true] {
+            crate::settings::set_pref("plainTextMode", json!(plain));
+            let _rich = compose::RichEditorScope::for_mode(!plain);
+            let opening = compose::start(compose::ComposeKind::Forward, Some(&message), "", &[]);
+            let mut c = Composer::new("Forward", "", &opening);
+            c.sync_body();
+            let intact = compose::outgoing(&c.form());
+            assert_eq!(intact.html.is_none(), plain);
+            assert_eq!(intact.inline.len(), usize::from(!plain));
+            assert_eq!(intact.attachments.len(), usize::from(plain));
+            assert_eq!(compose::attachment_rows().len(), usize::from(plain));
+            let wire = crate::jmap::build_email_object(&intact, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
+            assert_eq!(wire.to_string().matches("payroll-chart.png").count(), 1);
+
+            assert!(c.replace_body_range(0..c.body.text().len(), "Public meeting moved to Friday."));
+            c.body_dirty = true;
+            c.track_quote();
+            c.sync_body();
+            for action in [None, Some(MenuAction::Undo), Some(MenuAction::Redo)] {
+                if let Some(action) = action {
+                    assert!(c.body_menu_action(action));
+                    c.body_dirty = true;
+                    c.track_quote();
+                    c.sync_body();
+                }
+                let sent = compose::outgoing(&c.form());
+                if action == Some(MenuAction::Undo) {
+                    assert_eq!(sent.attachments.len() + sent.inline.len(), 1, "plain mode: {plain}, text: {:?}", sent.text);
+                } else {
+                    assert_eq!(sent.text, "Public meeting moved to Friday.");
+                    assert!(compose::attachment_rows().is_empty());
+                    assert!(sent.attachments.is_empty() && sent.inline.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round5_template_history_retracts_envelope_after_thirty_three_undos() {
+        let _prefs = crate::settings::CacheScope::new();
+        for rich in [true, false] {
+            crate::settings::set_pref("plainTextMode", serde_json::json!(!rich));
+            let _editor = compose::RichEditorScope::for_mode(rich);
+            let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+            let mut c = Composer::new("New", "", &opening);
+            for i in 0..33 {
+                let before = c.template_state();
+                c.insert_template_body(&serde_json::json!({"body":format!("Template {i}\n")}), &Default::default());
+                if i == 0 { c.set_text(Fld::Subject, "Template subject"); }
+                for field in [Fld::To, Fld::Cc, Fld::Bcc] { c.merge_template_recipients(field, "ada@example.org"); }
+                c.record_template(before);
+            }
+            for _ in 0..33 {
+                assert!(c.undo_body());
+                c.body_dirty = true;
+                c.sync_body();
+            }
+            let out = compose::outgoing(&c.saved_form());
+            assert!(out.text.is_empty(), "{rich}: {:?}", out.text);
+            assert!(out.subject.is_empty() && out.to.is_empty() && out.cc.is_empty() && out.bcc.is_empty(), "{rich}: {} / {} / {} / {}", out.subject, out.to, out.cc, out.bcc);
+        }
+    }
+
+    #[test]
     fn round4_template_replay_never_exposes_a_recipient_moved_to_bcc() {
         use mdshared_ui::textarea::MenuAction;
         let _editor = compose::RichEditorScope::enabled();
@@ -4831,7 +4959,7 @@ mod tests {
             let out = compose::outgoing(&c.form());
             assert!(out.html.is_none() && out.inline.is_empty());
             assert!(out.text.contains("My text") && out.text.contains("Original"));
-            assert_eq!(out.attachments.len(), if kind == compose::ComposeKind::Forward { 2 } else { 0 });
+            assert_eq!(out.attachments.len(), if kind == compose::ComposeKind::Forward { 2 } else { 1 });
         }
     }
 

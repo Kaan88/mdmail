@@ -237,17 +237,28 @@ fn flag_off_matches_dfca648_outgoing() {
     } else {
         let mut golden: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/compose-dfca648.json")).unwrap();
         // Keep the historical fixture intact and apply only the intentional wire changes:
-        // a plain forward carries the quoted photo, and a separately named part with the
-        // same blob still travels as its own attachment.
+        // a plain reply or forward shows the retained photo in the tray, and a separately
+        // named part with the same blob still travels as its own attachment.
         for (case, plain, file) in [
+            ("folded signed reply", true, "Quoted.png"),
+            ("unfolded signed reply", true, "Quoted.png"),
+            ("signed reply line-break join", true, "Quoted.png"),
+            ("signed reply line-break join undo", true, "Quoted.png"),
+            ("signed reply line-break join redo", true, "Quoted.png"),
             ("forward with regular and related parts", true, "Quoted.png"),
             ("forward attachment disposition and shared blob", false, "Separate.png"),
         ] {
             let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == plain).unwrap();
             for kind in ["send", "draft"] {
-                row[kind]["bodyStructure"]["subParts"].as_array_mut().unwrap().push(json!({
+                let part = json!({
                     "blobId":"quoted-blob", "type":"image/png", "name":file, "disposition":"attachment"
-                }));
+                });
+                let body = &mut row[kind]["bodyStructure"];
+                if let Some(parts) = body.get_mut("subParts").and_then(Value::as_array_mut) { parts.push(part); }
+                else {
+                    assert_eq!(body["type"], "text/plain");
+                    *body = json!({"type":"multipart/mixed", "subParts":[std::mem::take(body), part]});
+                }
             }
         }
         let golden = serde_json::to_string_pretty(&golden).unwrap() + "\n";

@@ -1469,10 +1469,11 @@ mod tests {
         let mut slot = Slot { id: 1, comp, state: compose::snapshot(), doc: crate::rte::doc(),
             key: compose::content_key(&form), out: compose::outgoing(&form), save: Save::Saving, then: Then::Stay, reply: None };
         assert!(slot.out.html.is_none() && slot.out.inline.is_empty());
+        assert_eq!(compose::attachment_rows()[0].0, "Chart.png");
         slot.land_attachments(vec![jmap::Attachment { blob_id:"report-blob".into(),
             name:"Report.pdf".into(), mime:"application/pdf".into(), size:5 }]);
         assert!(slot.out.html.is_none() && slot.out.inline.is_empty());
-        assert_eq!(slot.out.attachments[0].blob_id, "report-blob");
+        assert_eq!(slot.out.attachments.iter().map(|part| part.blob_id.as_str()).collect::<Vec<_>>(), ["chart-blob", "report-blob"]);
     }
 
     #[test]

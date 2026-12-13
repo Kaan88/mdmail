@@ -38,6 +38,10 @@ $scenarios = @{
     'r20' = 'plain_forward_keeps_every_source_file'
     'r21' = 'html_media_forward_has_readable_plain_text'
     'r24' = 'repeated_template_shows_one_chip_per_field'
+    'r26' = 'deleted_forward_quote_does_not_send_the_hidden_chart'
+    'r26-plain' = 'intact_plain_forward_shows_its_inline_image_as_a_file'
+    'r27' = 'template_undo_keeps_body_and_envelope_together_past_32_steps'
+    'r29' = 'forwarded_image_description_does_not_trigger_placeholder_warning'
 }
 
 function Command([string]$Line) {
@@ -145,6 +149,85 @@ foreach ($id in $Finding) {
         Ready
 
         switch ($id) {
+            { $_ -in 'r26','r26-plain','r29' } {
+                if ($id -eq 'r26-plain') { Step 'composer pref plainTextMode on' }
+                $fixture = Join-Path $runtime 'forward-source.json'
+                '[{"id":"a0-inbox-m3","subject":"Source diagram","from":[{"email":"robin@example.com"}],"htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":"<p>Read the original.</p><img src=\"cid:figure@demo\" alt=\"Diagram\">"}},"attachments":[{"partId":"file","blobId":"chart","name":"payroll-chart.png","cid":"figure@demo","type":"image/png","size":1200}]}]' |
+                    Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
+                Step "reader-pref thread-from $fixture"
+                Step 'open a0-inbox-m3'
+                Ready
+                Step 'tool forward'
+                WaitForwardComposer
+                Step 'composer set to pat@example.org'
+                if ($id -eq 'r26') {
+                    Step 'composer blur'
+                    Step 'key Ctrl+a'
+                    Step 'key Backspace'
+                    Step 'type Public meeting moved to Friday.'
+                    Step 'composer set subject Public update'
+                    Ready
+                    Check (!(State).attachments.Count) 'The replaced composer should have an empty tray'
+                    Shot
+                    Step 'composer send'
+                    $outbox = Command 'composer outbox' | ConvertFrom-Json
+                    $entry = $outbox.accepted[-1]
+                    Check ($entry.to -eq 'pat@example.org' -and $entry.text -eq 'Public meeting moved to Friday.' -and !$entry.html -and (($entry.attachments -contains 'payroll-chart.png') -eq $Before.IsPresent)) 'The accepted public update has the wrong envelope, body, or files'
+                } elseif ($id -eq 'r26-plain') {
+                    Ready
+                    Check ((State).attachments.Count -eq 1 -and (State).attachments[0] -eq 'payroll-chart.png') 'The plain forward must show its only outgoing file before Send'
+                    Shot 'pr67-26-intact-plain-after'
+                    Step 'composer send'
+                    $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                    Check ($entry.to -eq 'pat@example.org' -and $entry.text -match 'Read the original' -and !$entry.html -and $entry.attachments.Count -eq 1 -and $entry.attachments[0] -eq 'payroll-chart.png') 'The plain forward did not send exactly the file shown in the tray'
+                } else {
+                    Step 'composer send'
+                    Ready
+                    if ($Before) {
+                        Check ((State).warn -eq 'Placeholder') 'The baseline should show the spurious placeholder warning'
+                        Shot
+                        Step 'composer warn send'
+                    }
+                    $outbox = Command 'composer outbox' | ConvertFrom-Json
+                    $entry = $outbox.accepted[-1]
+                    Check ($entry.to -eq 'pat@example.org' -and $entry.text -match '\[Diagram\]' -and $entry.html -match 'cid:figure@demo' -and $entry.attachments.Count -eq 1 -and $entry.attachments[0] -eq 'payroll-chart.png') 'The accepted forward changed its envelope, text, HTML, or inline file'
+                    if (!$Before) { Shot }
+                }
+            }
+            'r27' {
+                Step 'click 110 253'
+                Ready
+                Step 'open a0-sent-m12'
+                Ready
+                Step 'tool more'
+                Step 'menu-pick Save as template'
+                Ready
+                Step 'key Ctrl+a'
+                Step 'type Long history template'
+                Step 'click 848 470'
+                Ready
+                Step 'composer new'
+                for ($n = 0; $n -lt 33; $n++) {
+                    Step 'composer templates'
+                    Start-Sleep -Milliseconds 120
+                    Step 'click 488 298'
+                    Start-Sleep -Milliseconds 120
+                }
+                Check ((State).to -match 'ada@' -and (State).subject -eq 'Room booking') 'The template fixture was not inserted'
+                Step 'composer blur'
+                for ($n = 0; $n -lt 33; $n++) { Step 'key Ctrl+z' }
+                Ready
+                $draft = State
+                Check (!$draft.body.Trim() -and (($draft.to -match 'ada@') -eq $Before.IsPresent) -and ([bool]$draft.subject -eq $Before.IsPresent)) 'The oldest template body and envelope did not undo together'
+                Step 'composer set body Only the replacement text.'
+                Ready
+                Shot
+                if (!$Before) { Step 'composer set to pat@example.org'; Step 'composer set subject Replacement' }
+                Step 'composer send'
+                $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                $to = if ($Before) { 'ada@' } else { '^pat@example.org$' }
+                Check ($entry.to -match $to -and !$entry.cc -and !$entry.bcc -and $entry.text -eq 'Only the replacement text.' -and !$entry.html -and !$entry.attachments.Count) 'The accepted replacement has the wrong message data'
+            }
             { $_ -in 'r19','r24' } {
                 Step 'click 110 253'
                 Ready

@@ -37,6 +37,7 @@ struct State {
     quoted_inline: Vec<(String, Attachment)>,
     linked_parts: Vec<String>,
     promoted_links: Vec<(String, usize)>,
+    plain_inline_rows: std::collections::HashSet<String>,
     forward_cid_attachments: std::collections::HashSet<String>,
     /// Explicit removals are owned by the draft, outside the body undo history.
     removed_link_parts: std::collections::HashMap<String, Attachment>,
@@ -117,13 +118,34 @@ impl State {
         })
     }
 
-    fn outgoing_attachments(&self, inline: &[(String, Attachment)], plain: bool) -> Vec<Attachment> {
-        let mut files: Vec<_> = self.regular_attachments(inline).map(|(_, part)| part.clone()).collect();
-        if self.forwarding && plain {
-            files.extend(self.quoted_inline.iter().filter(|(cid, _)| !self.removed_link_parts.contains_key(cid)
-                && !self.promoted_links.iter().any(|(id, _)| id == cid)).map(|(_, part)| part.clone()));
+    fn sync_plain_tray(&mut self, doc: &Doc, plain: bool) {
+        if !plain && self.plain_inline_rows.is_empty() { return; }
+        let body = self.message_body(doc);
+        let inline = if plain { self.message_inline(&body) } else { Vec::new() };
+        let mut i = self.promoted_links.len();
+        while i > 0 {
+            i -= 1;
+            let (cid, _) = &self.promoted_links[i];
+            if self.plain_inline_rows.contains(cid) && !inline.iter().any(|(id, _)| id == cid) {
+                let (cid, row) = self.promoted_links.remove(i);
+                self.plain_inline_rows.remove(&cid);
+                remove_attachment_row(self, row);
+            }
         }
-        files
+        for (cid, part) in inline {
+            if !self.promoted_links.iter().any(|(id, _)| id == &cid) && !self.removed_link_parts.contains_key(&cid) {
+                self.promoted_links.push((cid.clone(), self.attachments.len()));
+                self.plain_inline_rows.insert(cid);
+                self.attachments.push(part);
+            }
+        }
+    }
+
+    fn outgoing_attachments(&self, inline: &[(String, Attachment)], current: &[(String, Attachment)]) -> Vec<Attachment> {
+        self.regular_attachments(inline).filter(|(row, _)| {
+            !self.promoted_links.iter().any(|(cid, i)| row == i && self.plain_inline_rows.contains(cid)
+                && !current.iter().any(|(id, _)| id == cid))
+        }).map(|(_, part)| part.clone()).collect()
     }
 
     fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])
@@ -401,8 +423,12 @@ fn message_files(m: &Value) -> Vec<&Value> {
 pub enum ComposeKind { New, Reply, ReplyAll, Forward }
 
 pub(crate) fn text_of(m: &Value) -> String {
+    text_alternative(m, rte::html::html_text_nested)
+}
+
+fn text_alternative(m: &Value, html_text: fn(&str) -> String) -> String {
     let render = |key| body_segments(m, key).map(|(_, value, html)| {
-        if html { rte::html::html_text_nested(&rte::html::clean_quoted_html(value)) } else { value.to_owned() }
+        if html { html_text(&rte::html::clean_quoted_html(value)) } else { value.to_owned() }
     }).collect::<Vec<_>>().join("\n");
     let text = render("textBody");
     if text.trim().is_empty() { render("htmlBody") } else { text }
@@ -1047,9 +1073,8 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: true, cite: false })];
                 rte::set_doc(Doc { blocks });
                 // carry the original attachments
-                let plain = plain_text_only();
-                let forward_cid_attachments = sources.iter().filter(|(_, part)| plain
-                    || (rich_editor_enabled() && part["disposition"] == "attachment"))
+                let show_disposition = rich_editor_enabled() || plain_text_only();
+                let forward_cid_attachments = sources.iter().filter(|(_, part)| show_disposition && part["disposition"] == "attachment")
                     .map(|(cid, _)| cid.clone()).collect();
                 let atts: Vec<Attachment> = message_files(m).into_iter()
                     .filter(|part| !sources.iter().any(|(_, selected)| std::ptr::eq(*part, *selected)))
@@ -1100,6 +1125,7 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
             ComposeKind::New => {}
         }
     }
+    sync_attachment_tray(plain_text_only());
     o
 }
 
@@ -1410,7 +1436,7 @@ fn start_copy(m: &Value) -> Opening {
     let (o, _) = start_draft(m);
     if plain_copy {
         let plan = draft_body(m);
-        let text = text_of(m);
+        let text = text_alternative(m, rte::html::html_text_for_copy);
         commit_rich_document(Doc { blocks: rte::html::import_text(&text) });
         ST.with(|s| {
             let mut s = s.borrow_mut();
@@ -1512,19 +1538,19 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let s = s.borrow();
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
-        let (text, html, inline) = rte::with(|editor| {
+        let (text, html, current) = rte::with(|editor| {
             let body = s.message_body(&editor.doc);
             let text = rte::html::to_text(&body);
             let html = (!f.plain).then(|| rte::html::export(&body));
-            let inline = if f.plain { Vec::new() } else { s.message_inline(&body) };
-            (text, html, inline)
+            (text, html, s.message_inline(&body))
         });
-        let attachments = s.outgoing_attachments(&inline, f.plain);
-        let (missing_attachments, missing_files) = s.missing_attachments(f.missing_attachments.as_deref(), &f.missing_files, &inline);
+        let inline = if f.plain { &[][..] } else { current.as_slice() };
+        let attachments = s.outgoing_attachments(inline, &current);
+        let (missing_attachments, missing_files) = s.missing_attachments(f.missing_attachments.as_deref(), &f.missing_files, inline);
         Outgoing {
             operation_scope: None,
             rich_compose: Some(rich_editor_enabled()),
-            forward_cid_attachments: s.inline_attachment_rows(&inline),
+            forward_cid_attachments: s.inline_attachment_rows(inline),
             mail_account: s.draft_account.clone(),
             from: from_email,
             // contact groups go out as their members, IDN domains in ASCII form
@@ -1535,7 +1561,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             text,
             html,
             // the quote's own images go with it only while the quote is in the message
-            inline,
+            inline: if f.plain { Vec::new() } else { current },
             attachments,
             in_reply_to: s.in_reply_to.clone(),
             references: s.references.clone(),
@@ -1689,13 +1715,14 @@ pub fn take_carried() -> (Vec<Attachment>, Vec<(String, Attachment)>) {
         // A forwarded CID attachment is one source part. Copy it once, with
         // the other CID parts, and re-create its attachment row on return.
         let mut rows: Vec<_> = s.promoted_links.iter().filter_map(|(cid, row)| {
-            s.forward_cid_attachments.contains(cid).then_some(*row)
+            (s.forward_cid_attachments.contains(cid) || s.plain_inline_rows.contains(cid)).then_some(*row)
         }).collect();
         rows.sort_unstable();
         for row in rows.into_iter().rev() {
             s.promoted_links.retain(|(_, i)| *i != row);
             remove_attachment_row(&mut s, row);
         }
+        s.plain_inline_rows.clear();
         s.saved_attachment_count = 0;
         (std::mem::take(&mut s.attachments), std::mem::take(&mut s.quoted_inline))
     })
@@ -1736,6 +1763,12 @@ pub fn restore_answering(in_reply_to: &str, draft_account: Option<&str>, origina
             s.answering = Some(original);
         }
     });
+    sync_attachment_tray(plain_text_only());
+}
+
+/// Refresh ordinary rows for inline files when the composer projects the body as plain text.
+pub(crate) fn sync_attachment_tray(plain: bool) {
+    rte::with(|editor| ST.with(|state| state.borrow_mut().sync_plain_tray(&editor.doc, plain)));
 }
 
 /// The composer's attachments as (name, size as shown, type badge).
@@ -1772,10 +1805,9 @@ pub fn remove_attachment(i: usize) {
         if i < s.attachments.len() {
             if let Some(n) = s.promoted_links.iter().position(|(_, row)| *row == i) {
                 let (cid, _) = s.promoted_links.remove(n);
-                if let Some((_, part)) = s.quoted_inline.iter().find(|(id, _)| *id == cid) {
-                    let part = part.clone();
-                    s.removed_link_parts.insert(cid, part);
-                }
+                s.plain_inline_rows.remove(&cid);
+                let part = s.attachments[i].clone();
+                s.removed_link_parts.insert(cid, part);
             }
             remove_attachment_row(&mut s, i);
         }
@@ -1893,7 +1925,7 @@ fn retry_advice(intent: Intent) -> &'static str {
 }
 
 /// Composer checks Bulwark runs before sending (attachment reminder, empty subject, placeholders).
-fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Intent) -> Option<String> {
+fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Intent, placeholder_body: &str) -> Option<String> {
     let mut warnings = Vec::new();
     if let Some(why) = &o.missing_attachments {
         warnings.push(format!("The original's attachments are not attached. {}", why.replace(['\r', '\n'], " ")));
@@ -1904,7 +1936,7 @@ fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Int
     // Only what the user wrote, excluding the quoted original.
     let body = o.text.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join("\n");
     if prefs.bool("placeholderWarningEnabled", true) {
-        let found = find_placeholders(&o.subject, &body);
+        let found = find_placeholders(&o.subject, placeholder_body);
         if !found.is_empty() {
             warnings.push(format!("Still to fill in: {}.", found.join(", ").replace(['\r', '\n'], " ")));
         }
@@ -1916,6 +1948,21 @@ fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Int
         }
     }
     (!warnings.is_empty()).then(|| format!("{} {}", warnings.join("\n"), retry_advice(intent)))
+}
+
+fn authored_placeholder_text(doc: &Doc) -> String {
+    let mut body = String::new();
+    for (index, text) in rte::html::text_parts(doc) {
+        if matches!(doc.blocks[index].kind, Kind::Quoted { .. } | Kind::Quote | Kind::Image(_)) { continue; }
+        // Forward attributions are generated just before the original quote.
+        if text.starts_with("From: ") && text.lines().any(|line| line.starts_with("Subject: "))
+            && doc.blocks.get(index + 1).is_some_and(|b| matches!(b.kind, Kind::Quoted { cite: false, .. })) { continue; }
+        for line in text.lines().filter(|line| !line.starts_with('>')) {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    body
 }
 
 #[derive(PartialEq, Eq)]
@@ -2017,7 +2064,10 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
     }
     // the composer starts with the "by default" settings ticked (`Composer::new`), so a message unticked stays unticked
     if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
-    if let Some(warning) = pre_send_warning(&o, prefs, intent) {
+    let authored = if prefs.bool("placeholderWarningEnabled", true) {
+        rte::with(|editor| authored_placeholder_text(&editor.doc))
+    } else { String::new() };
+    if let Some(warning) = pre_send_warning(&o, prefs, intent, &authored) {
         let approval = WarningApproval { fingerprint: fp, action: intent, shown: warning.clone() };
         if !acknowledged(&approval) {
             HELD.with(|h| *h.borrow_mut() = Some(approval));
@@ -2552,9 +2602,9 @@ line two"), "{t:?}");
         let mut o = Outgoing::default();
         o.to = "a@b.c".into();
         o.text = "Hello".into();
-        let sending = pre_send_warning(&o, &prefs, Intent::Send).unwrap();
+        let sending = pre_send_warning(&o, &prefs, Intent::Send, &o.text).unwrap();
         assert!(sending.contains("Press Send again to send"), "{sending}");
-        let scheduled = pre_send_warning(&o, &prefs, Intent::Schedule(1_000)).unwrap();
+        let scheduled = pre_send_warning(&o, &prefs, Intent::Schedule(1_000), &o.text).unwrap();
         assert!(!scheduled.contains("Press Send"), "the Send button would send now: {scheduled}");
         assert!(scheduled.contains("Schedule send again") && scheduled.contains("same time"), "{scheduled}");
     }
@@ -2768,6 +2818,31 @@ mod gate_tests {
     use serde_json::json;
 
     #[test]
+    fn round5_placeholders_skip_forwarded_and_generated_image_text() {
+        let _prefs = crate::settings::CacheScope::new();
+        let message = json!({"subject":"Read the diagram", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<form><input></form><p>Read {{source_value}}.</p><img alt=\"Diagram\" src=\"cid:p@photo\">"}},
+            "attachments":[{"cid":"p@photo","blobId":"p","type":"image/png","name":"photo.png"}]});
+        for rich in [true, false] {
+            let _editor = RichEditorScope::for_mode(rich);
+            for forward in [true, false] {
+                let mut source = message.clone();
+                if !forward { source["bodyValues"]["h"]["value"] = json!("<form><input></form><p>Read this.</p><img alt=\"Diagram\" src=\"cid:p@photo\">"); }
+                let opening = if forward { start(ComposeKind::Forward, Some(&source), "", &[]) } else { start_editable_copy(&source) };
+                let mut fields = Fields { to: "pat@example.org".into(), subject: opening.subject, plain: !rich, ..Default::default() };
+                let prefs = crate::settings::Settings::with_prefs(json!({"attachmentReminderEnabled":false}).as_object().unwrap().clone());
+                let before = check_send(&mut fields, &prefs, None, "");
+                assert!(matches!(before, SendCheck::Go(ref o, _) if o.text.contains("Diagram")), "unexpected warning: {}", match &before { SendCheck::Stop(s) => s, _ => "none" });
+                let mut doc = rte::doc();
+                doc.blocks.insert(0, Block::para("[Diagram] {{writer_value}}"));
+                commit_rich_document(doc);
+                assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Stop(ref warning)
+                    if warning.contains("{{writer_value}}") && warning.contains("[Diagram]") && !warning.contains("{{source_value}}")));
+            }
+        }
+    }
+
+    #[test]
     fn round4_plain_forward_carries_referenced_media_once() {
         let m = json!({"subject":"Photos", "htmlBody":[{"partId":"h","type":"text/html"}],
             "bodyValues":{"h":{"value":"<p>Look</p><img src=\"cid:front@photo\">"}},
@@ -2779,6 +2854,8 @@ mod gate_tests {
             let html = outgoing(&Fields::default());
             assert_eq!(html.inline[0].1.name, "front.png");
             assert_eq!(html.attachments.len(), 1);
+            sync_attachment_tray(true);
+            assert_eq!(attachment_rows().len(), 2);
             let out = outgoing(&Fields { plain: true, ..Default::default() });
             assert!(out.html.is_none() && out.inline.is_empty());
             let mut names = out.attachments.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
@@ -2796,7 +2873,7 @@ mod gate_tests {
                 "a":{"value":"Before <literal>"}, "z":{"value":"After"}}});
         m["textBody"].as_array_mut().unwrap().insert(0, json!({"partId":"a","type":"text/plain"}));
         m["textBody"].as_array_mut().unwrap().push(json!({"partId":"z","type":"text/plain"}));
-        let readable = |text: &str| text.lines().filter(|line| *line != "[image]").collect::<Vec<_>>().join("\n");
+        let readable = |text: &str| text.lines().filter(|line| !matches!(*line, "[image]" | "> [image]")).collect::<Vec<_>>().join("\n");
         let text = "Before <literal>\nApprove the agenda.\nAfter";
         for rich in [true, false] {
             let _editor = RichEditorScope::for_mode(rich);
@@ -2939,7 +3016,7 @@ mod gate_tests {
     fn one_confirmation_lists_every_send_warning() {
         let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
         let outgoing = Outgoing { text: "Hi {{name}}, please see the attached agenda.".into(), ..Default::default() };
-        let warning = pre_send_warning(&outgoing, &prefs, Intent::Send).unwrap();
+        let warning = pre_send_warning(&outgoing, &prefs, Intent::Send, &outgoing.text).unwrap();
         assert!(warning.contains("subject is empty"));
         assert!(warning.contains("{{name}}"));
         assert!(warning.contains("mention an attachment"));
@@ -3118,15 +3195,18 @@ impl Snapshot {
     pub(crate) fn draft_account(&self) -> Option<&str> { self.0.draft_account.as_deref() }
     /// Files that finished uploading after the composer was parked go into its state.
     pub fn add_attachments(&mut self, v: Vec<Attachment>) { self.0.add_attachments(v); }
-    pub(crate) fn refresh_parked_body(&self, doc: &Doc, out: &mut Outgoing) {
+    pub(crate) fn refresh_parked_body(&mut self, doc: &Doc, out: &mut Outgoing) {
+        let plain = out.html.is_none() && self.0.plain_text_at_open == Some(true);
+        self.0.sync_plain_tray(doc, plain);
         let body = self.0.message_body(doc);
         out.text = rte::html::to_text(&body);
-        if out.html.is_some() || (!self.0.forwarding && self.0.requires_inline(&body)) {
+        let current = self.0.message_inline(&body);
+        if !plain && (out.html.is_some() || self.0.requires_inline(&body)) {
             out.html = Some(rte::html::export(&body));
-            out.inline = self.0.message_inline(&body);
+            out.inline.clone_from(&current);
         }
         out.forward_cid_attachments = self.0.inline_attachment_rows(&out.inline);
-        out.attachments = self.0.outgoing_attachments(&out.inline, out.html.is_none());
+        out.attachments = self.0.outgoing_attachments(&out.inline, &current);
     }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
     pub fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])
