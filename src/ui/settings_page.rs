@@ -3910,6 +3910,46 @@ mod tests {
     }
 
     #[test]
+    fn account_advanced_rows_follow_the_sidebar_switch_and_deep_links_can_reveal_them() {
+        let _scope = settings::CacheScope::new();
+        let mut p = Page::new(false, settings::Account {
+            email: "robin@example.com".into(), server: "https://mail.example.com".into(), ..Default::default()
+        });
+        p.login = Some("demo".into());
+        let tab = settings::page::ACCOUNT;
+        assert!(p.open_id(tab));
+        assert!(p.rows.iter().any(|r| r.label == "Mail server"));
+        assert!(p.row_by_key(tab, OTHER_ADDRESSES_SECTION).is_some());
+
+        let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let mut anim = Animator::new();
+        let area = Rect::new(0.0, 0.0, 1200.0, 760.0);
+        p.draw(&mut painter, &pal, area, &Metrics::DEFAULT, false, &mut anim);
+        let switch = p.advanced_rect;
+        assert!(switch.w > 0.0);
+        assert_eq!(p.press(switch.cx(), switch.cy(), Mods::default(), 1), Act::Redraw);
+        assert_eq!(p.release(switch.cx(), switch.cy()), Act::Redraw);
+        assert!(!p.rows.iter().any(account::advanced));
+        assert!(!p.rows.iter().any(|r| r.key.starts_with("other-address.")));
+
+        p.search("Mail server");
+        assert_eq!(p.tab_id(), tab);
+        assert!(p.rows.iter().any(|r| r.label == "Mail server" && r.text == "https://mail.example.com"));
+
+        assert!(p.open_id("addresses/subAddressDelimiter"));
+        let delimiter = p.row_by_key(tab, "subAddressDelimiter").unwrap();
+        p.draw(&mut painter, &pal, area, &Metrics::DEFAULT, false, &mut anim);
+        assert_eq!(p.form.focus_id(), Some(p.control_id(delimiter)));
+        assert_eq!(Settings::load().prefs.get(settings::SHOW_ADVANCED_KEY), Some(&json!(false)));
+
+        p.search("");
+        assert!(p.row_by_key(tab, "subAddressDelimiter").is_none());
+    }
+
+    #[test]
     fn account_options_follow_the_unified_switch_and_filter_the_displayed_folders() {
         let _scope = settings::CacheScope::new();
         crate::mail::install_mailboxes("demo", "demo", vec![
@@ -3937,6 +3977,7 @@ mod tests {
 
     #[test]
     fn account_column_is_centred_and_has_room_below_the_last_setting() {
+        let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         assert!(page.open_id(settings::page::ACCOUNT));
         let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
