@@ -283,6 +283,66 @@ planned, or delete it:
   permission checks use each result's own mailbox, including in mixed selections. Archive
   offers Restore or Move to Inbox when the selection shares the corresponding folder role.
 
+## Next release (0.16.0, owner decisions 2026-12-14)
+
+- **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
+  the window narrows, combined mailboxes in their own group, a meeting card built around the next action, a Tasks
+  workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
+  compose window, AI approval in a narrow window, and where settings are stored.
+- **vCard fidelity.** Export and import lose: the link between a job title and its company; calendar addresses
+  (CALURI/CALADRURI), keys, directory URLs and hobbies; per-address coordinates and time zones; nickname rank and
+  organisation contexts. Older than 0.15.0 (fixloop #68 round 6, R6-3/R6-4/R6-6).
+- **Smallest window (520 × 480).** Compose > Attach from Files hides every file name (`src/ui/files_page.rs:1038`,
+  `:1094`). Search filters put Save as, Save search, Cancel and Search outside the window
+  (`src/ui/window/searching.rs:83`, `:915-926`). Mail search People rows overlap the name and a long address
+  (`searching.rs:607`, `:645`). The phishing warning is cut off before "Its links are turned off."
+  (`src/reader.rs:598`, `src/ui/reader_pane.rs:1923`).
+
+## Later (0.15.0 fixloop, deferred as unlikely, 2026-12-14)
+
+Findings from the round 1 fixloop reviews of #64–#70 that the owner deferred: unlikely Highs and Mediums, and
+Lows. Each names the review round it came from; later rounds changed nearby code, so recheck before fixing.
+
+- **Mail search (#64):**
+  - PR64-59 (High impact, unlikely): Mark all as read checks each account's folders in turn. If an earlier
+    account's folder role changes after its final check while a later account is still being checked, a
+    confirmed message that has just left the folder can still be marked. Code inspection only
+    (`src/mail_scope.rs:497-548`, `src/jmap.rs:1223`).
+  - PR64-8, PR64-11 (demo only): after a whole-view mark, the demo badge and Unified Unread disagree; `in:trash`
+    in All mail turns one Trash message into a 15-message conversation (`src/ui/demo.rs`).
+- **Calendar and Tasks (#66):**
+  - PR66-4: switching an existing "every 3 days" draft to weeks shows no weekday selected, but Done saves
+    "Every 3 weeks on Thu." (`src/ui/repeat_dialog.rs:136`, `:178`, `:370`).
+  - PR66-10: clearing Mail's search and switching to Calendar within 300 ms brings the search back on return
+    (`src/ui/window.rs`, `src/ui/timers.rs:151`).
+  - PR66-11: at 620 × 360 the More menu draws Refresh and Go to today below the window (`src/ui/calendar_page.rs:2295`).
+  - PR66-6, PR66-13, PR66-17 (Low): a hover card keeps its old place after a resize; an open More menu isn't
+    rebuilt when a resize hides the view tabs; a click outside the Due picker onto the trash button also opens
+    Delete (`src/ui/task_panel.rs:364-402`).
+- **Compose (#67, #69):**
+  - PR69-29: with two parked drafts whose uploads failed, Quit's Discard… and "Discard this draft?" don't name
+    the draft they delete.
+  - PR67-9: after undoing a template, typing and deleting new text, Ctrl+Y brings the old template back
+    (`src/ui/composer.rs:834-856`).
+  - PR67-10 (source only): when another install reschedules the same message, this one drops or keeps polling
+    its filing plan (`src/schedule.rs:122-170`, `src/jmap.rs:3111`).
+  - PR67-17: at 520 × 480 with many To chips, the "Not a valid address" note for a Bcc chip is cut off
+    (`src/ui/composer.rs:3212`, `:3386`, `:3432`).
+  - PR67-25 (Low): a long send warning can be approved after jumping to its end without the middle having shown.
+  - PR67-28: a forward with two HTML sections whose images share one Content-ID sends both images as ordinary
+    files.
+  - PR69-11 (Low): two full-address bubbles on same-named chips can overlap.
+  - Low: the "Draft saved" notification briefly covers a file name in the attachment tray
+    (`src/ui/window/toasts.rs:249`).
+- **Contacts and Files (#68):**
+  - PR68-7 (High impact, unlikely, code trace only): a contact update that arrives while the merge confirmation
+    is open can pass the final check although it changed what the user saw (`src/ui/window/contacts_view.rs`).
+  - Low: a related contact linked by UID shows as "(contact)" in place of the name (`src/contacts_x.rs:650`).
+- **Settings (#70):**
+  - Low: at 200% in a narrow column the filter's "is greater than" caption is clipped (`src/rule_settings.rs:479`);
+    at 820 px and 150% the Delete action and Archive dropdowns cover the ends of their captions
+    (`src/ui/settings_page.rs:96`).
+
 ## Later (settings redesign round 2 reviews, 2026-12-13)
 
 Low and pre-existing findings from the ChatGPT Pro reviews of #58–#63 and z.ai's combined review of

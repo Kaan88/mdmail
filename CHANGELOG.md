@@ -5,9 +5,9 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## Unreleased
+## 0.15.0 — 2026-12-14
 
-Redesigned settings for Account, Password & sign-in, Folders & tags, Out of office, Calendar and Contacts, livelier filter dragging, and fixes for signing in again and All mail sync.
+Redesigned settings pages, safer mail row buttons, a Mark all as read that acts only on what you see and asks first, sending that matches what you see, contact merges that keep every detail, and many fixes across Calendar, Tasks, Files and Settings.
 
 - Settings: Account, Password & sign-in, Folders & tags, Out of office, Calendar and Contacts are redesigned as one centred column, with editors that open in place and deletes that ask on the row. Nothing the old pages offered is gone.
 - One "Show advanced settings" switch at the foot of the settings sidebar now covers every page. It stays on this computer, and settings search still finds the hidden rows.
