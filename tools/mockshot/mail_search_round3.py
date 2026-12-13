@@ -41,7 +41,8 @@ def restricted_account(review):
         assert personal and all(id.startswith("a0-junk-") for id in personal), personal
         review.send("search account:unknown in:spam is:unread")
         assert not rows(review)
-        mark_all(review)
+        review.click(643, 61)
+        assert review.app.send("menu-pick Mark all as read") == "no item Mark all as read"
         review.send("search in:spam is:unread")
         assert {row["id"] for row in rows(review)} == personal
 

@@ -10,11 +10,19 @@ from mail_search_round3 import mark_all, rows, unified
 BEFORE = bool(os.environ.get("MDMAIL_REVIEW_BEFORE"))
 
 
+def assert_mark_all_disabled(review):
+    review.click(643, 61)
+    assert review.app.send("menu-pick Mark all as read") == "no item Mark all as read"
+    review.send("key Escape")
+
+
 def non_mail(review):
     unified(review)
     review.send("search in:calendar is:unread")
     review.shot("PR64-19")
     assert bool(rows(review)) == BEFORE
+    if not BEFORE:
+        assert_mark_all_disabled(review)
 
 
 def imported_tag(review):
@@ -33,6 +41,8 @@ def conflicting_accounts(review):
     review.send("search account:unknown account:r.ashgrove@example.org in:spam is:unread")
     review.shot("PR64-22")
     assert bool(rows(review)) == BEFORE
+    if not BEFORE:
+        assert_mark_all_disabled(review)
 
 
 def archive_tag(review):
