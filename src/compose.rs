@@ -1723,13 +1723,13 @@ pub enum SaveStep {
     Save,
 }
 
-pub fn save_step(close: bool, key: u64) -> SaveStep {
+pub fn save_step(close: bool, key: u64, untouched: bool) -> SaveStep {
     if crate::autosave::in_flight() {
         crate::autosave::queue(crate::autosave::Queued::Save(close));
         return SaveStep::Queued;
     }
     let has_draft = ST.with(|s| s.borrow().draft_id.is_some());
-    if close && !has_draft && crate::autosave::unedited(key) { return SaveStep::Nothing; }
+    if close && untouched { return SaveStep::Nothing; }
     if has_draft && crate::autosave::is_saved(key) { return SaveStep::AlreadySaved; }
     SaveStep::Save
 }

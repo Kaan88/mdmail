@@ -420,6 +420,8 @@ pub struct Composer {
     pub sending: Option<u64>,
     /// Its name in the draft recovery store (`crate::recovery`), once something was written there.
     pub recovery: String,
+    /// A draft that already existed or has held content stays a draft even when emptied.
+    keep_draft: bool,
     /// The part that had the keyboard in the last frame (leaving a recipient field commits it).
     pub last_focus: Option<Part>,
     /// The own domains, for the external-recipient mark.
@@ -456,6 +458,7 @@ pub struct Composer {
     pub warn: Option<SendWarn>,
     send_attempt: Option<SendAttempt>,
     image_review: ImageReviewPage,
+    missing_review: MissingReview,
     pub(super) dialog: Option<super::composer_dialog::Dialog>,
     pub(super) link_dialog: Option<LinkDialog>,
     /// High contrast in the last frame (for what `draw_menus` draws).
@@ -576,6 +579,7 @@ impl Composer {
             find: None,
             sending: None,
             recovery: String::new(),
+            keep_draft: compose::reopened() || !of.is_empty(),
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
@@ -598,6 +602,7 @@ impl Composer {
             warn: None,
             send_attempt: None,
             image_review: ImageReviewPage::default(),
+            missing_review: MissingReview::default(),
             dialog: None,
             link_dialog: None,
             high_contrast: false,
@@ -610,6 +615,7 @@ impl Composer {
             body_rect: Rect::default(),
         };
         composer.sync_rich_preview();
+        composer.remember_draft_content();
         composer
     }
 
@@ -626,6 +632,7 @@ impl Composer {
 
     /// Sets a field's whole content (recipients become chips).
     pub fn set_text(&mut self, f: Fld, t: &str) {
+        if !t.trim().is_empty() { self.keep_draft = true; }
         if f == Fld::Subject { return self.fields[f as usize].0.field_mut().set_text(t); }
         self.recip[f as usize] = crate::chips::commit("", t);
         self.fields[f as usize].0.field_mut().set_text("");
@@ -652,6 +659,7 @@ impl Composer {
     /// What was typed in recipient field `f` changed: a separator or a pasted list makes chips,
     /// anything else asks for suggestions.
     pub fn recip_edited(&mut self, f: Fld, src: Option<&Sources>) {
+        if !self.input(f).trim().is_empty() { self.keep_draft = true; }
         if f == Fld::Subject { return; }
         self.armed = None;
         self.chip_address = None;
@@ -1202,6 +1210,7 @@ impl Composer {
 
     fn show_send_warning(&mut self, warn: SendWarn) {
         self.image_review = ImageReviewPage::default();
+        self.missing_review = MissingReview::default();
         self.warn = Some(warn);
     }
 
@@ -1424,6 +1433,7 @@ impl Composer {
     }
 
     pub(super) fn set_body_text(&mut self, text: &str) {
+        if !text.trim().is_empty() { self.keep_draft = true; }
         if self.rich_body.is_some() {
             let doc = crate::rte::model::Doc::from_text(&crate::rte::quote::clean(text));
             self.install_rich_body(Some(Box::new(RichBody::new(doc))));
@@ -1536,6 +1546,7 @@ impl Composer {
 
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
+        if self.body_dirty { self.remember_draft_content(); }
         if !compose::rich_editor_enabled() { return self.sync_legacy_body(); }
         use crate::rte::quote::{self, QuoteView};
         if !self.body_dirty { return; }
@@ -1914,6 +1925,7 @@ impl Composer {
     pub(super) fn replace_body_range(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
         let edit = self.body_replacement(range.clone());
         if !self.replace_preview(range, text) { return false; }
+        self.remember_draft_content();
         self.track_replacement(edit, text);
         self.body_dirty = true;
         true
@@ -2657,6 +2669,17 @@ impl Composer {
         Fld::ALL.iter().all(|f| self.text(*f).trim().is_empty()) && self.body.text().trim().is_empty()
             && compose::attachment_rows().is_empty()
     }
+
+    pub(super) fn remember_draft_content(&mut self) {
+        self.keep_draft = self.keep_draft || !self.is_blank() || self.unresolved_clipboard_images();
+    }
+
+    pub(super) fn retain_draft(&mut self) { self.keep_draft = true; }
+
+    pub(super) fn discard_untouched(&self, fields: &Fields, has_draft: bool) -> bool {
+        !self.keep_draft && self.recovery.is_empty() && !has_draft && !self.unresolved_clipboard_images()
+            && (self.is_blank() || compose::composer_blank(fields))
+    }
 }
 
 /// What a send warning is about: the setting its "Don't warn me" check turns off.
@@ -2765,6 +2788,75 @@ impl ImageReviewPage {
     }
 }
 
+#[derive(Default)]
+struct MissingReview {
+    view: Rect,
+    height: f32,
+    offset: f32,
+    pointer: Option<(f32, f32)>,
+    grab: Option<f32>,
+}
+
+impl MissingReview {
+    fn max_offset(&self) -> f32 { (self.height - self.view.h).max(0.0) }
+
+    fn set_offset(&mut self, offset: f32) -> bool {
+        let offset = offset.clamp(0.0, self.max_offset());
+        std::mem::replace(&mut self.offset, offset) != offset
+    }
+
+    fn scrollbar(&self) -> Option<(Rect, Rect)> {
+        mdshared_ui::scroll::scrollbar(self.view, self.height, self.view.h, self.offset)
+    }
+
+    fn drag_to(&mut self, y: f32) -> bool {
+        let Some(((track, thumb), grab)) = self.scrollbar().zip(self.grab) else { return false };
+        self.set_offset(mdshared_ui::scroll::offset_for_thumb(track, thumb.h, y - grab, self.height, self.view.h))
+    }
+
+    fn event(&mut self, event: &mdshared_ui::host::Event) -> Option<WarnDo> {
+        use mdshared_ui::host::{Button, Event};
+        use mdshared_ui::keys::KeyName;
+        match event {
+            Event::PointerMove { x, y } => {
+                let previous = self.pointer.replace((*x, *y));
+                if self.grab.is_some() { return Some(WarnDo::Take(self.drag_to(*y))); }
+                if let Some((track, _)) = self.scrollbar() {
+                    let was_on_bar = previous.is_some_and(|(x, y)| track.contains(x, y));
+                    if was_on_bar != track.contains(*x, *y) { return Some(WarnDo::Take(true)); }
+                }
+            }
+            Event::PointerLeave | Event::Focus(false) => { self.pointer = None; self.grab = None; }
+            Event::PressLost { .. } => { self.grab = None; }
+            Event::Press { x, y, button: Button::Left, .. } => {
+                if let Some((_, thumb)) = self.scrollbar().filter(|(track, _)| track.contains(*x, *y)) {
+                    self.grab = Some(if thumb.contains(*x, *y) { y - thumb.y } else { thumb.h / 2.0 });
+                    self.drag_to(*y);
+                    return Some(WarnDo::Take(true));
+                }
+            }
+            Event::Release { button: Button::Left, .. } if self.grab.take().is_some() => return Some(WarnDo::Take(true)),
+            Event::Wheel { dy, .. } if self.pointer.is_some_and(|(x, y)| self.view.contains(x, y)) =>
+                return Some(WarnDo::Take(self.set_offset(self.offset - dy))),
+            Event::Key(key) if self.max_offset() > 0.0 && !key.mods.ctrl && !key.mods.alt => {
+                let page = (self.view.h - 24.0).max(1.0);
+                let offset = match key.name.as_ref()? {
+                    KeyName::Up => self.offset - 24.0,
+                    KeyName::Down => self.offset + 24.0,
+                    KeyName::PageUp => self.offset - page,
+                    KeyName::PageDown => self.offset + page,
+                    KeyName::Home => 0.0,
+                    KeyName::End => self.max_offset(),
+                    _ => return None,
+                };
+                return Some(WarnDo::Take(self.set_offset(offset)));
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 impl Composer {
     pub(super) fn send_review_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -2780,7 +2872,7 @@ impl Composer {
         let at = outgoing.send_at;
         let mut warnings = std::collections::VecDeque::new();
         if let Some(why) = &outgoing.missing_attachments {
-            warnings.push_back(SendWarn::missing(&format!("Not copied: {why}"), at));
+            warnings.push_back(SendWarn::missing_files(why, &outgoing.missing_files, at));
         }
         warnings.extend(checks.into_iter().map(|check| SendWarn::from_check(check, at)));
         warnings.extend(self.clipboard_image_warning(at));
@@ -2835,6 +2927,12 @@ impl Composer {
             _ => None,
         };
         let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
+        if w.kind == WarnKind::Missing {
+            if let Some(outcome) = self.missing_review.event(event) {
+                w.pressed = None;
+                return outcome;
+            }
+        }
         match *event {
             Event::PointerMove { .. } => {
                 let changed = w.hover != hit;
@@ -2937,6 +3035,14 @@ impl SendWarn {
         SendWarn { kind: WarnKind::Missing, title: "The original's attachments are not attached.".into(), msg: why.to_string(), at,
             dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None }
     }
+
+    fn missing_files(why: &str, files: &[(String, usize)], at: Option<i64>) -> SendWarn {
+        if files.is_empty() { return Self::missing(&format!("Not copied: {why}"), at); }
+        let msg = files.iter().map(|(file, _)| {
+            file.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect::<String>()
+        }).collect::<Vec<_>>().join("\n");
+        Self::missing(&msg, at)
+    }
 }
 
 /// The dialog's width (the mockup's 500) and its room inside.
@@ -3026,7 +3132,6 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
         draw_inline_image_warning(p, pal, window, c, &w, high_contrast);
         return;
     }
-    let inner_w = WARN_W - 2.0 * mdshared_ui::overlay::DIALOG_PAD;
     // the row's own icon, as the mockup has them (the attachment's clip)
     let bar = (w.kind != WarnKind::Confirm).then(|| {
         let b = InfoBar::new(Severity::Warning, w.title.clone(), w.msg.clone()).closable(false);
@@ -3035,6 +3140,8 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
             _ => b,
         }
     });
+    let card = mdshared_ui::overlay::dialog_card(WARN_W, 0.0, window.w, window.h);
+    let inner_w = card.w - 2.0 * mdshared_ui::overlay::DIALOG_PAD;
     let bar_h = bar.as_ref().map(|b| b.height(p, inner_w)).unwrap_or(0.0);
     // a warning no setting turns off has no "Don't warn me" check
     let check_h = if w.kind.key().is_empty() { 0.0 } else { 30.0 };
@@ -3050,8 +3157,24 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let (x, mut y) = (frame.content.x, frame.content.y);
     let inner_w = frame.content.w;
     if let Some(b) = &bar {
-        let r = Rect::new(x, y, inner_w, bar_h);
-        infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
+        if w.kind == WarnKind::Missing {
+            let review = &mut c.missing_review;
+            review.view = frame.content;
+            let width = if bar_h > review.view.h { inner_w - 12.0 } else { inner_w };
+            review.height = b.height(p, width);
+            review.set_offset(review.offset);
+            let clip = p.clip(review.view);
+            let r = Rect::new(x, y - review.offset, width, review.height);
+            infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
+            if let Some((track, thumb)) = review.scrollbar() {
+                let active = review.grab.is_some() || review.pointer.is_some_and(|(x, y)| track.contains(x, y));
+                mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, active);
+            }
+            p.restore(clip);
+        } else {
+            let r = Rect::new(x, y, inner_w, bar_h);
+            infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
+        }
         y += bar_h + 14.0;
     }
     // the check: "Don't warn me ... again"
@@ -4043,6 +4166,59 @@ mod tests {
         c.clipboard_image_result(&cid, &result);
         c.body_dirty = true;
         cid
+    }
+
+    #[test]
+    fn pr69_r5_23_missing_filenames_remain_readable_above_the_warning_footer() {
+        use mdshared_ui::infobar::{InfoBar, Severity};
+        use mdshared_ui::host::Event;
+        use mdshared_ui::keys::KeyName;
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut c = Composer::new("Forward", "", &opening("ada@example.com", "", "Workshop"));
+        let names = (1..=18).map(|i| (format!("Workshop {i:02} Venue access and arrival instructions for everyone.pdf"), 3062)).collect::<Vec<_>>();
+        let window = Rect::new(0.0, 0.0, 520.0, 480.0);
+        let pal = &mdshared_ui::theme::LIGHT;
+        for count in [3, 18] {
+            c.show_send_warning(SendWarn::missing_files("The other account did not answer", &names[..count], None));
+            draw_warn(&mut p, pal, window, &mut c, false);
+            let footer = c.rect(Part::WarnSend).unwrap();
+            let view = c.missing_review.view;
+            assert!(view.bottom() <= footer.y && footer.bottom() <= window.bottom());
+            assert_eq!(c.missing_review.scrollbar().is_some(), count == 18);
+            let warning = c.warn.as_ref().unwrap();
+            let lines = warning.msg.lines().collect::<Vec<_>>();
+            assert_eq!(lines, names[..count].iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>());
+            let width = view.w - if count == 18 { 12.0 } else { 0.0 };
+            let total = (1..=count).map(|n| {
+                InfoBar::new(Severity::Warning, warning.title.clone(), lines[..n].join("\n"))
+                    .closable(false).icon(icons::CLIP).height(&mut p, width)
+            }).collect::<Vec<_>>();
+            assert_eq!(c.missing_review.height, total[count - 1]);
+            let mut visible = vec![false; count];
+            loop {
+                let top = c.missing_review.offset;
+                for (index, bottom) in total.iter().enumerate() {
+                    let first = index.checked_sub(1).map_or(0.0, |prev| total[prev]);
+                    visible[index] |= (top <= first) && (*bottom <= top + view.h + 0.01);
+                }
+                if top >= c.missing_review.max_offset() { break; }
+                assert_eq!(c.warn_event(&key(KeyName::Down, false)), WarnDo::Take(true));
+                draw_warn(&mut p, pal, window, &mut c, false);
+                assert_eq!(c.rect(Part::WarnSend), Some(footer));
+            }
+            assert!(visible.into_iter().all(|seen| seen), "all {count} filenames must be fully reachable");
+            if count == 18 {
+                assert_eq!(c.missing_review.offset, c.missing_review.max_offset());
+                assert_eq!(c.warn_event(&key(KeyName::Home, false)), WarnDo::Take(true));
+                assert_eq!(c.warn_event(&key(KeyName::PageDown, false)), WarnDo::Take(true));
+                assert_eq!(c.warn_event(&key(KeyName::Home, false)), WarnDo::Take(true));
+                c.warn_event(&Event::PointerMove { x: view.cx(), y: view.cy() });
+                assert_eq!(c.warn_event(&Event::Wheel { dx: 0.0, dy: -24.0, precise: false }), WarnDo::Take(true));
+                assert_eq!(c.missing_review.offset, 24.0);
+            }
+        }
     }
 
     #[test]

@@ -1199,6 +1199,7 @@ impl Shell {
             match body_edit {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 AreaOutcome::Edited => {
+                    k.remember_draft_content();
                     k.body_dirty = true;
                     if let Some((edit, text)) = replacement { k.track_replacement(edit, text); } else { k.track_quote(); }
                     k.note.clear();
@@ -2626,6 +2627,7 @@ impl Shell {
                 crate::rte::set_doc(u.body.doc.clone());
                 self.open_composer(cx, &u.title, &u.of, o, false);
                 if let Some(k) = self.composer.as_mut() {
+                    k.retain_draft();
                     k.restore_undo_send_body_state(&u.body);
                     k.from_index = u.from_index;
                     k.priority = u.priority;
@@ -2699,6 +2701,7 @@ impl Shell {
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);
+        let untouched = k.discard_untouched(&f, compose::snapshot().draft_id().is_some());
         self.recovery_tick(key, &f);
         if unresolved {
             let why = "Retry or remove failed inline images before saving to the server.";
@@ -2707,7 +2710,7 @@ impl Shell {
             else if local { self.status = "Draft kept on this device while inline images need attention.".as_info(); }
             return cx.request_redraw_all();
         }
-        match compose::save_step(close, key) {
+        match compose::save_step(close, key, untouched) {
             compose::SaveStep::Queued => {}
             compose::SaveStep::Nothing => self.composer_gone(cx, false),
             compose::SaveStep::AlreadySaved => if close { self.composer_gone(cx, false); self.status = "Draft saved.".into(); },
@@ -2796,7 +2799,11 @@ impl Shell {
             return cx.request_redraw_all();
         }
         self.suspend_writing(cx);
-        let blank = self.composer.as_ref().is_none_or(|k| k.is_blank());
+        let has_draft = compose::snapshot().draft_id().is_some();
+        let blank = self.composer.as_mut().is_none_or(|k| {
+            k.sync_body();
+            k.discard_untouched(&k.saved_form(), has_draft)
+        });
         if blank && crate::autosave::in_flight() { crate::autosave::queue(crate::autosave::Queued::Discard); }
         if blank { return self.compose_discard(cx); }
         self.compose_save(cx, true);
@@ -2901,7 +2908,11 @@ impl Shell {
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
         let uploading = self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0);
-        let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() || uploading });
+        let has_draft = compose::snapshot().draft_id().is_some();
+        let open = self.composer.as_mut().map(|k| {
+            k.sync_body();
+            crate::parked::Open { blank: k.discard_untouched(&k.saved_form(), has_draft), busy: k.busy.is_some() || uploading }
+        });
         // parked drafts the server does not hold yet are saved and waited for as well
         let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
         if plan == crate::parked::Quit::Exit { return self.exit_counting(cx, true); }
@@ -3267,6 +3278,7 @@ impl Shell {
                     blob_id: "demo".into(), name: name.into(), mime: compose::mime_for(name).into(),
                     size: kb.parse::<usize>().unwrap_or(1) * 1000,
                 }]);
+                if let Some(k) = self.composer.as_mut() { k.retain_draft(); }
                 cx.request_redraw_all();
                 "ok".into()
             }
