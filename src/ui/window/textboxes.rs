@@ -106,16 +106,19 @@ impl Shell {
             RailItem::Contacts if focused == Some(Fid::Contacts) => self.contacts.page.as_mut()?.ime_rect(cx, text),
             RailItem::Settings if focused == Some(Fid::Settings) => {
                 let page = self.settings_page.as_mut()?;
-                if page.find_focus { return textin::framed_ime(&page.find, page.find_rect); }
-                if let Some(a) = page.lines_area(text, scale) {
-                    if let Some(l) = page.lines.as_mut().filter(|l| !l.secret()) { return textin::area_ime(cx, &mut l.area, a); }
+                let zoom = page.form_text_scale();
+                if page.find_focus { return textin::framed_ime(&page.find, page.find_rect).map(|r| page.window_rect(r)); }
+                if let Some(a) = page.lines_area(text / zoom, scale * zoom) {
+                    if let Some(l) = page.lines.as_mut().filter(|l| !l.secret()) {
+                        return textin::area_ime(cx, &mut l.area, a).map(|r| page.window_rect(r));
+                    }
                 }
                 if !page.ai_form_has_focus() { return None; }
                 let id = page.form.focused_text_id()?;
                 let rows = page.form.rows();
                 let i = rows.iter().position(|r| r.id() == Some(id))?;
                 if matches!(rows[i], mdshared_ui::settings::Row::Text { secret: true, .. }) { return None; }
-                Some(page.form.control_rect(i)).filter(|r| r.w > 0.0 && r.h > 0.0)
+                Some(page.window_rect(page.form.control_rect(i))).filter(|r| r.w > 0.0 && r.h > 0.0)
             }
             _ if self.admin_view() && (matches!(focused, Some(Fid::Admin | Fid::AdminSide)) || self.admin_modal()) => {
                 let page = self.admin.page.as_mut()?;
@@ -152,8 +155,13 @@ impl Shell {
         }
         if self.view == RailItem::Settings {
             if let Some(page) = self.settings_page.as_mut() {
-                page.find_input.draw_menu(p, &pal, win);
-                if let Some(l) = page.lines.as_mut() { l.area.draw_menu(p, &pal, win); }
+                let zoom = page.form_text_scale();
+                let area = Rect::new(win.x / zoom, win.y / zoom, win.w / zoom, win.h / zoom);
+                let scale = p.scale;
+                p.scale *= zoom;
+                page.find_input.draw_menu(p, &pal, area);
+                if let Some(l) = page.lines.as_mut() { l.area.draw_menu(p, &pal, area); }
+                p.scale = scale;
             }
         }
     }

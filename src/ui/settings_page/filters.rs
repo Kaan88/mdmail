@@ -556,6 +556,19 @@ impl Page {
         p.restore(clip);
     }
 
+    pub(super) fn draw_filter_preview_link(&self, p: &mut Painter, pal: &Palette) {
+        let Some(i) = self.rows.iter().position(|r| r.key == "server.rule.preview" && r.text == "Show") else { return; };
+        let Some(link) = self.control_rect_of(i, None) else { return; };
+        let clip = p.clip(self.form.body_rect());
+        let card = if pal.dark { pal.bar } else { pal.field };
+        p.fill(link, card);
+        let label = &self.rows[i].text;
+        let x = link.cx() - p.measure(Face::Ui, 13.0, label) * 0.5;
+        p.text(Face::Ui, 13.0, x, link.cy(), label, pal.accent, link.w);
+        p.underline_range(Face::Ui, 13.0, x, link.cy(), label, 0..label.len(), pal.accent);
+        p.restore(clip);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_filter_card(&mut self, p: &mut Painter, pal: &Palette, text: f32, small: f32, count: usize, card: Card, lifted: bool, reordering: bool) {
         let Card { row: i, number, .. } = card;

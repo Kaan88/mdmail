@@ -24,7 +24,7 @@ pub(super) fn search_rows(rows: Vec<SettingRow>, q: &str, sections: &[&str]) -> 
     {
         return rows.into_iter().filter(|row| row.label == "Sign-in" || row.key == "server.sec.client.again").collect();
     }
-    matching_rows(rows, q, sections)
+    matching_rows(rows, q, sections, false)
 }
 
 pub(super) fn search_target(rows: &[SettingRow], q: &str) -> Option<usize> {

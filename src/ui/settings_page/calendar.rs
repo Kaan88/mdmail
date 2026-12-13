@@ -181,6 +181,22 @@ impl View {
     }
 }
 
+fn calendar_palette_fits(width: f32) -> bool {
+    use mdshared_ui::settings::{SWATCH, SWATCH_GAP};
+    let count = CAL_COLORS.len() as f32 + 1.0;
+    width >= count * SWATCH + (count - 1.0) * SWATCH_GAP + 82.0
+}
+
+pub(super) fn calendar_line_gap(p: &mut Painter, text: f32, small: f32) -> f32 {
+    (p.text_metrics(Face::Semibold, text).0 + p.text_metrics(Face::Ui, small).0) * 0.5 + 1.0
+}
+
+#[test]
+fn fixloop_set07_calendar_palette_has_a_bounded_narrow_layout() {
+    assert!(!calendar_palette_fits(390.0));
+    assert!(calendar_palette_fits(700.0));
+}
+
 fn palette_index(color: &str) -> usize {
     CAL_COLORS.iter().position(|(hex, _)| color.eq_ignore_ascii_case(hex)).unwrap_or(CAL_COLORS.len())
 }
@@ -1020,12 +1036,14 @@ impl Page {
             return;
         };
         let custom = self.calendar.panel.as_ref().and_then(|p| p.draft["color"].as_str()).unwrap_or("");
-        let colors = CAL_COLORS
+        let colors = if calendar_palette_fits(self.form_width) { CAL_COLORS
             .iter()
             .map(|(hex, _)| swatch(hex, [128; 3]))
             .chain(std::iter::once(swatch(custom, [128; 3])))
-            .collect();
-        self.form.show_as_swatches(self.control_id(row), colors);
+            .collect() } else { Vec::new() };
+        let id = self.control_id(row);
+        self.form.show_as_swatches(id, colors);
+        self.form.show_as_dropdown(id);
     }
 
     pub(super) fn calendar_pointer(&mut self, x: f32, y: f32) -> bool {
@@ -1068,6 +1086,7 @@ impl Page {
         let focus = if self.kb && !self.find_focus { self.form.focus_id() } else { None };
         let text = m.text;
         let small = m.text_small;
+        let line_gap = calendar_line_gap(p, text, small);
         let clip = p.clip(body);
         for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
             let Some(rect) = self.row_rect_of(i) else {
@@ -1274,9 +1293,9 @@ impl Page {
                         ""
                     };
                     let ink = if row.on && !grabbed { pal.text } else { pal.muted };
-                    p.text(Face::Semibold, text, x, if state.is_empty() { cy } else { cy - 7.0 }, &row.label, ink, width);
+                    p.text(Face::Semibold, text, x, if state.is_empty() { cy } else { cy - line_gap * 0.5 }, &row.label, ink, width);
                     if !state.is_empty() {
-                        p.text(Face::Ui, small, x, cy + 8.0, state, pal.muted, width);
+                        p.text(Face::Ui, small, x, cy + line_gap * 0.5, state, pal.muted, width);
                     }
                 }
             }

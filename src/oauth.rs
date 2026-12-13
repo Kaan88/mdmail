@@ -904,6 +904,10 @@ pub fn seed_demo_logins() {
     for (i, fixture) in fixtures.iter().enumerate().rev() {
         let mut id = LoginId::from_entry(fixture);
         id.accounts = vec![format!("demo-{i}")];
+        if id.sign_again {
+            let _ = save_login(&id, &Value::Null);
+            continue;
+        }
         let mut secret = fixture.clone();
         let attention = secret["pass"] == "";
         if attention { secret["pass"] = json!("fixture"); }

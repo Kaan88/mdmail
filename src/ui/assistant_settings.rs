@@ -253,7 +253,9 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     }
     if view.all || view.tab == Tab::Memory {
         rows.push(row("section", "", "Memory", "", ""));
-        rows.push(toggle("ai.memory", "Remember notes for later chats", "Notes are stored on this device for the active account.", s.memory));
+        rows.push(toggle("ai.memory", "Remember notes for later chats", "", s.memory));
+        rows.push(row("button", "ai.memory.sync", "Notes are stored on this device for the active account.",
+            "", "Device sync"));
     }
     rows
 }
@@ -342,6 +344,12 @@ mod tests {
         let row = rows(&settings, &View::default()).into_iter().find(|row| row.key == "ai.c.openai.key").unwrap();
         assert!(row.desc.contains("Re-enter") && row.desc.contains("no verified address"));
         assert!(row.text.is_empty());
+    }
+
+    #[test]
+    fn fixloop_set06_memory_identifies_the_sync_scope_and_links_the_control() {
+        let shown = rows(&Settings::default(), &View { tab: Tab::Memory, ..Default::default() });
+        assert!(shown.iter().any(|r| r.key == "ai.memory.sync"));
     }
 
     #[test]

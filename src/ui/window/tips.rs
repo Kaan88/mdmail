@@ -206,7 +206,7 @@ impl Shell {
         }
         if let Some(d) = self.dock_tip_at(x, y) { return Some(d); }
         if self.view == RailItem::Settings {
-            if let Some(tip) = self.settings_page.as_ref().and_then(|p| p.folder_tip(x, y).or_else(|| p.calendar_tip(x, y)).or_else(|| p.filter_tip(x, y))) { return Some(tip); }
+            if let Some(tip) = self.settings_page.as_ref().and_then(|p| p.window_tip(x, y)) { return Some(tip); }
         }
         match self.view {
             RailItem::Calendar => {
@@ -354,7 +354,7 @@ impl Shell {
             .filter(|over| over.key.starts_with(tip::FILTER_TIP))
         {
             if self.view == RailItem::Settings
-                && self.settings_page.as_ref().and_then(|page| page.filter_tip(self.pointer.0, self.pointer.1)).as_ref() != Some(over)
+                && self.settings_page.as_ref().and_then(|page| page.window_tip(self.pointer.0, self.pointer.1)).as_ref() != Some(over)
             {
                 self.tip_hide();
                 self.timers.cancel(Timer::Tip);

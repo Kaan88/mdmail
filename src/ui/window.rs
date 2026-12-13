@@ -6159,6 +6159,7 @@ impl App for Shell {
         if let Some(id) = self.focus.focused().filter(|id| !own_mark(id) && self.focus.ring_visible(*id)) {
             if let Some(r) = self.focus_rect(cx, id) { focus::draw_ring(p, &pal, r, self.m.radius); }
         }
+        self.draw_hidden_approval(p, &f);
         self.sync_toasts(cx);
         self.refresh_files_preview_undo();
         let mut toast_page = self.toast_page(&f, w, h);

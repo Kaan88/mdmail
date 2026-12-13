@@ -28,6 +28,7 @@ const REMOVE_CATEGORY: &str = "contacts.manage.remove:";
 pub(super) struct View {
     editor: Option<Editor>,
     draft: String,
+    original: String,
     reveal: Option<String>,
     saving: Option<std::sync::Arc<()>>,
     feedback: Option<(String, bool, bool)>,
@@ -36,6 +37,27 @@ pub(super) struct View {
 impl View {
     pub(super) fn saving(&self) -> bool {
         self.saving.is_some()
+    }
+
+    pub(super) fn draft_save(&self) -> Option<&'static str> {
+        if self.saving() || self.draft == self.original { return None; }
+        match self.editor.as_ref()? {
+            Editor::NewBook => Some("server.book.create"),
+            Editor::RenameBook(_) | Editor::RenameCategory(_) => Some(SAVE),
+            _ => None,
+        }
+    }
+
+    pub(super) fn retain_draft(&mut self) {
+        if self.draft_save().is_none() && !self.saving() {
+            self.editor = None;
+            self.draft.clear();
+        }
+        self.reveal = self.editor.as_ref().and_then(Editor::field);
+    }
+
+    pub(super) fn discard_draft(&mut self) {
+        if !self.saving() { *self = Self::default(); }
     }
 }
 
@@ -390,20 +412,15 @@ impl Page {
         }
     }
 
-    pub(super) fn leave_contacts_editor(&mut self) {
-        self.contacts_view.editor = None;
-        self.contacts_view.draft.clear();
-        self.contacts_view.reveal = None;
-    }
-
     fn focus_contact_control(&mut self, key: String) {
         self.load();
         self.contacts_view.reveal = Some(key);
     }
 
     pub(super) fn reveal_contact_control(&mut self, p: &mut Painter, body: Rect) {
-        if let Some(key) = self.contacts_view.reveal.take() {
+        if let Some(key) = self.contacts_view.reveal.clone() {
             if let Some(i) = self.row_by_key(settings::page::CONTACTS, &key) {
+                self.contacts_view.reveal = None;
                 self.form.layout(p, body);
                 self.form.focus_row(self.control_id(i));
             }
@@ -418,6 +435,7 @@ impl Page {
         }
         let focus = editor.field().unwrap_or_else(|| CONFIRM.into());
         self.contacts_view.editor = Some(editor);
+        self.contacts_view.original.clone_from(&name);
         self.contacts_view.draft = name;
         self.contacts_view.feedback = None;
         self.focus_contact_control(focus);

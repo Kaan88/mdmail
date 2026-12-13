@@ -452,7 +452,7 @@ mod tests {
         assert!(!page.ai_split.wide);
         draw_at(&mut page, 1000, 800, false, &large);
         assert!(page.ai_split.wide);
-        assert_eq!(page.ai_split.list.w, normal_list * large.text_scale);
+        assert_eq!(page.window_rect(page.ai_split.list).w, normal_list * large.text_scale);
         // This is the page width at 1280 with the Settings navigation in the sidebar.
         draw(&mut page, 995, false);
         assert!(page.body_rect().w >= 680.0);

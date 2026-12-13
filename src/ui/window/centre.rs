@@ -261,7 +261,7 @@ impl Shell {
             CHit::Dismiss(id) => self.centre_dismiss(vec![id]),
             CHit::Dnd => {
                 let on = settings::bool_pref("doNotDisturb", false);
-                settings::Settings::put("doNotDisturb", Some(serde_json::Value::Bool(!on)));
+                crate::ui::settings_page::Page::set_do_not_disturb(self.settings_page.as_mut(), !on);
             }
             CHit::Settings => {
                 self.ov.centre = None;

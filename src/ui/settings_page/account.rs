@@ -152,7 +152,7 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
 
 pub(super) fn advanced(row: &SettingRow) -> bool {
     matches!(row.label.as_str(), "Mail server" | "Username" | "Account type")
-        || matches!(row.key.as_str(), "subAddressDelimiter" | "hideAccountSwitcher" | "accounts.remove-old")
+        || matches!(row.key.as_str(), "subAddressDelimiter" | "hideAccountSwitcher" | "accounts.remove-old" | super::OTHER_ADDRESSES_SECTION)
 }
 
 pub(super) fn card_action(row: &SettingRow, press: Option<ControlPress>) -> Act {
@@ -220,10 +220,12 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
                 button::draw(p, pal, control, &row.text, button::Kind::Primary, look);
             }
         } else if advanced(row) {
-            let label = p.measure(Face::Ui, 13.0, &row.label);
-            let x = rect.x + 14.0 + label + 8.0;
-            let y = rect.cy() - if row.desc.is_empty() && !page.scope_notes.contains_key(&row.key) { 8.0 } else { 16.0 };
-            if x + 59.0 < rect.cx() {
+            let section = row.kind == "section";
+            let label = if section { p.measure(Face::Semibold, 14.0, &row.label) } else { p.measure(Face::Ui, 13.0, &row.label) };
+            let x = rect.x + if section { 0.0 } else { 14.0 } + label + 8.0;
+            let y = if section { rect.y + 1.5 }
+                else { rect.cy() - if row.desc.is_empty() && !page.scope_notes.contains_key(&row.key) { 8.0 } else { 16.0 } };
+            if x + 59.0 < if section { rect.right() } else { rect.cx() } {
                 p.rbox(Rect::new(x, y, 59.0, 16.0), 4.0, pal.on);
                 p.text(Face::Semibold, 10.0, x + 6.0, y + 8.0, "Advanced", pal.accent, 49.0);
             }
