@@ -1,0 +1,10 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:00000000-0000-4000-8000-000000000812
+N:Hazel;Mira;;;
+FN:Mira Hazel
+EMAIL:mira@demo.example
+URL:xmpp:mira@chat.example
+URL:https://mira.example/
+END:VCARD

@@ -306,6 +306,7 @@ pub enum Pick {
     ComposeFormat(crate::ui::composer_format::Format),
     WritingChoice(crate::ui::composer_writing::Choice, usize),
     File(crate::ui::files_page::Tool),
+    FilePreview(u64, super::files_view::PreviewAction),
     FileMove { login: String, keys: Arc<[String]>, to: String },
     RuleFolder { key: String, editor: Arc<()>, folder: Option<String> },
     FileSelection(crate::ui::files_page::Tool, Arc<crate::ui::files_page::MenuSelection>),

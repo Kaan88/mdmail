@@ -1,0 +1,25 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:00000000-0000-4000-8000-000000000710
+N:Pines;River;;;
+FN:River Pines
+NICKNAME:Rivi
+NICKNAME:rivi
+EMAIL:River@demo.example
+EMAIL;TYPE=HOME:exact@demo.example
+EMAIL;TYPE=WORK:river@demo.example
+TEL:+1 (415) 555-0119
+TEL;TYPE=HOME:+1 (303) 555-0180
+TEL;TYPE=WORK:+1-415-555-0119
+ORG:Birch Design
+ORG:Birch Design;Research
+TITLE:Studio Lead
+TITLE:Studio  Lead
+ADR;TYPE=HOME:;;42 Maple Road;Portland;;97201;US
+ADR;TYPE=HOME:;;42  MAPLE ROAD;Portland;;97201;US
+URL:xmpp:rivi@chat.example
+URL:xmpp:rivi@CHAT.EXAMPLE
+NOTE:Call after lunch
+NOTE:Call after lunch 
+END:VCARD

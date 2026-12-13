@@ -50,6 +50,7 @@ use crate::ui::files_page::{self, Act, Page};
 
 #[path = "files_preview.rs"]
 mod preview;
+pub(super) use preview::PreviewAction;
 use preview::FilePreview;
 
 const CAP: &str = "urn:ietf:params:jmap:filenode";
@@ -1063,7 +1064,7 @@ impl Shell {
             }
             Event::PressLost { .. } | Event::Focus(false) => { page.cancel_drag(); cx.request_redraw_all(); return false; }
             Event::Wheel { dy, .. } if area.contains(self.pointer.0, self.pointer.1) => {
-                if page.wheel(-dy) { cx.request_redraw_all(); }
+                if !page.details_cover(self.pointer.0, self.pointer.1) && page.wheel(-dy) { cx.request_redraw_all(); }
                 return true;
             }
             Event::Key(ref k) if side_keys => {
