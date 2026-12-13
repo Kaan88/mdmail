@@ -204,7 +204,7 @@ fn target_key(t: Target) -> u64 { kit::key(("target", format!("{t:?}"))) }
 enum DemoList {
     Folder(String),
     /// A search's hits, as (folder, index) pairs (`demo::search`).
-    Search(Vec<(String, usize)>),
+    Search { account: usize, hits: Vec<(String, usize)> },
 }
 
 /// The account switcher's items.
@@ -518,6 +518,32 @@ impl SearchScope {
             ]}),
         }
     }
+}
+
+#[test]
+fn missing_mailbox_role_produces_zero_account_and_tag_writes() {
+    mail::install_mailboxes("fixture", "test-r3", vec![json!({"id": "inbox", "role": "inbox"})]);
+    for scope in [SearchScope::Account, SearchScope::Tag("blue".into())] {
+        let (source, written) = crate::unified::scope_tests::fixture("own-jmap", "fixture", vec![], vec![
+            json!({"id": "unread-inbox", "mailboxIds": {"inbox": true}, "keywords": {"$label:blue": true}}),
+        ]);
+        let filter = scope.filter("in:spam is:unread");
+        assert_eq!(crate::ctxmenu::mark_read_by_query(&source.client, filter).unwrap(), 0, "{scope:?}");
+        assert_eq!(*written.lock().unwrap(), [], "{scope:?}");
+        assert_eq!(crate::ctxmenu::mark_read_by_query(&source.client, scope.filter("is:unread")).unwrap(), 1);
+        assert_eq!(*written.lock().unwrap(), [("own-jmap".into(), "unread-inbox".into())]);
+    }
+    mail::install_mailboxes("fixture", "test-r3", vec![]);
+}
+
+#[test]
+fn a_folder_only_tag_query_has_no_literal_text_condition() {
+    mail::install_mailboxes("fixture", "test-r3", vec![json!({"id": "trash-id", "role": "trash"})]);
+    let filter = SearchScope::Tag("blue".into()).filter("in:trash");
+    mail::install_mailboxes("fixture", "test-r3", vec![]);
+    assert_eq!(filter, json!({"operator": "AND", "conditions": [
+        {"hasKeyword": "$label:blue"}, {"inMailbox": "trash-id"},
+    ]}));
 }
 
 /// The step for the field's `text` when `running` is the search the list shows.
@@ -1861,7 +1887,7 @@ impl Shell {
 
     fn demo_tag_list(&self, id: &str) -> Option<DemoList> {
         let Session::Demo { account } = self.session else { return None };
-        Some(self.demo_tabbed(DemoList::Search(demo::tag_hits(account, id, self.demo_now))))
+        Some(self.demo_tabbed(DemoList::Search { account, hits: demo::tag_hits(account, id, self.demo_now) }))
     }
 
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
@@ -1915,7 +1941,7 @@ impl Shell {
                 let n = mail::page_size();
                 let page = match src {
                     DemoList::Folder(id) => demo::page(*account, id, m.pos(), n, self.demo_now, mail::list_collapsed()),
-                    DemoList::Search(hits) => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
+                    DemoList::Search { account, hits } => demo::search_page(*account, hits, m.pos(), n, self.demo_now, mail::list_collapsed()),
                 };
                 self.more_landed(cx, &m, Ok((page, Default::default())));
             }
@@ -2130,33 +2156,57 @@ impl Shell {
     }
 
     fn load_search(&mut self, cx: &mut Cx<'_, Msg>, search: ActiveSearch) {
-        let filter = search.scope.filter(&search.text);
+        let mut filter = search.scope.filter(&search.text);
+        if filter["unified"] != true {
+            if let Some(account) = crate::gsearch::parse(&search.text).account {
+                let login = filter["__sharedLogin"].as_str().map(str::to_owned).unwrap_or_else(|| self.rec_account());
+                if self.qualified_account(&account).is_none_or(|row| row.login.key != login) {
+                    filter = crate::gsearch::no_mail_filter();
+                }
+            }
+        }
         self.searching = Some(search);
         let hits = self.searching.as_ref().and_then(|search| self.demo_search(search));
         self.load_list(cx, filter, hits);
     }
 
+    fn qualified_account(&self, qualifier: &str) -> Option<&Account> {
+        let mut matched = self.accounts.iter().filter(|row| row.login.matches_qualifier(qualifier));
+        matched.next().filter(|_| matched.next().is_none())
+    }
+
     fn demo_search(&self, search: &ActiveSearch) -> Option<DemoList> {
-        let Session::Demo { account } = self.session else { return None };
+        let Session::Demo { mut account } = self.session else { return None };
         let text = &search.text;
+        if let Some(qualifier) = crate::gsearch::parse(text).account {
+            let target = self.qualified_account(&qualifier).and_then(|row| row.demo_index);
+            let combined = matches!(&search.scope, SearchScope::Folder(id) if crate::unified::is_folder(id))
+                && crate::unified::cross_account();
+            let Some(target) = target.filter(|target| *target == account || combined) else {
+                return Some(DemoList::Search { account, hits: vec![] });
+            };
+            account = target;
+        }
+        let login = self.demo_login(account);
+        let run = |folder| demo::search(account, &login, text, self.demo_now, folder);
         if let SearchScope::Folder(id) = &search.scope {
             if crate::unified::is_folder(id) {
-                return Some(DemoList::Search(demo::unified_hits(account, id, self.demo_now, Some(text))));
+                return Some(DemoList::Search { account, hits: demo::unified_hits(account, &login, id, self.demo_now, Some(text)) });
             }
             if id == mail::STARRED {
-                return Some(DemoList::Search(demo::search(account, text, self.demo_now, None).into_iter()
+                return Some(DemoList::Search { account, hits: run(None).into_iter()
                     .filter(|(folder, k)| demo::message(account, folder, *k, self.demo_now)["keywords"]["$flagged"] == true)
-                    .collect()));
+                    .collect() });
             }
             let folder = (id != "__scheduled").then_some(id.as_str());
-            return Some(DemoList::Search(demo::search(account, text, self.demo_now, folder)));
+            return Some(DemoList::Search { account, hits: run(folder) });
         }
-        let mut hits = demo::search(account, text, self.demo_now, None);
+        let mut hits = run(None);
         if let SearchScope::Tag(id) = &search.scope {
             let keyword = mail::tag_keyword(id);
             hits.retain(|(folder, k)| demo::message(account, folder, *k, self.demo_now)["keywords"][&keyword] == true);
         }
-        Some(DemoList::Search(hits))
+        Some(DemoList::Search { account, hits })
     }
 
     /// Escape in the search field: the text goes, and with it the results.

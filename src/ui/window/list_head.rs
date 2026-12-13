@@ -35,6 +35,16 @@ fn a_tag_search_with_a_folder_operator_names_both() {
     assert_eq!(title, "Trash · Blue");
 }
 
+#[test]
+fn trash_search_title_keeps_the_unified_starred_or_unread_restriction() {
+    let mut shell = Shell::new(true);
+    for (id, expected) in [(crate::unified::STARRED_FOLDER, "Trash · Starred"),
+                           (crate::unified::UNREAD_FOLDER, "Trash · Unread")] {
+        shell.searching = Some(ActiveSearch { text: "in:trash".into(), scope: SearchScope::Folder(id.into()), date_preset: None });
+        assert_eq!(shell.search_scope_title(), expected);
+    }
+}
+
 /// What the selection bar does to the selected messages (the mockup's order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SelAct { Archive, Delete, Read, Move, Tag, Spam }
@@ -119,16 +129,17 @@ impl Shell {
         let Session::Demo { account } = self.session else { return base };
         let base = match base {
             DemoList::Folder(id) if crate::unified::is_folder(&id) => {
-                DemoList::Search(demo::unified_hits(account, &id, self.demo_now, None))
+                DemoList::Search { account, hits: demo::unified_hits(account, &self.demo_login(account), &id, self.demo_now, None) }
             }
             _ => base,
         };
         if self.tab == Tab::All || !self.tabs_shown() { return base; }
-        let hits: Vec<(String, usize)> = match base {
-            DemoList::Folder(id) => (0..demo::total(account, &id)).map(|k| (id.clone(), k)).collect(),
-            DemoList::Search(h) => h,
+        let (account, hits) = match base {
+            DemoList::Folder(id) => (account, (0..demo::total(account, &id)).map(|k| (id.clone(), k)).collect::<Vec<_>>()),
+            DemoList::Search { account, hits } => (account, hits),
         };
-        DemoList::Search(hits.into_iter().filter(|(id, k)| self.tab.shows(&demo::message(account, id, *k, self.demo_now))).collect())
+        let hits = hits.into_iter().filter(|(id, k)| self.tab.shows(&demo::message(account, id, *k, self.demo_now))).collect();
+        DemoList::Search { account, hits }
     }
 
     /// The list shown again from the top (a tab, refresh in the demo).
@@ -177,6 +188,7 @@ impl Shell {
 
     fn mark_all_read_allowed(&self) -> bool {
         let filter = mail::list_filter();
+        if crate::gsearch::empty_mail_scope(filter.get("filter").unwrap_or(&filter)) { return false; }
         if filter["unified"] == true { return true; }
         if let (Session::Live { client }, Some(account)) = (&self.session, filter["__sharedAccount"].as_str()) {
             return crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter["filter"]).is_ok();
@@ -188,6 +200,7 @@ impl Shell {
     /// then the list and the counts are fetched again.
     pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
         let filter = mail::list_filter();
+        if crate::gsearch::empty_mail_scope(filter.get("filter").unwrap_or(&filter)) { return; }
         let virtual_list = mail::is_virtual(&filter);
         match &self.session {
             Session::Live { client } if filter["unified"] == true => {
@@ -213,19 +226,23 @@ impl Shell {
                     });
                 });
             }
-            Session::Demo { account } if filter["unified"] == true || self.open_tag.is_some() => {
-                if let Some(DemoList::Search(hits)) = &self.demo_list {
+            Session::Demo { account: active } if filter["unified"] == true || self.open_tag.is_some() => {
+                if let Some(DemoList::Search { account, hits }) = &self.demo_list {
                     let account = *account;
                     let n = demo::mark_hits_read(account, hits, self.demo_now);
-                    let counts = demo::mailboxes(account);
-                    mail::patch_mailboxes(|boxes| {
-                        for b in boxes {
-                            if let Some(count) = counts.iter().find(|c| c["id"] == b["id"]) {
-                                b["unreadEmails"] = count["unreadEmails"].clone();
-                                b["unreadThreads"] = count["unreadThreads"].clone();
+                    if account == *active {
+                        let counts = demo::mailboxes(account);
+                        mail::patch_mailboxes(|boxes| {
+                            for b in boxes {
+                                if let Some(count) = counts.iter().find(|c| c["id"] == b["id"]) {
+                                    b["unreadEmails"] = count["unreadEmails"].clone();
+                                    b["unreadThreads"] = count["unreadThreads"].clone();
+                                }
                             }
-                        }
-                    });
+                        });
+                    } else if let Some(row) = self.accounts.iter_mut().find(|row| row.demo_index == Some(account)) {
+                        row.unread = demo::inbox_unread(account);
+                    }
                     crate::listcache::with(|cache| cache.clear());
                     self.folders_changed(cx);
                     self.relist(cx);
@@ -465,6 +482,8 @@ impl Shell {
                 let name = if role == "trash" { "Trash" } else { "Spam" };
                 return match &search.scope {
                     SearchScope::Tag(id) => format!("{name} · {}", self.tree.label(&Key::Tag(id.clone()))),
+                    SearchScope::Folder(id) if id == crate::unified::STARRED_FOLDER => format!("{name} · Starred"),
+                    SearchScope::Folder(id) if id == crate::unified::UNREAD_FOLDER => format!("{name} · Unread"),
                     _ => name.into(),
                 };
             }

@@ -272,12 +272,22 @@ pub fn text_conditions(raw: &str, property: &str) -> Vec<Value> {
     parts.into_iter().map(|p| json!({ property: p })).collect()
 }
 
-fn and_all(conds: Vec<Value>) -> Value {
+pub(crate) fn and_all(conds: Vec<Value>) -> Value {
     match conds.len() {
         0 => json!({}),
         1 => conds.into_iter().next().unwrap(),
         _ => json!({"operator": "AND", "conditions": conds}),
     }
+}
+
+/// An explicit restriction could not be resolved. Use a valid, contradictory JMAP filter.
+pub fn no_mail_filter() -> Value {
+    json!({"operator": "AND", "conditions": [{"hasKeyword": "$seen"}, {"notKeyword": "$seen"}]})
+}
+
+pub fn empty_mail_scope(filter: &Value) -> bool {
+    filter["operator"] == "AND" && (filter == &no_mail_filter()
+        || filter["conditions"].as_array().is_some_and(|parts| parts.iter().any(empty_mail_scope)))
 }
 
 /// End of a local day as UTC, for `before:` (inclusive, like Bulwark's setHours(23,59,59,999)).
@@ -332,9 +342,12 @@ pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
 pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     let p = parse(text);
     let mut c = mail_conditions(&p);
-    // `is:untagged` with no tags defined leaves nothing out: every message matches
-    if c.is_empty() && !p.include_trash_and_junk && !p.mail.untagged { c.push(json!({"text": text.trim()})); }
-    if let Some(id) = p.mailbox_role.and_then(&role_id) {
+    // `is:untagged` with no tags defined leaves nothing out: every message matches.
+    if c.is_empty() && p.mailbox_role.is_none() && p.account.is_none() && !p.include_trash_and_junk && !p.mail.untagged {
+        c.push(json!({"text": text.trim()}));
+    }
+    if let Some(role) = p.mailbox_role {
+        let Some(id) = role_id(role) else { return no_mail_filter(); };
         c.insert(0, json!({"inMailbox": id}));
     } else if let Some(folder) = folder.filter(|f| !f.is_empty()) {
         let mut folders = vec![json!({"inMailbox": folder})];
@@ -354,7 +367,8 @@ pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(
 pub fn global_mail_filter(p: &Parsed, role_id: impl Fn(&str) -> Option<String>) -> Value {
     let mut c = mail_conditions(p);
     if let Some(role) = p.mailbox_role {
-        if let Some(id) = role_id(role) { c.push(json!({"inMailbox": id})); }
+        let Some(id) = role_id(role) else { return no_mail_filter(); };
+        c.push(json!({"inMailbox": id}));
     } else if !p.include_trash_and_junk {
         let skip: Vec<String> = ["trash", "junk"].iter().filter_map(|r| role_id(r)).collect();
         if !skip.is_empty() { c.push(json!({"inMailboxOtherThan": skip})); }

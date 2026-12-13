@@ -46,6 +46,10 @@ impl LoginId {
 
     pub fn principal(&self) -> &str { if self.principal.is_empty() { &self.user } else { &self.principal } }
 
+    pub fn matches_qualifier(&self, account: &str) -> bool {
+        !account.is_empty() && [&*self.key, &*self.user, self.principal()].iter().any(|id| id.eq_ignore_ascii_case(account))
+    }
+
     pub fn verified_descriptor(&self) -> bool {
         !self.accounts.is_empty() && matches!(self.kind.as_str(), "password" | "oauth")
             && crate::restore::check_login(&self.server, &self.user).is_ok()

@@ -472,7 +472,7 @@ impl Shell {
         if let Session::Demo { account } = self.session {
             let mut hits = Vec::new();
             if kind_has_query(Scope::Mail) {
-                hits.extend(demo::search(account, &query, self.demo_now, None).into_iter().take(gsearch::REMOTE_LIMIT).map(|(folder, i)| {
+                hits.extend(demo::search(account, &self.demo_login(account), &query, self.demo_now, None).into_iter().take(gsearch::REMOTE_LIMIT).map(|(folder, i)| {
                     let m = demo::message(account, &folder, i, self.demo_now);
                     let subtitle = mail::folder_rows().into_iter().find(|f| f.id == folder).map_or(folder.clone(), |f| f.name);
                     SearchHit { kind: Scope::Mail, id: m["id"].as_str().unwrap_or_default().into(), title: m["subject"].as_str().unwrap_or_default().into(),

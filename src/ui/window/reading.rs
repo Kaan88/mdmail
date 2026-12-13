@@ -1873,8 +1873,11 @@ impl Shell {
     pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan) {
         if self.demo {
             if matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
-            if let Some((keyword, on)) = mail::action_keyword(&plan.action).filter(|(key, _)| key.starts_with("$label:")) {
-                demo::edit_tags(&plan.ids, &keyword, on);
+            let tag = mail::action_keyword(&plan.action).filter(|(key, _)| key.starts_with("$label:"));
+            let tag_move = self.open_tag.as_ref().and_then(|_| plan.action.strip_prefix("move:"));
+            if let Some((keyword, on)) = &tag { demo::edit_tags(&plan.ids, keyword, *on); }
+            if let Some(target) = tag_move { demo::move_tagged(&plan.ids, target, &plan.move_scope, self.demo_now); }
+            if tag.is_some() || tag_move.is_some() {
                 if let Some(id) = self.open_tag.as_deref() {
                     self.demo_list = match &self.searching {
                         Some(search) => self.demo_search(search),

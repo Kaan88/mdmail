@@ -1668,6 +1668,7 @@ pub fn start_list(filter: Value) -> ListLoad {
         l.collapse = collapse;
         l.checked.clear();
         l.kept.clear();
+        l.tag_departures.clear();
         l.extra.clear();
         l.release.clear();
         l.cached = None;
@@ -2581,11 +2582,15 @@ impl ApplyPlan {
     }
 }
 
-/// Apply an already confirmed and resolved action to `ids` locally (optimistic UI: a keyword mark
-/// stays in place, a move or delete removes the rows), all of one source. `folder` is the open
+/// Apply an already confirmed and resolved action to `ids` locally, all of one source. `folder` is the open
 /// folder, `open` the open message, `selection` everything the user acted on (the next message
 /// to open skips all of it). UI thread.
+#[cfg(test)]
 pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String]) -> ApplyPlan {
+    apply_local_scoped(ids, action, folder, open, selection, &[])
+}
+
+pub fn apply_local_scoped(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String], move_scope: &[(String, String)]) -> ApplyPlan {
     let current_role = acting_role(folder, ids);
     let permanent = action == "delete" && delete_destroys(&current_role);
     let confirmed_delete = if permanent {
@@ -2602,6 +2607,7 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
     // Restore puts it back where it was (Bulwark rememberTrashOrigins)
     if action == "delete" && !permanent { remember_trash_origins(ids); }
     let mut removed = false;
+    let mut tag_move = false;
     match action {
         "star" => patch_local(ids, |m| m["keywords"]["$flagged"] = json!(true)),
         "unstar" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$flagged"); } }),
@@ -2617,12 +2623,18 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
         }
         "archive" if current_role == "archive" && archive_mode == "single" => {}
         "delete" | "archive" | "spam" | "notspam" => { remove_local(ids); removed = true; }
-        a if a.starts_with("move:") || a.starts_with("moveto:") => { remove_local(ids); removed = true; }
+        a if a.starts_with("move:") => {
+            if let Some(left) = move_in_tag_list(ids, &a[5..], move_scope) {
+                tag_move = true;
+                removed = left;
+            } else { remove_local(ids); removed = true; }
+        }
+        a if a.starts_with("moveto:") => { remove_local(ids); removed = true; }
         _ => {}
     }
     let (mut close_reader, mut open_next) = (false, None);
     if removed {
-        if ids.iter().any(|i| i == open) {
+        if ids.iter().any(|i| i == open) && (!tag_move || !has_email(open)) {
             // returnToListAfterAction off: open the next message (Bulwark), else go back to the list
             if !crate::settings::bool_pref("returnToListAfterAction", true) { open_next = next_snapshot; }
             close_reader = true;
@@ -2631,6 +2643,30 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
     let read_after = action == "delete" && !permanent && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
     ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, confirmed_delete, read_after, received, archive_mode, removed, close_reader, open_next,
         expanded: false, move_scope: vec![], failures: vec![], not_sent: None, restore_patches: HashMap::new(), restore_destinations: HashMap::new() }
+}
+
+fn move_in_tag_list(ids: &[String], target: &str, move_scope: &[(String, String)]) -> Option<bool> {
+    let filter = list_filter();
+    let keyword = required_tag(&filter)?;
+    LIST.with(|l| l.borrow_mut().actions += 1);
+    let leaving: Vec<_> = ids.iter().filter(|id| {
+        let real_id = crate::unified::real_id(id);
+        patch_local(std::slice::from_ref(id), |m| apply_named_move(m, real_id, target, move_scope));
+        email(id).is_some_and(|m| m["keywords"][keyword] != true || crate::thread_rows::matches(&filter, &m) == Some(false))
+    }).cloned().collect();
+    if !leaving.is_empty() { remove_local(&leaving); }
+    Some(!leaving.is_empty())
+}
+
+/// A cross-folder action removes the selected source membership. A plain move replaces
+/// the entire set, following the same rules as the corresponding JMAP update.
+pub(crate) fn apply_named_move(m: &mut Value, id: &str, target: &str, move_scope: &[(String, String)]) {
+    if move_scope.is_empty() {
+        m["mailboxIds"] = json!({target: true});
+    } else if let Some((_, source)) = move_scope.iter().find(|(row, _)| row == id) {
+        if let Some(boxes) = m["mailboxIds"].as_object_mut() { boxes.remove(source); }
+        m["mailboxIds"][target] = json!(true);
+    }
 }
 
 /// Note the folder each of `ids` is in as it goes to Trash ([`crate::trash_origin`]).
@@ -2746,6 +2782,7 @@ pub fn revert_for(ids: &[String], action: &str) -> Revert {
 /// failure the rows go back: a mark or tag to the value the server has (unless a later write on
 /// it still waits), a moved or deleted row into the list where it was. True: the list changed.
 pub fn settle_partial(r: &Revert, failed: &[String]) {
+    if required_tag(&list_filter()).is_some() { restore_move_rows(r, failed); }
     let failed: HashSet<_> = failed.iter().collect();
     let mut good = r.clone();
     good.keys.retain(|(id, _, _)| !failed.contains(id));
@@ -2813,11 +2850,19 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
 /// already. `undo`: an undo put them back (a local action of its own: a refresh begun before it
 /// loses). True when the list changed.
 fn insert_rows(generation: u64, rows: &[(usize, Value)], undo: bool) -> bool {
+    let mut changed = false;
+    if generation == list_generation() && required_tag(&list_filter()).is_some() {
+        for m in rows.iter().flat_map(|(_, row)| crate::thread_rows::members(row)) {
+            if let Some(id) = m["id"].as_str().filter(|id| has_email(id)) {
+                patch_local(&[id.to_owned()], |row| row["mailboxIds"] = m["mailboxIds"].clone());
+                changed = true;
+            }
+        }
+    }
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         if l.generation != generation { return false; }
         if undo { l.actions += 1; }
-        let mut changed = false;
         let mut present: HashSet<_> = l.emails.iter().flat_map(crate::thread_rows::members)
             .filter_map(|m| m["id"].as_str().map(String::from)).collect();
         for (i, m) in rows {
@@ -3512,6 +3557,57 @@ mod tests {
         assert_eq!(list_counts(), (1, 1));
         assert!(settle(&undo, false));
         assert_eq!(list_counts(), (0, 0));
+        forget_list();
+    }
+
+    #[test]
+    fn tag_undo_does_not_insert_into_a_different_search_generation() {
+        let tag = tag_filter("blue");
+        let load = start_list(tag.clone());
+        list_landed_local(load.generation, crate::jmap::ListPage {
+            emails: vec![json!({"id": "a", "subject": "Invoice", "keywords": {"$label:blue": true}})],
+            total: 1, ..Default::default()
+        });
+        let ids = vec!["a".into()];
+        let removed = revert_for(&ids, "untag:blue");
+        apply_local(&ids, "untag:blue", SEARCH, "", &ids);
+        settle(&removed, true);
+
+        let narrowed = start_list(and(&tag, json!({"subject": "nevermatches"})));
+        list_landed_local(narrowed.generation, Default::default());
+        let undo = revert_for(&ids, "tag:blue");
+        apply_local(&ids, "tag:blue", SEARCH, "", &ids);
+        settle(&undo, true);
+        assert_eq!(list_counts(), (0, 0));
+        assert!(!has_email("a"));
+        forget_list();
+    }
+
+    #[test]
+    fn moving_to_inbox_rechecks_tag_and_folder_membership() {
+        let _settings = crate::settings::CacheScope::new();
+        let tag = tag_filter("orange");
+        let archived = json!({"id": "a", "mailboxIds": {"archive": true}, "keywords": {"$label:orange": true}});
+        let ids = vec!["a".into()];
+        for (filter, stays) in [(tag.clone(), true), (and(&tag, json!({"inMailbox": "archive"})), false)] {
+            let load = start_list(filter);
+            list_landed_local(load.generation, crate::jmap::ListPage {
+                emails: vec![archived.clone()], total: 1, ..Default::default()
+            });
+            let move_scope = vec![("a".into(), "archive".into())];
+            let planned = crate::ui::actions::run_resolved_rows_scoped(
+                &ids, "move:inbox", SEARCH, "a", &ids, true, Some(&move_scope));
+            assert_eq!(planned.plan.close_reader, !stays);
+            assert_eq!(list_counts().0, usize::from(stays));
+            if stays {
+                let row = email("a").unwrap();
+                assert_eq!(row["mailboxIds"], json!({"inbox": true}));
+                assert_eq!(row["keywords"]["$label:orange"], true);
+            }
+            assert!(settle(&planned.revert, false));
+            assert_eq!(email("a").unwrap()["mailboxIds"], archived["mailboxIds"]);
+            assert_eq!(list_counts().0, 1);
+        }
         forget_list();
     }
 

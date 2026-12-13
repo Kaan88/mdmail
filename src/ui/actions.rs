@@ -162,7 +162,7 @@ pub fn run_resolved_rows_scoped(ids: &[String], action: &str, folder: &str, open
     if let Some(u) = undo.as_mut() { u.kept = mail::kept_among(ids); }
     if let Some(u) = undo.as_mut() { u.text = undo_text(&action, ids, u.rows.len()); }
     let revert = mail::revert_for(ids, &action);
-    let mut plan = mail::apply_local(ids, &action, folder, open, selection);
+    let mut plan = mail::apply_local_scoped(ids, &action, folder, open, selection, &move_scope);
     if plan.permanent && original_scope.is_some() {
         plan.confirmed_delete.retain(|(id, confirmed)|
             sources.get(id.as_str()).is_some_and(|mailbox| confirmed.mailboxes().contains(mailbox)));

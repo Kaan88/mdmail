@@ -329,6 +329,7 @@ pub fn hex_color(h: &str) -> crate::ui_types::Color {
 /// were marked. Each round asks for the unread ones only, and the rounds stop after as many as
 /// the first round's total needs (plus one), so a server that keeps answering cannot loop it.
 pub fn mark_read_by_query(c: &jmap::Client, filter: Value) -> Result<usize, String> {
+    if crate::gsearch::empty_mail_scope(&filter) { return Ok(0); }
     let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
     let mut n = 0;
     let mut rounds: Option<usize> = None;

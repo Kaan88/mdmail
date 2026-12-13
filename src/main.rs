@@ -1380,7 +1380,9 @@ fn search_filter(folder: Option<&str>, text: &str, scope: &str) -> Value {
         };
     }
     let p = gsearch::parse(text);
-    if p.include_trash_and_junk { return gsearch::global_mail_filter(&p, mail::role_id); }
+    if p.include_trash_and_junk || p.mailbox_role.is_some() || p.account.is_some() {
+        return gsearch::global_mail_filter(&p, mail::role_id);
+    }
     if gsearch::mail_conditions(&p).is_empty() { return gsearch::mailbox_search_filter(text, None, mail::role_id); }
     gsearch::global_mail_filter(&p, mail::role_id)
 }

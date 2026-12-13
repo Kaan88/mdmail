@@ -73,7 +73,7 @@ impl Shell {
                 let make = {
                     let src = demo_list.clone();
                     move || match &src {
-                        Some(DemoList::Search(hits)) => demo::search_page(account, hits, 0, n, now, load.collapse),
+                        Some(DemoList::Search { account, hits }) => demo::search_page(*account, hits, 0, n, now, load.collapse),
                         Some(DemoList::Folder(id)) => demo::page(account, id, 0, n, now, load.collapse),
                         None => demo::page(account, "", 0, 0, now, load.collapse),
                     }

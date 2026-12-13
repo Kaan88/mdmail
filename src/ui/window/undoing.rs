@@ -158,6 +158,9 @@ impl Shell {
             all
         };
         if sent {
+            if self.demo && u.action.starts_with("untag:") && u.generation != mail::list_generation() {
+                self.relist(cx);
+            }
             self.status = "Action undone".into();
         }
         cx.request_redraw_all();
@@ -209,6 +212,7 @@ impl Shell {
     /// through the login and lane its action went through (`queue_restore`), never through the
     /// account on screen. True when every account's part was sent.
     fn undo_move(&mut self, cx: &mut Cx<'_, Msg>, u: &MailUndo) -> bool {
+        if self.demo { demo::restore_tagged_moves(&u.rows); }
         if mail::restore_rows(u.generation, &u.rows) {
             self.mlist.rebuild(mail::list_rows());
             // the rows came back above what the list kept in view: the first of them shows

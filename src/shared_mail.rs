@@ -179,9 +179,10 @@ pub fn check_read_filter(c: &Client, login: &str, account: &str, filter: &Value)
 /// Validate the entire matching shared set before the first write. A search result can
 /// have another mailbox membership beyond the folder that bounded the query.
 pub fn mark_read_by_query(c: &Client, filter: Value) -> Result<usize, String> {
+    if crate::gsearch::empty_mail_scope(&filter) { return Ok(0); }
     account_writable(c, &c.account)?;
     let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
-    let ids = c.query_all("Email/query", &c.account, filter)?;
+    let ids = c.query_all("Email/query", &c.account, json!({"filter": filter}))?;
     if ids.is_empty() { return Ok(0); }
     let boxes = c.mailboxes()?;
     let messages = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
