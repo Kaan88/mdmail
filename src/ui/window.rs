@@ -3554,10 +3554,19 @@ impl Shell {
     /// Nothing checked any more: the row of the message the reader still shows is selected (not
     /// opened again, not scrolled to).
     fn restore_open_row(&mut self) {
-        let back = self.checks_return.take();
         if !self.mlist.sel.is_empty() { return; }
+        let back = self.checks_return.take();
         let Some(r) = self.command_reader_id().or(back.as_deref().filter(|_| self.reader_shown())).and_then(|id| self.mlist.index_of(id)) else { return };
         self.mlist.sel.select_only(r);
+    }
+
+    /// A checked avatar released on its tick removes the check and leaves the reader in sync.
+    fn finish_list_tick(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
+        if !self.mlist.release_tick(self.list_body(&self.frame(cx)), x, y) { return false; }
+        self.restore_open_row();
+        self.selection_changed(cx);
+        cx.request_redraw_all();
+        true
     }
 
     /// A page (a native child) took the keyboard (`into`), or gave it back: a click into a page
@@ -4770,7 +4779,8 @@ impl Shell {
                 Key::Folder(fid) | Key::Favourite(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
                     // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
-                    p.icon(folder_icon(&folder.icon), m.icon, icon_cx, b.cy(), if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, fid, &folder.icon, m.icon, icon_cx, b.cy(),
+                        if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
                     let unread = self.tree.unread(&row.id);
                     let count = if !row.expanded && row.has_children && unread > folder.unread as i64 { unread.to_string() } else { folder.count.clone() };
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Semibold, m.text_small, &count) + 8.0 };
@@ -4852,7 +4862,7 @@ impl Shell {
                 }
                 Key::Folder(id) => {
                     let folder = self.tree.folder(id).cloned().unwrap_or_default();
-                    p.icon(folder_icon(&folder.icon), m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, id, &folder.icon, m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
                     let inbox = mail::mailbox_role(id) == "inbox";
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
@@ -5097,6 +5107,17 @@ fn row_box(r: Rect, m: &Metrics) -> Rect {
 fn rgb_of(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
 fn fmt_count(n: usize) -> String { mdshared_app::fmt::count(n as u64) }
+
+fn draw_sidebar_folder_icon(p: &mut Painter, id: &str, code: &str, size: f32, x: f32, y: f32, ink: Rgb) {
+    let glyph = folder_icon(code);
+    if crate::unified::is_folder(id) {
+        // A second outline peeks out behind the base icon, away from the unread badge.
+        p.icon(icons::COMBINED_VIEW_MARK, size, x, y, ink);
+        p.icon(glyph, size * 0.78, x + size * 0.10, y + size * 0.11, ink);
+    } else {
+        p.icon(glyph, size, x, y, ink);
+    }
+}
 
 /// The line icon for a folder row's icon (`mail::Folder::icon`, the old Segoe glyph codes).
 pub(super) fn folder_icon(code: &str) -> &'static str {
@@ -5796,7 +5817,7 @@ impl App for Shell {
                 if self.reader.release() { cx.request_redraw(f.reader); }
                 // a checked row's avatar released where it was pressed: the row is unchecked (the
                 // last one ends check mode, the open message's row selected again)
-                if self.mlist.release_tick(self.list_body(&f), x, y) { self.restore_open_row(); self.selection_changed(cx); cx.request_redraw_all(); }
+                self.finish_list_tick(cx, x, y);
                 if let Some(t) = self.pressed.take() {
                     let same_row = match t {
                         Target::ListRow(i) | Target::RowControl(i, _) => self.mlist.rows.get(i).is_some_and(|row| Some(&row.id) == self.rx.pressed_row.as_ref()),
@@ -5849,6 +5870,7 @@ impl App for Shell {
                 self.side.release();
                 self.list.release();
                 self.reader.release();
+                self.mlist.forget_tick();
                 self.pressed = None;
                 cx.request_redraw_all();
             }

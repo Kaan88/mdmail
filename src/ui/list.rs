@@ -512,8 +512,11 @@ impl MessageList {
     /// Whether the press now on row `r` is on its tick (the click acts on the tick, not the row).
     pub fn tick_armed(&self, r: usize) -> bool { self.tick_at.get() == Some(r) }
 
-    /// A press that is not a left click (the context menu): the tick under it means nothing.
-    pub fn forget_tick(&self) { self.tick_at.set(None); }
+    /// A cancelled or non-left press cannot change the checks.
+    pub fn forget_tick(&mut self) {
+        self.tick_at.set(None);
+        self.untick = None;
+    }
 
     pub fn select_all(&mut self) { self.sel.select_all(self.rows.len()); }
 
@@ -666,13 +669,22 @@ impl RowControls {
         let w = 26.0;
         let top = if geo.dense { b.cy() } else { geo.lines[0] };
         if geo.dense && hot {
-            // Preserve room for the sender and subject. The full row menu holds overflow.
-            let slots = if b.w >= 320.0 { 3 } else if b.w >= 240.0 { 2 } else { 1 };
+            let left = self.floating && self.corner.ends_with("left");
+            let gap = if left { 8.0 } else { 4.0 };
+            // Leave space for both text columns before assigning the remaining space to buttons.
+            let text_w = compact_sender_width(b.w) + 12.0 + 120.0 * m.text_scale.max(1.0);
+            let pitch = w + 2.0;
+            let slots = (((geo.right - geo.text_x - text_w - gap + 2.0) / pitch).floor() as usize).max(1);
             let more = self.more || self.actions.len() > slots;
-            return self.actions.iter().copied().take(slots - usize::from(more))
-                .chain(more.then_some(RowAction::More)).rev().enumerate()
-                .map(|(i, action)| (action, Rect::new(geo.right - w - i as f32 * (w + 2.0), top - h / 2.0, w, h)))
-                .collect();
+            let actions = self.actions.iter().copied().take(slots - usize::from(more)).chain(more.then_some(RowAction::More));
+            let y = if !self.floating { top - h / 2.0 }
+                else if self.corner.starts_with("bottom") { b.bottom() - h - 2.0 }
+                else { b.y + 2.0 };
+            return if left {
+                actions.enumerate().map(|(i, action)| (action, Rect::new(geo.text_x + i as f32 * pitch, y, w, h))).collect()
+            } else {
+                actions.rev().enumerate().map(|(i, action)| (action, Rect::new(geo.right - w - i as f32 * pitch, y, w, h))).collect()
+            };
         }
         let mut right = geo.right;
         let mut parts = Vec::new();
@@ -754,18 +766,23 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let check = look.check_of(i, checks && selected);
                 let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, checks, check, ctx: ctx == Some(i), avatar_hot: look.avatar_hot == Some(i) };
                 let row = &list.rows[i];
-                let parts = controls.parts(r, m, hot || cursor || look.button_focus == Some(i));
-                let dense = super::skeleton::row_geo(r, m).dense;
-                let replace_status = dense && !parts.is_empty() && (hot || cursor || look.button_focus == Some(i));
-                let right = parts.iter().filter(|(action, _)| dense || *action == RowAction::More || !controls.floating)
+                let show_actions = hot || cursor || look.button_focus == Some(i);
+                let parts = controls.parts(r, m, show_actions);
+                let geo = super::skeleton::row_geo(r, m);
+                let replace_status = geo.dense && !parts.is_empty() && show_actions;
+                let left_actions = replace_status && controls.floating && controls.corner.ends_with("left");
+                let left = if left_actions {
+                    parts.iter().map(|(_, rect)| rect.right() + 8.0).fold(geo.text_x, f32::max)
+                } else { geo.text_x };
+                let right = parts.iter().filter(|(action, _)| !left_actions && (geo.dense || *action == RowAction::More || !controls.floating))
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
                 let code = controls.code_rect(r, m, row);
                 super::kit::animate(p, super::kit::key(("list-row", row.list_key())), r, super::kit::Ix::of(hot, look.pressed), |p, h, pr| {
-                    draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, right, code, controls.more, replace_status);
+                    draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, (left, right), code, controls.more, replace_status);
                 });
                 for (action, rect) in parts {
                     let blocked = hot && look.blocked_buttons.contains(&action);
-                    if !blocked && ((hot && look.button_hot == Some(action)) || (!dense && controls.floating && action != RowAction::More)) {
+                    if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
                         p.rbox(rect, tk::RADIUS_SM, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
                     }
                     if action == RowAction::More && look.button_focus == Some(i) { mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0); }
@@ -851,7 +868,7 @@ fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, lett
 /// (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines; below 40 px the one-line
 /// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
 fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState, sender_look: &super::senders::Look,
-    line_one_right: f32, code: Option<Rect>, more: bool, replace_status: bool) {
+    line_one: (f32, f32), code: Option<Rect>, more: bool, replace_status: bool) {
     let pal = cols.pal;
     let geo = super::skeleton::row_geo(r, m);
     let (dense, b) = (geo.dense, geo.b);
@@ -883,11 +900,11 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     let snippets = crate::search_ui::segments(&row.id);
     let subject = || match_text(&row.subject, snippets.as_ref().map(|s| s.0.as_slice()), true);
     let preview = || match_text(&row.preview, snippets.as_ref().map(|s| s.1.as_slice()), false);
-    let right = geo.right.min(line_one_right);
+    let right = geo.right.min(line_one.1);
     if dense {
         let size = if r.h < 30.0 * m.text_scale.max(1.0) { m.text_small } else { m.text };
         let y = b.cy();
-        let x = b.x + 14.0;
+        let x = line_one.0;
         let mx = if replace_status { right } else {
             let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
             marks(p, &pal, row, right - tw - 12.0, y, 25.0)

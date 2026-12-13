@@ -7,9 +7,10 @@ import time
 from mockshot import App, free_port
 
 
-def run(exe, out, theme, phase):
+def run(exe, out, theme, phase, follow_up=False):
     out.mkdir(parents=True, exist_ok=True)
-    app = App(exe, out, free_port(9100 if phase == "before" else 9110), "mail-pointer", private_desktop=True)
+    port = (9120 if follow_up else 9100) + (10 if phase == "after" else 0)
+    app = App(exe, out, free_port(port), "mail-pointer", private_desktop=True)
     failures = []
 
     def send(command):
@@ -34,6 +35,7 @@ def run(exe, out, theme, phase):
         path = out / f"{finding}-{phase}-{theme}{suffix}.png"
         send(f"screenshot {path}")
         assert path.is_file(), path
+        return path
 
     def resize(width, height):
         send(f"resize {width} {height}")
@@ -57,9 +59,128 @@ def run(exe, out, theme, phase):
         send(f"theme {theme}")
         time.sleep(0.25)
 
+    def pr65():
+        from PIL import Image, ImageChops
+
+        def differences(first, second):
+            diff = ImageChops.difference(first.convert("RGB"), second.convert("RGB")).convert("L")
+            return sum(diff.histogram()[13:])
+
+        def avatar(message):
+            send(f"click {message['x'] + 36} {message['y'] + 27}")
+            time.sleep(0.15)
+
+        def tip_at(message, x):
+            point(message, "hover", x=x)
+            time.sleep(0.7)
+            return state("shell")["tip"]
+
+        open_mail("-m6")
+        prior = state("shell")["reader_id"]
+        digest, invitation = mail("-m0"), mail("-m2")
+        avatar(digest)
+        avatar(invitation)
+        assert state("shell")["selected"] == [digest["id"], invitation["id"]]
+        avatar(invitation)
+        shot("PR65-1", "-one-check")
+        expect("click_removes_one_of_two_checks", state("shell")["selected"] == [digest["id"]])
+        avatar(digest)
+        shot("PR65-1", "-last-check")
+        restored = state("shell")
+        expect("click_removes_last_check_and_restores_open_row",
+               restored["selected"] == [prior] and restored["reader_id"] == prior)
+
+        send("folder a0-inbox")
+        avatar(digest)
+        avatar(invitation)
+        avatar(invitation)
+        send("key e")
+        time.sleep(0.4)
+        shot("PR65-1", "-archive")
+        remaining = {item["id"] for item in state("list-rows")}
+        expect("archive_leaves_the_unchecked_message_in_inbox",
+               digest["id"] not in remaining and invitation["id"] in remaining)
+        send("undo")
+        time.sleep(0.4)
+        send("folder a0-inbox")
+        point(row("Projects"), "click", x=72)
+        assert all(r["label"] != "Q3 report" for r in state("tree"))
+        point(mail("-m0"), "down")
+        point(row("Projects"), "hover", x=126)
+        time.sleep(0.85)
+        child = row("Q3 report")
+        carrying = shot("PR65-6")
+        send("key Escape")
+        send("hover 680 100")
+        time.sleep(0.55)
+        idle = out / f"child-control-{theme}.png"
+        send(f"screenshot {idle}")
+        child_label = (135, round(child["y"] + 8), 194, round(child["y"] + 22))
+        with Image.open(carrying) as first, Image.open(idle) as second:
+            expect("drag_card_keeps_newly_revealed_child_label_visible",
+                   differences(first.crop(child_label), second.crop(child_label)) <= 4)
+
+        prefs("appearance", density=0)
+        resize(540, 580)
+        send("wheel 75 480 0 -1600")
+        point(mail("-m3"), "down")
+        send("hover 75 237")
+        time.sleep(0.3)
+        book_club = state("drag-state")
+        first_label = shot("PR65-2")
+        send("wheel 75 237 0 38")
+        time.sleep(0.3)
+        newsletters = state("drag-state")
+        second_label = shot("PR65-2", "-scrolled")
+        with Image.open(first_label) as first, Image.open(second_label) as second:
+            caption = (145, 264, 306, 278)
+            expect("folded_drag_names_target_as_strip_scrolls",
+                   'Folder("a0-books")' in book_club["target"]
+                   and 'Folder("a0-newsletters")' in newsletters["target"]
+                   and book_club.get("label") == "Move to Book club"
+                   and newsletters.get("label") == "Move to Newsletters"
+                   and differences(first.crop(caption), second.crop(caption)) >= 25)
+        send("key Escape")
+
+        resize(1280, 800)
+        send("pane off")
+        hana = mail("-m3")
+        assert hana["h"] == 26 and hana["w"] > 900, hana
+        point(hana, "hover")
+        end = hana["x"] + hana["w"]
+        archive, read = tip_at(hana, end - 31), tip_at(hana, end - 59)
+        shot("PR65-3")
+        expect("wide_compact_row_shows_archive_and_read", archive == "Archive" and read in ("Mark as read", "Mark as unread"))
+
+        send("pane right")
+        prefs("message_list", hoverActionsMode=1, hoverActionsCorner=1)
+        hana = mail("-m3")
+        point(hana, "hover")
+        left = tip_at(hana, hana["x"] + 33)
+        shot("PR65-5")
+        expect("compact_floating_controls_follow_left_corner", left == "Delete")
+
+        prefs("account", enableUnifiedMailbox="on")
+        prefs("account", **{"unifiedCrossAccount": "on", "showUnifiedUnread": "on",
+              "showUnifiedStarred": "on", "all-mail:all:": "on"})
+        send("folder a0-sent")
+        resize(540, 580)
+        send("wheel 75 390 0 1600")
+        send("hover 534 65")
+        time.sleep(0.3)
+        path = shot("PR65-4")
+        with Image.open(path) as strip:
+            def glyph(y):
+                return strip.crop((66, y - 3, 83, y + 8))
+            expect("folded_combined_star_and_inbox_have_distinct_glyphs",
+                   differences(glyph(184), glyph(298)) >= 8 and differences(glyph(108), glyph(260)) >= 8)
+        return failures
+
     try:
         resize(1280, 800)
         send(f"theme {theme}")
+        if follow_up:
+            return pr65()
         unread = state("reader")["inbox_unread"]
         invitation = mail("-m2")
         point(invitation, "down")
@@ -201,7 +322,8 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("phase", choices=["before", "after"])
+    parser.add_argument("--follow-up", action="store_true", help="Run the PR #65 re-review checks.")
     args = parser.parse_args()
     failures = [name for theme in ("light", "dark")
-                for name in run(args.exe.resolve(), args.out.resolve(), theme, args.phase)]
+                for name in run(args.exe.resolve(), args.out.resolve(), theme, args.phase, args.follow_up)]
     raise SystemExit(bool(failures))

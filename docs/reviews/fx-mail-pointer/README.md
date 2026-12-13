@@ -13,3 +13,19 @@ The captures use the Windows demo on a private desktop, with a fresh profile per
 | MAIL-12 | Wheeling to the bottom of the icon strip at 540 × 580 | [Before](MAIL-12-before-light.png) · [After](MAIL-12-after-light.png) | [Before](MAIL-12-before-dark.png) · [After](MAIL-12-after-dark.png) |
 | MAIL-13 | Combined folders and the Unread tooltip | [Before](MAIL-13-before-light.png) · [After](MAIL-13-after-light.png) | [Before](MAIL-13-before-dark.png) · [After](MAIL-13-after-dark.png) |
 | MAIL-14 | Hovering over the clipped spreadsheet filename | [Before](MAIL-14-before-light.png) · [After](MAIL-14-after-light.png) | [Before](MAIL-14-before-dark.png) · [After](MAIL-14-after-dark.png) |
+
+## PR #65 re-review
+
+These captures use the Windows demo with the same disposable profiles and private desktops. The follow-up baseline is `f0eee0e3`. Run the probe with `--follow-up` to exercise these interactions.
+
+| Finding | Screen | Light | Dark |
+| --- | --- | --- | --- |
+| PR65-1 | Clicking Delia’s checked avatar leaves one message checked | [Before](PR65-1-before-light-one-check.png) · [After](PR65-1-after-light-one-check.png) | [Before](PR65-1-before-dark-one-check.png) · [After](PR65-1-after-dark-one-check.png) |
+| PR65-1 | Clicking the last checked avatar restores the open reader | [Before](PR65-1-before-light-last-check.png) · [After](PR65-1-after-light-last-check.png) | [Before](PR65-1-before-dark-last-check.png) · [After](PR65-1-after-dark-last-check.png) |
+| PR65-1 | Archive leaves the unchecked message in Inbox | [Before](PR65-1-before-light-archive.png) · [After](PR65-1-after-light-archive.png) | [Before](PR65-1-before-dark-archive.png) · [After](PR65-1-after-dark-archive.png) |
+| PR65-2 | Book club named while dragging over the folded strip | [Before](PR65-2-before-light.png) · [After](PR65-2-after-light.png) | [Before](PR65-2-before-dark.png) · [After](PR65-2-after-dark.png) |
+| PR65-2 | The destination changes to Newsletters after scrolling | [Before](PR65-2-before-light-scrolled.png) · [After](PR65-2-after-light-scrolled.png) | [Before](PR65-2-before-dark-scrolled.png) · [After](PR65-2-after-dark-scrolled.png) |
+| PR65-3 | Archive and Mark as read on a wide compact row | [Before](PR65-3-before-light.png) · [After](PR65-3-after-light.png) | [Before](PR65-3-before-dark.png) · [After](PR65-3-after-dark.png) |
+| PR65-4 | Stacked glyphs for the folded combined views | [Before](PR65-4-before-light.png) · [After](PR65-4-after-light.png) | [Before](PR65-4-before-dark.png) · [After](PR65-4-after-dark.png) |
+| PR65-5 | Top-left floating controls in a compact row | [Before](PR65-5-before-light.png) · [After](PR65-5-after-light.png) | [Before](PR65-5-before-dark.png) · [After](PR65-5-after-dark.png) |
+| PR65-6 | The drag card leaves Q3 report visible after Projects opens | [Before](PR65-6-before-light.png) · [After](PR65-6-after-light.png) | [Before](PR65-6-before-dark.png) · [After](PR65-6-after-dark.png) |

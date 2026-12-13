@@ -158,6 +158,12 @@ enum AskHit { Yes, No, SaveEditor(crate::ui::confirm::SaveChoice) }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Naming { Folder(String), NewFolder, Tag(String) }
 
+struct DeferredListPress {
+    id: String,
+    many: bool,
+    avatar: bool,
+}
+
 /// The sidebar menus' state in the window.
 #[derive(Default)]
 pub struct FolderUi {
@@ -187,7 +193,7 @@ pub struct FolderUi {
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
     /// Row identity stays stable if the list reloads between press and release.
-    deferred: Option<(String, bool)>,
+    deferred: Option<DeferredListPress>,
     expand_at: Option<(Key, Instant)>,
     drag_scroll_armed: bool,
     /// The id of the next folder the demo makes.
@@ -1496,12 +1502,13 @@ impl Shell {
     pub(super) fn drag_press(&mut self, x: f32, y: f32, r: usize, mods: Mods, row: Rect) -> bool {
         self.fm.deferred = None;
         if mods.ctrl || mods.shift || self.composer.is_some() { return false; }
-        let many = self.mlist.selected_count() > 1 && self.mlist.sel.contains(r) && !self.mlist.tick_armed(r);
+        let avatar = self.mlist.tick_armed(r);
+        let many = self.mlist.selected_count() > 1 && self.mlist.sel.contains(r) && !avatar;
         let Some(id) = self.mlist.rows.get(r).map(|m| m.id.clone()) else { return false };
         let ids = if many { self.targets(true) } else { vec![id.clone()] };
         if ids.is_empty() { return false; }
         self.fm.drag.press(x, y, ids, row);
-        self.fm.deferred = Some((id, many));
+        self.fm.deferred = Some(DeferredListPress { id, many, avatar });
         true
     }
 
@@ -1611,6 +1618,7 @@ impl Shell {
                 if step == Step::Started {
                     self.pressed = None;
                     self.rx.pressed_row = None;
+                    self.mlist.forget_tick();
                     self.tip_hide();
                     self.rx.last = format!("drag {}", self.fm.drag.source().map(|s| s.len()).unwrap_or(0));
                 }
@@ -1646,12 +1654,15 @@ impl Shell {
                 let deferred = self.fm.deferred.take();
                 match self.fm.drag.release() {
                     Release::Click(_) => {
-                        if let (Some((id, many)), Some(Target::ListRow(r) | Target::RowControl(r, _))) =
+                        if let (Some(press), Some(Target::ListRow(r) | Target::RowControl(r, _))) =
                             (deferred, self.target(cx, *x, *y))
                         {
-                            if self.mlist.rows.get(r).is_some_and(|row| row.id == id) {
+                            if self.mlist.rows.get(r).is_some_and(|row| row.id == press.id)
+                                && self.mlist.tick_armed(r) == press.avatar
+                            {
                                 self.mlist.click(r, Mods::default());
-                                if !many && self.responsive.single && !self.pane_off && !self.mlist.checking() && self.mlist.single().is_some() {
+                                if self.finish_list_tick(cx, *x, *y) { return true; }
+                                if !press.many && self.responsive.single && !self.pane_off && !self.mlist.checking() && self.mlist.single().is_some() {
                                     self.open_full(cx);
                                 } else {
                                     self.activate_list_selection(cx);
@@ -1662,6 +1673,7 @@ impl Shell {
                     Release::Drop { source, target } => self.drop_mail(cx, source, target),
                     Release::Cancel(_) | Release::Nothing => {}
                 }
+                self.mlist.forget_tick();
                 cx.request_redraw_all();
                 true
             }
@@ -1669,6 +1681,7 @@ impl Shell {
                 self.clear_mail_drag_timers(cx);
                 self.fm.drag.cancel();
                 self.fm.deferred = None;
+                self.mlist.forget_tick();
                 self.rx.last = "drag cancelled".into();
                 cx.request_redraw_all();
                 true
@@ -1677,6 +1690,7 @@ impl Shell {
                 self.clear_mail_drag_timers(cx);
                 self.fm.drag.cancel();
                 self.fm.deferred = None;
+                self.mlist.forget_tick();
                 cx.request_redraw_all();
                 false
             }
@@ -1714,11 +1728,25 @@ impl Shell {
         }
     }
 
-    /// The card that follows the pointer while mail is carried: the subject of one message, or
-    /// how many, with the count in an accent badge. The toolkit places it (`Drag::card_image`:
-    /// right of and below the pointer, flipped to the left or above it at the window's edges)
-    /// inside `window` less room for its shadow and badge.
-    fn draw_drag_ghost(&mut self, p: &mut Painter, window: Rect) {
+    /// The icon-only sidebar needs a visible name for its current destination.
+    fn folded_mail_drop_label(&self, ids: &[String]) -> Option<String> {
+        if !self.folded() { return None; }
+        match self.fm.drag.target()? {
+            MailDrop::Folder(id) if !ids.iter().any(|source| mail::foreign(source)) => {
+                Some(format!("Move to {}", self.tree.label(&Key::Folder(id.clone()))))
+            }
+            target @ MailDrop::Tag(id) => {
+                let messages: Vec<_> = ids.iter().filter_map(|source| mail::email(source)).collect();
+                let (action, _) = mdnd::mail_drop_action(target, &messages)?;
+                let name = self.tree.label(&Key::Tag(id.clone()));
+                Some(if action.starts_with("untag:") { format!("Remove tag {name}") } else { format!("Tag as {name}") })
+            }
+            _ => None,
+        }
+    }
+
+    /// The card follows the pointer, leaving the sidebar clear while the pointer is over it.
+    fn draw_drag_ghost(&self, cx: &Cx<'_, Msg>, p: &mut Painter, window: Rect) {
         if self.fm.reorder.is_dragging() {
             if let (Some((x, y)), Some(source)) = (self.fm.reorder.pointer(), self.fm.reorder.source()) {
                 let label = self.tree.label(&Key::Folder(source.clone()));
@@ -1733,22 +1761,42 @@ impl Shell {
             return;
         }
         if !self.fm.drag.is_dragging() { return; }
-        let ids = self.fm.drag.source().cloned().unwrap_or_default();
+        let Some(ids) = self.fm.drag.source() else { return };
         let n = ids.len();
         let pal = self.col.pal;
         let m = self.m;
         let text = if n == 1 {
             mail::email(&ids[0]).and_then(|e| e["subject"].as_str().map(String::from)).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "1 message".into())
         } else { format!("{n} messages") };
-        let tw = p.measure(Face::Ui, m.text, &text).min(240.0);
-        let Some(img) = self.fm.drag.card_image(16.0 + 16.0 + 8.0 + tw + 14.0, 32.0, window.inset(12.0)) else { return };
-        let card = img.rect;
+        let label = self.folded_mail_drop_label(ids);
+        let height = if label.is_some() { 50.0 } else { 32.0 };
+        let mut bounds = window.inset(12.0);
+        let Some((x, y)) = self.fm.drag.pointer() else { return };
+        let over_sidebar = self.mail_drag_area(cx).is_some_and(|area| area.contains(x, y));
+        let beside = self.frame(cx).side.right() + 12.0;
+        let room_beside = bounds.right() - beside;
+        if over_sidebar && room_beside >= 140.0 {
+            bounds = Rect::new(beside, bounds.y, room_beside, bounds.h);
+        }
+        let source_w = p.measure(Face::Ui, m.text, &text);
+        let label_w = label.as_ref().map_or(0.0, |label| p.measure(Face::Semibold, m.text, label));
+        let tw = source_w.max(label_w).min(240.0).min((bounds.w - 54.0).max(0.0));
+        let Some(img) = self.fm.drag.card_image(54.0 + tw, height, bounds) else { return };
+        let mut card = img.rect;
+        if over_sidebar && room_beside < 140.0 {
+            card.y = (y - self.m.row_pitch - card.h).max(bounds.y);
+        }
         let image = dnd::Image { rect: card.inset(-24.0), opacity: img.opacity };
         let under = dnd::begin_image(p, &image);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         p.icon(icons::MAIL, m.icon, card.x + 16.0, card.cy(), pal.muted);
-        p.text(Face::Ui, m.text, card.x + 32.0, card.cy(), &text, pal.text, tw);
+        if let Some(label) = label {
+            p.text(Face::Semibold, m.text, card.x + 32.0, card.y + 16.0, &label, pal.text, tw);
+            p.text(Face::Ui, m.text, card.x + 32.0, card.y + 34.0, &text, pal.muted, tw);
+        } else {
+            p.text(Face::Ui, m.text, card.x + 32.0, card.cy(), &text, pal.text, tw);
+        }
         if n > 1 {
             let label = n.to_string();
             let bw = (p.measure(Face::Semibold, m.text_small, &label) + 10.0).max(18.0);
@@ -1783,7 +1831,7 @@ impl Shell {
     /// Over everything but the menus: the drag card and the confirm dialog.
     pub(super) fn draw_folder_ui(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
         let (w, h) = cx.size();
-        self.draw_drag_ghost(p, Rect::new(0.0, 0.0, w, h));
+        self.draw_drag_ghost(cx, p, Rect::new(0.0, 0.0, w, h));
         self.draw_folder_ask(cx, p);
     }
 
@@ -1850,6 +1898,7 @@ impl Shell {
                 (_, true) => { self.ask_answer(cx, false); "ok".into() }
             },
             _ => json!({"dragging": self.fm.drag.is_dragging() || self.fm.reorder.is_dragging(), "target": format!("{:?}", self.fm.drag.target()),
+                "label": self.fm.drag.source().and_then(|ids| self.folded_mail_drop_label(ids)),
                 "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
                 "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus)),
                 "ask_title": self.fm.ask.as_ref().map(|a| self.ask_words(a).0)}).to_string(),
