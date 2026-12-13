@@ -676,9 +676,11 @@ impl Shell {
     }
 
     fn layout_frame(&self, w: f32, h: f32, metrics: &Metrics) -> Frame {
-        let mut frame = layout::frame(w, h, metrics, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open));
-        if frame.search.is_none() && self.view == RailItem::Calendar {
-            frame.search = layout::compact_calendar_search_rect(w, metrics);
+        let auto_fold = self.auto_sidebar().then_some(!self.compact_side_open);
+        let mut frame = layout::frame(w, h, metrics, &self.side, &self.list, auto_fold);
+        if self.view == RailItem::Calendar {
+            let anchor = layout::frame_search_anchor(metrics, &self.side, frame.content.x, auto_fold);
+            frame.search = layout::calendar_search_rect(w, metrics, anchor);
         }
         frame
     }
@@ -3357,7 +3359,7 @@ impl Shell {
             KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
             // (single keys, as the table resolves them: nothing while single-key shortcuts are off)
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && self.frame(cx).search.is_some()
-                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::FocusSearch => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::FocusSearch => { self.focus_title_search(); self.focus.key_used(); }
             // Bulwark's "c": a new message
             KeyName::Char('c') if plain && !k.repeat && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail
                 && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::Compose => {
@@ -3368,10 +3370,7 @@ impl Shell {
                 else if self.view == RailItem::Mail { self.run_search(cx, true); }
             }
             KeyName::Escape if focused == Some(Fid::Search) && self.view != RailItem::Mail => {
-                if !self.search.text().is_empty() {
-                    self.search.clear();
-                    self.title_search_edited(cx);
-                }
+                if (!self.cal_on() || !k.repeat) && self.escape_page_search() { self.title_search_edited(cx); }
             }
             // Escape in the search field clears it (the folder's list comes back), then leaves it
             KeyName::Escape if focused == Some(Fid::Search) => {
@@ -3765,6 +3764,21 @@ impl Shell {
     /// and the rail get none.
     fn composer_modal(&self) -> bool { self.composer.as_ref().is_some_and(super::composer::modal_open) }
 
+    fn focus_title_search(&mut self) {
+        self.dismiss_calendar_search_popup();
+        self.focus.focus(Fid::Search);
+    }
+
+    fn dismiss_calendar_search_popup(&mut self) -> bool {
+        self.cal_on() && self.cal.page.as_mut().is_some_and(|page| page.dismiss_search_popup())
+    }
+
+    fn escape_page_search(&mut self) -> bool {
+        if self.dismiss_calendar_search_popup() || self.search.text().is_empty() { return false; }
+        self.search.clear();
+        true
+    }
+
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(r) = self.frame(cx).search else { return false };
         let focused = self.focus.is_focused(Fid::Search);
@@ -3772,7 +3786,7 @@ impl Shell {
         match outcome {
             FieldOutcome::Focus => {
                 self.sx.closed = false;
-                self.focus.focus(Fid::Search);
+                self.focus_title_search();
                 self.focus.pointer_used();
                 self.menu = None;
                 cx.request_redraw_all();
@@ -6786,10 +6800,59 @@ mod tests {
         let clear = shell.search.clear_rect(search).expect("the query can be cleared");
         assert!(search.contains(clear.cx(), clear.cy()));
         assert!(layout::caption(440.0, 2).x - search.right() >= chrome::DRAG_MIN);
-        let full = shell.layout_frame(480.0, 560.0, &Metrics::DEFAULT).search.unwrap();
-        assert_eq!(full, layout::search_rect(480.0, &Metrics::DEFAULT, 103.0).unwrap());
+        let full = shell.layout_frame(520.0, 560.0, &Metrics::DEFAULT).search.unwrap();
+        assert_eq!(full, layout::search_rect(520.0, &Metrics::DEFAULT, 103.0).unwrap());
         shell.view = RailItem::Mail;
         assert!(shell.layout_frame(440.0, 560.0, &Metrics::DEFAULT).search.is_none());
+    }
+
+    #[test]
+    fn pr66_14_title_search_dismisses_calendar_popups_before_editing() {
+        use super::{Fid, RailItem, Shell};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.focus.add(Fid::Search);
+        shell.search.field_mut().set_text("lake");
+        let mut page = shell.cal_new_page();
+        page.open_more();
+        shell.cal.page = Some(page);
+
+        shell.focus_title_search();
+        assert_eq!(shell.focus.focused(), Some(Fid::Search));
+        assert!(!shell.cal.page.as_ref().unwrap().popup_open(), "the title search closes More on focus");
+        assert_eq!(shell.search.text(), "lake");
+
+        shell.cal.page.as_mut().unwrap().open_more();
+        assert!(!shell.escape_page_search(), "the first Escape is for the popup");
+        assert!(!shell.cal.page.as_ref().unwrap().popup_open());
+        assert_eq!(shell.search.text(), "lake");
+        assert!(shell.escape_page_search());
+        assert!(shell.search.text().is_empty());
+    }
+
+    #[test]
+    fn pr66_16_calendar_search_width_grows_through_the_compact_transition() {
+        use super::{chrome, layout, Metrics, RailItem, Shell};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.responsive.fold = true;
+        let mut previous: Option<mdshared_ui::gfx::Rect> = None;
+        for width in 420..=620 {
+            let w = width as f32;
+            let frame = shell.layout_frame(w, 560.0, &Metrics::DEFAULT);
+            let search = frame.search.expect("search stays visible");
+            assert!(search.x >= 98.0);
+            assert!(layout::caption(w, 2).x - search.right() >= chrome::DRAG_MIN);
+            if width == 463 { assert!(search.w >= 171.0, "keep the existing compact query space"); }
+            if let Some(prior) = previous {
+                assert!(search.w >= prior.w, "search narrowed at {width} px: {} to {}", prior.w, search.w);
+                assert!((search.x - prior.x).abs() <= 1.0, "search jumped at {width} px");
+            }
+            previous = Some(search);
+        }
+        assert_eq!(previous, layout::search_rect(620.0, &Metrics::DEFAULT, 103.0));
     }
 
     #[test]

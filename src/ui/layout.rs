@@ -253,7 +253,7 @@ pub(super) fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitte
     let (list_r, list_grip, reader) = list.rects(content, Axis::Horizontal);
     Frame {
         title: Rect::new(0.0, 0.0, w, m.title_h),
-        search: search_rect(w, m, if auto_fold == Some(true) { content.x - SPLIT } else { search_anchor(m, side, content.x) }),
+        search: search_rect(w, m, frame_search_anchor(m, side, content.x, auto_fold)),
         rail: Rect::new(0.0, m.title_h, m.rail_w, (h - m.title_h).max(0.0)),
         side: side_r,
         side_grip,
@@ -264,6 +264,10 @@ pub(super) fn frame(w: f32, h: f32, m: &Metrics, side: &Splitter, list: &Splitte
         assistant: Rect::default(),
         assistant_grip: Rect::default(),
     }
+}
+
+pub(super) fn frame_search_anchor(m: &Metrics, side: &Splitter, content_x: f32, auto_fold: Option<bool>) -> f32 {
+    if auto_fold == Some(true) { content_x - SPLIT } else { search_anchor(m, side, content_x) }
 }
 
 /// Where the search field lines up: the content's left edge, except that folding a sidebar of
@@ -285,17 +289,21 @@ pub fn search_rect(w: f32, m: &Metrics, content_x: f32) -> Option<Rect> {
     title_search_rect(w, m, left, m.search_min)
 }
 
-/// Calendar can use the spare title-bar space beside the wordmark when its aligned field is hidden.
-/// The same editable field and clear button stay available while the view is filtered.
-pub(super) fn compact_calendar_search_rect(w: f32, m: &Metrics) -> Option<Rect> {
+/// Move toward the usual alignment as space becomes available. The field keeps its width
+/// while its left edge is moving, so growing the window cannot hide more of the query.
+pub(super) fn calendar_search_rect(w: f32, m: &Metrics, content_x: f32) -> Option<Rect> {
     let mark_inset = m.mark_w - Metrics::DEFAULT.mark_w;
-    let left = (mark_inset + 46.0 + m.mark_text * 4.0).ceil();
+    let compact_left = (mark_inset + 46.0 + m.mark_text * 4.0).ceil();
+    let aligned_left = (content_x + m.search_gap).max(m.mark_w);
+    let transition_width = m.search_min + (aligned_left - compact_left).max(0.0);
+    let left = (title_search_right(w) - transition_width).min(aligned_left).max(compact_left);
     title_search_rect(w, m, left, 96.0)
 }
 
+fn title_search_right(w: f32) -> f32 { caption(w, 2).x - chrome::DRAG_MIN }
+
 fn title_search_rect(w: f32, m: &Metrics, left: f32, min_width: f32) -> Option<Rect> {
-    let right = caption(w, 2).x - chrome::DRAG_MIN;
-    let width = (right - left).min(m.search_w);
+    let width = (title_search_right(w) - left).min(m.search_w);
     (width >= min_width).then(|| Rect::new(left, ((m.title_h - m.search_h) / 2.0).round(), width.floor(), m.search_h))
 }
 

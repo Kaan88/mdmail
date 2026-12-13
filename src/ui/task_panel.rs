@@ -193,7 +193,10 @@ impl TaskPanel {
     }
 
     pub fn scroll_pos(&self) -> f32 { self.scroll }
-    pub fn set_scroll(&mut self, s: f32) { self.scroll = s; }
+    pub fn set_scroll(&mut self, s: f32) {
+        if s != self.scroll && self.due.calendar().is_some() { self.due.close(); }
+        self.scroll = s;
+    }
     /// The panel has the keyboard or a popup open: keys are its.
     pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.is_some() || self.due.is_open() || self.cust.is_some() }
     /// A press is held on one of its buttons.
@@ -214,6 +217,14 @@ impl TaskPanel {
     pub fn notes_focused(&self) -> bool { self.focus == PFoc::Notes }
     /// A list or the calendar is open over the notes.
     pub fn overlay_open(&self) -> bool { self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() || self.cust.is_some() }
+    /// Close the nonmodal date, time or choice popup when title search takes the keyboard.
+    pub(super) fn dismiss_picker(&mut self) -> bool {
+        if !self.due.is_open() && !self.drop.as_ref().is_some_and(Drop::is_open) { return false; }
+        self.due.close();
+        self.drop = None;
+        self.pressed = None;
+        true
+    }
     /// The custom repeat dialog is open.
     pub fn repeat_dialog_open(&self) -> bool { self.cust.is_some() }
     pub fn focus_notes(&mut self) { self.focus = PFoc::Notes; self.drop = None; }
@@ -424,10 +435,13 @@ impl TaskPanel {
         if self.due.time_list_open() {
             return self.due.time_list_wheel(self.ptr.0, self.ptr.1, dy);
         }
+        if self.due.flyout().is_some_and(|flyout| flyout.rect().contains(self.ptr.0, self.ptr.1)) {
+            return false;
+        }
         let max = (self.content_h - self.body.h).max(0.0);
         let s = (self.scroll + dy).clamp(0.0, max);
         let changed = s != self.scroll;
-        self.scroll = s;
+        self.set_scroll(s);
         changed
     }
 
@@ -718,7 +732,9 @@ impl TaskPanel {
         // The 12-hour time uses the space after "Due" to keep the same date width as 24-hour time.
         let extra = if timed { self.due.time_cell_width().unwrap_or(TIME_W_24H) - TIME_W_24H } else { 0.0 };
         let w = if timed { iw - LABEL_W + extra } else { (iw - LABEL_W).min(150.0) };
-        self.due_r = Rect::new(cx - extra, y, w, ROW);
+        let due_r = Rect::new(cx - extra, y, w, ROW);
+        if self.due_r != due_r && self.due.calendar().is_some() { self.due.close(); }
+        self.due_r = due_r;
         datepicker::draw(p, pal, self.due_r, &mut self.due, &labels, datepicker::Look { date_focused: self.focus == PFoc::Due && focused, time_focused: self.focus == PFoc::DueTime && focused, ring: true, ..Default::default() });
         self.hits.push((PHit::Due, self.due_r));
         y += ROW + 4.0;
@@ -833,7 +849,7 @@ impl TaskPanel {
         self.hits.push((PHit::Notes, nr));
         y += NOTES_H + 16.0;
         self.content_h = y + self.scroll - top;
-        self.scroll = self.scroll.clamp(0.0, (self.content_h - self.body.h).max(0.0));
+        self.set_scroll(self.scroll.clamp(0.0, (self.content_h - self.body.h).max(0.0)));
         p.restore(clip);
         self.bar.draw(p, pal, self.scroll_extent(), false);
         // popups last, over everything
@@ -911,6 +927,37 @@ mod tests {
 
     fn panel() -> TaskPanel {
         TaskPanel::new(&item(), vec![("c1".into(), "My tasks".into(), [1, 2, 3]), ("c2".into(), "Work".into(), [4, 5, 6])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1)
+    }
+
+    #[test]
+    fn pr66_15_wheeling_keeps_the_due_picker_attached() {
+        let mut panel = panel();
+        let mut bitmap = mdshared_text::Bitmap::new(620, 560);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let today = panel.today;
+        let area = Rect::new(104.0, 92.0, 516.0, 468.0);
+        panel.draw(&mut painter, &pal, area, &Metrics::DEFAULT, false, today, true);
+
+        let date = panel.form().due_date;
+        let date_field = panel.due.parts(panel.due_r).0;
+        panel.press(date_field.cx(), date_field.cy());
+        panel.release(date_field.cx(), date_field.cy());
+        let grid = panel.due.calendar_layout().expect("Due opened its calendar");
+        let day = grid.day(10);
+        panel.pointer_move(day.cx(), day.cy());
+        panel.wheel(180.0);
+        assert_eq!(panel.scroll_pos(), 0.0, "wheel over the day grid must stay with the picker");
+        assert_eq!(panel.due.calendar_layout(), Some(grid));
+
+        panel.pointer_move(area.right() - 30.0, 400.0);
+        assert!(panel.wheel(180.0), "the form can still scroll beside the grid");
+        assert!(!panel.due.is_open(), "the picker closes before its field moves");
+        panel.draw(&mut painter, &pal, area, &Metrics::DEFAULT, false, today, true);
+        panel.press(day.cx(), day.cy());
+        panel.release(day.cx(), day.cy());
+        assert_eq!(panel.form().due_date, date, "the old grid cannot pick a due date");
     }
 
     #[test]

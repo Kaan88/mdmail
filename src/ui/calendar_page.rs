@@ -2168,6 +2168,15 @@ impl Page {
         if self.menu.take().is_some() { self.pressed = None; }
     }
 
+    /// Close the page popup before title search takes focus or handles Escape.
+    pub(super) fn dismiss_search_popup(&mut self) -> bool {
+        if self.modal() { return false; }
+        if self.ctx.take().is_some() { return true; }
+        if self.close_preview() { return true; }
+        if self.more_open() { self.menu_close(); return true; }
+        self.view == View::Tasks && self.task_panel.as_mut().is_some_and(|panel| panel.dismiss_picker())
+    }
+
     pub(super) fn more_open(&self) -> bool { self.menu.is_some() }
 
     pub(super) fn more_contains(&self, x: f32, y: f32) -> bool {
@@ -2779,23 +2788,28 @@ impl Page {
     }
 
     fn draw_menu(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics) {
+        const CHECK_ROOM: f32 = 22.0;
         let Some(menu) = self.menu.as_mut() else { return };
         // under the More button as drawn this frame (a menu opened before a draw, or a resize since)
         if let Some(r) = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r) { menu.anchor = r; }
-        let w = menu.items.iter().map(|(l, _)| p.measure(Face::Ui, tk::TEXT_MENU, l)).fold(120.0f32, f32::max) + 32.0;
+        let check_room = |act: &MenuAct| if matches!(act, MenuAct::View(_)) { CHECK_ROOM } else { 0.0 };
+        let w = menu.items.iter().map(|(label, act)| p.measure(Face::Ui, tk::TEXT_MENU, label) + check_room(act)).fold(120.0f32, f32::max) + 32.0;
         let h = menu.items.len() as f32 * 32.0 + 8.0;
         let x = (menu.anchor.right() - w).max(8.0);
         let r = Rect::new(x, menu.anchor.bottom() + 4.0, w, h);
         menu.rect = r;
         crate::ui::elevation::mid(p, r, 8.0, pal.dark);
         p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
-        for (i, (label, _)) in menu.items.iter().enumerate() {
+        for (i, (label, act)) in menu.items.iter().enumerate() {
             let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 32.0, r.w - 8.0, 32.0);
             if menu.at == i {
                 let fill = if self.pressed == Some(Hit::Menu(i)) { pal.press } else { pal.hover };
                 p.rbox(row, tk::RADIUS, fill);
             }
-            p.text(Face::Ui, tk::TEXT_MENU, row.x + 12.0, row.cy(), label, pal.text, row.w - 24.0);
+            p.text(Face::Ui, tk::TEXT_MENU, row.x + 12.0, row.cy(), label, pal.text, row.w - 24.0 - check_room(act));
+            if *act == MenuAct::View(self.view) {
+                p.icon(icons::CHECK, 14.0, row.right() - 18.0, row.cy(), pal.accent);
+            }
             self.hits.push((Hit::Menu(i), row));
         }
         let _ = m;
@@ -4900,6 +4914,38 @@ mod tests {
         assert_ne!(color(&initial, day), color(&initial, week));
         assert_eq!(color(&moved, week), color(&initial, day));
         assert_eq!(color(&moved, day), color(&initial, week));
+        assert!(matches!(page.key(&KeyName::Enter, Mods::default(), None), Act::Range));
+        assert_eq!(page.view, View::Week);
+    }
+
+    #[test]
+    fn pr66_18_more_marks_the_current_view_independently_of_the_active_row() {
+        let mut page = page();
+        page.set_view(View::Month);
+        fixloop_draw(&mut page, 440, 560, 104.0);
+        page.open_more();
+        assert_eq!(page.menu.as_ref().unwrap().items[2].1, MenuAct::View(View::Month));
+        assert_eq!(page.menu.as_ref().unwrap().items[3].1, MenuAct::View(View::Agenda));
+        page.menu.as_mut().unwrap().at = 1; // Week is the action that Enter will take.
+
+        let draw_menu = |page: &mut Page| {
+            let mut bitmap = mdshared_text::Bitmap::new(440, 560);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            page.draw_menu(&mut painter, &crate::ui::metrics::Colours::new(false).pal, &Metrics::DEFAULT);
+            bitmap
+        };
+        let month = draw_menu(&mut page);
+        page.view = View::Agenda;
+        let agenda = draw_menu(&mut page);
+        for (row, marked) in [(1, false), (2, true), (3, true)] {
+            let r = page.hits.iter().find(|(hit, _)| *hit == Hit::Menu(row)).unwrap().1;
+            let different = (r.cy() as usize - 8..r.cy() as usize + 8).any(|y| {
+                let end = (y * 440 + r.right() as usize - 8) * 4;
+                month.pixels[end - 80..end] != agenda.pixels[end - 80..end]
+            });
+            assert_eq!(different, marked, "current-view marker in row {row}");
+        }
         assert!(matches!(page.key(&KeyName::Enter, Mods::default(), None), Act::Range));
         assert_eq!(page.view, View::Week);
     }
