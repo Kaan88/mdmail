@@ -121,6 +121,7 @@ pub struct Cache {
     pub sieve_ext: Vec<String>,
     pub calendars: Vec<Value>,
     pub books: Vec<Value>,
+    pub(crate) contact_categories: Option<Result<crate::contacts::categories::Snapshot, String>>,
     pub new_cal: String,
     pub new_book: String,
     /// The account (`Client::state_key`) the identities, the identity form and the masked
@@ -609,6 +610,9 @@ pub fn set_account(cache: &Shared, key: &str) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     if k.account == key { return; }
     k.account = key.to_string();
+    k.books.clear();
+    k.new_book.clear();
+    k.contact_categories = None;
     k.mailboxes.clear();
     k.filters_loaded = false;
     k.filter_state.clear();
@@ -962,11 +966,12 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
             }
             "addressbooks" => {
                 let acc = c.personal_account_for(crate::contacts::CAP).ok_or("This login has no personal address books.")?;
-                let r = c.call(json!([["AddressBook/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "isDefault", "isSubscribed", "sortOrder", "myRights", "description"]}, "a"]]))?;
-                if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-                let mut v = r[0][1]["list"].as_array().cloned().unwrap_or_default();
-                v.sort_by_key(|b| (b["isDefault"] != true, b["name"].as_str().unwrap_or("").to_lowercase()));
-                cache.lock().unwrap_or_else(|e| e.into_inner()).books = v;
+                let books = read_books(c, &acc, Value::Null);
+                let categories = crate::contacts::categories::read(c);
+                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if k.account != key { return Ok(()); }
+                k.contact_categories = Some(categories);
+                k.books = books?.0;
             }
             "account" => {
                 let owner = claim_client(cache, c);
@@ -2499,6 +2504,44 @@ pub fn collection_set(c: &Client, book: bool, mut args: Value) -> Result<(), Str
     Ok(())
 }
 
+fn read_books(c: &Client, account: &str, ids: Value) -> Result<(Vec<Value>, String), String> {
+    let replies = c.call(json!([["AddressBook/get", {"accountId": account, "ids": ids,
+        "properties": ["id", "name", "isDefault", "isSubscribed", "sortOrder", "myRights", "description"]}, "a"]]))?;
+    let response = &replies[0];
+    if response[0] != "AddressBook/get" || response[1]["accountId"] != account { return Err("Unexpected address book response.".into()); }
+    let state = response[1]["state"].as_str().ok_or("No address book state returned.")?;
+    let mut books = response[1]["list"].as_array().cloned().ok_or("No address books returned.")?;
+    books.sort_by_key(|b| (b["isDefault"] != true, b["name"].as_str().unwrap_or("").to_lowercase()));
+    Ok((books, state.into()))
+}
+
+pub(crate) enum BookChange {
+    Create(String),
+    Rename { id: String, name: String },
+    Default(String),
+    Delete { id: String, name: String },
+}
+
+pub(crate) fn change_book(c: &Client, change: BookChange) -> Result<(), String> {
+    let account = c.personal_account_for(crate::contacts::CAP).ok_or("This login has no personal address books.")?;
+    if c.account_read_only(&account) == Some(true) { return Err("This contacts account is read-only.".into()); }
+    match change {
+        BookChange::Create(name) if !name.trim().is_empty() =>
+            collection_set(c, true, json!({"create": {"n": {"name": name.trim()}}})),
+        BookChange::Rename { id, name } if !id.is_empty() && !name.trim().is_empty() =>
+            collection_set(c, true, json!({"update": {id: {"name": name.trim()}}})),
+        BookChange::Default(id) if !id.is_empty() => default_collection(c, true, &id),
+        BookChange::Delete { id, name } => {
+            let (books, state) = read_books(c, &account, json!([id]))?;
+            let book = books.iter().find(|b| !id.is_empty() && b["id"] == id && b["isDefault"] != true
+                && b["name"].as_str().unwrap_or("Address book") == name)
+                .ok_or("The address book changed or is now the default. Check the list and try again.")?;
+            collection_set(c, true, json!({"destroy": [book["id"]], "onDestroyRemoveContents": true, "ifInState": state}))
+        }
+        _ => Err("Enter an address book name.".into()),
+    }
+}
+
 /// Make a calendar / address book the default. Stalwart sets it through the
 /// `onSuccessSetIsDefault` argument (RFC 9553/8984 drafts); older servers take an isDefault patch.
 pub fn default_collection(c: &Client, book: bool, id: &str) -> Result<(), String> {
@@ -2510,6 +2553,49 @@ pub fn default_collection(c: &Client, book: bool, id: &str) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn address_book_jobs_send_existing_writes_in_the_personal_account() {
+        use super::{change_book, BookChange, Client, Arc, Mutex, json};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let trace = calls.clone();
+        let mut c = Client::fake("https://books.example.test", "mail", &[crate::contacts::CAP], move |request| {
+            let call = &request[0];
+            trace.lock().unwrap().push(call.clone());
+            assert_eq!(call[1]["accountId"], "contacts");
+            let method = call[0].as_str().unwrap();
+            if method == "AddressBook/get" {
+                let id = call[1]["ids"][0].as_str().unwrap();
+                return Ok(vec![json!([method, {"accountId": "contacts", "state": "before",
+                    "list": if id == "missing" { json!([]) } else { json!([{"id": id, "name": "Work", "isDefault": id == "default"}]) }}, call[2]])]);
+            }
+            let reply = if call[1]["onSuccessSetIsDefault"].is_string() {
+                json!(["error", {"type": "invalidArguments"}, call[2]])
+            } else { json!([method, {"accountId": "contacts"}, call[2]]) };
+            Ok(vec![reply])
+        });
+        c.session["primaryAccounts"][crate::contacts::CAP] = json!("contacts");
+        c.set_live_session(c.session.clone());
+        assert!(change_book(&c, BookChange::Create("  ".into())).is_err());
+        assert!(change_book(&c, BookChange::Rename { id: "work".into(), name: " ".into() }).is_err());
+        assert!(calls.lock().unwrap().is_empty());
+        change_book(&c, BookChange::Create("  Friends  ".into())).unwrap();
+        change_book(&c, BookChange::Rename { id: "work".into(), name: "  Clients ".into() }).unwrap();
+        change_book(&c, BookChange::Default("work".into())).unwrap();
+        for (id, name) in [("default", "Work"), ("missing", "Work"), ("work", "A stale name")] {
+            assert!(change_book(&c, BookChange::Delete { id: id.into(), name: name.into() }).is_err());
+        }
+        change_book(&c, BookChange::Delete { id: "work".into(), name: "Work".into() }).unwrap();
+        let calls = calls.lock().unwrap();
+        let changes: Vec<_> = calls.iter().filter(|call| call[0] == "AddressBook/set").map(|call| call[1].clone()).collect();
+        assert_eq!(changes, [
+            json!({"accountId": "contacts", "create": {"n": {"name": "Friends"}}}),
+            json!({"accountId": "contacts", "update": {"work": {"name": "Clients"}}}),
+            json!({"accountId": "contacts", "onSuccessSetIsDefault": "work"}),
+            json!({"accountId": "contacts", "update": {"work": {"isDefault": true}}}),
+            json!({"accountId": "contacts", "destroy": ["work"], "onDestroyRemoveContents": true, "ifInState": "before"}),
+        ]);
+    }
+
     #[test]
     fn recover_load_more_survives_the_reload_after_a_job() {
         use super::{button, load, set_account, Shared};

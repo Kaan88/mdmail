@@ -276,8 +276,10 @@ impl Shell {
                     if let Some(col) = c["_color"].as_str().map(String::from) { c["color"] = json!(col); }
                     c
                 }).collect()).unwrap_or_default();
-                let books = crate::contacts::books();
-                k.books = if books.is_empty() { vec![json!({"id": "demo-book", "name": "Contacts", "isDefault": true})] } else { books };
+                if let Some((books, cards)) = super::contacts_view::demo_contacts(*account) {
+                    k.books = books;
+                    k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(cards)));
+                }
             }
             page.srv = Some(srv);
             page.server_ready = true;
@@ -970,6 +972,65 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn contacts_settings_write(&mut self, write: sp::contacts::Write) {
+        use crate::contacts::categories::Change;
+        use sp::contacts::Write;
+        let Session::Live { client, .. } = &self.session else {
+            self.status = "Not in the demo: this is saved on the server.".as_warning();
+            return;
+        };
+        let Some(page) = self.settings_page.as_mut() else { return };
+        let c = client.clone();
+        let srv = self.srv.clone();
+        let save = page.contacts_write_started();
+        self.status = "Saving changes…".as_info();
+        self.settings_write_started();
+        server_queue(Box::new(move || {
+            let follow = match &write {
+                Write::Category(Change::Rename { old, new }) => Some((old.clone(), Some(new.clone()))),
+                Write::Category(Change::Remove { name, .. }) => Some((name.clone(), None)),
+                Write::Book(_) => None,
+            };
+            let category = follow.is_some();
+            let current = srv.lock().unwrap_or_else(|e| e.into_inner()).account == c.state_key();
+            let result = if !current { Err("The selected account changed before saving.".into()) }
+            else {
+                match write {
+                    Write::Book(change) => crate::server_settings::change_book(&c, change)
+                        .map(|()| (true, "Address books updated.".to_string())),
+                    Write::Category(change) => crate::contacts::categories::apply(&c, change)
+                        .map(|report| (report.complete(), report.message())),
+                }
+            };
+            let refreshed = current && load_parts(&["addressbooks"], &c, &srv);
+            post::hop(move |sh, cx| {
+                let live = sh.is_live(&c);
+                let (ok, message) = result.unwrap_or_else(|e| (false, e));
+                if live {
+                    if ok {
+                        match follow {
+                            Some((name, Some(new))) => crate::contacts::keyword_renamed(&name, &new),
+                            Some((name, None)) => crate::contacts::keyword_deleted(&name),
+                            None => {}
+                        }
+                    }
+                    sh.status = if ok { Status::success(&message) } else { Status::error(&message) };
+                    if let Some(page) = sh.settings_page.as_mut() {
+                        if page.tab_id() == crate::settings::page::CONTACTS {
+                            page.server_ready = refreshed;
+                            page.server_loading = false;
+                        }
+                        page.contacts_write_finished(&save, &message, ok, category);
+                    }
+                    // Requests with a missing response may have landed on the server.
+                    sh.contacts_reload_if_open();
+                }
+                sh.settings_write_done(cx, live && ok);
+                cx.request_redraw_all();
+            });
+        }));
+    }
+
     /// A row's button.
     fn open_rule_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         let Some(page) = self.settings_page.as_ref() else { return };
@@ -1047,6 +1108,29 @@ impl Shell {
             return;
         }
         match key {
+            "contacts.manage.retry" => {
+                self.settings_server_tab.clear();
+                self.settings_server_load();
+            }
+            sp::contacts::CARDDAV => {
+                if let Some(page) = self.settings_page.as_mut() {
+                    let query = "Use your mail in other apps";
+                    page.search(query);
+                    page.find.field_mut().set_text(query);
+                    page.open_id(crate::settings::page::SECURITY);
+                }
+                self.settings_server_load();
+                self.settings_run_deferred(cx);
+            }
+            k if sp::contacts::handles(k) && self.settings_page.as_ref().is_some_and(|p| p.tab_id() == crate::settings::page::CONTACTS) => {
+                let result = self.settings_page.as_mut().unwrap().contacts_action(k);
+                match result {
+                    Ok(Some(write)) => self.contacts_settings_write(write),
+                    Ok(None) => {}
+                    Err(e) => self.status = Status::warning(e),
+                }
+                cx.request_redraw_all();
+            }
             "account.addresses" => {
                 if let Some(page) = self.settings_page.as_mut() { page.toggle_account_addresses(); }
                 cx.request_redraw_all();

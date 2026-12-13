@@ -1,0 +1,759 @@
+//! Contacts settings use the same form for row actions, keyboard navigation and search.
+use super::{Act, Form, Page, RowControls, SettingRow, Slot, row_of};
+use crate::contacts::{
+    FAVOURITE,
+    categories::{self, Change},
+};
+use crate::server_settings::BookChange;
+use crate::{settings, ui::icons};
+use mdshared_ui::gfx::{Painter, Rect};
+use mdshared_ui::menu::Item;
+use mdshared_ui::theme::Palette;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+pub(super) const COLUMN: f32 = 720.0;
+pub(crate) const CARDDAV: &str = "contacts.carddav";
+const NEW_BOOK: &str = "contacts.manage.newBook";
+const NEW_NAME: &str = "server.book.newname";
+const SAVE: &str = "contacts.manage.save";
+const CONFIRM: &str = "contacts.manage.confirm";
+const CANCEL: &str = "contacts.manage.cancel";
+const CATEGORY: &str = "contacts.manage.category:";
+const CATEGORY_NAME: &str = "contacts.manage.categoryName";
+const RENAME_CATEGORY: &str = "contacts.manage.rename:";
+const REMOVE_CATEGORY: &str = "contacts.manage.remove:";
+
+#[derive(Default)]
+pub(super) struct View {
+    editor: Option<Editor>,
+    draft: String,
+    reveal: Option<String>,
+    saving: Option<std::sync::Arc<()>>,
+    feedback: Option<(String, bool, bool)>,
+}
+
+impl View {
+    pub(super) fn saving(&self) -> bool {
+        self.saving.is_some()
+    }
+}
+
+enum Editor {
+    NewBook,
+    RenameBook(String),
+    DeleteBook { id: String, name: String },
+    RenameCategory(String),
+    RemoveCategory { name: String, members: BTreeSet<String> },
+}
+
+impl Editor {
+    fn anchor(&self) -> String {
+        match self {
+            Self::NewBook => NEW_BOOK.into(),
+            Self::RenameBook(id) | Self::DeleteBook { id, .. } => format!("bookset:{id}"),
+            Self::RenameCategory(name) | Self::RemoveCategory { name, .. } => format!("{CATEGORY}{name}"),
+        }
+    }
+
+    fn field(&self) -> Option<String> {
+        match self {
+            Self::NewBook => Some(NEW_NAME.into()),
+            Self::RenameBook(id) => Some(format!("server.book.rename:{id}")),
+            Self::RenameCategory(_) => Some(CATEGORY_NAME.into()),
+            _ => None,
+        }
+    }
+
+    fn can_save(&self, name: &str) -> bool {
+        let name = name.trim();
+        !name.is_empty() && !matches!(self, Self::RenameCategory(old) if old == name || name == FAVOURITE)
+    }
+}
+
+pub(crate) enum Write {
+    Book(BookChange),
+    Category(Change),
+}
+
+fn row(kind: &str, key: &str, title: &str, help: &str, text: &str) -> SettingRow {
+    row_of(kind, key.into(), title, help, text)
+}
+
+pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
+    rows.retain(|r| r.key != CARDDAV);
+}
+
+pub(crate) fn handles(key: &str) -> bool {
+    key.starts_with("contacts.manage.") || key.starts_with("server.book.") || key.starts_with("bookset:")
+}
+
+impl Page {
+    pub(super) fn contacts_rows(&self, rows: Vec<SettingRow>, prefs: &settings::Settings) -> Vec<SettingRow> {
+        let mut out = Vec::new();
+        let cache = self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
+        let unavailable = self.hidden_reason(settings::page::CONTACTS).is_some();
+        let error = cache
+            .as_ref()
+            .filter(|_| !self.server_ready && !self.server_loading)
+            .map(|k| k.error.as_str())
+            .unwrap_or("");
+        let books_ready = !unavailable && cache.as_ref().is_some_and(|k| self.server_ready || k.demo);
+        let snapshot = cache
+            .as_ref()
+            .filter(|_| !unavailable && !self.server_loading)
+            .and_then(|k| k.contact_categories.as_ref());
+        let book_help = "New contacts go in the default address book.";
+        let heading = if books_ready {
+            format!("Address books · {}", cache.as_ref().unwrap().books.len())
+        } else {
+            "Address books".into()
+        };
+        if books_ready {
+            out.push(row("button", NEW_BOOK, &heading, book_help, "New address book"));
+            self.contacts_editor_rows(&mut out, NEW_BOOK);
+            for book in &cache.as_ref().unwrap().books {
+                let Some(id) = book["id"].as_str().filter(|id| !id.is_empty()) else {
+                    continue;
+                };
+                let name = book["name"].as_str().unwrap_or("Address book");
+                let key = format!("bookset:{id}");
+                if !self.contacts_editor_rows(&mut out, &key) {
+                    let count = snapshot
+                        .and_then(|s| s.as_ref().ok())
+                        .map(|s| categories::contact_count(s.book_count(id)))
+                        .unwrap_or_default();
+                    let mut card = row("contacts-item", &key, name, &count, "Rename");
+                    card.on = book["isDefault"] == true;
+                    card.options.push("Rename address book".into());
+                    if !card.on {
+                        card.options
+                            .extend(["Set as default address book".into(), "Delete address book".into()]);
+                    }
+                    out.push(card);
+                }
+            }
+            if cache.as_ref().unwrap().books.is_empty() {
+                out.push(row("value", "contacts.emptyBooks", "No address books yet", "", ""));
+            }
+        } else {
+            out.push(row("section", "", &heading, book_help, ""));
+            if cache.is_none() {
+                out.extend(crate::server_settings::offline_note("addressbooks").map(|mut note| {
+                    note.kind = "value".into();
+                    note.text = std::mem::take(&mut note.desc);
+                    note.label = "Sign in for address books".into();
+                    note
+                }));
+            } else if !error.is_empty() {
+                out.push(row(
+                    "button",
+                    "server.rule.reload",
+                    "Could not load address books",
+                    error,
+                    "Retry",
+                ));
+            } else if !unavailable {
+                out.push(row("value", "contacts.loadingBooks", "Loading address books…", "", ""));
+            }
+        }
+        out.push(row(
+            "button",
+            CARDDAV,
+            "Contacts in other apps",
+            "CardDAV address and app passwords.",
+            "Server settings",
+        ));
+
+        out.push(row(
+            "section",
+            "",
+            "Contact list",
+            "How contacts are sorted and grouped in the list.",
+            "",
+        ));
+        out.extend(
+            rows.iter()
+                .filter(|r| matches!(r.key.as_str(), "groupContactsByLetter" | "sortContactsByLastName"))
+                .cloned()
+                .map(|mut r| {
+                    r.desc = if r.key == "groupContactsByLetter" {
+                        "Show alphabetical section headers in the contact list."
+                    } else {
+                        "Order the contact list by surname."
+                    }
+                    .into();
+                    r
+                }),
+        );
+        let preview = preview(
+            prefs.bool("groupContactsByLetter", true),
+            prefs.bool("sortContactsByLastName", false),
+        );
+        out.push(row("section", "contacts.orderPreview", "Order preview", &preview, ""));
+        out.push(row(
+            "section",
+            "",
+            "Import & export",
+            "Move contacts in or out as standard vCard (.vcf) files.",
+            "",
+        ));
+        out.extend(rows.into_iter().filter_map(|mut r| {
+            r.desc = match r.key.as_str() {
+                "contacts.import" => "Import a .vcf file. You can skip duplicate emails.",
+                "contacts.export" => "Save every contact as vCard 4.0 with photos.",
+                _ => return None,
+            }
+            .into();
+            Some(r)
+        }));
+
+        out.push(row(
+            "section",
+            "",
+            "Contact categories",
+            "Rename or remove categories used on your contacts.",
+            "",
+        ));
+        if let Some((text, ok, category)) = &self.contacts_view.feedback {
+            let key = if *category {
+                "contacts.categoryResult"
+            } else {
+                "contacts.bookResult"
+            };
+            let at = if *category { out.len() } else { 1 };
+            out.insert(
+                at,
+                row("section", key, if *ok { "Saved" } else { "Check the result" }, text, ""),
+            );
+        }
+        match snapshot {
+            Some(Ok(s)) if s.counts().is_empty() => {
+                out.push(row("value", "contacts.emptyCategories", "No categories in use", "", ""))
+            }
+            Some(Ok(snapshot)) => {
+                let mut categories: Vec<_> = snapshot.counts().iter().collect();
+                categories.sort_by_cached_key(|(name, _)| name.to_lowercase());
+                for (name, count) in categories {
+                    let key = format!("{CATEGORY}{name}");
+                    if !self.contacts_editor_rows(&mut out, &key) {
+                        let mut card = row("contacts-item", &key, name, &categories::contact_count(*count), "Rename");
+                        card.options = vec!["Rename category".into(), "Remove category".into()];
+                        out.push(card);
+                    }
+                }
+            }
+            Some(Err(e)) => out.push(row(
+                "button",
+                "contacts.manage.retry",
+                "Could not load categories",
+                e,
+                "Retry",
+            )),
+            None => out.push(row(
+                "value",
+                "contacts.categoryStatus",
+                if unavailable || cache.is_none() || !error.is_empty() {
+                    "Categories are unavailable for this account."
+                } else {
+                    "Loading categories…"
+                },
+                "",
+                "",
+            )),
+        }
+        out
+    }
+
+    /// Returns true when an editor takes the place of its row.
+    fn contacts_editor_rows(&self, out: &mut Vec<SettingRow>, anchor: &str) -> bool {
+        let Some(editor) = self.contacts_view.editor.as_ref().filter(|e| e.anchor() == anchor) else {
+            return false;
+        };
+        if let Some(field) = editor.field() {
+            let label = if field == CATEGORY_NAME {
+                "Category name"
+            } else {
+                "Address book name"
+            };
+            out.push(row("text", &field, label, "", &self.contacts_view.draft));
+            let (title, help, button) = match editor {
+                Editor::NewBook => ("Create address book", "", "Create"),
+                Editor::RenameBook(_) => ("Rename address book", "", "Save"),
+                Editor::RenameCategory(_) => (
+                    "Rename category",
+                    "Updates the category on every contact that uses it.",
+                    "Save",
+                ),
+                _ => unreachable!(),
+            };
+            let key = if matches!(editor, Editor::NewBook) {
+                "server.book.create"
+            } else {
+                SAVE
+            };
+            out.push(row("button", key, title, help, button));
+        } else {
+            let (title, help, button) = match editor {
+                Editor::DeleteBook { name, .. } => (
+                    format!("Delete “{name}”?"),
+                    "This also deletes all contacts in the address book.".into(),
+                    "Delete",
+                ),
+                Editor::RemoveCategory { name, members } => (
+                    format!("Remove “{name}”?"),
+                    format!("Removes from {}. Keeps all contacts.", categories::contact_count(members.len())),
+                    "Remove",
+                ),
+                _ => unreachable!(),
+            };
+            out.push(row("button", CONFIRM, &title, &help, button));
+        }
+        anchor != NEW_BOOK
+    }
+
+    pub(super) fn contacts_controls(&self, row: &SettingRow) -> Option<RowControls> {
+        let controls = RowControls::new();
+        if row.kind == "contacts-item" {
+            let mut controls = controls.button("Rename");
+            if row.key.starts_with(CATEGORY) {
+                controls = controls.more_items_full([Item::new((), "Remove category").danger()]);
+            } else if row.on {
+                controls = controls.pill("Default");
+            } else {
+                controls = controls.more_items_full([
+                    Item::new((), "Set as default").icon(icons::STAR).into(),
+                    Item::new((), "Delete address book").danger(),
+                ]);
+            }
+            return Some(controls);
+        }
+        if matches!(row.key.as_str(), CONFIRM | SAVE | "server.book.create") {
+            return Some(
+                controls
+                    .pill(if row.key == CONFIRM { "Keep" } else { "Cancel" })
+                    .pill_pressable(true)
+                    .button(row.text.clone()),
+            );
+        }
+        if row.key == CARDDAV {
+            return Some(controls.pill("Advanced").button(row.text.clone()));
+        }
+        None
+    }
+
+    fn contacts_can_save(&self) -> bool {
+        self.contacts_view
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.can_save(&self.contacts_view.draft))
+    }
+
+    pub(super) fn edit_contacts_text(&mut self, row: &SettingRow, text: &str) -> bool {
+        if !self
+            .contacts_view
+            .editor
+            .as_ref()
+            .and_then(Editor::field)
+            .is_some_and(|f| f == row.key)
+        {
+            return false;
+        }
+        self.contacts_view.draft = text.into();
+        if let Some(r) = self.rows.iter_mut().find(|r| r.key == row.key) {
+            r.text = text.into();
+        }
+        true
+    }
+
+    pub(super) fn contact_editor_enter(&self) -> Option<Act> {
+        let field = self.contacts_view.editor.as_ref()?.field()?;
+        let i = self.row_by_key(settings::page::CONTACTS, &field)?;
+        (self.form.focused_text_id() == Some(self.control_id(i))).then(|| {
+            if !self.contacts_can_save() {
+                return Act::Redraw;
+            }
+            Act::Button(if field == NEW_NAME { "server.book.create" } else { SAVE }.into())
+        })
+    }
+
+    pub(super) fn close_contacts_editor(&mut self) -> bool {
+        if self.contacts_view.saving.is_some() {
+            return false;
+        }
+        if let Some(editor) = self.contacts_view.editor.take() {
+            self.contacts_view.draft.clear();
+            self.focus_contact_control(editor.anchor());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn leave_contacts_editor(&mut self) {
+        self.contacts_view.editor = None;
+        self.contacts_view.draft.clear();
+        self.contacts_view.reveal = None;
+    }
+
+    fn focus_contact_control(&mut self, key: String) {
+        self.load();
+        self.contacts_view.reveal = Some(key);
+    }
+
+    pub(super) fn reveal_contact_control(&mut self, p: &mut Painter, body: Rect) {
+        if let Some(key) = self.contacts_view.reveal.take() {
+            if let Some(i) = self.row_by_key(settings::page::CONTACTS, &key) {
+                self.form.layout(p, body);
+                self.form.focus_row(self.control_id(i));
+            }
+        }
+    }
+
+    fn start_contact_editor(&mut self, editor: Editor, name: String) {
+        if !self.query.is_empty() {
+            self.find.field_mut().set_text("");
+            self.search("");
+            self.find_focus = false;
+        }
+        let focus = editor.field().unwrap_or_else(|| CONFIRM.into());
+        self.contacts_view.editor = Some(editor);
+        self.contacts_view.draft = name;
+        self.contacts_view.feedback = None;
+        self.focus_contact_control(focus);
+    }
+
+    pub(crate) fn contacts_action(&mut self, key: &str) -> Result<Option<Write>, String> {
+        if self.tab_id() != settings::page::CONTACTS || self.contacts_view.saving.is_some() {
+            return Ok(None);
+        }
+        if key == CANCEL {
+            self.close_contacts_editor();
+            return Ok(None);
+        }
+        if matches!(key, SAVE | CONFIRM | "server.book.create") {
+            return self.contacts_submit(key);
+        }
+        let cache = self.srv.clone().ok_or("Sign in to manage your contacts.")?;
+        let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let key = key
+            .strip_prefix("bookset:")
+            .map(|id| format!("server.book.rename:{id}"))
+            .unwrap_or_else(|| key.into());
+        let (editor, draft) = if key == NEW_BOOK && (self.server_ready || k.demo) {
+            (Editor::NewBook, String::new())
+        } else if let Some((action, id)) = key.strip_prefix("server.book.").and_then(|k| k.split_once(':')) {
+            let book = k
+                .books
+                .iter()
+                .find(|b| b["id"] == id)
+                .filter(|_| self.server_ready || k.demo)
+                .ok_or("The address book is unavailable. Reload the list and try again.")?;
+            let name = book["name"].as_str().unwrap_or("Address book").to_owned();
+            match action {
+                "rename" => (Editor::RenameBook(id.into()), name),
+                "default" if book["isDefault"] != true => return Ok(Some(Write::Book(BookChange::Default(id.into())))),
+                "delete" if book["isDefault"] != true => (Editor::DeleteBook { id: id.into(), name }, String::new()),
+                _ => return Err("Choose a non-default address book.".into()),
+            }
+        } else if let Some(name) = key
+            .strip_prefix(CATEGORY)
+            .or_else(|| key.strip_prefix(RENAME_CATEGORY))
+            .or_else(|| key.strip_prefix(REMOVE_CATEGORY))
+        {
+            let members = k
+                .contact_categories
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .filter(|_| !self.server_loading)
+                .map(|s| s.members(name))
+                .filter(|ids| !ids.is_empty())
+                .ok_or("This category is no longer available.")?;
+            if key.starts_with(REMOVE_CATEGORY) {
+                (
+                    Editor::RemoveCategory {
+                        name: name.into(),
+                        members,
+                    },
+                    String::new(),
+                )
+            } else {
+                (Editor::RenameCategory(name.into()), name.into())
+            }
+        } else {
+            return Ok(None);
+        };
+        drop(k);
+        self.start_contact_editor(editor, draft);
+        Ok(None)
+    }
+
+    fn contacts_submit(&mut self, key: &str) -> Result<Option<Write>, String> {
+        let Some(editor) = &self.contacts_view.editor else {
+            return Ok(None);
+        };
+        let name = self.contacts_view.draft.trim().to_owned();
+        let write = match (editor, key) {
+            (Editor::NewBook, "server.book.create") if editor.can_save(&name) => Write::Book(BookChange::Create(name)),
+            (Editor::RenameBook(id), SAVE) if editor.can_save(&name) => Write::Book(BookChange::Rename { id: id.clone(), name }),
+            (Editor::RenameCategory(old), SAVE) if editor.can_save(&name) => Write::Category(Change::Rename {
+                old: old.clone(),
+                new: name,
+            }),
+            (Editor::DeleteBook { id, name }, CONFIRM) => Write::Book(BookChange::Delete {
+                id: id.clone(),
+                name: name.clone(),
+            }),
+            (Editor::RemoveCategory { name, members }, CONFIRM) => Write::Category(Change::Remove {
+                name: name.clone(),
+                members: members.clone(),
+            }),
+            _ => return Err("Enter a different name before saving.".into()),
+        };
+        Ok(Some(write))
+    }
+
+    pub(crate) fn contacts_write_started(&mut self) -> std::sync::Arc<()> {
+        let save = std::sync::Arc::new(());
+        self.contacts_view.saving = Some(save.clone());
+        self.contacts_view.feedback = None;
+        self.load();
+        save
+    }
+
+    pub(crate) fn contacts_write_finished(&mut self, save: &std::sync::Arc<()>, text: &str, ok: bool, category: bool) {
+        if !self
+            .contacts_view
+            .saving
+            .as_ref()
+            .is_some_and(|s| std::sync::Arc::ptr_eq(s, save))
+        {
+            return;
+        }
+        self.contacts_view.saving = None;
+        self.contacts_view.feedback = Some((text.into(), ok, category));
+        if ok || category || self.contacts_view.editor.as_ref().is_some_and(|e| e.field().is_none()) {
+            self.contacts_view.reveal = self.contacts_view.editor.as_ref().map(Editor::anchor);
+            self.contacts_view.editor = None;
+            self.contacts_view.draft.clear();
+        }
+        self.load();
+    }
+
+    pub(super) fn draw_contacts_accents(&self, p: &mut Painter, pal: &Palette, body: Rect) {
+        let clip = p.clip(body);
+        for (i, _) in self.rows.iter().enumerate().filter(|(_, r)| r.key == CONFIRM) {
+            let Some(rect) = self.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else {
+                continue;
+            };
+            p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
+        }
+        p.restore(clip);
+    }
+}
+
+pub(super) fn decorate_action(form: &mut Form, id: u32, key: &str, saving: bool) {
+    let icon = match key {
+        NEW_BOOK => icons::PLUS,
+        "contacts.import" => icons::UPLOAD,
+        "contacts.export" => icons::DOWNLOAD,
+        key if key.starts_with("bookset:") || key.starts_with(CATEGORY) => icons::EDIT,
+        _ => "",
+    };
+    form.button_icon(id, icon);
+    if handles(key) {
+        form.set_disabled(id, saving.then(|| "Saving changes…".into()));
+    }
+}
+
+pub(super) fn action(row: &SettingRow, press: Option<(Slot, Option<usize>)>) -> Act {
+    let Some(press) = press else { return Act::None };
+    match press {
+        (Slot::Pill, _) if matches!(row.key.as_str(), CONFIRM | SAVE | "server.book.create") => Act::Button(CANCEL.into()),
+        (Slot::More, Some(0)) if row.key.starts_with(CATEGORY) => {
+            Act::Button(format!("{REMOVE_CATEGORY}{}", &row.key[CATEGORY.len()..]))
+        }
+        (Slot::More, Some(i @ (0 | 1))) if row.key.starts_with("bookset:") && !row.on => {
+            let action = if i == 0 { "default" } else { "delete" };
+            Act::Button(format!("server.book.{action}:{}", &row.key["bookset:".len()..]))
+        }
+        (Slot::Button, _) => Act::Button(row.key.clone()),
+        _ => Act::None,
+    }
+}
+
+pub(super) fn custom_action(row: &SettingRow) -> bool {
+    row.kind == "contacts-item" || matches!(row.key.as_str(), CONFIRM | SAVE | "server.book.create")
+}
+
+fn preview(group: bool, surname: bool) -> String {
+    let mut names: Vec<_> = ["Alice Alder", "Nora Birch", "Devon Brook", "Samira Patel"]
+        .into_iter()
+        .map(|name| crate::contacts::sort_name(&json!({"name": {"full": name}}), surname))
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    let mut previous = String::new();
+    for name in &mut names {
+        let letter = crate::contacts::sort_letter(name);
+        if group && previous != letter {
+            *name = format!("[{letter}] {name}");
+            previous = letter;
+        }
+    }
+    names.join("  ·  ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contacts::categories::Snapshot;
+
+    fn page() -> Page {
+        let mut page = Page::new(false, settings::Account::default());
+        let cache = crate::server_settings::Shared::default();
+        {
+            let mut k = cache.lock().unwrap();
+            k.books = vec![
+                json!({"id": "main", "name": "Personal", "isDefault": true}),
+                json!({"id": "work", "name": "Work"}),
+            ];
+            k.contact_categories = Some(Ok(Snapshot::from_cards(vec![
+                json!({"id": "one", "keywords": {"Family": true, "$favorite": true}, "addressBookIds": {"main": true, "work": true}}),
+                json!({"id": "two", "keywords": {"Family": true}, "addressBookIds": {"main": true}}),
+            ])));
+        }
+        page.srv = Some(cache);
+        assert!(page.open_id(settings::page::CONTACTS));
+        page.server_ready = true;
+        page.load();
+        page
+    }
+
+    fn index(page: &Page, key: &str) -> usize {
+        page.rows
+            .iter()
+            .position(|r| r.key == key)
+            .unwrap_or_else(|| panic!("Missing {key}"))
+    }
+
+    #[test]
+    fn contacts_rows_keep_controls_counts_empty_and_offline_states() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = settings::CacheScope::new();
+        let mut page = page();
+        let order = [
+            NEW_BOOK,
+            "bookset:main",
+            "bookset:work",
+            CARDDAV,
+            "groupContactsByLetter",
+            "sortContactsByLastName",
+            "contacts.orderPreview",
+            "contacts.import",
+            "contacts.export",
+            "contacts.manage.category:Family",
+        ];
+        assert!(order.windows(2).all(|w| index(&page, w[0]) < index(&page, w[1])));
+        assert!(page.rows[index(&page, "bookset:main")].on);
+        assert_eq!(page.rows[index(&page, "bookset:main")].desc, "2 contacts");
+        assert_eq!(page.rows[index(&page, "bookset:work")].desc, "1 contact");
+        assert_eq!(page.rows[index(&page, "contacts.manage.category:Family")].desc, "2 contacts");
+        assert!(!page.rows.iter().any(|r| r.label == FAVOURITE));
+        assert!(!page.rows.iter().any(|row| row.key == NEW_NAME));
+        assert!(
+            page.rows[index(&page, "contacts.orderPreview")]
+                .desc
+                .contains("[D] Devon Brook")
+        );
+        settings::Settings::put("sortContactsByLastName", Some(json!(true)));
+        settings::Settings::put("groupContactsByLetter", Some(json!(false)));
+        page.load();
+        let preview = &page.rows[index(&page, "contacts.orderPreview")].desc;
+        assert!(preview.starts_with("Alder, Alice"));
+        assert!(!preview.contains('['));
+        page.srv = None;
+        page.load();
+        assert!(page.rows.iter().any(|r| r.label == "Sign in for address books"));
+        assert!(!page.rows.iter().any(|r| r.key == NEW_BOOK));
+        assert!(page.rows.iter().any(|r| r.key == "contacts.import"));
+    }
+
+    #[test]
+    fn address_book_editors_stay_inline_and_delete_requires_confirmation() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = settings::CacheScope::new();
+        let mut page = page();
+        assert!(page.contacts_action("server.book.delete:main").is_err());
+        assert!(page.contacts_action("server.book.default:main").is_err());
+        assert!(page.contacts_action("server.book.delete:missing").is_err());
+        assert!(page.contacts_action(CONFIRM).unwrap().is_none());
+        page.contacts_action(NEW_BOOK).unwrap();
+        assert_eq!(index(&page, NEW_NAME), index(&page, NEW_BOOK) + 1);
+        assert!(page.contacts_action("server.book.create").is_err());
+        let field = page.rows[index(&page, NEW_NAME)].clone();
+        assert!(page.edit_contacts_text(&field, "  Friends  "));
+        assert!(
+            matches!(page.contacts_action("server.book.create"), Ok(Some(Write::Book(BookChange::Create(name)))) if name == "Friends")
+        );
+        page.contacts_action(CANCEL).unwrap();
+        let work = index(&page, "bookset:work");
+        page.contacts_action("server.book.rename:work").unwrap();
+        assert_eq!(index(&page, "server.book.rename:work"), work);
+        assert_eq!(page.rows[work].text, "Work");
+        page.contacts_action("server.book.delete:work").unwrap();
+        let confirm = &page.rows[index(&page, CONFIRM)];
+        assert_eq!(confirm.label, "Delete “Work”?");
+        assert!(confirm.desc.contains("deletes all contacts"));
+        assert!(matches!(action(confirm, Some((Slot::Pill, None))), Act::Button(k) if k == CANCEL));
+        assert!(
+            matches!(page.contacts_action(CONFIRM), Ok(Some(Write::Book(BookChange::Delete { id, name }))) if id == "work" && name == "Work")
+        );
+        assert!(
+            matches!(page.contacts_action("server.book.default:work"), Ok(Some(Write::Book(BookChange::Default(id)))) if id == "work")
+        );
+    }
+
+    #[test]
+    fn contacts_advanced_search_and_category_confirmation_use_the_same_rows() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = settings::CacheScope::new();
+        settings::Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(false)));
+        let mut page = page();
+        assert!(!page.rows.iter().any(|r| r.key == CARDDAV));
+        page.search("CardDAV");
+        assert_eq!(page.tab_id(), settings::page::CONTACTS);
+        assert!(page.rows.iter().any(|r| r.key == CARDDAV));
+        page.search("remove category");
+        assert!(page.rows.iter().any(|r| r.key == "contacts.manage.category:Family"));
+        page.search("Family");
+        let card = &page.rows[index(&page, "contacts.manage.category:Family")];
+        let Act::Button(remove) = action(card, Some((Slot::More, Some(0)))) else {
+            panic!("missing menu action")
+        };
+        assert!(page.contacts_action(&remove).unwrap().is_none());
+        let confirm = &page.rows[index(&page, CONFIRM)];
+        assert_eq!(confirm.label, "Remove “Family”?");
+        assert!(confirm.desc.contains("2 contacts"));
+        assert!(
+            matches!(page.contacts_action(CONFIRM), Ok(Some(Write::Category(Change::Remove { name, members })))
+            if name == "Family" && members == BTreeSet::from(["one".into(), "two".into()]))
+        );
+        assert!(!page.rows.iter().any(|r| r.key == CARDDAV));
+        page.contacts_action(CANCEL).unwrap();
+        page.contacts_action("contacts.manage.category:Family").unwrap();
+        let field = page.rows[index(&page, CATEGORY_NAME)].clone();
+        page.edit_contacts_text(&field, FAVOURITE);
+        assert!(page.contacts_action(SAVE).is_err());
+        let id = page.control_id(index(&page, CATEGORY_NAME));
+        assert!(page.form.focus_row(id));
+        assert_eq!(
+            page.outcome(super::super::Outcome::Changed { id, value: super::super::FormValue::Text("Relatives".into()) }),
+            Act::Redraw
+        );
+        assert_eq!(page.key(&super::super::KeyName::Enter, super::super::Mods::default(), None), Act::Button(SAVE.into()));
+        assert!(
+            matches!(page.contacts_action(SAVE), Ok(Some(Write::Category(Change::Rename { old, new })))
+            if old == "Family" && new == "Relatives")
+        );
+    }
+}
