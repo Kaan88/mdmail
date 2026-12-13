@@ -198,12 +198,15 @@ impl Shell {
                 return Some(None);
             }
             Event::Release { x, y, button } => {
+                let hit = self.painted_overlay_target(x, y, transfer);
                 let Some(i) = self.ov.overlay_presses.iter().position(|(held, _)| *held == button) else {
-                    return self.drop_refusal_at(x, y).then_some(None);
+                    // The release is over a different element than the press. Neither can
+                    // activate: the new overlay never received the press.
+                    return hit.map(|_| None);
                 };
                 let (_, pressed) = self.ov.overlay_presses.swap_remove(i);
                 let action = (button == Button::Left && !matches!(pressed, Target::OverlayBody | Target::ToastBody(_))
-                    && self.painted_overlay_target(x, y, transfer) == Some(pressed)).then_some(pressed);
+                    && hit == Some(pressed)).then_some(pressed);
                 return Some(action);
             }
             Event::PressLost { button } => {

@@ -87,15 +87,29 @@ impl Page {
     pub(super) fn layout_ai_split(&mut self, width: f32, scale: f32) {
         let wide = self.tab_id() == crate::settings::page::AI && self.query.is_empty() && fits(self.single, width, scale);
         if self.ai_split.wide == wide { return; }
-        // Keep text in the AI draft before changing the set of rendered controls.
-        self.flush_deferred();
+        let old_focus = self.ai_split.focus;
+        let focused_row = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i));
+        self.ai_split.focus = if wide {
+            match focused_row {
+                Some(row) if Self::in_ai_details_form(row) => Focus::Form,
+                Some(row) if self.kb && row.key == ai::TAB => Focus::Tabs,
+                Some(row) if self.kb && row.key == ai::ADD => Focus::Add,
+                Some(row) if self.kb && row.key.starts_with(ai::SELECT) => Focus::List,
+                _ => Focus::Start,
+            }
+        } else { Focus::Start };
         self.ai_split.wide = wide;
-        self.ai_split.focus = if wide && self.form.focus_id().is_some_and(|id| {
-            self.form_row_index(id).is_some_and(|i| Self::in_ai_details_form(&self.rows[i]))
-        }) { Focus::Form } else { Focus::Start };
         self.ai_split.reveal = true;
-        let rows = std::mem::take(&mut self.rows);
-        self.set_form_rows(rows);
+        self.reflow_form();
+        if !wide {
+            let row = self.rows.iter().position(|row| match old_focus {
+                Focus::Tabs => row.key == ai::TAB,
+                Focus::Add => row.key == ai::ADD,
+                Focus::List => row.key.strip_prefix(ai::SELECT).is_some_and(|id| self.ai_view.selected.as_deref() == Some(id)),
+                _ => false,
+            });
+            if let Some(i) = row { self.form.focus_row(self.control_id(i)); }
+        }
     }
 
     pub(super) fn in_ai_details_form(row: &crate::ui_types::SettingRow) -> bool {
@@ -124,7 +138,7 @@ impl Page {
             Hit::Tab(index) => {
                 self.ai_split.focus = Focus::Tabs;
                 if let Some(i) = self.rows.iter().position(|r| r.key == ai::TAB) {
-                    self.apply(i as u32, mdshared_ui::settings::Value::Choice(index));
+                    self.apply(self.control_id(i), mdshared_ui::settings::Value::Choice(index));
                 }
             }
             Hit::Connection(index) => {
@@ -143,7 +157,7 @@ impl Page {
         self.form.key(&KeyName::Tab, Mods::default(), None);
         if let Some(connection) = self.ai_form.as_ref().and_then(|form| self.ai_view.selected(form)) {
             if let Some(id) = self.row_by_key(crate::settings::page::AI, &ai::conn_key(&connection.id, "name")) {
-                if self.form.focus_row(id as u32) { return; }
+                if self.form.focus_row(self.control_id(id)) { return; }
             }
         }
         let first = self.form.rows().iter().filter_map(mdshared_ui::settings::Row::id).collect::<Vec<_>>();
@@ -359,7 +373,7 @@ mod tests {
         assert!(page.row_rect_of(key_id).unwrap().contains(test_slot.cx(), test_slot.cy()));
         let list_id = page.row_by_key("ai", &format!("{}{first}", ai::SELECT)).unwrap();
         assert!(page.control_rect_of(list_id, None).is_none());
-        page.form.focus_row(name_id as u32);
+        page.form.focus_row(page.control_id(name_id));
         let second_hit = hit(&page, Hit::Connection(1));
         page.press(second_hit.cx(), second_hit.cy(), Mods::default(), 1);
         page.release(list.cx(), list.cy());
@@ -411,7 +425,7 @@ mod tests {
         page.form.key(&KeyName::Tab, Mods::default(), None);
         press(&mut page, KeyName::Enter);
         assert!(page.ai_form_has_focus());
-        assert_eq!(page.form.focus_id(), page.row_by_key("ai", &ai::conn_key(&first, "name")).map(|i| i as u32));
+        assert_eq!(page.form.focus_id(), page.row_by_key("ai", &ai::conn_key(&first, "name")).map(|i| page.control_id(i)));
         page.key(&KeyName::Char('x'), Mods::default(), Some("x"));
         page.key(&KeyName::Tab, Mods { shift: true, ..Mods::default() }, None);
         assert!(page.ai_split.focus == Focus::Add);
@@ -424,18 +438,18 @@ mod tests {
 
         draw(&mut page, 700, true);
         let i = page.row_by_key("ai", &format!("{}{first}", ai::SELECT)).unwrap();
-        page.form.focus_row(i as u32);
+        page.form.focus_row(page.control_id(i));
         press(&mut page, KeyName::Up);
-        assert_eq!(page.form.focus_id(), page.row_by_key("ai", ai::TAB).map(|i| i as u32));
-        page.form.focus_row(i as u32);
+        assert_eq!(page.form.focus_id(), page.row_by_key("ai", ai::TAB).map(|i| page.control_id(i)));
+        page.form.focus_row(page.control_id(i));
         press(&mut page, KeyName::Down);
         assert_eq!(page.ai_selected_index(), Some(1));
         press(&mut page, KeyName::Down);
-        assert_eq!(page.form.focus_id(), page.row_by_key("ai", ai::ADD).map(|i| i as u32));
+        assert_eq!(page.form.focus_id(), page.row_by_key("ai", ai::ADD).map(|i| page.control_id(i)));
         press(&mut page, KeyName::Up);
         let Act::Button(key) = press(&mut page, KeyName::Enter) else { panic!("Enter opens the selected row") };
         assert!(page.ai_connection_button(&key));
-        assert_eq!(page.form.focus_id(), page.row_by_key("ai", &ai::conn_key(&second, "name")).map(|i| i as u32));
+        assert_eq!(page.form.focus_id(), page.row_by_key("ai", &ai::conn_key(&second, "name")).map(|i| page.control_id(i)));
     }
 
     #[test]
@@ -498,7 +512,7 @@ mod tests {
         draw_at(&mut page, 1000, 390, false, &Metrics::DEFAULT);
         page.focus_first_ai_detail();
         let key = format!("{}{second}", ai::MAKE_DEFAULT);
-        let id = page.row_by_key("ai", &key).unwrap() as u32;
+        let id = page.control_id(page.row_by_key("ai", &key).unwrap());
         assert!(page.form.focus_row(id));
         assert!(page.form.scroll() > 0.0);
         assert_eq!(page.key(&KeyName::Enter, Mods::default(), None), Act::Button(key.clone()));

@@ -484,6 +484,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn r5_2_toast_arriving_after_press_cancels_the_settings_switch() {
+        let _scope = crate::settings::CacheScope::new();
+        let mut shell = Shell::new(true);
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(104., 40., 416., 440.);
+        let tab = crate::settings::page::NOTIFICATIONS;
+        let key = "emailNotificationSound";
+        let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
+        assert!(page.open_id(tab));
+        let pal = shell.col.pal;
+        for on in [true, false] {
+            let i = page.row_by_key(tab, key).expect("Sound for new mail switch");
+            let id = page.form.rows().iter().find_map(|row| match row {
+                mdshared_ui::settings::Row::Toggle { id, label, .. } if label == "Sound for new mail" => Some(*id),
+                _ => None,
+            }).expect("form switch");
+            let value = mdshared_ui::settings::Value::Bool(on);
+            assert!(page.form.set_value(id, value.clone()));
+            page.draw_page(&mut p, &pal, area, &shell.m, false, &mut Animator::new());
+            let switch = page.control_rect_of(i, None).expect("visible switch");
+            let (x, y) = (switch.cx(), switch.cy());
+            let press = Event::Press { x, y, button: Button::Left, clicks: 1 };
+            let release = Event::Release { x, y, button: Button::Left };
+            assert!(shell.overlay_pointer(&press, None).is_none());
+            page.press(x, y, Mods::default(), 1);
+            let text = "530 messages moved to Quarterly receipts and archived on this computer.";
+            let rt = mdshared_ui::overlay::Bubble::toast_with(&mut p, Rect::new(area.x, y - 100., area.w, 145.), None, text, None, None, true);
+            assert!(rt.hit(x, y).is_some(), "the new toast must cover the switch at {x},{y}");
+            let toast = shell.toasts.stack.show(Toast::new(text).closable(true), None);
+            shell.toasts.hits.push((toast, rt));
+            match shell.overlay_pointer(&release, None) {
+                None => { page.release(x, y); }
+                Some(None) => { page.cancel_pointer(); }
+                Some(Some(target)) => panic!("the new toast stole the press: {target:?}"),
+            }
+            assert_eq!(page.form.value(id), Some(value), "release toggled the covered switch");
+            shell.toasts.hits.clear();
+        }
+    }
+
+    #[test]
     fn r3_2_status_toast_body_keeps_unread_mail_untouched() {
         let mut shell = Shell::new(true);
         let mut bmp = mdshared_text::Bitmap::new(620, 620);

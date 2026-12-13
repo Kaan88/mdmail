@@ -5373,7 +5373,7 @@ impl App for Shell {
         }
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
-        let event = menu_key_as_shift_f10(event);
+        let mut event = menu_key_as_shift_f10(event);
         if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
         // Route painted overlays before any page or popup can react to the pointer.
@@ -5388,10 +5388,17 @@ impl App for Shell {
                 self.rx.pressed_row = None;
             }
             self.drop_hover(cx);
-            if let Some(target) = action { self.activate(cx, target); }
             cx.request_redraw_all();
-            self.after(cx);
-            return;
+            match (action, &event) {
+                // Send cancellation through the usual pointer routing so the original control
+                // lets go, without offering a click to the overlay or anything beneath it.
+                (None, Event::Release { button, .. }) => event = Event::PressLost { button: *button },
+                (action, _) => {
+                    if let Some(target) = action { self.activate(cx, target); }
+                    self.after(cx);
+                    return;
+                }
+            }
         }
         if self.cal_on() {
             if let Event::Press { x, y, .. } = event {

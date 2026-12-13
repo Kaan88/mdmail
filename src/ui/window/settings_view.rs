@@ -2130,7 +2130,7 @@ impl Shell {
             },
             "tab" => if page.open_id(arg) { format!("tab {}", page.tab_id()) } else { format!("error no page {arg}") },
             "rows" => diagnostic_rows(page),
-            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key(crate::settings::page::AI, arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
+            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key(crate::settings::page::AI, arg).is_some_and(|i| page.form.is_secret_shown(page.control_id(i))).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
@@ -2458,7 +2458,7 @@ mod tests {
             }));
             page.ai_saved = page.ai_form.clone();
             assert!(page.open_id(settings::page::AI));
-            let id = page.row_by_key("ai", "ai.c.openai.name").expect("the connection's name") as u32;
+            let id = page.control_id(page.row_by_key("ai", "ai.c.openai.name").expect("the connection's name"));
             let mut bmp = mdshared_text::Bitmap::new(1280, 800);
             let mut gfx = mdshared_ui::gfx::Gfx::new();
             page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
