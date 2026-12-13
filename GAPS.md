@@ -43,6 +43,9 @@ partial, 55 deferred and 59 wont-do.
      forwarding address with the stored one, by design
      (`a_typed_forward_address_gives_way_to_the_stored_one`) [#51].
    - Page aliases such as "admin" and "retention" still open their whole page, not a row [#52].
+   - A Settings text field can still be holding a primary press when Shift+F10 opens its edit
+     context menu. Releasing over an enabled item can run it without a new menu press. Keep the
+     outstanding press with the field and preserve fresh clicks and keyboard selection [#70, R6-3].
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].

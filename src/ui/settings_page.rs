@@ -230,6 +230,8 @@ pub struct Lines {
     pub save: Rect,
     pub cancel: Rect,
     pub hover: Option<bool>,
+    header: LinesHeader,
+    text_viewport: Option<(f32, f32, f32)>,
     /// The text the row held when the editor opened: anything else is unsaved.
     pub original: String,
     /// Typed into (a multi-line setting, not a read-only view).
@@ -248,6 +250,66 @@ impl Lines {
     /// A secret shown or typed in Settings (an app password, a two-step secret, a private key):
     /// never kept as a draft after Settings is left.
     pub fn secret(&self) -> bool { self.key.starts_with("server.sec.") && self.key != "server.sec.pk.key" }
+
+    fn text_area(&mut self, p: &mut Painter, rect: Rect, text: f32, focused: bool) -> Area {
+        let area = Area::new(rect, Face::Ui, text, p.scale);
+        let viewport = (rect.w, rect.h, p.scale);
+        if self.text_viewport.replace(viewport) != Some(viewport) && focused {
+            if let Some(line) = self.area.caret_line_box(p.gfx, area) {
+                let dy = reveal_delta(line, rect);
+                if dy != 0.0 { self.area.wheel(p.gfx, area, (rect.cx(), rect.cy()), (0.0, -dy)); }
+            }
+        }
+        area
+    }
+}
+
+#[derive(Default)]
+struct LinesHeader {
+    rect: Rect,
+    overflow: f32,
+    // Start with the editor's label and help in view. Scroll up to read the page heading.
+    from_end: f32,
+}
+
+impl LinesHeader {
+    fn offset(&self) -> f32 { self.overflow - self.from_end }
+
+    fn layout(&mut self, page: Rect, content_end: f32, visible_end: f32) {
+        self.rect = Rect::new(page.x, page.y, page.w, visible_end - page.y);
+        self.overflow = (content_end - visible_end).max(0.0);
+        self.from_end = self.from_end.min(self.overflow);
+    }
+
+    fn draw_bar(&self, p: &mut Painter, pal: &Palette) {
+        if let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(self.rect,
+            self.rect.h + self.overflow, self.rect.h, self.offset()) {
+            mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, false);
+        }
+    }
+
+    fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if !self.rect.contains(x, y) { return false; }
+        let next = (self.from_end - dy).clamp(0.0, self.overflow);
+        std::mem::replace(&mut self.from_end, next) != next
+    }
+}
+
+struct LinesLayout {
+    heading_y: f32,
+    frame: Rect,
+    save: Option<&'static str>,
+    cancel: &'static str,
+    hint: String,
+    hint_rect: Rect,
+    hint_stacked: bool,
+}
+
+/// Move only as far as necessary to fit a line or control in the scroll viewport.
+fn reveal_delta(rect: Rect, viewport: Rect) -> f32 {
+    if rect.y < viewport.y { (rect.y - viewport.y).floor() }
+    else if rect.bottom() > viewport.bottom() { (rect.bottom() - viewport.bottom()).ceil() }
+    else { 0.0 }
 }
 
 /// Line ends as the editor keeps them: a CRLF script or message is not "changed" on opening.
@@ -611,6 +673,9 @@ pub struct Page {
     calendar: calendar::View,
     advanced_rect: Rect,
     form_width: f32,
+    fit_text_fields: bool,
+    form_viewport: Option<(Rect, f32)>,
+    form_heading: LinesHeader,
     account_heading: AccountHeading,
     match_flash: Option<usize>,
     scope_notes: std::collections::HashMap<String, catalog::Scope>,
@@ -717,7 +782,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), ai_tabs_dropdown: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: Default::default(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), ai_tabs_dropdown: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -1332,11 +1397,8 @@ impl Page {
     }
 
     fn reflow_form(&mut self) {
-        let focused_text = self.form.focused_text_id();
+        self.form_viewport = None;
         self.update_form_rows(self.rows.clone(), true);
-        if focused_text.is_some() && focused_text == self.form.focused_text_id() {
-            self.ai_reveal_focus = focused_text;
-        }
     }
 
     fn update_form_rows(&mut self, mut rows: Vec<SettingRow>, reflow: bool) {
@@ -1459,6 +1521,7 @@ impl Page {
                 Form::new("", controls)
             };
             self.form_width = self.column_limit();
+            self.fit_text_fields = false;
             self.form = form.inline(self.form_width).style(form_style(None));
             self.form.set_high_contrast(self.hc);
             self.form.set_undo(true);
@@ -1708,7 +1771,7 @@ impl Page {
         let area = crate::ui::caret::style(TextArea::with_text(&transcript)).read_only(true).tab_key(TabKey::MoveFocus)
             .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.archive-chat");
         self.lines = Some(Lines { key: format!("chat.view.{id}"), tab: settings::page::AI.into(), label: "Chat transcript".into(), desc: String::new(),
-            area, saving: None, script_before: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None,
+            area, saving: None, script_before: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None,
             original: String::new(), editable: false, login: self.login.clone(), ready: false });
         Ok(())
     }
@@ -1864,6 +1927,7 @@ impl Page {
             self.vacation_view = Default::default(); self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused();
         }
         self.tab = i;
+        self.form_heading = LinesHeader::default();
         self.reshow();
         self.reveal_match = !self.query.is_empty();
         self.match_flash = None;
@@ -2271,7 +2335,7 @@ impl Page {
                         } else {
                             area.set_caret(r.text.len());
                         }
-                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None,
+                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None,
                             original: r.text.clone(), editable: r.kind != "details", login: self.login.clone(), ready: false });
                         Act::Redraw
                     }
@@ -2872,6 +2936,12 @@ impl Page {
             self.nav_scroll = to;
             return moved;
         }
+        if !self.vacation_uses_inline_editor() {
+            if let Some(lines) = &mut self.lines { return lines.header.wheel(x, y, dy); }
+        }
+        if self.form_heading.rect.contains(x, y) && self.form_heading.overflow > 0.0 {
+            return self.form_heading.wheel(x, y, dy);
+        }
         if let Some(moved) = self.ai_split.wheel(x, y, dy) { return moved; }
         if self.ai_split.wide && !self.form.body_rect().contains(x, y) { return false; }
         self.form.wheel(x, y, dy)
@@ -2934,63 +3004,77 @@ impl Page {
 
     // ---------------- drawing ----------------
 
-    /// The multi-line editor in place of the rows: the row's name and help, the text, Save and
-    /// Cancel (Ctrl+Enter, Escape).
-    #[allow(clippy::too_many_arguments)]
-    fn draw_lines(&mut self, p: &mut Painter, pal: &Palette, page: Rect, pad: f32, top: f32, text: f32, caret_on: bool) {
-        let Some(l) = self.lines.as_mut() else { return };
+    /// Size the controls before laying out the heading. When space is tight, shrink the
+    /// scrollable text box first and scroll the heading area independently if needed.
+    fn layout_lines(&mut self, p: &mut Painter, page: Rect, pad: f32, top: f32, text: f32) -> Option<LinesLayout> {
+        let l = self.lines.as_mut()?;
         let x = page.x + pad;
-        let w = (page.right() - pad - x).clamp(120.0, INLINE_COLUMN_W - 24.0);
-        let mut y = top;
-        p.text(Face::Semibold, text, x, y + 8.0, &l.label, pal.text, w);
-        y += 22.0;
-        if !l.desc.is_empty() {
-            p.text(Face::Ui, text - 2.0, x, y + 6.0, &l.desc, pal.muted, w);
-            y += 22.0;
-        }
-        let foot = button::HEIGHT + 24.0;
-        let frame = Rect::new(x, y + 4.0, w, (page.bottom() - foot - y - 12.0).clamp(80.0, 520.0));
-        p.frame(frame, 6.0, pal.pane, pal.accent);
-        l.rect = Rect::new(frame.x + 10.0, frame.y + 6.0, (frame.w - 14.0).max(1.0), (frame.h - 8.0).max(1.0));
-        let colors = AreaColors::from_palette(pal);
-        let area = Area::new(l.rect, Face::Ui, text, p.scale);
-        if l.key == crate::security::QR_KEY {
-            draw_qr(p, frame, l.area.text());
-        } else {
-            l.area.draw_highlighted(p, area, &colors, super::selection::highlight(pal, self.hc), caret_on, super::caret::on(caret_on, frame));
-            l.area.draw_bars(p, pal, area, false);
-        }
-        let by = frame.bottom() + 12.0;
-        // read-only text (the QR code, the sync status, the two-step setup's secret and link): Done only
-        if !l.editable && !l.key.starts_with("chat.view.") {
-            let width = button::width(p, "Done", button::Kind::Secondary);
-            l.save = Rect::default();
-            l.cancel = Rect::new(x + w - width, by, width, button::HEIGHT);
-            button::draw(p, pal, l.cancel, "Done", button::Kind::Secondary,
-                button::Look { hovered: l.hover == Some(false), pressed: l.hover == Some(false) && self.press.is(&SetHit::LinesCancel), ..Default::default() });
-            return;
-        }
+        let w = (page.w - 2.0 * pad).clamp(1.0, INLINE_COLUMN_W - 24.0);
+        let right = x + w;
         let chat = l.key.starts_with("chat.view.");
-        let save = if chat { "Delete transcript" } else if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
-            else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") || l.key.starts_with("server.ident.f.") { "Done" } else { "Save" };
-        let sw = button::width(p, save, button::Kind::Primary);
-        l.save = Rect::new(x + w - sw, by, sw, button::HEIGHT);
-        let cancel = if chat { "Done" } else { "Cancel" };
-        let cw = button::width(p, cancel, button::Kind::Secondary);
-        l.cancel = Rect::new(l.save.x - 8.0 - cw, by, cw, button::HEIGHT);
-        let hover = l.hover;
-        let held = self.press.armed().copied();
-        let look = |on: bool| button::Look { hovered: hover == Some(on), pressed: hover == Some(on) && held == Some(if on { SetHit::LinesSave } else { SetHit::LinesCancel }), disabled: l.saving.is_some(), ..Default::default() };
-        button::draw(p, pal, l.cancel, cancel, button::Kind::Secondary, look(false));
-        button::draw(p, pal, l.save, save, button::Kind::Primary, look(true));
-        let hint = if chat { String::new() } else if l.key == "ai.instructions" {
+        let save = if chat { Some("Delete transcript") } else if !l.editable { None }
+            else if l.saving.is_some() { Some("Saving…") } else if l.key == "server.sieve.text" { Some("Save and activate") }
+            else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") || l.key.starts_with("server.ident.f.") { Some("Done") }
+            else { Some("Save") };
+        let cancel = if chat || save.is_none() { "Done" } else { "Cancel" };
+        let sw = save.map_or(0.0, |label| button::width(p, label, button::Kind::Primary).min(w));
+        let cw = button::width(p, cancel, button::Kind::Secondary).min(w);
+        let pair_w = if save.is_some() { sw + 8.0 + cw } else { cw };
+        let stack_buttons = pair_w > w;
+        let hint = if chat || save.is_none() { String::new() } else if l.key == "ai.instructions" {
             format!("{} characters · Ctrl+Enter applies", l.area.text().chars().count())
         } else if l.key.starts_with("server.vacation.") || l.key.starts_with("server.ident.f.") {
             "Saved with the section's Save. Ctrl+Enter keeps it, Escape cancels".into()
         } else { "Ctrl+Enter applies, Escape cancels".into() };
-        p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), &hint, pal.muted, (l.cancel.x - x - 14.0).max(0.0));
+        let hint_w = (w - pair_w - 14.0).max(0.0);
+        let hint_stacked = !hint.is_empty() && p.measure(Face::Ui, text - 2.0, &hint) > hint_w;
+        let hint_h = if hint_stacked { p.paragraph_height(Face::Ui, text - 2.0, w, &hint) + 4.0 } else { 0.0 };
+        let button_h = if stack_buttons { 2.0 * button::HEIGHT + 4.0 } else { button::HEIGHT };
+        let heading_h = if l.desc.is_empty() { 26.0 } else { 48.0 };
+        let min_frame = if l.key == crate::security::QR_KEY { 84.0 } else { text * 1.5 + 8.0 };
+        let compact = top + heading_h + min_frame + 32.0 + button_h + hint_h > page.bottom();
+        let (heading_y, gap, bottom_pad) = if compact { (top - 14.0, 6.0, 8.0) } else { (top, 12.0, 20.0) };
+        let footer_h = gap + button_h + hint_h + bottom_pad;
+        let header_end = heading_y + heading_h;
+        let frame_y = header_end.min(page.bottom() - footer_h - min_frame).max(page.y);
+        let frame = Rect::new(x, frame_y, w, (page.bottom() - footer_h - frame_y).clamp(1.0, 520.0));
+        let header = &mut l.header;
+        header.layout(page, header_end, frame_y);
+        let by = frame.bottom() + gap;
+        l.save = if save.is_some() { Rect::new(right - sw, by, sw, button::HEIGHT) } else { Rect::default() };
+        l.cancel = if stack_buttons { Rect::new(right - cw, by + button::HEIGHT + 4.0, cw, button::HEIGHT) }
+            else { Rect::new(right - pair_w, by, cw, button::HEIGHT) };
+        let hint_rect = if hint_stacked { Rect::new(x, by + button_h + 4.0, w, hint_h - 4.0) }
+            else { Rect::new(x, by, hint_w, button::HEIGHT) };
+        Some(LinesLayout { heading_y: heading_y - header.offset(), frame, save, cancel, hint, hint_rect, hint_stacked })
     }
 
+    fn draw_lines(&mut self, p: &mut Painter, pal: &Palette, layout: LinesLayout, text: f32, caret_on: bool) {
+        let Some(l) = self.lines.as_mut() else { return };
+        let frame = layout.frame;
+        p.frame(frame, 6.0, pal.pane, pal.accent);
+        l.rect = Rect::new(frame.x + 10.0, frame.y + 6.0, (frame.w - 14.0).max(1.0), (frame.h - 8.0).max(1.0));
+        if l.key == crate::security::QR_KEY {
+            draw_qr(p, frame, l.area.text());
+        } else {
+            let area = l.text_area(p, l.rect, text, caret_on);
+            l.area.draw_highlighted(p, area, &AreaColors::from_palette(pal), super::selection::highlight(pal, self.hc),
+                caret_on, super::caret::on(caret_on, frame));
+            l.area.draw_bars(p, pal, area, false);
+        }
+        let held = self.press.armed().copied();
+        let look = |save| button::Look { hovered: l.hover == Some(save),
+            pressed: l.hover == Some(save) && held == Some(if save { SetHit::LinesSave } else { SetHit::LinesCancel }),
+            disabled: l.saving.is_some(), ..Default::default() };
+        button::draw(p, pal, l.cancel, layout.cancel, button::Kind::Secondary, look(false));
+        if let Some(save) = layout.save { button::draw(p, pal, l.save, save, button::Kind::Primary, look(true)); }
+        let r = layout.hint_rect;
+        if layout.hint_stacked {
+            p.paragraph(Face::Ui, text - 2.0, r.x, r.y, r.w, &layout.hint, pal.muted);
+        } else {
+            p.text(Face::Ui, text - 2.0, r.x, r.cy(), &layout.hint, pal.muted, r.w);
+        }
+    }
     /// One pane wide: back to the list of pages (what a typed row had is applied first).
     fn show_list(&mut self) {
         self.flush_deferred();
@@ -3217,6 +3301,7 @@ impl Page {
         let title_y = page.y + 35.0 + title_extra / 2.0;
         let mut title_width = width;
         let mut account_line = 0.0;
+        let mut heading_address = None;
         let shows_account = self.shows_page_account();
         if shows_account && !filter_editor {
             let sieve_account = self.lines.as_ref().filter(|l| l.key == filters::CODE)
@@ -3235,33 +3320,52 @@ impl Page {
                     self.account_heading.focused && self.kb && caret_on && !self.find_focus);
                 title_width = r.x - title_x - 12.0;
             } else if right - after_title >= address_width {
-                p.text(Face::Ui, m.text, after_title, title_y, address, pal.muted, right - after_title);
+                heading_address = Some((after_title, title_y, right - after_title, address.to_owned()));
                 title_width = after_title - title_x - 8.0;
             } else {
                 account_line = m.text * 1.5;
-                p.text(Face::Ui, m.text, title_x, page.y + 64.0 + title_extra, address, pal.muted, width);
+                heading_address = Some((title_x, page.y + 64.0 + title_extra, width, address.to_owned()));
             }
         }
         if self.account_heading.chooser.w == 0.0 { self.account_heading.focused = false; }
-        p.text(Face::Semibold, m.text_display, title_x, title_y, &self.title, pal.text, title_width);
         let sub = if self.accounts_only { "Saved sign-ins on this device." } else { subtitle(self.tab_id()) };
-        let mut extra_lines = 0.0;
+        let wrapped_sub = if !sub.is_empty() && self.tab_id() == settings::page::AI {
+            let line = p.paragraph_height(Face::Ui, m.text, f32::INFINITY, sub);
+            let height = p.paragraph_height(Face::Ui, m.text, width, sub);
+            Some((line, (height - line).max(0.0)))
+        } else { None };
+        let extra_lines = wrapped_sub.map_or(0.0, |(_, extra)| extra);
+        let unscrolled_top = page.y + TITLE_H + title_extra + account_line + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra + extra_lines };
+        let lines_layout = if self.vacation_uses_inline_editor() { None } else { self.layout_lines(p, page, pad, unscrolled_top, m.text) };
+        // Keep room to scroll over at least one full control, plus the AI form's fixed Save footer.
+        let min_body = 60.0 + if self.tab_id() == settings::page::AI { 52.0 } else { 0.0 };
+        let body_top = unscrolled_top.min(page.bottom() - min_body).max(page.y);
+        self.form_heading.layout(page, unscrolled_top, body_top);
+        let header = self.lines.as_ref().map(|l| &l.header).filter(|_| lines_layout.is_some()).unwrap_or(&self.form_heading);
+        let offset = header.offset();
+        let clip = (header.overflow > 0.0).then(|| p.clip(header.rect));
+        if let Some((x, y, w, address)) = heading_address {
+            p.text(Face::Ui, m.text, x, y - offset, &address, pal.muted, w);
+        }
+        p.text(Face::Semibold, m.text_display, title_x, title_y - offset, &self.title, pal.text, title_width);
         if !sub.is_empty() {
-            let centre = page.y + 64.0 + title_extra + account_line + subtitle_extra / 2.0;
-            if self.tab_id() == settings::page::AI {
-                let line = p.paragraph_height(Face::Ui, m.text, f32::INFINITY, sub);
-                let height = p.paragraph_height(Face::Ui, m.text, width, sub);
+            let centre = page.y + 64.0 + title_extra + account_line + subtitle_extra / 2.0 - offset;
+            if let Some((line, _)) = wrapped_sub {
                 p.paragraph(Face::Ui, m.text, title_x, centre - line / 2.0, width, sub, pal.muted);
-                extra_lines = (height - line).max(0.0);
             } else {
                 p.text(Face::Ui, m.text, title_x, centre, sub, pal.muted, width);
             }
         }
-        let body_top = page.y + TITLE_H + title_extra + account_line + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra + extra_lines };
-        // the find box has the keyboard: no caret in the page (two carets otherwise)
-        if self.lines.is_some() && !self.vacation_uses_inline_editor() {
-            return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus);
+        if let Some((layout, lines)) = lines_layout.zip(self.lines.as_ref()) {
+            let (x, w, y) = (layout.frame.x, layout.frame.w, layout.heading_y);
+            p.text(Face::Semibold, m.text, x, y + 8.0, &lines.label, pal.text, w);
+            if !lines.desc.is_empty() { p.text(Face::Ui, m.text - 2.0, x, y + 28.0, &lines.desc, pal.muted, w); }
+            if let Some(clip) = clip { p.restore(clip); }
+            lines.header.draw_bar(p, pal);
+            return self.draw_lines(p, pal, layout, m.text, caret_on && !self.find_focus);
         }
+        if let Some(clip) = clip { p.restore(clip); }
+        self.form_heading.draw_bar(p, pal);
         // the form's own scrollbar sits at this rectangle's right edge
         let right_inset = if account { 14.0 } else { 8.0 };
         let body_x = page.x + pad - 2.0;
@@ -3314,9 +3418,20 @@ impl Page {
         let form_width = (body.w - lane).clamp(1.0, self.column_limit());
         self.wrap_form_help(p, form_width);
         self.fit_ai_tabs(p, form_width);
-        if form_width != self.form_width {
+        // The toolkit's fixed text control starts 230 px from the right inset. Use the
+        // width-aware inline controls once that would put the text origin outside the column.
+        let fit_text_fields = form_width < 234.0;
+        let field_width_changed = fit_text_fields != self.fit_text_fields;
+        let restore = field_width_changed.then(|| (self.form.focus_id(), self.form.scroll()));
+        if form_width != self.form_width || field_width_changed {
             self.form_width = form_width;
-            self.form = std::mem::replace(&mut self.form, Form::new("", vec![])).inline(form_width);
+            let form = std::mem::replace(&mut self.form, Form::new("", vec![])).inline(form_width);
+            self.form = match (field_width_changed, fit_text_fields) {
+                (true, true) => form.category_pages(),
+                (true, false) => form.single_page(),
+                _ => form,
+            };
+            self.fit_text_fields = fit_text_fields;
             if calendar { self.calendar_decorate(); }
         }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
@@ -3356,6 +3471,11 @@ impl Page {
             if self.ai_tabs_dropdown { style.dropdown_width = Some((form_width - 70.0).clamp(40.0, 200.0)); }
         }
         self.form.set_style(style);
+        if let Some((focus, scroll)) = restore {
+            self.form.layout(p, body);
+            self.form.wheel(body.cx(), body.cy(), scroll - self.form.scroll());
+            if let Some(id) = focus { self.form.focus_row(id); }
+        }
         if contacts { self.reveal_contact_control(p, body); }
         if folders { self.reveal_folder_control(p, body); }
         if vacation { self.vacation_layout(p, body, m.text); }
@@ -3409,6 +3529,17 @@ impl Page {
         }
         // the focused text row's caret (the find box has its own), redrawn alone
         let lines_caret = caret_on && !self.find_focus;
+        let viewport = (body, p.scale);
+        if self.form_viewport.replace(viewport) != Some(viewport) && lines_caret
+            && !self.account_heading.focused && self.ai_form_has_focus() {
+            if self.vacation_uses_inline_editor() {
+                self.vacation_reveal_caret(p, body, m.text);
+            } else if let Some(i) = self.form.focused_text_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.form_index(i)) {
+                self.form.layout(p, body);
+                let dy = reveal_delta(self.form.control_rect(i), body);
+                if dy != 0.0 { self.form.wheel(body.cx(), body.cy(), dy); }
+            }
+        }
         let want = lines_caret && self.focused_text_row().is_some();
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, self.window_rect(row));
@@ -3753,7 +3884,7 @@ mod tests {
         let mut page = Page::new(false, settings::Account::default());
         page.lines = Some(Lines { key: "k".into(), tab: page.tab_id().to_string(), label: "L".into(), desc: String::new(),
             area: TextArea::new(), script_before: None, saving: None, rect: Rect::default(),
-            save: Rect::new(0.0, 0.0, 80.0, 30.0), cancel: Rect::new(100.0, 0.0, 80.0, 30.0), hover: None,
+            save: Rect::new(0.0, 0.0, 80.0, 30.0), cancel: Rect::new(100.0, 0.0, 80.0, 30.0), hover: None, header: Default::default(), text_viewport: None,
             original: String::new(), editable: true, login: None, ready: false });
         let plain = Mods::default();
         // Cancel: press, drag off onto Save, release: the editor stays
@@ -4367,7 +4498,7 @@ mod tests {
     fn crlf_text_is_not_changed_by_opening_it() {
         let mut l = Lines { key: "k".into(), tab: "t".into(), label: String::new(), desc: String::new(),
             area: TextArea::with_text("a\nb"), script_before: None, saving: None, rect: Rect::default(),
-            save: Rect::default(), cancel: Rect::default(), hover: None, original: "a\r\nb".into(), editable: true, login: None, ready: false };
+            save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None, original: "a\r\nb".into(), editable: true, login: None, ready: false };
         assert!(!l.dirty());
         l.area = TextArea::with_text("a\nc");
         assert!(l.dirty());
@@ -5421,6 +5552,111 @@ mod tests {
         page.ai_form = Some(Default::default());
         page.load();
         page
+    }
+
+    #[test]
+    fn r6_1_settings_multiline_editors_keep_pointer_actions_at_minimum_height() {
+        let _scope = settings::CacheScope::new();
+        Settings::put(crate::trustbook::SETTING_KEY, Some(json!(false)));
+        let mut bmp = mdshared_text::Bitmap::new(620, 610);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let pal = mdshared_ui::theme::LIGHT;
+        let mut failures = Vec::new();
+        for size in ["xx-large", "huge"] {
+            let mut metrics = Metrics::DEFAULT;
+            metrics.apply_readability(&Settings::with_prefs(json!({"fontSize":size}).as_object().unwrap().clone()));
+            let paint = |page: &mut Page, p: &mut Painter, h: f32| {
+                page.draw(p, &pal, Rect::new(104., 40., 416., h - 40.), &metrics, true, &mut Animator::new());
+            };
+            for (tab, key) in [(settings::page::AI, "ai.instructions"), (settings::page::AI, "ai.prompts"),
+                (settings::page::PRIVACY, crate::trust::TRUSTED_KEY)] {
+                let mut page = if tab == settings::page::AI { narrow_ai_test_page() } else { Page::new(false, settings::Account::default()) };
+                page.single = true;
+                assert!(page.open_id(tab));
+                page.store = true;
+                page.ai_view.tab = ai::Tab::Assistant;
+                page.load();
+                for (open_h, done) in [(480., false), (610., true)] {
+                    paint(&mut page, &mut painter, open_h);
+                    if tab == settings::page::AI {
+                        assert!(page.window_rect(page.ai_save).bottom() <= open_h);
+                        assert!(page.form.body_rect().h >= 60.0);
+                    }
+                    let i = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
+                    assert_eq!(page.open_lines(i), Act::Redraw);
+                    let draft = match key {
+                        crate::trust::TRUSTED_KEY => "sender@example.test",
+                        "ai.prompts" => "Example: Keep this draft",
+                        _ => "Keep this draft",
+                    };
+                    page.lines.as_mut().unwrap().area.set_text(draft);
+                    paint(&mut page, &mut painter, open_h);
+                    paint(&mut page, &mut painter, 480.);
+                    let lines = page.lines.as_ref().unwrap();
+                    assert_eq!(lines.area.text(), draft);
+                    let actions = [lines.cancel, lines.save].map(|r| page.window_rect(r));
+                    let text = page.window_rect(lines.rect);
+                    if text.h < metrics.text || text.bottom() > actions[1].y || actions.iter().any(|r| r.x < 104. || r.right() > 520. || r.y < 40. || r.bottom() > 480. || r.h <= 0.) {
+                        failures.push(format!("{key} at {size}, opened at {open_h}: text={text:?}, actions={actions:?}"));
+                    }
+                    let r = actions[usize::from(done)];
+                    let (x, y) = page.form_point(r.cx(), r.cy());
+                    page.press(x, y, Mods::default(), 1);
+                    page.release(x, y);
+                    assert!(page.lines.is_none(), "{key} button did not close the editor");
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn r6_2_resize_reveals_the_focused_settings_field_and_keeps_its_selection() {
+        let _scope = settings::CacheScope::new();
+        let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let pal = mdshared_ui::theme::LIGHT;
+        let mut larger = Metrics::DEFAULT;
+        larger.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
+        let mut largest = Metrics::DEFAULT;
+        largest.apply_readability(&Settings::with_prefs(json!({"fontSize":"huge"}).as_object().unwrap().clone()));
+        let mut failures = Vec::new();
+        for (tab, key, draft, expected) in [
+            (settings::page::MESSAGE_LIST, "retentionTrashDays", "30", "39"),
+            (settings::page::MESSAGE_LIST, "retentionJunkDays", "30", "39"),
+            (settings::page::ACCOUNT, OTHER_ADDRESS_INPUT, "address@example.test0", "address@example.test9"),
+        ] {
+            let mut page = Page::new(false, settings::Account::default());
+            page.login = Some("demo".into());
+            assert!(page.open_id(tab));
+            let mut draw = |page: &mut Page, w: f32, h: f32, metrics: &Metrics| {
+                page.single = w < 700.;
+                page.draw(&mut painter, &pal, Rect::new(104., 40., w - 104., h - 40.), metrics, true, &mut Animator::new());
+            };
+            draw(&mut page, 1280., 800., &Metrics::DEFAULT);
+            let i = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
+            let id = page.control_id(i);
+            assert!(page.form.focus_row(id));
+            let ctrl = Mods { ctrl: true, ..Default::default() };
+            let shift = Mods { shift: true, ..Default::default() };
+            page.key(&KeyName::Char('a'), ctrl, None);
+            page.key(&KeyName::Char('3'), Mods::default(), Some(draft));
+            page.key(&KeyName::Left, shift, None);
+            for (w, h, metrics) in [(520., 800., &Metrics::DEFAULT), (520., 610., &Metrics::DEFAULT), (520., 610., &larger), (520., 480., &largest)] {
+                draw(&mut page, w, h, metrics);
+                let r = page.form.control_rect(page.form_index(i).unwrap());
+                let body = page.form.body_rect();
+                if r.y < body.y || r.bottom() > body.bottom() || !body.contains(r.x + 10.0, r.cy()) {
+                    failures.push(format!("{key} at {w}×{h} / {}: field={r:?}, body={body:?}", metrics.text_scale));
+                }
+                assert_eq!(page.form.focus_id(), Some(id));
+            }
+            page.key(&KeyName::Char('9'), Mods::default(), Some("9"));
+            assert_eq!(page.form.value(id), Some(FormValue::Text(expected.into())), "{key}");
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test]

@@ -374,6 +374,22 @@ impl Page {
                 && self.rows.iter().any(|row| row.key == l.key))
     }
 
+    pub(super) fn vacation_reveal_caret(&mut self, p: &mut Painter, body: Rect, text: f32) {
+        let Some(lines) = self.lines.as_ref() else { return };
+        let Some(i) = self.row_by_key(settings::page::VACATION, &lines.key) else { return };
+        let extra = self.rows[i + 1..].iter().take_while(|item| spacing(item, &lines.key)).count();
+        self.form.layout(p, body);
+        let Some(row) = self.row_rect_of(i) else { return };
+        let Some(last) = self.row_rect_of(i + extra) else { return };
+        let frame = editor_frame(self.form.column_rect(), row, last.bottom(), true);
+        let l = self.lines.as_mut().unwrap();
+        let area = l.text_area(p, frame.inset(7.0), text, true);
+        if let Some(caret) = l.area.caret_line_box(p.gfx, area) {
+            let dy = reveal_delta(caret, body);
+            if dy != 0.0 { self.form.wheel(body.cx(), body.cy(), dy); }
+        }
+    }
+
     pub(super) fn vacation_draw(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, caret_on: bool) {
         let column = self.form.column_rect();
         let clip = p.clip(body);
@@ -409,8 +425,7 @@ impl Page {
                 draw_text(p, pal, Rect::new(full.x + 12.0, full.y + 29.0, full.w - 24.0, full.h - 36.0), m.text, &row.text);
             } else if inline_editor(&row.key) {
                 let active = self.lines.as_ref().is_some_and(|l| l.key == row.key);
-                let frame = Rect::new(full.x + 1.0, r.bottom() + 1.0, (full.w - 2.0).max(1.0),
-                    (full.bottom() - r.bottom() - if active { 37.0 } else { 5.0 }).max(1.0));
+                let frame = editor_frame(full, r, full.bottom(), active);
                 p.frame(frame, 6.0, pal.field, if active { pal.accent } else { pal.line });
                 if active { editor = Some(frame); }
                 else {
@@ -501,7 +516,7 @@ impl Page {
         let Some(l) = self.lines.as_mut() else { return };
         let inner = frame.inset(7.0);
         if inner.bottom() > body.y && inner.y < body.bottom() { l.rect = inner; }
-        let area = Area::new(inner, Face::Ui, text, p.scale);
+        let area = l.text_area(p, inner, text, caret_on);
         l.area.draw_highlighted(p, area, &AreaColors::from_palette(pal),
             super::super::selection::highlight(pal, self.hc), caret_on, super::super::caret::on(caret_on, inner));
         l.area.draw_bars(p, pal, area, false);
@@ -524,6 +539,11 @@ impl Page {
         l.save = if body.contains(save.cx(), save.cy()) { save } else { Rect::default() };
         l.cancel = if body.contains(cancel.cx(), cancel.cy()) { cancel } else { Rect::default() };
     }
+}
+
+fn editor_frame(column: Rect, row: Rect, bottom: f32, active: bool) -> Rect {
+    Rect::new(column.x + 1.0, row.bottom() + 1.0, (column.w - 2.0).max(1.0),
+        (bottom - row.bottom() - if active { 37.0 } else { 5.0 }).max(1.0))
 }
 
 fn draw_text(p: &mut Painter, pal: &Palette, r: Rect, size: f32, text: &str) {
