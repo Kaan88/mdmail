@@ -875,6 +875,7 @@ pub struct DuplicateLabel {
     pub name: String,
     pub book: String,
     pub details: Vec<String>,
+    pub preferred_name: bool,
 }
 
 impl DuplicateLabel {
@@ -893,6 +894,41 @@ fn label_values(card: &Value, map: &str, property: &str) -> Vec<String> {
         .filter_map(|entry| entry[property].as_str()).map(one_line).filter(|s| !s.is_empty()).collect()
 }
 
+fn distinguishing_fields(card: &Value) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    for (label, map, property) in [
+        ("Phone", "phones", "number"), ("Nickname", "nicknames", "name"),
+        ("Email address", "emails", "address"), ("Organisation", "organizations", "name"),
+        ("Title", "titles", "name"),
+    ] {
+        let mut values = label_values(card, map, property);
+        values.sort();
+        values.dedup();
+        if !values.is_empty() { fields.push((label.into(), values.join(", "))); }
+    }
+    let subtitle = subtitle(card);
+    if !subtitle.is_empty() { fields.push(("Work details".into(), one_line(&subtitle))); }
+    let chips = chips(card);
+    if !chips.is_empty() { fields.push(("Contact tags".into(), chips.join(", "))); }
+    if crate::contacts::is_favourite(card) { fields.push(("Favourite".into(), "Yes".into())); }
+    let today = chrono::Local::now().date_naive();
+    let mut details = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for line in detail_lines(card, today) {
+        let value = one_line(&line.value);
+        if !value.is_empty() {
+            let label = if line.label.is_empty() { line.section.to_lowercase() } else { line.label };
+            details.entry(label).or_default().push(value);
+        }
+    }
+    for (label, mut values) in details {
+        if fields.iter().any(|(existing, _)| *existing == label) { continue; }
+        values.sort();
+        values.dedup();
+        fields.push((label, values.join(", ")));
+    }
+    fields
+}
+
 /// Give each candidate an identifiable label, even for records that share a name, email
 /// and address book. Prefer contact data that the user can recognize.
 pub fn duplicate_labels(cards: &[Value]) -> Vec<DuplicateLabel> {
@@ -903,8 +939,21 @@ pub fn duplicate_labels(cards: &[Value]) -> Vec<DuplicateLabel> {
             .filter(|(_, on)| **on == true).map(|(id, _)| crate::contacts::book_info(id)
                 .map(|(name, _)| one_line(&name)).unwrap_or_else(|| "Unknown address book".into())).collect();
         let book = if books.is_empty() { "No address book".into() } else { books.join(", ") };
-        DuplicateLabel { name, book, details: vec![] }
+        DuplicateLabel { name, book, details: vec![], preferred_name: false }
     }).collect();
+    let mut names: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, label) in labels.iter().enumerate() {
+        names.entry(label.name.to_lowercase()).or_default().push(i);
+    }
+    for coincident in names.values().filter(|group| group.len() > 1) {
+        let named: Vec<_> = coincident.iter().map(|&i| &cards[i]).collect();
+        if let Some((roles, preferred)) = crate::contact_merge::distinguish_name_roles(&named) {
+            for (pos, (&i, roles)) in coincident.iter().zip(roles).enumerate() {
+                labels[i].details.push(one_line(&roles));
+                labels[i].preferred_name = preferred == Some(pos);
+            }
+        }
+    }
     let emails: Vec<_> = cards.iter().map(|card| label_values(card, "emails", "address")).collect();
     let mut frequency = HashMap::new();
     for (label, emails) in labels.iter().zip(&emails) {
@@ -918,24 +967,39 @@ pub fn duplicate_labels(cards: &[Value]) -> Vec<DuplicateLabel> {
         let email = emails.iter().find(|email| frequency[&(name.clone(), email.to_lowercase())] == 1)
             .or_else(|| emails.first());
         label.details.extend(email.filter(|email| **email != label.name).cloned());
-        groups.entry(label.confirmation_line().to_lowercase()).or_default().push(i);
+        groups.entry(label.confirmation_line()).or_default().push(i);
     }
-    for collided in groups.values().filter(|group| group.len() > 1) {
-        let details: Vec<Vec<_>> = collided.iter().map(|&i| {
-            let card = &cards[i];
-            label_values(card, "phones", "number").into_iter()
-                .chain(label_values(card, "organizations", "name"))
-                .chain(label_values(card, "titles", "name")).collect()
-        }).collect();
-        let mut frequency = HashMap::new();
-        for row in &details {
-            for detail in row.iter().map(|value| value.to_lowercase()).collect::<BTreeSet<_>>() {
-                *frequency.entry(detail).or_insert(0) += 1;
+    for collided in groups.into_values().filter(|group| group.len() > 1) {
+        let fields: HashMap<_, _> = collided.iter().map(|&i| (i, distinguishing_fields(&cards[i]))).collect();
+        let mut keys = Vec::new();
+        for i in &collided {
+            for (key, _) in &fields[i] {
+                if !keys.contains(&key.as_str()) { keys.push(key.as_str()); }
             }
         }
-        for (&i, row) in collided.iter().zip(details) {
-            let unique = row.into_iter().find(|detail| frequency[&detail.to_lowercase()] == 1);
-            labels[i].details.push(unique.unwrap_or_else(|| format!("Card {}", cards[i]["id"].as_str().unwrap_or_default())));
+        let mut pending = vec![collided];
+        while let Some(group) = pending.pop() {
+            let different = keys.iter().find_map(|&key| {
+                let mut values: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+                for &i in &group {
+                    let value = fields[&i].iter().find(|(label, _)| label == key).map(|(_, value)| value.as_str());
+                    values.entry(value).or_default().push(i);
+                }
+                (values.len() > 1).then_some((key, values))
+            });
+            if let Some((key, values)) = different {
+                for (value, subgroup) in values {
+                    let shown = match value {
+                        Some(value) if key == "Phone" || key == "Organisation" => value.to_owned(),
+                        Some(value) => format!("{key}: {value}"),
+                        None => format!("No {}", key.to_lowercase()),
+                    };
+                    for &i in &subgroup { labels[i].details.push(shown.clone()); }
+                    if subgroup.len() > 1 { pending.push(subgroup); }
+                }
+            } else {
+                for i in group { labels[i].details.push(format!("Card {}", cards[i]["id"].as_str().unwrap_or_default())); }
+            }
         }
     }
     labels

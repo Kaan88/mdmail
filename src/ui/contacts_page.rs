@@ -1885,7 +1885,8 @@ impl Page {
                 let extra = contacts_x::card_summary(card);
                 let detail = label.details.iter().chain([&label.book])
                     .chain(extra.iter().filter(|value| !label.details.contains(value)))
-                    .map(String::as_str).collect::<Vec<_>>().join(" · ");
+                    .map(String::as_str).chain(label.preferred_name.then_some("More detailed name"))
+                    .collect::<Vec<_>>().join(" · ");
                 let detail_h = p.paragraph_height_wrapped(Face::Ui, small, body_w, &detail, Wrap::Anywhere);
                 let reasons_y = detail_y + detail_h + 5.0;
                 let reasons = format!("Matches  {}", matches.join("  /  "));

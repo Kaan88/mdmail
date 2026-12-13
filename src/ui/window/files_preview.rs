@@ -132,6 +132,13 @@ impl FilePreview {
         }
     }
 
+    fn gallery_step(&self, key: String, name: String, sub: String, seq: u64) -> Self {
+        let mut next = Self::new(self.login.clone(), key, name, sub, self.order.clone(), seq);
+        next.details = self.details;
+        next.image_view.zoom = self.image_view.zoom;
+        next
+    }
+
     /// The preview's page was let go of (layers were turned off, `files_forget_layered`): the
     /// same file starts again in the page made in its place. `pdf`: a PDF's bytes taken back from
     /// the old page (they went to it when it started, `files_start_web`). True when the file
@@ -382,13 +389,19 @@ impl FilePreview {
         if details > 0.0 {
             let area = Rect::new(stage.right() - details, stage.y, details, stage.h);
             p.fill(area, pal.pane);
-            p.text(Face::Semibold, 15.0, area.x + 16.0, area.y + 28.0, "Details", pal.text, area.w - 32.0);
-            p.text(Face::Ui, 13.0, area.x + 16.0, area.y + 64.0, &self.name, pal.text, area.w - 32.0);
-            p.text(Face::Ui, 12.0, area.x + 16.0, area.y + 88.0, &self.sub, pal.muted, area.w - 32.0);
+            let clip = p.clip(area);
+            let x = area.x + 16.0;
+            let w = (area.w - 32.0).max(1.0);
+            p.text(Face::Semibold, 15.0, x, area.y + 28.0, "Details", pal.text, w);
+            let name_y = area.y + 54.0;
+            p.paragraph_wrapped(Face::Ui, 13.0, x, name_y, w, &self.name, pal.text, Wrap::Anywhere);
+            let sub_y = name_y + p.paragraph_height_wrapped(Face::Ui, 13.0, w, &self.name, Wrap::Anywhere) + 7.0;
+            p.text(Face::Ui, 12.0, x, sub_y + 7.0, &self.sub, pal.muted, w);
             if let Some(n) = files::node(&self.key) {
                 let path = model::details(&self.key, &n);
-                p.text(Face::Ui, 12.0, area.x + 16.0, area.y + 112.0, &path.path, pal.muted, area.w - 32.0);
+                p.paragraph_wrapped(Face::Ui, 12.0, x, sub_y + 25.0, w, &path.path, pal.muted, Wrap::Anywhere);
             }
+            p.restore(clip);
         }
         if strip_h > 0.0 {
             let mid = pos.saturating_sub(1);
@@ -734,6 +747,60 @@ mod tests {
     }
 
     #[test]
+    fn pr68_r4_4_details_draw_the_end_of_long_names_and_paths() {
+        let paint = |filename: &str, folder: &str, width: usize| {
+            let mut nodes = demo::files(0).unwrap();
+            nodes.iter_mut().find(|n| n["id"] == "fo-1").unwrap()["name"] = json!(filename);
+            nodes.iter_mut().find(|n| n["id"] == "fd-offsite").unwrap()["name"] = json!(folder);
+            files::install(nodes, "demo0");
+            let mut preview = FilePreview::new("me".into(), "fo-1".into(), filename.into(), "2 MB".into(),
+                vec!["fo-1".into()], 1);
+            preview.shown = Some(Shown::Image(Arc::new(image::RgbaImage::new(640, 480))));
+            preview.details = true;
+            let mut bmp = mdshared_text::Bitmap::new(width as u32, 480);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let (side, list) = crate::ui::layout::splitters(&Metrics::DEFAULT);
+            let frame = crate::ui::layout::frame(width as f32, 480.0, &Metrics::DEFAULT, &side, &list, None);
+            preview.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &frame, (0.0, 0.0),
+                &mut Page::new(false), 0.0, &mdshared_ui::theme::LIGHT);
+            let pane = (width as f32 * 0.32).min(280.0) as usize;
+            bmp.pixels.chunks_exact(width * 4).skip(124)
+                .flat_map(|line| line[(width - pane + 12) * 4..].to_vec()).collect::<Vec<_>>()
+        };
+        let stem = "long-meeting-photograph-of-the-offsite-lake-house";
+        let first = format!("{stem}-A.jpg");
+        let second = format!("{stem}-B.jpg");
+        let parent = "an-unbroken-folder-name-for-the-annual-offsite-meeting-A";
+        let other_parent = "an-unbroken-folder-name-for-the-annual-offsite-meeting-B";
+        for width in [520, 800] {
+            let baseline = paint(&first, parent, width);
+            assert!(baseline != paint(&second, parent, width), "filename suffix was clipped at {width}");
+            assert!(baseline != paint(&first, other_parent, width), "folder suffix was clipped at {width}");
+        }
+    }
+
+    #[test]
+    fn pr68_r4_5_gallery_steps_keep_details_and_zoom_mode() {
+        let mut preview = FilePreview::new("me".into(), "a".into(), "a.jpg".into(), "2 MB".into(),
+            vec!["a".into(), "b".into()], 1);
+        preview.details = true;
+        preview.image_view.pan = (21.0, 42.0);
+        preview.image_view.drag = Some((9.0, 12.0));
+        for zoom in [None, Some(1.0), Some(1.56)] {
+            preview.image_view.zoom = zoom;
+            let next = preview.gallery_step(preview.neighbour(true).unwrap(), "b.jpg".into(), "3 MB".into(), 2);
+            assert!(next.details);
+            assert_eq!(next.image_view.zoom, zoom);
+            assert_eq!(next.image_view.pan, (0.0, 0.0));
+            assert!(next.image_view.drag.is_none());
+            assert_eq!((next.name.as_str(), next.sub.as_str()), ("b.jpg", "3 MB"));
+            let previous = next.gallery_step(next.neighbour(false).unwrap(), "a.jpg".into(), "2 MB".into(), 3);
+            assert!(previous.details);
+            assert_eq!(previous.image_view.zoom, zoom);
+        }
+    }
+
+    #[test]
     fn pr68_r3_5_lone_image_keeps_room_for_fit_with_details_at_minimum_width() {
         let mut preview = pdf_preview(1);
         preview.shown = Some(Shown::Image(Arc::new(image::RgbaImage::new(1280, 800))));
@@ -1040,12 +1107,18 @@ impl Shell {
         let login = self.files.preview.as_ref().map(|preview| preview.login.clone())
             .or_else(|| self.files.page.as_ref().map(|page| page.login.clone()))
             .unwrap_or_else(|| self.rec_account());
-        self.files_close_preview(cx);
-        files::note_recent(&login, key);
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
         let sub = model::preview_sub(&name, &mime, size);
-        self.files.preview = Some(FilePreview::new(login, key.into(), name, sub, order, seq));
+        let preview = if let Some(previous) = self.files.preview.as_ref()
+            .filter(|p| matches!(kind, Ok(Kind::Image)) && p.order.iter().any(|id| id == key)) {
+            previous.gallery_step(key.into(), name, sub, seq)
+        } else {
+            FilePreview::new(login, key.into(), name, sub, order, seq)
+        };
+        self.files_close_preview(cx);
+        files::note_recent(&preview.login, key);
+        self.files.preview = Some(preview);
         let kind = match kind {
             Ok(kind) => kind,
             Err(e) => { self.files_preview_landed(cx, seq, Shown::Error(e.into())); return; }

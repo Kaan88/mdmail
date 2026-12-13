@@ -1,5 +1,5 @@
 //! Bounded, state-checked category management for the personal Contacts account.
-use super::{CAP, FAVOURITE, is_group, keywords, keywords_with};
+use super::{CAP, FAVOURITE, category_catalog, category_key, is_group, keywords, keywords_with};
 use crate::jmap::{Client, method_error, set_error};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -20,7 +20,6 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     pub(crate) fn from_cards(cards: Vec<Value>) -> Self {
         let mut books = BTreeMap::new();
-        let mut categories = BTreeMap::new();
         for card in &cards {
             for (id, _) in card["addressBookIds"]
                 .as_object()
@@ -30,10 +29,8 @@ impl Snapshot {
             {
                 *books.entry(id.clone()).or_default() += 1;
             }
-            for category in keywords(card) {
-                *categories.entry(category).or_default() += 1;
-            }
         }
+        let categories = category_catalog(&cards).into_values().collect();
         Self {
             state: String::new(),
             cards,
@@ -50,9 +47,13 @@ impl Snapshot {
     }
 
     pub(crate) fn members(&self, name: &str) -> BTreeSet<String> {
+        if name == FAVOURITE {
+            return BTreeSet::new();
+        }
+        let key = category_key(name);
         self.cards
             .iter()
-            .filter(|card| name != FAVOURITE && card["keywords"][name] == true)
+            .filter(|card| keywords(card).iter().any(|name| category_key(name) == key))
             .filter_map(|card| card["id"].as_str().map(str::to_owned))
             .collect()
     }
@@ -231,28 +232,34 @@ pub(crate) fn apply(c: &Client, change: Change) -> Result<Report, String> {
     if old == FAVOURITE {
         return Err("The favourite marker is reserved.".into());
     }
-    let Snapshot { state, cards, .. } = {
-        let snapshot = read_in(c, &account)?;
-        if confirmed.is_some_and(|members| snapshot.members(old) != *members) {
-            return Err(CHANGED.into());
-        }
-        snapshot
-    };
+    let snapshot = read_in(c, &account)?;
+    let members = snapshot.members(old);
+    if members.is_empty() || confirmed.is_some_and(|confirmed| members != *confirmed) {
+        return Err(CHANGED.into());
+    }
+    let destination = new.map(|name| snapshot.members(name)).unwrap_or_default();
+    let source_key = category_key(old);
+    let destination_key = new.map(category_key);
     let set: Vec<_> = new.into_iter().collect();
-    let patches: Vec<_> = cards
+    let patches: Vec<_> = snapshot.cards
         .iter()
-        .filter(|card| card["keywords"][old] == true)
-        .map(|card| {
-            (
-                super::raw_id(card).to_owned(),
-                json!({"keywords": keywords_with(card, &set, &[old])}),
-            )
+        .filter_map(|card| {
+            let id = super::raw_id(card);
+            if !members.contains(id) && !destination.contains(id) { return None; }
+            let clear: Vec<_> = card["keywords"].as_object().into_iter().flatten()
+                .map(|(name, _)| name.as_str()).filter(|name| {
+                    if *name == FAVOURITE || Some(*name) == new { return false; }
+                    let key = category_key(name);
+                    key == source_key || destination_key.as_ref() == Some(&key)
+                }).collect();
+            let result = keywords_with(card, &set, &clear);
+            (result != card["keywords"]).then(|| (id.to_owned(), json!({"keywords": result})))
         })
         .collect();
     if patches.is_empty() {
         return Err(CHANGED.into());
     }
-    write(c, &account, state, &patches)
+    write(c, &account, snapshot.state, &patches)
 }
 
 #[cfg(test)]
@@ -340,6 +347,38 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn pr68_r4_3_settings_counts_renames_and_removes_case_aliases_together() {
+        let (c, data) = server(Failure::None);
+        {
+            let mut data = data.lock().unwrap();
+            data.0[0]["keywords"] = json!({"Fieldwork":true,"fieldwork":true,"$favorite":true,"Keep":true});
+            data.0[1]["keywords"] = json!({"fieldwork":true,"FIELDWORK":false});
+            data.0[2]["keywords"] = json!({"fieldwork":true,"Research":true});
+            data.0[3]["keywords"] = json!({"RESEARCH":true});
+        }
+        let snapshot = read(&c).unwrap();
+        assert_eq!(snapshot.counts().get("fieldwork"), Some(&3));
+        assert!(!snapshot.counts().contains_key("Fieldwork"));
+        assert_eq!(snapshot.members("FIELDWORK"), BTreeSet::from(["000".into(), "001".into(), "002".into()]));
+        // Case-only rename still applies the requested spelling to all variants.
+        assert_eq!(apply(&c, Change::Rename { old: "Fieldwork".into(), new: "FIELDWORK".into() }).unwrap().changed, 3);
+        {
+            let data = data.lock().unwrap();
+            assert_eq!(data.0[0]["keywords"], json!({"FIELDWORK":true,"$favorite":true,"Keep":true}));
+            assert_eq!(data.0[1]["keywords"], json!({"FIELDWORK":true}));
+            assert_eq!(data.0[2]["keywords"], json!({"FIELDWORK":true,"Research":true}));
+        }
+        assert_eq!(apply(&c, Change::Rename { old: "fieldwork".into(), new: "Research".into() }).unwrap().changed, 4);
+        assert_eq!(data.lock().unwrap().0[3]["keywords"], json!({"Research":true}));
+        let members = read(&c).unwrap().members("research");
+        assert_eq!(members.len(), 4);
+        assert_eq!(apply(&c, Change::Remove { name: "Research".into(), members }).unwrap().changed, 4);
+        let data = data.lock().unwrap();
+        assert_eq!(data.0[0]["keywords"], json!({"$favorite":true,"Keep":true}));
+        assert!(data.0[1..4].iter().all(|card| card["keywords"].is_null()));
     }
 
     #[test]

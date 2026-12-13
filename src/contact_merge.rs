@@ -107,9 +107,8 @@ fn normalized_name(value: &str) -> String {
 
 /// Compare the recorded names by component role. Discovery can ignore roles, suffixes
 /// and accents, but those differences matter when one card's name will be discarded.
-fn recorded_name(card: &Value) -> (Vec<(String, String)>, String) {
-    let name = &card["name"];
-    let mut components: Vec<_> = name["components"].as_array().into_iter().flatten().filter_map(|part| {
+fn name_roles(card: &Value) -> Vec<(&str, &str)> {
+    card["name"]["components"].as_array().into_iter().flatten().filter_map(|part| {
         let kind = match part["kind"].as_str().unwrap_or("") {
             "separator" => return None,
             "title" | "prefix" => "title",
@@ -117,11 +116,48 @@ fn recorded_name(card: &Value) -> (Vec<(String, String)>, String) {
             "generation" | "suffix" => "generation",
             other => other,
         };
-        let value = normalized_name(part["value"].as_str()?);
-        (!value.is_empty()).then(|| (kind.to_owned(), value))
-    }).collect();
+        let value = part["value"].as_str()?.trim();
+        (!value.is_empty()).then_some((kind, value))
+    }).collect()
+}
+
+fn recorded_name(card: &Value) -> (Vec<(String, String)>, String) {
+    let mut components: Vec<_> = name_roles(card).into_iter()
+        .map(|(kind, value)| (kind.to_owned(), normalized_name(value))).collect();
     components.sort_by(|a, b| a.0.cmp(&b.0));
-    (components, normalized_name(name["full"].as_str().unwrap_or("")))
+    (components, normalized_name(card["name"]["full"].as_str().unwrap_or("")))
+}
+
+/// When rendered names coincide, expose how the terms are recorded and suggest the card
+/// with the richer role information. The merge still requires an explicit name choice.
+pub fn distinguish_name_roles(cards: &[&Value]) -> Option<(Vec<String>, Option<usize>)> {
+    if !conflicting_names(cards.iter().copied()) { return None; }
+    let roles: Vec<_> = cards.iter().map(|card| name_roles(card)).collect();
+    let score = |parts: &[(&str, &str)]| {
+        parts.iter().filter(|(kind, _)| matches!(*kind, "title" | "given" | "given2" | "surname" | "surname2" | "generation"))
+            .map(|(kind, _)| kind).collect::<std::collections::BTreeSet<_>>().len()
+    };
+    let scores: Vec<_> = roles.iter().map(|parts| score(parts)).collect();
+    let max = scores.iter().copied().max().unwrap_or(0);
+    let mut best = scores.iter().enumerate().filter(|&(_, score)| *score == max).map(|(i, _)| i);
+    let preferred = best.next().filter(|_| best.next().is_none());
+    let labels = roles.iter().map(|parts| {
+        if parts.is_empty() { return "No structured name".into(); }
+        parts.iter().map(|(kind, value)| {
+            let label = match *kind {
+                "title" => "Prefix",
+                "given" => "Given",
+                "given2" => "Middle name",
+                "surname" => "Surname",
+                "surname2" => "Second surname",
+                "generation" => "Suffix",
+                "" => "Name part",
+                other => other,
+            };
+            format!("{label}: {value}")
+        }).collect::<Vec<_>>().join(" · ")
+    }).collect();
+    Some((labels, preferred))
 }
 
 pub fn conflicting_names(cards: impl IntoIterator<Item = impl std::borrow::Borrow<Value>>) -> bool {
@@ -176,24 +212,33 @@ fn stable(v: &Value) -> String {
     }
 }
 
-fn address_text(e: &Value) -> String {
-    let (a, b, c, d, f) = crate::vcard::address_parts(e);
-    let t = [a, b, c, d, f].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
-    fold(if t.is_empty() { e["full"].as_str().or(e["fullAddress"].as_str()).unwrap_or("") } else { &t })
+/// Compare complete dial strings. Without a region, a national trunk prefix or
+/// international access prefix cannot safely be translated to a country code.
+fn normalized_phone(number: &str) -> Option<String> {
+    static PHONE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:tel:)?(\+?[0-9().\s-]+?)(?:(?:;ext=|\s*(?:ext\.?|x)\s*)([0-9]+))?$").unwrap()
+    });
+    let parts = PHONE.captures(number.trim())?;
+    let base = parts[1].trim();
+    let digits: String = base.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() { return None; }
+    let prefix = if base.starts_with('+') { "+" } else { "" };
+    let extension = parts.get(2).map_or("", |m| m.as_str());
+    Some(format!("{prefix}{digits};{extension}"))
 }
 
 fn signature(key: &str, e: &Value) -> String {
-    let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
-    match key {
-        "emails" => s("address").trim().to_lowercase(),
-        "phones" => { let k = phone_key(&s("number")); if k.is_empty() { s("number").replace(char::is_whitespace, "") } else { k } }
-        "addresses" => address_text(e),
-        "onlineServices" => e["uri"].as_str().or(e["user"].as_str()).unwrap_or("").trim().to_lowercase(),
-        "notes" => s("note").trim().to_string(),
-        "nicknames" | "titles" => fold(&s("name")),
-        "organizations" => fold(&format!("{} {}", s("name"), stable(e.get("units").unwrap_or(&json!([]))))),
-        _ => stable(e),
-    }
+    let (field, canonical) = match key {
+        "emails" => ("address", e["address"].as_str().map(|s| s.trim().to_lowercase())),
+        "phones" => ("number", e["number"].as_str().and_then(normalized_phone)),
+        _ => return stable(e),
+    };
+    let Some(canonical) = canonical else { return stable(e) };
+    // Compare the rest of the entry too. The same number or email can carry
+    // distinct labels or other data worth retaining.
+    let mut normalized = e.clone();
+    normalized[field] = json!(canonical);
+    stable(&normalized)
 }
 
 fn has_value(v: &Value) -> bool {
@@ -254,15 +299,15 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
             let mut changed = false;
             for (ek, e) in from {
                 if e.is_null() { continue; }
-                let sig = signature(key, e);
-                if let Some(ex) = sigs.get(&sig).filter(|_| !sig.is_empty()) {
-                    if key == "organizations" { org_ids.insert(ek.clone(), ex.clone()); }
-                    continue;
-                }
                 let mut copy = e.clone();
                 if has_pref { if let Some(o) = copy.as_object_mut() { o.remove("pref"); } }
                 if key == "titles" {
                     if let Some(m) = copy["organizationId"].as_str().and_then(|o| org_ids.get(o)).cloned() { copy["organizationId"] = json!(m); }
+                }
+                let sig = signature(key, &copy);
+                if let Some(ex) = sigs.get(&sig) {
+                    if key == "organizations" { org_ids.insert(ek.clone(), ex.clone()); }
+                    continue;
                 }
                 let nk = free_key(&into, ek);
                 if key == "organizations" { org_ids.insert(ek.clone(), nk.clone()); }
@@ -337,6 +382,25 @@ pub fn group_moves(groups: &[Value], keep: &Value, others: &[Value]) -> Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr68_r4_1_merge_preserves_distinct_full_numbers_and_extensions() {
+        let card = |id, numbers: &[&str]| {
+            let phones: Map<_, _> = numbers.iter().enumerate()
+                .map(|(i, number)| (format!("p{i}"), json!({"number":number}))).collect();
+            json!({"id":id,"name":{"full":"Ray Moore"},"phones":phones})
+        };
+        let a = card("a", &["+1 212 555 0101", "+1 646 555 0199 ext. 7", "030 550000"]);
+        let b = card("b", &["+1 812 555 0101", "tel:+1-212-555-0101", "tel:+1-646-555-0199;ext=7",
+            "+1 646 555 0199 x8", "+1 646 555 0199", "+49 30 550000"]);
+        assert_eq!(phone_key("+1 212 555 0101"), phone_key("+1 812 555 0101"));
+        let (updates, removed) = crate::contacts_x::merge_plan(&[a, b], &[], None).unwrap().unwrap();
+        let numbers: Vec<_> = updates["a"]["phones"].as_object().unwrap().values()
+            .map(|phone| phone["number"].as_str().unwrap()).collect();
+        assert_eq!(numbers, ["+1 212 555 0101", "+1 646 555 0199 ext. 7", "030 550000",
+            "+1 812 555 0101", "+1 646 555 0199 x8", "+1 646 555 0199", "+49 30 550000"]);
+        assert_eq!(removed, [json!("b")]);
+    }
 
     #[test]
     fn pr68_1_fuzzy_discovery_never_approves_a_generation_conflict() {

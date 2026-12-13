@@ -119,6 +119,49 @@ fn pr68_2_confirmation_names_the_survivor_and_each_deletion() {
 }
 
 #[test]
+fn pr68_r4_2_same_printed_name_exposes_the_distinct_component_roles() {
+    let mut cards = crate::vcard::parse(concat!(
+        "BEGIN:VCARD\nVERSION:4.0\nFN:Alex Morgan Jr.\nEMAIL:alex@example.test\nEND:VCARD\n",
+        "BEGIN:VCARD\nVERSION:4.0\nFN:Alex Morgan Jr.\nN:Morgan;Alex;;;Jr.\nEMAIL:alex@example.test\nEND:VCARD\n",
+    ));
+    cards[0]["id"] = json!("plain");
+    cards[1]["id"] = json!("structured");
+    let labels = crate::contacts_x::duplicate_labels(&cards);
+    assert!(labels[0].confirmation_line().contains("Surname: Morgan Jr."));
+    assert!(labels[1].confirmation_line().contains("Surname: Morgan · Suffix: Jr."));
+    assert!(!labels[0].preferred_name);
+    assert!(labels[1].preferred_name);
+    let selection = crate::contact_merge::Selection {
+        ids: vec!["plain".into(), "structured".into()], name_from: Some("structured".into()),
+    };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.lines().next().unwrap().contains("Suffix: Jr."));
+    let (updates, _) = crate::contacts_x::merge_plan(&cards, &[], Some("structured")).unwrap().unwrap();
+    assert_eq!(updates["plain"]["name"]["components"][2]["kind"], "generation");
+    let mut survivor = cards[0].clone();
+    survivor["name"] = updates["plain"]["name"].clone();
+    assert!(crate::vcard::generate(&[survivor]).contains("N:Morgan;Alex;;;Jr."));
+}
+
+#[test]
+fn pr68_r4_6_duplicate_labels_use_visible_differences_before_card_ids() {
+    let card = |id, nickname| json!({"id":id,"name":{"full":"Max Frost"},
+        "nicknames":{"n":{"name":nickname}}});
+    let cards = [card("one", "Maxie"), card("two", "Frosty")];
+    let selection = crate::contact_merge::Selection { ids: vec!["one".into(), "two".into()], name_from: None };
+    let review = super::contacts_view::MergeReview::new(selection, &cards, 0).unwrap();
+    assert!(review.summary.contains("Nickname: Maxie"), "{}", review.summary);
+    assert!(review.summary.contains("Nickname: Frosty"), "{}", review.summary);
+    assert!(!review.summary.contains("Card "));
+    let mut cards = [card("one", "Maxie"), card("two", "Maxie")];
+    cards[0]["notes"] = json!({"n":{"note":"Coaches tennis"}});
+    let labels = crate::contacts_x::duplicate_labels(&cards);
+    assert!(labels[0].confirmation_line().contains("Coaches tennis"));
+    assert!(labels[1].confirmation_line().contains("No note"));
+    assert!(!labels.iter().any(|label| label.confirmation_line().contains("Card ")));
+}
+
+#[test]
 fn pr68_r3_4_confirmation_identifies_the_chosen_structured_name() {
     let card = |id, suffix| json!({"id":id, "name":{"full":"Robin Lake","components":[
         {"kind":"title","value":"Dr."},{"kind":"given","value":"Robin"},
