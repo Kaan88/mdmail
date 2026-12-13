@@ -44,6 +44,10 @@ const DETAILS_W: f32 = 320.0;
 const TASKS_DETAILS_W: f32 = 340.0;
 const TASK_LIST_MIN_W: f32 = 324.0;
 const TASK_TITLE_MIN_W: f32 = 120.0;
+
+fn compact_task_pane(content_width: f32) -> bool {
+    content_width < TASKS_DETAILS_W + TASK_LIST_MIN_W
+}
 /// The first hour the time grid shows at the top (the mockups' 07:00).
 pub const FIRST_HOUR: i32 = 7;
 /// What a free scroll moves per step: a wheel's notch (`mdshared_ui::host::WHEEL_LINE`).
@@ -989,11 +993,24 @@ impl Page {
         self.query = query;
         if self.view != View::Tasks { return Act::None; }
         self.scroll = 0.0;
+        self.close_task_outside_results().unwrap_or(Act::Redraw)
+    }
+
+    /// Once the active list and its query are known, keep the detail only if its row is visible.
+    pub(super) fn close_task_outside_results(&mut self) -> Option<Act> {
+        if self.view != View::Tasks { return None; }
+        let id = self.task_sel.as_deref()?;
         let query = self.query.trim().to_lowercase();
-        if self.task_sel.as_ref().is_some_and(|id| self.tasks.iter().any(|t| &t.id == id && !Self::task_matches(t, &query))) {
-            return self.select_task(None);
+        let found = self.tasks.iter().any(|task| task.id == id && Self::task_matches(task, &query));
+        (!found).then(|| self.close_task_panel())
+    }
+
+    pub(super) fn submit_search(&mut self, query: String, content_width: f32) -> Act {
+        let act = self.set_query(query);
+        if self.view == View::Tasks && self.task_panel.is_some() && compact_task_pane(content_width) {
+            return self.close_task_panel();
         }
-        Act::Redraw
+        act
     }
 
     fn task_pending(&self, task: &TaskItem) -> bool {
@@ -1002,7 +1019,12 @@ impl Page {
 
     /// Opens (or closes, `None`) a task's panel; what the panel held that was not written yet goes first.
     pub fn select_task(&mut self, id: Option<String>) -> Act {
-        let out = match self.task_panel.as_mut() { Some(tp) if id.as_deref() != Some(tp.id.as_str()) => { let a = tp.flush(); self.panel_act(a) } _ => Act::None };
+        let out = if let Some(panel) = self.task_panel.as_mut().filter(|p| id.as_deref() != Some(p.id.as_str())) {
+            let act = panel.blur();
+            let act = if matches!(act, TAct::None) { panel.flush() } else { act };
+            self.new_subtasks.extend(panel.take_subtask());
+            self.panel_act(act)
+        } else { Act::None };
         if self.task_sel != id { self.task_panel = None; }
         self.task_sel = id;
         self.sync_panel();
@@ -2662,8 +2684,19 @@ impl Page {
         let sw = segments::bar_width(p, labels);
         let today_w = button::width(p, "Today", button::Kind::Secondary);
         let nav_w = if self.view == View::Tasks { 0.0 } else { today_w + 72.0 };
-        let show_views = head.w >= sw + nav_w + 170.0;
+        let title_size = tk::TEXT_PAGE_TITLE * m.text_scale;
+        let tasks_heading = (self.view == View::Tasks).then(|| {
+            let title = self.tasks_title();
+            let count = self.tasks_count();
+            let count_w = p.measure(Face::Ui, m.text_small, &count) + 2.0;
+            (title, count, count_w)
+        });
         let mut end = more.x - 8.0;
+        let show_views = head.w >= sw + nav_w + 170.0
+            && tasks_heading.as_ref().is_none_or(|(title, _, count_w)| {
+                let heading_w = p.measure(Face::Semibold, title_size, title) + count_w + 8.0;
+                heading_w <= end - sw - (head.x + 16.0) - 6.0
+            });
         if show_views {
             let seg = Rect::new(end - sw, cy - 14.0, sw, tk::BTN_H_SMALL);
             let hover = match self.hover { Some(Hit::Seg(i)) => Some(i), _ => None };
@@ -2671,20 +2704,11 @@ impl Page {
             for (i, rr) in rects.into_iter().enumerate() { self.hits.push((Hit::Seg(i), rr)); }
             end = seg.x;
         }
-        if self.view == View::Tasks {
-            let tt = self.tasks_title();
+        if let Some((title, count, count_w)) = tasks_heading {
             let tx = head.x + 16.0;
-            let query = self.query.trim().to_lowercase();
-            let count = if query.is_empty() {
-                let open = self.tasks.iter().filter(|t| !t.finished && !self.task_pending(t)).count();
-                format!("{open} open")
-            } else {
-                let matches = self.tasks.iter().filter(|t| Self::task_matches(t, &query)).count();
-                if matches == 1 { "1 match".into() } else { format!("{matches} matches") }
-            };
             let available = (end - tx - 6.0).max(0.0);
-            let count_w = (p.measure(Face::Ui, m.text_small, &count) + 2.0).min(available);
-            let tw = p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, cy, &tt, pal.text, (available - count_w - 8.0).max(0.0));
+            let count_w = count_w.min(available);
+            let tw = p.text(Face::Semibold, title_size, tx, cy, &title, pal.text, (available - count_w - 8.0).max(0.0));
             p.text(Face::Ui, m.text_small, tx + tw + 8.0, cy + 1.0, &count, pal.muted, count_w);
         } else {
             // Keep date navigation and a readable heading before the view selector.
@@ -3473,9 +3497,20 @@ impl Page {
 
     // ---------------- tasks ----------------
 
+    fn tasks_count(&self) -> String {
+        let query = self.query.trim().to_lowercase();
+        if query.is_empty() {
+            let open = self.tasks.iter().filter(|t| !t.finished && !self.task_pending(t)).count();
+            format!("{open} open")
+        } else {
+            let matches = self.tasks.iter().filter(|task| Self::task_matches(task, &query)).count();
+            if matches == 1 { "1 match".into() } else { format!("{matches} matches") }
+        }
+    }
+
     fn draw_tasks(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, focused: bool) {
         self.sync_panel();
-        if let Some(panel) = self.task_panel.as_mut().filter(|_| body.w < TASKS_DETAILS_W + TASK_LIST_MIN_W) {
+        if let Some(panel) = self.task_panel.as_mut().filter(|_| compact_task_pane(body.w)) {
             panel.draw(p, pal, body, m, focused, self.today, true);
             return;
         }
@@ -4737,6 +4772,42 @@ mod tests {
         p.close_task_panel();
         fixloop_draw(&mut p, 620, 560, 104.0);
         assert!(task_row(&p, "t1").w > 320.0);
+    }
+
+    #[test]
+    fn pr66_compact_search_shows_matches_and_saves_the_detail() {
+        let mut page = with_tasks();
+        page.set_view(View::Tasks);
+        page.select_task(Some("t1".into()));
+        page.task_panel.as_mut().unwrap().set_notes("Keep the notes");
+        page.set_query("plants".into());
+        fixloop_draw(&mut page, 620, 560, 104.0);
+
+        let act = page.submit_search("plants".into(), 516.0);
+        assert!(matches!(act, Act::TaskPatch(id, patch) if id == "t1" && patch["description"] == "Keep the notes"));
+        assert!(page.task_panel.is_none());
+        fixloop_draw(&mut page, 620, 560, 104.0);
+        assert!(task_row(&page, "t1").w > 320.0);
+        assert!(!page.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(id, _) if id == "t2")));
+
+        page.select_task(Some("t1".into()));
+        page.submit_search("plants".into(), 995.0);
+        assert!(page.task_panel.is_some(), "wide results already have their own pane");
+    }
+
+    #[test]
+    fn pr66_compact_tasks_header_reserves_room_for_title_and_matches() {
+        let mut page = with_tasks();
+        page.set_view(View::Tasks);
+        let task = page.tasks[0].clone();
+        page.tasks = (0..7).map(|i| TaskItem { id: format!("task-{i}"), ..task.clone() }).collect();
+        page.set_query("plants".into());
+
+        fixloop_draw(&mut page, 620, 560, 104.0);
+        assert!(!page.hits.iter().any(|(h, _)| matches!(h, Hit::Seg(..))));
+        assert!(page.toolbar_hidden.iter().any(|(_, action)| matches!(action, MenuAct::View(View::Tasks))));
+        fixloop_draw(&mut page, 1280, 800, 285.0);
+        assert!(page.hits.iter().any(|(h, _)| matches!(h, Hit::Seg(..))));
     }
 
     #[test]

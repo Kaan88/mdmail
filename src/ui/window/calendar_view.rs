@@ -398,6 +398,15 @@ impl Shell {
         self.cal_expand();
     }
 
+    pub(super) fn cal_submit_search(&mut self, cx: &mut Cx<'_, Msg>) {
+        let width = self.frame(cx).content.w;
+        let query = self.search.text().to_owned();
+        if let Some(page) = self.cal.page.as_mut().filter(|page| page.view == View::Tasks) {
+            let act = page.submit_search(query, width);
+            self.cal_act(cx, act);
+        }
+    }
+
     /// A dialog of the Calendar screen is up.
     pub(super) fn cal_modal(&self) -> bool { self.cal_on() && self.cal.modal() }
 
@@ -443,18 +452,9 @@ impl Shell {
     /// The rail's Calendar.
     pub(super) fn open_calendar(&mut self) {
         let notice = self.leave_settings_notice();
-        let returning = self.view != RailItem::Calendar;
-        // a leave of the mail page records what its list showed at its top (`mail_page_left`,
-        // only from the mail page: a hop between two other pages keeps the snapshot)
-        self.mail_page_left();
-        self.view = RailItem::Calendar;
-        self.status.clear();
         if self.cal.page.is_none() { self.cal.page = Some(self.cal_new_page()); }
-        if returning {
-            let query = &self.cal.page.as_ref().unwrap().query;
-            if query.is_empty() { self.search.clear(); }
-            else { self.search.field_mut().set_text(query); }
-        }
+        self.switch_view(RailItem::Calendar);
+        self.status.clear();
         self.cal_load(false);
         // the calendar settings may have changed while away (Settings is a view of its own)
         self.cal_sync();
@@ -842,6 +842,10 @@ impl Shell {
         if let Some(id) = self.cal.page.as_ref().filter(|p| p.details.is_some()).and_then(|p| p.sel.clone()) {
             let d = self.cal_details(&id);
             if let Some(p) = self.cal.page.as_mut() { p.details = d; }
+        }
+        if let Some(act) = self.cal.page.as_mut().and_then(Page::close_task_outside_results) {
+            self.cal_new_subtasks();
+            self.cal_task_act(act, Instant::now());
         }
     }
 
@@ -3690,6 +3694,74 @@ mod tests {
         shell.open_calendar();
         assert_eq!(shell.search.text(), "Dentist");
         assert_eq!(shell.cal.page.as_ref().unwrap().query, "Dentist");
+    }
+
+    #[test]
+    fn pr66_rail_search_keeps_each_views_query_with_its_results() {
+        let mut shell = task_tick_shell();
+        shell.view = RailItem::Mail;
+        shell.searching = Some("contract".into());
+        shell.search.field_mut().set_text("unsubmitted mail text");
+        shell.timers.arm(Timer::Search, Instant::now());
+
+        for calendar_query in ["Dentist", ""] {
+            shell.cal.page.as_mut().unwrap().query = calendar_query.into();
+            shell.open_calendar();
+            assert_eq!(shell.search.text(), calendar_query);
+            assert!(!shell.timers.is_armed(Timer::Search));
+            shell.switch_view(RailItem::Mail);
+            assert_eq!(shell.search.text(), "contract");
+            assert_eq!(shell.searching.as_deref(), Some("contract"));
+        }
+
+        let mut contacts = crate::ui::contacts_page::Page::new();
+        contacts.search.field_mut().set_text("Ada");
+        shell.contacts.page = Some(contacts);
+        shell.switch_view(RailItem::Contacts);
+        assert_eq!(shell.search.text(), "Ada");
+        shell.switch_view(RailItem::Mail);
+        assert_eq!(shell.search.text(), "contract");
+
+        shell.cal.page.as_mut().unwrap().query = "Dentist".into();
+        shell.open_calendar();
+        shell.switch_view(RailItem::Contacts);
+        assert_eq!(shell.search.text(), "Ada");
+        shell.open_calendar();
+        assert_eq!(shell.search.text(), "Dentist");
+    }
+
+    #[test]
+    fn pr66_tasks_reentry_flushes_detail_outside_week_search() {
+        let mut shell = task_tick_shell();
+        let page = shell.cal.page.as_mut().unwrap();
+        page.set_view(View::Tasks);
+        page.select_task(Some("a".into()));
+        page.set_view(View::Week);
+        page.set_query("Dentist".into());
+        page.task_panel.as_mut().unwrap().set_notes("Keep the task notes");
+        page.set_view(View::Tasks);
+        shell.cal_expand();
+
+        assert!(shell.cal.page.as_ref().unwrap().task_panel.is_none());
+        assert_eq!(shell.cal.events[0]["description"], "Keep the task notes");
+    }
+
+    #[test]
+    fn pr66_task_refresh_flushes_detail_when_it_stops_matching() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Book the lake house");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        let page = shell.cal.page.as_mut().unwrap();
+        page.set_query("lake".into());
+        page.select_task(Some("a".into()));
+        page.task_panel.as_mut().unwrap().set_notes("Keep the task notes");
+
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Call Ivo");
+        shell.cal_sync();
+        assert!(shell.cal.page.as_ref().unwrap().task_panel.is_none());
+        assert_eq!(shell.cal.events[0]["title"], "Call Ivo");
+        assert_eq!(shell.cal.events[0]["description"], "Keep the task notes");
     }
 
     #[test]

@@ -1777,7 +1777,9 @@ impl Shell {
         if changed { self.tab = Tab::All; }
         // Settings > Message list > Clear search when switching folders: off keeps the search and
         // runs it again in the folder opened (the same folder, or an emptied search, still clears)
-        let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
+        let mail_search_visible = self.view == RailItem::Mail;
+        let keep_search = changed && self.searching.is_some()
+            && (!mail_search_visible || !self.search.text().trim().is_empty())
             && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
         // opened from its Favourites row: that row keeps the selection, the tree is not unfolded
         let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
@@ -1790,8 +1792,8 @@ impl Shell {
             let hits = self.demo_search(&text, true);
             return self.load_list(cx, filter, hits);
         }
-        if self.searching.take().is_some() || !self.search.text().is_empty() {
-            self.search.field_mut().set_text("");
+        if self.searching.take().is_some() || mail_search_visible && !self.search.text().is_empty() {
+            if mail_search_visible { self.search.field_mut().set_text(""); }
             self.timers.cancel(Timer::Search);
         }
         let demo = self.demo_tabbed(DemoList::Folder(id.to_string()));
@@ -2029,6 +2031,7 @@ impl Shell {
     /// or the folder's own list comes back when the text was emptied.
     pub(super) fn run_search(&mut self, cx: &mut Cx<'_, Msg>, record: bool) {
         self.timers.cancel(Timer::Search);
+        if self.view != RailItem::Mail { return; }
         match search_step(self.search.text(), self.searching.as_deref()) {
             SearchStep::Nothing => {}
             SearchStep::Restore => {
@@ -3026,15 +3029,23 @@ impl Shell {
     /// (`mail_page_left`); coming back to it, mail that arrived while it was hidden brings
     /// the list back to its top (`mail_page_returned`). True when it scrolled.
     fn switch_view(&mut self, view: RailItem) -> bool {
-        if view == RailItem::Mail && self.view != RailItem::Mail {
-            let scrolled = self.mail_page_returned();
-            self.view = view;
-            scrolled
-        } else {
-            self.mail_page_left();
-            self.view = view;
-            false
-        }
+        if self.view == view { return false; }
+        self.mail_page_left();
+        self.timers.cancel(Timer::Search);
+        self.search_input.cancel();
+        self.sx.geo = None;
+        self.sx.closed = true;
+        self.sx.active = -1;
+        let query = match view {
+            RailItem::Mail => self.searching.as_deref(),
+            RailItem::Calendar => self.cal.page.as_ref().map(|page| page.query.as_str()),
+            RailItem::Contacts => self.contacts.page.as_ref().map(|page| page.search.text()),
+            RailItem::Files => self.files.page.as_ref().map(|page| page.query.as_str()),
+            _ => None,
+        };
+        self.search.field_mut().set_text(query.unwrap_or_default());
+        self.view = view;
+        view == RailItem::Mail && self.mail_page_returned()
     }
 
     /// Leaving the mail page for another: the ids of the rows its list had loaded, so the
@@ -3344,7 +3355,16 @@ impl Shell {
                 && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::Compose => {
                 self.compose_new(cx, "", "", "", "", "");
             }
-            KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),
+            KeyName::Enter if focused == Some(Fid::Search) => {
+                if self.cal_on() && !self.cal_modal() && !k.repeat { self.cal_submit_search(cx); }
+                else if self.view == RailItem::Mail { self.run_search(cx, true); }
+            }
+            KeyName::Escape if focused == Some(Fid::Search) && self.view != RailItem::Mail => {
+                if !self.search.text().is_empty() {
+                    self.search.clear();
+                    self.title_search_edited(cx);
+                }
+            }
             // Escape in the search field clears it (the folder's list comes back), then leaves it
             KeyName::Escape if focused == Some(Fid::Search) => {
                 if self.search.text().is_empty() && self.searching.is_none() {
@@ -3749,7 +3769,6 @@ impl Shell {
                 self.menu = None;
                 cx.request_redraw_all();
             }
-            FieldOutcome::Edited if self.cal_on() => self.cal_search(cx),
             FieldOutcome::Edited if self.title_search_edited(cx) => {}
             FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
             _ => {}
@@ -4203,6 +4222,7 @@ impl Shell {
             }
             "search" => {
                 self.search.field_mut().set_text(rest);
+                if self.title_search_edited(cx) { return Some("ok".into()); }
                 self.run_search(cx, false);
                 format!("ok {} found", mail::list_counts().0)
             }
