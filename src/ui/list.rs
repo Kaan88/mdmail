@@ -23,9 +23,12 @@ use mdshared_ui::sections::{Entry, Sections};
 use mdshared_ui::select::Selection;
 use mdshared_ui::theme::Palette;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// How close to the end of the loaded rows the view may come before the next page is asked for.
 pub const MORE_AHEAD: usize = 15;
+const ROW_ACTION_ARM_MS: u64 = 300;
+const DENSE_MARK_OFFSET: f32 = 13.0;
 
 /// A group of rows under one heading (none: a list with no date groups).
 #[derive(Clone, Debug, PartialEq)]
@@ -57,7 +60,7 @@ pub struct MessageList {
     /// A ticked row pressed on its tick: it leaves the selection on release (`release_tick`).
     untick: Option<usize>,
     /// The row buttons actually drawn, including keyboard-revealed buttons.
-    painted_actions: Vec<(String, RowAction, Rect)>,
+    painted_actions: Vec<PaintedAction>,
     row_h: f32,
     row_scale: f32,
     head_h: f32,
@@ -204,9 +207,12 @@ impl MessageList {
         Some(Rect::new(r.x + 6.0 + 14.0, r.y + pad + 2.0, side, side))
     }
 
-    /// The avatar of row `r` in `area` holds `(x, y)` (with 4 px around it): where a click checks.
-    pub fn on_avatar(&self, area: Rect, r: usize, x: f32, y: f32) -> bool {
-        self.row_rect(area, r).and_then(|b| self.avatar_rect(b)).is_some_and(|a| a.inset(-4.0).contains(x, y))
+    /// The avatar or visible dense checkmark: where a click changes the checks.
+    pub fn on_tick(&self, area: Rect, r: usize, x: f32, y: f32) -> bool {
+        let Some(rect) = self.row_rect(area, r) else { return false };
+        if let Some(avatar) = self.avatar_rect(rect) { return avatar.inset(-4.0).contains(x, y); }
+        self.checks() && self.sel.contains(r)
+            && Rect::new(rect.x + DENSE_MARK_OFFSET - 7.0, rect.cy() - 7.0, 14.0, 14.0).contains(x, y)
     }
 
     /// Lays out the gaps under the rows they sit above: each gap is extra height on its row's
@@ -429,8 +435,7 @@ impl MessageList {
             Entry::Heading(g) => Some(Hit::Heading(g)),
             Entry::Row { .. } => {
                 let r = self.row_of_entry(e)?;
-                // on the avatar (Bulwark's check): the click that follows checks the row (see `click`)
-                if self.avatar_rect(self.row_box(area, e)).is_some_and(|a| a.inset(-4.0).contains(x, y)) { self.tick_at.set(Some(r)); }
+                if self.on_tick(area, r, x, y) { self.tick_at.set(Some(r)); }
                 Some(Hit::Row(r))
             }
         }
@@ -507,7 +512,7 @@ impl MessageList {
     /// leaves the selection. True when the selection changed.
     pub fn release_tick(&mut self, area: Rect, x: f32, y: f32) -> bool {
         let Some(r) = self.untick.take() else { return false };
-        let on = self.on_avatar(area, r, x, y);
+        let on = self.on_tick(area, r, x, y);
         if on && self.sel.contains(r) { self.sel.toggle(r); }
         if self.sel.is_empty() { self.checking = false; }
         on
@@ -522,10 +527,15 @@ impl MessageList {
         self.untick = None;
     }
 
-    pub fn action_was_painted(&self, index: usize, action: RowAction, x: f32, y: f32) -> bool {
-        self.rows.get(index).is_some_and(|row| self.painted_actions.iter().any(|(id, a, rect)|
-            *id == row.id && *a == action && rect.contains(x, y)))
+    pub fn action_accepts_press(&self, index: usize, action: RowAction, point: (f32, f32), pointer: (f32, f32), now: Instant) -> bool {
+        let Some(row) = self.rows.get(index) else { return false };
+        let visible = || self.painted_actions.iter().filter(|part| part.id == row.id && part.action == action);
+        let Some(part) = visible().find(|part| part.visible.contains(point.0, point.1)) else { return false };
+        visible().any(|p| p.bounds == part.bounds && p.visible.contains(pointer.0, pointer.1))
+            && (!action.needs_dwell() || now.saturating_duration_since(part.since) >= Duration::from_millis(ROW_ACTION_ARM_MS))
     }
+
+    pub fn clear_action_paint(&mut self) { self.painted_actions.clear(); }
 
     pub fn select_all(&mut self) { self.sel.select_all(self.rows.len()); }
 
@@ -613,6 +623,13 @@ pub struct Look {
 pub enum RowAction { More, Delete, Star, Read, Archive, Tag, Spam, CopyCode }
 
 impl RowAction {
+    fn needs_dwell(self) -> bool {
+        match self {
+            Self::Delete | Self::Archive | Self::Spam => true,
+            Self::Star | Self::Read | Self::More | Self::Tag | Self::CopyCode => false,
+        }
+    }
+
     fn from_pref(key: &str) -> Option<Self> {
         Some(match key {
             "delete" => Self::Delete, "star" => Self::Star, "markRead" => Self::Read,
@@ -768,8 +785,7 @@ impl RowControls {
     }
 
     pub fn action_menu_anchor(&self, r: Rect, m: &Metrics, row: &Mail, action: RowAction, width: f32) -> (f32, f32) {
-        let button = if action == RowAction::More { self.rect_of(r, m, row, action) }
-            else { self.more_rect(r, m) }.unwrap_or(r);
+        let button = self.rect_of(r, m, row, action).unwrap_or(r);
         ((button.right() - width).max(r.x), button.bottom())
     }
 }
@@ -789,23 +805,39 @@ fn compact_columns(controls: &RowControls, geo: &super::skeleton::RowGeo, m: &Me
     (controls.compact_text_left(geo, m, show_actions), controls.compact_subject_x(geo))
 }
 
-// A repaint invalidates just the part of a hit rectangle it covers. Keep any pieces of the
-// presented button outside the damage, including when only the neighbouring row is redrawn.
-fn forget_painted_actions(parts: &mut Vec<(String, RowAction, Rect)>, damage: Rect) {
-    let mut clipped = Vec::new();
-    parts.retain(|(id, action, r)| {
-        let Some(cut) = mdshared_ui::a11y::clip(*r, damage) else { return true };
-        for rem in [
+#[derive(Clone)]
+struct PaintedAction {
+    id: String,
+    action: RowAction,
+    bounds: Rect,
+    visible: Rect,
+    since: Instant,
+}
+
+fn outside(r: Rect, damage: Rect) -> impl Iterator<Item = Rect> {
+    let pieces = match mdshared_ui::a11y::clip(r, damage) {
+        None => [r, Rect::default(), Rect::default(), Rect::default()],
+        Some(cut) => [
             Rect::new(r.x, r.y, r.w, cut.y - r.y),
             Rect::new(r.x, cut.bottom(), r.w, r.bottom() - cut.bottom()),
             Rect::new(r.x, cut.y, cut.x - r.x, cut.h),
             Rect::new(cut.right(), cut.y, r.right() - cut.right(), cut.h),
-        ] {
-            if rem.w > 0.0 && rem.h > 0.0 { clipped.push((id.clone(), *action, rem)); }
+        ],
+    };
+    pieces.into_iter().filter(|piece| piece.w > 0.0 && piece.h > 0.0)
+}
+
+/// Keep the first paint time at pixels that still show the same button. A newly exposed
+/// portion starts its own dwell, even if a different part of the button was visible before.
+fn record_painted_action(parts: &mut Vec<PaintedAction>, previous: &[PaintedAction], id: &str, action: RowAction, bounds: Rect, visible: Rect, now: Instant) {
+    let mut fresh = vec![visible];
+    for old in previous.iter().filter(|old| old.id == id && old.action == action && old.bounds == bounds) {
+        if let Some(overlap) = mdshared_ui::a11y::clip(visible, old.visible) {
+            parts.push(PaintedAction { visible: overlap, ..old.clone() });
+            fresh = fresh.into_iter().flat_map(|rect| outside(rect, overlap)).collect();
         }
-        false
-    });
-    parts.extend(clipped);
+    }
+    parts.extend(fresh.into_iter().map(|visible| PaintedAction { id: id.to_owned(), action, bounds, visible, since: now }));
 }
 
 /// A rounded avatar tile with the sender's letters, as the mockups draw it.
@@ -816,7 +848,7 @@ pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: 
 }
 
 /// Draws the rows the view shows in `area`, the sticky heading over them and the scrollbar.
-pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut MessageList, look: &Look, sender_look: &super::senders::Look, pointer_in: bool) {
+pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut MessageList, look: &Look, sender_look: &super::senders::Look, pointer_in: bool, now: Instant) {
     let pal = cols.pal;
     list.set_view(area.h);
     let clip = p.clip(area);
@@ -830,7 +862,9 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     let compact_text = [compact_columns(&controls, &compact_geo, m, false), compact_columns(&controls, &compact_geo, m, true)];
     let (x0, y0, x1, y1) = clip;
     let damage = Rect::new(x0 as f32 / p.scale, y0 as f32 / p.scale, (x1 - x0) as f32 / p.scale, (y1 - y0) as f32 / p.scale);
-    forget_painted_actions(&mut list.painted_actions, damage);
+    let previous = std::mem::take(&mut list.painted_actions);
+    list.painted_actions.extend(previous.iter().flat_map(|part| outside(part.visible, damage)
+        .map(|visible| PaintedAction { visible, ..part.clone() })));
     let sticky = list.sticky(area);
     let top = sticky.as_ref().map_or(area.y, |(_, r)| area.y.max(r.bottom()));
     let visible = Rect::new(area.x, top, (area.w - 8.0).max(0.0), (area.bottom() - top).max(0.0));
@@ -866,14 +900,18 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 })
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
                 let code = controls.code_rect(r, m, row);
+                if let Some(clip) = paint {
+                    for (action, rect) in parts.iter().copied().chain(code.map(|r| (RowAction::CopyCode, r))) {
+                        if let Some(hit) = mdshared_ui::a11y::clip(rect, clip) {
+                            record_painted_action(&mut list.painted_actions, &previous, &row.id, action, rect, hit, now);
+                        }
+                    }
+                }
                 super::kit::animate(p, super::kit::key(("list-row", row.list_key())), r, super::kit::Ix::of(hot, look.pressed), |p, h, pr| {
                     draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, (left, subject_x, right), code, controls.more, replace_status);
                 });
                 for (action, rect) in parts {
                     let blocked = hot && look.blocked_buttons.contains(&action);
-                    if let Some(hit) = paint.and_then(|clip| mdshared_ui::a11y::clip(rect, clip)) {
-                        list.painted_actions.push((row.id.clone(), action, hit));
-                    }
                     if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
                         p.rbox(rect, tk::RADIUS_SM, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
                     }
@@ -984,7 +1022,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // the unread dot, left 4 at the middle of the row (the open row keeps it too); a checked
     // one-line row (no avatar to turn) shows a small check there instead
     if dense && st.check > 0.0 {
-        p.icon(icons::CHECK, 10.0, b.x + 7.0, b.cy(), mix(base, pal.accent, st.check));
+        p.icon(icons::CHECK, 10.0, r.x + DENSE_MARK_OFFSET, b.cy(), mix(base, pal.accent, st.check));
     } else if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), tk::RADIUS_XS, pal.accent); }
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
@@ -997,13 +1035,8 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     if dense {
         let size = if r.h < 30.0 * m.text_scale.max(1.0) { m.text_small } else { m.text };
         let y = b.cy();
-        let status_left = sx + (108.0 * m.text_scale).min((right - sx).max(0.0) * 0.65);
-        let time_width = p.measure(Face::Ui, m.text_small, &row.time);
-        let mx = if replace_status || right - time_width - 8.0 < status_left { right } else {
-            p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
-            marks(p, &pal, row, right - time_width - 8.0, y, 21.0, status_left)
-        };
-        p.text(strong, size, sender_x, y, &sender, sender_c, (sx - sender_x - 12.0).max(0.0));
+        let mx = if replace_status { right } else { compact_status(p, &pal, m, row, sx, right, y) };
+        p.text(strong, size, sender_x, y, &sender, sender_c, (sx.min(mx) - sender_x - 12.0).max(0.0));
         let room = (mx - sx).max(0.0);
         if room > 0.0 {
             let (text, hits) = subject();
@@ -1024,7 +1057,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     draw_avatar_check(p, cols, geo.avatar, &row.sender, &row.initials, st.check, st.avatar_hot && st.check <= 0.0, pic.as_ref());
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
-    let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0, f32::NEG_INFINITY);
+    let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
     p.text(strong, m.text, sender_x, y1, &sender, sender_c, (mx - sender_x - 4.0).max(0.0));
     let right = geo.right - if more { 30.0 } else { 0.0 };
     // line 2: subject and the conversation's size
@@ -1096,18 +1129,33 @@ pub(super) fn draw_hit_text(p: &mut Painter, pal: &Palette, face: Face, size: f3
 }
 
 /// The star and the clip, right to left from `mx`; answers where they end.
-fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: f32, left: f32) -> f32 {
-    for (on, icon, ink) in [
+fn compact_status(p: &mut Painter, pal: &Palette, m: &Metrics, row: &Mail, subject: f32, right: f32, y: f32) -> f32 {
+    const STEP: f32 = 21.0;
+    const GAP: f32 = 8.0;
+    let mark_width = row_marks(pal, row).count() as f32 * STEP;
+    let date_room = (right - subject - mark_width - GAP).max(0.0);
+    let time = p.measure(Face::Ui, m.text_small, &row.time).min(date_room);
+    let right = if time > 0.0 {
+        p.text(Face::Ui, m.text_small, right - time, y, &row.time, pal.muted, time);
+        right - time - GAP
+    } else { right };
+    marks(p, pal, row, right, y, STEP)
+}
+
+fn row_marks(pal: &Palette, row: &Mail) -> impl Iterator<Item = (&'static str, Rgb)> {
+    [
         (row.pinned, mdshared_ui::glyph::PIN, pal.accent),
         (row.flagged, icons::STAR, tk::STAR),
         (row.attach, icons::CLIP, pal.muted),
         (row.conversation.is_some() && row.answered, icons::REPLY, pal.muted),
         (row.conversation.is_some() && row.forwarded, icons::FWD, pal.muted),
-    ] {
-        if on && mx - step >= left {
-            p.icon(icon, 13.0, mx - 6.0, y, ink);
-            mx -= step;
-        }
+    ].into_iter().filter_map(|(on, icon, ink)| on.then_some((icon, ink)))
+}
+
+fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: f32) -> f32 {
+    for (icon, ink) in row_marks(pal, row) {
+        p.icon(icon, 13.0, mx - 6.0, y, ink);
+        mx -= step;
     }
     mx
 }
@@ -1115,6 +1163,126 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn pr65_17_destructive_quick_actions_require_300_ms_of_visible_time() {
+        let mut list = list(&[("", 1)], 200.0);
+        let id = list.rows[0].id.clone();
+        let metrics = Metrics::default();
+        let first_frame = Instant::now();
+        let mut early = Vec::new();
+        for height in [26.0, 32.0, 78.0, 86.0] {
+            for corner in [None, Some("top-left"), Some("top-right"), Some("bottom-left"), Some("bottom-right")] {
+                for more in [false, true] {
+                    let controls = RowControls { more, floating: corner.is_some(), corner: corner.unwrap_or("").into(),
+                        actions: vec![RowAction::Delete, RowAction::Archive, RowAction::Spam] };
+                    let row = Rect::new(285.0, 193.0, 995.0, height);
+                    for action in [RowAction::Delete, RowAction::Archive, RowAction::Spam] {
+                        let button = controls.rect_of(row, &metrics, &list.rows[0], action).unwrap();
+                        let point = (button.cx(), button.cy());
+                        list.painted_actions.clear();
+                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, first_frame);
+                        for ms in [16, 40, 299, 300, 301] {
+                            let accepted = list.action_accepts_press(0, action, point, point, first_frame + Duration::from_millis(ms));
+                            if accepted != (ms >= 300) { early.push((height, corner, more, action, ms)); }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(early.is_empty(), "{} incorrect decisions. First cases: {:?}", early.len(), &early[..early.len().min(6)]);
+    }
+
+    #[test]
+    fn pr65_17_repaint_preserves_dwell_only_where_the_same_action_was_visible() {
+        let mut list = list(&[("", 2)], 200.0);
+        let id = list.rows[0].id.clone();
+        let bounds = Rect::new(10.0, 10.0, 26.0, 22.0);
+        let upper = Rect::new(10.0, 10.0, 26.0, 11.0);
+        let start = Instant::now();
+        let later = start + Duration::from_millis(280);
+        let now = start + Duration::from_millis(300);
+        let first = (20.0, 15.0);
+        let exposed = (20.0, 25.0);
+        let mut previous = Vec::new();
+        record_painted_action(&mut previous, &[], &id, RowAction::Delete, bounds, upper, start);
+        record_painted_action(&mut list.painted_actions, &previous, &id, RowAction::Delete, bounds, bounds, later);
+        assert!(list.action_accepts_press(0, RowAction::Delete, first, first, now));
+        assert!(!list.action_accepts_press(0, RowAction::Delete, exposed, exposed, now));
+        assert!(!list.action_accepts_press(0, RowAction::Delete, first, (0.0, 0.0), now));
+        assert!(!list.action_accepts_press(1, RowAction::Delete, first, first, now));
+        list.clear_action_paint();
+        record_painted_action(&mut list.painted_actions, &[], &id, RowAction::Delete, bounds, bounds, later);
+        assert!(!list.action_accepts_press(0, RowAction::Delete, first, first, now));
+
+        for action in [RowAction::Star, RowAction::Read, RowAction::More, RowAction::Tag] {
+            list.clear_action_paint();
+            record_painted_action(&mut list.painted_actions, &[], &id, action, bounds, bounds, now);
+            assert!(!list.action_accepts_press(0, action, first, (0.0, 0.0), now));
+            assert!(list.action_accepts_press(0, action, first, first, now));
+        }
+    }
+
+    #[test]
+    fn pr65_18_pressing_a_dense_tick_keeps_the_other_49_checks() {
+        for height in [26.0, 32.0] {
+            let mut list = MessageList::new(height, 28.0);
+            let area = Rect::new(285.0, 80.0, 382.0, 620.0);
+            list.set_view(area.h);
+            list.replace(rows(&[("", 50)]));
+            list.select_all();
+            let row = list.row_rect(area, 2).unwrap();
+            let (x, y) = (row.x + 13.0, row.cy());
+            assert_eq!(list.hit(area, x, y), Some(Hit::Row(2)));
+            list.click(2, Mods::default());
+            assert!(list.release_tick(area, x, y), "the painted checkmark must be clickable at {height}px");
+            assert_eq!(list.selected_count(), 49);
+            assert!(!list.sel.contains(2));
+            list.hit(area, row.x + 24.0, y);
+            list.click(2, Mods::default());
+            assert_eq!(list.sel.single(), Some(2), "the neighbouring sender still opens the row");
+        }
+    }
+
+    #[test]
+    fn pr65_19_compact_status_reserves_all_marks_with_persistent_more() {
+        let metrics = Metrics::default();
+        let palette = Colours::new(false).pal;
+        let mut bmp = mdshared_text::Bitmap::new(400, 55);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let controls = compact_left_controls(true);
+        for height in [26.0, 32.0] {
+            let rect = Rect::new(0.0, 0.0, 382.0, height);
+            let geo = super::super::skeleton::row_geo(rect, &metrics);
+            let more = controls.more_rect(rect, &metrics).unwrap();
+            let right = more.x - 4.0;
+            let marked = Mail { time: "Yesterday".into(), flagged: true, attach: true,
+                answered: true, conversation: Some("thread".into()), ..Mail::default() };
+            let plain = Mail { time: marked.time.clone(), ..Mail::default() };
+            let subject = controls.compact_subject_x(&geo);
+            let end = |p: &mut Painter, row: &Mail| compact_status(p, &palette, &metrics, row, subject, right, geo.b.cy());
+            let plain_end = end(&mut painter, &plain);
+            let marked_end = end(&mut painter, &marked);
+            assert_eq!(plain_end - marked_end, 3.0 * 21.0, "reserve a star, paperclip, and reply mark at {height}px");
+        }
+    }
+
+    #[test]
+    fn pr65_20_tag_picker_hangs_from_the_left_floating_tag_button() {
+        for more in [false, true] {
+            let mut controls = compact_left_controls(more);
+            controls.actions.push(RowAction::Tag);
+            let metrics = Metrics::default();
+            let row = Rect::new(285.0, 193.0, 995.0, 26.0);
+            let message = Mail::default();
+            let button = controls.rect_of(row, &metrics, &message, RowAction::Tag).unwrap();
+            let (x, y) = controls.action_menu_anchor(row, &metrics, &message, RowAction::Tag, 260.0);
+            assert_eq!(y, button.bottom());
+            assert!((x..x + 260.0).contains(&button.cx()), "the picker belongs below Tag (persistent More={more})");
+        }
+    }
 
     fn compact_left_controls(more: bool) -> RowControls {
         RowControls {
@@ -1388,7 +1556,7 @@ mod tests {
         l.replace(rows(&[("", 5)]));
         let area = Rect::new(0.0, 0.0, 300.0, 400.0);
         let r = l.row_rect(area, 1).unwrap();
-        assert!(!l.on_avatar(area, 1, r.x + 26.0, r.cy()));
+        assert!(!l.on_tick(area, 1, r.x + 26.0, r.cy()));
         l.hit(area, r.x + 26.0, r.cy());
         l.click(1, Mods::default());
         assert!(!l.checks());

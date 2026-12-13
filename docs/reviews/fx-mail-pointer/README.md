@@ -61,3 +61,19 @@ The captures use the Windows demo at 1280 × 800 with disposable profiles on pri
 | PR65-15 | Reader after returning to one check | [Before](round-four/PR65-15-restored-before-light.png) · [After](round-four/PR65-15-restored-after-light.png) | [Before](round-four/PR65-15-restored-before-dark.png) · [After](round-four/PR65-15-restored-after-dark.png) |
 | PR65-16 | Delete visible from keyboard focus | [Before](round-four/PR65-16-keyboard-focus-before-light.png) · [After](round-four/PR65-16-keyboard-focus-after-light.png) | [Before](round-four/PR65-16-keyboard-focus-before-dark.png) · [After](round-four/PR65-16-keyboard-focus-after-dark.png) |
 | PR65-16 | Result of the first pointer click | [Before](round-four/PR65-16-keyboard-click-before-light.png) · [After](round-four/PR65-16-keyboard-click-after-light.png) | [Before](round-four/PR65-16-keyboard-click-before-dark.png) · [After](round-four/PR65-16-keyboard-click-after-dark.png) |
+
+## PR #65 fifth review
+
+The Windows demo ran at 1280 × 800 on private desktops with disposable profiles. The timed sequence shows the same sender click opening the invitation at 40 ms and intentionally moving it to Trash at 380 ms. The Rust tests use a controlled clock for the exact 300 ms boundary.
+
+| Finding | Captured state | Light | Dark |
+| --- | --- | --- | --- |
+| PR65-17 | Idle sender before pointer entry | [Before](round-five/PR65-17-idle-before-light.png) · [After](round-five/PR65-17-idle-after-light.png) | [Before](round-five/PR65-17-idle-before-dark.png) · [After](round-five/PR65-17-idle-after-dark.png) |
+| PR65-17 | Delete revealed beneath the pointer | [Before](round-five/PR65-17-revealed-before-light.png) · [After](round-five/PR65-17-revealed-after-light.png) | [Before](round-five/PR65-17-revealed-before-dark.png) · [After](round-five/PR65-17-revealed-after-dark.png) |
+| PR65-17 | Click after a 40 ms approach | [Before](round-five/PR65-17-click-40ms-before-light.png) · [After](round-five/PR65-17-click-40ms-after-light.png) | [Before](round-five/PR65-17-click-40ms-before-dark.png) · [After](round-five/PR65-17-click-40ms-after-dark.png) |
+| PR65-17 | Click after a 380 ms approach | [Before](round-five/PR65-17-click-380ms-before-light.png) · [After](round-five/PR65-17-click-380ms-after-light.png) | [Before](round-five/PR65-17-click-380ms-before-dark.png) · [After](round-five/PR65-17-click-380ms-after-dark.png) |
+| PR65-18 | 50 checks before the click | [Before](round-five/PR65-18-50-checks-before-light.png) · [After](round-five/PR65-18-50-checks-after-light.png) | [Before](round-five/PR65-18-50-checks-before-dark.png) · [After](round-five/PR65-18-50-checks-after-dark.png) |
+| PR65-18 | Click on Delia’s checkmark | [Before](round-five/PR65-18-uncheck-before-light.png) · [After](round-five/PR65-18-uncheck-after-light.png) | [Before](round-five/PR65-18-uncheck-before-dark.png) · [After](round-five/PR65-18-uncheck-after-dark.png) |
+| PR65-19 | Idle rows with persistent More | [Before](round-five/PR65-19-idle-status-before-light.png) · [After](round-five/PR65-19-idle-status-after-light.png) | [Before](round-five/PR65-19-idle-status-before-dark.png) · [After](round-five/PR65-19-idle-status-after-dark.png) |
+| PR65-20 | Tag button in the wide left-floating row | [Before](round-five/PR65-20-tag-button-before-light.png) · [After](round-five/PR65-20-tag-button-after-light.png) | [Before](round-five/PR65-20-tag-button-before-dark.png) · [After](round-five/PR65-20-tag-button-after-dark.png) |
+| PR65-20 | Picker after clicking Tag | [Before](round-five/PR65-20-tag-picker-before-light.png) · [After](round-five/PR65-20-tag-picker-after-light.png) | [Before](round-five/PR65-20-tag-picker-before-dark.png) · [After](round-five/PR65-20-tag-picker-after-dark.png) |

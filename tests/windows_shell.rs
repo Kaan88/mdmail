@@ -317,6 +317,30 @@ fn pr65_13_entry_press_never_arms_an_unpainted_row_action() {
 }
 
 #[test]
+fn pr65_17_early_clicks_open_the_sender_and_300_ms_enables_delete() {
+    let mut test = PointerDemo::start();
+    test.density(0);
+    test.actions(Some(1), false);
+    let (x, y, h) = test.row_coordinates(DELIA);
+    let (x, y) = (x + 33.0, y + h / 2.0);
+    for ms in [16, 40, 299, 300] {
+        test.send("hover 680 100");
+        test.send("row-action-clock start");
+        test.repaint();
+        test.send(&format!("hover {x} {y}"));
+        test.repaint();
+        test.send(&format!("row-action-clock {ms}"));
+        test.send(&format!("click {x} {y}"));
+        if ms < 300 {
+            assert!(test.has_row(DELIA), "{ms} ms: Delete was still arming");
+            assert_eq!(test.state("shell")["reader_id"], DELIA, "{ms} ms: the sender opens normally");
+        } else {
+            assert!(!test.has_row(DELIA), "Delete is armed at 300 ms");
+        }
+    }
+}
+
+#[test]
 fn pr65_16_delete_painted_for_keyboard_focus_accepts_the_first_click() {
     let mut test = PointerDemo::start();
     test.density(0);
@@ -329,7 +353,9 @@ fn pr65_16_delete_painted_for_keyboard_focus_accepts_the_first_click() {
         test.send("key tab");
     }
     assert_eq!(test.state("shell")["focus"], "RowActions");
+    test.send("row-action-clock start");
     test.repaint();
+    test.send("row-action-clock 300");
     let controls = test.controls();
     let delete = controls["buttons"].as_array().unwrap().iter().find(|part| part["action"] == "Delete").unwrap();
     test.send(&format!("click {} {}", delete["x"], delete["y"]));
@@ -411,8 +437,10 @@ fn pr65_8_left_floating_delete_requires_a_painted_button() {
     test.send(&format!("click {x} {y}"));
     assert!(test.has_row(DELIA), "the first press must not hit the newly revealed Delete button");
 
+    test.send("row-action-clock start");
     test.send(&format!("hover {x} {y}"));
     test.repaint();
+    test.send("row-action-clock 300");
     test.send(&format!("click {x} {y}"));
     assert!(!test.has_row(DELIA), "the painted Delete button must still work");
 }

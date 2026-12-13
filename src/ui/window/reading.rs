@@ -19,6 +19,8 @@ use crate::ui::press::Pressed;
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
 
+pub(super) const TAG_PICKER_WIDTH: f32 = 260.0;
+
 pub(super) fn fill_security(head: &mut rp::Head, id: &str, m: &Value, client: Option<&jmap::Client>, demo: bool) {
     let (auth, headers) = if let Some(c) = client {
         crate::reader::message_checks(id, m, c)
@@ -458,6 +460,8 @@ pub struct Rx {
     pub menu_expand: bool,
     menu_threads: std::collections::HashMap<String, String>,
     pub pressed_row: Option<String>,
+    /// Override for demo automation to test the quick-action dwell without real sleeps.
+    pub row_action_clock: Option<Instant>,
     pub reader_fixture: bool,
     pub place: Option<Place>,
     /// "Open anyway?" about a risky attachment, while it is up.
@@ -2278,8 +2282,8 @@ impl Shell {
         let items = self.tag_rows(&ids, from_list);
         if items.is_empty() { return; }
         // the mock hangs the flyout 6 px under the button, its right edge 52 px in from the pane's
-        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - 260.0).max(8.0), at.1 + 6.0) };
-        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(260.0)
+        let at = if from_list { at } else { ((self.reader.view_rect().right() - 52.0 - TAG_PICKER_WIDTH).max(8.0), at.1 + 6.0) };
+        let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(TAG_PICKER_WIDTH)
             .with_filter("Tag as…").with_filter_undo();
         m.set_high_contrast(cx.high_contrast());
         self.set_menu_targets(ids, from_list);

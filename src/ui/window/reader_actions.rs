@@ -819,7 +819,8 @@ impl Shell {
         let row = row.clone();
         let f = self.frame(cx);
         let rect = self.mlist.row_rect(self.list_body(&f), index).unwrap_or_default();
-        let at = mlist::RowControls::load().action_menu_anchor(rect, &self.m, &row, action, 240.0);
+        let width = if action == Tag { super::reading::TAG_PICKER_WIDTH } else { 240.0 };
+        let at = mlist::RowControls::load().action_menu_anchor(rect, &self.m, &row, action, width);
         if action == More {
             // The button is specific to its row even if that row is part of a check selection.
             let Some(items) = self.message_menu_items(std::slice::from_ref(&id), true) else { return };

@@ -102,7 +102,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The setting that shows the sidebar's account head (lane C's settings row; off by default).
 const HEAD_KEY: &str = "sidebarAccountHead";
@@ -4085,6 +4085,17 @@ impl Shell {
                 format!("dark {}", self.rx.theme_hold.as_ref().map_or(self.dark(), |(c, _)| c.pal.dark))
             }
             "theme" => "usage: theme light|dark|system|warm|cool".into(),
+            "row-action-clock" if self.demo && self.background => {
+                if rest == "start" {
+                    self.rx.row_action_clock = Some(cx.now());
+                    self.mlist.clear_action_paint();
+                    cx.request_redraw_all();
+                    "ok".into()
+                } else if let Some((now, ms)) = self.rx.row_action_clock.zip(rest.parse::<u64>().ok()) {
+                    self.rx.row_action_clock = now.checked_add(Duration::from_millis(ms));
+                    if self.rx.row_action_clock.is_some() { "ok".into() } else { "error clock overflow".into() }
+                } else { "usage: row-action-clock start|MS_TO_ADVANCE".into() }
+            }
             "hover" | "click" | "rclick" | "down" | "up" => match (num(args.next()), num(args.next())) {
                 (Some(x), Some(y)) => {
                     self.event(cx, Event::PointerMove { x, y });
@@ -4930,12 +4941,13 @@ impl Shell {
         p.restore(clip);
     }
 
-    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator) {
+    fn draw_content(&mut self, p: &mut Painter, f: &Frame, damage: Rect, focused: bool, hc: bool, anim: &mut mdshared_ui::anim::Animator, now: Instant) {
         let pal = self.col.pal;
         let m = self.m;
         // click areas of the mail view are drawn again by it, or gone
         self.empty_btn = None;
         self.retry_btns.clear();
+        if !self.list_shown() || self.conn_pane() { self.mlist.clear_action_paint(); }
         p.fill(f.content, pal.page);
         let centre = |p: &mut Painter, r: Rect, lines: &[(&str, Face, Rgb)]| {
             let mut y = r.cy() - (lines.len() as f32 - 1.0) * 11.0;
@@ -4979,7 +4991,7 @@ impl Shell {
         };
         senders.access.update();
         if self.list_shown() && meets(damage, f.list) {
-            crate::avatars::paint(crate::avatars::Surface::List, || self.draw_list_pane(p, f, &senders));
+            crate::avatars::paint(crate::avatars::Surface::List, || self.draw_list_pane(p, f, &senders, now));
         }
         if self.reader_shown() && meets(damage, f.reader) && self.forced == states::Forced::Loading {
             crate::avatars::clear_surface(crate::avatars::Surface::Reader);
@@ -5026,7 +5038,7 @@ impl Shell {
     }
 
     /// The list pane: its head (the folder's name or the search, the counts), the rows.
-    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame, senders: &super::senders::Look) {
+    fn draw_list_pane(&mut self, p: &mut Painter, f: &Frame, senders: &super::senders::Look, now: Instant) {
         let pal = self.col.pal;
         let m = self.m;
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
@@ -5045,14 +5057,15 @@ impl Shell {
         let button_focus = self.focus.is_focused(Fid::RowActions).then(|| self.mlist.sel.cursor()).flatten();
         let (px, py) = self.content_pointer();
         self.mlist.set_avatar(m.list_avatar);
-        let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
+        let avatar_hot = hover.filter(|&r| self.mlist.on_tick(body, r, px, py));
         let blocked_buttons = hover.map(|i| self.row_blocked_buttons(i)).unwrap_or_default();
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
         self.list_bar_at = (!empty && !loading).then_some(body);
-        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in); }
+        if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in, now); }
+        else { self.mlist.clear_action_paint(); }
         // the mockups' loading and empty states (A5): a skeleton of the real rows once the load
         // is due (before that the page stays blank: a fast load never shows one)
         if loading {
@@ -5709,7 +5722,7 @@ impl App for Shell {
                 }
                 let t = self.target(cx, x, y);
                 // the pointer onto or off an avatar (same row): its check affordance comes or goes
-                let av = match t { Some(Target::ListRow(r)) if self.mlist.on_avatar(self.list_body(&f), r, x, y) => Some(r), _ => None };
+                let av = match t { Some(Target::ListRow(r)) if self.mlist.on_tick(self.list_body(&f), r, x, y) => Some(r), _ => None };
                 if av != self.avatar_over {
                     for r in [self.avatar_over, av].into_iter().flatten() { if let Some(rr) = self.mlist.row_rect(self.list_body(&f), r) { cx.request_redraw(rr); } }
                     self.avatar_over = av;
@@ -5741,13 +5754,13 @@ impl App for Shell {
                 self.avatar_over = None;
                 let old = self.hover.take();
                 self.redraw_targets(cx, old, None);
+                self.last_move = popup::AWAY;
             }
             Event::Press { x, y, button: Button::Left, clicks } => {
                 let mut t = self.target(cx, x, y);
                 if let Some(Target::RowControl(i, action)) = t {
-                    // A move and press can arrive together. The click belongs to the row if the
-                    // proposed hover button wasn't visible yet. The code chip is always visible.
-                    if action != mlist::RowAction::CopyCode && !self.mlist.action_was_painted(i, action, x, y) {
+                    let now = self.rx.row_action_clock.unwrap_or_else(|| cx.now());
+                    if !self.mlist.action_accepts_press(i, action, (x, y), self.last_move, now) {
                         t = Some(Target::ListRow(i));
                     }
                 }
@@ -6238,7 +6251,8 @@ impl App for Shell {
             let page_side = meets(damage, f.side) && !self.settings_side() && !self.folded() && !self.signed_out() && self.page_draws_side();
             if meets(damage, f.mail_area()) || page_side || assistant_bar.is_some_and(|bar| meets(damage, bar)) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
-                self.draw_content(p, &f, damage, focused, hc, cx.anim());
+                let now = self.rx.row_action_clock.unwrap_or_else(|| cx.now());
+                self.draw_content(p, &f, damage, focused, hc, cx.anim(), now);
                 if let Some(Fid::ListHead(part)) = self.focus.focused() {
                     if self.head_hidden.contains(&part) {
                         self.move_layout_focus(Fid::ListHead(HeadPart::More));

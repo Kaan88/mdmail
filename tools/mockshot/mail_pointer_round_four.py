@@ -127,6 +127,7 @@ def capture(exe, out, phase, theme):
             send("key tab")
         assert state("shell")["focus"] == "RowActions"
         shot("PR65-16-keyboard-focus")
+        send("sleep 0.32")
         send(f"click {m['x'] + 33} {m['y'] + m['h'] / 2}")
         shot("PR65-16-keyboard-click")
         present = any(item["id"] == DELIA for item in state("list-rows"))
