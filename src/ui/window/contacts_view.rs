@@ -51,11 +51,9 @@ impl Shell {
     /// The rail's Contacts.
     pub(super) fn open_contacts(&mut self, cx: &mut Cx<'_, Msg>) {
         let notice = self.leave_settings_notice();
-        self.set_view(cx, RailItem::Contacts);
-        self.search.clear();
-        self.status.clear();
         if self.contacts.page.is_none() { self.contacts.page = Some(Page::new()); }
-        if let Some(p) = self.contacts.page.as_mut() { p.set_query(""); }
+        self.set_view(cx, RailItem::Contacts);
+        self.status.clear();
         self.contacts_load(false);
         if let Some(notice) = notice { self.status = notice; }
         self.focus.focus(Fid::Contacts);
@@ -837,16 +835,27 @@ mod tests {
 impl Shell {
     /// The title row's search hint for the view that is open.
     pub(super) fn search_hint(&self) -> &'static str {
-        match self.view { RailItem::Contacts => "Search contacts", RailItem::Files => "Search files", RailItem::Calendar => "Search calendar", _ => "Search mail" }
+        match self.view {
+            RailItem::Contacts => "Search contacts",
+            RailItem::Files => "Search files",
+            RailItem::Calendar if self.cal.page.as_ref().is_some_and(|p| p.view == crate::ui::calendar_page::View::Tasks) => "Search tasks",
+            RailItem::Calendar => "Search calendar",
+            _ => "Search mail",
+        }
     }
 
-    /// The title row's search was edited: in Contacts and Files it filters the view's list
-    /// (true: handled, the mail search stays out of it).
+    /// The title row's search was edited in a view that filters as the user types.
     pub(super) fn title_search_edited(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
-        let q = self.search.text().to_string();
         match self.view {
-            RailItem::Contacts if self.contacts.page.is_some() => { if let Some(p) = self.contacts.page.as_mut() { p.set_query(&q); } }
-            RailItem::Files if self.files.page.is_some() => { if let Some(p) = self.files.page.as_mut() { p.query = q; p.refresh(); } }
+            RailItem::Calendar if self.cal_on() => self.cal_search(cx),
+            RailItem::Contacts if self.contacts.page.is_some() => {
+                self.contacts.page.as_mut().unwrap().set_query(self.search.text());
+            }
+            RailItem::Files if self.files.page.is_some() => {
+                let page = self.files.page.as_mut().unwrap();
+                page.query = self.search.text().to_owned();
+                page.refresh();
+            }
             _ => return false,
         }
         cx.request_redraw_all();

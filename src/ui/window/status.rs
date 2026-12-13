@@ -46,6 +46,10 @@ pub(super) enum UndoOp {
     TaskReopen { id: String, rid: String },
     /// The tasks that were completed together from the Tasks list.
     TaskBatch(Vec<super::calendar_view::TaskRestore>),
+    /// Cancel the row completions waiting for the batching timer.
+    TaskPending,
+    /// Reverse a completion as soon as this write returns.
+    TaskSaving(u64),
     /// Folders reordered or moved in the tree: each folder's old `parentId` and `sortOrder`.
     FolderOrder(Vec<(String, serde_json::Value)>),
     /// Files moved: the `FileNode/set` of each (account, arguments) that puts it back.

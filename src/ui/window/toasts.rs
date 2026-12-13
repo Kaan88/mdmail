@@ -373,6 +373,8 @@ impl Shell {
             UndoOp::CalendarMove { id, to, all_day, scope } => self.cal_undo_move(id, to, all_day, scope),
             UndoOp::TaskReopen { id, rid } => self.cal_undo_task(id, rid),
             UndoOp::TaskBatch(restore) => self.cal_undo_task_batch(restore),
+            UndoOp::TaskPending => self.cal_undo_waiting_task_ticks(),
+            UndoOp::TaskSaving(batch) => self.cal_undo_saving_task_ticks(batch),
             UndoOp::FolderOrder(patches) => self.folder_undo_order(cx, patches),
             UndoOp::FilesMove(plans) => self.files_undo_move(cx, plans),
         }

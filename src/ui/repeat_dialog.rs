@@ -73,6 +73,7 @@ pub struct RepeatDialog {
     count_in: FieldInput,
     pub(super) focus: CFoc,
     pub(super) start: NaiveDateTime,
+    original: Option<Rule>,
     pub(super) drop: Option<Drop<RKind>>,
     dismissed_drop: Option<Drop<RKind>>,
     hits: Vec<(RHit, Rect)>,
@@ -93,6 +94,9 @@ fn plain(label: &str, text: &str) -> FramedField {
 fn date_of(d: NaiveDate) -> Date { Date::new(d.year(), d.month() as u8, d.day() as u8).unwrap_or_else(|| Date::from_days(0)) }
 fn naive_date(d: Date) -> NaiveDate { NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day() as u32).unwrap_or_default() }
 fn weekday_at(i: usize) -> chrono::Weekday { [chrono::Weekday::Mon, chrono::Weekday::Tue, chrono::Weekday::Wed, chrono::Weekday::Thu, chrono::Weekday::Fri, chrono::Weekday::Sat, chrono::Weekday::Sun][i.min(6)] }
+fn day_full_name(day: chrono::Weekday) -> &'static str {
+    ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][day.num_days_from_monday() as usize]
+}
 
 /// Which of its weekday in the month a date is: 1 to 4, or -1 for the last (the fifth).
 fn nth_of(d: NaiveDate) -> i64 { let n = (d.day() as i64 - 1) / 7 + 1; if n >= 5 || d.day() + 7 > days_in_month(d) { -1 } else { n } }
@@ -100,55 +104,105 @@ fn days_in_month(d: NaiveDate) -> u32 {
     let (y, m) = if d.month() == 12 { (d.year() + 1, 1) } else { (d.year(), d.month() + 1) };
     NaiveDate::from_ymd_opt(y, m, 1).map(|n| (n - Duration::days(1)).day()).unwrap_or(28)
 }
-fn nth_name(n: i64) -> &'static str { match n { -1 => "last", 1 => "first", 2 => "second", 3 => "third", _ => "fourth" } }
+fn nth_name(n: i64) -> String {
+    match n { -1 => "last".into(), 1 => "first".into(), 2 => "second".into(), 3 => "third".into(), 4 => "fourth".into(), 5 => "fifth".into(), n => n.to_string() }
+}
+
+fn unit_of(rule: &Rule) -> usize {
+    match rule.freq.as_str() { "daily" => 0, "monthly" => 2, "yearly" => 3, _ => 1 }
+}
+
+fn weekdays_of(rule: &Rule) -> [bool; 7] {
+    let mut days = [false; 7];
+    for (day, _) in &rule.by_day { days[day.num_days_from_monday() as usize] = true; }
+    days
+}
 
 impl RepeatDialog {
     /// The dialog over `rule` (None: a new weekly one) of a series starting at `start`.
     /// `first_weekday`: the date picker's (0 Monday, 6 Sunday).
     pub fn new(rule: Option<&Rule>, start: NaiveDateTime, first_weekday: u8) -> RepeatDialog {
         let wd = start.weekday().num_days_from_monday() as usize;
-        let mut days = [false; 7];
         let mut c = RepeatDialog {
-            n: plain("1", "1"), unit: 1, days, nth: false, ends: 0, until: DatePicker::new(Some(date_of(start.date() + Duration::days(30)))),
+            n: plain("1", "1"), unit: 1, days: [false; 7], nth: false, ends: 0, until: DatePicker::new(Some(date_of(start.date() + Duration::days(30)))),
             count: plain("1", "10"), n_in: textin::input("mdmail.field.cal-repeat-n"), count_in: textin::input("mdmail.field.cal-repeat-count"), focus: CFoc::N, start,
+            original: rule.cloned(),
             drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, until_r: Rect::default(), area: Rect::default(), ptr: (0.0, 0.0),
             first_weekday, today: start.date(),
         };
         if let Some(r) = rule {
             c.n.field_mut().set_text(&r.interval.to_string());
-            c.unit = match r.freq.as_str() { "daily" => 0, "weekly" => 1, "monthly" => 2, "yearly" => 3, _ => 1 };
-            for (d, _) in &r.by_day { days[d.num_days_from_monday() as usize] = true; }
+            c.unit = unit_of(r);
+            c.days = weekdays_of(r);
             c.nth = r.nth_day().is_some();
             if let Some(n) = r.count { c.ends = 2; c.count.field_mut().set_text(&n.to_string()); }
             else if let Some(u) = r.until { c.ends = 1; c.until = DatePicker::new(Some(date_of(u.date()))); }
-        }
-        if c.unit == 1 && !days.iter().any(|d| *d) { days[wd] = true; }
-        c.days = days;
+        } else { c.days[wd] = true; }
         c
     }
 
     fn number(f: &FramedField, max: i64) -> i64 { f.text().trim().parse::<i64>().unwrap_or(1).clamp(1, max) }
 
+    fn month_day(&self) -> i64 {
+        self.original.as_ref().filter(|r| unit_of(r) == 2).and_then(|r| r.by_month_day.first().copied())
+            .unwrap_or(self.start.day() as i64)
+    }
+
+    fn month_weekday(&self) -> (chrono::Weekday, i64) {
+        self.original.as_ref().filter(|r| unit_of(r) == 2).and_then(Rule::nth_day)
+            .unwrap_or_else(|| (self.start.weekday(), nth_of(self.start.date())))
+    }
+
+    fn month_options(&self) -> [String; 2] {
+        let (day, nth) = self.month_weekday();
+        [format!("Day {}", self.month_day()), format!("The {} {}", nth_name(nth), day_full_name(day))]
+    }
+
     /// The rule the fields give (Bulwark's custom recurrence editor).
     pub fn rule(&self) -> Rule {
-        let mut r = Rule::simple(["daily", "weekly", "monthly", "yearly"][self.unit.min(3)]);
-        r.interval = Self::number(&self.n, 999);
+        let unit = ["daily", "weekly", "monthly", "yearly"][self.unit.min(3)];
+        let original = self.original.as_ref();
+        let same_unit = original.is_some_and(|r| unit_of(r) == self.unit);
+        let mut r = if same_unit { original.unwrap().clone() } else { Rule::simple(unit) };
+        if let Some(old) = original { r.first_dow = old.first_dow; }
+        r.interval = original.filter(|old| self.n.text().trim().parse().ok() == Some(old.interval))
+            .map_or_else(|| Self::number(&self.n, 999), |old| old.interval);
         let wd = self.start.weekday();
         match self.unit {
-            1 => {
-                let mut d: Vec<(chrono::Weekday, Option<i64>)> = (0..7).filter(|i| self.days[*i]).map(|i| (weekday_at(i), None)).collect();
-                if d.is_empty() { d.push((wd, None)); }
-                r.by_day = d;
+            1 if !same_unit || self.days != weekdays_of(original.unwrap()) => {
+                r.by_day.retain(|(day, _)| self.days[day.num_days_from_monday() as usize]);
+                for (i, selected) in self.days.iter().copied().enumerate() {
+                    let day = weekday_at(i);
+                    if selected && !r.by_day.iter().any(|(kept, _)| *kept == day) { r.by_day.push((day, None)); }
+                }
+                if r.by_day.is_empty() { r.by_day.push((wd, None)); }
             }
-            2 => {
-                if self.nth { r.by_day = vec![(wd, Some(nth_of(self.start.date())))]; } else { r.by_month_day = vec![self.start.day() as i64]; }
+            2 if !same_unit || self.nth != original.unwrap().nth_day().is_some() => {
+                r.by_day.clear();
+                r.by_month_day.clear();
+                r.by_set_pos.clear();
+                if self.nth {
+                    let (day, nth) = self.month_weekday();
+                    r.by_day.push((day, Some(nth)));
+                } else { r.by_month_day.push(self.month_day()); }
             }
             _ => {}
         }
-        match self.ends {
-            1 => { r.until = self.until.date().map(|d| naive_date(d).and_time(self.start.time())); }
-            2 => r.count = Some(Self::number(&self.count, 9999)),
-            _ => {}
+        let old_end = original.map_or(0, |old| if old.count.is_some() { 2 } else { usize::from(old.until.is_some()) });
+        let old_until = original.and_then(|old| old.until);
+        let old_count = original.and_then(|old| old.count);
+        let until = self.until.date().map(naive_date);
+        let unchanged = old_end == self.ends && match self.ends {
+            1 => until == old_until.map(|t| t.date()),
+            2 => self.count.text().trim().parse().ok() == old_count,
+            _ => true,
+        };
+        if unchanged {
+            r.until = old_until;
+            r.count = old_count;
+        } else {
+            r.until = until.filter(|_| self.ends == 1).map(|d| d.and_time(old_until.map_or(self.start.time(), |t| t.time())));
+            r.count = (self.ends == 2).then(|| Self::number(&self.count, 9999));
         }
         r
     }
@@ -262,10 +316,7 @@ impl RepeatDialog {
         let (items, sel): (Vec<String>, usize) = match kind {
             RKind::Unit => (UNITS.iter().map(|s| s.to_string()).collect(), self.unit),
             RKind::Ends => (ENDS.iter().map(|s| s.to_string()).collect(), self.ends),
-            RKind::Month => {
-                let d = self.start.date();
-                (vec![format!("Day {}", d.day()), format!("The {} {}", nth_name(nth_of(d)), d.format("%A"))], usize::from(self.nth))
-            }
+            RKind::Month => (self.month_options().into(), usize::from(self.nth)),
         };
         let drop = Drop::new(kind, anchor, items.into_iter().map(|n| (n, None)).collect(), sel);
         if kind == RKind::Ends { drop.reselect() } else { drop }
@@ -316,7 +367,7 @@ impl RepeatDialog {
 
     pub(super) fn choose(&mut self, kind: RKind, i: usize) {
         match kind {
-            RKind::Unit => { self.unit = i.min(3); if i == 1 && !self.days.iter().any(|d| *d) { self.days[self.start.weekday().num_days_from_monday() as usize] = true; } }
+            RKind::Unit => self.unit = i.min(3),
             RKind::Ends => {
                 self.ends = i.min(2);
                 self.focus = match self.ends { 1 => CFoc::Until, 2 => CFoc::Count, _ => CFoc::N };
@@ -383,8 +434,7 @@ impl RepeatDialog {
             y += ROW + GAP;
         } else if self.unit == 2 {
             p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "On", pal.text, 90.0);
-            let d = self.start.date();
-            let label = if self.nth { format!("The {} {}", nth_name(nth_of(d)), d.format("%A")) } else { format!("Day {}", d.day()) };
+            let label = self.month_options()[usize::from(self.nth)].clone();
             self.dropdown(p, pal, Rect::new(x0 + 96.0, y, 220.0, ROW), &label, RHit::Month);
             y += ROW + GAP;
         }
@@ -446,6 +496,22 @@ impl RepeatDialog {
     }
 
     pub fn text_menu_open(&self) -> bool { self.n_in.menu_open() || self.count_in.menu_open() }
+}
+
+#[cfg(test)]
+#[test]
+fn fixloop_custom_repeat_keeps_stored_selectors() {
+    let start = "2026-12-10T09:30:00".parse().unwrap();
+    let mut rule = Rule::simple("monthly");
+    rule.interval = 3;
+    rule.by_day = vec![(chrono::Weekday::Thu, Some(-1))];
+    rule.by_month = vec![3, 6, 9, 12];
+    rule.until = Some("2027-12-31T23:59:59".parse().unwrap());
+    let mut dialog = RepeatDialog::new(Some(&rule), start, 0);
+    assert_eq!(dialog.rule(), rule);
+    dialog.n.field_mut().set_text("4");
+    rule.interval = 4;
+    assert_eq!(dialog.rule(), rule);
 }
 
 #[cfg(test)]
