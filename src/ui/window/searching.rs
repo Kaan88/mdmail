@@ -143,6 +143,7 @@ pub(super) struct Panel {
     focus: Option<u8>,
     /// 0 any time (or `custom`), 1 past week, 2 past month, 3 past year.
     date: u8,
+    /// The exact date in the query, including a previously applied preset's bound.
     custom_after: Option<String>,
     /// 0 any, 1 unread, 2 read.
     read: u8,
@@ -156,6 +157,7 @@ pub(super) struct Panel {
     pub rect: Rect,
     fields_rect: Rect,
     scroll: f32,
+    scroll_bar: kit::scroll::Scroll,
     geo: Vec<(PHit, Rect)>,
     hover: Option<PHit>,
     ring: bool,
@@ -427,6 +429,7 @@ impl Panel {
             read: match p.mail.unread { Some(true) => 1, Some(false) => 2, None => 0 },
             attach: p.mail.has_attachment == Some(true), starred: p.mail.starred == Some(true), untagged: init.untagged,
             raw: raw.to_string(), init, rect: Rect::default(), fields_rect: Rect::default(), scroll: 0.0,
+            scroll_bar: kit::scroll::Scroll::new("mdmail.scroll.filters"),
             geo: Vec::new(), hover: None, ring: false, press: Default::default(),
         }
     }
@@ -442,8 +445,10 @@ impl Panel {
     fn name_text(&self) -> &str { self.fields[F_NAME as usize].text() }
 
     fn date_label(&self) -> String {
-        if let Some(d) = &self.custom_after { format!("After {d}") }
-        else { DATE_RANGES[self.date as usize].0.into() }
+        if self.date == 0 {
+            if let Some(d) = &self.custom_after { return format!("After {d}"); }
+        }
+        DATE_RANGES[self.date as usize].0.into()
     }
 
     fn invalid_hint(&self, field: u8) -> Option<&'static str> {
@@ -469,13 +474,21 @@ impl Panel {
 
     fn scroll_limit(&self) -> f32 { (PANEL_FIELDS - self.fields_rect.h).max(0.0) }
 
+    fn scroll_extent(&self) -> kit::scroll::Extent {
+        let area = self.fields_rect;
+        let gutter = kit::scroll::GUTTER;
+        let track = Rect::new(area.right() - gutter, area.y, gutter, area.h);
+        kit::scroll::Extent::vertical(track, PANEL_FIELDS, self.scroll)
+    }
+
     /// What the controls say now (`now`: seconds since the epoch).
     fn controls(&self, now: i64) -> Controls {
         let days = DATE_RANGES[self.date as usize].1;
-        let after = match days {
-            Some(d) => chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0).map(|t| (t.date_naive() - chrono::Duration::days(d)).format("%Y-%m-%d").to_string()),
-            None => self.custom_after.clone(),
-        };
+        let after = self.custom_after.clone().or_else(|| {
+            let days = days?;
+            chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0)
+                .map(|t| (t.date_naive() - chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
+        });
         let ops: [String; N_OPS] = std::array::from_fn(|i| self.fields[i].text().trim().to_string());
         Controls { ops, words: self.fields[F_WORDS as usize].text().trim().to_string(), after, read: self.read, starred: self.starred, attach: self.attach, untagged: self.untagged }
     }
@@ -791,7 +804,11 @@ impl Shell {
     /// Opens the panel on the running search (or what is typed).
     pub(super) fn open_filters(&mut self, cx: &mut Cx<'_, Msg>) {
         let raw = self.search_text().unwrap_or_else(|| self.search.text());
-        self.sx.panel = Some(Panel::new(raw));
+        let mut panel = Panel::new(raw);
+        if let Some(preset) = self.searching.as_ref().and_then(|search| search.date_preset) {
+            panel.date = preset;
+        }
+        self.sx.panel = Some(panel);
         self.sx.closed = true;
         self.sx.geo = None;
         self.focus.blur();
@@ -807,9 +824,11 @@ impl Shell {
         let Some(panel) = self.sx.panel.as_mut() else { return };
         let now = if self.demo { self.demo_now } else { chrono::Utc::now().timestamp() };
         let Some(q) = panel.query(now) else { return cx.request_redraw_all(); };
+        let preset = (panel.date != 0).then_some(panel.date);
         self.sx.panel = None;
         self.search.field_mut().set_text(&q);
         self.run_search(cx, true);
+        if let Some(search) = self.searching.as_mut() { search.date_preset = preset; }
         cx.request_redraw_all();
     }
 
@@ -819,9 +838,11 @@ impl Shell {
         match h {
             PHit::Date => {
                 let Some((_, anchor)) = panel.geo.iter().find(|(hit, _)| *hit == PHit::Date) else { return };
-                let items = DATE_RANGES.iter().enumerate().map(|(i, (label, _))|
-                    Item::new(Pick::SearchDate(i as u8), *label).checked(panel.custom_after.is_none() && i == panel.date as usize))
+                let custom = panel.date == 0 && panel.custom_after.is_some();
+                let mut items: Vec<_> = DATE_RANGES.iter().enumerate().map(|(i, (label, _))|
+                    Item::new(Pick::SearchDate(Some(i as u8)), *label).checked(!custom && i == panel.date as usize))
                     .collect();
+                if custom { items.push(Item::new(Pick::SearchDate(None), panel.date_label()).checked(true)); }
                 let mut menu = Menu::new(items, anchor.x, anchor.bottom(), false).around(*anchor).min_width(anchor.w);
                 menu.set_high_contrast(cx.high_contrast());
                 self.menu = Some(menu.into());
@@ -839,8 +860,8 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn pick_search_date(&mut self, cx: &mut Cx<'_, Msg>, date: u8) {
-        if let Some(panel) = self.sx.panel.as_mut() {
+    pub(super) fn pick_search_date(&mut self, cx: &mut Cx<'_, Msg>, date: Option<u8>) {
+        if let (Some(panel), Some(date)) = (self.sx.panel.as_mut(), date) {
             panel.date = date;
             panel.custom_after = None;
             cx.request_redraw_all();
@@ -872,6 +893,14 @@ impl Shell {
     fn panel_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let btn = self.head_rect(list_head::HeadPart::Filters);
         let Some(panel) = self.sx.panel.as_mut() else { return false };
+        let extent = panel.scroll_extent();
+        let out = panel.scroll_bar.event(cx, extent, event, panel.rect);
+        if let Some(offset) = out.offset { panel.scroll = offset as f32; }
+        if out.taken {
+            panel.hover = None;
+            panel.press.cancel();
+            return true;
+        }
         match event {
             Event::PointerMove { x, y } => {
                 let h = panel.at(*x, *y);
@@ -1059,12 +1088,7 @@ impl Shell {
         let nr = draw_panel_field(p, &pal, m.text_small, ix, cy, iw, "Save as", &mut panel.fields[F_NAME as usize], fp.0 == Some(F_NAME), fp.1);
         geo.push((PHit::Field(F_NAME), nr));
         p.restore(clip);
-        if panel.scroll_limit() > 0.0 {
-            let fields = panel.fields_rect;
-            let ratio = fields.h / PANEL_FIELDS;
-            p.rbox(Rect::new(fields.right() - 7.0, fields.y + panel.scroll * ratio, 3.0, fields.h * ratio),
-                2.0, pal.line);
-        }
+        panel.scroll_bar.draw(p, &pal, panel.scroll_extent(), panel.fields_rect.contains(px, py));
         // Save search, Cancel and Search
         cy = footer_y;
         let save_label = if panel.editing.is_some() { "Update saved search" } else { "Save search" };
@@ -1089,6 +1113,10 @@ impl Shell {
     /// The panel's fields' timers (caret blink, double click).
     pub(super) fn panel_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         let Some(panel) = self.sx.panel.as_mut() else { return false };
+        let extent = panel.scroll_extent();
+        let out = panel.scroll_bar.timer(cx, extent, name, panel.rect);
+        if let Some(offset) = out.offset { panel.scroll = offset as f32; }
+        if out.taken { return true; }
         let mut taken = false;
         for which in 0..N_FIELDS {
             let Some(r) = panel.geo.iter().find(|(h, _)| *h == PHit::Field(which as u8)).map(|(_, r)| *r) else { continue };

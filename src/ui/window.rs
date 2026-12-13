@@ -498,6 +498,7 @@ enum SearchStep {
 struct ActiveSearch {
     text: String,
     scope: SearchScope,
+    date_preset: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1806,8 +1807,7 @@ impl Shell {
         if changed { self.tab = Tab::All; }
         // Settings > Message list > Clear search when switching folders: off keeps the search and
         // runs it again in the folder opened (the same folder, or an emptied search, still clears)
-        let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
-            && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
+        let keep_search = changed && self.keep_search_on_navigation();
         // opened from its Favourites row: that row keeps the selection, the tree is not unfolded
         let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
         if !from_favourite { self.tree.select_folder(id); }
@@ -1827,14 +1827,20 @@ impl Shell {
     }
 
     fn open_tag(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let keep_search = self.open_tag.as_deref() != Some(id) && self.keep_search_on_navigation();
         let key = Key::Tag(id.to_string());
         self.tree.outline.reveal(&key);
         self.tree.outline.select(&key);
         self.reveal_selection(cx);
         self.open = None;
-        self.searching = None;
         self.open_tag = Some(id.to_string());
         self.tab = Tab::All;
+        if let Some(mut search) = self.searching.take() {
+            if keep_search {
+                search.scope = SearchScope::Tag(id.to_string());
+                return self.load_search(cx, search);
+            }
+        }
         self.search.field_mut().set_text("");
         self.timers.cancel(Timer::Search);
         self.load_tag(cx, id);
@@ -1845,11 +1851,17 @@ impl Shell {
         if let Some(predicate) = self.tab.predicate() {
             filter = json!({"operator": "AND", "conditions": [filter, crate::gsearch::mailbox_search_filter(predicate, None, mail::role_id)]});
         }
-        let demo = match self.session {
-            Session::Demo { account } => Some(self.demo_tabbed(DemoList::Search(demo::tag_hits(account, id, self.demo_now)))),
-            _ => None,
-        };
-        self.load_list(cx, filter, demo);
+        self.load_list(cx, filter, self.demo_tag_list(id));
+    }
+
+    fn keep_search_on_navigation(&self) -> bool {
+        self.searching.is_some() && !self.search.text().trim().is_empty()
+            && !settings::Settings::load().bool("clearSearchOnFolderChange", false)
+    }
+
+    fn demo_tag_list(&self, id: &str) -> Option<DemoList> {
+        let Session::Demo { account } = self.session else { return None };
+        Some(self.demo_tabbed(DemoList::Search(demo::tag_hits(account, id, self.demo_now))))
     }
 
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
@@ -1895,7 +1907,8 @@ impl Shell {
 
     /// The view came near the end of the loaded rows: the next page.
     fn more_if_near_end(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.mlist.near_end() || !mail::has_more() || mail::list_loading() { return; }
+        let tag_page_emptied = self.demo && self.open_tag.is_some() && self.mlist.rows.is_empty();
+        if !(self.mlist.near_end() || tag_page_emptied) || !mail::has_more() || mail::list_loading() { return; }
         let Some(m) = mail::start_more() else { return };
         match (&self.session, &self.demo_list) {
             (Session::Demo { account }, Some(src)) => {
@@ -2094,7 +2107,10 @@ impl Shell {
                 // the history is the profile's: not written by the demo
                 if record && !self.demo { crate::search_ui::searched(&self.rec_account(), &text); }
                 let scope = self.searching.as_ref().map_or_else(|| self.initial_search_scope(), |s| s.scope.clone());
-                self.load_search(cx, ActiveSearch { text, scope });
+                let date_preset = self.searching.as_ref().and_then(|search| {
+                    search.date_preset.filter(|_| crate::gsearch::parse(&search.text).mail.after == crate::gsearch::parse(&text).mail.after)
+                });
+                self.load_search(cx, ActiveSearch { text, scope, date_preset });
             }
         }
     }
@@ -5074,11 +5090,12 @@ impl Shell {
                 let (icon, label) = if scoped { (icons::CROSS, "Clear filters") } else { (icons::SEARCH, "Include Spam and Trash") };
                 let hint = if scoped || !self.result_chips().is_empty() { "Try different words or clear your filters." } else { "Try different words or include Spam and Trash." };
                 (icons::SEARCH, "No results", hint.into(), states::Extra::Button { icon, label, key: kit::key("search-empty"), ix: kit::Ix::REST })
-            } else if folder == "Inbox" {
+            } else if folder == "Inbox" && self.tab == Tab::All {
                 let extra = if self.tree.archive_id().is_some() { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive", key: kit::key("mail-empty-archive"), ix: kit::Ix::REST } } else { states::Extra::None };
                 (states::CHECK_CIRCLE, "All done", "Nothing left in the Inbox. New mail shows up here.".into(), extra)
             } else {
-                (icons::FOLDER, "Nothing here", format!("{} has no messages.", if folder.is_empty() { "This folder" } else { &folder }), states::Extra::None)
+                let (heading, text) = folder_empty_text(self.tab, &folder);
+                (icons::FOLDER, heading, text, states::Extra::None)
             };
             self.empty_btn = states::empty(p, &pal, &m, body, glyph, None, heading, &text, extra);
             if self.list_only() && self.searching.is_none() { return; }
@@ -5090,6 +5107,21 @@ impl Shell {
             p.text_center(Face::Ui, m.text_small, r, "Enter or a double click opens the message full width; Esc goes back to the list.", pal.muted);
         }
     }
+}
+
+fn folder_empty_text(tab: Tab, folder: &str) -> (&'static str, String) {
+    match tab {
+        Tab::Unread => ("No unread messages", "Switch to All to see other messages.".into()),
+        Tab::Starred => ("No starred messages", "Switch to All to see other messages.".into()),
+        Tab::All => ("Nothing here", format!("{} has no messages.", if folder.is_empty() { "This folder" } else { folder })),
+    }
+}
+
+#[test]
+fn empty_tabs_describe_the_filter_instead_of_the_whole_mailbox() {
+    assert_eq!(folder_empty_text(Tab::Unread, "Blue").0, "No unread messages");
+    assert_eq!(folder_empty_text(Tab::Starred, "Blue").0, "No starred messages");
+    assert_eq!(folder_empty_text(Tab::All, "Blue").1, "Blue has no messages.");
 }
 
 fn full_reader_back(view: RailItem, reading: bool, composing: bool) -> bool {

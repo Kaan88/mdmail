@@ -48,6 +48,9 @@ struct ListState {
     /// Rows an undo put back and keeps listed, released once a sync begun after `.1` (the
     /// `syncs` count when the undo's write was answered) lands ([`release_kept_after`]).
     release: Vec<(String, u64)>,
+    /// Members removed by untagging in this list, with their former row positions. Kept
+    /// until the list changes so a refused write or Undo can restore them in place.
+    tag_departures: HashMap<String, (usize, Value)>,
 }
 
 impl ListState {
@@ -542,6 +545,13 @@ pub fn tag_keyword(id: &str) -> String { format!("$label:{id}") }
 
 pub fn tag_filter(id: &str) -> Value {
     json!({"hasKeyword": tag_keyword(id)})
+}
+
+fn required_tag(filter: &Value) -> Option<&str> {
+    filter["hasKeyword"].as_str().filter(|kw| kw.starts_with("$label:")).or_else(|| {
+        if filter["operator"] != "AND" { return None; }
+        filter["conditions"].as_array()?.iter().find_map(required_tag)
+    })
 }
 
 pub fn tag_counts(c: &Client) -> HashMap<String, usize> {
@@ -1824,7 +1834,7 @@ impl MoreLoad {
 pub fn start_more() -> Option<MoreLoad> {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.loading || server_len(&l) >= l.total { return None; }
+        if l.loading || server_len(&l) >= l.total || tag_write_pending(&l.filter) { return None; }
         l.loading = true;
         let unified = (l.filter["unified"] == true).then(|| crate::unified::positions(&l.emails));
         // unread-first: the next page continues the read list after the unread section
@@ -1953,7 +1963,7 @@ impl ReloadJob {
 pub fn start_sync(c: &Client) -> SyncStart {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.filter.is_null() { return SyncStart::Skip; }
+        if l.filter.is_null() || tag_write_pending(&l.filter) { return SyncStart::Skip; }
         if l.syncing { l.sync_again = true; return SyncStart::Skip; }
         match l.sync.clone() {
             Some(s) if s.account == c.state_key() && !is_virtual(&l.filter) => {
@@ -2008,7 +2018,7 @@ pub struct ReloadJob { pub filter: Value, pub n: usize, generation: u64, pub loa
 pub fn start_reload() -> Option<ReloadJob> {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
-        if l.filter.is_null() { return None; }
+        if l.filter.is_null() || tag_write_pending(&l.filter) { return None; }
         let loaded = if l.filter["unified"] == true { l.emails.clone() } else { vec![] };
         let n = l.emails.len().saturating_sub(l.section).max(PAGE);
         l.syncs += 1;
@@ -2269,10 +2279,13 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         for id in &selected {
-            let Some((row, member)) = l.location(id) else { continue; };
-            let m = &mut l.emails[row];
-            if let Some(member) = member { f(&mut m["__threadMembers"][member]); }
-            else { f(m); }
+            if let Some((row, member)) = l.location(id) {
+                let m = &mut l.emails[row];
+                if let Some(member) = member { f(&mut m["__threadMembers"][member]); }
+                else { f(m); }
+            } else if let Some((_, m)) = l.tag_departures.get_mut(*id) {
+                f(m);
+            }
         }
     });
     crate::bodycache::with(|b| b.patch_local(ids, cache_account, &f));
@@ -2288,8 +2301,12 @@ pub fn patch_local(ids: &[String], f: impl Fn(&mut Value)) {
 /// Drop messages from the list (moved or deleted): the unread-first section, the total and the
 /// selection follow.
 pub fn remove_local(ids: &[String]) {
-    let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
     crate::bodycache::with(|b| b.remove_local(ids, cache_account));
+    remove_list_members(ids);
+}
+
+fn remove_list_members(ids: &[String]) {
+    let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
     LIST.with(|l| {
         let mut l = l.borrow_mut();
         l.removals += 1;
@@ -2338,6 +2355,46 @@ pub fn remove_local(ids: &[String]) {
         l.total = l.total.saturating_sub(removed);
         for i in ids { l.checked.remove(i); }
     });
+}
+
+/// Only the list's required tag decides membership here. Other conditions were already
+/// satisfied by the listed message and the tag action leaves them alone.
+fn update_tag_membership(ids: &[String], keyword: &str) -> bool {
+    let (generation, removed, restored) = LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if required_tag(&l.filter) != Some(keyword) { return (l.generation, vec![], vec![]); }
+        let mut removed = Vec::new();
+        let mut restored = Vec::new();
+        for id in ids {
+            if let Some((index, _)) = l.location(id) {
+                let Some(m) = l.message(id).filter(|m| m["keywords"][keyword] != true) else { continue; };
+                let mut m = m.clone();
+                let row = &l.emails[index];
+                if crate::thread_rows::is_conversation(row) {
+                    if m["id"] != row["id"] { crate::thread_rows::transfer_view(&mut row.clone(), &mut m); }
+                    m["__threadMembers"] = json!([]);
+                }
+                l.tag_departures.insert(id.clone(), (index, m));
+                removed.push(id.clone());
+            } else if l.tag_departures.get(id).is_some_and(|(_, m)| m["keywords"][keyword] == true) {
+                if let Some(row) = l.tag_departures.remove(id) { restored.push(row); }
+            }
+        }
+        if !removed.is_empty() || !restored.is_empty() {
+            // The local list no longer represents the original query state.
+            l.sync = None;
+            l.removals += 1;
+            l.cached = None;
+        }
+        (l.generation, removed, restored)
+    });
+    if !removed.is_empty() { remove_list_members(&removed); }
+    if !restored.is_empty() {
+        let mut restored = restored;
+        restored.sort_by_key(|(index, _)| *index);
+        insert_rows(generation, &restored, false);
+    }
+    !removed.is_empty()
 }
 
 pub fn sort_demo_pins() {
@@ -2552,8 +2609,12 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
         "unpin" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$pinned"); } }),
         "read" => patch_local(ids, |m| m["keywords"]["$seen"] = json!(true)),
         "unread" => patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove("$seen"); } }),
-        a if a.starts_with("tag:") => { let k = format!("$label:{}", &a[4..]); patch_local(ids, |m| m["keywords"][k.as_str()] = json!(true)) }
-        a if a.starts_with("untag:") => { let k = format!("$label:{}", &a[6..]); patch_local(ids, |m| { if let Some(o) = m["keywords"].as_object_mut() { o.remove(&k); } }) }
+        a if a.starts_with("tag:") || a.starts_with("untag:") => {
+            if let Some((keyword, on)) = action_keyword(a) {
+                patch_local(ids, |m| set_keyword_value(m, &keyword, on));
+                removed = update_tag_membership(ids, &keyword);
+            }
+        }
         "archive" if current_role == "archive" && archive_mode == "single" => {}
         "delete" | "archive" | "spam" | "notspam" => { remove_local(ids); removed = true; }
         a if a.starts_with("move:") || a.starts_with("moveto:") => { remove_local(ids); removed = true; }
@@ -2640,6 +2701,10 @@ thread_local! {
     static ABSENT: RefCell<HashMap<String, Vec<(String, bool)>>> = RefCell::new(HashMap::new());
 }
 
+fn tag_write_pending(filter: &Value) -> bool {
+    required_tag(filter).is_some_and(|kw| UNCONFIRMED.with(|u| u.borrow().keys().any(|(_, key)| key == kw)))
+}
+
 fn set_keyword_value(m: &mut Value, kw: &str, on: bool) {
     if on { m["keywords"][kw] = json!(true); } else if let Some(o) = m["keywords"].as_object_mut() { o.remove(kw); }
 }
@@ -2664,7 +2729,7 @@ pub fn revert_for(ids: &[String], action: &str) -> Revert {
             LIST.with(|l| {
                 let state = l.borrow();
                 for id in ids {
-                    let Some(m) = state.message(id) else { continue };
+                    let Some(m) = state.message(id).or_else(|| state.tag_departures.get(id).map(|(_, m)| m)) else { continue };
                     let now = m["keywords"][kw.as_str()] == true;
                     u.entry((id.clone(), kw.clone())).or_insert((now, 0)).1 += 1;
                     r.keys.push((id.clone(), kw.clone(), on));
@@ -2725,10 +2790,11 @@ pub fn settle(r: &Revert, ok: bool) -> bool {
             (!ok).then_some(base)
         });
         if let Some(base) = back {
-            if !has_email(id) {
+            if !has_email(id) && !LIST.with(|l| l.borrow().tag_departures.contains_key(id)) {
                 ABSENT.with(|a| a.borrow_mut().entry(id.clone()).or_default().push((kw.clone(), base)));
             }
             patch_local(std::slice::from_ref(id), |m| set_keyword_value(m, kw, base));
+            if kw.starts_with("$label:") { update_tag_membership(std::slice::from_ref(id), kw); }
             changed = true;
         }
     }
@@ -2883,6 +2949,16 @@ pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> 
         p.failures = permanent_failures(client, p);
         return Ok(());
     }
+    if let Some((keyword, on)) = action_keyword(&p.action)
+        .filter(|(keyword, _)| p.expanded || keyword.starts_with("$label:"))
+    {
+        let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
+        let client = scoped.as_ref().unwrap_or(c);
+        let path = crate::jmap::keyword_path(&keyword);
+        let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({path.clone(): if on { json!(true) } else { Value::Null }}))).collect();
+        p.failures = client.email_set_report(&updates, &[]);
+        return Ok(());
+    }
     if !p.expanded {
         if let Some(target) = p.action.strip_prefix("move:").map(str::to_owned) {
             return plain_named_move(c, p, &target);
@@ -2895,12 +2971,7 @@ pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> 
         }
         return apply_remote(c, p);
     }
-    if let Some((keyword, on)) = action_keyword(&p.action) {
-        let path = crate::jmap::keyword_path(&keyword);
-        let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({path.clone(): if on { json!(true) } else { Value::Null }}))).collect();
-        p.failures = c.email_set_report(&updates, &[]);
-
-    } else if uses_move_scope(&p.action) {
+    if uses_move_scope(&p.action) {
         scoped_move(c, p)?;
     } else { return apply_remote(c, p); }
     Ok(())
@@ -3413,6 +3484,35 @@ mod tests {
 
     fn list_state(emails: Vec<serde_json::Value>) -> ListState {
         ListState { emails, total: 100, threads: HashMap::new(), ..Default::default() }
+    }
+
+    #[test]
+    fn tag_list_removes_untagged_rows_and_restores_on_refusal_or_undo() {
+        let tag = tag_filter("blue");
+        let message = json!({"id": "a", "keywords": {"$label:blue": true}});
+        let load = start_list(tag);
+        list_landed_local(load.generation, crate::jmap::ListPage {
+            emails: vec![message], total: 1, ..Default::default()
+        });
+        let ids = vec!["a".into()];
+        let refused = revert_for(&ids, "untag:blue");
+        let plan = apply_local(&ids, "untag:blue", SEARCH, "a", &ids);
+        assert!(plan.removed && plan.close_reader);
+        assert_eq!(list_counts(), (0, 0));
+        assert!(settle(&refused, false));
+        assert_eq!(list_counts(), (1, 1));
+        assert_eq!(email("a").unwrap()["keywords"]["$label:blue"], true);
+
+        let accepted = revert_for(&ids, "untag:blue");
+        apply_local(&ids, "untag:blue", SEARCH, "", &ids);
+        settle(&accepted, true);
+        assert!(!has_email("a"));
+        let undo = revert_for(&ids, "tag:blue");
+        apply_local(&ids, "tag:blue", SEARCH, "", &ids);
+        assert_eq!(list_counts(), (1, 1));
+        assert!(settle(&undo, false));
+        assert_eq!(list_counts(), (0, 0));
+        forget_list();
     }
 
     fn prefs() -> crate::settings::Settings {

@@ -396,7 +396,7 @@ impl Shell {
             "mail:reply" => self.compose(cx, crate::ui::actions::Kind::Reply, from_list),
             "mail:reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, from_list),
             "mail:forward" => self.compose(cx, crate::ui::actions::Kind::Forward, from_list),
-            "mail:archive" => self.command_mail_action(cx, if self.searching.is_some() { super::reading::SLOT } else { "archive" }),
+            "mail:archive" => self.command_mail_action(cx, if self.mail_action_folder() == mail::SEARCH { super::reading::SLOT } else { "archive" }),
             "mail:delete" => self.command_mail_action(cx, "delete"),
             "mail:read" => self.command_mail_action(cx, "read!"),
             "mail:unread" => self.command_mail_action(cx, "unread!"),

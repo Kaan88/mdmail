@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 static READ_MARKS: LazyLock<Mutex<HashMap<String, HashSet<usize>>>> = LazyLock::new(Mutex::default);
+static TAG_EDITS: LazyLock<Mutex<HashMap<String, HashMap<String, bool>>>> = LazyLock::new(Mutex::default);
 
 /// Whether the demo source may run: asked for, in an automation run, on a profile that is not
 /// the user's own.
@@ -215,7 +216,20 @@ pub fn message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     if READ_MARKS.lock().unwrap().get(mailbox).is_some_and(|marks| marks.contains(&k)) {
         message["keywords"]["$seen"] = json!(true);
     }
+    if let Some(edits) = message["id"].as_str().and_then(|id| TAG_EDITS.lock().unwrap().get(id).cloned()) {
+        for (key, on) in edits {
+            if on { message["keywords"][key] = json!(true); }
+            else if let Some(keywords) = message["keywords"].as_object_mut() { keywords.remove(&key); }
+        }
+    }
     message
+}
+
+pub fn edit_tags(ids: &[String], keyword: &str, on: bool) {
+    let mut tags = TAG_EDITS.lock().unwrap();
+    for id in ids {
+        tags.entry(id.clone()).or_default().insert(keyword.to_string(), on);
+    }
 }
 
 fn fixture_message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {

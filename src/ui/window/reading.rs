@@ -96,13 +96,41 @@ fn reader_security_uses_the_shared_account_folder_roles() {
 }
 
 #[test]
+fn tag_actions_use_the_message_roles_for_archive_trash_and_mixed_rows() {
+    let mut shell = Shell::new(true);
+    shell.open_tag = Some("blue".into());
+    mail::install_mailboxes("tags", "test-tags", vec![
+        json!({"id": "in", "role": "inbox"}), json!({"id": "arc", "role": "archive"}),
+        json!({"id": "tr", "role": "trash"}),
+    ]);
+    mail::set_conv_messages(vec![
+        json!({"id": "archived", "mailboxIds": {"arc": true}}),
+        json!({"id": "trashed", "mailboxIds": {"tr": true}}),
+    ]);
+    let archive = vec!["archived".to_string()];
+    let trash = vec!["trashed".to_string()];
+    let mixed = [archive[0].clone(), trash[0].clone()];
+    let folder = shell.mail_action_folder();
+    let archive_label = shell.archive_slot(&archive, folder, false).map(|(_, label)| label);
+    let trash_label = shell.archive_slot(&trash, folder, false).map(|(_, label)| label);
+    let mixed_label = shell.archive_slot(&mixed, folder, false).map(|(_, label)| label);
+    let groups = mail::role_groups(folder, &mixed);
+    mail::set_conv_messages(vec![]);
+    mail::install_mailboxes("tags", "test-tags", vec![]);
+    assert_eq!(archive_label, Some("Move to Inbox"));
+    assert_eq!(trash_label, Some("Restore"));
+    assert_eq!(mixed_label, None);
+    assert_eq!(groups, vec![("archive".into(), archive), ("trash".into(), trash)]);
+}
+
+#[test]
 fn the_spam_banner_uses_the_qualified_row_for_its_junk_action() {
     let login = "banner-test@example.test";
     let account = "shared-banner-test";
     let row = crate::unified::row_id(login, Some(account), "email");
     let key = crate::unified::source_key(login, Some(account));
     let mut shell = Shell::new(true);
-    shell.searching = Some(ActiveSearch { text: "mail".into(), scope: SearchScope::Account });
+    shell.searching = Some(ActiveSearch { text: "mail".into(), scope: SearchScope::Account, date_preset: None });
     mail::install_mailboxes("active", "test", vec![json!({"id": "collision", "role": "inbox"})]);
     crate::unified::remember_boxes(&key, vec![json!({"id": "collision", "role": "junk"})]);
     let msg = json!({"id": "email", "mailboxIds": {"collision": true}});
@@ -293,7 +321,7 @@ pub enum Pick {
     Edit(mdshared_ui::textarea::MenuAction),
     SettingsAccount(String),
     SettingsTag { login: String, tag: String, choice: usize },
-    SearchDate(u8),
+    SearchDate(Option<u8>),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }
@@ -1550,7 +1578,7 @@ impl Shell {
     }
 
     pub(super) fn mail_action_folder(&self) -> &str {
-        mail::action_folder(self.open.as_deref().unwrap_or_default(), self.searching.is_some())
+        mail::action_folder(self.open.as_deref().unwrap_or_default(), self.searching.is_some() || self.open_tag.is_some())
     }
 
     pub(super) fn acting_role(&self, ids: &[String]) -> String {
@@ -1754,6 +1782,7 @@ impl Shell {
         let Session::Live { client } = &self.session else {
             // nothing goes to a server: the change is final
             mail::settle(&p.revert, true);
+            if p.plan.removed && self.open_tag.is_some() && self.mlist.rows.is_empty() { self.more_if_near_end(cx); }
             cx.request_redraw_all();
             return true;
         };
@@ -1842,7 +1871,19 @@ impl Shell {
     }
 
     pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan) {
-        if self.demo && matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
+        if self.demo {
+            if matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
+            if let Some((keyword, on)) = mail::action_keyword(&plan.action).filter(|(key, _)| key.starts_with("$label:")) {
+                demo::edit_tags(&plan.ids, &keyword, on);
+                if let Some(id) = self.open_tag.as_deref() {
+                    self.demo_list = match &self.searching {
+                        Some(search) => self.demo_search(search),
+                        None => self.demo_tag_list(id),
+                    };
+                    crate::listcache::with(|cache| cache.clear());
+                }
+            }
+        }
         self.mlist.rebuild(mail::list_rows());
         self.folders_changed(cx);
         if plan.close_reader {
@@ -1958,7 +1999,7 @@ impl Shell {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => {
                 let ids = self.targets(from_list);
-                let action = if a == "archive" && self.searching.is_some() { SLOT } else { &a };
+                let action = if a == "archive" && self.mail_action_folder() == mail::SEARCH { SLOT } else { &a };
                 self.act(cx, ids, action, from_list);
             }
             None => return false,
@@ -3659,7 +3700,7 @@ mod search_action_tests {
     fn search_from_trash() -> Shell {
         let mut shell = Shell::new(true);
         shell.open = Some("tr".into());
-        shell.searching = Some(ActiveSearch { text: "meeting".into(), scope: SearchScope::Account });
+        shell.searching = Some(ActiveSearch { text: "meeting".into(), scope: SearchScope::Account, date_preset: None });
         shell
     }
 

@@ -145,7 +145,7 @@ impl Shell {
         } else {
             // a mark or tag: the opposite one, through the usual path (counts, list, the write
             // in order); it is not an action of its own to undo
-            let folder = self.open.clone().unwrap_or_default();
+            let folder = self.mail_action_folder().to_string();
             let open = self.command_reader_id().unwrap_or("").to_string();
             let mut all = true;
             for (back, ids) in undo::keyword_undo(&u) {

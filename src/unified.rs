@@ -492,6 +492,18 @@ fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Op
 
 /// A source's exact view filter, reused for paging and whole-view writes.
 fn source_filter(src: &Source, boxes: &[Value], text: Option<&str>, view: View) -> Result<Option<Value>, String> {
+    let parsed = text.map(crate::gsearch::parse);
+    if let Some((query, role)) = parsed.as_ref().and_then(|query| query.mailbox_role.map(|role| (query, role))) {
+        // An explicit folder replaces the view's usual mailbox scope. A source without
+        // that role contributes no results and must receive no write.
+        let Some(id) = boxes.iter().find(|b| b["role"] == role).and_then(|b| b["id"].as_str()) else {
+            return Ok(None);
+        };
+        let mut conditions = vec![json!({"inMailbox": id})];
+        conditions.extend(view.keyword());
+        conditions.extend(crate::gsearch::mail_conditions(query));
+        return Ok(Some(json!({"operator": "AND", "conditions": conditions})));
+    }
     let inbox = inbox_of(boxes);
     let filter = if !matches!(view, View::Inboxes) {
         let mut conditions = Vec::new();
@@ -513,9 +525,9 @@ fn source_filter(src: &Source, boxes: &[Value], text: Option<&str>, view: View) 
         if conditions.is_empty() { json!({}) } else { json!({"operator": "AND", "conditions": conditions}) }
     } else {
         let inbox_id = inbox.and_then(|m| m["id"].as_str()).ok_or_else(|| format!("{}: no inbox", src.user))?;
-        match text {
-            Some(t) => {
-                let mut conditions = crate::gsearch::mail_conditions(&crate::gsearch::parse(t));
+        match parsed.as_ref() {
+            Some(query) => {
+                let mut conditions = crate::gsearch::mail_conditions(query);
                 conditions.insert(0, json!({"inMailbox": inbox_id}));
                 json!({"operator": "AND", "conditions": conditions})
             }
@@ -1071,6 +1083,50 @@ mod tests {
         let out = dedupe_by(v, |x| x.3, |x| (x.1, x.2));
         let got: Vec<(&str, &str)> = out.iter().map(|x| (x.0, x.2)).collect();
         assert_eq!(got, vec![("b", "G"), ("a", "A"), ("b", "B"), ("c", "G")]);
+    }
+
+    #[test]
+    fn explicit_trash_scope_marks_only_unread_trash_ids() {
+        for account in ["one", "two"] {
+            let inbox = format!("{account}-inbox");
+            let trash = format!("{account}-trash");
+            let boxes = vec![json!({"id": inbox, "role": "inbox"}), json!({"id": trash, "role": "trash"})];
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let writes = written.clone();
+            let expected = format!("{account}-unread-trash");
+            let c = Arc::new(Client::fake("https://fixture.test", account, &[], move |request| {
+                let call = &request[0];
+                let args = &call[1];
+                assert_eq!(args["accountId"], account);
+                match call[0].as_str().unwrap() {
+                    "Email/query" => {
+                        let filter = &args["filter"];
+                        let ids: Vec<_> = [
+                            (format!("{account}-unread-inbox"), &inbox, false),
+                            (format!("{account}-unread-trash"), &trash, false),
+                            (format!("{account}-read-trash"), &trash, true),
+                        ].into_iter().filter(|(_, folder, seen)| {
+                            crate::thread_rows::matches(filter, &json!({
+                                "mailboxIds": {folder.as_str(): true}, "keywords": {"$seen": seen},
+                            })) == Some(true)
+                        }).map(|(id, _, _)| id).collect();
+                        Ok(vec![json!(["Email/query", {"ids": ids, "total": ids.len()}, call[2]])])
+                    }
+                    "Email/set" => {
+                        let updates = args["update"].as_object().unwrap();
+                        writes.lock().unwrap().extend(updates.keys().cloned());
+                        let updated: serde_json::Map<_, _> = updates.keys().map(|id| (id.clone(), Value::Null)).collect();
+                        Ok(vec![json!(["Email/set", {"updated": updated}, call[2]])])
+                    }
+                    _ => panic!("unexpected call {call}"),
+                }
+            }));
+            let src = Source { user: account.into(), account: account.into(), client: c.clone(), shared: false };
+            let filter = source_filter(&src, &boxes, Some("in:trash"), View::Inboxes).unwrap().unwrap();
+            assert_eq!(mark_matching_read(&c, filter).unwrap(), (1, None));
+            assert_eq!(*written.lock().unwrap(), vec![expected]);
+            assert!(source_filter(&src, &boxes[..1], Some("in:trash"), View::Inboxes).unwrap().is_none());
+        }
     }
 
     #[test]

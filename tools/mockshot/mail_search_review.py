@@ -185,16 +185,16 @@ CASES = (
 )
 
 
-def main():
+def main(cases=CASES):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("out", type=Path)
-    parser.add_argument("--case", choices=[case.__name__ for case in CASES])
+    parser.add_argument("--case", choices=[case.__name__ for case in cases])
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     failures = 0
-    for case in CASES:
+    for case in cases:
         if args.case and args.case != case.__name__:
             continue
         app = App(args.exe.resolve(), out, free_port(9020), "mail-search-review", private_desktop=True)

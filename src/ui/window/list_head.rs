@@ -24,6 +24,17 @@ impl Tab {
     }
 }
 
+#[test]
+fn a_tag_search_with_a_folder_operator_names_both() {
+    let mut shell = Shell::new(true);
+    mail::install_mailboxes("tags", "test-tags", vec![json!({"id": "tr", "role": "trash"})]);
+    shell.tree.sync(&[], &[mail::Tag { id: "blue".into(), name: "Blue".into(), ..Default::default() }], |_| false);
+    shell.searching = Some(ActiveSearch { text: "in:trash".into(), scope: SearchScope::Tag("blue".into()), date_preset: None });
+    let title = shell.search_scope_title();
+    mail::install_mailboxes("tags", "test-tags", vec![]);
+    assert_eq!(title, "Trash · Blue");
+}
+
 /// What the selection bar does to the selected messages (the mockup's order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SelAct { Archive, Delete, Read, Move, Tag, Spam }
@@ -64,7 +75,6 @@ impl HeadPart {
             HeadPart::Refresh => "Refresh",
             HeadPart::More => "More",
             HeadPart::SelMore => "More actions",
-            HeadPart::Check => "Select all",
             HeadPart::Filters => "Search filters",
             HeadPart::Sel(a) => a.label(),
             _ => return None,
@@ -449,13 +459,15 @@ impl Shell {
     fn search_scope_title(&self) -> String {
         let Some(search) = self.searching.as_ref() else { return String::new() };
         let parsed = crate::gsearch::parse(&search.text);
-        if let SearchScope::Folder(id) = &search.scope {
-            if crate::unified::is_folder(id) {
-                return self.tree.label(&Key::Folder(id.clone()));
-            }
-        }
+        let unified = matches!(&search.scope, SearchScope::Folder(id) if crate::unified::is_folder(id));
         if let Some(role) = parsed.mailbox_role {
-            if mail::role_id(role).is_some() { return if role == "trash" { "Trash" } else { "Spam" }.into(); }
+            if unified || mail::role_id(role).is_some() {
+                let name = if role == "trash" { "Trash" } else { "Spam" };
+                return match &search.scope {
+                    SearchScope::Tag(id) => format!("{name} · {}", self.tree.label(&Key::Tag(id.clone()))),
+                    _ => name.into(),
+                };
+            }
         }
         match &search.scope {
             SearchScope::Account => "All folders".into(),
@@ -463,7 +475,7 @@ impl Shell {
             SearchScope::Folder(id) if id == "__scheduled" => "All folders".into(),
             SearchScope::Folder(id) => {
                 let name = self.tree.label(&Key::Folder(id.clone()));
-                if parsed.include_trash_and_junk && id != mail::STARRED { format!("{name} or Spam/Trash") }
+                if parsed.include_trash_and_junk && !unified && id != mail::STARRED { format!("{name} or Spam/Trash") }
                 else { name }
             }
         }
