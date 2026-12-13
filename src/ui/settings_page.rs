@@ -32,6 +32,7 @@ pub(crate) mod contacts;
 mod filters;
 pub(crate) mod folders;
 mod security;
+pub(crate) mod vacation;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
@@ -85,6 +86,7 @@ fn form_style(pal: Option<&Palette>) -> Style {
 /// `Form::describe_action` gives an action its line). Empty for none.
 fn action_help(r: &SettingRow) -> String {
     match r.kind.as_str() {
+        "textarea" if vacation::inline_editor(&r.key) => r.desc.clone(),
         "textarea" => lines_preview(&r.text, &r.desc),
         // the two-step setup's secret and link: the text itself, under the label
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
@@ -307,6 +309,8 @@ fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai
 /// A settings row as the form's row; `id` is its index in the page (with `NOTE_ID` or `VALUE_ID`
 /// for a note or a read-only value), with a separate range for child marks. The Claude model ID is fixed.
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
+    if let Some(row) = vacation::form_row(id, r) { return Some(row); }
+    if r.kind == "vacation-forward-save" { return None; }
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
         "section" if security::has_heading_action(r) => Row::header(" "),
@@ -333,7 +337,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
                 ("ai.translateTo", _) => "English",
                 (account::SEARCH_FOLDERS, _) => "Find a folder",
                 (OTHER_ADDRESS_INPUT, _) => "you@example.com",
-                _ => "",
+                _ => vacation::placeholder(&r.key),
             };
             let id = if is_ai_model(&r.key) { AI_MODEL } else { id };
             let row = Row::text(id, r.label.clone(), r.text.clone()).help(r.desc.clone()).placeholder(placeholder);
@@ -403,7 +407,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::READING => "Opening messages, attachments and downloads.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
-        settings::page::VACATION => "The automatic reply while you are away.",
+        settings::page::VACATION => "Set an automatic reply and forward mail while you’re away.",
         settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
         settings::page::FOLDERS => "Manage your folders, sidebar appearance, and the tags saved with your messages.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
@@ -533,7 +537,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), Back, PageAccount, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced }
+enum SetHit { Nav(usize), Back, PageAccount, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced, VacationEdit(usize) }
 
 #[derive(Default)]
 struct AccountHeading {
@@ -564,6 +568,7 @@ pub struct Page {
     /// The account page's lines.
     account: settings::Account,
     account_view: account::View,
+    vacation_view: vacation::View,
     pub managed_accounts: Vec<SettingRow>,
     pub login: Option<String>,
     other_address_input: String,
@@ -659,7 +664,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -874,6 +879,7 @@ impl Page {
             let (parent, _) = catalog::dependency(&r.key)?;
             catalog::parent_off(&rows, parent).then(|| r.key.clone())
         }).collect();
+        if id == settings::page::VACATION { self.vacation_preview_data(&rows); }
         let label = self.title_of(&id);
         if id == settings::page::FOLDERS { rows = self.prepare_folder_rows(rows); }
         let mut rows = if self.query.is_empty() || catalog::page_hit(&id, &label, &self.query) {
@@ -935,15 +941,20 @@ impl Page {
             }
         }
         if !self.show_advanced && self.query.is_empty() {
+            if id == settings::page::VACATION && self.lines.as_ref().is_some_and(|l| vacation::advanced_key(&l.key)) {
+                self.stash_lines();
+            }
             match id.as_str() {
                 settings::page::ACCOUNT => account::hide_advanced(&mut rows),
                 settings::page::SECURITY => security::hide_advanced(&mut rows),
                 settings::page::CONTACTS => contacts::hide_advanced(&mut rows),
                 settings::page::FOLDERS => folders::hide_advanced(&mut rows),
+                settings::page::VACATION => vacation::hide_advanced(&mut rows),
                 _ => {}
             }
         }
         if id == settings::page::SECURITY { security::prepare_rows(&mut rows); }
+        if id == settings::page::VACATION { self.prepare_vacation(&mut rows, !self.query.is_empty()); }
         self.scope_notes = rows.iter().filter_map(|row| {
             let scope = scopes.row(row)?;
             (Some(scope) != common).then(|| (row.key.clone(), scope))
@@ -1144,6 +1155,7 @@ impl Page {
             settings::page::SECURITY => security::COLUMN_W,
             settings::page::CONTACTS => contacts::COLUMN,
             settings::page::FOLDERS => folders::COLUMN,
+            settings::page::VACATION => vacation::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -1185,9 +1197,9 @@ impl Page {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
         let same_page = self.form_tab == Some(self.tab);
-        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT) {
+        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::VACATION) {
             self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i))
-                .filter(|row| !row.key.is_empty() && (row.kind == "rule" || tab == settings::page::ACCOUNT)).map(|row| row.key.clone())
+                .filter(|row| !row.key.is_empty() && (row.kind == "rule" || matches!(tab.as_str(), settings::page::ACCOUNT | settings::page::VACATION))).map(|row| row.key.clone())
         } else { None };
         // The toolkit remembers text history by row id. Our ids are positions in this page,
         // so a server refresh can also move a different setting into an existing id.
@@ -1504,6 +1516,8 @@ impl Page {
                 if matches!(control, Some(Row::Text { .. })) {
                     let suffix = if ai::key_test(&row.key).is_some() {
                         FieldSuffix::new().show_secret("Show", "Hide").button("Test connection")
+                    } else if row.key == "server.vacation.forwardTo" && self.vacation_forward_inline() {
+                        FieldSuffix::new().button("Save forwarding")
                     } else if row.key.starts_with("tag.rename:") && (self.tab_id() != settings::page::FOLDERS || self.folders_view.editor.is_none()) {
                         FieldSuffix::new().button(row.options.get(row.index as usize).map_or("Colour", String::as_str))
                     } else { FieldSuffix::default() };
@@ -1599,7 +1613,7 @@ impl Page {
         self.flush_deferred();
         self.stash_lines();
         self.account_heading = AccountHeading::default();
-        if i != self.tab { self.leave_contacts_editor(); self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
+        if i != self.tab { self.leave_contacts_editor(); self.vacation_view = Default::default(); self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
         self.tab = i;
         self.reshow();
         self.reveal_match = !self.query.is_empty();
@@ -1976,6 +1990,9 @@ impl Page {
                 let Some(key) = self.form_row_index(id).map(|i| self.rows[i].key.clone()) else { return Act::None };
                 let tab = self.tab_id().to_string();
                 self.flush_deferred();
+                if tab == settings::page::VACATION && self.row_by_key(&tab, &key).is_some() {
+                    if let Some(act) = self.vacation_action(&key, press) { return act; }
+                }
                 let Some(r) = self.row_by_key(&tab, &key).and_then(|i| self.rows.get(i)) else { return Act::None };
                 if let Some(test) = ai::key_test(&r.key) {
                     return if matches!(press, Some(ControlPress { slot: Slot::Button, .. })) {
@@ -2143,6 +2160,7 @@ impl Page {
         }
         if !self.dropdown_open() {
             if self.header_account_anchor().is_some_and(|r| r.contains(x, y)) { return Some(SetHit::PageAccount); }
+            if let Some(i) = self.vacation_editor_at(x, y) { return Some(SetHit::VacationEdit(i)); }
             if let Some(hit) = self.ai_split.at(x, y) { return Some(SetHit::AiSplit(hit)); }
         }
         (self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y)).then_some(SetHit::AiSave)
@@ -2158,6 +2176,7 @@ impl Page {
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.close_lines(false),
+            SetHit::VacationEdit(i) => self.open_lines(i),
             SetHit::Advanced => {
                 self.flush_deferred();
                 Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(!self.show_advanced)));
@@ -2184,7 +2203,8 @@ impl Page {
 
     /// The editor's text area as the toolkit wants it.
     pub fn lines_area(&self, text: f32, scale: f32) -> Option<Area> {
-        self.lines.as_ref().map(|l| Area::new(l.rect, Face::Ui, text, scale))
+        self.lines.as_ref().filter(|l| !self.vacation_uses_inline_editor() || (l.rect.w > 0.0 && l.rect.h > 0.0))
+            .map(|l| Area::new(l.rect, Face::Ui, text, scale))
     }
 
     /// The keyboard left a text row: apply what was typed.
@@ -2366,8 +2386,13 @@ impl Page {
             self.press.arm(hit);
             return Act::Redraw;
         }
-        if self.lines.is_some() { return self.lines_press(x, y); }
+        let vacation_back = self.tab_id() == settings::page::VACATION && hit == Some(SetHit::Back);
+        if self.lines.is_some() && !vacation_back { return self.lines_press(x, y); }
         if self.in_list() { return Act::None; }
+        if matches!(hit, Some(SetHit::VacationEdit(_))) {
+            self.press.arm(hit);
+            return Act::Redraw;
+        }
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if let Some(action) = self.filter_press(x, y) { return action; }
         if self.folder_press(x, y) { return Act::Redraw; }
@@ -2836,9 +2861,10 @@ impl Page {
         let account = self.tab_id() == settings::page::ACCOUNT;
         let contacts = self.tab_id() == settings::page::CONTACTS;
         let folders = self.tab_id() == settings::page::FOLDERS;
+        let vacation = self.tab_id() == settings::page::VACATION;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
         let pad = if account { ((page.w - account::COLUMN) / 2.0).max(24.0_f32.min(page.w * 0.07)).round() }
-            else if security || contacts { ((page.w - self.column_limit()) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
+            else if security || contacts || vacation { ((page.w - self.column_limit()) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
             else if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else if folders { ((page.w - folders::COLUMN) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else { PAGE_PAD.min(page.w * 0.06).round() };
@@ -2854,7 +2880,8 @@ impl Page {
         if shows_account && !filter_editor {
             let sieve_account = self.lines.as_ref().filter(|l| l.key == filters::CODE)
                 .map(|_| format!("For {}", self.account.email));
-            let address = sieve_account.as_deref().unwrap_or(&self.account.email);
+            let editor_account = sieve_account.or_else(|| self.lines.as_ref().and_then(|_| self.editor_account_caption()));
+            let address = editor_account.as_deref().unwrap_or(&self.account.email);
             let after_title = title_x + p.measure(Face::Semibold, m.text_display, &self.title) + 16.0;
             let right = title_x + width;
             let address_width = p.measure(Face::Ui, m.text, address);
@@ -2882,7 +2909,9 @@ impl Page {
         }
         let body_top = page.y + TITLE_H + title_extra + account_line + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
         // the find box has the keyboard: no caret in the page (two carets otherwise)
-        if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
+        if self.lines.is_some() && !self.vacation_uses_inline_editor() {
+            return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus);
+        }
         // the form's own scrollbar sits at this rectangle's right edge
         let right_inset = if account { 14.0 } else { 8.0 };
         let body_x = page.x + pad - 2.0;
@@ -2955,10 +2984,17 @@ impl Page {
             style.card_fill = Some(pal.page);
             style.row_pad_y_help = Some(8.0);
         }
+        if vacation {
+            style.card_fill = Some(pal.page);
+            style.row_pad_y = Some(6.0);
+            style.row_pad_y_help = Some(if form_width < 510.0 { 13.0 } else { 7.0 });
+            style.dropdown_width = Some(178.0);
+        }
         if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
         if contacts { self.reveal_contact_control(p, body); }
         if folders { self.reveal_folder_control(p, body); }
+        if vacation { self.vacation_layout(p, body, m.text); }
         if let Some(key) = self.security_focus.take().filter(|_| security) {
             if let Some(index) = self.row_by_key(settings::page::SECURITY, key) {
                 self.form.layout(p, body);
@@ -3003,11 +3039,13 @@ impl Page {
             }
         }
         // the focused text row's caret (the find box has its own), redrawn alone
-        let want = caret_on && !self.find_focus && self.focused_text_row().is_some();
+        let lines_caret = caret_on && !self.find_focus;
+        let want = lines_caret && self.focused_text_row().is_some();
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, row);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
         if contacts && !self.dropdown_open() { self.draw_contacts_accents(p, pal, body); }
+        if vacation && !self.dropdown_open() { self.vacation_draw(p, pal, body, m, lines_caret); }
         if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }

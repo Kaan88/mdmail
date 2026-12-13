@@ -29,7 +29,8 @@ fn in_form(key: &str) -> bool {
 /// The commit model of row `r`; None for a row with no control (a heading, a note, a value, a meter).
 pub fn of(r: &SettingRow) -> Option<Commit> {
     match r.kind.as_str() {
-        "section" | "empty" | "value" | "meter" => None,
+        "section" | "empty" | "value" | "meter" | "vacation-space" | "vacation-template"
+        | "vacation-preview" | "vacation-forward-save" => None,
         // a multi-line row opens an editor with its own Save and Cancel
         "textarea" => Some(Commit::Form),
         _ if in_form(&r.key) => Some(Commit::Form),

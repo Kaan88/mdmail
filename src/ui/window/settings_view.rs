@@ -565,7 +565,16 @@ impl Shell {
             }), Some((saved, save)), None);
             return;
         }
-        match crate::server_settings::edit(key, &value, &self.srv) {
+        let edit = crate::server_settings::edit(key, &value, &self.srv);
+        if key == "server.vacation.isEnabled" && crate::server_settings::unsaved_forms(&self.srv)
+            .iter().any(|form| form.save == "server.vacation.saveAndSwitch") {
+            if let Some(page) = self.settings_page.as_mut() {
+                page.load();
+                page.vacation_reveal_unsaved();
+                return;
+            }
+        }
+        match edit {
             Some(job) => self.settings_server_job(Box::new(move |c, _| job(c)), None, None),
             // kept in the page until a button sends it (a new rule's fields, a typed password)
             None => if let Some(p) = self.settings_page.as_mut() { p.load(); },
@@ -1168,6 +1177,10 @@ impl Shell {
                     self.request_remove_login(cx, &login);
                 }
             }
+            "vacation.replyPreview" => {
+                if let Some(page) = self.settings_page.as_mut() { page.toggle_vacation_preview(); }
+                cx.request_redraw_all();
+            }
             "settings.account" | "account.folder-owner" => {
                 let Some(anchor) = self.settings_page.as_ref().and_then(|page| {
                     if page.tab_id() == crate::settings::page::ACCOUNT {
@@ -1724,7 +1737,13 @@ impl Shell {
             }
         }
         // the multi-line editor's text area: its presses, typing, menus and input method
-        if let Some(area) = page.lines_area(self.m.text, cx.scale()) {
+        if let Some(area) = page.lines_area(self.m.text, cx.scale()).filter(|_| {
+            !page.vacation_uses_inline_editor() || match event {
+                Event::Press { x, y, .. } => page.form.body_rect().contains(*x, *y),
+                Event::Wheel { .. } => page.form.body_rect().contains(self.pointer.0, self.pointer.1),
+                _ => true,
+            }
+        }) {
             let l = page.lines.as_mut().unwrap();
             match l.area.on_event(cx, area, keyed && !page.find_focus, event) {
                 AreaOutcome::Focus => {
@@ -2012,7 +2031,12 @@ impl Shell {
             // also accept their key so a probe does not depend on the account's folder order
             "press" => {
                 let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg));
-                let copy = page.security_copy_control(arg);
+                let copy = page.security_copy_control(arg).or_else(|| {
+                    if arg != "server.vacation.forwardSave" { return None; }
+                    let index = page.row_by_key(page.tab_id(), "server.vacation.forwardSave")?;
+                    (page.rows[index].kind == "vacation-forward-save")
+                        .then(|| page.row_by_key(page.tab_id(), "server.vacation.forwardTo").map(|i| (i, mdshared_ui::settings::Slot::Button))).flatten()
+                });
                 let Some(i) = test_key.or_else(|| copy.map(|(i, _)| i)).or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
                     return "usage: settings press N|KEY".into();
                 };
