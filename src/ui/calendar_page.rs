@@ -989,7 +989,7 @@ impl Page {
     }
 
     pub(super) fn set_query(&mut self, query: String) -> Act {
-        if self.query == query { return Act::None; }
+        if self.modal() || self.query == query { return Act::None; }
         self.query = query;
         if self.view != View::Tasks { return Act::None; }
         self.scroll = 0.0;
@@ -998,7 +998,7 @@ impl Page {
 
     /// Once the active list and its query are known, keep the detail only if its row is visible.
     pub(super) fn close_task_outside_results(&mut self) -> Option<Act> {
-        if self.view != View::Tasks { return None; }
+        if self.view != View::Tasks || self.modal() { return None; }
         let id = self.task_sel.as_deref()?;
         let query = self.query.trim().to_lowercase();
         let found = self.tasks.iter().any(|task| task.id == id && Self::task_matches(task, &query));
@@ -1006,6 +1006,7 @@ impl Page {
     }
 
     pub(super) fn submit_search(&mut self, query: String, content_width: f32) -> Act {
+        if self.modal() { return Act::None; }
         let act = self.set_query(query);
         if self.view == View::Tasks && self.task_panel.is_some() && compact_task_pane(content_width) {
             return self.close_task_panel();
@@ -2062,7 +2063,7 @@ impl Page {
         if let Some(g) = self.dlg.as_mut().filter(|_| self.ask.is_none()) { return if g.wheel(dy) { Act::Redraw } else { Act::None }; }
         // an open time list in the editor scrolls under the wheel (the pointer's place)
         if let Some(ed) = self.editor.as_mut().filter(|_| self.ask.is_none() && self.dlg.is_none()) { let (x, y) = ed.pointer(); return if ed.wheel(x, y, dy) { Act::Redraw } else { Act::None }; }
-        if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.more_open() { return Act::None; }
+        if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.more_open() || self.ctx_open() { return Act::None; }
         let peeked = self.unpeek() | self.close_preview();
         if self.view == View::Tasks {
             if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return if tp.wheel(dy) { Act::Redraw } else { Act::None }; }
@@ -2168,13 +2169,34 @@ impl Page {
         if self.menu.take().is_some() { self.pressed = None; }
     }
 
-    /// Close the page popup before title search takes focus or handles Escape.
+    /// Whether the search shortcut has a page surface to dismiss before taking focus.
+    pub(super) fn search_popup_open(&self) -> bool {
+        self.popup_open() || self.text_menu_open()
+            || self.view == View::Tasks && self.task_panel.as_ref().is_some_and(|p| p.notes.menu_open())
+    }
+
+    /// Close the topmost transient before search. Dialogs keep ownership of their drafts.
     pub(super) fn dismiss_search_popup(&mut self) -> bool {
         if self.modal() { return false; }
-        if self.ctx.take().is_some() { return true; }
-        if self.close_preview() { return true; }
-        if self.more_open() { self.menu_close(); return true; }
-        self.view == View::Tasks && self.task_panel.as_mut().is_some_and(|panel| panel.dismiss_picker())
+        let closed = if self.text_menu_open() {
+            textin::cancel_inputs(self)
+        } else if let Some(panel) = self.task_panel.as_mut().filter(|p| self.view == View::Tasks && p.notes.menu_open()) {
+            panel.notes.cancel()
+        } else if self.ctx.is_some() {
+            self.close_ctx();
+            true
+        } else if let Some(preview) = self.preview.as_mut().filter(|p| p.location.menu_open()) {
+            preview.location.cancel()
+        } else if self.more_open() {
+            self.menu_close();
+            true
+        } else {
+            self.close_preview()
+                || self.view == View::Tasks && self.task_panel.as_mut().is_some_and(|panel| panel.dismiss_picker())
+                || (self.drag.take().is_some() | self.resize.take().is_some())
+        };
+        if closed { self.pressed = None; }
+        closed
     }
 
     pub(super) fn more_open(&self) -> bool { self.menu.is_some() }
@@ -3941,10 +3963,10 @@ impl Page {
             }
             CtxAct::DueMenu(id) => {
                 let items: Vec<MarkedItem<CtxAct>> = [
-                    ("&Today", Some(self.today)),
-                    ("&Tomorrow", Some(self.today + Duration::days(1))),
-                    ("Next &week", Some(self.today + Duration::days(7))),
-                    ("&No due date", None),
+                    ("Today", Some(self.today)),
+                    ("Tomorrow", Some(self.today + Duration::days(1))),
+                    ("Next week", Some(self.today + Duration::days(7))),
+                    ("No due date", None),
                 ].into_iter().map(|(label, d)| Item::new(CtxAct::TaskDue(id.clone(), d), label).into()).collect();
                 self.ctx = Some(Menu::new_marked(items, anchor.0, anchor.1, false).min_width(200.0));
                 Act::Redraw
@@ -4948,6 +4970,56 @@ mod tests {
         }
         assert!(matches!(page.key(&KeyName::Enter, Mods::default(), None), Act::Range));
         assert_eq!(page.view, View::Week);
+    }
+
+    #[test]
+    fn pr66_21_context_menus_hold_scroll_and_keep_their_target() {
+        let mut tasks = with_tasks();
+        tasks.set_view(View::Tasks);
+        let task = tasks.tasks[0].clone();
+        tasks.tasks.extend((0..20).map(|i| TaskItem { id: format!("other-{i}"), ..task.clone() }));
+        fixloop_draw(&mut tasks, 620, 560, 104.0);
+        let row = task_row(&tasks, "t1");
+        tasks.context(row.cx(), row.cy());
+        fixloop_draw(&mut tasks, 620, 560, 104.0);
+        let menu = tasks.ctx.as_ref().unwrap().rect();
+        tasks.pointer_move(menu.cx(), menu.cy());
+        let scroll = tasks.scroll;
+        tasks.wheel(0.0, 175.0);
+        assert_eq!(tasks.scroll, scroll, "a task context menu holds the list still");
+        tasks.ctx_pick("Open").unwrap();
+        assert_eq!(tasks.task_sel.as_deref(), Some("t1"));
+
+        let mut event = with_event(None);
+        event.set_view(View::Week);
+        event.occs[0].start = event.today.and_hms_opt(10, 0, 0).unwrap();
+        event.occs[0].end = event.occs[0].start + Duration::hours(2);
+        fixloop_draw(&mut event, 1280, 800, 285.0);
+        event.click_event("e", 1);
+        assert!(event.preview.is_some());
+        fixloop_draw(&mut event, 1280, 800, 285.0);
+        event.preview_action(PreviewAction::More);
+        fixloop_draw(&mut event, 1280, 800, 285.0);
+        let menu = event.ctx.as_ref().unwrap().rect();
+        event.pointer_move(menu.cx(), menu.cy());
+        let scroll = event.scroll;
+        event.wheel(0.0, 144.0);
+        assert_eq!(event.scroll, scroll, "preview actions hold the grid still");
+        assert_eq!(event.preview.as_ref().map(|preview| preview.id.as_str()), Some("e"));
+        assert!(matches!(event.ctx_pick("Edit"), Some(Act::Edit(id)) if id == "e"));
+    }
+
+    #[test]
+    fn pr66_22_task_due_submenu_displays_plain_labels() {
+        let mut page = with_tasks();
+        page.set_view(View::Tasks);
+        page.ctx_chose(CtxAct::DueMenu("t1".into()));
+        let menu = page.ctx.as_ref().unwrap();
+        let labels: Vec<_> = menu.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["Today", "Tomorrow", "Next week", "No due date"]);
+        page.key(&KeyName::Down, Mods::default(), None);
+        page.key(&KeyName::Down, Mods::default(), None);
+        assert!(matches!(page.key(&KeyName::Enter, Mods::default(), None), Act::TaskPatch(id, _) if id == "t1"));
     }
 
     #[test]

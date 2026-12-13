@@ -2263,6 +2263,8 @@ impl Shell {
         let keys_here = self.focus.focused() == Some(Fid::Calendar);
         let scale = cx.scale();
         let Some(page) = self.cal.page.as_mut() else { return false };
+        // Context menus, including the event preview's actions, keep their background still.
+        if page.ctx_open() && matches!(event, Event::Wheel { .. }) { return true; }
         let more_open = page.more_open();
         if !more_open {
             let location = page.preview_location_event(cx, keys_here, event);

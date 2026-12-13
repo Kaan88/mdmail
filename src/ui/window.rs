@@ -3359,7 +3359,7 @@ impl Shell {
             KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
             // (single keys, as the table resolves them: nothing while single-key shortcuts are off)
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && self.frame(cx).search.is_some()
-                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::FocusSearch => { self.focus_title_search(); self.focus.key_used(); }
+                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::FocusSearch => { self.focus.focus(Fid::Search); self.focus.key_used(); }
             // Bulwark's "c": a new message
             KeyName::Char('c') if plain && !k.repeat && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail
                 && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::Compose => {
@@ -3424,6 +3424,9 @@ impl Shell {
                 Some(Fid::EmptyAction) if matches!(name, KeyName::Enter | KeyName::Space) && self.empty_btn.is_some() => self.activate(cx, Target::EmptyAction),
                 _ => {}
             },
+        }
+        if self.cal_on() && focused != Some(Fid::Search) && self.focus.is_focused(Fid::Search) {
+            self.focus_title_search();
         }
         cx.request_redraw_all();
     }
@@ -3765,7 +3768,11 @@ impl Shell {
     fn composer_modal(&self) -> bool { self.composer.as_ref().is_some_and(super::composer::modal_open) }
 
     fn focus_title_search(&mut self) {
-        self.dismiss_calendar_search_popup();
+        if self.cal_modal() {
+            self.focus.focus(Fid::Calendar);
+            return;
+        }
+        self.dismiss_calendar_search_popups();
         self.focus.focus(Fid::Search);
     }
 
@@ -3773,15 +3780,59 @@ impl Shell {
         self.cal_on() && self.cal.page.as_mut().is_some_and(|page| page.dismiss_search_popup())
     }
 
+    fn dismiss_calendar_search_popups(&mut self) -> bool {
+        let mut dismissed = false;
+        while self.dismiss_calendar_search_popup() { dismissed = true; }
+        dismissed
+    }
+
     fn escape_page_search(&mut self) -> bool {
-        if self.dismiss_calendar_search_popup() || self.search.text().is_empty() { return false; }
+        if self.cal_modal() || self.dismiss_calendar_search_popup() || self.search.text().is_empty() { return false; }
         self.search.clear();
         true
     }
 
     fn search_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let Some(r) = self.frame(cx).search else { return false };
+        let search_rect = self.frame(cx).search;
         let focused = self.focus.is_focused(Fid::Search);
+        if self.cal_on() {
+            let pressing_search = matches!(event, Event::Press { x, y, .. } if search_rect.is_some_and(|r| r.contains(*x, *y)));
+            if self.cal_modal() {
+                if focused {
+                    self.search_input.cancel();
+                    self.focus.focus(Fid::Calendar);
+                    cx.request_redraw_all();
+                }
+                return pressing_search;
+            }
+            let Some(_) = search_rect else { return false };
+            // Own edit menu first. Escape dismisses only the topmost Calendar surface.
+            if let Event::Key(k) = event {
+                if focused && !self.search_input.menu_open() && k.name == Some(KeyName::Escape) {
+                    if k.repeat { return true; }
+                    if self.dismiss_calendar_search_popup() { cx.request_redraw_all(); return true; }
+                }
+            }
+            // When a page popup would consume '/', resolve it before transferring focus.
+            if !focused && matches!(event, Event::Key(k) if k.name == Some(KeyName::Char('/')) && !k.repeat && k.mods == Mods::default())
+                && self.cal.page.as_ref().is_some_and(|p| p.search_popup_open())
+                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &KeyName::Char('/'), Mods::default()) == crate::shortcuts::Action::FocusSearch
+            {
+                self.focus_title_search();
+                self.focus.key_used();
+                cx.request_redraw_all();
+                return true;
+            }
+            let editing_search = focused && match event {
+                Event::Key(k) => k.name != Some(KeyName::Escape),
+                Event::Text(_) | Event::Preedit(_) => true,
+                _ => false,
+            };
+            if (pressing_search || editing_search) && self.dismiss_calendar_search_popups() {
+                cx.request_redraw_all();
+            }
+        }
+        let Some(r) = search_rect else { return false };
         let outcome = self.search.on_event_pass(cx, &mut self.search_input, r, focused, event);
         match outcome {
             FieldOutcome::Focus => {
@@ -4243,6 +4294,8 @@ impl Shell {
                 "ok".into()
             }
             "search" => {
+                if self.cal_modal() { return Some("error close the Calendar dialog before searching".into()); }
+                self.dismiss_calendar_search_popups();
                 self.search.field_mut().set_text(rest);
                 if self.title_search_edited(cx) { return Some("ok".into()); }
                 self.run_search(cx, false);
@@ -6829,6 +6882,77 @@ mod tests {
         assert_eq!(shell.search.text(), "lake");
         assert!(shell.escape_page_search());
         assert!(shell.search.text().is_empty());
+    }
+
+    #[test]
+    fn pr66_19_search_cannot_take_focus_from_a_repeat_draft() {
+        use super::{Fid, RailItem, Shell};
+        use crate::ui::{calendar_page::View, task_panel::{TaskPanel, TextKey}, textin::{Field, Fields}};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.focus.add(Fid::Search);
+        shell.focus.add(Fid::Calendar);
+        shell.focus.focus(Fid::Calendar);
+        let mut page = shell.cal_new_page();
+        page.set_view(View::Tasks);
+        let task = crate::cal_extra::TaskItem { id: "task".into(), title: "Book the lake house".into(), ..Default::default() };
+        page.tasks.push(task.clone());
+        page.select_task(Some(task.id.clone()));
+        let mut panel = TaskPanel::new(&task, vec![], page.today, 1);
+        panel.open_custom_repeat();
+        let mut slots = panel.text_slots();
+        let Field::Framed(interval) = &mut slots.iter_mut().find(|slot| slot.key == TextKey::N).unwrap().field else { panic!("interval field") };
+        interval.field_mut().set_text("2");
+        let draft = panel.custom_rule().unwrap();
+        assert_eq!(draft.interval, 2);
+        page.task_panel = Some(panel);
+        shell.cal.page = Some(page);
+
+        shell.focus_title_search();
+        assert_eq!(shell.focus.focused(), Some(Fid::Calendar), "the dialog keeps the keyboard");
+        let page = shell.cal.page.as_mut().unwrap();
+        page.submit_search("piano".into(), 516.0);
+        assert!(page.query.is_empty());
+        assert_eq!(page.task_panel.as_ref().and_then(TaskPanel::custom_rule), Some(draft));
+    }
+
+    #[test]
+    fn pr66_20_search_dismisses_task_title_and_notes_edit_menus() {
+        use super::{Fid, RailItem, Shell};
+        use crate::ui::{calendar_page::View, task_panel::{TaskPanel, TextKey}, textin::{Field, Fields}};
+        use mdshared_ui::{gfx::{Gfx, Rect}, textfield::FieldOutcome};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.focus.add(Fid::Search);
+        let mut page = shell.cal_new_page();
+        page.set_view(View::Tasks);
+        let mut task = crate::cal_extra::TaskItem::default();
+        task.form.title = "Book the lake house".into();
+        task.form.notes = "Deposit is 30%.".into();
+        let mut panel = TaskPanel::new(&task, vec![], page.today, 1);
+        let mut slots = panel.text_slots();
+        let slot = slots.iter_mut().find(|slot| slot.key == TextKey::Title).unwrap();
+        let Field::Framed(title) = &mut slot.field else { panic!("task title field") };
+        let area = title.input_area(Rect::new(120.0, 150.0, 300.0, 40.0), 1.0);
+        assert_eq!(slot.input.secondary_press(title.field_mut(), &mut Gfx::new(), area, (150.0, 170.0), std::time::Instant::now()), FieldOutcome::Focus);
+        assert!(panel.text_menu_open());
+        page.task_panel = Some(panel);
+        shell.cal.page = Some(page);
+
+        shell.focus_title_search();
+        let panel = shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap();
+        assert!(!panel.text_menu_open(), "the title edit menu closes before search");
+        panel.notes.open_context_menu_at((150.0, 300.0));
+        assert!(panel.notes.menu_open());
+
+        shell.focus_title_search();
+        let panel = shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap();
+        assert!(!panel.notes.menu_open(), "the notes edit menu closes before search");
+        assert_eq!(panel.form().title, task.form.title);
+        assert_eq!(panel.form().notes, task.form.notes);
+        assert_eq!(shell.focus.focused(), Some(Fid::Search));
     }
 
     #[test]
