@@ -85,12 +85,12 @@ fn a_drags_undo_belongs_to_its_account_and_says_undo() {
 #[test]
 fn the_merge_question_names_what_is_lost() {
     let sh = Shell::new(true);
-    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![vec![]; 3] });
+    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![crate::contact_merge::Selection::default(); 3] });
     assert_eq!(title, "Merge 3 sets of duplicate contacts?");
     assert!(text.contains("cannot be undone"));
     assert_eq!(yes, "Merge");
-    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] });
-    assert_eq!(one, "Merge these duplicate contacts?");
+    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![crate::contact_merge::Selection { ids: vec!["a".into(), "b".into()], name_from: None }] });
+    assert_eq!(one, "Merge these 2 contacts?");
 }
 
 #[test]

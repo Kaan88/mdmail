@@ -69,7 +69,7 @@ pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
-    MergeContacts { sets: Vec<Vec<String>> },
+    MergeContacts { sets: Vec<crate::contact_merge::Selection> },
     /// A rule run over a folder would move mail to Trash (Bulwark askTrash): the folder, the
     /// rule's name, the scanned plan and its Email state, and how many go to Trash.
     RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
@@ -974,9 +974,15 @@ impl Shell {
                 format!("Move {trashed} {} to Trash?", if *trashed == 1 { "message" } else { "messages" }),
                 format!("\u{201c}{name}\u{201d} moves {} to Trash. You can restore {} from there.", if *trashed == 1 { "it" } else { "them" }, if *trashed == 1 { "it" } else { "them" }),
                 "Move to Trash"),
-            Ask::MergeContacts { sets } => (
-                if sets.len() == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {} sets of duplicate contacts?", sets.len()) },
-                "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
+            Ask::MergeContacts { sets } => {
+                let title = if sets.len() == 1 { format!("Merge these {} contacts?", sets[0].ids.len()) }
+                    else { format!("Merge {} sets of duplicate contacts?", sets.len()) };
+                let mut text = "The selected contacts in each set become one card and the extras are deleted from the address book.\nThis cannot be undone.".to_string();
+                if let Some(card) = sets.first().and_then(|s| s.name_from.as_deref()).and_then(crate::contacts::card) {
+                    text = format!("Name to keep: {}.\n{text}", crate::contacts::display_name(&card));
+                }
+                (title, text, "Merge")
+            }
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
@@ -1809,7 +1815,7 @@ mod careful_tests {
             (Ask::TagDelete("work".into()), Tone::Destructive),
             (Ask::Contact("c".into()), Tone::Destructive),
             (Ask::SavedSearchDelete { login: "l".into(), id: "i".into(), name: "Invoices".into() }, Tone::Destructive),
-            (Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] }, Tone::Careful),
+            (Ask::MergeContacts { sets: vec![crate::contact_merge::Selection { ids: vec!["a".into(), "b".into()], name_from: None }] }, Tone::Careful),
             (Ask::Files(vec![("n".into(), false)]), Tone::Destructive),
             (Ask::Files(vec![("n".into(), true)]), Tone::Destructive),
             (Ask::Draft(1), Tone::Destructive),

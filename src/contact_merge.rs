@@ -35,20 +35,65 @@ pub fn phone_key(n: &str) -> String {
 
 fn entries(c: &Value, k: &str) -> Vec<Value> { c[k].as_object().map(|o| o.values().cloned().collect()).unwrap_or_default() }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    pub ids: Vec<String>,
+    pub name_from: Option<String>,
+}
+
+fn match_keys(card: &Value) -> Vec<(&'static str, String, String)> {
+    let mut keys = Vec::new();
+    let name = name_key(card);
+    if !name.is_empty() { keys.push(("Name", name, crate::contacts::display_name(card))); }
+    for email in entries(card, "emails") {
+        if let Some(address) = email["address"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            keys.push(("Email", address.to_lowercase(), address.into()));
+        }
+    }
+    for phone in entries(card, "phones") {
+        if let Some(number) = phone["number"].as_str() {
+            let key = phone_key(number);
+            if !key.is_empty() { keys.push(("Phone", key, number.into())); }
+        }
+    }
+    keys
+}
+
+/// Shared values for each card, using the same keys as duplicate discovery.
+pub fn match_evidence(cards: &[Value]) -> Vec<Vec<String>> {
+    use std::collections::{BTreeSet, HashMap};
+    let keys: Vec<_> = cards.iter().map(match_keys).collect();
+    let mut counts = HashMap::new();
+    for row in &keys {
+        for key in row.iter().map(|(kind, key, _)| (*kind, key.as_str())).collect::<BTreeSet<_>>() {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    keys.iter().map(|row| row.iter().filter(|(kind, key, _)| counts[&(*kind, key.as_str())] > 1)
+        .map(|(kind, _, value)| format!("{kind} · {value}")).collect::<BTreeSet<_>>().into_iter().collect()).collect()
+}
+
+pub fn has_name(card: &Value) -> bool { has_value(&card["name"]) }
+
+pub fn conflicting_names(cards: impl IntoIterator<Item = impl std::borrow::Borrow<Value>>) -> bool {
+    let mut names = cards.into_iter().filter_map(|card| {
+        let card = card.borrow();
+        if !has_name(card) { return None; }
+        let name = name_key(card);
+        Some(if name.is_empty() { fold(&crate::contacts::display_name(card)) } else { name })
+    });
+    names.next().is_some_and(|first| names.any(|name| name != first))
+}
+
 /// Groups (indexes into `cards`) of likely duplicates: the same name, email or phone.
 pub fn find_groups(cards: &[Value]) -> Vec<Vec<usize>> {
     let idx: Vec<usize> = (0..cards.len()).filter(|i| cards[*i]["kind"] != "group").collect();
     let mut parent: Vec<usize> = (0..cards.len()).collect();
     fn find(p: &mut Vec<usize>, i: usize) -> usize { if p[i] == i { i } else { let r = find(p, p[i]); p[i] = r; r } }
-    let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    let mut seen = std::collections::HashMap::new();
     for &i in &idx {
-        let c = &cards[i];
-        let mut keys = vec![];
-        let n = name_key(c);
-        if !n.is_empty() { keys.push(format!("n|{n}")); }
-        for e in entries(c, "emails") { if let Some(a) = e["address"].as_str().map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()) { keys.push(format!("e|{a}")); } }
-        for p in entries(c, "phones") { let k = phone_key(p["number"].as_str().unwrap_or("")); if !k.is_empty() { keys.push(format!("p|{k}")); } }
-        for k in keys {
+        for (kind, key, _) in match_keys(&cards[i]) {
+            let k = (kind, key);
             match seen.get(&k) {
                 None => { seen.insert(k, i); }
                 Some(&f) => { let (a, b) = (find(&mut parent, i), find(&mut parent, f)); parent[a] = b; }

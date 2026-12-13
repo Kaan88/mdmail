@@ -32,6 +32,8 @@ use super::textin::{self, Field, Slot};
 /// The measured sizes of the mockups' Files screens (docs/mockups/files-*.html).
 const CAL_H: f32 = 52.0;
 const DETAILS_W: f32 = 300.0;
+const TABLE_MIN_W: f32 = 460.0;
+const COMPACT_BREADCRUMB_W: f32 = 740.0;
 const COL_CHECK: u32 = 0;
 const COL_NAME: u32 = 1;
 const COL_MODIFIED: u32 = 2;
@@ -50,7 +52,7 @@ const PAD: f32 = 16.0;
 
 /// A toolbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tool { Upload, EmptyTrash, New, NewFolder, NewFile, Download, Zip, Rename, Move, Cut, Copy, Paste, Duplicate, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize }
+pub enum Tool { Upload, EmptyTrash, New, NewFolder, NewFile, Download, Zip, Rename, Move, Cut, Copy, Paste, Duplicate, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize, Ancestor(usize) }
 
 impl Tool {
     pub fn label(self) -> &'static str {
@@ -81,6 +83,7 @@ impl Tool {
             Tool::SortName => "Sort by name",
             Tool::SortModified => "Sort by modified",
             Tool::SortSize => "Sort by size",
+            Tool::Ancestor(_) => "Parent folder",
         }
     }
     pub fn parse(s: &str) -> Option<Tool> {
@@ -155,13 +158,13 @@ pub struct Edit {
 /// What the pointer can hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
-    Tool(Tool), Crumb(usize), Row(usize), Check(usize), EditOk, EditCancel, Field,
+    Tool(Tool), Crumb(usize), CrumbOverflow, Row(usize), Check(usize), EditOk, EditCancel, Field,
     /// A sidebar row (My files, Recent, ..., a folder of the tree), its chevron, the Folders head.
     Nav(usize), NavChev(usize), NavHead,
     /// A column head, the head's check box.
     Col(usize), CheckAll,
     /// The grid (true) or the list switch, the Details button, the Details close button.
-    View(bool), Info, CloseDetails,
+    View(bool), Info, CloseDetails, DetailsPanel,
     /// The failed load's "Try again".
     Retry,
 }
@@ -231,6 +234,8 @@ pub struct Page {
     /// The mail-style storage meter at the sidebar's foot: (used, total).
     pub meter: Option<(u64, u64)>,
     table: Table,
+    detail_overlay: Option<Rect>,
+    ancestor_menu: Vec<(String, String)>,
     sort: (SortKey, Dir),
     more_rect: Option<Rect>,
     toolbar_more: Option<(Rect, Vec<MenuEntry>)>,
@@ -252,6 +257,28 @@ fn control_key(hit: Hit) -> u64 {
     kit::key(("files", hit))
 }
 
+fn file_table(count: usize, sort: (SortKey, Dir)) -> Table {
+    let mut check = table::check_column(COL_CHECK);
+    check.width = 44.0;
+    check.min = 44.0;
+    let mut columns = vec![
+        check,
+        Column::new(COL_NAME, "Name", 160.0).min(80.0).flex(1.0).fixed(),
+        Column::new(COL_MODIFIED, "Modified", 150.0).min(130.0).fixed(),
+        Column::new(COL_SIZE, "Size", 90.0).min(60.0).align(Align::Right).fixed(),
+        Column::new(COL_TYPE, "Type", 120.0).min(64.0).unsortable().fixed(),
+    ];
+    columns.truncate(count);
+    let column = match sort.0 {
+        SortKey::Name => COL_NAME,
+        SortKey::Modified => COL_MODIFIED,
+        SortKey::Size => COL_SIZE,
+    };
+    let mut table = Table::new(columns);
+    table.set_sort(Some(Sort { column, descending: sort.1 == Dir::Desc }));
+    table
+}
+
 impl Page {
     fn ix(&self, hit: Hit) -> kit::Ix {
         kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit))
@@ -262,17 +289,9 @@ impl Page {
 
     pub fn new(pick: bool) -> Page {
         let fs = crate::files_view::settings();
-        let mut table = Table::new(vec![
-            { let mut c = table::check_column(COL_CHECK); c.width = 44.0; c.min = 44.0; c },
-            Column::new(COL_NAME, "Name", 160.0).min(120.0).flex(1.0).fixed(),
-            // a sliver of flex each: in a wide view they keep their widths, in a narrow one they give
-            // up some down to their minimums (after Name), so no column runs off the view's edge
-            Column::new(COL_MODIFIED, "Modified", 150.0).min(130.0).flex(0.0001).fixed(),
-            Column::new(COL_SIZE, "Size", 90.0).min(60.0).flex(0.0001).align(Align::Right).fixed(),
-            Column::new(COL_TYPE, "Type", 120.0).min(64.0).flex(0.0001).unsortable().fixed(),
-        ]);
-        table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
+        let table = file_table(5, (fs.sort_key, fs.sort_dir));
         Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), ctx: None, anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
+            detail_overlay: None, ancestor_menu: vec![],
             note: None, note_retry: false, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: pick || crate::settings::bool_pref(crate::files_view::DETAILS_KEY, true), grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, bar: crate::ui::kit::scroll::Scroll::new("files-bar"), hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
     }
 
@@ -464,7 +483,7 @@ impl Page {
     pub fn tool(&mut self, t: Tool) -> Act {
         let keys = self.targets();
         let sel = self.target_row().map(|r| (r.id.clone(), r.name.clone(), r.folder));
-        if self.busy.is_some() && !matches!(t, Tool::Cancel | Tool::Trash | Tool::Refresh | Tool::ToolbarMore | Tool::SelectionMore) {
+        if self.busy.is_some() && !matches!(t, Tool::Cancel | Tool::Trash | Tool::Refresh | Tool::ToolbarMore | Tool::SelectionMore | Tool::Ancestor(_)) {
             return Act::Say("Wait for the running job to finish.".into());
         }
         match (t, sel) {
@@ -489,6 +508,12 @@ impl Page {
             (Tool::SortName, _) => { self.set_sort(SortKey::Name); Act::Redraw }
             (Tool::SortModified, _) => { self.set_sort(SortKey::Modified); Act::Redraw }
             (Tool::SortSize, _) => { self.set_sort(SortKey::Size); Act::Redraw }
+            (Tool::Ancestor(i), _) => {
+                let Some((key, _)) = self.ancestor_menu.get(i).cloned() else { return Act::None; };
+                if !self.crumbs[..self.crumbs.len().saturating_sub(1)].iter().any(|(id, _)| *id == key) { return Act::None; }
+                self.open(&key);
+                Act::Redraw
+            }
             (Tool::Download, Some((k, _, false))) => Act::Download(k),
             (Tool::Download | Tool::Zip, _) if !keys.is_empty() => Act::Zip(keys),
             (Tool::Rename, Some((k, name, _))) => { self.start_edit(Some(k), false, &name); Act::Redraw }
@@ -690,6 +715,7 @@ impl Page {
             Hit::View(false) => "List view".into(),
             Hit::Info => (if self.details { "Hide details" } else { "Show details" }).into(),
             Hit::CloseDetails => "Close details".into(),
+            Hit::CrumbOverflow => "Parent folders".into(),
             _ => return None,
         };
         Some((format!("{h:?}"), text, r))
@@ -821,6 +847,12 @@ impl Page {
             Hit::Retry => Act::Refresh,
             Hit::Tool(t) => self.tool(t),
             Hit::Crumb(i) => { let k = self.crumbs.get(i).map(|c| c.0.clone()).unwrap_or_default(); self.open(&k); Act::Redraw }
+            Hit::CrumbOverflow => {
+                let Some(rect) = self.rect_of(Hit::CrumbOverflow) else { return Act::None; };
+                self.ancestor_menu = self.crumbs[..self.crumbs.len().saturating_sub(1)].to_vec();
+                Act::Menu(rect, self.ancestor_menu.iter().enumerate()
+                    .map(|(i, (_, name))| MenuEntry::new(Tool::Ancestor(i), name)).collect())
+            }
             Hit::Nav(i) => {
                 let Some(loc) = self.nav.get(i).map(|n| n.loc.clone()) else { return Act::None };
                 self.open(&loc);
@@ -850,7 +882,7 @@ impl Page {
     /// A right click: on a row, its menu at the pointer, by the one rule (`row_context`): the
     /// selection and the details stay as they are when the row is outside the selection.
     pub fn context(&mut self, x: f32, y: f32) -> Act {
-        if self.pick || self.edit.is_some() { return Act::None; }
+        if self.pick || self.edit.is_some() || self.details_cover(x, y) { return Act::None; }
         self.ctx = None;
         match self.hit(x, y) {
             Some(Hit::Row(i) | Hit::Check(i)) => self.row_context(i, Rect::new(x, y, 0.0, 0.0)),
@@ -954,6 +986,11 @@ impl Page {
             KeyName::Enter => self.sel.map(|i| self.activate(i)).unwrap_or(Act::None),
             KeyName::Space if self.pick => { if let Some(i) = self.sel { self.toggle_pick(i); } Act::Redraw }
             KeyName::Space => { if let Some(i) = self.sel { self.select(i, mods, true); } Act::Redraw }
+            KeyName::Escape if self.detail_overlay.is_some() && self.details => {
+                self.details = false;
+                self.save_details();
+                Act::Redraw
+            }
             KeyName::Escape if !self.pick && !self.selected_keys.is_empty() => { self.selected_keys.clear(); Act::Redraw }
             KeyName::Backspace => self.up(),
             KeyName::F(10) if !self.pick && crate::shortcuts::resolve_key(crate::shortcuts::Place::Files, Default::default(), name, mods) == crate::shortcuts::Action::ContextMenu => {
@@ -1137,8 +1174,12 @@ impl Page {
         self.new_rect = None;
         self.draw_side(p, pal, side, m);
         p.fill(r, pal.page);
-        let det_w = if self.details && r.w > 560.0 { DETAILS_W } else { 0.0 };
-        let main = Rect::new(r.x, r.y, r.w - det_w, r.h);
+        let docked = self.details && r.w >= TABLE_MIN_W + DETAILS_W;
+        let main = Rect::new(r.x, r.y, r.w - if docked { DETAILS_W } else { 0.0 }, r.h);
+        self.detail_overlay = (self.details && !docked).then(|| {
+            let width = r.w.min(DETAILS_W);
+            Rect::new(r.right() - width, r.y + CAL_H, width, (r.h - CAL_H).max(0.0))
+        });
         self.draw_calhead(p, pal, main, m);
         let mut y = main.y + CAL_H;
         // the name being typed
@@ -1220,9 +1261,19 @@ impl Page {
                 self.hits.push((hit, rect));
             }
         }
-        if det_w > 0.0 {
-            self.draw_details(p, pal, Rect::new(r.right() - det_w, r.y, det_w, r.h), m);
+        if docked {
+            self.draw_details(p, pal, Rect::new(main.right(), r.y, DETAILS_W, r.h), m);
+        } else if let Some(overlay) = self.detail_overlay {
+            crate::ui::elevation::high(p, overlay, tk::RADIUS_CARD, pal.dark);
+            self.hits.push((Hit::DetailsPanel, overlay));
+            let clip = p.clip(overlay);
+            self.draw_details(p, pal, overlay, m);
+            p.restore(clip);
         }
+    }
+
+    pub(super) fn details_cover(&self, x: f32, y: f32) -> bool {
+        self.detail_overlay.is_some_and(|r| r.contains(x, y))
     }
 
     pub fn draw_drag(&self, p: &mut Painter, pal: &Palette, m: &Metrics) {
@@ -1270,8 +1321,10 @@ impl Page {
         let lbl_w = |p: &mut Painter, t: &str, chev: bool| 10.0 + 16.0 + 6.0 + p.measure(Face::Ui, button::TEXT, t) + if chev { 4.0 + 12.0 } else { 0.0 } + 10.0;
         let can_make = !self.in_trash() && !self.in_list();
         let widths = [lbl_w(p, "New", true) + 6.0, lbl_w(p, "Upload", false) + 6.0];
+        let current = self.crumbs.last().map(|(_, name)| p.measure(Face::Semibold, m.text_title, name)).unwrap_or(0.0);
+        let reserve = current.clamp(64.0, 220.0) + 22.0 + if self.crumbs.len() > 1 { 36.0 } else { 0.0 };
         let shown = if can_make {
-            super::layout::toolbar_prefix(x - head.x - 88.0, &widths, sq + 6.0, false)
+            super::layout::toolbar_prefix(x - head.x - reserve, &widths, sq + 6.0, false)
         } else { 0 };
         let mut more = None;
         if can_make && shown < widths.len() {
@@ -1290,25 +1343,10 @@ impl Page {
             x -= widths[i];
             actions.push((t, Rect::new(x + 6.0, cy - sq / 2.0, widths[i] - 6.0, sq)));
         }
-        let mut cx = head.x + 16.0;
+        let start = head.x + 16.0;
         let limit = if can_make { x - 2.0 } else { sort.x - 8.0 };
-        let last = self.crumbs.len().saturating_sub(1);
-        for (i, (_, name)) in self.crumbs.iter().enumerate() {
-            let face = if i == last { Face::Semibold } else { Face::Ui };
-            let w = p.measure(face, m.text_title, name).min((limit - cx - 12.0).max(0.0));
-            let crumb = Rect::new(cx, cy - 14.0, w + 12.0, tk::BTN_H_SMALL);
-            if i != last {
-                kit::fill(p, control_key(Hit::Crumb(i)), crumb, tk::RADIUS, pal.hover, pal.press, self.ix(Hit::Crumb(i)));
-                self.hits.push((Hit::Crumb(i), crumb));
-            }
-            p.text(face, m.text_title, cx + 6.0, cy - 1.0, name, if i == last { pal.text } else { pal.text }, w);
-            cx = crumb.right() + 2.0;
-            if i != last {
-                p.icon(icons::CHEV_RIGHT, 12.0, cx + 6.0, cy, pal.faint);
-                cx += 14.0;
-            }
-            if cx > limit { break; }
-        }
+        self.draw_breadcrumb(p, pal, Rect::new(start, cy - 14.0, (limit - start).max(0.0), tk::BTN_H_SMALL),
+            m.text_title, main.w < COMPACT_BREADCRUMB_W);
         for (t, rect) in actions.into_iter().rev() {
             let h = Hit::Tool(t);
             let (icon, label) = if t == Tool::New { (icons::PLUS, "New") } else { (icons::UPLOAD, "Upload") };
@@ -1346,6 +1384,33 @@ impl Page {
         self.hits.push((h, info));
     }
 
+    fn draw_breadcrumb(&mut self, p: &mut Painter, pal: &Palette, area: Rect, text: f32, compact: bool) {
+        let Some(((_, current), ancestors)) = self.crumbs.split_last() else { return; };
+        let widths: Vec<_> = ancestors.iter().map(|(_, name)| p.measure(Face::Ui, text, name) + 12.0).collect();
+        let trail = widths.iter().sum::<f32>() + 14.0 * widths.len() as f32;
+        let current_w = p.measure(Face::Semibold, text, current) + 12.0;
+        let mut x = area.x;
+        if !ancestors.is_empty() && (compact || trail + current_w > area.w) {
+            let w = current_w.min((area.w - 32.0).max(0.0));
+            p.text(Face::Semibold, text, x + 6.0, area.cy(), current, pal.text, (w - 12.0).max(0.0));
+            let hit = Hit::CrumbOverflow;
+            let rect = Rect::new(x + w, area.y, 30.0, area.h);
+            kit::button(p, pal, control_key(hit), rect, Some(icons::MORE), "", kit::Role::Subtle, self.ix(hit));
+            self.hits.push((hit, rect));
+            return;
+        }
+        for (i, ((_, name), w)) in ancestors.iter().zip(widths).enumerate() {
+            let rect = Rect::new(x, area.y, w, area.h);
+            let hit = Hit::Crumb(i);
+            kit::fill(p, control_key(hit), rect, tk::RADIUS, pal.hover, pal.press, self.ix(hit));
+            self.hits.push((hit, rect));
+            p.text(Face::Ui, text, x + 6.0, area.cy(), name, pal.text, w - 12.0);
+            p.icon(icons::CHEV_RIGHT, 12.0, rect.right() + 7.0, area.cy(), pal.faint);
+            x = rect.right() + 14.0;
+        }
+        p.text(Face::Semibold, text, x + 6.0, area.cy(), current, pal.text, (area.right() - x - 12.0).max(0.0));
+    }
+
     /// The table: the head with its check box, the rows.
     /// An empty folder, trash, list or search: a line, and in an empty folder an Upload button
     /// (the sidebar's, where a narrow window has folded it away).
@@ -1365,6 +1430,13 @@ impl Page {
 
     fn draw_table(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let (text, small) = (m.text, m.text_small);
+        let count = match body.w {
+            w if w >= 620.0 => 5,
+            w if w >= 500.0 => 4,
+            w if w >= 410.0 => 3,
+            _ => 2,
+        };
+        if self.table.columns().len() != count { self.table = file_table(count, self.sort); }
         self.table.layout(body.w);
         let head = Rect::new(body.x, body.y, body.w, table::HEADER_H);
         let hot = match self.hover { Some(Hit::Col(k)) => Some(HeaderHit::Title(k)), _ => None };
@@ -1416,12 +1488,18 @@ impl Page {
             let lead = if fs.show_icons || thumb { 16.0 + 8.0 } else { 0.0 };
             let tc = if row.cut { pal.faint } else { pal.text };
             p.text(Face::Ui, text, c1.x + 10.0 + lead, cy - 1.0, &row.name, tc, (c1.w - 10.0 - lead - 10.0).max(0.0));
-            let c2 = cell(&self.table, rr, 2);
-            p.text(Face::Ui, text, c2.x + 10.0, cy - 1.0, &row.modified, pal.muted, (c2.w - 20.0).max(0.0));
-            let c3 = cell(&self.table, rr, 3);
-            p.text_right(Face::Ui, text, c3.right() - 10.0, cy - 1.0, if row.size.is_empty() { "-" } else { &row.size }, pal.muted);
-            let c4 = cell(&self.table, rr, 4);
-            p.text(Face::Ui, text, c4.x + 10.0, cy - 1.0, &type_label(&row.name, row.folder, false), pal.muted, (c4.w - 20.0).max(0.0));
+            if count > 2 {
+                let c = cell(&self.table, rr, 2);
+                p.text(Face::Ui, text, c.x + 10.0, cy - 1.0, &row.modified, pal.muted, (c.w - 20.0).max(0.0));
+            }
+            if count > 3 {
+                let c = cell(&self.table, rr, 3);
+                p.text_right(Face::Ui, text, c.right() - 10.0, cy - 1.0, if row.size.is_empty() { "-" } else { &row.size }, pal.muted);
+            }
+            if count > 4 {
+                let c = cell(&self.table, rr, 4);
+                p.text(Face::Ui, text, c.x + 10.0, cy - 1.0, &type_label(&row.name, row.folder, false), pal.muted, (c.w - 20.0).max(0.0));
+            }
             self.hits.push((Hit::Row(i), rr));
             self.hits.push((Hit::Check(i), c0));
         }
@@ -1799,6 +1877,7 @@ impl textin::Fields for Page {
     type Key = ();
 
     fn text_at(&self, x: f32, y: f32) -> Option<()> {
+        if self.details_cover(x, y) { return None; }
         (self.edit.is_some() && self.hit(x, y) == Some(Hit::Field)).then_some(())
     }
 
@@ -1883,6 +1962,33 @@ mod tests {
     /// An empty folder offers Upload where it says so (the sidebar's button is folded away in a
     /// narrow window); the trash and a search say a line and offer nothing. Narrow, no column
     /// runs off the view's edge.
+    #[test]
+    fn cal_12_narrow_details_leave_the_table_at_full_width() {
+        let _prefs = crate::settings::CacheScope::new();
+        load();
+        let mut page = Page::new(false);
+        page.refresh();
+        page.details = true;
+        page.grid = false;
+        page.crumbs = vec![("".into(), "My files".into()), ("projects".into(), "Projects".into()), ("offsite".into(), "Offsite".into())];
+        let mut bmp = mdshared_text::Bitmap::new(720, 500);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Rect::new(0.0, 0.0, 720.0, 500.0);
+        page.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT, Rect::default(), area, &Metrics::DEFAULT, true);
+        assert_eq!(page.list_area.w, area.w);
+        assert!(page.rect_of(Hit::CloseDetails).is_some());
+        assert_eq!(page.hit(700.0, 420.0), Some(Hit::DetailsPanel));
+        let crumb = page.rect_of(Hit::CrumbOverflow).expect("parents in overflow");
+        page.press(crumb.cx(), crumb.cy(), 1, Mods::default());
+        let Act::Menu(_, parents) = page.release(crumb.cx(), crumb.cy()) else { panic!("parent menu"); };
+        assert_eq!(parents.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["My files", "Projects"]);
+        let narrower = Rect::new(0.0, 0.0, 380.0, 500.0);
+        page.details = false;
+        page.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT, Rect::default(), narrower, &Metrics::DEFAULT, true);
+        assert_eq!(page.table.columns().len(), 2);
+        assert!(page.table.cell(narrower, 1).w > 300.0);
+    }
+
     #[test]
     fn an_empty_folder_offers_upload_and_a_narrow_table_fits() {
         let _prefs = crate::settings::CacheScope::new();

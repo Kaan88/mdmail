@@ -454,18 +454,20 @@ impl Shell {
 
     /// Merging deletes the extra cards for good: the question comes first.
     fn contacts_merge_ask(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
-        let mut sets = contacts_x::dupe_groups();
-        if let Some(i) = n { sets = sets.into_iter().skip(i).take(1).collect(); }
+        let Some(page) = &self.contacts.page else { return; };
+        let sets = page.merge_selections(n);
         if sets.is_empty() { return; }
-        let sets = sets.iter().map(|g| set_key(g)).collect();
         self.ask_open(super::folder_menu::Ask::MergeContacts { sets });
         cx.request_redraw_all();
     }
 
-    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, wanted: Vec<Vec<String>>) {
-        // the sets that were asked about, found again by their cards (the list may have changed meanwhile)
-        let sets: Vec<_> = contacts_x::dupe_groups().into_iter().filter(|g| wanted.contains(&set_key(g))).collect();
-        if sets.is_empty() { return; }
+    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, wanted: Vec<crate::contact_merge::Selection>) {
+        let mut sets = Vec::new();
+        for selection in wanted {
+            let cards: Option<Vec<_>> = selection.ids.iter().map(|id| contacts::card(id)).collect();
+            let Some(cards) = cards else { self.contacts_failed(cx, contacts_x::CONTACT_CHANGED.into()); return; };
+            sets.push((cards, selection.name_from));
+        }
         let count = sets.len();
         let said = format!("Merged {count} set{} of duplicates", if count == 1 { "" } else { "s" });
         match self.live() {
@@ -473,7 +475,7 @@ impl Shell {
                 self.contacts_job("Merging\u{2026}");
                 std::thread::spawn(move || {
                     let mut res = Ok(());
-                    for s in &sets { res = contacts_x::merge(&c, s); if res.is_err() { break; } }
+                    for (cards, name) in &sets { res = contacts_x::merge_reviewed(&c, cards, name.as_deref()); if res.is_err() { break; } }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         match res { Ok(()) => sh.contacts_done(cx, said, None), Err(e) => sh.contacts_failed(cx, if e == contacts_x::DIFFERENT_GROUPS { e } else { format!("Could not merge: {e}") }) }
@@ -481,9 +483,11 @@ impl Shell {
                 });
             }
             None => {
-                for s in &sets {
-                    if let Ok(Some((update, destroy))) = contacts_x::merge_plan(s, &[]) {
-                        demo_set(vec![], update.into_iter().collect(), destroy.iter().filter_map(|d| d.as_str().map(String::from)).collect());
+                for (cards, name) in &sets {
+                    match contacts_x::merge_plan(cards, &[], name.as_deref()) {
+                        Ok(Some((update, destroy))) => demo_set(vec![], update.into_iter().collect(), destroy.iter().filter_map(|d| d.as_str().map(String::from)).collect()),
+                        Ok(None) => {}
+                        Err(e) => { self.contacts_failed(cx, e); return; }
                     }
                 }
                 self.contacts_done(cx, said, None);
@@ -505,25 +509,27 @@ impl Shell {
 
     fn contacts_import_run(&mut self, cx: &mut Cx<'_, Msg>, skip: bool) {
         let Some(p) = self.contacts.page.as_mut() else { return };
-        let cp::Mode::Import(plan) = std::mem::replace(&mut p.mode, cp::Mode::View) else { return };
+        let cp::Mode::Import(review) = &p.mode else { return };
+        let Some((book, name)) = review.destination().cloned() else { return };
+        let cp::Mode::Import(review) = std::mem::replace(&mut p.mode, cp::Mode::View) else { return };
+        let plan = review.plan;
         match self.live() {
             Some(c) => {
                 self.contacts_job("Importing\u{2026}");
                 std::thread::spawn(move || {
-                    let res = contacts_x::import_cards(&c, &plan.cards, &plan.dupes, skip, None);
+                    let res = contacts_x::import_cards(&c, &plan.cards, &plan.dupes, skip, &book);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.contacts_done_as(cx, import_status(&res), None);
+                        sh.contacts_done_as(cx, import_status(&res, &name), None);
                     });
                 });
             }
             None => {
-                let book = contacts::default_book().unwrap_or_default();
                 let batch = contacts_x::import_batch(&plan.cards, &plan.dupes, skip, &book);
                 let n = batch.len();
                 let cards: Vec<Value> = batch.into_iter().enumerate().map(|(i, mut c)| { c["id"] = json!(format!("demo-imp-{i}-{}", contacts::cards().len())); c }).collect();
                 demo_set(cards, vec![], vec![]);
-                self.contacts_done(cx, contacts_x::import_message(&Ok((n, vec![]))), None);
+                self.contacts_done_as(cx, import_status(&Ok((n, vec![])), &name), None);
             }
         }
     }
@@ -610,7 +616,8 @@ impl Shell {
                 return format!("filter={:?} rows={} sel={:?} group={:?} editing={} detail={:?} dupes={} note={:?}", page.filter(), page.rows.len(), page.sel, page.group, page.editing(), page.detail_name(), page.dupe_count(), page.note);
             }
             "import-review" if self.demo => return match &page.mode {
-                cp::Mode::Import(plan) => plan.summary.clone(),
+                cp::Mode::Import(review) => format!("{} {}", review.plan.summary, review.destination()
+                    .map(|(_, name)| format!("Import into {name}.")).unwrap_or_default()),
                 _ => "error no contact import review".into(),
             },
             "side" => return (0..page.side_len()).map(|i| format!("{i}:{}", page.side_label(i))).collect::<Vec<_>>().join("\n"),
@@ -637,7 +644,10 @@ impl Shell {
                 Act::Redraw
             }
             "merge" => Act::Merge(n),
-            "write" => match page.detail_name() { Some(_) => page.write_all(), None => return "error no contact".into() },
+            "write" => match page.detail_name() {
+                Some(_) => page.write_contact(page.rect_of(cp::Hit::Email).unwrap_or_default()),
+                None => return "error no contact".into(),
+            },
             "export" => {
                 // the save dialog is the channel's `save` path
                 Act::Export(page.sel.clone())
@@ -654,8 +664,8 @@ impl Shell {
 /// Applies a ContactCard/set to the held contacts (the demo has no server): cards to create,
 /// (id, patch) to update (a patch key with a slash is a path, null removes), ids to destroy.
 /// How an import ended: all in, some left out (a warning, an error when none went in), or none.
-fn import_status(res: &Result<(usize, Vec<String>), String>) -> Status {
-    let said = contacts_x::import_message(res);
+fn import_status(res: &Result<(usize, Vec<String>), String>, book: &str) -> Status {
+    let said = contacts_x::import_message(res, book);
     match res {
         Ok((_, bad)) if bad.is_empty() => Status::success(said),
         Ok((0, _)) | Err(_) => Status::error(said),
@@ -890,11 +900,4 @@ impl Shell {
             });
         });
     }
-}
-
-/// A set of duplicates by its cards' ids, sorted.
-fn set_key(set: &[Value]) -> Vec<String> {
-    let mut ids: Vec<String> = set.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
-    ids.sort();
-    ids
 }

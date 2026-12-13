@@ -3,13 +3,63 @@
 use super::*;
 use crate::files_view::{self as model, Kind, Shown};
 use crate::ui::webview::{self, FileFailure, LinkAct, MailWeb, Place, WebEvent};
-use mdshared_md_core::model::SpanKind;
+use mdshared_md_core::model::{BlockKind, SpanKind, NONE};
 use mdshared_md_render::{DocumentRenderer, Options as MdOptions, DARK, LIGHT};
 use mdshared_ui::gfx::Wrap;
 use mdshared_ui::theme::Palette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Control { Close, Previous, Next, Download, Details, Fit, ZoomIn, ZoomOut, Rotate, Image(usize) }
+enum Control { Close, Previous, Next, Download, Details, Fit, Actual, ZoomIn, ZoomOut, Rotate, MarkdownWidth, Image(usize) }
+
+#[derive(Default)]
+struct ImageView {
+    /// Device pixels per source pixel. None follows the viewport.
+    zoom: Option<f32>,
+    pan: (f32, f32),
+    drag: Option<(f32, f32)>,
+}
+
+impl ImageView {
+    fn fit(area: Rect, size: (f32, f32), dpi: f32) -> f32 {
+        (area.w / size.0).min(area.h / size.1) * dpi
+    }
+
+    fn dimensions(&self, area: Rect, size: (f32, f32), dpi: f32) -> (f32, f32) {
+        let scale = self.zoom.unwrap_or_else(|| Self::fit(area, size, dpi)) / dpi;
+        (size.0 * scale, size.1 * scale)
+    }
+
+    fn constrain(&mut self, area: Rect, size: (f32, f32), dpi: f32) {
+        let (w, h) = self.dimensions(area, size, dpi);
+        let dx = ((w - area.w) / 2.0).max(0.0);
+        let dy = ((h - area.h) / 2.0).max(0.0);
+        self.pan = (self.pan.0.clamp(-dx, dx), self.pan.1.clamp(-dy, dy));
+    }
+
+    fn rect(&self, area: Rect, size: (f32, f32), dpi: f32) -> Rect {
+        let (w, h) = self.dimensions(area, size, dpi);
+        Rect::new(area.cx() + self.pan.0 - w / 2.0, area.cy() + self.pan.1 - h / 2.0, w, h)
+    }
+
+    fn zoom_by(&mut self, area: Rect, size: (f32, f32), dpi: f32, factor: f32, anchor: (f32, f32)) {
+        let fit = Self::fit(area, size, dpi);
+        let old = self.zoom.unwrap_or(fit);
+        let zoom = (old * factor).clamp(fit.min(0.25), fit.max(8.0));
+        let ratio = zoom / old;
+        let (x, y) = (anchor.0 - area.cx(), anchor.1 - area.cy());
+        self.pan = (x - (x - self.pan.0) * ratio, y - (y - self.pan.1) * ratio);
+        self.zoom = Some(zoom);
+        self.constrain(area, size, dpi);
+    }
+
+    fn drag_to(&mut self, point: (f32, f32), area: Rect, size: (f32, f32), dpi: f32) {
+        if let Some(last) = self.drag.replace(point) {
+            self.pan.0 += point.0 - last.0;
+            self.pan.1 += point.1 - last.1;
+            self.constrain(area, size, dpi);
+        }
+    }
+}
 
 #[derive(Default)]
 struct TextLayout {
@@ -47,7 +97,7 @@ pub(super) struct FilePreview {
     scroll_limit: f32,
     text_bar: kit::scroll::Scroll,
     text_extent: Option<kit::scroll::Extent>,
-    zoom: f32,
+    image_view: ImageView,
     details: bool,
     hits: Vec<(Control, Rect)>,
     pressed: Option<Control>,
@@ -73,7 +123,7 @@ impl FilePreview {
             login, key, name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
             web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
             fallback_text: None, text_draw_us: 0, md: None, shot: None,
-            scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false, hits: vec![], pressed: None, last_link: None,
+            scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, image_view: ImageView::default(), details: false, hits: vec![], pressed: None, last_link: None,
         }
     }
 
@@ -125,6 +175,25 @@ impl FilePreview {
 
     fn image(&self) -> bool { matches!(self.shown, Some(Shown::Image(_))) }
 
+    fn image_size(&self) -> Option<(f32, f32)> {
+        let Some(Shown::Image(image)) = &self.shown else { return None; };
+        Some((image.width() as f32, image.height() as f32))
+    }
+
+    fn can_grab(&self, point: (f32, f32), dpi: f32) -> bool {
+        let Some(size) = self.image_size() else { return false; };
+        let rect = self.image_view.rect(self.slot, size, dpi);
+        self.slot.contains(point.0, point.1) && rect.contains(point.0, point.1)
+            && (rect.w > self.slot.w + 0.5 || rect.h > self.slot.h + 0.5)
+    }
+
+    fn image_zoom(&mut self, dpi: f32, factor: f32, anchor: (f32, f32)) {
+        if let Some(size) = self.image_size() {
+            let anchor = if self.slot.contains(anchor.0, anchor.1) { anchor } else { (self.slot.cx(), self.slot.cy()) };
+            self.image_view.zoom_by(self.slot, size, dpi, factor, anchor);
+        }
+    }
+
     /// The link under the point in a rendered Markdown page: its URL and the text it shows
     /// (the app asks about a link whose text names another address). The point mapped into the
     /// page's coordinates (the column, plus the scroll) and hit-tested in the renderer's
@@ -135,7 +204,7 @@ impl FilePreview {
         let (col, scale) = (md.col, md.scale);
         if !col.contains(x, y) { return None; }
         let options = md.options();
-        let hit = md.renderer.hit_test(&md.doc, &options, (x - col.x) * scale, (y - col.y) * scale + self.scroll * scale)?;
+        let hit = md.renderer.hit_test(&md.doc, &options, (x - col.x + md.left) * scale, (y - col.y + self.scroll) * scale)?;
         let link = hit.link?;
         let url = md.doc.str(md.doc.links[link as usize].dest).to_string();
         let text = md_link_text(&md.doc, hit.block, link);
@@ -176,35 +245,51 @@ impl FilePreview {
         let position = format!("{pos} of {} · {}", self.order.len(), self.sub);
         let name_w = p.measure(Face::Semibold, 14.0, &self.name).min((r.w * 0.30).max(40.0));
         p.text(Face::Semibold, 14.0, r.x + 43.0, head.cy(), &self.name, pal.text, name_w);
-        if r.w >= 580.0 {
-            p.text(Face::Ui, 12.0, r.x + 53.0 + name_w, head.cy(), &position, pal.muted, (r.w - name_w - 340.0).max(0.0));
-        }
         let mut right = r.right() - 12.0;
-        let fit = format!("{}%", (self.zoom * 100.0).round() as u32);
         for (id, label, icon, w) in [
             (Control::Close, "Close", icons::CROSS, 32.0),
             (Control::Details, "Details", icons::INFO, 32.0),
             (Control::Download, "Download", icons::DOWNLOAD, 32.0),
             (Control::Rotate, "Rotate", icons::RELOAD, 32.0),
             (Control::ZoomIn, "Zoom in", icons::PLUS, 32.0),
-            (Control::Fit, fit.as_str(), "", 58.0),
             (Control::ZoomOut, "Zoom out", "M3 8h10", 32.0),
+            (Control::Actual, "100%", "", 52.0),
+            (Control::Fit, "Fit", "", 42.0),
         ] {
             if !self.image() && !matches!(id, Control::Close | Control::Details | Control::Download) { continue; }
             right -= w;
             self.button(p, pal, id, Rect::new(right, head.y + 12.0, w, 32.0), label, icon, pointer);
             right -= 6.0;
         }
+        if let Some(md) = self.md.as_ref().filter(|md| md.has_tables && !md.tables_only) {
+            let label = if md.wide { "Reading width" } else { "Wide tables" };
+            let w = 120.0;
+            right -= w;
+            self.button(p, pal, Control::MarkdownWidth, Rect::new(right, head.y + 12.0, w, 32.0), label, "", pointer);
+            right -= 6.0;
+        }
+        if let Some(zoom) = self.image_view.zoom.filter(|_| self.image() && r.w >= 620.0) {
+            p.text_right(Face::Ui, 12.0, right - 8.0, head.cy(), &format!("{:.0}%", zoom * 100.0), pal.muted);
+            right -= 68.0;
+        }
+        if r.w >= 580.0 {
+            let x = r.x + 53.0 + name_w;
+            p.text(Face::Ui, 12.0, x, head.cy(), &position, pal.muted, (right - x).max(0.0));
+        }
         let strip_h = self.gallery_height();
         let details = if self.details { stage.w.min(280.0) } else { 0.0 };
         let mut body = Rect::new(stage.x + 64.0, stage.y + 14.0, (stage.w - details - 128.0).max(1.0), (stage.h - strip_h - 28.0).max(1.0));
         if self.use_web { body.h = (r.bottom() - notice_height - body.y).clamp(0.0, body.h); }
-        if self.image() && body.w > 820.0 {
-            body = Rect::new(body.cx() - 410.0, body.y, 820.0, body.h);
-        }
         self.slot = body;
         match &self.shown {
-            Some(Shown::Image(image)) => files_page::draw_raster(p, image, body, self.zoom),
+            Some(Shown::Image(image)) => {
+                let size = (image.width() as f32, image.height() as f32);
+                self.image_view.constrain(body, size, p.scale);
+                let rect = self.image_view.rect(body, size, p.scale);
+                let clip = p.clip(body);
+                p.image(image.as_raw(), image.width(), image.height(), rect, 4.0, 1.0);
+                p.restore(clip);
+            }
             Some(Shown::Text(text, cut)) => {
                 let note = if *cut { model::CUT_NOTE } else if text.is_empty() { "This file is empty." } else { "" };
                 let start = std::time::Instant::now();
@@ -243,6 +328,12 @@ impl FilePreview {
         if let Some(extent) = self.text_extent {
             self.scroll_limit = (extent.content - extent.view).max(0.0) as f32;
             self.text_bar.draw(p, pal, extent, false);
+        }
+        if let Some(md) = &self.md {
+            if let Some((track, thumb)) = md.horizontal_bar() {
+                mdshared_ui::scroll::draw_hscrollbar(p, pal, track, thumb,
+                    track.contains(pointer.0, pointer.1) || md.bar.held().is_some());
+            }
         }
         let y = body.cy() - 20.0;
         for (control, next, x, icon) in [
@@ -335,22 +426,32 @@ impl FilePreview {
         let scale = p.scale.max(1.0);
         let inset = body.inset(16.0);
         let width = (inset.w - kit::scroll::GUTTER).max(1.0);
-        let view_h = inset.h;
         let theme = if pal.dark { DARK } else { LIGHT };
-        if md.as_ref().is_none_or(|md| md.doc.text.as_str() != text) { *md = Some(Md::new(text)); }
+        if md.as_ref().is_none_or(|md| md.source != text) { *md = Some(Md::new(text)); }
         let md = md.as_mut().expect("just built");
         md.width = width;
+        if md.wide {
+            let min = *md.table_min.get_or_insert_with(|| table_min_width(p, &md.doc));
+            md.width = width.max(min + theme.margin * 2.0).min(4096.0 / scale);
+        }
+        let view_h = (inset.h - if md.width > width { kit::scroll::GUTTER } else { 0.0 }).max(1.0);
         md.scale = scale;
         md.theme = theme;
         md.col = Rect::new(inset.x, inset.y, width, view_h);
+        md.scroll_horizontal(0.0);
         let col = md.col;
         let options = md.options();
         // the page's own colour first: its last row can land between pixels (rounding)
         p.fill(body, theme.bg);
-        let Md { doc, renderer, rgba, drawn, refining, .. } = md;
+        let Md { doc, renderer, rgba, drawn, refining, left, anchor, .. } = md;
         // the page's remaining estimates are measured for a slice of the frame's time;
         // corrections keep what is on screen still, and `top` reports the adjusted offset
         *refining = renderer.refine(doc, &options, MD_REFINE);
+        if let Some((block, within)) = anchor.take() {
+            if let Some(top) = renderer.page_layout().and_then(|layout| layout.y_of(doc, block)) {
+                *scroll = top / scale + within;
+            }
+        }
         let frame = renderer.view_frame(doc, &options, *scroll * scale, (view_h * scale).max(1.0));
         // the page's rows go out as RGBA, and the copies outlive the frame borrow
         swizzled(rgba, drawn, frame);
@@ -362,13 +463,17 @@ impl FilePreview {
         *scroll = top / scale;
         let clip = p.clip(col);
         // the page's own pixel count back to logical px, on a device-pixel origin: one to one
-        p.image(rgba, bitmap_w, bitmap_h, page_rect(col, bitmap_w, bitmap_h, scale), 0.0, 1.0);
+        let origin = Rect::new(col.x - *left, col.y, col.w, col.h);
+        p.image(rgba, bitmap_w, bitmap_h, page_rect(origin, bitmap_w, bitmap_h, scale), 0.0, 1.0);
         p.restore(clip);
         Some(kit::scroll::Extent::vertical(Rect::new(inset.x, inset.y, inset.w, view_h), total, *scroll))
     }
 
     fn button(&mut self, p: &mut Painter, pal: &Palette, id: Control, r: Rect, label: &str, icon: &str, pointer: (f32, f32)) {
         let ix = kit::Ix::of(r.contains(pointer.0, pointer.1), self.pressed == Some(id));
+        if (id == Control::Fit && self.image_view.zoom.is_none()) || (id == Control::Actual && self.image_view.zoom == Some(1.0)) {
+            p.rbox(r, tk::RADIUS, pal.on);
+        }
         kit::button(p, pal, kit::key(("file-preview", id)), r, (!icon.is_empty()).then_some(icon), if icon.is_empty() { label } else { "" }, kit::Role::Subtle, ix);
         self.hits.push((id, r));
     }
@@ -407,6 +512,7 @@ const MD_REFINE: std::time::Duration = std::time::Duration::from_millis(4);
 /// binary that draws SVG, TeX and Mermaid is not shipped with mdmail, so those show as
 /// placeholders (the renderer's README); the rest of the page renders.
 struct Md {
+    source: String,
     doc: mdshared_md_core::Document,
     renderer: DocumentRenderer,
     /// The layout options of the last draw: the column's width, the window's scale, the theme
@@ -422,22 +528,100 @@ struct Md {
     drawn: (u32, u32, f32),
     /// The renderer still has estimates to measure between frames.
     refining: bool,
+    has_tables: bool,
+    tables_only: bool,
+    wide: bool,
+    table_min: Option<f32>,
+    left: f32,
+    anchor: Option<(u32, f32)>,
+    bar: mdshared_ui::scroll::BarPointer,
 }
 
 impl Md {
     fn new(text: &str) -> Md {
+        let doc = mdshared_md_core::parse(text);
+        let has_tables = doc.blocks.iter().any(|block| block.kind == BlockKind::Table);
+        let tables_only = has_tables && doc.children(NONE).all(|i| doc.blocks[i as usize].kind == BlockKind::Table);
         Md {
-            doc: mdshared_md_core::parse(text),
+            source: text.to_owned(), doc,
             renderer: DocumentRenderer::new(),
             width: 1.0, scale: 1.0, theme: LIGHT, col: Rect::default(),
             rgba: vec![], drawn: (0, 0, 0.0), refining: false,
+            has_tables, tables_only, wide: tables_only, table_min: None, left: 0.0, anchor: None,
+            bar: mdshared_ui::scroll::BarPointer::new(),
         }
     }
 
     /// The options the page is laid out for: the column's width, the window's scale, the theme.
     fn options(&self) -> MdOptions {
-        MdOptions { width: self.width, scale: self.scale, theme: self.theme, max_height: None, base_dir: None }
+        let mut theme = self.theme;
+        if self.wide {
+            theme.reading_width = f32::MAX;
+            theme.name = if theme.name == LIGHT.name { "files-tables-light" } else { "files-tables-dark" };
+        }
+        MdOptions { width: self.width, scale: self.scale, theme, max_height: None, base_dir: None }
     }
+
+    fn toggle_width(&mut self, top: f32) {
+        self.anchor = self.renderer.page_layout().and_then(|page| page.block_at(top * self.scale))
+            .map(|block| (block.block, (top - block.y / self.scale).max(0.0)));
+        self.wide = !self.wide;
+        self.left = 0.0;
+        self.bar.cancel();
+    }
+
+    fn scroll_horizontal(&mut self, by: f32) {
+        self.left = (self.left + by).clamp(0.0, (self.width - self.col.w).max(0.0));
+    }
+
+    fn horizontal_bar(&self) -> Option<(Rect, Rect)> {
+        let area = Rect::new(self.col.x, self.col.y, self.col.w, self.col.h + kit::scroll::GUTTER);
+        mdshared_ui::scroll::hscrollbar(area, self.width, self.col.w, self.left)
+    }
+
+    fn horizontal_event(&mut self, event: &Event, now: std::time::Instant) -> bool {
+        let bars = (None, self.horizontal_bar());
+        let mut view = mdshared_ui::viewport::Viewport::new((self.width.into(), 0.0), (self.col.w.into(), 0.0));
+        view.offset.0 = self.left.into();
+        let out = match *event {
+            Event::Press { x, y, button: Button::Left, .. } => self.bar.press(&mut view, bars, x, y, now),
+            Event::Release { x, y, button: Button::Left } => self.bar.release(bars, x, y),
+            Event::PointerMove { x, y } => self.bar.pointer_move(&mut view, bars, x, y),
+            Event::PressLost { .. } | Event::Focus(false) | Event::Scale(_) => { self.bar.cancel(); return false; }
+            _ => return false,
+        };
+        self.left = view.offset.0 as f32;
+        out.taken()
+    }
+}
+
+/// Estimate the width at which the renderer can give each column its longest word. The
+/// renderer owns the actual cell layout, including spanning cells and inline objects.
+fn table_min_width(p: &mut Painter, doc: &mdshared_md_core::Document) -> f32 {
+    let mut widest: f32 = 0.0;
+    for table in doc.blocks.iter().enumerate().filter_map(|(i, b)| (b.kind == BlockKind::Table).then_some(i as u32)) {
+        let mut columns = Vec::<f32>::new();
+        for row in doc.children(table) {
+            let mut col = 0;
+            for cell in doc.children(row) {
+                let BlockKind::TableCell { header, colspan, .. } = doc.blocks[cell as usize].kind else { continue; };
+                let span = usize::from(colspan.max(1)).min(200 - col);
+                if span == 0 { break; }
+                let face = if header { Face::Semibold } else { Face::Ui };
+                let mut longest: f32 = 0.0;
+                for word in doc.block_text(cell).split_whitespace() {
+                    longest = longest.max(p.measure(face, 15.0, word));
+                }
+                let right = col + span;
+                if columns.len() < right { columns.resize(right, 30.0); }
+                let asked = (longest + 30.0) / span as f32;
+                for width in &mut columns[col..right] { *width = width.max(asked); }
+                col = right;
+            }
+        }
+        widest = widest.max(columns.iter().sum());
+    }
+    widest
 }
 
 /// The page's BGRA rows into `rgba` as straight RGBA, opaque (the painter's picture format).
@@ -484,6 +668,51 @@ fn swizzled(rgba: &mut Vec<u8>, drawn: &mut (u32, u32, f32), frame: &mdshared_md
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cal_10_image_opens_in_fit_mode_not_at_actual_size() {
+        let area = Rect::new(0.0, 0.0, 600.0, 400.0);
+        let size = (1200.0, 800.0);
+        let mut view = ImageView::default();
+        assert_eq!(view.rect(area, size, 2.0), area);
+        view.zoom = Some(1.0);
+        assert_eq!(view.rect(area, size, 1.0).w, 1200.0);
+        assert_eq!(view.rect(area, size, 2.0).w, 600.0);
+        let anchor = (410.0, 270.0);
+        let before = view.rect(area, size, 1.0);
+        view.zoom_by(area, size, 1.0, 1.25, anchor);
+        let after = view.rect(area, size, 1.0);
+        assert_eq!((anchor.0 - before.x) / before.w, (anchor.0 - after.x) / after.w);
+        view.drag = Some(anchor);
+        view.drag_to((10000.0, 10000.0), area, size, 1.0);
+        assert_eq!(view.rect(area, size, 1.0).x, area.x);
+        assert_eq!(view.rect(area, size, 1.0).y, area.y);
+    }
+
+    #[test]
+    fn cal_15_narrow_markdown_table_keeps_whole_header_words() {
+        let mut bmp = mdshared_text::Bitmap::new(520, 300);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, 520.0, 300.0);
+        let text = "| Identification | Screenshot | Classification | Description | Recommendation | Verification | Destination | Implementation |\n|---|---|---|---|---|---|---|---|\n| One | Two | Three | Four | Five | Six | Seven | Eight |";
+        let mut preview = None;
+        let extent = FilePreview::draw_md(&mut preview, &mut p, &mdshared_ui::theme::LIGHT, area, text, &mut 0.0, &mut 0.0).unwrap();
+        assert!(extent.content < 175.0, "a two-row table should fit vertically, got {}", extent.content);
+        assert!(preview.unwrap().horizontal_bar().is_some());
+        let mixed = format!("A paragraph in the original reading width.\n\n{text}");
+        let mut preview = Some(Md::new(&mixed));
+        let mut top = 0.0;
+        FilePreview::draw_md(&mut preview, &mut p, &mdshared_ui::theme::LIGHT, area, &mixed, &mut top, &mut 0.0);
+        let md = preview.as_mut().unwrap();
+        assert_eq!(md.options().theme.reading_width, LIGHT.reading_width);
+        md.toggle_width(top);
+        FilePreview::draw_md(&mut preview, &mut p, &mdshared_ui::theme::LIGHT, area, &mixed, &mut top, &mut 0.0);
+        let md = preview.as_mut().unwrap();
+        assert!(md.horizontal_bar().is_some());
+        md.scroll_horizontal(120.0);
+        assert_eq!(md.left, 120.0);
+    }
 
     /// One click in a PDF that reaches the app from two hooks opens once; another link, or the
     /// same one clicked again later, opens.
@@ -1216,7 +1445,7 @@ impl Shell {
             order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
             use_web: false, start_web: false, navigation_posted: false, shell_presented: false, web_error: None,
             still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(), fallback_text: None,
-            text_draw_us: 0, md: None, shot: None, scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false,
+            text_draw_us: 0, md: None, shot: None, scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, image_view: ImageView::default(), details: false,
             hits: vec![], pressed: None, last_link: None,
         });
         std::thread::spawn(move || {
@@ -1251,6 +1480,10 @@ impl Shell {
             return true;
         }
         let Some(preview) = self.files.preview.as_mut() else { return false };
+        if preview.md.as_mut().is_some_and(|md| md.horizontal_event(event, cx.now())) {
+            cx.request_redraw_all();
+            return true;
+        }
         if let Some(mut extent) = preview.text_extent {
             extent.offset = f64::from(preview.scroll);
             let out = preview.text_bar.event(cx, extent, event, preview.slot);
@@ -1259,15 +1492,39 @@ impl Shell {
         }
         let mut link = None;
         let action = match event {
-            Event::Press { x, y, button: Button::Left, .. } => { preview.pressed = preview.at(*x, *y); None }
+            Event::Press { x, y, button: Button::Left, .. } => {
+                preview.pressed = preview.at(*x, *y);
+                if preview.pressed.is_none() && preview.can_grab((*x, *y), cx.scale()) {
+                    preview.image_view.drag = Some((*x, *y));
+                    cx.set_cursor(Cursor::Grabbing);
+                }
+                None
+            }
             Event::Release { x, y, button: Button::Left } => {
+                if preview.image_view.drag.take().is_some() {
+                    cx.set_cursor(if preview.can_grab((*x, *y), cx.scale()) { Cursor::Grab } else { Cursor::Default });
+                }
                 let control = preview.pressed.take().filter(|at| Some(*at) == preview.at(*x, *y));
                 // a rendered Markdown page's link, when the click was not on a header button
                 if control.is_none() { link = preview.md_link_at(*x, *y); }
                 control
             }
-            Event::PressLost { .. } => { preview.pressed = None; None }
-            Event::Wheel { dy, .. } => { preview.wheel(-dy); None }
+            Event::Focus(false) | Event::PressLost { .. } => {
+                preview.pressed = None;
+                preview.image_view.drag = None;
+                cx.set_cursor(Cursor::Default);
+                None
+            }
+            Event::Wheel { dx, dy, .. } => {
+                if preview.image() && preview.slot.contains(self.pointer.0, self.pointer.1) && *dy != 0.0 {
+                    preview.image_zoom(cx.scale(), 1.25_f32.powf((dy / 120.0).clamp(-8.0, 8.0)), self.pointer);
+                    cx.set_cursor(if preview.image_view.drag.is_some() { Cursor::Grabbing }
+                        else if preview.can_grab(self.pointer, cx.scale()) { Cursor::Grab } else { Cursor::Default });
+                } else if let Some(md) = preview.md.as_mut().filter(|md| md.width > md.col.w && (*dx != 0.0 || cx.mods().shift)) {
+                    md.scroll_horizontal(if cx.mods().shift && *dx == 0.0 { -*dy } else { -*dx });
+                } else { preview.wheel(-dy); }
+                None
+            }
             Event::Key(k) if !k.repeat => match k.name {
                 Some(KeyName::Escape) => Some(Control::Close),
                 Some(KeyName::Left) => Some(Control::Previous),
@@ -1281,7 +1538,13 @@ impl Shell {
                 _ => None,
             },
             Event::PointerMove { x, y } => {
-                cx.set_cursor(if preview.md_link_at(*x, *y).is_some() { Cursor::Hand } else { Cursor::Default });
+                let cursor = if let Some(size) = preview.image_size().filter(|_| preview.image_view.drag.is_some()) {
+                    preview.image_view.drag_to((*x, *y), preview.slot, size, cx.scale());
+                    Cursor::Grabbing
+                } else if preview.can_grab((*x, *y), cx.scale()) {
+                    Cursor::Grab
+                } else if preview.md_link_at(*x, *y).is_some() { Cursor::Hand } else { Cursor::Default };
+                cx.set_cursor(cursor);
                 None
             }
             Event::Press { .. } | Event::Release { .. } | Event::Key(_) | Event::Text(_) => None,
@@ -1318,13 +1581,15 @@ impl Shell {
                 self.files_download(cx, &login, &key);
             }
             Control::Details => preview.details = !preview.details,
-            Control::ZoomIn if preview.image() => preview.zoom = (preview.zoom * 1.25).min(8.0),
-            Control::ZoomOut if preview.image() => preview.zoom = (preview.zoom / 1.25).max(0.25),
-            Control::Fit => preview.zoom = 1.0,
+            Control::ZoomIn => preview.image_zoom(cx.scale(), 1.25, self.pointer),
+            Control::ZoomOut => preview.image_zoom(cx.scale(), 1.0 / 1.25, self.pointer),
+            Control::Fit => preview.image_view = ImageView::default(),
+            Control::Actual => preview.image_view = ImageView { zoom: Some(1.0), ..ImageView::default() },
+            Control::MarkdownWidth => if let Some(md) = preview.md.as_mut() { md.toggle_width(preview.scroll); },
             Control::Rotate => if let Some(Shown::Image(image)) = preview.shown.as_mut() {
                 *image = Arc::new(image::imageops::rotate90(image.as_ref()));
+                preview.image_view.pan = (0.0, 0.0);
             },
-            _ => {}
         }
     }
 }
