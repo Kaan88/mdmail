@@ -974,7 +974,7 @@ static MIGRATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Flushes of an outgoing account still running: a pull waits for them.
 static FLUSHING: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
 static FLUSHED: std::sync::Condvar = std::sync::Condvar::new();
-type Applied = Box<dyn Fn() + Send + Sync>;
+type Applied = Box<dyn Fn(Vec<String>) + Send + Sync>;
 static ON_APPLIED: std::sync::OnceLock<Applied> = std::sync::OnceLock::new();
 
 const UNSUPPORTED: &str = "Not available: this server keeps no account metadata (Stalwart 1.0 or later does), so your settings stay on this computer.";
@@ -1204,7 +1204,7 @@ pub fn init(prefs: &Map<String, Value>, on_applied: Applied) {
     let _ = ON_APPLIED.set(on_applied);
 }
 
-fn applied() { if let Some(f) = ON_APPLIED.get() { f(); } }
+fn applied(keys: Vec<String>) { if let Some(f) = ON_APPLIED.get() { f(keys); } }
 
 /// Every settings save (under the live settings' lock): a change to a synced key is recorded and
 /// pushed a few seconds later; switching the sync back on pulls.
@@ -1232,7 +1232,7 @@ pub fn begin(c: std::sync::Arc<Client>) {
 
 #[cfg(test)]
 pub(crate) fn begin_for_migration_test(c: std::sync::Arc<Client>) {
-    init(&crate::settings::snapshot(), Box::new(|| {}));
+    init(&crate::settings::snapshot(), Box::new(|_| {}));
     if let Some(a) = activate(c) { pull(a); }
 }
 
@@ -1419,21 +1419,23 @@ fn a_failed_reset_keeps_pending_settings_for_the_removal_retry() {
 
 fn forget(owner: &str) {
     if frozen() { return; }
-    let mut done = false;
-    crate::settings::with_live(|s| {
+    let keys = crate::settings::with_live(|s| {
+        let before = crate::settings::snapshot();
         let off = s.prefs.get(DISABLED_KEY) == Some(&json!(true));
-        done = with_state(|st| {
+        let done = with_state(|st| {
             let old = st.base.clone();
             let d = st.forget(&mut s.prefs, owner, off);
             if d { persist_interim(old, st); }
             d
         });
-        if done { s.save(); }
+        if !done { return None; }
+        s.save();
+        Some(crate::settings::changed_keys(&before, &s.prefs))
     });
-    if done {
+    if let Some(keys) = keys {
         crate::settings::Settings::flush();
         with_state(|st| persist(st));
-        applied();
+        applied(keys);
     }
 }
 
@@ -1459,6 +1461,7 @@ fn pull(a: Active) {
     let mut out = None;
     crate::settings::with_live(|s| {
         if disabled() || !current(a.gen) { return; }
+        let before = crate::settings::snapshot();
         let r = with_state(|st| {
             let old = st.base.clone();
             let was_blocked = st.blocked;
@@ -1468,9 +1471,10 @@ fn pull(a: Active) {
             r
         });
         if r.changed { s.save(); }
-        out = Some(r);
+        let keys = r.changed.then(|| crate::settings::changed_keys(&before, &s.prefs));
+        out = Some((r, keys));
     });
-    let Some(r) = out else { return };
+    let Some((r, keys)) = out else { return };
     if r.owner_changed || r.changed {
         // the owner is written only once the settings it describes are on disk
         crate::settings::Settings::flush();
@@ -1481,7 +1485,7 @@ fn pull(a: Active) {
         x.blocked = r.blocked;
     }
     if r.blocked { *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(BLOCKED); }
-    if r.changed { applied(); }
+    if let Some(keys) = keys { applied(keys); }
     if r.push && !disabled() { push_as(&a, true); }
 }
 
@@ -1515,26 +1519,28 @@ fn push_as_checked(a: &Active, check_gen: bool) -> Result<bool, String> {
     if disabled() || (check_gen && !current(a.gen)) { return Ok(false); }
     let keep = keep_cross();
     let gen = a.gen;
-    let mut redraw = false;
+    let mut applied_keys: Option<Vec<String>> = None;
     let mut access = |f: &mut dyn FnMut(&mut Map<String, Value>, &mut DeviceState) -> bool| {
-        let mut changed = false;
-        crate::settings::with_live(|s| {
-            if disabled() || (check_gen && !current(gen)) { return; }
-            changed = with_state(|st| {
+        let keys = crate::settings::with_live(|s| {
+            if disabled() || (check_gen && !current(gen)) { return None; }
+            let before = crate::settings::snapshot();
+            let changed = with_state(|st| {
                 let c = f(&mut s.prefs, st);
                 if !c { persist(st); }
                 c
             });
-            if changed { s.save(); }
+            if !changed { return None; }
+            s.save();
+            Some(crate::settings::changed_keys(&before, &s.prefs))
         });
-        if changed {
-            redraw = true;
+        if let Some(keys) = keys {
+            applied_keys.get_or_insert_with(Vec::new).extend(keys);
             crate::settings::Settings::flush();
             with_state(|st| persist(st));
         }
     };
     let res = push_core(&a.client, &a.owner, &a.acct, keep, &now_ms, &mut access);
-    if redraw { applied(); }
+    if let Some(keys) = applied_keys { applied(keys); }
     // a failed write keeps the changes marked: the next change or sign-in sends them
     *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = res.as_ref().err().cloned();
     res
@@ -2352,6 +2358,25 @@ mod tests {
     }
 
     #[test]
+    fn inbox_pull_reports_changed_all_mail_and_unified_settings() {
+        let folders = crate::shared_mail::ALL_FOLDERS;
+        let view = crate::shared_mail::ALL_VIEW;
+        let incoming = blob(json!({
+            (folders): {"a@x": ["archive"]},
+            (view): true,
+            "enableUnifiedMailbox": true,
+            "unifiedCrossAccount": true,
+        }), "2026-11-25T00:00:00.000Z");
+        let mut state = state(Some("A"), None);
+        let before = obj(json!({(folders): {"A": ["inbox"]}}));
+        let mut prefs = before.clone();
+        assert!(state.settle(&mut prefs, "A", "a@x", Ok(incoming), false).changed);
+        assert_eq!(prefs[folders]["A"], json!(["archive"]));
+        assert_eq!(crate::settings::changed_keys(&before, &prefs),
+            [folders, view, "enableUnifiedMailbox", "unifiedCrossAccount"]);
+    }
+
+    #[test]
     fn all_mail_folders_of_one_device_are_not_wiped_by_a_device_that_never_chose() {
         // A device without an entry for this account sends no All mail folders at all, so a
         // device that never chose can't wipe another's choice. The cost, as with the other
@@ -2811,7 +2836,7 @@ mod tests {
             gen: GEN.load(std::sync::atomic::Ordering::SeqCst), settled: false, blocked: false };
         let prior_state = STATE.lock().unwrap().replace(state(Some(&owner), None));
         *ACTIVE.lock().unwrap() = Some(active.clone());
-        init(&Map::new(), Box::new(|| {}));
+        init(&Map::new(), Box::new(|_| {}));
         pull(active.clone());
         assert_eq!(Settings::load().prefs["theme"], "dark");
 
@@ -2862,10 +2887,10 @@ mod tests {
         let left = DeviceState { owner: Some(owner.clone()), base: Some("2026-11-20T00:00:00.000Z".into()), dirty: obj(json!({"theme": 1})), ..Default::default() };
         let before_state = STATE.lock().unwrap_or_else(|e| e.into_inner()).replace(left.clone());
         let before_active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let _ = ON_APPLIED.set(Box::new(|| {}));
+        let _ = ON_APPLIED.set(Box::new(|_| {}));
         let writes = STATE_WRITES.with(|n| n.get());
 
-        init(&Map::new(), Box::new(|| {}));
+        init(&Map::new(), Box::new(|_| {}));
         begin(c.clone());
         assert!(ACTIVE.lock().unwrap().is_none(), "begin did not take the account in");
         local_saved(&obj(json!({"theme": "light"})));

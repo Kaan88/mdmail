@@ -255,24 +255,19 @@ planned, or delete it:
 ## Later (0.14.0 release review, 2026-12-13)
 
 Whole-release reviews by z.ai and GPT Sol of `v0.13.0...main`, checked against the code. The owner
-released 0.14.0 as is and chose to fix these later. Fix first:
-
-- **Switching sign-in method adds a second account (Medium, confirmed).** Saved logins match by
-  principal, kind and server (`src/login_store.rs:40`), and `save` ignores the repair id
-  (`:612-613`; `src/app.rs:140-168`). "Sign in again" on a password or app-password account with
-  password + authenticator code or browser SSO saves a new oauth row; the old row and its
-  login-scoped state stay, so the account is listed twice. #44 made this switch an ordinary path.
-  Rebind the selected login id after checking server and principal match.
-- **Changelog 0.14.0 wording.** It doesn't mention the Filters recent-mail preview, the AI approval
-  listing position and affected filters, or Password & sign-in's "How you sign in" and "Sign in
-  again…". Full permissions depend on the Stalwart client allowing
-  `urn:stalwart:oauth:scope:full`. "MCP server list is gone" means from device sync.
-- **All mail values arriving by sync don't refresh (Medium).** Only the local click handler refreshes
-  the sidebar and the open All mail view (`src/ui/window/all_mail_settings.rs:5-10`); the Files apply
-  arm and the Inbox callback don't (`src/ui/window.rs:5224-5241`).
+released 0.14.0 as is and chose to fix these later. The five "fix first" items are fixed: the
+`settings rows` diagnostic and own-client search in #56, the second account on a sign-in method
+switch, All mail sync refresh and the 0.14.0 changelog wording in #57.
 
 Rare or pre-existing, recorded only:
 
+- **Concurrent list reloads land in any order** (#57 review, pre-existing). `reload_landed` checks
+  generation and removals but not request order (`src/mail.rs:2005-2009`), so an older reload
+  answering last can replace newer rows. #57 adds one more trigger (settings arriving by sync).
+- **A duplicate account made by 0.14.0 stays** (#57 review). A repair keeps the selected row and
+  doesn't merge an already saved row of the new sign-in kind (`src/login_store.rs:617-619`). Only
+  after hitting the 0.14.0 bug; remove the extra entry by hand.
+- **No live, UI or two-device test** for the sign-in repair and the sync refresh (#57).
 - **Trust in the unified mailbox uses the active account (Sol: High; owner's own accounts).**
   `allow_remote` and "Always from this sender" read the active session's book, not the message's
   account (`src/main.rs:592-610`, `src/trustbook.rs:403-407`, `src/ui/window/reading.rs:1261-1271`).

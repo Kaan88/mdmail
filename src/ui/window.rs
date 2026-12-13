@@ -1742,7 +1742,7 @@ impl Shell {
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
         // An aggregate folder can disappear after a settings change.
         if self.open.as_ref().is_some_and(|id| self.tree.folder(id).is_none()
-            && (id == crate::shared_mail::ALL_MAIL || id == crate::unified::FOLDER_ID))
+            && all_mail_settings::is_mail_view_folder(id))
         {
             if let Some(id) = inbox_id { self.open_folder(cx, &id); }
             else {
@@ -5221,8 +5221,9 @@ impl App for Shell {
             self.start_demo(cx);
         } else {
             let prefs = settings::Settings::load();
-            crate::settings_sync::init(&prefs.prefs, Box::new(|| {
-                post::hop(|shell, cx| {
+            crate::settings_sync::init(&prefs.prefs, Box::new(|keys| {
+                post::hop(move |shell, cx| {
+                    shell.synced_mail_view_settings(cx, &keys);
                     shell.cal_sync();
                     if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::BACKUP | crate::settings::page::TROUBLESHOOTING | crate::settings::page::ABOUT)) { page.load(); }
                     cx.request_redraw_all();
@@ -5231,8 +5232,11 @@ impl App for Shell {
             settings::register_live(Arc::new(std::sync::Mutex::new(prefs)));
             crate::device_sync::init(Box::new(|keys| {
                 post::hop(move |shell, cx| {
+                    shell.synced_mail_view_settings(cx, &keys);
                     for key in keys {
-                        if crate::retention::role_of_key(&key).is_none() { shell.settings_applied(cx, &key); }
+                        if !all_mail_settings::is_mail_view_setting(&key) && crate::retention::role_of_key(&key).is_none() {
+                            shell.settings_applied(cx, &key);
+                        }
                     }
                     shell.refresh_assistant_rail(cx);
                     shell.cal_sync();
