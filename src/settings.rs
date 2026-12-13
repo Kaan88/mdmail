@@ -1264,7 +1264,8 @@ impl Settings {
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 // no row any more; only its Mountain View value still means something (`inbox_type`)
                 _ if k == INTERFACE_LAYOUT => v.is_string(),
-                _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
+                _ if matches!(k.as_str(), "nestedTags" | crate::shared_mail::ALL_VIEW
+                    | crate::unified::UNREAD_PREF | crate::unified::STARRED_PREF) => v.is_boolean(),
                 _ if k == crate::shared_mail::ALL_FOLDERS => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
                 _ if k == crate::rte::spell::LEARNED_NAMES => crate::rte::spell::valid_learned_names(&v),

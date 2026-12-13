@@ -530,6 +530,28 @@ pub fn search(account: usize, text: &str, now: i64, folder: Option<&str>) -> Vec
     hits.into_iter().map(|(_, id, k)| (id, k)).collect()
 }
 
+pub fn unified_hits(account: usize, folder: &str, now: i64, text: Option<&str>) -> Vec<(String, usize)> {
+    let boxes = mailboxes(account);
+    let site = crate::mail::folder_scope();
+    let configured = crate::shared_mail::all_folder_ids(&crate::settings::Settings::load(), &site, None);
+    let folders = if folder == crate::unified::FOLDER_ID { vec![inbox(account)] }
+        else { configured.unwrap_or_else(|| crate::shared_mail::default_all_folders(&boxes)) };
+    let mut hits: Vec<_> = folders.iter().flat_map(|id| match text {
+        Some(text) => search(account, text, now, Some(id)),
+        None => (0..total(account, id)).map(|k| (id.clone(), k)).collect(),
+    }).filter_map(|(id, k)| {
+        let m = message(account, &id, k, now);
+        let shown = match folder {
+            crate::unified::UNREAD_FOLDER => m["keywords"]["$seen"] != true,
+            crate::unified::STARRED_FOLDER => m["keywords"]["$flagged"] == true,
+            _ => true,
+        };
+        shown.then(|| (m["receivedAt"].as_str().unwrap_or("").to_string(), id, k))
+    }).collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|(_, id, k)| (id, k)).collect()
+}
+
 /// The messages the query syntax finds (`from:`, `subject:`, `has:attachment`, `is:unread`,
 /// `is:starred`, `after:`, `before:`; the other words must each be in the subject, the preview or
 /// the sender), newest first: the server's filter, for the demo.

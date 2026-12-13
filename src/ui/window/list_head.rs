@@ -116,6 +116,12 @@ impl Shell {
     /// whose keywords the tab shows.
     pub(super) fn demo_tabbed(&self, base: DemoList) -> DemoList {
         let Session::Demo { account } = self.session else { return base };
+        let base = match base {
+            DemoList::Folder(id) if crate::unified::is_folder(&id) => {
+                DemoList::Search(demo::unified_hits(account, &id, self.demo_now, None))
+            }
+            _ => base,
+        };
         if self.tab == Tab::All || !self.tabs_shown() { return base; }
         let hits: Vec<(String, usize)> = match base {
             DemoList::Folder(id) => (0..demo::total(account, &id)).map(|k| (id.clone(), k)).collect(),

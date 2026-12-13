@@ -12,6 +12,51 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 pub const FOLDER_ID: &str = "__unified";
+pub const UNREAD_FOLDER: &str = "__unified_unread";
+pub const STARRED_FOLDER: &str = "__unified_starred";
+pub const UNREAD_PREF: &str = "showUnifiedUnread";
+pub const STARRED_PREF: &str = "showUnifiedStarred";
+
+pub fn is_folder(id: &str) -> bool {
+    matches!(id, FOLDER_ID | UNREAD_FOLDER | STARRED_FOLDER | crate::shared_mail::ALL_MAIL)
+}
+
+#[derive(Clone, Copy)]
+pub enum View { Inboxes, AllMail, Unread, Starred }
+
+impl View {
+    pub fn from_filter(filter: &Value) -> Self {
+        match filter["unifiedView"].as_str() {
+            Some("unread") => Self::Unread,
+            Some("starred") => Self::Starred,
+            _ if filter["allMail"] == true => Self::AllMail,
+            _ => Self::Inboxes,
+        }
+    }
+
+    fn keyword(self) -> Option<Value> {
+        match self {
+            Self::Unread => Some(json!({"notKeyword": "$seen"})),
+            Self::Starred => Some(json!({"hasKeyword": "$flagged"})),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn unified_sidebar_views_keep_their_keyword_when_loading_more() {
+    for (id, expected) in [
+        (UNREAD_FOLDER, Some(json!({"notKeyword": "$seen"}))),
+        (STARRED_FOLDER, Some(json!({"hasKeyword": "$flagged"}))),
+        (crate::shared_mail::ALL_MAIL, None),
+        (FOLDER_ID, None),
+    ] {
+        let filter = crate::mail::folder_filter(id, Some("invoice"));
+        assert_eq!(filter["unified"], true);
+        assert_eq!(filter["text"], "invoice");
+        assert_eq!(View::from_filter(&filter).keyword(), expected);
+    }
+}
 
 /// Called (on a worker thread) when something a watcher or refresh learned should be shown. The
 /// workers here read shared statics only; the callback must hop to the UI thread before it reads
@@ -442,11 +487,11 @@ fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Op
 }
 
 /// One page of a source's inbox (optionally narrowed by a text search).
-fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, all_mail: bool) -> Result<SourcePage, String> {
+fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, view: View) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
     let inbox = inbox_of(&boxes);
     let unread = inbox.and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
-    let filter = if all_mail {
+    let filter = if !matches!(view, View::Inboxes) {
         let mut conditions = Vec::new();
         let mut prefs = crate::settings::Settings::load();
         if crate::shared_mail::migrate_all_folders(&mut prefs.prefs, Some(&src.client)) {
@@ -457,6 +502,7 @@ fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, 
         let configured = configured_all_folders(&prefs, src);
         let Some(scope) = all_mail_scope(&boxes, configured) else { return Ok((vec![], 0, HashMap::new(), unread)); };
         conditions.push(scope);
+        conditions.extend(view.keyword());
         if let Some(t) = text {
             let role_id = |role: &str| boxes.iter().find(|b| b["role"] == role)
                 .and_then(|b| b["id"].as_str().map(str::to_owned));
@@ -598,8 +644,8 @@ pub type Page = (Vec<Value>, usize, HashMap<String, usize>);
 
 /// One merged page: each source from `pos[key]` (0 when absent), `limit[key]` messages
 /// (`default_limit` when absent). Returns (emails, summed total, thread sizes).
-pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool) -> Result<Page, String> {
-    let (page, failures) = fetch_partial(text, pos, limit, default_limit, collapse, all_mail)?;
+pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, view: View) -> Result<Page, String> {
+    let (page, failures) = fetch_partial(text, pos, limit, default_limit, collapse, view)?;
     if page.0.is_empty() && !failures.is_empty() { Err(source_errors(&failures)) } else { Ok(page) }
 }
 
@@ -612,7 +658,7 @@ pub fn source_errors(failures: &SourceFailures) -> String {
     messages.join("; ")
 }
 
-pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, all_mail: bool)
+pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, view: View)
     -> Result<(Page, SourceFailures), String>
 {
     let (srcs, mut failures) = discover_sources(users(), client, crate::oauth::login_label);
@@ -623,7 +669,7 @@ pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: 
         let l = limit.get(&key).copied().unwrap_or(default_limit).max(1);
         let text = text.clone();
         let name = if s.shared { format!("{} ({})", s.client.username, s.account) } else { s.client.username.clone() };
-        let job = std::thread::spawn(move || source_page(&s, text.as_deref(), p, l, collapse, all_mail));
+        let job = std::thread::spawn(move || source_page(&s, text.as_deref(), p, l, collapse, view));
         (key, name, job)
     }).collect();
     let (mut all, mut total, mut threads) = (vec![], 0, HashMap::new());

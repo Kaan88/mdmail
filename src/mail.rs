@@ -312,9 +312,16 @@ fn folder_rows_hiding(hide_unsubscribed: bool) -> Vec<Folder> {
                 count: if unread > 0 { unread.to_string() } else { String::new() }, chevron: 0, muted: false, pinned: false, quiet: false,
             });
         }
-        if crate::unified::enabled() && prefs.bool(crate::shared_mail::ALL_VIEW, false) {
-            out.push(Folder { id: crate::shared_mail::ALL_MAIL.into(), name: "All mail".into(),
-                icon: "\u{E715}".into(), ..Folder::default() });
+        if crate::unified::enabled() {
+            for (id, key, name, icon) in [
+                (crate::unified::UNREAD_FOLDER, crate::unified::UNREAD_PREF, "Unread", "\u{E715}"),
+                (crate::unified::STARRED_FOLDER, crate::unified::STARRED_PREF, "Starred", "\u{E735}"),
+                (crate::shared_mail::ALL_MAIL, crate::shared_mail::ALL_VIEW, "All mail", "\u{E715}"),
+            ] {
+                if prefs.bool(key, false) {
+                    out.push(Folder { id: id.into(), name: name.into(), icon: icon.into(), ..Folder::default() });
+                }
+            }
         }
         let look = Look { modes: &modes, icons: &icons, pins: &pins, mutes: &mutes, scope };
         walk("", 0, &children, &b.collapsed, &mut out, colorful, totals, &look);
@@ -1229,7 +1236,7 @@ fn fetch(c: &Client, filter: Value, n: usize, loaded: &[Value], collapse: bool) 
         c.scheduled().map(|e| { let n = e.len(); plain((e, n, HashMap::new())) })
     } else if filter["unified"] == true {
         let limits = crate::unified::positions(loaded).into_iter().map(|(k, v)| (k, v.max(page_size()))).collect();
-        crate::unified::fetch(unified_text(&filter), &HashMap::new(), &limits, page_size(), collapse, filter["allMail"] == true).map(plain)
+        crate::unified::fetch(unified_text(&filter), &HashMap::new(), &limits, page_size(), collapse, crate::unified::View::from_filter(&filter)).map(plain)
     } else { scoped_list_page(c, filter, 0, None, n, collapse) }
 }
 
@@ -1579,6 +1586,8 @@ pub fn folder_filter(folder: &str, text: Option<&str>) -> Value {
     }
     match (folder, text) {
         (crate::shared_mail::ALL_MAIL, t) => json!({"unified": true, "allMail": true, "text": t}),
+        (crate::unified::UNREAD_FOLDER, t) => json!({"unified": true, "unifiedView": "unread", "text": t}),
+        (crate::unified::STARRED_FOLDER, t) => json!({"unified": true, "unifiedView": "starred", "text": t}),
         (crate::unified::FOLDER_ID, t) => json!({"unified": true, "text": t}),
         ("__scheduled", _) => json!({"scheduled": true}),
         (STARRED, None) => starred_filter(),
@@ -1835,7 +1844,7 @@ pub fn fetch_more(c: &Client, m: &MoreLoad) -> MorePage {
     }
     match &m.unified {
         // unified: each source continues after its own loaded rows (Bulwark positionsByAccount)
-        Some(pos) => crate::unified::fetch_partial(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.collapse, m.filter["allMail"] == true)
+        Some(pos) => crate::unified::fetch_partial(unified_text(&m.filter), pos, &HashMap::new(), page_size(), m.collapse, crate::unified::View::from_filter(&m.filter))
             .map(|(page, failures)| (plain(page), failures)),
         // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
         None => scoped_list_page(c, m.filter.clone(), m.pos, m.anchor.as_deref(), page_size(), m.collapse)

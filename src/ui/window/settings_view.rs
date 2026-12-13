@@ -39,16 +39,18 @@ fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate
         let mut parts = vec![status];
         if !a.email.is_empty() && a.email != a.name { parts.push(&a.email); }
         if !server.is_empty() { parts.push(&server); }
-        if duplicate { parts.push(if a.login.kind == "oauth" { "Single sign-on" } else { "Password" }); }
+        if !a.login.kind.is_empty() { parts.push(if a.login.kind == "oauth" { "Single sign-on" } else { "Password" }); }
         let detail = parts.join(" · ");
-        rows.push(button(format!("accounts.remove.{i}"), a.name.clone(), detail,
-            if i == active && !a.needs_attention { "Sign out" } else { "Remove" }));
+        let mut row = button(format!("accounts.remove.{i}"), a.name.clone(), detail,
+            if i == active && !a.needs_attention { "Sign out" } else { "Remove" });
+        row.kind = "account-card".into();
+        row.on = i == active;
         if (a.needs_attention || a.login.sign_again) && i != active {
-            rows.push(button(format!("accounts.repair.{i}"), format!("Sign-in for {}", a.name),
-                String::new(), "Sign in again"));
+            row.options = vec!["Sign in again".into(), format!("accounts.repair.{i}")];
         } else if offline && i != active {
-            rows.push(button(format!("accounts.resume.{i}"), format!("Saved sign-in for {}", a.name), String::new(), "Use saved sign-in"));
+            row.options = vec!["Use saved sign-in".into(), format!("accounts.resume.{i}")];
         }
+        rows.push(row);
     }
     rows.push(button("accounts.add".into(), if offline { "Sign in to mdmail" } else { "Add another account" }.into(),
         String::new(), if offline { "Sign in" } else { "Add account" }));
@@ -70,7 +72,31 @@ fn account_settings_offer_actions_for_every_switcher_entry() {
         assert_eq!(row.text, if i == 0 { "Sign out" } else { "Remove" });
     }
     assert!(rows.iter().any(|r| r.label == "mail" && r.desc.contains("Needs attention")));
-    assert!(rows.iter().any(|r| r.key == "accounts.repair.4" && r.text == "Sign in again"));
+    assert!(rows.iter().any(|r| r.key == "accounts.remove.4" && r.options == ["Sign in again", "accounts.repair.4"]));
+}
+
+#[test]
+fn only_inactive_account_cards_offer_repair_or_resume() {
+    let fixture: Value = serde_json::from_str(include_str!("../../../docs/mockups/fixtures/settings-accounts.json")).unwrap();
+    let accounts: Vec<_> = [("active", false, false), ("healthy", false, false),
+        ("attention", true, false), ("sign-again", false, true)].into_iter().map(|(name, needs_attention, sign_again)| {
+        let mut entry = fixture["accounts"][0].clone();
+        entry["user"] = json!(format!("{name}@example.com"));
+        entry["signAgain"] = json!(sign_again);
+        Account::from_saved(crate::oauth::SavedLogin { id: crate::oauth::LoginId::from_entry(&entry), needs_attention })
+    }).collect();
+    for offline in [false, true] {
+        let rows = account_rows(&accounts, 0, offline);
+        let actions = |i| rows.iter().find(|r| r.key == format!("accounts.remove.{i}")).unwrap().options.as_slice();
+        assert!(actions(0).is_empty(), "active card (offline={offline})");
+        if offline {
+            assert_eq!(actions(1), ["Use saved sign-in", "accounts.resume.1"]);
+        } else {
+            assert!(actions(1).is_empty(), "healthy inactive online card");
+        }
+        assert_eq!(actions(2), ["Sign in again", "accounts.repair.2"]);
+        assert_eq!(actions(3), ["Sign in again", "accounts.repair.3"]);
+    }
 }
 
 fn removed_draft_rows() -> Vec<crate::ui_types::SettingRow> {
@@ -825,6 +851,7 @@ impl Shell {
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
             "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox"
+            | crate::unified::UNREAD_PREF | crate::unified::STARRED_PREF | crate::shared_mail::ALL_VIEW
             | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" | "hideUnsubscribedFolders" => self.folders_changed(cx),
             // the Email tags section: a tag's name or colour changed (the page saved it)
             k if k.starts_with("tag.") => self.folders_changed(cx),
@@ -1014,8 +1041,34 @@ impl Shell {
             return;
         }
         match key {
-            "settings.account" => {
-                let Some(anchor) = self.settings_page.as_ref().and_then(|page| page.row_rect_for_key(key)) else { return };
+            "account.addresses" => {
+                if let Some(page) = self.settings_page.as_mut() { page.toggle_account_addresses(); }
+                cx.request_redraw_all();
+            }
+            "account.name" => {
+                let Some(edit) = self.settings_page.as_mut().and_then(Page::edit_account_name) else { return; };
+                self.settings_button(cx, &edit);
+            }
+            "account.security" => {
+                if let Some(page) = self.settings_page.as_mut() {
+                    page.search("");
+                    page.find.field_mut().set_text("");
+                    page.open_id(crate::settings::page::SECURITY);
+                }
+                self.settings_server_load();
+                self.settings_run_deferred(cx);
+            }
+            "account.sign-out" => {
+                if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
+                    self.request_remove_login(cx, &login);
+                }
+            }
+            "settings.account" | "account.folder-owner" => {
+                let Some(anchor) = self.settings_page.as_ref().and_then(|page| {
+                    if page.tab_id() == crate::settings::page::ACCOUNT {
+                        page.control_rect_of(page.row_by_key(page.tab_id(), key)?, None)
+                    } else { page.row_rect_for_key(key) }
+                }) else { return };
                 let items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, account)| {
                     Item::new(Pick::SettingsAccount(account.login.key.clone()), mdshared_ui::menu::escape_access(&account.name))
                         .radio(i == self.active).detail(account.email.clone())
@@ -1824,8 +1877,8 @@ impl Shell {
                 let idx = n.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == n));
                 let Some(r) = idx.and_then(|i| page.rows.get(i)).cloned() else { return "error no such row".into() };
                 let value = match (r.kind.as_str(), v) {
-                    ("toggle" | "rule" | "model", "on") => mdshared_ui::settings::Value::Bool(true),
-                    ("toggle" | "rule", "off") => mdshared_ui::settings::Value::Bool(false),
+                    ("toggle" | "rule" | "model" | "account-folder", "on") => mdshared_ui::settings::Value::Bool(true),
+                    ("toggle" | "rule" | "account-folder", "off") => mdshared_ui::settings::Value::Bool(false),
                     ("select", i) => match i.parse() { Ok(i) => mdshared_ui::settings::Value::Choice(i), Err(_) => return "error a choice index".into() },
                     ("text" | "password", t) => mdshared_ui::settings::Value::Text(t.to_string()),
                     _ => return "error not a settable row".into(),
@@ -1847,7 +1900,7 @@ impl Shell {
                     return "usage: settings press N|KEY".into();
                 };
                 // an address row: its Edit button
-                if let Some(r) = page.rows.get(i).filter(|r| r.kind == "identity" || r.key.starts_with("folder.")) {
+                if let Some(r) = page.rows.get(i).filter(|r| matches!(r.kind.as_str(), "identity" | "account-card") || r.key.starts_with("folder.")) {
                     let a = Act::Button(r.key.clone());
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
@@ -1924,7 +1977,7 @@ fn diagnostic_rows(page: &sp::Page) -> String {
     page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
         match r.kind.as_str() {
             _ if r.kind == "password" || crate::ui_types::secret_setting(&r.key) => String::new(),
-            "toggle" | "model" => r.on.to_string(),
+            "toggle" | "model" | "account-folder" => r.on.to_string(),
             "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
             // Typed and refused, not the saved value.
             _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
