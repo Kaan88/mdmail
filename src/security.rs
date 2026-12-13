@@ -414,6 +414,12 @@ pub fn qr_modules(text: &str) -> Option<(usize, Vec<bool>)> {
 pub struct Shown { pub label: String, pub secret: String, pub kind: Kind }
 
 #[derive(Default)]
+struct CredentialForm {
+    open: bool,
+    more: bool,
+}
+
+#[derive(Default)]
 enum OwnClientState {
     #[default]
     Unavailable,
@@ -442,11 +448,17 @@ pub struct State {
     own_client: OwnClientState,
     client_status: String,
     client_id: String,
+    saved_client_id: String,
     client_secret: zeroize::Zeroizing<String>,
     client_has_secret: bool,
     client_remove_secret: bool,
     pub otp_enabled: bool,
     otp_checked: bool,
+    full_access_warning: bool,
+    password_form: bool,
+    totp_manage: bool,
+    app_form: CredentialForm,
+    key_form: CredentialForm,
     pub app_passwords: Vec<Credential>,
     pub api_keys: Vec<Credential>,
     pub api_keys_available: bool,
@@ -472,13 +484,29 @@ pub struct State {
 impl State {
     pub fn own_client_ready(&self) -> bool { matches!(self.own_client, OwnClientState::Ready) }
 
+    pub fn own_client_dirty(&self) -> bool {
+        self.own_client_ready() && (self.client_id != self.saved_client_id || !self.client_secret.is_empty() || self.client_remove_secret)
+    }
+
+    pub fn discard_own_client(&mut self) {
+        if self.own_client_ready() {
+            self.client_id.clone_from(&self.saved_client_id);
+            self.client_secret = Default::default();
+            self.client_remove_secret = false;
+            self.client_status.clear();
+        }
+    }
+
     fn attach(&mut self, c: &Client, key: &str) {
         if !self.owner.is_empty() && self.owner != key { self.reset(); }
         let tokens = c.tokens();
         self.password_session = tokens.is_none();
+        self.full_access_warning = tokens.as_ref().is_some_and(|t| {
+            !t.scope.split_whitespace().any(|scope| scope == crate::oauth::FULL_SCOPE)
+        });
         self.sign_in_method = match tokens {
             Some(t) if t.password_code => "Password and authenticator code",
-            Some(_) => "Single sign-on in your browser",
+            Some(_) => "Single sign-on",
             None if c.app_password => "App password",
             None => "Password or app password",
         };
@@ -505,6 +533,8 @@ impl State {
         self.enc_pick = None;
         self.client_secret = Default::default();
         self.client_remove_secret = false;
+        self.password_form = false;
+        self.totp_manage = false;
     }
 }
 
@@ -516,8 +546,8 @@ fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str, on: bool) -> 
 fn credential_desc(c: &Credential) -> String {
     let date = |d: &str| d.get(..10).unwrap_or(d).to_string();
     let mut parts = vec![];
-    if let Some(d) = &c.created_at { parts.push(format!("created {}", date(d))); }
-    if let Some(d) = &c.expires_at { parts.push(format!("expires {}", date(d))); }
+    if let Some(d) = &c.created_at { parts.push(format!("Created {}", date(d))); }
+    parts.push(c.expires_at.as_deref().map_or_else(|| "never expires".into(), |d| format!("expires {}", date(d))));
     if !c.allowed_ips.is_empty() { parts.push(format!("only from {}", c.allowed_ips.join(", "))); }
     parts.join(" · ")
 }
@@ -529,31 +559,53 @@ fn credential_desc(c: &Credential) -> String {
 pub const ALGOS: [(&str, &str); 3] = [("Enabled", "Server default"), ("Aes256", "AES-256"), ("Aes128", "AES-128")];
 
 fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
-    let (p, list, desc, exp, ips, title, blurb, none, new_label, hint) = match kind {
-        Kind::AppPassword => ("app", &st.app_passwords, &st.app_desc, &st.app_expires, &st.app_ips, "App passwords",
-            "Passwords for apps that do not support two-step sign-in (a mail app on your phone, for example).", "No app passwords yet.", "App name", "e.g. Thunderbird, iPhone Mail"),
-        Kind::ApiKey => ("key", &st.api_keys, &st.key_desc, &st.key_expires, &st.key_ips, "API keys",
-            "Keys for scripts and integrations that talk to the server directly.", "No API keys yet.", "Key name", "e.g. Backup script, CI runner"),
+    let (p, list, form, desc, exp, ips, title, blurb, none, new_label, hint) = match kind {
+        Kind::AppPassword => ("app", &st.app_passwords, &st.app_form, &st.app_desc, &st.app_expires, &st.app_ips, "App passwords",
+            "Extra passwords for mail apps that can’t ask for a second code.", "No app passwords yet.", "App name", "e.g. Thunderbird, iPhone Mail"),
+        Kind::ApiKey => ("key", &st.api_keys, &st.key_form, &st.key_desc, &st.key_expires, &st.key_ips, "API keys",
+            "Keys for programs and scripts that work with your mailbox, for example a backup.", "No API keys yet.", "Key name", "e.g. Backup script, CI runner"),
     };
     out.push(row("section", "", title, blurb, "", false));
+    if !form.open && st.shown.is_none() {
+        out.push(row("button", &format!("server.sec.{p}.new"), "", "", &format!("New {}", kind.noun()), false));
+    }
+    if form.open {
+        out.push(row("text", &format!("server.sec.{p}.desc"), new_label, hint, desc, false));
+        out.push(row("button", &format!("server.sec.{p}.more"), "", "", if form.more { "Fewer options" } else { "More options" }, false));
+        if form.more {
+            out.push(row("text", &format!("server.sec.{p}.expires"), "Expires (optional)", "YYYY-MM-DD. Empty for never.", exp, false));
+            out.push(row("text", &format!("server.sec.{p}.ips"), "Allowed IP addresses (optional)", "Comma- or space-separated, e.g. 10.0.0.5, 192.168.1.0/24. Empty allows any address.", ips, false));
+        }
+        if st.full_access_warning {
+            out.push(row("value", "server.sec.permission-warning", "This sign-in may limit AI and archive permissions.",
+                "For full access, set up your own sign-in client above and sign in again.", "", false));
+        }
+        let create = format!("server.sec.{p}.create");
+        let label = if st.confirm == create { "Confirm creation" } else { "Create" };
+        out.push(row("button", &create, "", "", label, false));
+        out.push(row("button", &format!("server.sec.{p}.cancel"), "", "", "Cancel", false));
+    }
     if let Some(sh) = st.shown.as_ref().filter(|x| x.kind == kind) {
-        out.push(row("textarea", "server.sec.shown", &format!("New {}: {}", kind.noun(), sh.label),
-            &format!("Copy this {} now: it is not shown again.", kind.noun()), &sh.secret, false));
+        out.push(row("details", "server.sec.shown", &format!("“{}” is ready", sh.label),
+            &format!("Copy this {} now. You won’t see it again.", kind.noun()), &sh.secret, false));
         out.push(row("button", "server.sec.secret.copy", "", "", "Copy", false));
         out.push(row("button", "server.sec.secret.done", "", "", "Done", false));
     }
     if list.is_empty() { out.push(row("value", "", none, "", "", false)); }
     for c in list.iter() {
         let key = format!("server.sec.revoke.{p}:{}", c.id);
-        let label = if st.confirm == key { "Click again to delete" } else { "Delete" };
-        out.push(row("button", &key, if c.description.is_empty() { &c.id } else { &c.description }, &credential_desc(c), label, false));
+        let name = if c.description.is_empty() { &c.id } else { &c.description };
+        if st.confirm == key {
+            out.push(row("button", &key, &format!("Delete “{name}”?"),
+                match kind {
+                    Kind::AppPassword => "Apps using this app password will lose access.",
+                    Kind::ApiKey => "Programs using this key will lose access.",
+                }, "Delete", true));
+            out.push(row("button", "server.sec.revoke.keep", "", "", "Keep", false));
+        } else {
+            out.push(row("button", &key, name, &credential_desc(c), "Delete", false));
+        }
     }
-    out.push(row("text", &format!("server.sec.{p}.desc"), new_label, hint, desc, false));
-    out.push(row("text", &format!("server.sec.{p}.expires"), "Expires (optional)", "YYYY-MM-DD; empty for never.", exp, false));
-    out.push(row("text", &format!("server.sec.{p}.ips"), "Allowed IPs (optional)", "Comma- or space-separated, e.g. 10.0.0.5, 192.168.1.0/24. Empty allows any address.", ips, false));
-    let create = format!("server.sec.{p}.create");
-    let label = if st.confirm == create { "Confirm creation" } else { "Create" };
-    out.push(row("button", &create, "", "", label, false));
 }
 
 /// The page's rows; `None` when the account has no management capability (the page keeps only what
@@ -563,14 +615,33 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
     if st.cap.is_none() && !show_own_client { return None; }
     let mut out = vec![];
     if !st.status.is_empty() { out.push(row("value", "", &st.status, "", "", false)); }
-    if show_own_client {
+    if !st.sign_in_method.is_empty() {
         out.push(row("section", "", "Sign-in", &format!("How mdmail signs in to {}.", st.account), "", false));
-        out.push(row("value", "", "How you sign in", st.sign_in_method, "", false));
-        out.push(row("button", "server.sec.client.again", "", "", "Sign in again…", false));
-        if st.otp_checked && !st.password_session {
-            out.push(row("value", "", "Two-step sign-in", if st.otp_enabled { "On" } else { "Off" }, "", false));
-        }
-        out.push(row("section", "", "Your own sign-in client", "Advanced. Use a client registered in Stalwart with full access to grant AI and archive permissions to app passwords and API keys. Register the redirect address http://127.0.0.1:8791/callback.", "", false));
+        let help = match st.sign_in_method {
+            "Single sign-on" => "Sign in through your browser.",
+            "Password and authenticator code" => "Your authenticator app supplies a code after your password.",
+            "App password" => "This app uses a separate password for mail.",
+            _ => "You entered a password to connect this app.",
+        };
+        let mut again = row("button", "server.sec.client.again", "How you sign in", help, "Sign in again…", false);
+        again.options.push(st.sign_in_method.into());
+        out.push(again);
+    }
+    if st.cap.is_some() && st.password_session {
+        let mut totp = row("button", if st.otp_enabled { "server.sec.totp.manage" } else { "server.sec.totp.start" },
+            "Two-step sign-in", "Use a code from your authenticator app after your password.",
+            if st.otp_enabled { "Manage…" } else { "Set up two-step sign-in" }, st.otp_enabled);
+        totp.options.push(if st.otp_enabled { "On" } else { "Off" }.into());
+        out.push(totp);
+        out.push(row("button", "server.sec.pw.open", "Password", "Change the password for your mail account.", "Change password…", false));
+        if st.totp.is_some() || st.totp_manage { totp_rows(st, &mut out); }
+        if st.password_form { password_rows(st, &mut out); }
+    } else if st.otp_checked {
+        out.push(row("value", "", "Two-step sign-in", "", if st.otp_enabled { "On" } else { "Off" }, false));
+    }
+    if show_own_client {
+        out.push(row("section", "", "Your own sign-in client", "Use a client registered in Stalwart with full access to grant AI and archive permissions to app passwords and API keys.", "", false));
+        out.push(row("value", "", "Redirect address: http://127.0.0.1:8791/callback", "", "", false));
         if !st.client_status.is_empty() { out.push(row("value", "", &st.client_status, "", "", false)); }
         match &st.own_client {
             OwnClientState::Reading => out.push(row("value", "", "Reading the sign-in client…", "", "", false)),
@@ -584,35 +655,6 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
         }
     }
     if st.cap.is_none() { return Some(out); }
-    if st.password_session {
-        out.push(row("section", "", "Change password", "Your new password signs this app in at once. Other apps and devices need it too.", "", false));
-        out.push(row("password", "server.sec.pw.cur", "Current password", "", &st.pw_cur, false));
-        out.push(row("password", "server.sec.pw.new", "New password", "At least 8 characters.", &st.pw_new, false));
-        out.push(row("password", "server.sec.pw.confirm", "Confirm new password", "", &st.pw_confirm, false));
-        if st.otp_enabled { out.push(row("text", "server.sec.pw.otp", "Verification code", "The code from your authenticator app.", &st.pw_otp, false)); }
-        out.push(row("button", "server.sec.pw.change", "", "", "Change password", false));
-
-        out.push(row("section", "", "Two-step sign-in", "Add an extra layer of security with a time-based one-time password.", "", false));
-        if let Some(t) = &st.totp {
-            // read-only: shown and selectable, never saved (the setup has nothing to edit)
-            out.push(row("details", TOTP_SECRET_KEY, "Secret key", "Type this into your authenticator app (Google Authenticator, Authy, ...), or copy the link below into it.", &t.grouped(), false));
-            out.push(row("details", QR_KEY, "QR code", "Scan it with your authenticator app instead of typing the secret.", &t.uri, false));
-            out.push(row("details", TOTP_URI_KEY, "Setup link", "", &t.uri, false));
-            out.push(row("button", "server.sec.totp.copy", "", "", "Copy link", false));
-            out.push(row("password", "server.sec.totp.pw", "Current password", "", &st.totp_pw, false));
-            out.push(row("text", "server.sec.totp.code", "Verification code", "The 6-digit code your app shows now.", &st.totp_code, false));
-            out.push(row("button", "server.sec.totp.confirm", "", "", "Turn on", false));
-            out.push(row("button", "server.sec.totp.cancel", "", "", "Cancel", false));
-        } else if st.otp_enabled {
-            out.push(row("value", "", "Two-step sign-in is on", "Enter your password and a code to turn it off.", "Enabled", false));
-            out.push(row("password", "server.sec.totp.pw", "Current password", "", &st.totp_pw, false));
-            out.push(row("text", "server.sec.totp.code", "Verification code", "", &st.totp_code, false));
-            out.push(row("button", "server.sec.totp.disable", "", "", "Turn off", false));
-        } else {
-            out.push(row("value", "", "Two-step sign-in is off", "", "Disabled", false));
-            out.push(row("button", "server.sec.totp.start", "", "", "Set up two-step sign-in", false));
-        }
-    }
     out.extend(crate::mail_apps::rows(&st.mail_apps, &st.account, !st.mail_apps_read));
     credential_rows(&mut out, st, Kind::AppPassword);
     // Bulwark keeps these two behind "Show advanced settings"; mdmail has no advanced mode (every
@@ -620,6 +662,33 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
     if st.api_keys_available { credential_rows(&mut out, st, Kind::ApiKey); }
     if st.crypto_available { crypto_rows(&mut out, st); }
     Some(out)
+}
+
+fn password_rows(st: &State, out: &mut Vec<SettingRow>) {
+    out.push(row("section", "", "Change password", "Other apps and devices that use this password will need the new one.", "", false));
+    out.push(row("password", "server.sec.pw.cur", "Current password", "", &st.pw_cur, false));
+    out.push(row("password", "server.sec.pw.new", "New password", "At least 8 characters.", &st.pw_new, false));
+    out.push(row("password", "server.sec.pw.confirm", "Confirm new password", "", &st.pw_confirm, false));
+    if st.otp_enabled { out.push(row("text", "server.sec.pw.otp", "Verification code", "The code from your authenticator app.", &st.pw_otp, false)); }
+    out.push(row("button", "server.sec.pw.change", "", "", "Change password", false));
+    out.push(row("button", "server.sec.pw.cancel", "", "", "Cancel", false));
+}
+
+fn totp_rows(st: &State, out: &mut Vec<SettingRow>) {
+    let setup = st.totp.is_some();
+    out.push(row("section", "", "Two-step sign-in", if setup { "Scan the QR code or enter the secret key in your authenticator app." }
+        else { "Enter your password and a code to turn it off." }, "", false));
+    if let Some(t) = &st.totp {
+        out.push(row("details", TOTP_SECRET_KEY, "Secret key", "Enter this in your authenticator app.", &t.grouped(), false));
+        out.push(row("details", QR_KEY, "QR code", "Scan it with your authenticator app.", &t.uri, false));
+        out.push(row("details", TOTP_URI_KEY, "Setup link", "", &t.uri, false));
+        out.push(row("button", "server.sec.totp.copy", "", "", "Copy link", false));
+    }
+    out.push(row("password", "server.sec.totp.pw", "Current password", "", &st.totp_pw, false));
+    out.push(row("text", "server.sec.totp.code", "Verification code", "The 6-digit code your app shows now.", &st.totp_code, false));
+    out.push(if setup { row("button", "server.sec.totp.confirm", "", "", "Turn on", false) }
+        else { row("button", "server.sec.totp.disable", "", "", "Turn off", false) });
+    out.push(row("button", "server.sec.totp.cancel", "", "", "Cancel", false));
 }
 
 fn own_client_rows(st: &State, out: &mut Vec<SettingRow>) {
@@ -724,7 +793,7 @@ pub(crate) fn read_own_client_with(c: &Client, cache: &Shared, read: impl FnOnce
     let epoch = {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
         g.sec.attach(c, &owner);
-        if matches!(g.sec.own_client, OwnClientState::Reading | OwnClientState::Saving) { return None; }
+        if g.sec.own_client_dirty() || matches!(g.sec.own_client, OwnClientState::Reading | OwnClientState::Saving) { return None; }
         g.sec.own_client = OwnClientState::Reading;
         g.sec.client_status.clear();
         g.sec.epoch
@@ -737,6 +806,7 @@ pub(crate) fn read_own_client_with(c: &Client, cache: &Shared, read: impl FnOnce
             Ok(own) => {
                 g.sec.client_has_secret = own.as_ref().is_some_and(|c| c.secret.is_some());
                 g.sec.client_id = own.map_or_else(String::new, |c| c.id);
+                g.sec.saved_client_id = g.sec.client_id.clone();
                 OwnClientState::Ready
             }
             Err(error) => OwnClientState::ReadFailed(error),
@@ -772,11 +842,15 @@ pub fn save_own_client_job(st: &mut State) -> Option<Job> {
         match saved {
             Ok(has_secret) => {
                 g.sec.client_id = id;
+                g.sec.saved_client_id = g.sec.client_id.clone();
                 g.sec.client_has_secret = has_secret;
                 g.sec.client_remove_secret = false;
                 g.sec.client_status = "Sign-in client saved. Sign in again to use it.".into();
             }
-            Err(error) => g.sec.client_status = error,
+            Err(error) => {
+                g.sec.client_status.clone_from(&error);
+                return Err(error);
+            }
         }
         Ok(())
     }))
@@ -898,6 +972,40 @@ pub fn key_not_deleted(err: &str) -> String { format!("Encryption was turned off
 
 const ENCRYPT_WARNING: &str = "You will lose access to the contents of new encrypted mail without your private key. mdmail cannot decrypt message content. Keep your key to read that mail in a compatible app. Turning this off does not decrypt mail already stored. Press the button again to turn encryption on.";
 
+/// Buttons that only change which part of the page is open.
+pub fn disclosure(st: &mut State, action: &str) -> bool {
+    match action {
+        "pw.open" => st.password_form = true,
+        "pw.cancel" => {
+            st.password_form = false;
+            st.pw_cur.clear(); st.pw_new.clear(); st.pw_confirm.clear(); st.pw_otp.clear();
+        }
+        "totp.manage" => st.totp_manage = st.otp_enabled,
+        "revoke.keep" => {},
+        "app.new" | "app.more" | "app.cancel" | "key.new" | "key.more" | "key.cancel" => {
+            let (name, verb) = action.split_once('.').unwrap();
+            let (form, desc, expires, ips) = if name == "app" {
+                (&mut st.app_form, &mut st.app_desc, &mut st.app_expires, &mut st.app_ips)
+            } else {
+                (&mut st.key_form, &mut st.key_desc, &mut st.key_expires, &mut st.key_ips)
+            };
+            match verb {
+                "new" if st.shown.is_none() => form.open = true,
+                "more" => form.more = !form.more,
+                "cancel" if !st.busy => {
+                    *form = CredentialForm::default();
+                    desc.clear(); expires.clear(); ips.clear();
+                }
+                _ => return true,
+            }
+        }
+        _ => return false,
+    }
+    st.confirm.clear();
+    st.confirm_at = None;
+    true
+}
+
 /// A button on the page (`what` is the key after `server.sec.`). Validation problems are written to
 /// the page's status line right away; the job does the server work on a background thread.
 pub fn button(st: &mut State, what: &str) -> Option<Job> { button_at(st, what, std::time::Instant::now()) }
@@ -947,6 +1055,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 };
                 Ok(Box::new(move |s: &mut State| {
                     s.pw_cur.clear(); s.pw_new.clear(); s.pw_confirm.clear(); s.pw_otp.clear();
+                    s.password_form = false;
                     s.status = note;
                 }) as Update)
             })
@@ -958,7 +1067,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 Err(e) => refuse(st, &e),
             }
         }
-        "totp.cancel" => { st.totp = None; st.totp_pw.clear(); st.totp_code.clear(); noop() }
+        "totp.cancel" => { st.totp = None; st.totp_manage = false; st.totp_pw.clear(); st.totp_code.clear(); noop() }
         "totp.copy" => {
             let uri = st.totp.as_ref()?.uri.clone();
             Some(Box::new(move |_, k: &Shared| {
@@ -995,11 +1104,13 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 check_singleton_set(&r, "x:AccountPassword/set", "Failed to disable 2FA")?;
                 Ok(Box::new(|s: &mut State| {
                     s.totp_pw.clear(); s.totp_code.clear(); s.otp_enabled = false;
+                    s.totp_manage = false;
                     s.status = "Two-step sign-in is off.".into();
                 }) as Update)
             })
         }
         "app.create" | "key.create" => {
+            if st.shown.is_some() { return refuse(st, "Copy the new credential and choose Done first."); }
             let kind = if what == "app.create" { Kind::AppPassword } else { Kind::ApiKey };
             let (desc, exp, ips) = if kind == Kind::AppPassword { (&st.app_desc, &st.app_expires, &st.app_ips) } else { (&st.key_desc, &st.key_expires, &st.key_ips) };
             if desc.trim().is_empty() { return refuse(st, &format!("Give the {} a name.", kind.noun())); }
@@ -1011,8 +1122,13 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 let r = send(c, create_credential_calls(&c.account, kind, &input)).map_err(credential_creation_error)?;
                 let (_id, secret) = parse_created_credential(&r, kind)?;
                 Ok(Box::new(move |s: &mut State| {
-                    if kind == Kind::AppPassword { s.app_desc.clear(); s.app_expires.clear(); s.app_ips.clear(); }
-                    else { s.key_desc.clear(); s.key_expires.clear(); s.key_ips.clear(); }
+                    if kind == Kind::AppPassword {
+                        s.app_form = CredentialForm::default();
+                        s.app_desc.clear(); s.app_expires.clear(); s.app_ips.clear();
+                    } else {
+                        s.key_form = CredentialForm::default();
+                        s.key_desc.clear(); s.key_expires.clear(); s.key_ips.clear();
+                    }
                     s.shown = Some(Shown { label: input.description.clone(), secret, kind });
                     s.status = format!("The {} was created.", kind.noun());
                 }) as Update)
@@ -1303,7 +1419,7 @@ mod tests {
         let c = parse_credentials(&l);
         assert_eq!(c[0], Credential { id: "p1".into(), description: "Phone".into(), created_at: Some("2026-11-01T10:00:00Z".into()), expires_at: None, allowed_ips: vec!["10.0.0.5".into(), "192.168.1.0/24".into()] });
         assert_eq!(c[1].description, "");
-        assert_eq!(credential_desc(&c[0]), "created 2026-11-01 · only from 10.0.0.5, 192.168.1.0/24");
+        assert_eq!(credential_desc(&c[0]), "Created 2026-11-01 · never expires · only from 10.0.0.5, 192.168.1.0/24");
         let k = parse_public_keys(&json!([{"id": "k1", "description": "Mine", "key": "x", "emailAddresses": {"ann@example.test": true}}, {"id": "k2", "emailAddresses": ["bob@example.test"]}]));
         assert_eq!(k[0].emails, vec!["ann@example.test"]);
         assert_eq!(k[1].emails, vec!["bob@example.test"]);
@@ -1616,24 +1732,69 @@ mod tests {
     fn page_rows_follow_the_state() {
         let mut st = page();
         let r = rows(&st).unwrap();
+        assert!(r.iter().any(|x| x.key == "server.sec.pw.open"));
+        assert!(!r.iter().any(|x| x.key == "server.sec.pw.change"));
+        assert!(r.iter().any(|x| x.key == "server.sec.app.new"));
+        assert!(!r.iter().any(|x| x.key == "server.sec.app.create"));
+        disclosure(&mut st, "pw.open");
+        let r = rows(&st).unwrap();
         assert!(r.iter().any(|x| x.key == "server.sec.pw.change"));
         assert!(!r.iter().any(|x| x.key == "server.sec.pw.otp"), "no code field while two-step sign-in is off");
         assert!(r.iter().any(|x| x.key == "server.sec.totp.start"));
         st.otp_enabled = true;
+        disclosure(&mut st, "totp.manage");
         let r = rows(&st).unwrap();
         assert!(r.iter().any(|x| x.key == "server.sec.pw.otp") && r.iter().any(|x| x.key == "server.sec.totp.disable"));
         // an SSO session has no password and no second step
         st.password_session = false;
+        disclosure(&mut st, "app.new");
         let r = rows(&st).unwrap();
         assert!(!r.iter().any(|x| x.key.starts_with("server.sec.pw.") || x.key.starts_with("server.sec.totp.")));
         assert!(r.iter().any(|x| x.key == "server.sec.app.create"));
         // API keys and encryption at rest follow the server's answer
         st.api_keys_available = true; st.crypto_available = true;
+        disclosure(&mut st, "key.new");
         let r = rows(&st).unwrap();
         assert!(r.iter().any(|x| x.key == "server.sec.key.create") && r.iter().any(|x| x.key == "server.sec.pk.add"));
         st.api_keys_available = false; st.crypto_available = false;
         let r = rows(&st).unwrap();
         assert!(!r.iter().any(|x| x.key == "server.sec.key.create" || x.key == "server.sec.pk.add"));
+    }
+
+    #[test]
+    fn credential_options_keep_the_draft_until_cancel() {
+        let mut st = page();
+        assert!(disclosure(&mut st, "app.new"));
+        assert!(disclosure(&mut st, "app.more"));
+        edit(&mut st, "app.desc", &json!("Mail app"));
+        edit(&mut st, "app.expires", &json!("2027-02-01"));
+        assert!(rows(&st).unwrap().iter().any(|row| row.key == "server.sec.app.expires" && row.text == "2027-02-01"));
+        assert!(disclosure(&mut st, "app.more"));
+        assert!(!rows(&st).unwrap().iter().any(|row| row.key == "server.sec.app.expires"));
+        assert_eq!(st.app_expires, "2027-02-01");
+        assert!(disclosure(&mut st, "app.cancel"));
+        assert!(disclosure(&mut st, "app.new"));
+        assert!(st.app_desc.is_empty() && st.app_expires.is_empty() && !st.app_form.more);
+    }
+
+    #[test]
+    fn own_client_draft_survives_reload_and_is_reported_until_discarded() {
+        let mut client = Client::fake("http://127.0.0.1:1", "a", &[], |_| unreachable!());
+        client.bind_login(client.login_descriptor(&client.base, &client.username).new(), false);
+        let cache = Shared::default();
+        let read = read_own_client_with(&client, &cache, |_| Ok(Some(crate::oauth::OwnClient {
+            id: "stored".into(), secret: None,
+        }))).unwrap();
+        read(&client, &cache).unwrap();
+        crate::server_settings::edit("server.sec.client.id", &json!("half typed"), &cache);
+        assert!(read_own_client_with(&client, &cache, |_| panic!("must keep the draft")).is_none());
+        let r = rows(&cache.lock().unwrap().sec).unwrap();
+        assert_eq!(r.iter().find(|r| r.key == "server.sec.client.id").unwrap().text, "half typed");
+        assert_eq!(crate::server_settings::unsaved_forms(&cache)[0].save, "server.sec.client.save");
+        crate::server_settings::discard_unsaved(&cache);
+        assert!(!crate::server_settings::unsaved(&cache));
+        assert_eq!(cache.lock().unwrap().sec.client_id, "stored");
+        assert!(read_own_client_with(&client, &cache, |_| Ok(None)).is_some());
     }
 
     #[test]
@@ -1660,7 +1821,8 @@ mod tests {
         assert!(button(&mut st, key).is_some());
         assert_eq!(st.confirm, "server.sec.revoke.app:p1");
         let r = rows(&st).unwrap();
-        assert_eq!(r.iter().find(|x| x.key == "server.sec.revoke.app:p1").unwrap().text.as_str(), "Click again to delete");
+        assert_eq!(r.iter().find(|x| x.key == "server.sec.revoke.app:p1").unwrap().label, "Delete “Phone”?");
+        assert!(r.iter().any(|x| x.key == "server.sec.revoke.keep"));
         // another button cancels the pending delete
         button(&mut st, "secret.done");
         assert!(st.confirm.is_empty());

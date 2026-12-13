@@ -517,6 +517,9 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
 /// Appearance > Colour: the key of the accent choice, and its custom colour.
 pub const ACCENT_KEY: &str = "accent";
 pub const ACCENT_CUSTOM_KEY: &str = "accentCustom";
+
+/// Settings sidebar preference, stored on this device and included in manual backups.
+pub(crate) const SHOW_ADVANCED_KEY: &str = "settings.showAdvanced";
 /// The accent choices: the value saved and the label. The swatches are the mockups' (settings-appearance).
 pub const ACCENTS: [(&str, &str); 10] = [
     ("theme", "Default (brand)"), ("system", "System accent"), ("#0f6cbd", "Blue"), ("#0f7b5f", "Green"), ("#7a3fbf", "Purple"),
@@ -2044,6 +2047,20 @@ mod tests {
         assert_eq!(settings.prefs["allMailFolderIds"], json!({"login-a":["new"],"login-b":["keep"],"login-c":["added"]}));
         assert_eq!(settings.prefs["hiddenSharedMailAccounts"], json!({"login-b":["shared"]}));
         assert_eq!(settings.prefs["preferredIdentityIds"], json!({"a@host":"changed","b@host":"second"}));
+    }
+
+    #[test]
+    fn advanced_settings_preference_is_backed_up_but_stays_off_both_sync_engines() {
+        assert!(removed_key("showAdvancedSettings"));
+        assert!(device_preference(SHOW_ADVANCED_KEY));
+        assert!(!crate::settings_sync::is_synced(SHOW_ADVANCED_KEY));
+        assert!(crate::device_sync::preference_section(SHOW_ADVANCED_KEY).is_none());
+
+        let s = Settings::with_prefs(Map::from_iter([(SHOW_ADVANCED_KEY.into(), json!(false))]));
+        let export = s.export();
+        let (restored, omitted) = s.checked(export["settings"].as_object().unwrap().clone());
+        assert_eq!(omitted, 0);
+        assert_eq!(restored[SHOW_ADVANCED_KEY], false);
     }
 
     #[test]

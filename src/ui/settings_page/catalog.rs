@@ -33,15 +33,17 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("My other addresses", "personal addresses new address remove address"),
         ],
         settings::page::SECURITY => &[
+            ("Sign-in", "how you sign in sign in again single sign-on browser login sign-in method"),
+            ("Your own sign-in client", "client id client secret clear the saved secret save sign-in client oauth redirect address full access"),
             ("Change password", "current password new password confirm new password verification code change password"),
             ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key QR code scan setup link copy link two-step MFA OTP one-time code"),
             ("Use your mail in other apps", "mail apps IMAP SMTP CalDAV CardDAV WebDAV server host hostname port user name username incoming outgoing Thunderbird Apple Mail Outlook phone mail app setup copy"),
-            ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
-            ("API keys", "key name expires allowed IPs create API key revoke"),
+            ("App passwords", "application passwords new app password app name expires allowed IPs allowed IP addresses create app password revoke"),
+            ("API keys", "new api key key name expires allowed IPs allowed IP addresses create API key revoke"),
             ("Encryption at rest", "encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
             ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption smime OpenPGP certificate"),
             // Refresh shows under the list when it can't load; with the list, its row matches by its own text
-            ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again refresh"),
+            ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed refresh"),
             ("Create masked address", "new masked address website (optional) domain description (optional)"),
         ],
         settings::page::VACATION => &[
@@ -177,6 +179,11 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "calendarDayEndHour" => &["Visible hours"],
         "defaultEventLength" => &["Event duration", "Meeting length"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
+        "server.sec.pw.open" => &["change password current password new password confirm new password verification code"],
+        "server.sec.totp.start" | "server.sec.totp.manage" => &["two-factor 2FA TOTP authenticator verification code secret key QR code scan setup link copy link two-step MFA OTP one-time code"],
+        "server.sec.app.new" => &["app name expires allowed IPs allowed IP addresses create app password revoke"],
+        "server.sec.key.new" => &["key name expires allowed IPs allowed IP addresses create API key revoke"],
+        "server.masked.new" => &["create masked address website domain description"],
         "backup.mail.eml" | "backup.mail.mbox" => &["Mail files", "Export all mail", "Download all mail", "Mail backup", "mbox eml export mail"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
         "fontSize" => &["Text & layout", "Font size", "Fonts", BW_TEXT_SIZE],
