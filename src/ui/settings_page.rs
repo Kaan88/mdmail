@@ -56,6 +56,8 @@ const SCROLLBAR_LANE: f32 = 14.0;
 /// A blank, non-focusable group gives inline forms a scrollable tail.
 const FORM_TAIL: &str = "";
 const AI_MEMORY_NOTE: &str = "ai.memory.about";
+// The toolkit's dropdown text leaves room for the left inset and chevron.
+const DROPDOWN_CHROME: f32 = 36.0;
 
 fn scale_rect(r: Rect, factor: f32) -> Rect {
     Rect::new(r.x * factor, r.y * factor, r.w * factor, r.h * factor)
@@ -68,6 +70,7 @@ struct WrappedSetting {
     help_rows: usize,
     dropdown: bool,
     above_control: bool,
+    wrap_choice: bool,
 }
 
 fn quantity_setting(key: &str) -> bool {
@@ -75,6 +78,10 @@ fn quantity_setting(key: &str) -> bool {
         "timeFormat" | "fontSize" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
         | "mvUnreadSectionSize" | "emailsPerPage" | "markAsReadDelay" | "sendDelaySeconds"
         | "defaultEventLength" | "calendarDayStartHour" | "calendarDayEndHour" | "calendarHoverPreview")
+}
+
+fn choice_index(row: &SettingRow) -> usize {
+    (row.index.max(0) as usize).min(row.options.len().saturating_sub(1))
 }
 
 /// The inline form's style, as the settings mockups draw it (kit `.set-row`, `.seg.neutral`,
@@ -438,7 +445,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "model" => Row::toggle(id, r.label.clone(), r.on),
         "select" if !r.options.is_empty() => {
             let opts: Vec<&str> = r.options.iter().map(|o| o.as_str()).collect();
-            Row::choice(id, r.label.clone(), &opts, (r.index.max(0) as usize).min(opts.len() - 1)).help(r.desc.clone())
+            Row::choice(id, r.label.clone(), &opts, choice_index(r)).help(r.desc.clone())
         }
         "text" | "password" => {
             let field = ai::conn_field(&r.key).map(|(_, field)| field);
@@ -1428,7 +1435,8 @@ impl Page {
                         rows.splice(i+1..i+1, block("wrapped-help", layout.help_rows, &help, ""));
                     }
                     if layout.label_rows > 0 {
-                        rows.splice(i..i, block("wrapped-label", layout.label_rows, &rows[i].label, ""));
+                        let choice = if layout.wrap_choice { rows[i].options.get(choice_index(&rows[i])).map_or("", String::as_str) } else { "" };
+                        rows.splice(i..i, block("wrapped-label", layout.label_rows, &rows[i].label, choice));
                     }
                 }
             }
@@ -1484,6 +1492,11 @@ impl Page {
             .filter_map(|(i, r)| {
                 let id = self.editor_ids.get(&r.key).copied().unwrap_or(i as u32);
                 if let Some(layout) = self.wrapped_for(&r.key) {
+                    if layout.wrap_choice {
+                        if let Some(Row::Choice { id, .. }) = form_row(id, r) {
+                            return Some(Row::action(id, "", ""));
+                        }
+                    }
                     let mut render = r.clone();
                     if layout.label_rows > 0 { render.label.clear(); }
                     if layout.help_rows > 0 || layout.above_control {
@@ -1792,6 +1805,13 @@ impl Page {
             let row = &self.rows[r];
             let control_id = self.control_id(r);
             let control = form_row(control_id, row);
+            let wrap_choice = self.wrapped_for(&row.key).is_some_and(|layout| layout.wrap_choice);
+            if wrap_choice {
+                if let Some(id) = control.as_ref().and_then(Row::id) {
+                    self.form.show_with_controls(id, RowControls::new().dropdown_label("Change").more_reported());
+                    self.form.describe_action(id, "");
+                }
+            }
             let wrapped_help = self.wrapped_for(&row.key).is_some_and(|layout| layout.help_rows > 0 || layout.above_control);
             if let Some(id) = control.as_ref().and_then(Row::id) {
                 if catalog::dependency(&row.key).is_some() {
@@ -1893,7 +1913,7 @@ impl Page {
         for layout in self.wrapped.iter().filter(|layout| layout.above_control && layout.dropdown) {
             if let Some(i) = self.row_by_key(settings::page::AI, &layout.key) { self.form.show_as_dropdown(self.control_id(i)); }
         }
-        for layout in self.wrapped.iter().filter(|layout| quantity_setting(&layout.key)) {
+        for layout in self.wrapped.iter().filter(|layout| quantity_setting(&layout.key) && !layout.wrap_choice) {
             let id = self.row_by_key(self.tab_id(), &layout.key).filter(|&i| self.rows[i].kind == "select")
                 .and_then(|i| form_row(self.control_id(i), &self.rows[i])).and_then(|row| row.id());
             if let Some(id) = id {
@@ -2328,6 +2348,18 @@ impl Page {
                     if let Some(act) = self.vacation_action(&key, press) { return act; }
                 }
                 let Some(r) = self.row_by_key(&tab, &key).and_then(|i| self.rows.get(i)) else { return Act::None };
+                if let Some(press) = press.filter(|press| press.slot == Slot::More)
+                    .filter(|_| self.wrapped_for(&key).is_some_and(|layout| layout.wrap_choice)) {
+                    let selected = choice_index(r);
+                    if let Some(option) = press.item {
+                        return if option != selected { self.apply(id, FormValue::Choice(option)) } else { Act::Redraw };
+                    }
+                    // The selected value is already visible above the trigger. Let the menu
+                    // use the check-mark column for the option text in this compact layout.
+                    let items = r.options.iter().enumerate().map(|(i, label)| Item::new(i, label)).collect();
+                    self.form.open_reported_menu(id, items, Some(selected));
+                    return Act::Redraw;
+                }
                 if let Some(test) = ai::key_test(&r.key) {
                     return if matches!(press, Some(ControlPress { slot: Slot::Button, .. })) {
                         Act::Button(test)
@@ -2683,7 +2715,7 @@ impl Page {
         let mods = if *key == KeyName::Down && mods.ctrl && !mods.alt && !mods.shift && self.form.focus_id() == Some(AI_MODEL) {
             Mods { ctrl: false, ..mods }
         } else { mods };
-        let mut o = self.form.key_with_repeat(key, mods, typed, repeat);
+        let mut o = self.wrapped_choice_key(key, mods).unwrap_or_else(|| self.form.key_with_repeat(key, mods, typed, repeat));
         if self.ai_split_tab_boundary(&o, key, mods) { o = Outcome::Redraw; }
         // the form's Close button is not shown: Tab goes past it
         if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != settings::page::AI {
@@ -2699,6 +2731,23 @@ impl Page {
         let a = self.outcome(o);
         if enter { let f = self.flush(); if f != Act::None { return f; } }
         match self.after_focus() { Act::None => a, b => b }
+    }
+
+    fn wrapped_choice_key(&self, key: &KeyName, mods: Mods) -> Option<Outcome> {
+        if self.dropdown_open() || mods.ctrl || mods.alt || mods.control { return None; }
+        let id = self.form.focus_id()?;
+        let row = &self.rows[self.form_row_index(id)?];
+        if !self.wrapped_for(&row.key).is_some_and(|layout| layout.wrap_choice) { return None; }
+        let selected = choice_index(row);
+        let last = row.options.len().saturating_sub(1);
+        let choice = match key {
+            KeyName::Left => selected.saturating_sub(1),
+            KeyName::Right => (selected + 1).min(last),
+            KeyName::Home => 0,
+            KeyName::End => last,
+            _ => return None,
+        };
+        Some(if choice == selected { Outcome::None } else { Outcome::Changed { id, value: FormValue::Choice(choice) } })
     }
 
     pub fn press(&mut self, x: f32, y: f32, mods: Mods, clicks: u8) -> Act { self.press_with(x, y, mods, clicks, None) }
@@ -3614,9 +3663,9 @@ impl Page {
 
     fn quantity_dropdown_width(&self, p: &mut Painter, width: f32) -> Option<f32> {
         let widest = self.rows.iter().filter(|r| r.kind == "select" && quantity_setting(&r.key))
-            .flat_map(|r| &r.options).map(|s| p.measure(Face::Ui, 13.0, s) + 36.0).reduce(f32::max)?;
+            .flat_map(|r| &r.options).map(|s| p.measure(Face::Ui, 13.0, s).ceil() + DROPDOWN_CHROME).reduce(f32::max)?;
         let standard = if self.tab_id() == settings::page::CALENDAR { (width - 85.0).clamp(40.0, 200.0) } else { 200.0 };
-        Some(standard.max(widest).min((width - 22.0).max(40.0)))
+        Some(standard.max(widest).min((width - 22.0).floor().max(40.0)))
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -3634,17 +3683,24 @@ impl Page {
                     else if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
                 let side = (width - control - 40.0).max(0.0);
                 let label_fits = p.measure(Face::Ui, 13.5, &row.label) <= side;
-                if label_fits && (!filter_size || p.measure(Face::Ui, 11.5, &row.desc) <= side) {
-                    return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, dropdown, above_control: false });
+                let wrap_choice = dropdown && row.options.iter()
+                    .any(|option| p.measure(Face::Ui, 13.0, option) > control - DROPDOWN_CHROME);
+                if !wrap_choice && label_fits && (!filter_size || p.measure(Face::Ui, 11.5, &row.desc) <= side) {
+                    return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, dropdown, above_control: false, wrap_choice });
                 }
                 let help = self.wrapped_help(row);
                 let headers = |h: f32| ((h + 4.0) / 38.0).ceil() as usize;
+                // Reserve room for the longest wrapped value, so changing the choice doesn't move the control.
+                let value_height = if wrap_choice {
+                    3.0 + row.options.iter().map(|option| height(p, option, 13.0)).fold(0.0, f32::max)
+                } else { 0.0 };
                 return Some(WrappedSetting {
                     key: row.key.clone(),
-                    label_rows: headers(height(p, &row.label, 13.0)),
+                    label_rows: headers(height(p, &row.label, 13.0) + value_height),
                     help_rows: if help.is_empty() { 0 } else { headers(height(p, &help, 12.0)) },
                     dropdown,
                     above_control: false,
+                    wrap_choice,
                 });
             }
             let above_control = match self.tab_id() {
@@ -3659,6 +3715,7 @@ impl Page {
                         help_rows: ((p.paragraph_height(Face::Ui, 12.0, available, &row.desc) + 4.0) / 38.0).ceil() as usize,
                         dropdown: false,
                         above_control: false,
+                        wrap_choice: false,
                     });
                 }
                 settings::page::AI if width < 480.0 && !key.is_empty() && key != ai::TAB
@@ -3694,6 +3751,7 @@ impl Page {
                     help_rows: 0,
                     dropdown,
                     above_control,
+                    wrap_choice: false,
                 });
             }
             (stack_label || wrap_help).then(|| WrappedSetting {
@@ -3702,6 +3760,7 @@ impl Page {
                 help_rows: if wrap_help { blocks(height(p, &help, 12.0)) } else { 0 },
                 dropdown: choices + 32.0 > width,
                 above_control,
+                wrap_choice: false,
             })
         }).collect();
         if self.wrapped != layout {
@@ -3742,9 +3801,10 @@ impl Page {
             let wrap = mdshared_ui::gfx::Wrap::Anywhere;
             let (x, y, width) = (rect.x + 10.0, rect.y + 3.0, (rect.w - 20.0).max(1.0));
             p.paragraph_wrapped(Face::Ui, size, x, y, width, &row.label, ink, wrap);
-            if matches!(row.kind.as_str(), "wrapped-memory" | "wrapped-above") && !row.desc.is_empty() {
+            if !row.desc.is_empty() {
                 let height = p.paragraph_height_wrapped(Face::Ui, size, width, &row.label, wrap);
-                p.paragraph_wrapped(Face::Ui, 12.0, x, y + height + 3.0, width, &row.desc, pal.muted, wrap);
+                let (size, ink) = if row.kind == "wrapped-label" { (13.0, pal.text) } else { (12.0, pal.muted) };
+                p.paragraph_wrapped(Face::Ui, size, x, y + height + 3.0, width, &row.desc, ink, wrap);
             }
         }
         p.restore(clip);
@@ -5676,6 +5736,7 @@ mod tests {
                 for w in [520., 820.] {
                     page.single = w == 520.;
                     page.draw(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(104., 40., w - 104., 570.), &metrics, false, &mut Animator::new());
+                    p.scale = metrics.text_scale;
                     for key in keys {
                         let row = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
                         let i = page.form_index(row).unwrap();
@@ -5683,23 +5744,92 @@ mod tests {
                         let column = page.form.column_rect();
                         let label = &page.rows[row].label;
                         let side = control.x - column.x - 26.0;
-                        let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == *label)
-                            .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
+                        let header = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == *label)
+                            .filter(|&i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
+                        let stacked = header.is_some();
                         if (!stacked && p.measure(Face::Ui, 13.5, label) > side) || control.x < column.x || control.right() > column.right() {
                             failures.push(format!("{key} at {w}px / {size}: clipped label or control ({control:?})"));
                         }
                         if !page.form.is_segmented(i) {
-                            for option in page.rows[row].options.iter().filter(|s| s.bytes().any(|b| b.is_ascii_digit())) {
-                                if p.measure(Face::Ui, 13.0, option) > control.w - 36.0 {
-                                    failures.push(format!("{key} at {w}px / {size}: {option:?} clips at {} px", control.w));
+                            if let Some(header) = header.filter(|&j| !page.rows[j].desc.is_empty()) {
+                                let setting = &page.rows[row];
+                                assert_eq!(page.rows[header].desc, setting.options[choice_index(setting)]);
+                                let caption = page.row_rect_of(header).unwrap();
+                                let width = caption.w - 20.0;
+                                let height = |p: &mut Painter, text: &str| p.paragraph_height_wrapped(Face::Ui, 13.0, width, text, mdshared_ui::gfx::Wrap::Anywhere);
+                                let value_top = caption.y + height(&mut p, label) + 6.0;
+                                let value_bottom = page.row_rect_of(row - 1).unwrap().bottom();
+                                for option in &setting.options {
+                                    if value_top + height(&mut p, option) > value_bottom {
+                                        failures.push(format!("{key} at {w}px / {size}: wrapped {option:?} exceeds its reserved rows"));
+                                    }
+                                }
+                            } else {
+                                for option in &page.rows[row].options {
+                                    if p.measure(Face::Ui, 13.0, option) > control.w - DROPDOWN_CHROME {
+                                        failures.push(format!("{key} at {w}px / {size}: {option:?} clips at {} px", control.w));
+                                    }
                                 }
                             }
                         }
                     }
+                    p.scale = 1.0;
                 }
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn r7_1_quantity_dropdown_wraps_a_value_wider_than_the_field() {
+        let _scope = settings::CacheScope::new();
+        let tab = settings::page::ACCESSIBILITY;
+        let key = "readingWidth";
+        let option = "About 80 characters per line in the message pane";
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id(tab));
+        let mut rows = page.rows.clone();
+        let row = rows.iter_mut().find(|r| r.key == key).unwrap();
+        let selected = choice_index(row);
+        let next = (selected + 1) % row.options.len();
+        row.options[selected] = option.into();
+        let label = row.label.clone();
+        page.set_form_rows(rows);
+        page.single = true;
+
+        let mut bitmap = mdshared_text::Bitmap::new(520, 620);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let mut metrics = Metrics::DEFAULT;
+        metrics.apply_readability(&Settings::with_prefs(json!({"fontSize":"huge"}).as_object().unwrap().clone()));
+        page.draw(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(104., 40., 416., 570.), &metrics, false, &mut Animator::new());
+
+        let row = page.row_by_key(tab, key).unwrap();
+        let i = page.form_index(row).unwrap();
+        let control = page.form.control_rect(i);
+        p.scale = metrics.text_scale;
+        assert!(p.measure(Face::Ui, 13.0, option) > control.w - DROPDOWN_CHROME, "exercise the overflow path");
+        let header = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == label).unwrap();
+        assert_eq!(page.rows[header].desc, option, "show the full selected option beside its setting label");
+        let caption = page.row_rect_of(header).unwrap();
+        let width = caption.w - 20.0;
+        let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+        let value_height = p.paragraph_height_wrapped(Face::Ui, 13.0, width, option, wrap);
+        assert!(value_height > p.paragraph_height_wrapped(Face::Ui, 13.0, f32::INFINITY, option, wrap));
+        let label_height = p.paragraph_height_wrapped(Face::Ui, 13.0, width, &label, wrap);
+        assert!(caption.y + label_height + 6.0 + value_height <= page.row_rect_of(row - 1).unwrap().bottom());
+
+        let id = page.control_id(row);
+        assert!(page.form.focus_row(id));
+        let mods = Mods::default();
+        assert_eq!(page.key(&KeyName::Enter, mods, None), Act::Redraw);
+        assert!(page.dropdown_open());
+        assert_eq!(page.key(&KeyName::Enter, mods, None), Act::Redraw, "the menu opens on the current choice");
+        assert!(!page.dropdown_open());
+        assert_eq!(page.key(&KeyName::Enter, mods, None), Act::Redraw);
+        assert_eq!(page.key(&KeyName::Down, mods, None), Act::Redraw);
+        assert_eq!(page.key(&KeyName::Enter, mods, None), Act::Applied(key.into()));
+        assert_eq!(choice_index(&page.rows[page.row_by_key(tab, key).unwrap()]), next);
     }
 
     #[test]
