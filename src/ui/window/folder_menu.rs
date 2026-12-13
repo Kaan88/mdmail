@@ -149,6 +149,17 @@ impl Ask {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AskHit { Yes, No, SaveEditor(crate::ui::confirm::SaveChoice) }
 
+#[test]
+fn bulk_dialog_keeps_full_scope_and_filters_in_wrapped_body() {
+    let shell = Shell::new(true);
+    let query = crate::gsearch::parse("account:robin@example.com is:untagged");
+    let scope = crate::mail_scope::read_scope_text("All inboxes · robin@example.com", &query);
+    let a = Ask::MarkRead { scope, count: 17 };
+    let (title, body, _) = shell.ask_words(&a);
+    assert_eq!(title, "Mark 17 messages as read?");
+    assert!(body.contains("All inboxes") && body.contains("robin@example.com") && body.contains("No tags"));
+}
+
 /// What a rename field names.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Naming { Folder(String), NewFolder, Tag(String) }
@@ -157,7 +168,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
-    pub(super) pending_read: Option<(u64, super::list_head::PendingRead)>,
+    pub(super) pending_read: Option<(u64, String, super::list_head::PendingRead)>,
     pub(super) claude_reply: Option<std::sync::mpsc::Sender<bool>>,
     ask_login: String,
     empty_request: u64,
@@ -664,31 +675,9 @@ impl Shell {
         });
     }
 
-    /// Mark all as read: the list's rows at once when it shows that folder, the count, then the server.
+    /// The folder and subtree menu share the list command's confirmed-ID writer.
     fn folder_mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, tree: bool) {
-        if let Some((_, account, folder)) = crate::shared_mail::folder_ref(id) {
-            if crate::shared_mail::folder(id).is_none() { return; }
-            return self.mark_query_read(cx, Some(account), json!({"inMailbox": folder}));
-        }
-        let name = self.tree.label(&Key::Folder(id.to_string()));
-        let folders = if tree { crate::folders::subtree(&mail::mailboxes(), id) } else { vec![id.to_string()] };
-        if self.demo {
-            let ids: Vec<_> = mail::list_ids().into_iter().filter(|id| mail::email(id)
-                .is_some_and(|m| folders.iter().any(|f| m["mailboxIds"][f] == true))).collect();
-            mail::patch_local(&ids, |m| m["keywords"]["$seen"] = json!(true));
-            self.mlist.rebuild(mail::list_rows());
-            mail::patch_mailboxes(|boxes| for m in boxes {
-                if m["id"].as_str().is_some_and(|id| folders.iter().any(|f| f == id)) { m["unreadEmails"] = json!(0); }
-            });
-            self.folders_changed(cx);
-        }
-        let id = id.to_string();
-        let done = if tree { format!("{name} and its subfolders marked as read") } else { format!("{name} marked as read") };
-        self.folder_write(move |c| {
-            let folders = if tree { crate::folders::subtree(&c.mailboxes()?, &id) } else { folders };
-            let (_, bad) = c.mark_folders_read(&folders)?;
-            if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
-        }, done);
+        self.mark_sidebar_read(cx, id, tree);
     }
 
     // ---------------- Move to ----------------
@@ -947,9 +936,9 @@ impl Shell {
     pub(super) fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
         let folder = |id: &str| self.tree.label(&Key::Folder(id.to_string()));
         match a {
-            Ask::MarkRead { scope, count } => (format!("Mark {} {noun} in {scope} as read?", count,
+            Ask::MarkRead { scope, count } => (format!("Mark {} {noun} as read?", count,
                 noun = if *count == 1 { "message" } else { "messages" }),
-                "This includes messages beyond the loaded rows.".into(), "Mark as read"),
+                scope.clone(), "Mark as read"),
             Ask::Empty { folder: id, ids } => {
                 let n = ids.len();
                 let noun = if n == 1 { "message" } else { "messages" };

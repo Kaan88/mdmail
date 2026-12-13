@@ -259,12 +259,22 @@ impl Controls {
     /// The controls for the search text `raw`.
     fn of(raw: &str) -> Controls {
         let mut c = Controls::default();
+        let parsed = gsearch::parse(raw);
         let mut words: Vec<String> = Vec::new();
         for t in gsearch::tokenize(raw) {
             match classify(&t) {
                 Kind::Words => words.push(t.original.clone()),
-                Kind::Op(i) if c.ops[i as usize].is_empty() => c.ops[i as usize] = t.value.trim().to_string(),
-                Kind::After if c.after.is_none() => c.after = Some(t.value.trim().to_string()),
+                Kind::Op(i) if c.ops[i as usize].is_empty() => {
+                    let value = t.value.trim();
+                    let effective = match FIELD_OPS[i as usize] {
+                        "before" => parsed.mail.before.as_deref() == Some(value),
+                        "larger" => gsearch::size_bytes(value) == parsed.mail.min_size,
+                        "smaller" => gsearch::size_bytes(value) == parsed.mail.max_size,
+                        _ => true,
+                    };
+                    if effective { c.ops[i as usize] = value.to_owned(); }
+                }
+                Kind::After => c.after = parsed.mail.after.clone(),
                 Kind::Read if c.read == 0 => c.read = if t.value.trim().eq_ignore_ascii_case("unread") { 1 } else { 2 },
                 Kind::Star => c.starred = true,
                 Kind::Attach => c.attach = true,

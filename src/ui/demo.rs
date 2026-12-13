@@ -636,8 +636,8 @@ fn search_terms(account: usize, login: &str, p: &crate::gsearch::Parsed, now: i6
         let f = &m["from"][0];
         let day = m["receivedAt"].as_str().unwrap_or("").get(..10).unwrap_or("").to_string();
         let ok = p.terms.iter().all(|t| [&m["subject"], &m["preview"], &f["name"], &f["email"]].iter().any(|v| has(v, t)))
-            && p.mail.from.as_ref().is_none_or(|s| has(&f["name"], s) || has(&f["email"], s))
-            && p.mail.subject.as_ref().is_none_or(|s| has(&m["subject"], s))
+            && p.field_values("from").all(|s| has(&f["name"], s) || has(&f["email"], s))
+            && p.field_values("subject").all(|s| has(&m["subject"], s))
             && p.mail.has_attachment.is_none_or(|a| (m["hasAttachment"] == true) == a)
             && p.mail.unread.is_none_or(|u| (m["keywords"]["$seen"] != true) == u)
             && p.mail.starred.is_none_or(|s| (m["keywords"]["$flagged"] == true) == s)

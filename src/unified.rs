@@ -549,9 +549,16 @@ pub fn resolved_sources(mut scope: ResolvedScope, sources: Vec<Source>, view: Vi
             UNREAD.lock().unwrap().get_or_insert_with(HashMap::new).insert(src.key(), unread);
         }
         match source_filter(&src, &boxes, &scope.request, view) {
-            Ok(Some(filter)) => scope.sources.push(crate::mail_scope::Source {
-                route: src, boxes, filter, no_tags: scope.request.query.mail.untagged, routed_ids: true,
-            }),
+            Ok(Some(filter)) => {
+                let explicit = scope.request.query.mailbox_role;
+                let binding = explicit.or(matches!(view, View::Inboxes).then_some("inbox"))
+                    .zip(crate::thread_rows::filter_mailbox(&filter)).map_or_else(|| crate::mail_scope::Binding::special_roles(&boxes), |(role, id)| {
+                        crate::mail_scope::Binding::Role { role, id: id.to_owned(), inbox_fallback: explicit.is_none() }
+                    });
+                scope.sources.push(crate::mail_scope::Source {
+                    route: src, boxes, filter, no_tags: scope.request.query.mail.untagged, routed_ids: true, binding,
+                });
+            }
             Ok(None) => {}
             Err(reason) => {
                 scope.request.reason = Some(reason);
@@ -580,7 +587,7 @@ pub fn page_resolved(mut scope: ResolvedScope, pos: &HashMap<String, usize>, lim
         let job = std::thread::spawn(move || {
             let route = &src.route;
             let page = if src.no_tags {
-                let (mut emails, total, threads) = src.filtered_page(if collapse { 0 } else { p }, if collapse { p + l } else { l }, collapse)?;
+                let ((mut emails, total, threads), _) = src.filtered_page(if collapse { 0 } else { p }, if collapse { p + l } else { l }, collapse, None)?;
                 decorate_source_rows(&mut emails, &route.client, &route.user, None, &src.boxes, &src.filter, collapse);
                 remember_boxes(&route.key(), src.boxes.clone());
                 let threads = threads.into_iter().map(|(id, n)| (row_id(&route.user, None, &id), n)).collect();
@@ -637,10 +644,9 @@ fn source_list(c: &Client, login: &str, shared: Option<&str>, boxes: Vec<Value>,
         let incomplete = "The server did not return the complete mailbox page.";
         if r.len() != 3 { return Err(incomplete.into()); }
         let total = r[0][1]["total"].as_u64().ok_or(incomplete)? as usize;
-        let ids = r[0][1]["ids"].as_array().ok_or(incomplete)?;
+        let ids = crate::jmap::list_query_ids(&r[0][1], Some(position), limit)?;
         let emails = r[1][1]["list"].as_array().ok_or(incomplete)?;
-        if ids.len() != emails.len() || (ids.is_empty() && total > position)
-            || !emails.iter().all(|mail| ids.contains(&mail["id"])) { return Err(incomplete.into()); }
+        crate::jmap::validate_email_ids(ids, emails)?;
         (emails.clone(), total, r[2][1]["list"].as_array().cloned().unwrap_or_default())
     };
     let threads = threads.iter().filter_map(|t| {
@@ -680,6 +686,7 @@ fn source_conversations(c: &Client, account: &str, filter: &Value, limit: usize)
     let mut rows = vec![];
     let mut seen = HashSet::new();
     let mut pos = 0;
+    let mut queried = HashSet::new();
     while rows.len() < total.min(limit) {
         let r = c.call(json!([
             ["Email/query", {"accountId": account, "filter": filter, "sort": [{"property": "receivedAt", "isAscending": false}],
@@ -687,10 +694,14 @@ fn source_conversations(c: &Client, account: &str, filter: &Value, limit: usize)
             ["Email/get", {"accountId": account, "#ids": {"resultOf": "0", "name": "Email/query", "path": "/ids"},
                 "properties": crate::jmap::email_list_properties()}, "1"]
         ]))?;
-        let ids = r[0][1]["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
-        if ids.is_empty() { break; }
+        if r.len() != 2 { return Err("The server returned an incomplete conversation page.".into()); }
+        let ids = r[0][1]["ids"].as_array().ok_or("The server returned no conversation message IDs.")?;
+        if ids.is_empty() || ids.iter().any(|id| !queried.insert(id.clone())) {
+            return Err("The server returned an incomplete conversation page.".into());
+        }
         pos += ids.len();
-        let mut page = r[1][1]["list"].as_array().cloned().unwrap_or_default();
+        let mut page = r[1][1]["list"].as_array().cloned().ok_or("The server returned an incomplete conversation page.")?;
+        crate::jmap::validate_email_ids(ids, &page)?;
         // Group in the query's chronological order so an older pinned reply
         // cannot take the lead.
         let order: HashMap<_, _> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
@@ -795,12 +806,18 @@ pub(crate) mod scope_tests {
     use super::*;
 
     type Writes = Arc<Mutex<Vec<(String, String)>>>;
+    #[derive(Default)]
+    struct Changes { broken_get: u8, role_moved: bool, already_read: Option<String> }
 
     pub(crate) fn fixture(account: &str, login: &str, boxes: Vec<Value>, messages: Vec<Value>) -> (Source, Writes) {
         fixture_with_failure(account, login, boxes, messages, Arc::default())
     }
 
     fn fixture_with_failure(account: &str, login: &str, boxes: Vec<Value>, messages: Vec<Value>, offline: Arc<std::sync::atomic::AtomicBool>) -> (Source, Writes) {
+        controlled(account, login, boxes, messages, offline, Arc::default())
+    }
+
+    fn controlled(account: &str, login: &str, boxes: Vec<Value>, messages: Vec<Value>, offline: Arc<std::sync::atomic::AtomicBool>, change: Arc<Mutex<Changes>>) -> (Source, Writes) {
         let account = account.to_owned();
         let writes: Writes = Arc::default();
         let recorded = writes.clone();
@@ -808,25 +825,31 @@ pub(crate) mod scope_tests {
         let messages = Mutex::new(messages);
         let c = Client::fake("https://scope.example.test", &account, &[], move |request| {
             let mut messages = messages.lock().unwrap();
+            let change = change.lock().unwrap();
+            if let Some(m) = messages.iter_mut().find(|m| m["id"].as_str() == change.already_read.as_deref()) {
+                m["keywords"]["$seen"] = json!(true);
+            }
             let mut found = Vec::new();
             let mut replies = Vec::new();
             for call in request.as_array().unwrap() {
                 let args = &call[1];
                 assert_eq!(args["accountId"], expected);
                 let response = match call[0].as_str().unwrap() {
+                    "Mailbox/get" if change.role_moved => json!({"list": [{"id":"new-spam","role":"junk"},{"id":"inbox","role":"inbox"}]}),
                     "Mailbox/get" => json!({"list": boxes}),
                     "Email/query" => {
                         if offline.load(std::sync::atomic::Ordering::Relaxed) { return Err("Fixture list temporarily unavailable.".into()); }
-                        let hits: Vec<_> = messages.iter().filter(|m| crate::thread_rows::matches(&args["filter"], m)
-                            .expect("fixture filters must be structurally evaluable")).cloned().collect();
+                        let hits: Vec<_> = messages.iter().filter(|m| fixture_match(&args["filter"], m)).cloned().collect();
                         let total = hits.len();
                         found = hits.into_iter().skip(args["position"].as_u64().unwrap_or(0) as usize)
                             .take(args["limit"].as_u64().unwrap_or(5000) as usize).collect();
                         json!({"ids": found.iter().map(|m| &m["id"]).collect::<Vec<_>>(), "total": total})
                     }
-                    "Email/get" => json!({"state": "fixture-state", "list": args["ids"].as_array().map_or_else(|| found.clone(), |ids| {
+                    "Email/get" => { let mut rows: Vec<Value> = args["ids"].as_array().map_or_else(|| found.clone(), |ids| {
                         ids.iter().filter_map(|id| messages.iter().find(|m| &m["id"] == id).cloned()).collect()
-                    })}),
+                    }); if change.broken_get == 1 { rows.clear(); }
+                        if change.broken_get == 2 && rows.len() > 1 { rows[1] = rows[0].clone(); }
+                        json!({"state": "fixture-state", "list": rows}) },
                     "Thread/get" => json!({"list": []}),
                     "Email/set" => {
                         if let Some(state) = args["ifInState"].as_str() { assert_eq!(state, "fixture-state"); }
@@ -847,6 +870,129 @@ pub(crate) mod scope_tests {
             Ok(replies)
         });
         (Source { user: login.into(), client: Arc::new(c), account, shared: false }, writes)
+    }
+
+    fn fixture_match(filter: &Value, message: &Value) -> bool {
+        if let Some(parts) = filter["conditions"].as_array() {
+            return if filter["operator"] == "AND" { parts.iter().all(|f| fixture_match(f, message)) }
+                else { parts.iter().any(|f| fixture_match(f, message)) };
+        }
+        if let Some(subject) = filter["subject"].as_str() { return message["subject"].as_str().unwrap_or_default().contains(subject); }
+        crate::thread_rows::matches(filter, message).expect("fixture filter must be evaluable")
+    }
+
+    fn review_source(change: Arc<Mutex<Changes>>, offline: Arc<std::sync::atomic::AtomicBool>) -> (Source, Writes) {
+        let boxes = vec![json!({"id":"spam","role":"junk"}), json!({"id":"inbox","role":"inbox"})];
+        let msg = |id: &str, subject, date| json!({"id":id,"threadId":id,"subject":subject,"receivedAt":date,"mailboxIds":{"spam":true},"keywords":{}});
+        controlled("review-account", "review", boxes, vec![msg("a", "invoice project", "1999-01-01T12:00:00Z"),
+            msg("b", "invoice", "2021-01-01T12:00:00Z")], offline, change)
+    }
+
+    #[test]
+    fn repeated_restrictions_intersect_before_listing_or_writing() {
+        for (query, wanted) in [("in:spam is:read is:unread", vec![]), ("in:spam subject:project subject:invoice", vec!["a"]),
+            ("in:spam before:2000-01-01 before:2029-01-01", vec!["a"])] {
+            let (src, writes) = review_source(Arc::default(), Arc::default());
+            let ((rows, _, _), scope) = displayed(vec![src], query, View::Inboxes, 50);
+            if let Ok(plan) = scope.prepare(&HashSet::new()) { plan.write(); }
+            assert_eq!(*writes.lock().unwrap(), wanted.iter().map(|id| ("review-account".into(), (*id).into())).collect::<Vec<(String,String)>>());
+            assert_eq!(rows.iter().map(|m| real_id(m["id"].as_str().unwrap())).collect::<Vec<_>>(), wanted);
+        }
+    }
+
+    #[test]
+    fn incomplete_or_duplicate_pages_never_authorize_bulk_writes() {
+        for (collapse, broken_get) in [(true, 1), (false, 2)] {
+            let changes = Arc::new(Mutex::new(Changes { broken_get, ..Default::default() }));
+            let (src, writes) = review_source(changes.clone(), Arc::default());
+            let request = Request { query: crate::gsearch::parse("in:spam"), ..Default::default() };
+            let scope = resolved_sources(ResolvedScope { request, ..Default::default() }, vec![src], View::Inboxes);
+            let (_, scope) = page_resolved(scope, &HashMap::new(), &HashMap::new(), 50, collapse);
+            changes.lock().unwrap().broken_get = 0;
+            if let Ok(plan) = scope.prepare(&HashSet::new()) { plan.write(); }
+            assert_eq!(*writes.lock().unwrap(), []);
+            assert!(!scope.can_write());
+        }
+    }
+
+    #[test]
+    fn preflight_count_change_or_failed_account_aborts_every_write() {
+        for unavailable in [true, false] {
+            let changes = Arc::new(Mutex::new(Changes::default()));
+            let offline = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (work, work_writes) = review_source(changes.clone(), offline.clone());
+            let (personal, personal_writes) = spam("personal-account", "personal", "$label:blue");
+            let (_, scope) = displayed(vec![personal, work], "in:spam", View::Inboxes, 50);
+            let plan = scope.prepare(&HashSet::new()).unwrap();
+            assert_eq!(plan.count(), 4);
+            if unavailable { offline.store(true, std::sync::atomic::Ordering::Relaxed); }
+            else { changes.lock().unwrap().already_read = Some("b".into()); }
+            let outcome = plan.execute();
+            assert_eq!(*personal_writes.lock().unwrap(), []);
+            assert_eq!(*work_writes.lock().unwrap(), []);
+            if unavailable {
+                assert!(matches!(outcome, crate::mail_scope::ReadOutcome::Blocked(reason) if reason.contains("unavailable")));
+            } else {
+                let crate::mail_scope::ReadOutcome::Reconfirm(revised) = outcome else { panic!("expected a revised confirmation"); };
+                assert_eq!(revised.count(), 3);
+                assert!(matches!(revised.execute(), crate::mail_scope::ReadOutcome::Applied { confirmed: 3, marked: 3, .. }));
+                assert_eq!(*personal_writes.lock().unwrap(), [("personal-account".into(), "personal-account-plain".into()), ("personal-account".into(), "personal-account-tagged".into())]);
+                assert_eq!(*work_writes.lock().unwrap(), [("review-account".into(), "a".into())]);
+            }
+        }
+    }
+
+    #[test]
+    fn reassigned_role_blocks_confirmed_ids_from_old_mailbox() {
+        let changes = Arc::new(Mutex::new(Changes::default()));
+        let (src, writes) = review_source(changes.clone(), Arc::default());
+        let (_, scope) = displayed(vec![src], "in:spam", View::Inboxes, 50);
+        let plan = scope.prepare(&HashSet::new()).unwrap();
+        changes.lock().unwrap().role_moved = true;
+        assert!(matches!(plan.execute(), crate::mail_scope::ReadOutcome::Blocked(reason) if reason.contains("role changed")));
+        assert_eq!(*writes.lock().unwrap(), []);
+    }
+
+    #[test]
+    fn sidebar_folder_tree_counts_before_writing_only_its_ids() {
+        let boxes = vec![json!({"id":"inbox"}), json!({"id":"child","parentId":"inbox"}), json!({"id":"spam"})];
+        let message = |id, folder: &str| json!({"id":id,"mailboxIds":{folder:true}, "keywords":{}});
+        for tree in [false, true] {
+            let (src, writes) = fixture("sidebar-account", "login", boxes.clone(), vec![message("a", "inbox"), message("b", "child"), message("c", "spam")]);
+            let scope = ResolvedScope::folder(src.client.clone(), src.user, "inbox", tree, false, "Inbox".into()).unwrap();
+            let plan = scope.prepare(&HashSet::from(["a".into()])).unwrap();
+            assert_eq!(plan.count(), if tree { 2 } else { 1 });
+            assert_eq!(plan.beyond_loaded, tree);
+            assert_eq!(*writes.lock().unwrap(), []);
+            let count = plan.count();
+            assert!(matches!(plan.execute(), crate::mail_scope::ReadOutcome::Applied { confirmed, marked, .. } if confirmed == count && marked == count));
+            let expected: Vec<_> = ["a", "b"].into_iter().take(count).map(|id| ("sidebar-account".into(), id.into())).collect();
+            assert_eq!(*writes.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn unread_first_next_page_keeps_no_tags_and_its_section() {
+        let _settings = crate::settings::CacheScope::new();
+        crate::settings::with_live(|settings| { settings.prefs.insert("mvInboxType".into(), json!("unread-first")); settings.save(); });
+        crate::mail::install_mailboxes("test", "test", vec![json!({"id":"inbox","role":"inbox"})]);
+        let boxes = vec![json!({"id":"inbox","role":"inbox"})];
+        let messages = (0..120).map(|i| json!({"id":format!("m{i:03}"),"threadId":format!("t{i:03}"),"mailboxIds":{"inbox":true},
+            "keywords":if i % 4 == 0 { json!({"$label:imported":true}) } else { json!({}) }})).collect();
+        let (src, writes) = fixture("paged", "test", boxes, messages);
+        let filter = json!({"inMailbox":"inbox"});
+        let request = Request { query: crate::gsearch::parse("is:untagged"), ..Default::default() };
+        let load = crate::mail::start_view(filter.clone(), request.clone());
+        assert!(load.unread_first.is_some());
+        let page = crate::mail::fetch_view(&src.client, filter, load.page, &[], load.unread_first, true, request, None);
+        crate::mail::list_loaded(&src.client, load.generation, page).unwrap().unwrap();
+        let more = crate::mail::start_more().unwrap();
+        let page = crate::mail::fetch_more(&src.client, &more).unwrap().0;
+        assert_eq!(page.total, 90);
+        assert_eq!(page.emails.iter().filter(|m| m["__unreadSection"] == true).count(), 25);
+        assert!(page.emails.iter().all(|m| !crate::mail_scope::has_tag(m)));
+        crate::mail::list_scope().unwrap().prepare(&HashSet::new()).unwrap().write();
+        assert_eq!(*writes.lock().unwrap(), (0..120).filter(|i| i%4!=0).map(|i| ("paged".into(),format!("m{i:03}"))).collect::<Vec<_>>());
     }
 
     fn spam(account: &str, login: &str, tag: &str) -> (Source, Writes) {

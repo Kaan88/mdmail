@@ -193,7 +193,7 @@ pub fn validate_read_ids(c: &Client, ids: &[String]) -> Result<Vec<String>, Stri
     account_writable(c, &c.account)?;
     let boxes = c.mailboxes()?;
     let ids: Vec<_> = ids.iter().map(|id| json!(id)).collect();
-    let messages = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
+    let messages = c.get_email_exact(&c.account, &ids, &json!(["id", "mailboxIds"]))?;
     for m in &messages {
         message_rights(m, &["maySetSeen"], |id| boxes.iter().find(|b| b["id"] == id).cloned())?;
     }

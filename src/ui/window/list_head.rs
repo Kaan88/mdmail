@@ -6,7 +6,7 @@ use super::*;
 use mdshared_ui::controls::{button, checkbox, ChoiceLook};
 
 pub(super) enum PendingRead {
-    Live(Arc<crate::mail_scope::ResolvedScope>, crate::mail_scope::ReadPlan),
+    Live(Option<Arc<crate::mail_scope::ResolvedScope>>, crate::mail_scope::ReadPlan),
     Demo(usize, Vec<(String, usize)>),
 }
 
@@ -173,37 +173,6 @@ impl Shell {
         }
     }
 
-    pub(super) fn mark_query_read(&mut self, cx: &mut Cx<'_, Msg>, account: Option<&str>, filter: Value) {
-        let Session::Live { client } = &self.session else { return };
-        if let Some(account) = account {
-            if let Err(error) = crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter) {
-                self.status = error.as_warning();
-                return cx.request_redraw_all();
-            }
-        }
-        let session = client.clone();
-        let account_is_shared = account.is_some();
-        let scoped = account.map(|a| Arc::new(client.scoped(a)));
-        let writer = scoped.as_ref().unwrap_or(client);
-        self.status = "Marking as read\u{2026}".as_info();
-        crate::writeq::other(crate::writeq::global(), writer, move |c| {
-            if account_is_shared { crate::shared_mail::mark_read_by_query(c, filter) }
-            else { crate::ctxmenu::mark_read_by_query(c, filter) }
-        }, move |res| {
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&session) { return; }
-                sh.status = match res {
-                    Ok(n) => marked_note(n).into(),
-                    Err(e) => format!("Could not mark them as read: {e}").as_error(),
-                };
-                sh.reload_folders_from(false);
-                sh.reload_list();
-                cx.request_redraw_all();
-            });
-        });
-        cx.request_redraw_all();
-    }
-
     fn mark_all_read_allowed(&self) -> bool {
         if mail::list_loading() || self.conn.down() || mail::list_scope_reason().is_some() { return false; }
         let filter = mail::list_filter();
@@ -220,47 +189,98 @@ impl Shell {
     pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.mark_all_read_allowed() || self.fm.pending_read.is_some() { return; }
         let generation = mail::list_generation();
-        let mut loaded = std::collections::HashSet::new();
-        mail::visit_list_messages(|id, _| { loaded.insert(id.to_owned()); });
-        let title = self.scope_words();
+        let loaded = self.loaded_mark_read_ids();
+        let details = crate::mail_scope::read_scope_text(&self.scope_words(), &mail::list_request().query);
         match &self.session {
             Session::Live { client } => {
                 let Some(scope) = mail::list_scope() else { return; };
-                let client = client.clone();
-                self.status = "Counting unread messages…".as_info();
-                std::thread::spawn(move || {
-                    let plan = scope.prepare(&loaded);
-                    post::hop(move |sh, cx| {
-                        if !sh.is_live(&client) || mail::list_generation() != generation { return; }
-                        if !mail::list_scope().is_some_and(|current| Arc::ptr_eq(&current, &scope)) {
-                            sh.status = "The list changed. Run Mark all as read again.".as_warning();
-                            return cx.request_redraw_all();
-                        }
-                        match plan {
-                            Ok(plan) => {
-                                let count = plan.count();
-                                let beyond_loaded = plan.beyond_loaded;
-                                sh.offer_mark_read(cx, generation, title, count, beyond_loaded, PendingRead::Live(scope, plan));
-                            }
-                            Err(error) => { sh.status = error.as_warning(); cx.request_redraw_all(); }
-                        }
-                    });
-                });
+                let displayed = scope.clone();
+                self.prepare_live_mark_read(cx, client.clone(), Some(displayed), details, move || Ok(scope), loaded);
             }
             Session::Demo { account } => {
                 let Some(list) = &self.demo_list else { return; };
-                let (account, mut hits) = match list {
+                let (account, hits) = match list {
                     DemoList::Folder(id) => (*account, (0..demo::total(*account, id)).map(|k| (id.clone(), k)).collect()),
                     DemoList::Search { account, hits } => (*account, hits.clone()),
                 };
-                hits.retain(|(id, k)| demo::message(account, id, *k, self.demo_now)["keywords"]["$seen"] != true);
-                let beyond_loaded = hits.iter().any(|(id, k)| demo::message(account, id, *k, self.demo_now)["id"]
-                    .as_str().is_some_and(|id| !loaded.contains(id)));
-                self.offer_mark_read(cx, generation, title, hits.len(), beyond_loaded, PendingRead::Demo(account, hits));
+                self.prepare_demo_mark_read(cx, generation, details, account, hits);
             }
             _ => {}
         }
+    }
+
+    fn loaded_mark_read_ids(&self) -> std::collections::HashSet<String> {
+        let mut loaded = std::collections::HashSet::new();
+        if !mail::list_loading() {
+            mail::visit_list_messages(|id, _| { loaded.insert(id.to_owned()); });
+        }
+        loaded
+    }
+
+    pub(super) fn mark_sidebar_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, tree: bool) {
+        if self.fm.pending_read.is_some() || self.conn.down() { return; }
+        let title = self.tree.label(&Key::Folder(id.to_owned()));
+        let mut details = if tree { format!("{title} and its subfolders") } else { title };
+        if let Some(account) = self.accounts.get(self.active) {
+            details.push_str(&format!(" · {}", account.email));
+        }
+        match &self.session {
+            Session::Live { client } => {
+                let id = id.to_owned();
+                let session = client.clone();
+                let loaded = self.loaded_mark_read_ids();
+                self.prepare_live_mark_read(cx, session.clone(), None, details.clone(), move || {
+                    let shared = crate::shared_mail::folder_ref(&id);
+                    let (login, account, root) = shared.unwrap_or((session.login_key(), &session.account, &id));
+                    if login != session.login_key() { return Err("The folder belongs to another login.".into()); }
+                    let scope = crate::mail_scope::ResolvedScope::folder(session.in_account(Some(account)), login.to_owned(),
+                        root, tree, shared.is_some(), details)?;
+                    Ok(Arc::new(scope))
+                }, loaded);
+            }
+            Session::Demo { account } => {
+                let account = *account;
+                let folders = if tree { crate::folders::subtree(&mail::mailboxes(), id) } else { vec![id.to_owned()] };
+                let hits = folders.into_iter().flat_map(|id| (0..demo::total(account, &id)).map(move |k| (id.clone(), k))).collect();
+                self.prepare_demo_mark_read(cx, mail::list_generation(), details, account, hits);
+            }
+            _ => {}
+        }
+    }
+
+    fn prepare_live_mark_read(&mut self, cx: &mut Cx<'_, Msg>, client: Arc<jmap::Client>,
+                              displayed: Option<Arc<crate::mail_scope::ResolvedScope>>, details: String,
+                              resolve: impl FnOnce() -> Result<Arc<crate::mail_scope::ResolvedScope>, String> + Send + 'static,
+                              loaded: std::collections::HashSet<String>) {
+        let generation = mail::list_generation();
+        self.status = "Counting unread messages…".as_info();
+        std::thread::spawn(move || {
+            let plan = resolve().and_then(|scope| scope.prepare(&loaded));
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&client) || mail::list_generation() != generation || sh.fm.ask.is_some() { return; }
+                if displayed.as_ref().is_some_and(|scope| !mail::list_scope().is_some_and(|current| Arc::ptr_eq(&current, scope))) {
+                    sh.status = "The list changed. Run Mark all as read again.".as_warning();
+                    return cx.request_redraw_all();
+                }
+                match plan {
+                    Ok(plan) => {
+                        let details = crate::mail_scope::add_read_accounts(details, plan.account_labels());
+                        sh.offer_mark_read(cx, generation, details, plan.count(), plan.beyond_loaded, PendingRead::Live(displayed, plan));
+                    }
+                    Err(error) => { sh.status = error.as_warning(); cx.request_redraw_all(); }
+                }
+            });
+        });
         cx.request_redraw_all();
+    }
+
+    fn prepare_demo_mark_read(&mut self, cx: &mut Cx<'_, Msg>, generation: u64, details: String, account: usize, mut hits: Vec<(String, usize)>) {
+        let details = crate::mail_scope::add_read_accounts(details, self.accounts.iter().filter(|row| row.demo_index == Some(account)).map(|row| &row.email));
+        let loaded = self.loaded_mark_read_ids();
+        hits.retain(|(id, k)| demo::message(account, id, *k, self.demo_now)["keywords"]["$seen"] != true);
+        let beyond_loaded = hits.iter().any(|(id, k)| demo::message(account, id, *k, self.demo_now)["id"]
+            .as_str().is_some_and(|id| !loaded.contains(id)));
+        self.offer_mark_read(cx, generation, details, hits.len(), beyond_loaded, PendingRead::Demo(account, hits));
     }
 
     fn scope_words(&self) -> String {
@@ -274,7 +294,7 @@ impl Shell {
     fn offer_mark_read(&mut self, cx: &mut Cx<'_, Msg>, generation: u64, title: String, count: usize,
                        beyond_loaded: bool, pending: PendingRead) {
         if count == 0 { self.status = marked_note(0).into(); return cx.request_redraw_all(); }
-        self.fm.pending_read = Some((generation, pending));
+        self.fm.pending_read = Some((generation, title.clone(), pending));
         if beyond_loaded {
             self.status.clear();
             self.ask_open(super::folder_menu::Ask::MarkRead { scope: title, count });
@@ -283,24 +303,45 @@ impl Shell {
     }
 
     pub(super) fn answer_mark_read(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
-        let Some((generation, pending)) = self.fm.pending_read.take() else { return; };
-        if !yes || generation != mail::list_generation() || !self.mark_all_read_allowed() {
+        let Some((generation, details, pending)) = self.fm.pending_read.take() else { return; };
+        if !yes || generation != mail::list_generation() {
             return cx.request_redraw_all();
         }
         match pending {
             PendingRead::Live(scope, plan) => {
-                if !mail::list_scope().is_some_and(|current| Arc::ptr_eq(&current, &scope)) { return; }
+                if scope.as_ref().is_some_and(|scope| !self.mark_all_read_allowed() || !mail::list_scope().is_some_and(|current| Arc::ptr_eq(&current, scope))) {
+                    self.status = "The list changed. Run Mark all as read again.".as_warning();
+                    return cx.request_redraw_all();
+                }
                 let Session::Live { client } = &self.session else { return; };
                 let client = client.clone();
                 self.status = "Marking as read…".as_info();
                 std::thread::spawn(move || {
-                    let (marked, failures) = plan.write();
+                    let confirmed = plan.count();
+                    let outcome = plan.execute();
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&client) { return; }
-                        sh.status = if failures.is_empty() { marked_note(marked).into() }
-                            else { format!("{} {}", marked_note(marked), crate::unified::source_errors(&failures)).as_warning() };
-                        sh.reload_folders_from(false);
-                        sh.reload_list();
+                        use crate::mail_scope::ReadOutcome;
+                        match outcome {
+                            ReadOutcome::Reconfirm(plan) if plan.count() > 0 && generation == mail::list_generation()
+                                && sh.fm.ask.is_none() => {
+                                let count = plan.count();
+                                let revised = format!("The scope changed from {confirmed} to {count} matching messages.\n{details}");
+                                sh.offer_mark_read(cx, generation, revised, count, true, PendingRead::Live(scope, plan));
+                            }
+                            ReadOutcome::Reconfirm(plan) => sh.status = format!("{} of {confirmed} confirmed messages still match. No messages changed.", plan.count()).as_warning(),
+                            ReadOutcome::Blocked(reason) => {
+                                if let Some(scope) = &scope { mail::invalidate_read_scope(scope, &reason); }
+                                sh.status = format!("No messages changed. {reason}").as_warning();
+                            }
+                            ReadOutcome::Applied { confirmed, marked, failures } => {
+                                sh.status = if failures.is_empty() { marked_note(marked).into() }
+                                    else { format!("Confirmed {confirmed}. Changed {marked}. Skipped {}. {}",
+                                        confirmed - marked, crate::unified::source_errors(&failures)).as_warning() };
+                                sh.reload_folders_from(false);
+                                sh.reload_list();
+                            }
+                        }
                         cx.request_redraw_all();
                     });
                 });

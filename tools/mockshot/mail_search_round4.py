@@ -94,7 +94,7 @@ def confirmation(review):
         assert review.shell()["accounts"][0]["unread"] == 0
         return
     state = json.loads(review.send("drag-state"))
-    assert state["ask_title"] == f"Mark {before} messages in All inboxes as read?", state
+    assert state["ask_title"] == f"Mark {before} messages as read?", state
     assert review.shell()["accounts"][0]["unread"] == before
     review.send("fask no")
     assert review.shell()["accounts"][0]["unread"] == before

@@ -2,6 +2,7 @@
 use crate::{gsearch, jmap, oauth, unified};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct Request {
@@ -58,6 +59,29 @@ impl Request {
 
 pub const TAG_PREFIXES: [&str; 2] = ["$label:", "$color:"];
 
+pub fn read_scope_text(scope: &str, query: &gsearch::Parsed) -> String {
+    let mut details = format!("In {scope}");
+    let mut filters = gsearch::chips(query).into_iter().filter(|(term, _, _)| {
+        !matches!(term, gsearch::ChipTerm::Operator("account") | gsearch::ChipTerm::Mailbox)
+    }).map(|(_, label, value)| match value.as_str() {
+        "" | "Yes" => label,
+        _ => format!("{label}: {value}"),
+    }).collect::<Vec<_>>();
+    if !query.text.is_empty() { filters.push(format!("Text: {}", query.text)); }
+    if query.include_trash_and_junk { filters.push("Include Spam and Trash".into()); }
+    if !filters.is_empty() { details.push_str(&format!("\n{}", filters.join(" · "))); }
+    details
+}
+
+pub fn add_read_accounts(details: String, accounts: impl IntoIterator<Item = impl AsRef<str>>) -> String {
+    let mut listed = HashSet::new();
+    let labels: Vec<_> = accounts.into_iter().filter_map(|account| {
+        let account = account.as_ref();
+        (!account.is_empty() && !details.contains(account) && listed.insert(account.to_owned())).then(|| account.to_owned())
+    }).collect();
+    if labels.is_empty() { details } else { format!("{details}\nAccounts: {}", labels.join(", ")) }
+}
+
 pub fn has_tag(message: &Value) -> bool {
     message["keywords"].as_object().is_some_and(|keywords| keywords.iter().any(|(key, on)| {
         *on == true && TAG_PREFIXES.iter().any(|prefix| key.strip_prefix(prefix).is_some_and(|id| !id.is_empty()))
@@ -71,6 +95,64 @@ pub struct Source {
     pub filter: Value,
     pub no_tags: bool,
     pub routed_ids: bool,
+    pub binding: Binding,
+}
+
+#[derive(Clone, Default)]
+pub enum Binding {
+    #[default]
+    Filter,
+    Role { role: &'static str, id: String, inbox_fallback: bool },
+    SpecialRoles { junk: Option<String>, trash: Option<String> },
+    Folder { root: String, tree: bool, ids: Vec<String> },
+}
+
+impl Binding {
+    pub fn special_roles(boxes: &[Value]) -> Self {
+        Self::SpecialRoles { junk: unique_role(boxes, "junk"), trash: unique_role(boxes, "trash") }
+    }
+
+    fn revalidate(&self, boxes: &[Value]) -> Result<(), String> {
+        match self {
+            Self::Filter => Ok(()),
+            Self::Role { role, id, inbox_fallback } => {
+                let roles: Vec<_> = boxes.iter().filter(|m| m["role"] == *role).collect();
+                let current = match roles.as_slice() {
+                    [one] => Some(*one),
+                    [] if *inbox_fallback => boxes.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("inbox"))),
+                    _ => None,
+                };
+                if current.is_some_and(|m| m["id"] == id.as_str()) { Ok(()) }
+                else { Err("A mailbox role changed. Refresh the list and run Mark all as read again.".into()) }
+            }
+            Self::SpecialRoles { junk, trash } => {
+                if unique_role(boxes, "junk") == *junk && unique_role(boxes, "trash") == *trash
+                    && ["junk", "trash"].into_iter().all(|role| boxes.iter().filter(|box_| box_["role"] == role).count() <= 1) {
+                    Ok(())
+                } else { Err("A mailbox role changed. Refresh the list and run Mark all as read again.".into()) }
+            }
+            Self::Folder { root, tree, ids } => {
+                let current = folder_ids(boxes, root, *tree)?;
+                if &current == ids { Ok(()) }
+                else { Err("The folder tree changed. Refresh and run Mark all as read again.".into()) }
+            }
+        }
+    }
+}
+
+fn unique_role(boxes: &[Value], role: &str) -> Option<String> {
+    let mut matches = boxes.iter().filter(|m| m["role"] == role);
+    matches.next().filter(|_| matches.next().is_none())?.get("id")?.as_str().map(str::to_owned)
+}
+
+fn folder_ids(boxes: &[Value], root: &str, tree: bool) -> Result<Vec<String>, String> {
+    if !boxes.iter().any(|m| m["id"] == root) { return Err("The selected folder is unavailable.".into()); }
+    let mut ids = if tree { crate::folders::subtree(boxes, root) } else { vec![root.to_owned()] };
+    ids.sort_unstable();
+    if boxes.iter().any(|m| m["id"].as_str().is_some_and(|id| ids.iter().any(|chosen| chosen == id)) && m["myRights"]["maySetSeen"] == false) {
+        return Err("You do not have permission to mark every selected folder as read.".into());
+    }
+    Ok(ids)
 }
 
 impl Source {
@@ -85,67 +167,82 @@ impl Source {
         let filter = if unread { gsearch::and_all(vec![self.filter.clone(), json!({"notKeyword": "$seen"})]) }
             else { self.filter.clone() };
         let ids = candidate_ids(client, &self.route.account, &filter)?;
-        if !self.no_tags { return Ok(ids); }
-        Ok(self.untagged(&ids, unread)?.into_iter().map(|m| m["id"].clone()).collect())
+        if !unread && !self.no_tags { return Ok(ids); }
+        Ok(self.eligible(&ids, unread)?.into_iter().map(|m| m["id"].clone()).collect())
     }
 
-    fn untagged(&self, ids: &[Value], unread: bool) -> Result<Vec<Value>, String> {
-        let messages = self.route.client.get_all("Email/get", &self.route.account, ids, Some(&json!(["id", "keywords", "threadId"])))?;
+    fn eligible(&self, ids: &[Value], unread: bool) -> Result<Vec<Value>, String> {
+        let messages = self.route.client.get_email_exact(&self.route.account, ids, &json!(["id", "keywords", "threadId"]))?;
         let mut by_id: HashMap<_, _> = messages.into_iter().filter(|m| m["keywords"].is_object())
             .filter_map(|m| Some((m["id"].as_str()?.to_owned(), m))).collect();
         let mut eligible = Vec::new();
         for id in ids {
             let message = id.as_str().and_then(|id| by_id.remove(id))
                 .ok_or("Couldn't verify the tags of every matching message. Refresh the list and try again.")?;
-            if !has_tag(&message) && (!unread || message["keywords"]["$seen"] != true) { eligible.push(message); }
+            if (!self.no_tags || !has_tag(&message)) && (!unread || message["keywords"]["$seen"] != true) { eligible.push(message); }
         }
         Ok(eligible)
     }
 
     /// JMAP has no keyword-prefix filter. Apply the actual-keyword predicate before counting,
     /// grouping or taking a page. The unread planner uses the same predicate.
-    pub fn filtered_page(&self, pos: usize, limit: usize, collapse: bool) -> Result<unified::Page, String> {
+    pub fn filtered_page(&self, pos: usize, limit: usize, collapse: bool, unread_first: Option<usize>)
+        -> Result<(unified::Page, usize), String>
+    {
         let client = &self.route.client;
         let ids = candidate_ids(client, &self.route.account, &self.filter)?;
-        let eligible = self.untagged(&ids, false)?;
+        let eligible = self.eligible(&ids, false)?;
+        // Preserve query order within each section and count threads before limiting the page.
+        let mut by_thread = HashMap::new();
+        let mut groups: Vec<Vec<&Value>> = Vec::new();
+        for message in &eligible {
+            let thread = collapse.then(|| crate::thread_rows::key(message)).flatten();
+            let index = thread.map_or(groups.len(), |id| *by_thread.entry(id).or_insert(groups.len()));
+            if index == groups.len() { groups.push(Vec::new()); }
+            groups[index].push(message);
+        }
+        let total = groups.len();
+        let mut top = Vec::new();
+        let mut rest = Vec::new();
+        for group in groups {
+            if top.len() < unread_first.unwrap_or(0) && group.iter().any(|m| m["keywords"]["$seen"] != true) {
+                top.push(group);
+            } else { rest.push(group); }
+        }
+        let section = top.len();
+        top.extend(rest);
+        let shown = top.into_iter().skip(pos).take(limit.saturating_add(section));
+        let mut selected = Vec::new();
         let mut threads = HashMap::new();
-        let (selected, total): (Vec<_>, _) = if collapse {
-            let mut row_order = HashMap::new();
-            let mut row_count = 0;
-            let mut selected = Vec::new();
-            for message in &eligible {
-                let id = &message["id"];
-                let thread = crate::thread_rows::key(message);
-                let row = match thread {
-                    Some(thread) => *row_order.entry(thread).or_insert_with(|| { let row = row_count; row_count += 1; row }),
-                    None => { let row = row_count; row_count += 1; row },
-                };
-                if !(pos..pos.saturating_add(limit)).contains(&row) { continue; }
-                let count = thread.map(|thread| {
-                    let size = threads.entry(thread.to_owned()).or_insert(0);
-                    *size += 1;
-                    *size
-                }).unwrap_or(1);
-                if count <= crate::thread_rows::HYDRATION_LIMIT { selected.push(id.clone()); }
+        for group in shown {
+            let take = group.len().min(crate::thread_rows::HYDRATION_LIMIT);
+            let first = group[0];
+            if let Some(thread) = crate::thread_rows::key(first) { threads.insert(thread.to_owned(), group.len()); }
+            selected.extend(group[..take].iter().map(|m| m["id"].clone()));
+            if group[..take].iter().all(|m| m["keywords"]["$seen"] == true) {
+                if let Some(witness) = group[take..].iter().find(|m| m["keywords"]["$seen"] != true) {
+                    *selected.last_mut().unwrap() = witness["id"].clone();
+                }
             }
-            (selected, row_count)
-        } else {
-            (eligible.iter().skip(pos).take(limit).map(|m| m["id"].clone()).collect(), eligible.len())
-        };
-        let properties = jmap::email_list_properties();
-        let messages = client.get_all("Email/get", &self.route.account, &selected, Some(&properties))?;
+        }
+        let messages = client.get_email_exact(&self.route.account, &selected, &jmap::email_list_properties())?;
         let mut by_id: HashMap<_, _> = messages.into_iter().filter_map(|m| Some((m["id"].as_str()?.to_owned(), m))).collect();
-        let mut rows: Vec<_> = selected.iter().filter_map(|id| by_id.remove(id.as_str()?)).filter(|m| !has_tag(m)).collect();
+        let mut rows: Vec<_> = selected.iter().filter_map(|id| by_id.remove(id.as_str()?))
+            .filter(|m| m["keywords"].is_object() && !has_tag(m)).collect();
         if rows.len() != selected.len() { return Err("The matching messages changed. Refresh the list and try again.".into()); }
         if collapse {
+            let order: HashMap<_, _> = selected.iter().enumerate().map(|(i, id)| (id.as_str().unwrap(), i)).collect();
             rows = crate::thread_rows::collapse(rows, &client.username);
+            rows.sort_by_key(|row| crate::thread_rows::members(row).filter_map(|m| order.get(m["id"].as_str().unwrap_or(""))).min());
             for row in &mut rows {
                 if crate::thread_rows::key(row).and_then(|key| threads.get(key)).is_some_and(|&n| n > crate::thread_rows::HYDRATION_LIMIT) {
                     row["__threadPartial"] = json!(true);
                 }
             }
         }
-        Ok((rows, total, threads))
+        let section = section.saturating_sub(pos).min(rows.len());
+        for row in rows.iter_mut().take(section) { row["__unreadSection"] = json!(true); }
+        Ok(((rows, total, threads), section))
     }
 }
 
@@ -192,6 +289,19 @@ impl std::fmt::Debug for ResolvedScope {
 }
 
 impl ResolvedScope {
+    pub fn folder(client: Arc<jmap::Client>, login: String, root: &str, tree: bool, shared: bool, title: String) -> Result<Self, String> {
+        let boxes = client.mailboxes()?;
+        let ids = folder_ids(&boxes, root, tree)?;
+        let conditions: Vec<_> = ids.iter().map(|id| json!({"inMailbox": id})).collect();
+        let filter = if conditions.len() == 1 { conditions[0].clone() } else { json!({"operator":"OR", "conditions":conditions}) };
+        let source = Source {
+            route: unified::Source { account: client.account.clone(), client, user: login, shared },
+            boxes, filter, no_tags: false, routed_ids: shared,
+            binding: Binding::Folder { root: root.into(), tree, ids },
+        };
+        Ok(Self { request: Request { title, ..Default::default() }, sources: vec![source], failures: HashMap::new() })
+    }
+
     pub fn can_write(&self) -> bool {
         self.request.reason.is_none() && self.failures.is_empty() && !self.sources.is_empty()
     }
@@ -222,27 +332,63 @@ pub struct ReadPlan {
     pub beyond_loaded: bool,
 }
 
+pub enum ReadOutcome {
+    Reconfirm(ReadPlan),
+    Blocked(String),
+    Applied { confirmed: usize, marked: usize, failures: unified::SourceFailures },
+}
+
 impl ReadPlan {
     pub fn count(&self) -> usize { self.targets.iter().map(|(_, ids)| ids.len()).sum() }
 
-    pub fn write(self) -> (usize, unified::SourceFailures) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    pub fn account_labels(&self) -> impl Iterator<Item = &str> {
+        self.targets.iter().filter(|(_, ids)| !ids.is_empty()).map(|(source, _)| {
+            let client = &source.route.client;
+            client.login.as_ref().map(|login| login.user.as_str()).unwrap_or(&client.username)
+        })
+    }
+
+    pub fn execute(self) -> ReadOutcome {
+        let confirmed = self.count();
+        let mut checked = Vec::new();
+        let mut revised = Vec::new();
         for (source, ids) in self.targets {
+            let client = &source.route.client;
+            let check = || -> Result<(String, Vec<String>), String> {
+                if !matches!(source.binding, Binding::Filter) { source.binding.revalidate(&client.mailboxes()?)?; }
+                let (state, _) = client.email_snapshot(&[], &["id"])?;
+                let current: HashSet<_> = source.candidates(true)?.into_iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned)).collect();
+                let kept: Vec<_> = ids.iter().filter(|id| current.contains(*id)).cloned().collect();
+                let kept = if source.route.shared { crate::shared_mail::validate_read_ids(client, &kept)? } else { kept };
+                if client.email_snapshot(&[], &["id"])?.0 != state {
+                    return Err("Mail changed during verification. Run Mark all as read again.".into());
+                }
+                Ok((state, kept))
+            };
+            match check() {
+                Ok((state, ids)) => { checked.push(state); revised.push((source, ids)); }
+                Err(error) => return ReadOutcome::Blocked(format!("{}: {error}", source.route.client.username)),
+            }
+        }
+        let plan = Self { targets: revised, beyond_loaded: true };
+        if plan.count() != confirmed { return ReadOutcome::Reconfirm(plan); }
+        // Check the earlier snapshots again after the other accounts have been read. The
+        // conditional updates also guard changes that occur after this barrier.
+        for ((source, _), state) in plan.targets.iter().zip(&checked) {
+            match source.route.client.email_snapshot(&[], &["id"]) {
+                Ok((current, _)) if &current == state => {}
+                Ok(_) => return ReadOutcome::Blocked("Mail changed during verification. Run Mark all as read again.".into()),
+                Err(error) => return ReadOutcome::Blocked(error),
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        for ((source, ids), state) in plan.targets.into_iter().zip(checked) {
             if ids.is_empty() { continue; }
             let tx = tx.clone();
             let key = source.route.key();
             let client = source.route.client.clone();
             crate::writeq::other(crate::writeq::global(), &client, move |c| {
-                // Only the confirmed IDs are eligible. Recheck the same conditions before
-                // touching mail that may have moved or gained a tag while the dialog was open.
-                let (state, _) = c.email_snapshot(&[], &["id"])?;
-                let current: HashSet<_> = source.candidates(true)?.into_iter()
-                    .filter_map(|id| id.as_str().map(str::to_owned)).collect();
-                let ids: Vec<_> = ids.into_iter().filter(|id| current.contains(id)).collect();
-                let ids = if source.route.shared {
-                    let permitted: HashSet<_> = crate::shared_mail::validate_read_ids(c, &ids)?.into_iter().collect();
-                    ids.into_iter().filter(|id| permitted.contains(id)).collect()
-                } else { ids };
                 Ok(write_in_state(c, state, &ids))
             }, move |result| { let _ = tx.send((key, result)); });
         }
@@ -255,7 +401,16 @@ impl ReadPlan {
                 Err(error) => { failures.insert(key, error); }
             }
         }
-        (marked, failures)
+        ReadOutcome::Applied { confirmed, marked, failures }
+    }
+
+    #[cfg(test)]
+    pub fn write(self) -> (usize, unified::SourceFailures) {
+        match self.execute() {
+            ReadOutcome::Applied { marked, failures, .. } => (marked, failures),
+            ReadOutcome::Reconfirm(_) => (0, HashMap::new()),
+            ReadOutcome::Blocked(error) => (0, HashMap::from([("preflight".into(), error)])),
+        }
     }
 }
 

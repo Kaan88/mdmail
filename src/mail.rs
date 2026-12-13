@@ -463,6 +463,17 @@ pub fn list_filter() -> Value { LIST.with(|l| l.borrow().filter.clone()) }
 
 pub fn list_scope() -> Option<Arc<crate::mail_scope::ResolvedScope>> { LIST.with(|l| l.borrow().scope.clone()) }
 
+pub fn invalidate_read_scope(expected: &Arc<crate::mail_scope::ResolvedScope>, reason: &str) {
+    LIST.with(|l| {
+        let mut list = l.borrow_mut();
+        if list.scope.as_ref().is_some_and(|current| Arc::ptr_eq(current, expected)) {
+            let mut invalid = (**expected).clone();
+            invalid.failures.insert(String::new(), reason.to_owned());
+            list.scope = Some(Arc::new(invalid));
+        }
+    });
+}
+
 pub fn list_scope_reason() -> Option<String> {
     LIST.with(|l| {
         let list = l.borrow();
@@ -1222,7 +1233,9 @@ pub fn fetch_view(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_
         if scope.request.reason.is_none() {
             let shared = filter["__sharedAccount"].as_str();
             let account = shared.unwrap_or(&c.account);
-            let boxes = if scope.request.query.mailbox_role.is_some() { crate::unified::mailboxes_of(c, account)? } else { vec![] };
+            let role_dependent = scope.request.query.mailbox_role.is_some()
+                || scope.request.query.include_trash_and_junk || uses_special_exclusions(core);
+            let boxes = if role_dependent { crate::unified::mailboxes_of(c, account)? } else { vec![] };
             if let Some(role) = scope.request.query.mailbox_role {
                 let actual = boxes.iter().find(|m| m["role"] == role).and_then(|m| m["id"].as_str());
                 if actual.is_none() || actual != crate::thread_rows::filter_mailbox(core) {
@@ -1230,9 +1243,13 @@ pub fn fetch_view(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_
                 }
             }
             if scope.request.reason.is_none() {
+                let binding = scope.request.query.mailbox_role.zip(crate::thread_rows::filter_mailbox(core))
+                    .map_or_else(|| {
+                        if role_dependent { crate::mail_scope::Binding::special_roles(&boxes) } else { Default::default() }
+                    }, |(role, id)| crate::mail_scope::Binding::Role { role, id: id.into(), inbox_fallback: false });
                 scope.sources.push(Source {
                     route: crate::unified::Source { user: c.login_key().to_owned(), account: account.to_owned(), client: Arc::new(c.scoped(account)), shared: shared.is_some() },
-                    filter: core.clone(), boxes, no_tags: scope.request.query.mail.untagged, routed_ids: shared.is_some(),
+                    filter: core.clone(), boxes, no_tags: scope.request.query.mail.untagged, routed_ids: shared.is_some(), binding,
                 });
             }
         }
@@ -1240,7 +1257,10 @@ pub fn fetch_view(c: &Client, filter: Value, n: usize, loaded: &[Value], unread_
     };
     let (mut page, section) = match scope.sources.first() {
         None => (Default::default(), 0),
-        Some(source) if source.no_tags => (plain(filtered_local_page(source, 0, n, collapse)?), 0),
+        Some(source) if source.no_tags => {
+            let (page, section) = filtered_local_page(source, 0, n, collapse, unread_first)?;
+            (plain(page), section)
+        }
         Some(source) => fetch_list(c, resolved_filter(filter, source), n, loaded, unread_first, collapse)?,
     };
     page.mail_scope = Some(Arc::new(scope));
@@ -1254,8 +1274,12 @@ fn resolved_filter(mut filter: Value, source: &crate::mail_scope::Source) -> Val
     } else { source.filter.clone() }
 }
 
-fn filtered_local_page(src: &crate::mail_scope::Source, pos: usize, n: usize, collapse: bool) -> Result<crate::unified::Page, String> {
-    let (mut rows, total, threads) = src.filtered_page(pos, n, collapse)?;
+fn uses_special_exclusions(filter: &Value) -> bool {
+    filter.get("inMailboxOtherThan").is_some() || filter["conditions"].as_array().is_some_and(|parts| parts.iter().any(uses_special_exclusions))
+}
+
+fn filtered_local_page(src: &crate::mail_scope::Source, pos: usize, n: usize, collapse: bool, unread_first: Option<usize>) -> Result<(crate::unified::Page, usize), String> {
+    let ((mut rows, total, threads), section) = src.filtered_page(pos, n, collapse, unread_first)?;
     let route = &src.route;
     if route.shared {
         let key = route.key();
@@ -1266,7 +1290,7 @@ fn filtered_local_page(src: &crate::mail_scope::Source, pos: usize, n: usize, co
             }
         }
     }
-    Ok((rows, total, threads))
+    Ok(((rows, total, threads), section))
 }
 
 fn fetch_unread_conversations(c: &Client, filter: &Value, size: usize, n: usize) -> Result<(crate::jmap::ListPage, usize), String> {
@@ -1933,7 +1957,8 @@ pub fn start_more() -> Option<MoreLoad> {
         l.loading = true;
         let unified = (l.filter["unified"] == true).then(|| crate::unified::positions(&l.emails));
         // unread-first: the next page continues the read list after the unread section
-        let (filter, pos, anchor) = if l.collapse && l.unread_first.is_some() {
+        let filtered = l.scope.as_ref().is_some_and(|scope| scope.sources.iter().any(|source| source.no_tags));
+        let (filter, pos, anchor) = if (l.collapse || filtered) && l.unread_first.is_some() {
             (l.filter.clone(), server_len(&l).saturating_sub(l.section), None)
         } else if l.unread_first.is_some() {
             (and(&l.filter, json!({"hasKeyword": "$seen"})), l.emails.len().saturating_sub(l.section), None)
@@ -1950,6 +1975,13 @@ pub type MorePage = Result<(crate::jmap::ListPage, crate::unified::SourceFailure
 
 /// Fetch the next page (blocking: a worker thread).
 pub fn fetch_more(c: &Client, m: &MoreLoad) -> MorePage {
+    if m.unified.is_none() {
+        if let Some(source) = m.scope.as_ref().and_then(|scope| scope.sources.first()).filter(|source| source.no_tags) {
+            let replace = m.unread_first.is_some() || (m.collapse && source.route.shared);
+            let (pos, size) = if replace { (0, m.pos.saturating_add(page_size())) } else { (m.pos, page_size()) };
+            return filtered_local_page(source, pos, size, m.collapse, m.unread_first).map(|(page, _)| (plain(page), HashMap::new()));
+        }
+    }
     if let Some(size) = m.unread_first.filter(|_| m.collapse) {
         return fetch_unread_conversations(c, &m.filter, size, m.pos + page_size()).map(|(p, _)| (p, HashMap::new()));
     }
@@ -1965,11 +1997,6 @@ pub fn fetch_more(c: &Client, m: &MoreLoad) -> MorePage {
         }
         // anchored after the last loaded message (RFC 8620 §5.5), so new mail cannot shift the page
         None => {
-            if let Some(source) = m.scope.as_ref().and_then(|scope| scope.sources.first()).filter(|source| source.no_tags) {
-                let replace = m.collapse && source.route.shared;
-                let (pos, size) = if replace { (0, m.pos.saturating_add(page_size())) } else { (m.pos, page_size()) };
-                return filtered_local_page(source, pos, size, m.collapse).map(|page| (plain(page), HashMap::new()));
-            }
             let mut filter = m.filter.clone();
             if let Some(source) = m.scope.as_ref().and_then(|scope| scope.sources.first()) {
                 if m.unread_first.is_none() { filter = resolved_filter(filter, source); }
@@ -2008,7 +2035,8 @@ pub fn more_loaded(m: &MoreLoad, res: MorePage) -> (MoreLanded, Option<String>) 
         // re-queries in full
         if l.sync.as_ref().map(|s| Some(&s.query)) != Some(p.query_state.as_ref()) { l.sync = None; }
         let before = l.emails.len();
-        let replaced = m.collapse && (m.unified.is_some() || m.unread_first.is_some() || m.filter["__sharedAccount"].is_string());
+        let prefix_filtered = m.unread_first.is_some() && m.scope.as_ref().and_then(|s| s.sources.first()).is_some_and(|s| s.no_tags);
+        let replaced = prefix_filtered || (m.collapse && (m.unified.is_some() || m.unread_first.is_some() || m.filter["__sharedAccount"].is_string()));
         let landed = if replaced {
             if !failures.is_empty() {
                 p.emails.extend(l.emails.iter().filter(|row| {
@@ -2040,7 +2068,7 @@ pub fn more_loaded(m: &MoreLoad, res: MorePage) -> (MoreLanded, Option<String>) 
             // the page appended after the loaded rows: build only those
             if m.collapse { MoreLanded::Rebuild } else { MoreLanded::Append(before) }
         };
-        l.total = if l.unread_first.is_some() && !m.collapse { p.total + l.section }
+        l.total = if l.unread_first.is_some() && !m.collapse && !prefix_filtered { p.total + l.section }
             else if error.is_some() { l.total.max(p.total) } else { p.total };
         l.threads.extend(p.threads);
         (landed, error)
