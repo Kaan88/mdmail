@@ -211,9 +211,9 @@ input[type=checkbox] { accent-color: var(--accent); }
 .uni-cell input:not(:checked) ~ span { color: var(--muted); }
 
 /* Folders & tags, Out of office: shared helpers */
-.rd-head.split { flex-direction: row; align-items: flex-start; gap: 16px; }
-.rd-head.split .t { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.rd-head.split .act { flex: none; padding-top: 4px; }
+.rd-head.rd-head-row { flex-direction: row; align-items: flex-start; gap: 16px; }
+.rd-head.rd-head-row .t { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.rd-head.rd-head-row .act { flex: none; padding-top: 4px; }
 .tag-new { font-size: 10px; font-weight: var(--weight-semibold); color: var(--warning-ink); background: var(--warning-fill);
   border: 1px solid var(--warning-line); border-radius: 4px; padding: 0 5px; line-height: 16px; white-space: nowrap; }
 textarea.field { font: inherit; color: var(--text); outline: none; height: auto; min-height: 92px; padding: 8px 10px;
