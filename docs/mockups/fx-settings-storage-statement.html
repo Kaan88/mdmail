@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comparison: where settings are stored, one line per page or notes on rows</title>
+<!-- mdmail fixloop proposal (2026-12-13), for the owner to compare before anything is built.
+     Settings review, finding "storage notes": on Calendar, "Only on this computer" repeats on row after row and pushes each
+     row's own help text off the end; the AI memory note leaves out Stalwart Files when Device sync is on; Backup & sync
+     says nothing about where settings go.
+     Earlier the owner chose notes only on rows stored somewhere other than the rest of their page, and removed the chips
+     at the top of each page. This page draws three Settings pages two ways side by side so the owner can compare:
+       A) today: a note only on a row that differs from its page;
+       B) one short line under the page title for the usual place, notes only on what differs;
+       C) in between (not asked for by the reviewer): no page line; each section's one-line description says where that
+          section is kept.
+     Built from tokens.css, icons.css, kit.css and rd.css. The pages are drawn as the app shows them today (A) and with
+     the line added (B) or the section descriptions extended (C). All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+<script>
+(function(){var h=document.documentElement,q=location.hash;
+function rd(k){try{return localStorage.getItem(k)}catch(e){return null}}
+var t=/dark/.test(q)?'dark':(/light/.test(q)?'light':(rd('bb-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')));
+h.dataset.theme=t;})();
+</script>
+<style>
+/* ---- the comparison page (not part of the design) ---- */
+.fx { max-width: 1530px; margin: 0 auto; padding: 64px 24px 72px; display: flex; flex-direction: column; gap: 20px; font-size: 14px; line-height: 1.55; }
+.fx-sec { background: var(--popup); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 20px 22px; }
+.fx-kicker { font-size: 11.5px; font-weight: var(--weight-semibold); letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
+.fx h2 { font-size: var(--text-title); font-weight: var(--weight-semibold); margin: 2px 0 8px; }
+.fx p { margin: 0; }
+.fx .lede { max-width: 960px; }
+.fx-shots { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 18px 24px; margin-top: 16px; }
+.fx-shots figure { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; max-width: 100%; }
+.fx-shots a { display: block; }
+.fx-shots img { display: block; height: 340px; width: auto; max-width: 100%; object-fit: contain; border: 1px solid var(--popup-line); border-radius: var(--sizes-radius); box-shadow: var(--shadow-popup); background: #fff; }
+.fx-shots figcaption { font-size: 12.5px; color: var(--muted); line-height: 1.45; max-width: 560px; }
+.fx-shots figcaption b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-ctx { border-left: 3px solid var(--accent); padding: 10px 14px; background: color-mix(in srgb, var(--accent) 6%, var(--popup)); border-radius: 0 var(--radius-control) var(--radius-control) 0; margin-top: 16px; max-width: 960px; }
+.fx-ctx b { font-weight: var(--weight-semibold); }
+.fx-ctl { position: sticky; top: 40px; z-index: 60; display: flex; align-items: center; flex-wrap: wrap; gap: 10px 24px; margin: -20px -22px 18px; padding: 10px 22px;
+  background: var(--popup); border-bottom: 1px solid var(--line); border-radius: var(--radius-card) var(--radius-card) 0 0; }
+.fx-ctl .grp { display: flex; align-items: center; gap: 8px; }
+.fx-ctl .lab { font-size: 12.5px; color: var(--muted); font-weight: var(--weight-semibold); white-space: nowrap; }
+.fx .seg > span { cursor: pointer; }
+.fx-stage { display: flex; justify-content: center; }
+.fx-notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; background: none; border: 0; padding: 0; }
+.fx-note { background: var(--popup); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 18px 20px 20px; }
+.fx-note h3 { margin: 0 0 10px; font-size: var(--sizes-text-heading); font-weight: var(--weight-semibold); }
+.fx-note ol, .fx-note ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; }
+.fx-note li::marker { color: var(--muted); }
+.fx-note .k { font-weight: var(--weight-semibold); }
+.decision { padding: 10px 0; border-top: 1px solid var(--line); }
+.decision:first-of-type { border-top: 0; padding-top: 0; }
+.decision .q { font-weight: var(--weight-semibold); margin-bottom: 4px; }
+.decision ul { padding-left: 16px; gap: 4px; font-size: 13px; }
+.decision .opt { color: var(--muted); font-style: normal; }
+.decision .opt i { font-style: normal; font-weight: var(--weight-semibold); }
+.decision .opt.rec { color: var(--text); }
+.tag-rec { display: inline-block; height: 18px; padding: 0 7px; border-radius: 9px; background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent); font-size: 10.5px; font-weight: var(--weight-semibold); line-height: 18px; margin-right: 4px; white-space: nowrap; }
+.sketch { margin: 8px 0 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--page); font-size: 12px; }
+.sketch b { font-size: var(--sizes-text-heading); }
+.sketch .desc { color: var(--muted); }
+@media (max-width: 1000px) { .fx-notes { grid-template-columns: 1fr; } }
+@media (max-width: 1140px) { .sp-wrap { grid-template-columns: 1fr; } }   /* too narrow for two pages side by side: one under the other */
+
+/* ---- two Settings pages side by side ---- */
+[hidden] { display: none !important; }
+.sp-wrap { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; align-items: start; }
+.sp-cap { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12.5px; color: var(--muted); min-height: 38px; }
+.sp-cap .letter { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; font-weight: var(--weight-semibold);
+  background: var(--on); color: var(--text); }
+.sp-cap.prop .letter { background: var(--accent); color: var(--on-accent); }
+.sp-cap b { color: var(--text); font-weight: var(--weight-semibold); white-space: nowrap; }
+.sp-page { height: 790px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; background: var(--page); border: 1px solid var(--line);
+  border-radius: var(--radius-card); box-shadow: var(--shadow-popup); }
+.sp-in { padding: 22px 24px 28px; min-height: 100%; display: flex; flex-direction: column; }
+.sp-head { display: flex; align-items: flex-start; gap: 16px; }
+.sp-head .t { flex: 1; min-width: 0; }
+.sp-head h1 { font-size: var(--text-display); font-weight: var(--weight-semibold); margin: 0; line-height: 1.15; }
+.sp-head .lede { color: var(--muted); margin-top: 2px; font-size: var(--sizes-text); }
+.sp-head .dropdown { margin-top: 4px; min-width: 190px; font-size: var(--sizes-text-small); }
+/* NEW: the one line under the page title */
+.sp-line { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12.5px; color: var(--text); line-height: 1.4; flex-wrap: wrap; row-gap: 2px; }
+.sp-line > .ic { color: var(--muted); }
+.sp-line .link { font-size: 12.5px; }
+.sp-tabs { display: flex; gap: 2px; margin: 16px 0 2px; }
+.sp-tabs > span { height: 30px; display: flex; align-items: center; padding: 0 12px; border-radius: var(--radius-control) var(--radius-control) 0 0; font-size: var(--sizes-text); font-weight: var(--weight-semibold); color: var(--text); cursor: default; }
+.sp-tabs > span.on { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
+.sp-sec { margin-top: 20px; }
+.sp-sec > .head { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; }
+.sp-sec > .head .act { margin-left: auto; }
+.sp-sec > .head h2 { font-size: var(--sizes-text-heading); font-weight: var(--weight-semibold); margin: 0; display: flex; align-items: center; gap: 8px; }
+.sp-sec > h2 .badge { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-weight: var(--weight-semibold); }
+.sp-sec > h2 .act { margin-left: auto; }
+.sp-sec > .desc { color: var(--muted); font-size: 12.5px; margin-bottom: 8px; line-height: 1.4; }
+.sp-sec > .desc .where { color: var(--text); }
+.sp-card { border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--card-fill); overflow: hidden; }
+.sp-row { display: flex; align-items: center; gap: 12px; padding: 9px 14px; border-top: 1px solid var(--line); min-height: 50px; }
+.sp-row:first-child { border-top: 0; }
+.sp-row > .l { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sp-row > .l > b { font-size: var(--sizes-text-menu); font-weight: var(--weight-regular); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.sp-row > .l > span { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp-row > .c { flex: none; display: flex; align-items: center; gap: 8px; }
+.sp-row > .c .dropdown { min-width: 120px; font-size: var(--sizes-text); }
+.sp-row.dis > .l, .sp-row.dis > .c { opacity: .5; }
+.sp-row .grip { color: var(--faint); letter-spacing: -2px; font-size: 13px; line-height: 1; margin-right: -4px; }
+.sp-row .dot { width: 14px; height: 14px; border-radius: 50%; flex: none; border: 2px solid color-mix(in srgb, var(--text) 14%, transparent); }
+.sp-row.plain { display: block; font-size: var(--sizes-text-menu); color: var(--text); }
+.sp-in.has-foot { padding-bottom: 0; }
+.sp-foot { position: sticky; bottom: 0; margin-top: auto; margin-left: -24px; margin-right: -24px; padding: 10px 24px; border-top: 1px solid var(--line); background: var(--bar); }
+.fx .toggle { cursor: pointer; }
+.count { font-weight: var(--weight-semibold); }
+</style>
+</head>
+<body>
+<div class="mk"><a href="rd-index.html">&larr; Redesign</a><span class="mk-t">For comparison: where settings are stored</span><span class="mk-n">Settings, for a decision before anything is built. A on the left is today; B and C on the right are the other ways.</span><button id="mk-theme" aria-pressed="false">Dark</button></div>
+
+<main class="fx">
+
+<section class="fx-sec">
+  <div class="fx-kicker">Today</div>
+  <h2>Where a setting is stored is said too often, or not at all</h2>
+  <p class="lede">Today a row gets a note only when it is stored somewhere other than the rest of its page. On an account with eight calendars, that puts <b>Only on this computer</b> at the start of every row of Calendar&rsquo;s views and hours, and pushes each row&rsquo;s own help text off the end. On AI memory the note names one place and leaves out another. On Backup &amp; sync, where the place depends on the switches, nothing is said.</p>
+  <div class="fx-shots">
+    <figure><a href="assets/fixloop/dark-calendar.png" target="_blank" rel="noopener" title="Open the full-size picture"><img src="assets/fixloop/dark-calendar.png" width="1440" height="900" alt="Today: the Calendar settings page with Only on this computer at the start of each row of Views and hours"></a>
+      <figcaption><b>Calendar today.</b> Only on this computer on row after row, and the help text cut off.</figcaption></figure>
+    <figure><a href="assets/fixloop/light-calendar.png" target="_blank" rel="noopener" title="Open the full-size picture"><img src="assets/fixloop/light-calendar.png" width="1280" height="800" alt="Today: the same Calendar page without any storage notes, because the account has no calendars"></a>
+      <figcaption><b>The same page with no calendars listed.</b> No notes at all: a row gets one only when it differs from the most common place on its page, and the calendars decide what that place is.</figcaption></figure>
+    <figure><a href="assets/fixloop/assistant-history.png" target="_blank" rel="noopener" title="Open the full-size picture"><img src="assets/fixloop/assistant-history.png" width="1280" height="800" alt="Today: the AI Assistant memory page with one note, stored on this device"></a>
+      <figcaption><b>AI memory today.</b> One place is named. When Device sync is on, the notes also go through Stalwart Files, and the note does not say so.</figcaption></figure>
+    <figure><a href="assets/fixloop/backup-scope.png" target="_blank" rel="noopener" title="Open the full-size picture"><img src="assets/fixloop/backup-scope.png" width="1280" height="800" alt="Today: the Backup and sync page with no storage statement"></a>
+      <figcaption><b>Backup &amp; sync today.</b> Nothing says where this computer&rsquo;s settings are kept.</figcaption></figure>
+  </div>
+  <div class="fx-ctx"><b>Where this comes from.</b> Earlier you chose notes only on rows stored somewhere other than the rest of their page, and you removed the chips at the top of each page. The reviewer proposed the other way round: one short line per page. Both are drawn below, on the same three pages, so you can compare. Nothing changes unless you choose it.</div>
+</section>
+
+<section class="fx-sec">
+  <div class="fx-ctl">
+    <div class="grp"><span class="lab">Settings page</span>
+      <div class="seg" id="segP" role="group" aria-label="Settings page"><span class="on" data-p="calendar">Calendar</span><span data-p="ai">AI Assistant</span><span data-p="backup">Backup &amp; sync</span></div></div>
+    <div class="grp"><span class="lab">On the right</span>
+      <div class="seg neutral" id="segV" role="group" aria-label="What the right side shows"><span class="on" data-v="B">B &middot; one line per page</span><span data-v="C">C &middot; one line per section</span></div></div>
+    <div class="grp" id="grpN" hidden><span class="lab">A whole section that differs</span>
+      <div class="seg neutral" id="segN" role="group" aria-label="Where the note goes when a whole section differs"><span class="on" data-n="section">one note on the section</span><span data-n="rows">a note on every row</span></div></div>
+    <div class="grp" id="grpS" hidden><span class="lab">The Stalwart Files sentence</span>
+      <div class="seg neutral" id="segS" role="group" aria-label="When the Stalwart Files sentence is shown"><span data-s="now">only while Device sync is on</span><span class="on" data-s="always">always, with &ldquo;when Device sync is on&rdquo;</span></div></div>
+    <div class="grp"><span class="lab">Device sync</span><span class="toggle" id="devSync" title="Sync through your account's Stalwart Files"></span><span class="muted small" id="devLab">Off</span></div>
+  </div>
+
+  <div class="fx-kicker">Compare</div>
+  <h2 id="cmpTitle">Calendar</h2>
+  <p class="lede" id="cmpLede"></p>
+  <p class="more">Each panel shows the page as it appears in the settings window, without the window around it.</p>
+  <div class="fx-stage" style="margin-top:16px;justify-content:flex-start">
+    <div class="sp-wrap" style="width:100%">
+      <div>
+        <div class="sp-cap"><span class="letter">A</span><span><b>Today</b> &middot; a note only on a row stored somewhere other than the rest of its page</span></div>
+        <div class="sp-page" id="pageA"><div class="sp-in" id="inA"></div></div>
+      </div>
+      <div>
+        <div class="sp-cap prop"><span class="letter" id="capR">B</span><span id="capRT"><b>One line per page</b> &middot; the usual place under the title; a note only on what differs</span></div>
+        <div class="sp-page" id="pageR"><div class="sp-in" id="inR"></div></div>
+      </div>
+    </div>
+  </div>
+  <p class="fx-status" id="status" style="text-align:left;margin-top:12px"></p>
+</section>
+
+<section class="fx-notes">
+  <div class="fx-note">
+    <h3>What to try</h3>
+    <ol>
+      <li><span class="k">Calendar.</span> On the left, count the rows that begin with Only on this computer. On the right they are gone, and each row&rsquo;s help sentence is whole again. The panels scroll together. Then switch to a note on every row and count again.</li>
+      <li><span class="k">AI Assistant.</span> The left page names one place. The right page also says the notes go through your account&rsquo;s Stalwart Files when Device sync is on. Turn Device sync on and off, and try the other way with the switch above.</li>
+      <li><span class="k">Backup &amp; sync.</span> Turn Settings sync off inside a page. On the right the line under the title changes to Kept on this computer. The left page says nothing either way.</li>
+      <li>Switch the right side to <span class="k">C</span> to see the in-between way: no line under the title, each section&rsquo;s description says where that section is kept.</li>
+    </ol>
+  </div>
+  <div class="fx-note">
+    <h3>Decisions for you</h3>
+    <div class="decision">
+      <div class="q">1. Which way</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span><b>A.</b> Stay as today, your earlier choice: a note only on a row stored somewhere other than the rest of its page. The AI memory note is already being corrected in the Settings fixes, so it says Device sync also copies it.</li>
+        <li class="opt"><b>B.</b> One line under the title of every page, and a note only on what differs. Every page then answers &ldquo;where does this go?&rdquo; once, in plain words, with no jargon like the old chips. This reverses your earlier choice.</li>
+        <li class="opt"><b>C.</b> No line under the title. Only sections that differ from another section on the same page say where they are kept. Closer to your earlier choice; pages kept in one place stay silent.</li>
+      </ul>
+    </div>
+    <div class="decision">
+      <div class="q">2. Calendar&rsquo;s line (B only)</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>Kept on this computer, because the views, hours, working days and invitations live there. Your calendars gets one note of its own: Saved with your account.</li>
+        <li class="opt">Saved with your account, synced to your devices, with a note on every view row. That is today&rsquo;s repetition.</li>
+      </ul>
+    </div>
+    <div class="decision">
+      <div class="q">3. A whole section that differs from its page</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>One note in the section&rsquo;s one-line description, not on every row of it.</li>
+        <li class="opt">A note on every row, as today. On Calendar that is nine rows starting with Saved with your account. Try it with the switch above.</li>
+      </ul>
+    </div>
+    <div class="decision">
+      <div class="q">4. The AI memory sentence about Stalwart Files</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>Always show it as drawn: &hellip;also synced through your account&rsquo;s Stalwart Files <i>when Device sync is on</i>. One sentence is true whether sync is off or on, and it is read before sync is turned on.</li>
+        <li class="opt">Say only what happens now: nothing about Stalwart Files while sync is off, and &ldquo;Also synced through your account&rsquo;s Stalwart Files&rdquo; with a link to Backup &amp; sync while it is on. Try it with the switch above.</li>
+      </ul>
+    </div>
+    <div class="decision">
+      <div class="q">5. Backup &amp; sync&rsquo;s line (B only)</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>It follows the switches live: Saved with your account, synced to your devices, or Kept on this computer.</li>
+        <li class="opt">One fixed sentence that names both possibilities.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="fx-note">
+    <h3>What stays the same</h3>
+    <ul>
+      <li>Nothing changes unless you choose B or C. A is what you have now.</li>
+      <li>The AI memory wording is corrected either way: it names Stalwart Files when Device sync is on. That fix does not wait for this choice.</li>
+      <li>Every control, its order, its help sentence and what it does.</li>
+      <li>What sync and export include, and that API keys stay out of exports.</li>
+      <li>The account you are editing stays in the page header.</li>
+      <li>No chips at the top of a page. B is one plain sentence with a small icon; C adds nothing above the sections.</li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<script>
+(function () {
+  var h = document.documentElement, tb = document.getElementById('mk-theme');
+  function wr(k, v) { try { localStorage.setItem(k, v) } catch (e) { } }
+  tb.setAttribute('aria-pressed', h.dataset.theme === 'dark');
+  tb.onclick = function () { var t = h.dataset.theme === 'dark' ? 'light' : 'dark'; h.dataset.theme = t; wr('bb-theme', t); tb.setAttribute('aria-pressed', t === 'dark'); };
+
+  var $ = function (s, r) { return (r || document).querySelector(s); }, $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+
+  /* ---- small controls drawn with the kit ---- */
+  function toggle(on, key) { return '<span class="toggle' + (on ? ' on' : '') + '" data-tgl' + (key ? '="' + key + '"' : '') + '></span>'; }
+  function drop(text, w) { return '<span class="dropdown" style="min-width:' + (w || 120) + 'px">' + text + '</span>'; }
+  function seg(opts, sel) { return '<span class="seg neutral">' + opts.map(function (o) { return '<span class="' + (o === sel ? 'on' : '') + '">' + o + '</span>'; }).join('') + '</span>'; }
+  function btn(text, accent) { return '<span class="btn ' + (accent ? 'accent' : 'std') + ' sm">' + text + '</span>'; }
+  var ADV = '<span class="tag-adv">Advanced</span>';
+
+  /* ---- the three pages, as the app shows them today ----
+     A row is [label, help, control, dimmed?]. A section carries where it is kept when that differs (B: from the page's
+     usual place; C: from another section on the same page). `noteA` marks the sections that get the row note today. */
+  var CALS = [
+    ['Birthdays', '#8b5cf6', 1, ''], ['Example Rail timetable (webcal)', '#f59e0b', 0, 'Hidden'], ['Family', '#f97316', 1, ''], ['Holidays', '#14b8a6', 0, 'Hidden'],
+    ['My tasks', '#3b82f6', 1, ''], ['Personal', '#2563eb', 1, 'Default'], ['Team events (webcal)', '#06b4d4', 1, ''], ['Work', '#22c55e', 1, '']
+  ];
+  var calRows = CALS.map(function (c) { return ['cal', c[0], c[1], !!c[2], c[3]]; });
+  var FILES = ' inside the folder you choose.';
+  var PAGES = {
+    calendar: {
+      title: 'Calendar', lede: 'Views, working days, invitations, calendars and tasks.', account: true,
+      cmp: 'Eight calendars sit on the account. In A that makes the account the page&rsquo;s usual place, so every other row gets a note.',
+      line: { icon: 'ic-monitor', text: 'Kept on this computer' },
+      sections: [
+        { title: 'Your calendars', badge: '8', action: btn('New calendar'), desc: 'Manage calendars on this account. Drag a row&rsquo;s grip to reorder.',
+          whereB: 'Saved with your account.', whereC: 'Saved with your account.',
+          rows: calRows.concat([['link', 'Use calendars in other apps (CalDAV) ' + ADV, 'Server address and app passwords for phone or desktop calendar apps.', btn('Server settings')]]) },
+        { title: 'Views & hours', desc: 'Choose how Calendar opens, how long new events last and what the grid shows.', whereC: true, noteA: true, rows: [
+          ['Calendar opens in', 'Changing the view in Calendar updates this setting too.', seg(['Month', 'Week', 'Day', 'Agenda'], 'Month')],
+          ['Default event length', 'How long a new event is when you click a time in the calendar or create one.', drop('1 hour', 160)],
+          ['Day starts at', 'Where the day and week views start. With limited hours, earlier events are hidden.', drop('8:00', 160)],
+          ['Limit visible hours', 'Show only these hours in the day and week views. Events outside them stay reachable from the arrows at the top and bottom of each day.', toggle(false)],
+          ['Day ends at', 'Available when Limit visible hours is on. The last hour shown in the day and week views.', drop('20:00', 160), 1],
+          ['Show week numbers', 'Display week numbers in the mini-calendar.', toggle(false)],
+          ['Show time in month view', 'Display event times in the month calendar view. On small screens this shows full event entries instead of dots.', toggle(false)],
+          ['Timed events in month view' + ADV, 'How events with a start time look in the month view. All-day and multi-day events stay bars.', seg(['Bar', 'Coloured text', 'Dot and text'], 'Bar')],
+          ['Tint events with calendar colours', 'Show events in a light tint of their calendar colour with a coloured bar at the start, instead of solid blocks.', toggle(true)],
+          ['Free scrolling' + ADV, 'The wheel moves the month a week at a time, Shift+wheel the day and week a day; the agenda reads on at its end.', toggle(true)]
+        ] },
+        { title: 'Working days', desc: 'The days the week view keeps when non-working days are hidden; the others are shaded.', whereC: true, noteA: true, rows: [
+          ['Hide non-working days', 'Leave the days you don&rsquo;t work out of the week view. Their events still show in the month, day and agenda views.', toggle(false)],
+          ['Your working days', 'Monday to Friday. Saturday and Sunday are shaded.', '<span class="muted small">Mon &middot; Tue &middot; Wed &middot; Thu &middot; Fri</span>']
+        ] },
+        { title: 'Invitations, birthdays & tasks', desc: 'Mail invitations, contact birthdays, tasks and reminder alerts.', whereC: true, noteA: true, rows: [
+          ['Show invitations from mail', 'Detect calendar invitations in email attachments and show calendar actions.', toggle(true)],
+          ['Contact birthday calendar', 'Show a virtual calendar with birthdays from your contacts.', toggle(false)],
+          ['Tasks', 'Show a tasks view in the calendar for managing to-dos.', toggle(true)]
+        ] }
+      ]
+    },
+    ai: {
+      title: 'AI Assistant', lede: 'When you ask, the assistant sends your request and relevant mail data to the selected service.',
+      tabs: ['Connections', 'Assistant', 'Memory & history'],
+      cmp: 'The note names this device only. When Device sync is on, the account&rsquo;s notes and chats also replicate through Stalwart Files.',
+      line: { icon: 'ic-monitor', text: 'Kept on this computer', files: true },
+      sections: [
+        { title: 'Memory', desc: '', whereC: true, helpA: 'Notes are stored on this device for the active account.',
+          help: 'Notes the assistant keeps from your chats, for each account separately.', rows: [
+          ['Remember notes for later chats', null, toggle(true)]
+        ] },
+        { title: 'Assistant memory', desc: '', rows: ['<div class="sp-row plain">Sign in to see the notes and chats kept for an account.</div>'] }
+      ],
+      foot: '<div class="sp-foot">' + btn('Save', true) + '</div>'
+    },
+    backup: {
+      title: 'Backup & sync', lede: 'Sync settings between devices and back them up.',
+      cmp: 'Where settings go depends on the switches. In A nothing on the page says which case you are in.',
+      lineLive: true,
+      sections: [
+        { title: 'Device sync', desc: 'Use your own Stalwart Files to share settings and history between mdmail installs.', rows: [
+          ['Settings sync', 'Your other computers signed in to this account get the same mdmail settings, kept in your account on the server (anyone you share your inbox with can read them).', toggle(true, 'sync')]
+        ] },
+        { title: 'Backup', desc: 'Save your settings to a file, or bring them back on another computer.', rows: [
+          ['Export settings', 'Downloads a JSON file with your settings (API keys are not included).', btn('Export')],
+          ['Import settings', 'Adds settings in a file you exported to yours: each one in the file replaces the same setting here, and the rest stay.', btn('Import')]
+        ] },
+        { title: 'Mail files', desc: 'Save all of your mail from the server as files on this computer.', rows: [
+          ['Save all mail as EML files', 'One folder per mail folder and one .eml file per message, in a new &ldquo;Mail export&rdquo; folder' + FILES, btn('Save')],
+          ['Save all mail as MBOX files', 'One .mbox file per mail folder that has messages, in a new &ldquo;Mail export&rdquo; folder' + FILES, btn('Save')]
+        ] }
+      ]
+    }
+  };
+
+  /* ---- the state ---- */
+  var q = location.hash;
+  var st = { page: 'calendar', variant: 'B', deviceSync: /sync=on/.test(q), settingsSync: true, alwaysFiles: !/only-while-on/.test(q), sectionRow: /every-row/.test(q) };
+  var pm = /page=(\w+)/.exec(q); if (pm && PAGES[pm[1]]) st.page = pm[1];
+  var vm = /variant=(\w)/.exec(q); if (vm) st.variant = vm[1].toUpperCase() === 'C' ? 'C' : 'B';
+  var TITLES = { calendar: 'Calendar', ai: 'AI Assistant, Memory & history', backup: 'Backup & sync' };
+
+  function filesSentence() { return 'Also synced through your account&rsquo;s Stalwart Files when Device sync is on'; }
+  function pageLine(p) {
+    if (p.lineLive) return st.settingsSync || st.deviceSync ? { icon: 'ic-cloud', text: 'Saved with your account, synced to your devices' } : { icon: 'ic-monitor', text: 'Kept on this computer' };
+    if (p.line.files) {
+      if (st.alwaysFiles) return { icon: 'ic-monitor', text: 'Kept on this computer. ' + filesSentence() };
+      if (st.deviceSync) return { icon: 'ic-cloud', text: 'Kept on this computer, and synced through your account&rsquo;s Stalwart Files', link: 'Backup &amp; sync' };
+    }
+    return p.line;
+  }
+  function whereOf(s) {
+    if (!s.whereC) return '';
+    if (typeof s.whereC === 'string') return s.whereC;
+    if (st.page !== 'ai') return 'Kept on this computer.';
+    if (!st.alwaysFiles && st.deviceSync) return 'Kept on this computer, and synced through your account&rsquo;s Stalwart Files.';
+    return 'Kept on this computer.' + (st.alwaysFiles ? ' ' + filesSentence() + '.' : '');
+  }
+
+  /* ---- one page, drawn the A, B or C way ---- */
+  function render(variant) {
+    var p = PAGES[st.page], h = '';
+    h += '<div class="sp-head"><div class="t"><h1>' + p.title + '</h1><div class="lede">' + p.lede + '</div>';
+    if (variant === 'B') {
+      var L = pageLine(p);
+      h += '<div class="sp-line"><i class="ic ' + L.icon + '"></i><span>' + L.text + '.' + (L.link ? '' : '') + '</span>' +
+        (L.link ? '<a class="link">' + L.link + ' <i class="ic ic-right" style="width:12px;height:12px"></i></a>' : '') + '</div>';
+    }
+    h += '</div>' + (p.account ? drop('robin@example.com', 200) : '') + '</div>';
+    if (p.tabs) h += '<div class="sp-tabs">' + p.tabs.map(function (t) { return '<span class="' + (t === 'Memory & history' ? 'on' : '') + '">' + t + '</span>'; }).join('') + '</div>';
+    p.sections.forEach(function (s) {
+      var where = variant === 'B' ? (s.whereB || '') : variant === 'C' ? whereOf(s) : '';
+      var onRows = variant === 'B' && st.sectionRow && s.whereB;
+      if (onRows) where = '';
+      h += '<div class="sp-sec"><div class="head"><h2>' + s.title + (s.badge ? ' <span class="badge">' + s.badge + '</span>' : '') + '</h2>' + (s.action ? '<span class="act">' + s.action + '</span>' : '') + '</div>';
+      if (s.desc || where) h += '<div class="desc">' + (where ? '<span class="where">' + where + '</span> ' : '') + s.desc + '</div>';
+      h += '<div class="sp-card">';
+      s.rows.forEach(function (r) {
+        if (typeof r === 'string') { h += r; return; }
+        if (r[0] === 'cal') {
+          h += '<div class="sp-row"><span class="grip">&#x2807;</span><span class="dot" style="background:' + r[2] + '"></span><div class="l"><b>' + r[1] + '</b>' + (onRows || r[4] ? '<span class="' + (onRows ? 'note' : '') + '">' + (onRows ? s.whereB + ' ' : '') + (r[4] || '') + '</span>' : '') + '</div>' + toggle(r[3]) + '</div>';
+          return;
+        }
+        if (r[0] === 'link') {
+          h += '<div class="sp-row"><div class="l"><b>' + r[1] + '</b><span class="' + (onRows ? 'note' : '') + '">' + (onRows ? s.whereB + ' ' : '') + r[2] + '</span></div><div class="c">' + r[3] + '</div></div>';
+          return;
+        }
+        var help = variant === 'A' ? (s.noteA ? 'Only on this computer. ' + r[1] : s.helpA || r[1] || '') : (onRows ? s.whereB + ' ' : '') + (s.help || r[1] || '');
+        h += '<div class="sp-row' + (r[3] ? ' dis' : '') + '"><div class="l"><b>' + r[0] + '</b><span class="' + (variant === 'A' && s.noteA ? 'note' : '') + '">' + help + '</span></div><div class="c">' + r[2] + '</div></div>';
+      });
+      h += '</div></div>';
+    });
+    if (p.foot) h += p.foot;
+    if (p.foot) $('#in' + (variant === 'A' ? 'A' : 'R')).classList.add('has-foot');
+    return h;
+  }
+  function renderAll() {
+    $('#inA').innerHTML = render('A');
+    $('#inR').innerHTML = render(st.variant);
+    $$('#segP span').forEach(function (s) { s.classList.toggle('on', s.dataset.p === st.page); });
+    $$('#segV span').forEach(function (s) { s.classList.toggle('on', s.dataset.v === st.variant); });
+    $('#capR').textContent = st.variant;
+    $('#capRT').innerHTML = st.variant === 'B' ? '<b>One line per page</b> &middot; the usual place under the title; a note only on what differs' : '<b>One line per section</b> &middot; each section says where it is kept; no line under the title';
+    $('#cmpTitle').textContent = TITLES[st.page];
+    $('#cmpLede').innerHTML = PAGES[st.page].cmp + (st.variant === 'C' && st.page === 'backup' ? ' C changes nothing on this page: no section is kept somewhere other than another.' : '');
+    $('#grpS').hidden = st.page !== 'ai';
+    $$('#segS span').forEach(function (s) { s.classList.toggle('on', (s.dataset.s === 'always') === st.alwaysFiles); });
+    $('#grpN').hidden = st.page !== 'calendar';
+    $$('#segN span').forEach(function (s) { s.classList.toggle('on', (s.dataset.n === 'rows') === st.sectionRow); });
+    var ds = $('#devSync'); ds.classList.toggle('on', st.deviceSync); ds.classList.toggle('off', !st.deviceSync); $('#devLab').textContent = st.deviceSync ? 'On' : 'Off';
+    $$('#pageA [data-tgl]').forEach(function (t) { if (t.dataset.tgl === 'sync') t.classList.toggle('on', st.settingsSync); });
+    $$('#pageR [data-tgl]').forEach(function (t) { if (t.dataset.tgl === 'sync') t.classList.toggle('on', st.settingsSync); });
+    var heights = { calendar: 950, ai: 470, backup: 600 };
+    $('#pageA').style.height = $('#pageR').style.height = heights[st.page] + 'px';
+    $('#pageA').scrollTop = $('#pageR').scrollTop = 0;
+    var notes = $$('#pageA .sp-row .note').length, rnotes = $$('#pageR .sp-row .note').length;
+    $('#status').innerHTML = '<b>' + TITLES[st.page] + '.</b> A: ' + (st.page === 'ai' ? 'one row names this device only' : st.page === 'backup' ? 'no row says where settings are kept' : notes + ' rows start with <b>Only on this computer</b>') + '. ' +
+      (st.variant === 'B' ? 'B: one line under the title' + (st.page === 'calendar' ? (st.sectionRow ? ', and a note on each of ' + rnotes + ' rows of Your calendars' : ', and one note on Your calendars') : '') + '.' : 'C: no line under the title; ' + $$('#pageR .desc .where').length + ' section' + ($$('#pageR .desc .where').length === 1 ? '' : 's') + ' say' + ($$('#pageR .desc .where').length === 1 ? 's' : '') + ' where they are kept.');
+  }
+
+  $$('#segP span').forEach(function (s) { s.onclick = function () { st.page = s.dataset.p; renderAll(); }; });
+  $$('#segV span').forEach(function (s) { s.onclick = function () { st.variant = s.dataset.v; renderAll(); }; });
+  $('#devSync').onclick = function () { st.deviceSync = !st.deviceSync; renderAll(); };
+  $$('#segS span').forEach(function (s) { s.onclick = function () { st.alwaysFiles = s.dataset.s === 'always'; renderAll(); }; });
+  $$('#segN span').forEach(function (s) { s.onclick = function () { st.sectionRow = s.dataset.n === 'rows'; renderAll(); }; });
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest('[data-tgl]'); if (!t) return;
+    if (t.dataset.tgl === 'sync') { st.settingsSync = !st.settingsSync; renderAll(); return; }   // the page's own switch, shared by both panels
+    t.classList.toggle('on');
+  });
+  // the two panels scroll together, so the same row stays side by side
+  var a = $('#pageA'), r = $('#pageR'), lock = false;
+  function tie(from, to) { from.addEventListener('scroll', function () { if (lock) return; lock = true; to.scrollTop = from.scrollTop; lock = false; }); }
+  tie(a, r); tie(r, a);
+
+  renderAll();
+})();
+</script>
+</body>
+</html>

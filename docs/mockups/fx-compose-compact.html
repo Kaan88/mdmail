@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Composer: the smallest window</title>
+<!--
+  mdmail fixloop proposal (2026-12-13): a compact composer for small windows.
+  One draft (Bcc open, ten files, no recipient yet, Send clicked) is drawn at 520 x 480, 800 x 570 and 1280 x 800.
+  At the smallest width the composer takes its compact arrangement: Send, Attach and More in the bottom bar, the
+  reason Send stopped beside To, formatting in one row, the recipients and the files each on a surface that scrolls
+  inside its own space, and the folder strip stepped aside. Above the cut it is today's composer with two fixes
+  (the reason beside To, the files as one scrollable list).
+  Built on tokens.css, icons.css and kit.css. Everything this page adds is in the <style> below.
+  The "Today" pictures are the reviewer's screenshots (assets/fixloop/). All people and data are made up.
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+[hidden] { display: none !important; }
+
+/* ---- the page around the drawing: the mockup's own furniture, not mdmail ---- */
+.fxp { max-width: 1600px; margin: 0 auto; padding: 64px 28px 80px; display: flex; flex-direction: column; gap: 30px; }
+.fxs { display: flex; flex-direction: column; gap: 12px; }
+.fxs > h2 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: var(--text-title); font-weight: var(--weight-semibold); }
+.fxs > h2 .no { flex: none; width: 24px; height: 24px; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: var(--text-caption); display: grid; place-items: center; }
+.lede { margin: 0; max-width: 960px; color: var(--muted); }
+.lede b { color: var(--text); font-weight: var(--weight-semibold); }
+.fxcard { background: var(--card-fill); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 8px 20px; }
+.shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 16px; }
+.shots figure { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.shots img { display: block; max-width: 100%; height: auto; border: 1px solid var(--popup-line); border-radius: var(--sizes-radius); }
+.shots figcaption { font-size: var(--sizes-text-small); color: var(--muted); }
+.mk .fx-states { display: flex; gap: 4px; flex: none; }
+
+/* numbered marks that tie the drawing to the legend */
+.co { position: absolute; top: -9px; right: -9px; z-index: 16; width: 20px; height: 20px; border-radius: 10px; background: var(--text); color: var(--page);
+  font-size: 11px; font-weight: var(--weight-semibold); line-height: 20px; text-align: center; box-shadow: 0 0 0 2px var(--page); pointer-events: none; }
+.co.inl { position: static; flex: none; box-shadow: none; }
+.co.br { top: auto; right: -5px; bottom: -5px; }
+.co.tl { right: auto; left: -9px; top: -5px; }
+.co-wrap { position: relative; display: inline-flex; flex: none; }
+.fxlegend { margin: 0; padding: 10px 20px; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: var(--sizes-text-menu); }
+.fxlegend li { display: flex; align-items: center; gap: 10px; }
+.fxlegend b { font-weight: var(--weight-semibold); }
+.fxlegend[data-size="wide"] .c-only { opacity: .5; }
+.fxlegend .c-only span:last-child::after { content: "\00a0(520 only)"; font-size: var(--text-caption); color: var(--muted); font-weight: var(--weight-regular); }
+
+/* the page's own controls (not a screen) */
+.fxctl { display: flex; align-items: center; gap: 8px 24px; flex-wrap: wrap; padding: 10px 16px; border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--text) 4%, var(--title)); box-shadow: inset 0 0 0 1px var(--line); }
+.fxctl .mt { flex: none; font-size: var(--text-label); font-weight: var(--weight-semibold); color: var(--muted); letter-spacing: .02em; text-transform: uppercase; }
+.fxctl .kv { display: inline-flex; gap: 6px; align-items: baseline; font-size: var(--sizes-text-small); color: var(--text); }
+.fxctl .kv > b { color: var(--muted); font-weight: var(--weight-regular); }
+.fxtog { height: 26px; padding: 0 12px; border-radius: var(--sizes-radius); border: 1px solid var(--edge-strong); background: var(--button-fill); color: var(--text); font: var(--sizes-text-small) var(--font-ui); cursor: pointer; }
+.fxtog:hover { background: var(--hover); }
+.fxtog[aria-pressed="true"] { background: var(--on); border-color: var(--accent); }
+#zoomTog { margin-left: auto; }
+.statehint { margin: 0; font-size: var(--sizes-text-menu); color: var(--muted); }
+.statehint b { color: var(--text); font-weight: var(--weight-semibold); }
+
+/* ---- the window, drawn at three sizes ---- */
+.deskwrap { overflow-x: auto; padding: 4px 0 14px; }
+.desk { display: flex; justify-content: center; width: max-content; min-width: 100%; margin: 0 auto; padding: 8px; }
+.appmark.narrow { width: auto; }
+
+/* the composer's pieces, shared by every size */
+.cwrap { display: flex; flex-direction: column; }
+.rcpt { flex: none; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--thumb) transparent; }
+.tin { flex: 1; min-width: 36px; min-height: 28px; padding: 0 6px; border-radius: var(--radius-control); border-bottom: 2px solid transparent; outline: none;
+  white-space: nowrap; overflow: hidden; cursor: text; }
+.cfield:focus-within .tin { border-bottom-color: var(--accent); }
+.cfield.err:focus-within .tin { border-bottom-color: var(--error-ink); }
+.ferr { display: inline-flex; align-items: center; gap: 6px; flex: none; color: var(--error-ink); font-size: var(--sizes-text-small); white-space: nowrap; }
+.ferr .ic { color: var(--error-ink); }
+.fromdd { min-width: 0; }
+.fromdd > .ell { min-width: 0; }
+.files { flex: none; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 4px; padding: 6px 12px; border-top: 1px solid var(--line);
+  overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--thumb) transparent; }
+.fxfile { flex: none; height: 28px; max-width: 100%; display: inline-flex; align-items: center; gap: 8px; padding: 0 4px; border: 1px solid var(--line);
+  border-radius: var(--radius-control); background: var(--card-fill); }
+.files.tight .fxfile { max-width: calc(50% - 2px); }
+.files.tight .co.inl + .fxfile { max-width: calc(100% - 24px); }
+.files.can, .rcpt.can { box-shadow: inset 0 -10px 8px -8px color-mix(in srgb, var(--text) 45%, transparent); }
+.fxfile .ficon { flex: none; width: 20px; height: 20px; border-radius: var(--radius-check); display: grid; place-items: center; color: #fff; }
+.fxfile .n { min-width: 0; font-size: var(--sizes-text-small); }
+.fxfile .s { flex: none; font-size: var(--text-caption); color: var(--muted); }
+.fxfile .btn { flex: none; width: 24px; height: 24px; }
+.cwrap .editor[contenteditable] { outline: none; overflow-y: auto; min-height: 56px; scrollbar-width: thin; scrollbar-color: var(--thumb) transparent; }
+.cwrap .editor ::selection { background: var(--selection); color: #fff; }
+.qline { margin-top: 10px !important; }
+.qpill { display: inline-flex; gap: 3px; padding: 4px 8px; border-radius: 10px; background: color-mix(in srgb, var(--text) 10%, var(--page)); vertical-align: middle; }
+.qpill i { width: 3px; height: 3px; border-radius: 50%; background: var(--muted); }
+.sidebar.folded .badge.quiet { background: var(--hover); color: var(--muted); }
+
+/* the compact arrangement, below the width cut */
+.cfmt { height: 37px; }
+.ctitle { display: inline-flex; align-items: center; gap: 8px; padding: 0 6px 0 4px; font-weight: var(--weight-semibold); white-space: nowrap; }
+.cbar { height: 49px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 8px 0 12px; border-top: 1px solid var(--line); }
+.mwrap { position: relative; display: inline-flex; flex: none; }
+.mwrap > .menu { left: 0; top: auto; bottom: calc(100% + 6px); }
+.mwrap.right > .menu { left: auto; right: 0; }
+.mwrap.down > .menu { top: calc(100% + 6px); bottom: auto; }
+.fxmore { min-width: 216px; }
+.fxmore .mi.danger, .fxmore .mi.danger > .lead { color: var(--error-ink); }
+.rail .fchev { position: absolute; bottom: 3px; left: 50%; width: 8px; height: 8px; margin-left: -4px; color: var(--accent); }
+.foldermenu { left: 48px; top: 44px; min-width: 220px; }
+.foldermenu .indent { padding-left: 48px; }
+.content .toasts { bottom: 64px; }
+.content .toast { width: max-content; max-width: calc(100% - 32px); height: auto; min-height: var(--toast-h); padding: 6px 18px; white-space: normal; }
+
+/* the rest of the page */
+.try { margin: 0; padding: 6px 20px; list-style: none; display: flex; flex-direction: column; }
+.try li { display: flex; align-items: flex-start; gap: 12px; padding: 8px 0; font-size: var(--sizes-text-menu); }
+.try li + li { border-top: 1px solid var(--line); }
+.try .n { flex: none; width: 22px; height: 22px; border-radius: 11px; background: var(--on); color: var(--text); font-size: var(--text-caption); font-weight: var(--weight-semibold); display: grid; place-items: center; margin-top: 1px; }
+.try .st { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: var(--sizes-radius); background: var(--keycap-fill); border: 1px solid var(--keycap-edge); font-size: var(--sizes-text-small); white-space: nowrap; vertical-align: 1px; }
+.dec { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 12px; }
+.dq { padding: 12px 18px 6px; display: flex; flex-direction: column; }
+.dq h3 { margin: 0; font-size: var(--sizes-text-menu); font-weight: var(--weight-semibold); }
+.dq .why { margin: 2px 0 6px; color: var(--muted); font-size: var(--sizes-text-small); }
+.opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.opt .radio { margin-top: 3px; }
+.opt .t { flex: 1; min-width: 0; }
+.opt .l1 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.opt .l1 b { font-weight: var(--weight-semibold); }
+.rec { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-size: 10.5px; font-weight: var(--weight-semibold); letter-spacing: .02em; }
+.same { margin: 0; padding: 6px 20px; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 0 32px; }
+.same li { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; font-size: var(--sizes-text-menu); }
+.same li .ic { color: var(--success-ink); margin-top: 3px; }
+</style>
+<style>
+/* two icons the shared set does not have: the composer's Proofread spelling glyph and its Templates glyph, on the same 16 grid */
+.ic-proof { --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.5 10l3-7 3 7M2.7 7.5h3.6M7.5 11l2 2 5-5' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.ic-tpl { --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1l1.5 4.5L14 7l-4.5 1.5L8 13 6.5 8.5 2 7l4.5-1.5L8 1zM13 10v5m-2.5-2.5h5' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+</style>
+</head>
+<body>
+<div class="mk">
+  <a href="rd-index.html">&larr; Redesign</a>
+  <span class="mk-t">Composer: the smallest window</span>
+  <span class="mk-n">Today the smallest window leaves the draft hardly any room, and Send can stop with no visible reason. The same draft is drawn at three sizes.</span>
+  <span class="fx-states" id="states">
+    <button type="button" data-w="520" aria-pressed="true">520 &times; 480</button>
+    <button type="button" data-w="800" aria-pressed="false">800 &times; 570</button>
+    <button type="button" data-w="1280" aria-pressed="false">1280 &times; 800</button>
+  </span>
+  <button type="button" id="mk-theme" aria-pressed="false">Dark</button>
+</div>
+
+<main class="fxp">
+
+<section class="fxs">
+  <h2><span class="no">1</span>Today</h2>
+  <p class="lede">At the smallest window, 520 &times; 480, two navigation strips, a formatting bar that wraps and a full action bar leave the draft hardly any room. Send can stop with nothing on screen saying why, and with ten files only three have a row.</p>
+  <div class="shots">
+    <figure>
+      <img src="assets/fixloop/minimum-send-error.png" width="520" height="480" alt="The composer at 520 by 480 after Send was clicked with no recipient: no message explains why">
+      <figcaption>520 &times; 480 after Send was clicked with no recipient. Nothing says why it did not go.</figcaption>
+    </figure>
+    <figure>
+      <img src="assets/fixloop/attachment-list-expanded.png" width="520" height="480" alt="The composer at 520 by 480 with ten files opened out: three rows and a plus four more chip">
+      <figcaption>The same window with ten files opened out: three rows, then "+4 more", and four files with no row at all.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">2</span>The proposal</h2>
+  <p class="lede">At the smallest window <b>Send, Attach and the reason Send stopped stay visible</b>. Formatting folds into <b>one row</b>, the other actions go under <b>More</b>, and the recipients and the files each get <b>a surface that scrolls inside its own space</b>, so neither can take the draft's room. Wider windows keep today's composer, with two fixes: the reason sits <b>beside To</b>, and the files are one list.</p>
+
+  <div class="fxctl">
+    <span class="mt">The draft drawn here (not part of the screen)</span>
+    <span class="kv"><b>Window</b><span id="mSize">520 &times; 480</span></span>
+    <span class="kv"><b>Recipients</b><span id="mTo">none yet, Bcc open</span></span>
+    <span class="kv"><b>Files</b><span id="mFiles">10</span></span>
+    <span class="kv"><b>Arrangement</b><span id="mMode">compact</span></span>
+    <button type="button" class="fxtog" id="zoomTog" aria-pressed="false" title="Show the window at its real size (the page then scrolls sideways)">Full size</button>
+  </div>
+
+  <div class="deskwrap" id="deskwrap">
+    <div class="desk" id="desk">
+      <div class="win" id="win" aria-label="mdmail window"></div>
+    </div>
+  </div>
+
+  <p class="statehint" id="stateHint"></p>
+  <ul class="fxlegend fxcard" id="legend" data-size="compact">
+    <li class="c-only"><span class="co inl">1</span><span><b>Send, Attach and More</b> are always in the bottom bar.</span></li>
+    <li><span class="co inl">2</span><span><b>The reason Send stopped sits beside To</b>, and the cursor jumps there. "Draft saved" keeps its own place, so saving never clears it.</span></li>
+    <li><span class="co inl">3</span><span><b>Files are one list that scrolls</b> inside its own space: two rows at the smallest size, three on wider windows. Every file keeps its &times;.</span></li>
+    <li class="c-only"><span class="co inl">4</span><span><b>One strip for navigation.</b> At the smallest width the folder strip steps aside while you write. The Mail button on the rail opens the folder list.</span></li>
+    <li class="c-only"><span class="co inl">5</span><span><b>Formatting in one row.</b> The rest is under &ctdot; at the end of the row.</span></li>
+    <li class="c-only"><span class="co inl">6</span><span><b>The title moved into the formatting row</b>, and Close sits at the right of the bottom bar.</span></li>
+  </ul>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">3</span>What to try</h2>
+  <ol class="try fxcard">
+    <li><span class="n">1</span><span>Switch <span class="st">520 &times; 480</span>, <span class="st">800 &times; 570</span> and <span class="st">1280 &times; 800</span>. It is the same draft each time: Bcc open, ten files, no recipient yet.</span></li>
+    <li><span class="n">2</span><span>At 520, scroll the files: all ten are there and each has its &times;. Remove one.</span></li>
+    <li><span class="n">3</span><span>Click <b>Send</b> with To still empty: the reason stays beside To and the cursor jumps there. "Draft saved" stays in its own place at the bottom.</span></li>
+    <li><span class="n">4</span><span>Type a name in To: the red message goes. Click <b>Cc</b>: the rows scroll inside their own area and the body keeps its room.</span></li>
+    <li><span class="n">5</span><span>At 520, click <b>More</b> in the bottom bar: send later, receipts, filing, templates, AI and the rest are all there. Tick a receipt, then switch to 1280: the same choice is on there.</span></li>
+    <li><span class="n">6</span><span>Click &ctdot; at the end of the formatting row: the rest of the formatting.</span></li>
+    <li><span class="n">7</span><span>At 520, click the Mail icon on the rail: the folder list opens.</span></li>
+    <li><span class="n">8</span><span>Switch <b>Dark</b> in the bar above.</span></li>
+  </ol>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">4</span>Decisions for you</h2>
+  <p class="lede">Each one starts with the choice we would make.</p>
+  <div class="dec">
+    <div class="fxcard dq">
+      <h3>The folder strip at the smallest width</h3>
+      <p class="why">It takes 52 of the 520 px, and opening a folder while you write only sets the draft aside.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>It steps aside while you write</b><span class="rec">Recommended</span></span><br>The Mail button on the rail opens the folder list. It comes back as soon as the draft is closed.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>It stays</b></span><br>Only the composer changes. The draft keeps today's width.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Where the compact arrangement starts</h3>
+      <p class="why">The usual composer needs about 640 px for its two bars.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>Below 640 px wide</b><span class="rec">Recommended</span></span><br>Only the smallest window uses it. 800 &times; 570 keeps today's composer.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Below 800 px wide</b></span><br>The middle size uses it too, so the composer looks the same on every small window.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>The title strip</h3>
+      <p class="why">It is 44 of the 440 px the draft has.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>The title moves into the formatting row</b><span class="rec">Recommended</span></span><br>Close sits at the right of the bottom bar. The draft gets the strip's whole height.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Keep the strip</b></span><br>As today, above From. The body loses about two lines at the smallest size.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Send's arrow</h3>
+      <p class="why">Today the arrow half of Send opens Send later.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>One Send button; Send later goes under More</b><span class="rec">Recommended</span></span><br>Next to Send there is only Attach, so nothing is hit by mistake on a small window.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Keep the arrow half</b></span><br>Schedule stays one click away. Only receipts, filing, templates and AI go under More.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Files at every size</h3>
+      <p class="why">"+N more" can promise rows it never shows.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>One list that scrolls inside its own space</b><span class="rec">Recommended</span></span><br>Two rows at the smallest size, three on wider windows. No "+N more".</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Keep three and "+N more"</b></span><br>But the button opens the whole list, and "Show fewer" closes it.</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">5</span>What stays the same</h2>
+  <ul class="same fxcard">
+    <li><i class="ic ic-check"></i><span>Above the cut, the composer looks as today, apart from the two fixes: the reason beside To and the files as one list.</span></li>
+    <li><i class="ic ic-check"></i><span>Every action still exists. Under More it is one click further, never gone.</span></li>
+    <li><i class="ic ic-check"></i><span>Send, Attach, the Cc and Bcc links, From's Override and the subject's &times; are where they are today.</span></li>
+    <li><i class="ic ic-check"></i><span>Send checks and warnings, Undo Send, the schedule dialog and the discard confirmation are not touched.</span></li>
+    <li><i class="ic ic-check"></i><span>Files keep their name, size, upload progress and &times;.</span></li>
+    <li><i class="ic ic-check"></i><span>Nothing outside the composer changes. The folder strip only steps aside while a draft is open in a narrow window.</span></li>
+    <li><i class="ic ic-check"></i><span>Keyboard shortcuts are the same.</span></li>
+  </ul>
+</section>
+
+</main>
+
+<script>
+(function () {
+  var doc = document, root = doc.documentElement;
+  function q(s, r) { return (r || doc).querySelector(s); }
+  function qa(s, r) { return Array.prototype.slice.call((r || doc).querySelectorAll(s)); }
+  function rd(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function wr(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+
+  /* Light / Dark, as on every mockup */
+  var hsh = location.hash;
+  var t = /dark/.test(hsh) ? 'dark' : (/light/.test(hsh) ? 'light' : (rd('bb-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')));
+  root.dataset.theme = t;
+  var tb = doc.getElementById('mk-theme');
+  tb.setAttribute('aria-pressed', t === 'dark');
+  tb.onclick = function () { t = root.dataset.theme === 'dark' ? 'light' : 'dark'; root.dataset.theme = t; wr('bb-theme', t); tb.setAttribute('aria-pressed', t === 'dark'); };
+
+  /* ---- the one draft, drawn at three sizes ---- */
+  var CUT = 640, WH = { 520: 480, 800: 570, 1280: 800 };
+  var NAMES = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+  var SIZES = ['510 KB', '410 KB', '370 KB', '410 KB', '460 KB', '380 KB', '410 KB', '520 KB', '410 KB', '400 KB'];
+  var D = {
+    size: 520, cc: false, bcc: true, to: '', err: true, menu: null, status: 'Draft saved 10:44',
+    files: NAMES.map(function (n, i) { return { n: n + '-venue-confirmation.pdf', s: SIZES[i] }; }),
+    opts: { receipt: false, dsn: false, fileIn: false, high: false, proof: true }
+  };
+  var CAPS = '<span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span>';
+  var co = function (n, cls) { return '<span class="co ' + (cls || '') + '">' + n + '</span>'; };
+  function coWrap(n, inner) { return '<span class="co-wrap">' + inner + co(n) + '</span>'; }
+  function tick(on) { return on ? '<i class="ic ic-check s14"></i>' : ''; }
+
+  function titlebar(w) {
+    var mark = w < 600 ? ' style="width:auto"' : (w < 1000 ? ' style="width:92px"' : '');
+    var search = w < 600 ? 172 : (w < 1000 ? 200 : 520);
+    return '<header class="titlebar"><span class="appmark' + (w < 1000 ? ' narrow' : '') + '"' + mark + '><i class="ic ic-mail"></i>mdmail</span>' +
+      '<span class="field search" style="width:' + search + 'px"><i class="ic ic-search"></i><span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span>' + CAPS + '</header>';
+  }
+  function rail(compact) {
+    return '<nav class="rail">' +
+      '<span class="rail-btn on"' + (compact ? ' data-act="folders" title="Mail. Click for the folder list"' : ' title="Mail"') + '><i class="ic ic-mail s20"></i><span class="badge">23</span>' +
+      (compact ? '<i class="ic ic-down s12 fchev"></i>' + co(4, 'br') : '') + '</span>' +
+      '<span class="rail-btn" title="Calendar"><i class="ic ic-calendar s20"></i></span>' +
+      '<span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span>' +
+      '<span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span>' +
+      '<span class="spacer"></span>' +
+      '<span class="rail-btn" title="Assistant"><i class="ic ic-sparkle s20"></i></span>' +
+      '<span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i><span class="dot"></span></span>' +
+      '<span class="rail-btn" title="Settings"><i class="ic ic-gear s20"></i></span>' +
+      '<span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28">RA</span></span>' +
+      (D.menu === 'folders' ? foldersMenu() : '') + '</nav>';
+  }
+  function foldersMenu() {
+    var row = function (ic, name, n, indent) {
+      return '<div class="mi' + (indent ? ' indent' : '') + '" data-m="folder" data-name="' + name + '"><span class="lead"><i class="ic ' + ic + '"></i></span>' + name + (n ? '<span class="hint">' + n + '</span>' : '') + '</div>';
+    };
+    return '<div class="menu foldermenu" role="menu" aria-label="Folders">' +
+      row('ic-inbox', 'Inbox', 23) + row('ic-star', 'Starred') + row('ic-draft', 'Drafts', 2) + row('ic-send', 'Sent') + row('ic-clock', 'Scheduled', 1) +
+      row('ic-archive', 'Archive', 7) + row('ic-spam', 'Spam') + row('ic-delete', 'Trash') + '<div class="msep"></div>' +
+      row('ic-folder fc-folder', 'Projects', 16) + row('ic-folder fc-folder', 'Q3 report', 10, 1) + row('ic-folder fc-folder', 'Offsite', 6, 1) +
+      row('ic-folder fc-folder', 'Receipts', 14) + row('ic-folder fc-folder', 'Travel', 8) + '</div>';
+  }
+  function sidebarFull() {
+    var r = function (ic, name, n, strong) { return '<div class="row"><i class="ic ' + ic + '"></i><span class="ell">' + name + '</span>' + (n ? '<span class="count' + (strong ? ' strong' : '') + '">' + n + '</span>' : '') + '</div>'; };
+    return '<aside class="sidebar"><div class="hstack" style="gap:6px;padding:4px 0 6px 2px"><span class="btn accent grow" style="justify-content:flex-start;padding:0 14px" title="Compose (c)"><i class="ic ic-edit"></i><span>Compose</span></span></div>' +
+      '<div class="scroll">' + r('ic-inbox', 'Inbox', 23, 1) + r('ic-star', 'Starred') + r('ic-draft', 'Drafts', 2) + r('ic-send', 'Sent') + r('ic-clock', 'Scheduled', 1) + r('ic-archive', 'Archive', 7) + r('ic-spam', 'Spam', 3) + r('ic-delete', 'Trash') +
+      '<div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Folders</span><span class="act"><span class="btn subtle xs icon"><i class="ic ic-plus s12"></i></span></span></div>' +
+      r('ic-folder fc-folder', 'Projects', 16) + '<div class="row indent2"><i class="ic ic-folder fc-folder"></i><span>Q3 report</span><span class="count">10</span></div><div class="row indent2"><i class="ic ic-folder fc-folder"></i><span>Offsite</span><span class="count">6</span></div>' +
+      r('ic-folder fc-folder', 'Receipts', 14) + r('ic-folder fc-folder', 'Travel', 8) +
+      '<div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Tags</span></div>' +
+      ['Work|var(--tag-blue)', 'Urgent|var(--tag-red)', 'Receipts|var(--tag-green)', 'Travel|var(--tag-purple)', 'News|var(--tag-teal)'].map(function (x) { var p = x.split('|'); return '<div class="row"><span class="tagdot" style="background:' + p[1] + ';margin:0 4px"></span><span>' + p[0] + '</span></div>'; }).join('') +
+      '<div class="sbar"><i style="top:4%;height:46%"></i></div></div>' +
+      '<div style="padding:10px 10px 0;display:flex;flex-direction:column;gap:6px"><div class="hstack" style="justify-content:space-between;font-size:var(--text-caption);color:var(--muted)"><span>Storage</span><span>2.1 GB of 10 GB</span></div><div class="progress"><i style="width:21%"></i></div></div></aside>';
+  }
+  function sidebarFolded() {
+    var r = function (ic, name, n) { return '<div class="row" title="' + name + '"><i class="ic ' + ic + '"></i>' + (n ? '<span class="badge quiet">' + n + '</span>' : '') + '</div>'; };
+    return '<aside class="sidebar folded"><div class="scroll">' + r('ic-inbox', 'Inbox', 23) + r('ic-star', 'Starred') + r('ic-draft', 'Drafts', 2) + r('ic-send', 'Sent') + r('ic-clock', 'Scheduled', 1) +
+      r('ic-archive', 'Archive', 7) + r('ic-spam', 'Spam') + r('ic-delete', 'Trash') + '<div style="height:10px"></div>' + r('ic-folder', 'Folders', 16) + r('ic-chev-double', 'Open the sidebar') + '</div></aside>';
+  }
+  function sidebar(w) { return w >= 1000 ? sidebarFull() : (w >= 600 ? sidebarFolded() : ''); }
+
+  /* ---- the composer ---- */
+  function rows(compact, marks) {
+    var from = '<div class="cfield"><span class="k">From</span><span class="grow fromdd"><span class="dropdown ell" style="border-color:transparent;background:none;padding-left:0;min-width:0"><span class="av t8 s16">R</span>&nbsp;Robin Ashgrove &lt;robin@example.com&gt;</span></span><span class="link small">Override</span></div>';
+    var to = '<div class="cfield' + (D.err ? ' err' : '') + '"><span class="k">To</span><span class="tin" contenteditable="true" data-fld="to" role="textbox" aria-label="To">' + D.to + '</span>' +
+      (D.err ? '<span class="ferr"><i class="ic ic-error"></i>Add at least one recipient' + (marks ? co(2, 'inl') : '') + '</span>' : '') +
+      (D.cc ? '' : '<span class="link small" data-act="cc">Cc</span>') + (D.bcc ? '' : '<span class="link small" data-act="bcc">Bcc</span>') + '</div>';
+    var cc = D.cc ? '<div class="cfield"><span class="k">Cc</span><span class="tin" contenteditable="true" data-fld="cc" role="textbox" aria-label="Cc"></span></div>' : '';
+    var bcc = D.bcc ? '<div class="cfield"><span class="k">Bcc</span><span class="tin" contenteditable="true" data-fld="bcc" role="textbox" aria-label="Bcc"></span></div>' : '';
+    var subj = '<div class="cfield"><span class="k">Subject</span><span class="grow ell" style="font-weight:600">Re: Q3 planning: draft agenda for Thursday</span><span class="btn subtle sm icon" title="Clear the subject"><i class="ic ic-close s12"></i></span></div>';
+    return '<div class="rcpt" style="max-height:' + (compact ? 160 : 240) + 'px">' + from + to + cc + bcc + subj + '</div>';
+  }
+  function fmtFull() {
+    return '<div class="fmtbar"><span class="dropdown" style="width:84px">Body</span><span class="dropdown" style="width:52px">14</span><span class="sep-v"></span>' +
+      '<span class="btn subtle icon on"><i class="ic ic-bold"></i></span><span class="btn subtle icon"><i class="ic ic-italic"></i></span><span class="btn subtle icon"><i class="ic ic-underline"></i></span><span class="btn subtle icon"><i class="ic ic-strike"></i></span>' +
+      '<span class="sep-v"></span><span class="btn subtle icon"><i class="ic ic-list-bullet"></i></span><span class="btn subtle icon"><i class="ic ic-list-num"></i></span><span class="btn subtle icon"><i class="ic ic-quote"></i></span><span class="btn subtle icon"><i class="ic ic-link"></i></span><span class="btn subtle icon"><i class="ic ic-image"></i></span><span class="btn subtle icon"><i class="ic ic-table"></i></span>' +
+      '<span class="sep-v"></span><span class="btn subtle icon on" title="Spelling and grammar"><i class="ic ic-spell"></i></span><span class="btn subtle icon"><i class="ic ic-more"></i></span></div>';
+  }
+  function fmtCompact() {
+    var m = D.menu === 'fmt' ? '<div class="menu fxmore" role="menu" aria-label="More formatting">' +
+      '<div class="mi"><span class="lead"><i class="ic ic-strike"></i></span>Strikethrough<span class="hint">Ctrl+Shift+X</span></div>' +
+      '<div class="mi"><span class="lead"><i class="ic ic-code"></i></span>Inline code<span class="hint">Ctrl+E</span></div>' +
+      '<div class="mi"><span class="lead"></span>Decrease indent<span class="hint">Shift+Tab</span></div>' +
+      '<div class="mi"><span class="lead"></span>Increase indent<span class="hint">Tab</span></div>' +
+      '<div class="mi"><span class="lead"><i class="ic ic-quote"></i></span>Block quote<span class="hint">Ctrl+Shift+Q</span></div>' +
+      '<div class="mi"><span class="lead"></span>Clear formatting<span class="hint">Ctrl+Shift+F4</span></div></div>' : '';
+    return '<div class="fmtbar cfmt"><span class="ctitle"><i class="ic ic-reply-all acc"></i><b>Reply all</b></span><span class="sep-v"></span>' +
+      '<span class="dropdown" style="width:84px">Body</span><span class="sep-v"></span>' +
+      '<span class="btn subtle icon on"><i class="ic ic-bold"></i></span><span class="btn subtle icon"><i class="ic ic-italic"></i></span><span class="btn subtle icon"><i class="ic ic-underline"></i></span>' +
+      '<span class="sep-v"></span><span class="btn subtle icon"><i class="ic ic-list-bullet"></i></span><span class="btn subtle icon"><i class="ic ic-link"></i></span>' +
+      '<span class="sep-v"></span><span class="btn subtle icon on" title="Spelling and grammar"><i class="ic ic-spell"></i></span>' +
+      '<span class="mwrap right down"><span class="btn subtle icon' + (D.menu === 'fmt' ? ' on' : '') + '" data-act="fmt" title="More formatting"><i class="ic ic-more"></i></span>' + co(5, 'tl') + m + '</span></div>';
+  }
+  function body() {
+    return '<div class="editor" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="Message body"><p>Meeting confirmed.</p>' +
+      '<p class="qline small">On Sun 13 Dec 2026, 10:42, Ada Fernwood &lt;ada.fernwood@example.com&gt; wrote:</p><span class="qpill" contenteditable="false"><i></i><i></i><i></i></span></div>';
+  }
+  function files(compact, marks) {
+    return '<div class="files' + (compact ? ' tight' : '') + '" style="max-height:' + (compact ? 72 : 108) + 'px" aria-label="Attached files">' + (marks ? co(3, 'inl') : '') +
+      D.files.map(function (f, i) {
+        return '<span class="fxfile"><span class="ficon bg-pdf"><i class="ic ic-pdf s12"></i></span><span class="n ell">' + f.n + '</span><span class="s">' + f.s + '</span><span class="btn subtle xs icon" data-rm="' + i + '" title="Remove ' + f.n + '"><i class="ic ic-close s10"></i></span></span>';
+      }).join('') + '</div>';
+  }
+  function footFull() {
+    var o = D.opts;
+    return '<div class="compose-foot"><span class="splitbtn"><span class="btn accent" data-act="send"><i class="ic ic-send"></i><span>Send</span></span><span class="btn accent icon" title="Send later"><i class="ic ic-down s12"></i></span></span>' +
+      '<span style="width:8px"></span><span class="btn subtle icon" title="Attach files"><i class="ic ic-clip"></i></span><span class="btn subtle icon" title="Attach from Files"><i class="ic ic-folder"></i></span><span class="btn subtle icon" title="Templates"><i class="ic ic-tpl"></i></span>' +
+      '<span class="btn subtle lbl' + (o.high ? ' on' : '') + '" title="Priority: ' + (o.high ? 'High' : 'Normal') + ' (click to change)"><i class="ic ic-flag"' + (o.high ? ' style="color:var(--accent)"' : '') + '></i>' + (o.high ? '<span>High</span>' : '') + '</span>' +
+      '<span class="btn subtle icon" title="Options: read receipt, delivery notification"><i class="ic ic-sliders"' + (o.receipt || o.dsn ? ' style="color:var(--accent)"' : '') + '></i></span>' +
+      '<span class="btn subtle lbl' + (o.fileIn ? ' on' : '') + '" title="File in folder: once sent, your message and the one you\'re answering go to this folder"><i class="ic ic-move-to"' + (o.fileIn ? ' style="color:var(--accent)"' : '') + '></i>' + (o.fileIn ? '<span>Q3 report</span>' : '') + '</span>' +
+      '<span class="btn subtle icon' + (o.proof ? ' on' : '') + '" title="Proofread spelling"><i class="ic ic-proof"></i></span>' +
+      '<span class="grow"></span><span class="muted small">' + D.status + '</span><span class="btn subtle icon" title="Discard the draft"><i class="ic ic-delete"></i></span></div>';
+  }
+  function footCompact() {
+    var o = D.opts;
+    var mi = function (k, lead, label) { return '<div class="mi" data-m="' + k + '" role="menuitemcheckbox" aria-checked="' + (!!o[k]) + '"><span class="lead">' + lead + '</span>' + label + '</div>'; };
+    var m = D.menu !== 'more' ? '' :
+      '<div class="menu fxmore" role="menu" aria-label="More actions">' +
+      '<div class="mi" data-m="later"><span class="lead"><i class="ic ic-clock"></i></span>Send later&hellip;</div><div class="msep"></div>' +
+      mi('receipt', tick(o.receipt), 'Request read receipt') + mi('dsn', tick(o.dsn), 'Delivery notification') +
+      mi('fileIn', tick(o.fileIn), o.fileIn ? 'File in Q3 report' : 'File in folder') + '<div class="msep"></div>' +
+      '<div class="mi" data-m="templates"><span class="lead"><i class="ic ic-tpl"></i></span>Templates</div>' +
+      '<div class="mi" data-m="ai"><span class="lead"><i class="ic ic-sparkle"></i></span>AI writing help</div>' +
+      mi('proof', tick(o.proof), 'Proofread spelling') + mi('high', tick(o.high), 'High priority') + '<div class="msep"></div>' +
+      '<div class="mi" data-m="fromfiles"><span class="lead"><i class="ic ic-folder"></i></span>Attach from Files</div><div class="msep"></div>' +
+      '<div class="mi danger" data-m="discard"><span class="lead"><i class="ic ic-delete"></i></span>Discard the draft</div></div>';
+    return '<div class="cbar">' + coWrap(1, '<span class="btn accent" data-act="send"><i class="ic ic-send"></i><span>Send</span></span>') +
+      '<span style="width:8px"></span><span class="btn subtle icon" title="Attach files"><i class="ic ic-clip"></i></span>' +
+      '<span class="mwrap" id="moreWrap"><span class="btn subtle lbl' + (D.menu === 'more' ? ' on' : '') + '" data-act="more" title="More: send later, receipts, filing, templates, AI and the rest"><i class="ic ic-more"></i><span>More</span><i class="ic ' + (D.menu === 'more' ? 'ic-up' : 'ic-down') + ' chev"></i></span>' + m + '</span>' +
+      '<span class="grow"></span><span class="muted small">' + D.status + '</span>' +
+      '<span class="co-wrap">' + co(6, 'tl') + '<span class="btn subtle icon" title="Close (the draft is kept)"><i class="ic ic-close"></i></span></span></div>';
+  }
+  function composer(w, compact) {
+    var marks = true;
+    return '<div class="pane fill cwrap">' + (compact ? '' :
+      '<div class="hstack gap8" style="height:44px;flex:none;padding:0 8px 0 16px;border-bottom:1px solid var(--line)"><i class="ic ic-reply-all acc"></i><b class="grow">Reply all</b><span class="btn subtle sm icon" title="Close (the draft is kept)"><i class="ic ic-close"></i></span></div>') +
+      rows(compact, marks) + (compact ? fmtCompact() : fmtFull()) + body() + files(compact, marks) + (compact ? footCompact() : footFull()) + '</div>';
+  }
+
+  /* ---- drawing ---- */
+  var desk = q('#desk'), wrap = q('#deskwrap'), win = q('#win'), full = { on: false };
+  function topOf(sel) { var e = q(sel); return e ? e.scrollTop : 0; }
+  function render(keep) {
+    var w = D.size, compact = w < CUT;
+    var sc = keep ? { files: topOf('.files'), rcpt: topOf('.rcpt'), body: topOf('.editor') } : null;
+    win.className = 'win' + (compact ? ' compact' : '');
+    win.style.width = w + 'px'; win.style.height = WH[w] + 'px';
+    win.setAttribute('aria-label', 'mdmail window, ' + w + ' by ' + WH[w]);
+    win.innerHTML = titlebar(w) + '<div class="winbody">' + rail(compact) + sidebar(w) + '<main class="content">' + composer(w, compact) + '</main></div>';
+    if (sc) { ['.files', '.rcpt', '.editor'].forEach(function (s) { var e = q(s); if (e) e.scrollTop = sc[s.slice(1)]; }); }
+    var mw = q('#moreWrap');
+    if (mw && compact) { var m = q('.menu', mw); if (m) m.style.left = Math.min(0, 8 - mw.offsetLeft) + 'px'; }
+    qa('#states button').forEach(function (b) { b.setAttribute('aria-pressed', String(+b.dataset.w === w)); });
+    q('#mSize').innerHTML = w + ' &times; ' + WH[w];
+    q('#mTo').textContent = D.to.trim() ? D.to.trim() + (D.bcc ? ', Bcc open' : '') : 'none yet' + (D.bcc ? ', Bcc open' : '');
+    q('#mFiles').textContent = D.files.length;
+    q('#mMode').textContent = compact ? 'compact' : 'today\u2019s composer';
+    q('#stateHint').innerHTML = compact
+      ? '<b>' + w + ' &times; ' + WH[w] + ', the smallest window.</b> Bcc is open, ten files are attached and Send was clicked with no recipient. Send, Attach and the reason are all on screen.'
+      : '<b>' + w + ' &times; ' + WH[w] + '.</b> Today\u2019s composer, with the reason beside To and the files as one list that scrolls.';
+    q('#legend').dataset.size = compact ? 'compact' : 'wide';
+    fit(); scrollHint();
+  }
+  function scrollHint() {
+    ['.files', '.rcpt'].forEach(function (s) { var e = q(s); if (e) e.classList.toggle('can', e.scrollHeight - e.scrollTop - e.clientHeight > 2); });
+  }
+  function fit() {
+    var avail = wrap.clientWidth, nat;
+    desk.style.zoom = '1'; nat = desk.offsetWidth;
+    var z = nat > avail ? Math.max(0.7, Math.floor(avail / nat * 100) / 100) : 1;
+    desk.style.zoom = full.on ? '1' : String(z);
+    q('#zoomTog').hidden = z === 1;
+  }
+  root.addEventListener('resize', fit);
+  q('#zoomTog').addEventListener('click', function () { full.on = !full.on; this.setAttribute('aria-pressed', String(full.on)); fit(); });
+
+  /* ---- acting on it ---- */
+  function toast(msg) {
+    var el = doc.createElement('div');
+    el.className = 'toast';
+    el.innerHTML = '<i class="ic ic-info"></i><span>' + msg + '</span>';
+    q('.content').appendChild(el);
+    el.style.position = 'absolute'; el.style.left = '50%'; el.style.transform = 'translateX(-50%)'; el.style.bottom = (D.size < CUT ? 58 : 66) + 'px'; el.style.zIndex = 36;
+    setTimeout(function () { el.remove(); }, 3600);
+  }
+  function act(a) {
+    if (a === 'more' || a === 'fmt' || a === 'folders') { D.menu = D.menu === a ? null : a; render(true); }
+    else if (a === 'cc' || a === 'bcc') { D[a] = true; D.menu = null; render(); }
+    else if (a === 'send') {
+      if (!D.to.trim()) {
+        D.err = true; render(true);
+        var tf = q('[data-fld="to"]'); if (tf) tf.focus({ preventScroll: true });
+        toast('Send stopped. The reason is beside <b>To</b>.');
+      } else { toast('In this mockup nothing is sent.'); }
+    }
+  }
+  doc.addEventListener('click', function (e) {
+    var el, tgt = e.target;
+    if (tgt.closest && tgt.closest('#mk-theme')) return;
+    if ((el = tgt.closest('#states [data-w]'))) { D.size = +el.dataset.w; D.menu = null; render(); return; }
+    if ((el = tgt.closest('.zoom'))) return;
+    if ((el = tgt.closest('[data-rm]'))) { D.files.splice(+el.dataset.rm, 1); render(true); return; }
+    if ((el = tgt.closest('[data-m]'))) {
+      var k = el.dataset.m;
+      if (k in D.opts) { D.opts[k] = !D.opts[k]; render(true); }
+      else if (k === 'later') { D.menu = null; render(true); toast('<b>Send later</b> opens the schedule dialog, as today.'); }
+      else if (k === 'folder') { D.menu = null; render(true); toast('As today, the draft is set aside as a chip and <b>' + el.dataset.name + '</b> opens.'); }
+      else { D.menu = null; render(true); toast('This opens ' + el.textContent.trim() + ', as today.'); }
+      return;
+    }
+    if ((el = tgt.closest('[data-act]'))) { act(el.dataset.act); return; }
+    if (D.menu && !tgt.closest('.menu')) { D.menu = null; render(true); }
+  });
+  doc.addEventListener('scroll', scrollHint, true);
+  doc.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target.closest && e.target.closest('.tin')) e.preventDefault();
+    if (e.key === 'Escape' && D.menu) { D.menu = null; render(true); }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || '').toLowerCase() === 'k') e.preventDefault();
+  });
+  doc.addEventListener('input', function (e) {
+    var el = e.target.closest ? e.target.closest('.tin') : null;
+    if (!el || el.dataset.fld !== 'to') return;
+    D.to = el.textContent;
+    q('#mTo').textContent = D.to.trim() ? D.to.trim() + ', Bcc open' : 'none yet, Bcc open';
+    if (D.to.trim() && D.err) {
+      D.err = false;
+      var cf = el.closest('.cfield'); cf.classList.remove('err');
+    }
+  });
+  doc.addEventListener('paste', function (e) {
+    var cd = e.clipboardData;
+    var txt = cd && cd.getData ? cd.getData('text/plain') : '';
+    e.preventDefault();
+    if (txt && e.target.closest && e.target.closest('[contenteditable]')) doc.execCommand('insertText', false, txt.replace(/\r?\n/g, ' '));
+  });
+
+  /* the page opens on the acceptance case: the smallest window, Bcc open, ten files, no recipient, Send clicked */
+  render();
+  var tf = q('[data-fld="to"]'); if (tf) tf.focus({ preventScroll: true });
+  if (doc.fonts && doc.fonts.ready) doc.fonts.ready.then(fit);
+})();
+</script>
+</body>
+</html>

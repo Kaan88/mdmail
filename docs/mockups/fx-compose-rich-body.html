@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Composer: pictures and code in the body</title>
+<!--
+  mdmail fixloop proposal (2026-12-13): images and code in the body.
+  A picture pasted or dropped into the body is shown where it sits in the text, with Small / Medium / Full and
+  Remove beside it. The style menu gets a last entry, Code block: a monospace block that keeps line breaks and
+  indentation while you edit, paste, save and send. The "After sending" view is drawn from the draft as it is
+  at that moment, so what you format is what goes out.
+  Built on tokens.css, icons.css and kit.css. Everything this page adds is in the <style> below.
+  The "Today" pictures are the reviewer's screenshots (assets/fixloop/). All people and data are made up.
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+[hidden] { display: none !important; }
+
+/* ---- the page around the drawing: the mockup's own furniture, not mdmail ---- */
+.fxp { max-width: 1600px; margin: 0 auto; padding: 64px 28px 80px; display: flex; flex-direction: column; gap: 30px; }
+.fxs { display: flex; flex-direction: column; gap: 12px; }
+.fxs > h2 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: var(--text-title); font-weight: var(--weight-semibold); }
+.fxs > h2 .no { flex: none; width: 24px; height: 24px; border-radius: 12px; background: var(--accent); color: var(--on-accent); font-size: var(--text-caption); display: grid; place-items: center; }
+.lede { margin: 0; max-width: 960px; color: var(--muted); }
+.lede b { color: var(--text); font-weight: var(--weight-semibold); }
+.fxcard { background: var(--card-fill); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 8px 20px; }
+.shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 16px; }
+.shots figure { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.shots img { display: block; width: 100%; height: auto; border: 1px solid var(--popup-line); border-radius: var(--sizes-radius); }
+.shots figcaption { font-size: var(--sizes-text-small); color: var(--muted); }
+.mk .fx-states { display: flex; gap: 4px; flex: none; }
+.anno-wrap { position: relative; }
+.anno-wrap img { display: block; }
+.anno { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.anno .ring { fill: none; stroke: #f0a887; stroke-width: 3; }
+.anno .line { fill: none; stroke: #f0a887; stroke-width: 2; stroke-dasharray: 6 5; }
+.anno .tagbox { fill: #af553b; }
+.anno .tagtext { fill: #fff; font: 600 13px "Segoe UI", system-ui, sans-serif; }
+
+/* numbered marks that tie the drawing to the legend */
+.co { position: absolute; top: -9px; right: -9px; z-index: 16; width: 20px; height: 20px; border-radius: 10px; background: var(--text); color: var(--page);
+  font-size: 11px; font-weight: var(--weight-semibold); line-height: 20px; text-align: center; box-shadow: 0 0 0 2px var(--page); pointer-events: none; }
+.co.inl { position: static; flex: none; box-shadow: none; }
+.co.tl { right: auto; left: -9px; top: -5px; }
+.co-wrap { position: relative; display: inline-flex; flex: none; }
+.fxlegend { margin: 0; padding: 10px 20px; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: var(--sizes-text-menu); }
+.fxlegend li { display: flex; align-items: center; gap: 10px; }
+.fxlegend b { font-weight: var(--weight-semibold); }
+
+/* the page's own controls (not a screen) */
+.fxctl { display: flex; align-items: center; gap: 8px 24px; flex-wrap: wrap; padding: 10px 16px; border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--text) 4%, var(--title)); box-shadow: inset 0 0 0 1px var(--line); }
+.fxctl .mt { flex: none; font-size: var(--text-label); font-weight: var(--weight-semibold); color: var(--muted); letter-spacing: .02em; text-transform: uppercase; }
+.fxctl .kv { display: inline-flex; gap: 6px; align-items: baseline; font-size: var(--sizes-text-small); color: var(--text); }
+.fxctl .kv > b { color: var(--muted); font-weight: var(--weight-regular); }
+.fxtog { height: 26px; padding: 0 12px; border-radius: var(--sizes-radius); border: 1px solid var(--edge-strong); background: var(--button-fill); color: var(--text); font: var(--sizes-text-small) var(--font-ui); cursor: pointer; }
+.fxtog:hover { background: var(--hover); }
+.fxtog[aria-pressed="true"] { background: var(--on); border-color: var(--accent); }
+#zoomTog { margin-left: auto; }
+.statehint { margin: 0; font-size: var(--sizes-text-menu); color: var(--muted); }
+.statehint b { color: var(--text); font-weight: var(--weight-semibold); }
+
+/* ---- the window ---- */
+.deskwrap { overflow-x: auto; padding: 4px 0 14px; }
+.desk { display: flex; justify-content: center; width: max-content; min-width: 100%; margin: 0 auto; padding: 8px; }
+[data-fx="sent"] #modeWrite { display: none; }
+[data-fx="write"] #modeSent, [data-fx="menu"] #modeSent { display: none; }
+.rscroll { flex: 1; min-height: 0; overflow: hidden; position: relative; }
+.rmsg { padding-bottom: 24px; }
+
+/* the body: one editor whose blocks the style menu can change */
+.editor[contenteditable] { outline: none; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--thumb) transparent; }
+.editor ::selection { background: var(--selection); color: #fff; }
+.editor .caret { animation: fxblink 1.1s steps(1) infinite; }
+@keyframes fxblink { 50% { opacity: 0; } }
+.editor .k-h1 { font-size: 24px; font-weight: 700; line-height: 1.3; margin: 8px 0; }
+.editor .k-h2 { font-size: 20px; font-weight: var(--weight-semibold); line-height: 1.3; margin: 8px 0; }
+.editor .k-h3 { font-size: 17px; font-weight: var(--weight-semibold); line-height: 1.3; margin: 8px 0; }
+.k-code { max-width: 680px; margin: 4px 0 12px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 5%, var(--page)); font: 13px/1.45 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.k-code pre { margin: 0; font: inherit; white-space: inherit; overflow-wrap: inherit; }
+
+/* a picture in the body: shown where it sits, with its size controls beside it */
+.imgwrap { position: relative; width: fit-content; max-width: 100%; margin: 4px 0 12px; border-radius: 6px; cursor: default; }
+.imgwrap .banner { display: block; width: var(--w, 360px); max-width: 100%; aspect-ratio: 3 / 1; border-radius: 6px; transition: width var(--motion-normal) var(--ease-decelerate); }
+.imgwrap.sz-s { --w: 180px; } .imgwrap.sz-m { --w: 360px; } .imgwrap.sz-f { --w: 680px; }
+.imgwrap:hover .banner { box-shadow: 0 0 0 2px var(--accent); }
+.imgwrap:focus .banner, .imgwrap.hot .banner { box-shadow: 0 0 0 2px var(--accent), 0 0 0 4px color-mix(in srgb, var(--accent) 35%, transparent); }
+.imgwrap:focus { outline: none; }
+.sizestrip { position: absolute; left: calc(100% + 10px); top: 0; display: none; align-items: center; gap: 6px; padding: 4px; z-index: 8;
+  background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--sizes-radius-popup); box-shadow: var(--shadow-popup); }
+.imgwrap:hover .sizestrip, .imgwrap:focus .sizestrip, .imgwrap:focus-within .sizestrip, .imgwrap.hot .sizestrip { display: inline-flex; }
+.imgwrap.sz-f .sizestrip { left: auto; right: 8px; top: 8px; }
+.sizestrip .seg { height: 26px; background: var(--field); }
+.sizestrip .seg > span { padding: 0 10px; font-size: var(--sizes-text-small); cursor: default; }
+.sizestrip .btn { width: 26px; height: 26px; }
+.btn.subtle.icon.danger-hover:hover { color: var(--error-ink); background: var(--error-fill); }
+.imgwrap > .co { top: -10px; right: auto; left: -10px; }
+
+/* the style menu's new last entry and its mark */
+.fmtbar .dropdown[role="button"] { cursor: default; }
+.fmtbar .dropdown.open { background: var(--press); }
+.fx-menu { min-width: 236px; }
+.fx-menu .curdot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); visibility: hidden; }
+.fx-menu .mi.cur .curdot { visibility: visible; }
+.fx-menu .co.inl { margin-left: 10px; }
+
+/* the sent message, as the reader draws it: the code box is the markup the editor sends today */
+.o-p { margin: 0 0 12px; max-width: 640px; }
+.o-h1 { font-size: 24px; font-weight: 700; line-height: 1.3; margin: 8px 0; }
+.o-h2 { font-size: 20px; font-weight: var(--weight-semibold); line-height: 1.3; margin: 8px 0; }
+.o-h3 { font-size: 17px; font-weight: var(--weight-semibold); line-height: 1.3; margin: 8px 0; }
+.o-sig { color: var(--muted); font-size: var(--sizes-text-small); border-top: 1px dashed var(--line); padding-top: 8px; margin-top: 14px; }
+.o-img { position: relative; margin: 4px 0 12px; max-width: 640px; }
+.o-img .banner { display: block; width: var(--w, 360px); max-width: 100%; aspect-ratio: 3 / 1; border-radius: 6px; }
+.reader .toast { width: max-content; max-width: 460px; height: auto; min-height: var(--toast-h); padding: 6px 18px; white-space: normal; }
+.o-img.sz-s { --w: 180px; } .o-img.sz-m { --w: 360px; } .o-img.sz-f { --w: 640px; }
+.o-code { position: relative; max-width: 640px; margin: 8px 0; }
+.o-code pre { margin: 0; padding: 12px; font-family: Consolas, "Courier New", var(--font-mono); font-size: 13px; line-height: 1.45; background-color: #f4f4f5; color: #18181b;
+  border: 1px solid #e4e4e7; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr; unicode-bidi: isolate; }
+.copycode { position: absolute; top: 7px; right: 7px; height: 20px; padding: 0 6px; margin: 0; border-radius: 4px; font: 11px/18px system-ui, "Segoe UI", sans-serif;
+  background: #fff; color: #20160d; border: 1px solid rgba(0, 0, 0, .22); white-space: nowrap; cursor: pointer; }
+.copycode:hover { background: #f4f4f5; }
+.o-code > .co { top: -10px; left: -10px; right: auto; }
+.o-img > .co { top: -10px; left: -10px; right: auto; }
+
+/* the rest of the page */
+.try { margin: 0; padding: 6px 20px; list-style: none; display: flex; flex-direction: column; }
+.try li { display: flex; align-items: flex-start; gap: 12px; padding: 8px 0; font-size: var(--sizes-text-menu); }
+.try li + li { border-top: 1px solid var(--line); }
+.try .n { flex: none; width: 22px; height: 22px; border-radius: 11px; background: var(--on); color: var(--text); font-size: var(--text-caption); font-weight: var(--weight-semibold); display: grid; place-items: center; margin-top: 1px; }
+.try .st { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: var(--sizes-radius); background: var(--keycap-fill); border: 1px solid var(--keycap-edge); font-size: var(--sizes-text-small); white-space: nowrap; vertical-align: 1px; }
+.dec { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 12px; }
+.dq { padding: 12px 18px 6px; display: flex; flex-direction: column; }
+.dq h3 { margin: 0; font-size: var(--sizes-text-menu); font-weight: var(--weight-semibold); }
+.dq .why { margin: 2px 0 6px; color: var(--muted); font-size: var(--sizes-text-small); }
+.opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+.opt .radio { margin-top: 3px; }
+.opt .t { flex: 1; min-width: 0; }
+.opt .l1 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.opt .l1 b { font-weight: var(--weight-semibold); }
+.rec { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font-size: 10.5px; font-weight: var(--weight-semibold); letter-spacing: .02em; }
+.same { margin: 0; padding: 6px 20px; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 0 32px; }
+.same li { display: flex; align-items: flex-start; gap: 10px; padding: 8px 0; font-size: var(--sizes-text-menu); }
+.same li .ic { color: var(--success-ink); margin-top: 3px; }
+</style>
+<style>
+/* one icon the shared set does not have: the composer's Proofread spelling glyph, on the same 16 grid */
+.ic-proof { --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.5 10l3-7 3 7M2.7 7.5h3.6M7.5 11l2 2 5-5' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+/* the composer's Templates glyph (a sparkle and a plus), on the same 16 grid */
+.ic-tpl { --ic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1l1.5 4.5L14 7l-4.5 1.5L8 13 6.5 8.5 2 7l4.5-1.5L8 1zM13 10v5m-2.5-2.5h5' fill='none' stroke='black' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+</style>
+</head>
+<body data-fx="write">
+<div class="mk">
+  <a href="rd-index.html">&larr; Redesign</a>
+  <span class="mk-t">Composer: pictures and code in the body</span>
+  <span class="mk-n">Today a picture in a reopened draft is a marker far from its preview, and code has no block. Both are drawn here.</span>
+  <span class="fx-states" id="states">
+    <button type="button" data-go="write" aria-pressed="true">While writing</button>
+    <button type="button" data-go="menu" aria-pressed="false">Style menu</button>
+    <button type="button" data-go="sent" aria-pressed="false">After sending</button>
+  </span>
+  <button type="button" id="mk-theme" aria-pressed="false">Dark</button>
+</div>
+
+<main class="fxp">
+
+<section class="fxs">
+  <h2><span class="no">1</span>Today</h2>
+  <p class="lede">A draft with a picture, once it is reopened, shows a small marker where the picture sits in the text and its preview far below, beside the attachments. And there is no way to put a block of code in a message and keep its line breaks and indentation.</p>
+  <div class="shots">
+    <figure class="anno-wrap">
+      <img src="assets/fixloop/inline-image-draft.png" width="1280" height="800" alt="A reopened draft: a small marker in the body and the picture's preview down beside the attachments">
+      <svg class="anno" viewBox="0 0 1280 800" aria-hidden="true">
+        <circle class="ring" cx="311" cy="254" r="12"></circle>
+        <circle class="ring" cx="361" cy="706" r="14"></circle>
+        <path class="line" d="M311 270V690"></path>
+        <rect class="tagbox" x="324" y="464" width="152" height="26" rx="13"></rect>
+        <text class="tagtext" x="400" y="482" text-anchor="middle">about 420 px apart</text>
+      </svg>
+      <figcaption>A draft with a picture, reopened. The marker (top) and the preview (bottom) are about 420 px apart.</figcaption>
+    </figure>
+    <figure>
+      <img src="assets/fixloop/style-menu-actual.png" width="1280" height="800" alt="The style menu open: Body and three headings only">
+      <figcaption>The style menu: Body and three headings. Nothing for code.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">2</span>The proposal</h2>
+  <p class="lede"><b>A picture shows where it sits in the text</b>, at the size you choose: Small, Medium or Full, with Remove beside it. <b>The style menu gets a last entry, Code block</b>: a monospace block that keeps its line breaks and indentation while you edit and paste, and when the draft is saved and sent.</p>
+
+  <div class="fxctl">
+    <span class="mt">This page's own controls (not part of the screen)</span>
+    <button type="button" class="fxtog" id="picBack" hidden>Bring the picture back</button>
+    <span class="kv"><span>"After sending" is drawn from the draft as it is right now.</span></span>
+    <button type="button" class="fxtog" id="zoomTog" aria-pressed="false" title="Show the window at its real size (the page then scrolls sideways)">Full size</button>
+  </div>
+
+  <div class="deskwrap" id="deskwrap">
+    <div class="desk" id="desk">
+      <div class="win" id="win">
+        <header class="titlebar">
+          <span class="appmark"><i class="ic ic-mail"></i>mdmail</span>
+          <span class="field search"><i class="ic ic-search"></i><span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span>
+          <span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span>
+        </header>
+        <div class="winbody">
+          <nav class="rail">
+            <span class="rail-btn on" title="Mail"><i class="ic ic-mail s20"></i><span class="badge">23</span></span>
+            <span class="rail-btn" title="Calendar"><i class="ic ic-calendar s20"></i></span>
+            <span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span>
+            <span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span>
+            <span class="spacer"></span>
+            <span class="rail-btn" title="Assistant"><i class="ic ic-sparkle s20"></i></span>
+            <span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i><span class="dot"></span></span>
+            <span class="rail-btn" title="Settings"><i class="ic ic-gear s20"></i></span>
+            <span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28">RA</span></span>
+          </nav>
+          <aside class="sidebar">
+            <div class="hstack" style="gap:6px;padding:4px 0 6px 2px"><span class="btn accent grow" style="justify-content:flex-start;padding:0 14px" title="Compose (c)"><i class="ic ic-edit"></i><span>Compose</span></span></div>
+            <div class="scroll">
+              <div class="row"><i class="ic ic-inbox"></i><span class="ell">Inbox</span><span class="count strong">23</span></div>
+              <div class="row"><i class="ic ic-star"></i><span class="ell">Starred</span></div>
+              <div class="row on" data-f="drafts"><i class="ic ic-draft"></i><span class="ell">Drafts</span><span class="count">2</span></div>
+              <div class="row" data-f="sent"><i class="ic ic-send"></i><span class="ell">Sent</span></div>
+              <div class="row"><i class="ic ic-clock"></i><span class="ell">Scheduled</span><span class="count">1</span></div>
+              <div class="row"><i class="ic ic-archive"></i><span class="ell">Archive</span></div>
+              <div class="row"><i class="ic ic-spam"></i><span class="ell">Spam</span><span class="count">3</span></div>
+              <div class="row"><i class="ic ic-delete"></i><span class="ell">Trash</span></div>
+              <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Folders</span><span class="act"><span class="btn subtle xs icon"><i class="ic ic-plus s12"></i></span></span></div>
+              <div class="row"><i class="ic ic-down s12"></i><i class="ic ic-folder fc-folder"></i><span>Projects</span><span class="count">4</span></div>
+              <div class="row indent2"><i class="ic ic-folder fc-folder"></i><span>Q3 report</span></div>
+              <div class="row indent2"><i class="ic ic-folder fc-folder"></i><span>Offsite</span><span class="count">1</span></div>
+              <div class="row" style="padding-left:32px"><i class="ic ic-folder fc-folder"></i><span>Receipts</span></div>
+              <div class="row" style="padding-left:32px"><i class="ic ic-folder fc-folder"></i><span>Travel</span></div>
+              <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Tags</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-blue);margin:0 4px"></span><span>Work</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-red);margin:0 4px"></span><span>Urgent</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-green);margin:0 4px"></span><span>Receipts</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-purple);margin:0 4px"></span><span>Travel</span></div>
+              <div class="row"><span class="tagdot" style="background:var(--tag-teal);margin:0 4px"></span><span>News</span></div>
+              <div class="sbar"><i style="top:4%;height:46%"></i></div>
+            </div>
+            <div style="padding:10px 10px 0;display:flex;flex-direction:column;gap:6px">
+              <div class="hstack" style="justify-content:space-between;font-size:var(--text-caption);color:var(--muted)"><span>Storage</span><span>2.1 GB of 10 GB</span></div>
+              <div class="progress"><i style="width:21%"></i></div>
+            </div>
+          </aside>
+
+          <!-- while writing: the whole content area is the composer, as today -->
+          <main class="content" id="modeWrite">
+            <div class="pane fill">
+              <div class="hstack gap8" style="height:44px;flex:none;padding:0 8px 0 16px;border-bottom:1px solid var(--line)"><i class="ic ic-edit acc"></i><b class="grow">New message</b><span class="btn subtle sm icon" title="Close (the draft is kept)"><i class="ic ic-close"></i></span></div>
+              <div class="cfield"><span class="k">From</span><span class="grow"><span class="dropdown" style="border-color:transparent;background:none;padding-left:0;min-width:0"><span class="av t8 s16">R</span>&nbsp;Robin Ashgrove &lt;robin@example.com&gt;</span></span><span class="link small">Override</span></div>
+              <div class="cfield"><span class="k">To</span><span class="grow"><span class="token" title="ada.fernwood@example.com"><span class="av t1 s16">A</span>Ada Fernwood</span></span><span class="link small">Cc</span><span class="link small">Bcc</span><span class="btn subtle sm icon" title="Add from contacts"><i class="ic ic-contacts"></i></span></div>
+              <div class="cfield"><span class="k">Subject</span><span class="grow" style="font-weight:600">Launch page: banner and snippet</span><span class="btn subtle sm icon" title="Clear the subject"><i class="ic ic-close s12"></i></span></div>
+              <div class="fmtbar">
+                <span class="co-wrap"><span class="dropdown" id="styleDd" style="width:84px" role="button" tabindex="0" aria-haspopup="menu" aria-expanded="false" title="Paragraph style">Code</span><span class="co" id="coDd">2</span></span>
+                <span class="dropdown" style="width:52px">14</span><span class="sep-v"></span>
+                <span class="btn subtle icon"><i class="ic ic-bold"></i></span><span class="btn subtle icon"><i class="ic ic-italic"></i></span><span class="btn subtle icon"><i class="ic ic-underline"></i></span><span class="btn subtle icon"><i class="ic ic-strike"></i></span>
+                <span class="sep-v"></span>
+                <span class="btn subtle icon"><i class="ic ic-list-bullet"></i></span><span class="btn subtle icon"><i class="ic ic-list-num"></i></span><span class="btn subtle icon"><i class="ic ic-quote"></i></span><span class="btn subtle icon"><i class="ic ic-link"></i></span><span class="btn subtle icon"><i class="ic ic-image"></i></span><span class="btn subtle icon"><i class="ic ic-table"></i></span>
+                <span class="sep-v"></span>
+                <span class="btn subtle icon on" title="Spelling and grammar"><i class="ic ic-spell"></i></span><span class="btn subtle icon"><i class="ic ic-more"></i></span>
+              </div>
+              <div class="editor" id="ed" contenteditable="true" spellcheck="false" role="textbox" aria-multiline="true" aria-label="Message body">
+                <p class="blk k-p">Hi Ada,</p>
+                <p class="blk k-p">Here is the banner as it will sit at the top of the launch page. I set it to medium; say if it should run the full width.</p>
+                <div class="blk imgwrap sz-m hot" id="pic" contenteditable="false" tabindex="0" aria-label="Picture banner.png. Choose Small, Medium or Full, or remove it">
+                  <div class="pic b banner" role="img" aria-label="Banner for the spring launch"></div>
+                  <span class="co">1</span>
+                  <div class="sizestrip">
+                    <span class="seg" id="seg"><span data-sz="s">Small</span><span data-sz="m" class="on">Medium</span><span data-sz="f">Full</span></span>
+                    <span class="btn subtle icon sm danger-hover" id="picRemove" role="button" tabindex="0" title="Remove the picture"><i class="ic ic-delete"></i></span>
+                  </div>
+                </div>
+                <p class="blk k-p">And the markup that renders it, in case you want to paste it into the page:</p>
+                <div class="blk k-code" id="codeblk"><pre>&lt;section class="hero"&gt;
+    &lt;img src="banner.png" alt="Spring launch"&gt;
+    &lt;a class="cta" href="/spring"&gt;
+        See what's new<span class="caret" id="fakeCaret"></span>
+    &lt;/a&gt;
+&lt;/section&gt;</pre></div>
+                <p class="blk k-p">Thanks,</p>
+                <div class="blk sigblock small">-- <br>Robin Ashgrove<br>Operations, Example Co<br>+1 555 0100</div>
+              </div>
+              <div class="compose-foot">
+                <span class="splitbtn"><span class="btn accent"><i class="ic ic-send"></i><span>Send</span></span><span class="btn accent icon" title="Send later"><i class="ic ic-down s12"></i></span></span>
+                <span style="width:8px"></span>
+                <span class="btn subtle icon" title="Attach files"><i class="ic ic-clip"></i></span>
+                <span class="btn subtle icon" title="Attach from Files"><i class="ic ic-folder"></i></span>
+                <span class="btn subtle icon" title="Templates"><i class="ic ic-tpl"></i></span>
+                <span class="btn subtle icon" title="Priority: Normal (click to change)"><i class="ic ic-flag"></i></span>
+                <span class="btn subtle icon" title="Options: read receipt, delivery notification"><i class="ic ic-sliders"></i></span>
+                <span class="btn subtle icon" title="Proofread spelling"><i class="ic ic-proof"></i></span>
+                <span class="grow"></span>
+                <span class="muted small">Draft saved 11:01</span>
+                <span class="btn subtle icon" title="Discard the draft"><i class="ic ic-delete"></i></span>
+              </div>
+
+              <div class="menu fx-menu" id="styleMenu" hidden role="menu" aria-label="Paragraph style">
+                <div class="mi" data-k="p" role="menuitemradio"><span class="lead"><span class="curdot"></span></span>Body<span class="hint">Ctrl+Shift+F5</span></div>
+                <div class="mi" data-k="h1" role="menuitemradio"><span class="lead"><span class="curdot"></span></span>Heading 1<span class="hint">Ctrl+Shift+F1</span></div>
+                <div class="mi" data-k="h2" role="menuitemradio"><span class="lead"><span class="curdot"></span></span>Heading 2<span class="hint">Ctrl+Shift+F2</span></div>
+                <div class="mi" data-k="h3" role="menuitemradio"><span class="lead"><span class="curdot"></span></span>Heading 3<span class="hint">Ctrl+Shift+F3</span></div>
+                <div class="msep"></div>
+                <div class="mi" data-k="code" role="menuitemradio"><span class="lead"><span class="curdot"></span></span>Code block<span class="hint">Ctrl+Shift+E</span><span class="co inl">2</span></div>
+              </div>
+            </div>
+          </main>
+
+          <!-- after sending: the message in Sent, as the reader draws it -->
+          <main class="content" id="modeSent">
+            <div class="pane list">
+              <div class="pane-head">
+                <span class="title" style="margin-right:8px">Sent</span><span class="switch lit">All</span><span class="switch">With attachments</span>
+                <span class="grow"></span>
+                <span class="btn subtle icon" title="Refresh"><i class="ic ic-reload"></i></span><span class="btn subtle icon" title="More"><i class="ic ic-more"></i></span>
+              </div>
+              <div class="mlist">
+                <div class="dhead">Today</div>
+                <div class="mrow on"><span class="udot"></span><span class="av t1">AF</span><div class="body"><div class="l1"><span class="from">Ada Fernwood</span><i class="ic ic-image"></i><span class="date">11:02</span></div><div class="l2"><span class="subj">Launch page: banner and snippet</span></div><div class="l3"><span class="prev">Here is the banner as it will sit at the top of the launch page...</span></div></div></div>
+                <div class="mrow"><span class="udot"></span><span class="av t2">DM</span><div class="body"><div class="l1"><span class="from">Delia Marsh</span><i class="ic ic-clip"></i><span class="date">09:40</span></div><div class="l2"><span class="subj">Re: Venue for the team offsite</span></div><div class="l3"><span class="prev">Friday works for the hold. I'll ask about the kitchen on Monday.</span></div></div></div>
+                <div class="dhead">Yesterday</div>
+                <div class="mrow"><span class="udot"></span><span class="av t10">IP</span><div class="body"><div class="l1"><span class="from">Ivo Petrak</span><span class="date">Yesterday</span></div><div class="l2"><span class="subj">Lunch on Wednesday</span></div><div class="l3"><span class="prev">Twelve thirty works better for me. See you by the station.</span></div></div></div>
+                <div class="mrow"><span class="udot"></span><span class="av t6">LS</span><div class="body"><div class="l1"><span class="from">Lena Sorrel</span><span class="date">Yesterday</span></div><div class="l2"><span class="subj">Re: Server move checklist</span></div><div class="l3"><span class="prev">Step 7 is on the sheet now. Leave DNS until the morning.</span></div></div></div>
+                <div class="dhead">Earlier this week</div>
+                <div class="mrow"><span class="udot"></span><span class="av t2">JA</span><div class="body"><div class="l1"><span class="from">Juno Ashby</span><i class="ic ic-clip"></i><span class="date">Fri</span></div><div class="l2"><span class="subj">Slides: two comments</span></div><div class="l3"><span class="prev">Slide 4 could lose the timeline. The demo is the strong part.</span></div></div></div>
+                <div class="mrow"><span class="udot"></span><span class="av t9">EB</span><div class="body"><div class="l1"><span class="from">Example Billing</span><span class="date">Thu</span></div><div class="l2"><span class="subj">Invoice for November</span></div><div class="l3"><span class="prev">Attached, as asked. The total is the same as the one on the sheet.</span></div></div></div>
+                <div class="sbar"><i style="top:2%;height:38%"></i></div>
+              </div>
+            </div>
+            <div class="split"></div>
+            <div class="pane fill">
+              <section class="reader">
+                <div class="cmdbar">
+                  <span class="btn subtle lbl"><i class="ic ic-reply"></i><span>Reply</span></span>
+                  <span class="btn subtle icon" title="Reply all (a)"><i class="ic ic-reply-all"></i></span>
+                  <span class="btn subtle icon" title="Forward (f)"><i class="ic ic-fwd"></i></span>
+                  <span class="sep-v"></span>
+                  <span class="btn subtle icon" title="Archive (e)"><i class="ic ic-archive"></i></span>
+                  <span class="btn subtle icon" title="Delete (#)"><i class="ic ic-delete"></i></span>
+                  <span class="sep-v"></span>
+                  <span class="btn subtle lbl"><i class="ic ic-move-to"></i><span>Move</span><i class="ic ic-down chev"></i></span>
+                  <span class="btn subtle icon" title="Tag (l)"><i class="ic ic-tag"></i></span>
+                  <span class="grow"></span>
+                  <span class="btn subtle icon" title="Newer (k)"><i class="ic ic-up"></i></span>
+                  <span class="btn subtle icon" title="Older (j)"><i class="ic ic-down"></i></span>
+                  <span class="btn subtle icon" title="More actions"><i class="ic ic-more"></i></span>
+                </div>
+                <div class="split h"></div>
+                <div class="rscroll">
+                  <div class="rmsg">
+                    <div class="rhead">
+                      <h1 class="rsubj">Launch page: banner and snippet</h1>
+                      <div class="rfrom">
+                        <span class="av t8 s40">RA</span>
+                        <div class="who"><div class="hstack gap8"><span class="n">Robin Ashgrove</span><span class="a">&lt;robin@example.com&gt;</span></div><div class="a">to Ada Fernwood</div></div>
+                        <span class="when">Sun 13 Dec 2026, 11:02</span>
+                        <span class="btn subtle icon"><i class="ic ic-star s14"></i></span>
+                      </div>
+                    </div>
+                    <div class="rbody" id="outBody"></div>
+                    <div class="sbar"><i style="top:0%;height:60%"></i></div>
+                  </div>
+                </div>
+                <div class="toasts" id="toasts"></div>
+              </section>
+            </div>
+          </main>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <p class="statehint" id="stateHint"></p>
+  <ul class="fxlegend fxcard">
+    <li><span class="co inl">1</span><span><b>The picture sits in the text where it belongs.</b> Point at it or select it: Small, Medium, Full and Remove appear beside it.</span></li>
+    <li><span class="co inl">2</span><span><b>The style menu has a new last entry: Code block.</b> While the caret is in the block, the menu's button says Code.</span></li>
+    <li><span class="co inl">3</span><span><b>In the sent message</b> the picture has the size you chose, and the code keeps its line breaks and indentation. Copy code sits at its top right, as on any code in a message today.</span></li>
+  </ul>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">3</span>What to try</h2>
+  <ol class="try fxcard">
+    <li><span class="n">1</span><span>Point at the picture, or click it. Choose <b>Small</b>, <b>Medium</b> or <b>Full</b>. The text moves up or down around it.</span></li>
+    <li><span class="n">2</span><span>Click in the code block, on the indented line. The style button above says <b>Code</b>. Press <span class="kbd">Enter</span>: the new line keeps the indentation. <span class="kbd">Tab</span> puts in four spaces.</span></li>
+    <li><span class="n">3</span><span>Click in the line "And the markup that renders it". The style button says <b>Body</b>. Open it and choose <b>Code block</b>: the line turns into a code block. Choose <b>Body</b> to turn it back.</span></li>
+    <li><span class="n">4</span><span>Choose <span class="st">Style menu</span>: Code block is the last entry, and the block the caret is in is marked.</span></li>
+    <li><span class="n">5</span><span>Change the picture's size, then choose <span class="st">After sending</span>. The message shows the picture at the new size.</span></li>
+    <li><span class="n">6</span><span>In the sent message, click <b>Copy code</b>.</span></li>
+    <li><span class="n">7</span><span>Remove the picture, then bring it back with this page's own button above the drawing.</span></li>
+    <li><span class="n">8</span><span>Switch <b>Dark</b> in the bar above.</span></li>
+  </ol>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">4</span>Decisions for you</h2>
+  <p class="lede">Each one starts with the choice we would make.</p>
+  <div class="dec">
+    <div class="fxcard dq">
+      <h3>How a picture is sized</h3>
+      <p class="why">It has to work with a mouse, a keyboard and a touch screen.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>Three sizes: Small, Medium, Full</b><span class="rec">Recommended</span></span><br>Chosen from the strip beside the picture. The picture is never stretched out of shape, and the size is one of three the recipient can rely on.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Handles on the corners</b></span><br>Any width you like by dragging. Harder to hit on a touch screen, and easy to leave a picture oddly thin.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>What a code block knows about its language</h3>
+      <p class="why">Mail programs differ in what colouring they keep.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>One plain block, no language</b><span class="rec">Recommended</span></span><br>Monospace, line breaks and indentation kept. Nothing to pick, and nothing that can be stripped on the way.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>A language list with colouring</b></span><br>Nicer to read while you write. Most mail programs show it plain, so what you see is not what is sent.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Where Copy code appears</h3>
+      <p class="why">Messages already have it on every block of code.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>In the message that was sent, only</b><span class="rec">Recommended</span></span><br>Same as any code in any message today. While writing, you select the block and copy as usual.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>On the block while writing too</b></span><br>Handy for moving a piece between two drafts. One more thing that can be clicked by mistake inside the text.</span></div>
+    </div>
+    <div class="fxcard dq">
+      <h3>Drafts that already have the old marker</h3>
+      <p class="why">The marker records where the picture sits in the text.</p>
+      <div class="opt"><span class="radio on"></span><span class="t"><span class="l1"><b>The picture moves into its place by itself</b><span class="rec">Recommended</span></span><br>Such a draft opens with the picture where the marker was, at medium size. Nothing to do.</span></div>
+      <div class="opt"><span class="radio"></span><span class="t"><span class="l1"><b>Old drafts stay as they were</b></span><br>Only pictures added from now on show in place. Old drafts keep the marker and the preview row.</span></div>
+    </div>
+  </div>
+</section>
+
+<section class="fxs">
+  <h2><span class="no">5</span>What stays the same</h2>
+  <ul class="same fxcard">
+    <li><i class="ic ic-check"></i><span>Pasting or dropping a picture into the body still makes it a picture in the body, and it still goes along with the message.</span></li>
+    <li><i class="ic ic-check"></i><span>Ordinary attachments keep their row under the body, with name, size and Remove.</span></li>
+    <li><i class="ic ic-check"></i><span>The style menu keeps Body and the three headings, with their shortcuts.</span></li>
+    <li><i class="ic ic-check"></i><span>The toolbar's inline code is unchanged.</span></li>
+    <li><i class="ic ic-check"></i><span>The shortcuts that work as you type keep working: three backticks and a space already start a code block, and a hash and a space a heading.</span></li>
+    <li><i class="ic ic-check"></i><span>Copy in a message still shows the code first, as it does for any code today.</span></li>
+    <li><i class="ic ic-check"></i><span>Save, reopen, Undo Send and the send checks are not touched. A reopened draft shows the picture and the code block as you left them.</span></li>
+    <li><i class="ic ic-check"></i><span>The plain-text copy of the message keeps the code's line breaks and indentation too.</span></li>
+  </ul>
+</section>
+
+</main>
+
+<script>
+(function () {
+  var doc = document, root = doc.documentElement;
+  function q(s, r) { return (r || doc).querySelector(s); }
+  function qa(s, r) { return Array.prototype.slice.call((r || doc).querySelectorAll(s)); }
+  function rd(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function wr(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+  function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+  /* Light / Dark, as on every mockup */
+  var hsh = location.hash;
+  var t = /dark/.test(hsh) ? 'dark' : (/light/.test(hsh) ? 'light' : (rd('bb-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')));
+  root.dataset.theme = t;
+  var tb = doc.getElementById('mk-theme');
+  tb.setAttribute('aria-pressed', t === 'dark');
+  tb.onclick = function () { t = root.dataset.theme === 'dark' ? 'light' : 'dark'; root.dataset.theme = t; wr('bb-theme', t); tb.setAttribute('aria-pressed', t === 'dark'); };
+
+  var ed = q('#ed'), dd = q('#styleDd'), menu = q('#styleMenu'), pic = q('#pic');
+  var desk = q('#desk'), wrap = q('#deskwrap');
+  var S = { where: 'write', full: false, picNext: null };
+  var LABEL = { p: 'Body', h1: 'Heading 1', h2: 'Heading 2', h3: 'Heading 3', code: 'Code' };
+  var CLS = { p: 'k-p', h1: 'k-h1', h2: 'k-h2', h3: 'k-h3', code: 'k-code' };
+
+  /* ---- blocks: which one has the caret, and what kind it is ---- */
+  function kindOf(b) {
+    if (!b) return null;
+    if (b.id === 'pic') return 'pic';
+    var m = /(?:^|\s)k-(p|h1|h2|h3|code)(?:\s|$)/.exec(b.className);
+    return m ? m[1] : 'p';
+  }
+  function blockOf(n) {
+    if (n && n.nodeType === 3) n = n.parentNode;
+    while (n && n.parentNode !== ed) n = n.parentNode;
+    return (n && n.parentNode === ed) ? n : null;
+  }
+  function current() {
+    var s = getSelection();
+    if (s && s.rangeCount) { var b = blockOf(s.anchorNode); if (b) return b; }
+    var fc = q('#fakeCaret');
+    return (fc && blockOf(fc)) || ed.lastElementChild;
+  }
+  function textOf(b) { return b.innerText.replace(/\n+$/, ''); }
+  function offIn(b) {
+    var s = getSelection();
+    if (!s || !s.rangeCount) return 0;
+    var r = s.getRangeAt(0);
+    if (!b.contains(r.startContainer)) return 0;
+    var rr = doc.createRange(); rr.selectNodeContents(b); rr.setEnd(r.startContainer, r.startOffset);
+    return rr.toString().length;
+  }
+  function place(b, off) {   /* the caret at the same character of the changed block */
+    var rest = off, r = doc.createRange(), done = false;
+    r.selectNodeContents(b); r.collapse(true);
+    (function walk(n) {
+      if (done) return;
+      for (var c = n.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3) { if (rest <= c.length) { r.setStart(c, rest); done = true; return; } rest -= c.length; }
+        else if (c.nodeName === 'BR') { if (rest === 0) { r.setStartBefore(c); done = true; return; } if (rest === 1) { r.setStartAfter(c); done = true; return; } rest -= 1; }
+        else { walk(c); if (done) return; }
+      }
+    })(b);
+    var s = getSelection(); s.removeAllRanges(); s.addRange(r);
+  }
+  function refresh() {
+    var k = kindOf(current()) || 'p';
+    dd.textContent = LABEL[k] || 'Body';
+    qa('.mi', menu).forEach(function (mi) { mi.classList.toggle('cur', mi.dataset.k === k); });
+  }
+  function dropFake() { var fc = q('#fakeCaret'); if (fc) fc.remove(); }
+  doc.addEventListener('selectionchange', function () { if (S.where !== 'sent') refresh(); });
+  ed.addEventListener('pointerdown', dropFake);
+  ed.addEventListener('keydown', dropFake);
+  ed.addEventListener('focus', dropFake);
+
+  /* ---- the style menu ---- */
+  function positionMenu() {
+    menu.style.left = (dd.offsetLeft - 1) + 'px';
+    menu.style.top = (dd.offsetTop + dd.offsetHeight + 5) + 'px';
+  }
+  function openMenu(open) {
+    menu.hidden = !open;
+    dd.classList.toggle('open', open);
+    dd.setAttribute('aria-expanded', String(open));
+    if (open) { positionMenu(); refresh(); }
+    if (open !== (S.where === 'menu')) setState(open ? 'menu' : 'write');
+  }
+  function apply(kind) {
+    var b = current();
+    if (!b || b.id === 'pic') return;
+    var cur = kindOf(b);
+    if (cur === kind) { ed.focus({ preventScroll: true }); return; }
+    var off = offIn(b), txt = textOf(b), n;
+    dropFake();
+    if (kind === 'code') {
+      n = doc.createElement('div'); n.className = 'blk k-code';
+      var pre = doc.createElement('pre'); pre.textContent = txt; n.appendChild(pre);
+    } else {
+      n = doc.createElement('p'); n.className = 'blk ' + CLS[kind];
+      n.innerHTML = esc(txt).replace(/\n/g, '<br>');
+    }
+    b.replaceWith(n);
+    ed.focus({ preventScroll: true }); place(n, off); refresh();
+  }
+  dd.addEventListener('click', function (e) { e.stopPropagation(); openMenu(menu.hidden); });
+  dd.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openMenu(menu.hidden); } });
+  doc.addEventListener('pointerdown', function (e) { if (!menu.hidden && !menu.contains(e.target) && !dd.contains(e.target)) openMenu(false); });
+  doc.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !menu.hidden) { openMenu(false); dd.focus(); } });
+  qa('.mi', menu).forEach(function (mi) {
+    mi.addEventListener('click', function () { var k = mi.dataset.k; openMenu(false); apply(k); });
+  });
+
+  /* ---- typing in a code block: new lines keep the indentation, Tab is four spaces ---- */
+  function inCode() { return kindOf(current()) === 'code'; }
+  function putText(txt) {
+    var s = getSelection(); if (!s.rangeCount) return;
+    var r = s.getRangeAt(0); r.deleteContents();
+    var n = doc.createTextNode(txt); r.insertNode(n);
+    r.setStart(n, n.length); r.collapse(true); s.removeAllRanges(); s.addRange(r);
+  }
+  ed.addEventListener('keydown', function (e) {
+    var k = (e.key || '').toLowerCase(), mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Enter' && inCode() && !e.shiftKey) {
+      e.preventDefault();
+      var b = current(), before = textOf(b).slice(0, offIn(b));
+      var indent = (/^[ \t]*/.exec(before.slice(before.lastIndexOf('\n') + 1)) || [''])[0];
+      putText('\n' + indent);
+    } else if (e.key === 'Tab' && ed.contains(getSelection().anchorNode)) {
+      e.preventDefault(); putText(inCode() ? '    ' : '\t');
+    } else if (mod && e.shiftKey && k === 'e') {
+      e.preventDefault(); apply(inCode() ? 'p' : 'code');
+    } else if (mod && !e.altKey && k === 'k') { e.preventDefault(); }
+  });
+  /* paste: in a code block the text goes in as it is; elsewhere each line becomes its own paragraph */
+  ed.addEventListener('paste', function (e) {
+    var cd = e.clipboardData;
+    var txt = cd && cd.getData ? cd.getData('text/plain') : '';
+    if (!txt) { if (cd) e.preventDefault(); return; }
+    e.preventDefault();
+    var s = getSelection(); if (!s.rangeCount) return;
+    var b = current();
+    if (b && kindOf(b) === 'code') { putText(txt.replace(/\r\n?/g, '\n')); return; }
+    var lines = txt.replace(/\r\n?/g, '\n').split('\n');
+    putText(lines[0]);
+    var after = b;
+    for (var i = 1; i < lines.length; i++) {
+      var p = doc.createElement('p'); p.className = 'blk k-p'; p.textContent = lines[i];
+      after.after(p); after = p;
+    }
+    var r = doc.createRange(); r.selectNodeContents(after); r.collapse(false); s.removeAllRanges(); s.addRange(r);
+  });
+
+  /* ---- the picture: its size and Remove ---- */
+  function clearHot(e) { if (!pic.contains(e.target)) pic.classList.remove('hot'); }
+  doc.addEventListener('pointerdown', clearHot);
+  pic.addEventListener('click', function (e) { e.stopPropagation(); pic.classList.add('hot'); });
+  qa('#seg > span', doc).forEach(function (sp) {
+    sp.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      pic.classList.remove('sz-s', 'sz-m', 'sz-f'); pic.classList.add('sz-' + sp.dataset.sz);
+      qa('#seg > span').forEach(function (x) { x.classList.toggle('on', x === sp); });
+    });
+  });
+  function removePic(e) { if (e) { e.preventDefault(); e.stopPropagation(); } S.picNext = pic.nextSibling; pic.remove(); q('#picBack').hidden = false; }
+  function restorePic() {
+    if (!pic.isConnected) ed.insertBefore(pic, (S.picNext && S.picNext.parentNode === ed) ? S.picNext : q('#codeblk'));
+    q('#picBack').hidden = true;
+  }
+  q('#picRemove').addEventListener('click', removePic);
+  q('#picRemove').addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') removePic(e); });
+  q('#picBack').addEventListener('click', restorePic);
+
+  /* ---- after sending: drawn from the draft as it is right now ---- */
+  function renderOut() {
+    var html = '';
+    qa(':scope > *', ed).forEach(function (b) {
+      var k = kindOf(b);
+      if (k === 'pic') {
+        var sz = ['sz-s', 'sz-m', 'sz-f'].filter(function (c) { return b.classList.contains(c); }).join(' ');
+        html += '<div class="o-img ' + sz + '"><span class="co">1</span><div class="pic b banner" role="img" aria-label="Banner for the spring launch"></div></div>';
+        return;
+      }
+      var txt = textOf(b);
+      if (k === 'code') {
+        html += '<div class="o-code"><span class="co">3</span><button type="button" class="copycode" aria-label="Copy code: preview the text first">Copy code</button><pre>' + esc(txt) + '</pre></div>';
+        return;
+      }
+      var lvl = k === 'h1' ? 1 : k === 'h2' ? 2 : k === 'h3' ? 3 : 0;
+      var c = b.cloneNode(true); qa('.caret, .co', c).forEach(function (x) { x.remove(); });
+      html += '<p class="o-p' + (lvl ? ' o-h' + lvl : '') + (b.classList.contains('sigblock') ? ' o-sig' : '') + '">' + c.innerHTML + '</p>';
+    });
+    q('#outBody').innerHTML = html;
+  }
+  q('#modeSent').addEventListener('click', function (e) {
+    if (!e.target.closest('.copycode')) return;
+    var el = doc.createElement('div');
+    el.className = 'toast';
+    el.innerHTML = '<i class="ic ic-copy"></i><span>The code opens first in mdmail\u2019s own window, <b class="link">Copy</b> there puts it on the clipboard.</span>';
+    q('#toasts').appendChild(el);
+    setTimeout(function () { el.remove(); }, 5200);
+  });
+
+  /* ---- the three states ---- */
+  var HINTS = {
+    write: '<b>While writing.</b> The picture sits between the two paragraphs; the code block keeps its lines and indentation. The style button says Code because the caret is in the block.',
+    menu: '<b>The style menu.</b> Body and the three headings as today, then Code block. The style of the block the caret is in is marked.',
+    sent: '<b>After sending.</b> The message in Sent, drawn from the draft as it is right now.'
+  };
+  function fit() {
+    var avail = wrap.clientWidth, nat;
+    desk.style.zoom = '1'; nat = desk.offsetWidth;
+    var z = nat > avail ? Math.max(0.7, Math.floor(avail / nat * 100) / 100) : 1;
+    desk.style.zoom = S.full ? '1' : String(z);
+    q('#zoomTog').hidden = z === 1;
+  }
+  root.addEventListener('resize', fit);
+  q('#zoomTog').addEventListener('click', function () { S.full = !S.full; this.setAttribute('aria-pressed', String(S.full)); fit(); });
+
+  function setState(where) {
+    if (S.where !== 'sent' && where === 'sent') renderOut();
+    S.where = where;
+    doc.body.dataset.fx = where;
+    if (where !== 'menu') { menu.hidden = true; dd.classList.remove('open'); dd.setAttribute('aria-expanded', 'false'); }
+    if (where === 'menu') { menu.hidden = false; dd.classList.add('open'); dd.setAttribute('aria-expanded', 'true'); positionMenu(); }
+    qa('#states button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.go === where)); });
+    qa('.sidebar .row[data-f]').forEach(function (r) { r.classList.toggle('on', r.dataset.f === (where === 'sent' ? 'sent' : 'drafts')); });
+    q('#stateHint').innerHTML = HINTS[where];
+    refresh(); fit();
+  }
+  qa('#states button').forEach(function (b) { b.addEventListener('click', function () { setState(b.dataset.go); }); });
+
+  /* the page opens on the draft, with the caret in the code block */
+  (function () {
+    var fc = q('#fakeCaret'), s = getSelection();
+    if (fc && s) { var r = doc.createRange(); r.setStartBefore(fc); r.collapse(true); s.removeAllRanges(); s.addRange(r); }
+  })();
+  setState('write');
+  if (doc.fonts && doc.fonts.ready) doc.fonts.ready.then(fit);
+})();
+</script>
+</body>
+</html>
