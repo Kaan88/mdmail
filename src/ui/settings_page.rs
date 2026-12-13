@@ -2795,7 +2795,9 @@ impl Page {
         let mut account_line = 0.0;
         let shows_account = self.shows_page_account();
         if shows_account && !filter_editor {
-            let address = &self.account.email;
+            let sieve_account = self.lines.as_ref().filter(|l| l.key == filters::CODE)
+                .map(|_| format!("For {}", self.account.email));
+            let address = sieve_account.as_deref().unwrap_or(&self.account.email);
             let after_title = title_x + p.measure(Face::Semibold, m.text_display, &self.title) + 16.0;
             let right = title_x + width;
             let address_width = p.measure(Face::Ui, m.text, address);

@@ -1,4 +1,4 @@
-use super::{Act, Page};
+use super::{Act, Page, SCROLLBAR_LANE};
 use crate::filters_x::SummarySpan;
 use crate::ui::{icons, press::Press, states::mix, tips::{FILTER_SUMMARY_TIP, FILTER_TIP}, tokens};
 use mdshared_ui::{
@@ -471,7 +471,9 @@ impl Page {
         if !self.filter_card_list() { return; }
         let body = self.form.body_rect();
         self.filters.body = body;
-        let clip = p.clip(body);
+        // The lifted shadow belongs to the card layer, clear of the form's scrollbar.
+        let content = Rect::new(body.x, body.y, (body.w - SCROLLBAR_LANE).max(0.0), body.h);
+        let clip = p.clip(content);
         if let Some(i) = self.rows.iter().position(|r| r.key == "server.rule.heading") {
             if let Some(r) = self.row_rect_of(i) {
                 let rect = Rect::new(r.right() - 32.0, r.y, 28.0, 23.0);
@@ -1121,5 +1123,26 @@ mod tests {
         let lifted = card(&page, "disk");
         assert_eq!(lifted.painted(lifted.rect).x, original.rect.x);
         assert_eq!(lifted.painted(lifted.rect).y, original.rect.y - 60.0);
+    }
+
+    #[test]
+    fn lifted_filter_shadow_keeps_the_scrollbar_lane_clear() {
+        let mut page = page_with_cache(&demo());
+        let mut anim = Animator::new();
+        draw_with(&mut page, &mut anim, 420.0);
+        let grip = hit_rect(&page, "reviews", Action::Grip);
+        assert_eq!(page.press(grip.cx(), grip.cy(), Mods::default(), 1), Act::Redraw);
+        let mut bitmap = mdshared_text::Bitmap::new(420, 960);
+        let mut gfx = Gfx::new();
+        let m = crate::ui::metrics::Metrics::DEFAULT;
+        page.draw_filters(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT,
+            m.text, m.text_small, &mut anim);
+        let lifted = card(&page, "reviews");
+        assert_eq!(page.filters.lifted, Some(lifted.track));
+        let y = lifted.rect.cy() as usize;
+        let lane = (page.filters.body.right() - SCROLLBAR_LANE).round() as usize;
+        let right = page.filters.body.right().round() as usize;
+        let row = y * bitmap.width as usize * 4;
+        assert!(bitmap.pixels[row + lane * 4..row + right * 4].iter().all(|&byte| byte == 0));
     }
 }
