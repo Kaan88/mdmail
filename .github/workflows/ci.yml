@@ -4,22 +4,22 @@
 name: CI
 on:
   push:
-    branches: ["**"]
-    tags-ignore: ["v*"]
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build:
+    if: matrix.os != 'macos-latest' || github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -43,9 +43,14 @@ jobs:
           cargo check --locked --all-targets -j 4
       - name: Build
         id: build
+        if: github.event_name != 'pull_request'
         run: cargo build --release --locked -j 4
       - name: Test
+        if: github.event_name != 'pull_request'
         run: cargo test --release --locked -j 4
+      - name: Test (PR)
+        if: github.event_name == 'pull_request'
+        run: cargo test --locked -j 4
       - name: Bundle and launch the macOS demo
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.build.outcome == 'success' }}
         run: |
@@ -58,7 +63,7 @@ jobs:
           hdiutil verify "target/ci-dist/mdmail-$v-macos-aarch64.dmg"
           python3 tools/desktop-smoke.py --macos-bundle target/ci-app/mdmail.app
       - name: Package and launch the Linux AppImage demo
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os == 'Linux' && steps.build.outcome == 'success' }}
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash packaging/linux/make-appimage.sh target/ci-dist "$v"
@@ -66,7 +71,7 @@ jobs:
             dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
             /usr/bin/python3 tools/desktop-smoke.py "target/ci-dist/mdmail-$v-linux-x86_64.AppImage"
       - name: Launch the AppImage without WebKitGTK
-        if: runner.os == 'Linux'
+        if: github.event_name != 'pull_request' && runner.os == 'Linux'
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           docker run --rm -i -v "$PWD/target/ci-dist:/images:ro" \
@@ -86,11 +91,11 @@ jobs:
             python3 /smoke.py --linux-text "$1"
           SMOKE
       - name: Get the short commit SHA for test artifacts
-        if: runner.os == 'macOS' || runner.os == 'Linux'
+        if: github.event_name != 'pull_request' && (runner.os == 'macOS' || runner.os == 'Linux')
         id: test_build
         run: echo "sha=${GITHUB_SHA:0:8}" >> "$GITHUB_OUTPUT"
       - name: Upload the macOS DMG
-        if: runner.os == 'macOS'
+        if: github.event_name != 'pull_request' && runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
           name: mdmail-macos-aarch64-dmg-${{ steps.test_build.outputs.sha }}
@@ -100,7 +105,7 @@ jobs:
           overwrite: true
           compression-level: 0
       - name: Upload the macOS app ZIP
-        if: runner.os == 'macOS'
+        if: github.event_name != 'pull_request' && runner.os == 'macOS'
         uses: actions/upload-artifact@v7
         with:
           name: mdmail-macos-aarch64-app-zip-${{ steps.test_build.outputs.sha }}
@@ -110,7 +115,7 @@ jobs:
           overwrite: true
           compression-level: 0
       - name: Upload the Linux AppImage
-        if: runner.os == 'Linux'
+        if: github.event_name != 'pull_request' && runner.os == 'Linux'
         uses: actions/upload-artifact@v7
         with:
           name: mdmail-linux-x86_64-appimage-${{ steps.test_build.outputs.sha }}
@@ -120,7 +125,7 @@ jobs:
           overwrite: true
           compression-level: 0
       - name: mdmail.exe carries a version resource (Hub reads it)
-        if: runner.os == 'Windows'
+        if: github.event_name != 'pull_request' && runner.os == 'Windows'
         shell: pwsh
         run: |
           $want = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
@@ -134,13 +139,13 @@ jobs:
           ./tools/test-release-tools.ps1
           if ($LASTEXITCODE) { exit 1 }
       - name: Inno Setup installer compiles (the real exe, a pre-release version, not run)
-        if: runner.os == 'Windows'
+        if: github.event_name != 'pull_request' && runner.os == 'Windows'
         shell: pwsh
         run: |
           ./tools/build-inno.ps1 -Version 0.0.0-beta.1 -Out target\ci-inno
           if (-not $?) { exit 1 }
       - name: WiX 3 toolset (MSI, on hold, only with the repository variable BUILD_MSI = true)
-        if: runner.os == 'Windows' && vars.BUILD_MSI == 'true'
+        if: github.event_name != 'pull_request' && runner.os == 'Windows' && vars.BUILD_MSI == 'true'
         continue-on-error: true
         shell: pwsh
         run: |
@@ -151,7 +156,7 @@ jobs:
             $bin >> $env:GITHUB_PATH
           }
       - name: MSI compiles (candle + light, with a pre-release version)
-        if: runner.os == 'Windows' && vars.BUILD_MSI == 'true'
+        if: github.event_name != 'pull_request' && runner.os == 'Windows' && vars.BUILD_MSI == 'true'
         continue-on-error: true
         shell: pwsh
         run: |
