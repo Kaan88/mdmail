@@ -8,7 +8,8 @@
 //!
 //! Not mirrored: `sanitize_mail_html_opts` (it removes `<base>`, meta refresh, forms and
 //! shadowing names: none of the corpus mails depend on those) and `blocked_images` (remote
-//! pictures become placeholder boxes there; here the CSP simply blocks them).
+//! pictures become placeholder boxes there; here `quiet_remote` does that and a little more,
+//! because Servo's prefetcher does not apply the CSP).
 
 use base64::Engine;
 use sha2::Digest;
@@ -65,6 +66,11 @@ pub fn page_with(body: &str, dark: bool, images: bool) -> (String, Mode) {
     let plain = body.starts_with("<pre>");
     let themed = dark && (plain || html_uncolored(body));
     let recolor = dark && !themed;
+    // remote content off: the first layer against Servo's prefetcher (`quiet_remote`); the
+    // embedder's `load_web_resource` refusing http(s) is the second
+    let quieted;
+    // (SPIKE_NO_QUIET=1 leaves it out, to show the gap in results/csp-check.sh)
+    let body = if images || std::env::var_os("SPIKE_NO_QUIET").is_some() { body } else { quieted = quiet_remote(body); &quieted };
     let script = recolor.then(|| DARK_SCRIPT.replace("\r\n", "\n").replace('\r', "\n"));
     let csp = csp_with(images, script.as_deref());
     let extra = format!("<style>{BLOCKED_IMG_CSS}{BROKEN_IMG_CSS}</style>{}", script.as_ref().map(|s| format!("<script>{s}</script>")).unwrap_or_default());
@@ -148,5 +154,81 @@ fn pin_queries(css: &str, dark: bool) -> String {
         i += 1;
     }
     out.push_str(&css[last..]);
+    out
+}
+
+/// Servo 0.9's speculative parser fetches `<img src>`, `<link href>` and `<script src>` that come
+/// after any `</script>` (ours in dark mode, or one in the mail that the CSP stops from running)
+/// without the page's CSP: it copies the document's policy container when the parser starts,
+/// before the `<meta>` (or a response header) puts the policy in it. So with remote content off,
+/// those three attributes are moved aside before Servo sees the mail: an `<img>` whose `src` is
+/// not a `data:` URI (cid pictures are data URIs by then) keeps it as `data-blocked-src` and gets
+/// `data-blocked` (the reader's placeholder), and every `<link href>` and `<script src>` is moved
+/// to `data-blocked-href` / `data-blocked-src`. Mail scripts never run and a mail has no local
+/// stylesheet, so nothing that would show is lost. Tags are found the way the HTML tokenizer finds
+/// them (name ends at space, `/` or `>`; attributes split by space or `/`; any quoting).
+pub fn quiet_remote(html: &str) -> String {
+    let b = html.as_bytes();
+    let ws = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut i = 0;
+    let mut copied = 0;
+    while i < b.len() {
+        if b[i] != b'<' || !b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) { i += 1; continue; }
+        let mut j = i + 1;
+        while j < b.len() && !ws(b[j]) && b[j] != b'/' && b[j] != b'>' { j += 1; }
+        let name = html[i + 1..j].to_ascii_lowercase();
+        // (name start, name end, value) for each attribute, and the tag's end
+        let mut attrs: Vec<(usize, usize, String)> = Vec::new();
+        let mut p = j;
+        let end = loop {
+            while p < b.len() && (ws(b[p]) || b[p] == b'/') { p += 1; }
+            if p >= b.len() { break b.len(); }
+            if b[p] == b'>' { break p + 1; }
+            let start = p;
+            p += 1;
+            while p < b.len() && !ws(b[p]) && b[p] != b'/' && b[p] != b'>' && b[p] != b'=' { p += 1; }
+            let name_end = p;
+            let mut q = p;
+            while q < b.len() && ws(b[q]) { q += 1; }
+            let mut value = String::new();
+            if q < b.len() && b[q] == b'=' {
+                q += 1;
+                while q < b.len() && ws(b[q]) { q += 1; }
+                if q < b.len() && (b[q] == b'"' || b[q] == b'\'') {
+                    let quote = b[q];
+                    let v0 = q + 1;
+                    q = v0;
+                    while q < b.len() && b[q] != quote { q += 1; }
+                    value = html[v0..q.min(b.len())].to_string();
+                    if q < b.len() { q += 1; }
+                } else {
+                    let v0 = q;
+                    while q < b.len() && !ws(b[q]) && b[q] != b'>' { q += 1; }
+                    value = html[v0..q].to_string();
+                }
+                p = q;
+            }
+            attrs.push((start, name_end, value));
+        };
+        let target = match name.as_str() { "img" => "src", "script" => "src", "link" => "href", _ => "" };
+        if !target.is_empty() {
+            let hits: Vec<&(usize, usize, String)> = attrs.iter().filter(|(s0, s1, v)| html[*s0..*s1].eq_ignore_ascii_case(target)
+                && !(name == "img" && v.trim_start_matches(|c: char| c.is_ascii() && ws(c as u8)).to_ascii_lowercase().starts_with("data:"))).collect();
+            if !hits.is_empty() && name == "img" {
+                out.push_str(&html[copied..j]);
+                out.push_str(" data-blocked");
+                copied = j;
+            }
+            for (s0, s1, _) in hits {
+                out.push_str(&html[copied..*s0]);
+                out.push_str("data-blocked-");
+                out.push_str(&html[*s0..*s1]);
+                copied = *s1;
+            }
+        }
+        i = end.max(i + 1);
+    }
+    out.push_str(&html[copied..]);
     out
 }

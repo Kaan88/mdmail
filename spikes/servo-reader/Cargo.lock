@@ -6549,6 +6549,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "servo",
+ "servo-base",
  "sha2 0.10.9",
  "url",
  "winit",

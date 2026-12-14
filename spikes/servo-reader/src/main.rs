@@ -38,6 +38,8 @@ struct Delegate {
     crashed: RefCell<Option<String>>,
     refused: Cell<u32>,
     console: RefCell<Vec<String>>,
+    // SPIKE_SERVE: the page this load serves at http://mail.invalid/, with its CSP header if any
+    serve: RefCell<Option<(String, Option<String>)>>,
 }
 
 impl WebViewDelegate for Delegate {
@@ -51,6 +53,18 @@ impl WebViewDelegate for Delegate {
     }
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
         let url = load.request().url.clone().into_url();
+        // SPIKE_SERVE: the page itself comes from the embedder (as a custom protocol would serve
+        // it), so its CSP can be a response header instead of only a <meta>
+        if url.host_str() == Some("mail.invalid") {
+            let Some((doc, csp)) = self.serve.borrow().clone() else { return };
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/html; charset=utf-8"));
+            if let Some(c) = csp { headers.insert(http::header::CONTENT_SECURITY_POLICY, http::HeaderValue::from_str(&c).unwrap()); }
+            let mut l = load.intercept(WebResourceResponse::new(url).headers(headers).status_code(http::StatusCode::OK));
+            l.send_body_data(doc.into_bytes());
+            l.finish();
+            return;
+        }
         // SPIKE_PASS_LOCAL=1 lets loopback requests through, to check that the page's CSP
         // (img-src data:) blocks them on its own: Servo asks the embedder even about a request
         // its CSP check already turned into a network error
@@ -63,6 +77,33 @@ impl WebViewDelegate for Delegate {
             load.intercept(WebResourceResponse::new(url).status_code(http::StatusCode::FORBIDDEN)).finish();
         }
     }
+}
+
+/// Servo's memory report, summed by top-level path, on one stderr line.
+fn memory_report(servo: &servo::Servo, spin: &dyn Fn(&dyn Fn() -> bool, Duration) -> bool, mails: usize) {
+    use servo::profile_traits::mem::{MemoryReportResult, ReportKind};
+    let got: std::sync::Arc<std::sync::Mutex<Option<MemoryReportResult>>> = Default::default();
+    let g = got.clone();
+    let cb = servo_base::generic_channel::GenericCallback::new(move |r: Result<MemoryReportResult, _>| { if let Ok(r) = r { *g.lock().unwrap() = Some(r); } }).unwrap();
+    servo.create_memory_report(cb);
+    spin(&|| got.lock().unwrap().is_some(), Duration::from_secs(20));
+    let Some(r) = got.lock().unwrap().take() else { eprintln!("report {mails}: none"); return };
+    let mut by: std::collections::BTreeMap<String, f64> = Default::default();
+    for rep in r.results.iter().flat_map(|m| &m.reports) {
+        let explicit = !matches!(rep.kind, ReportKind::NonExplicitSize);
+        let key = if explicit { format!("explicit/{}", rep.path.get(1).or(rep.path.first()).cloned().unwrap_or_default()) } else { rep.path.join("/") };
+        *by.entry(key).or_default() += rep.size as f64 / 1048576.0;
+    }
+    let total: f64 = by.iter().filter(|(k, _)| k.starts_with("explicit/")).map(|(_, v)| v).sum();
+    let parts: Vec<String> = by.iter().filter(|(_, v)| **v >= 1.0).map(|(k, v)| format!("{k}={v:.0}")).collect();
+    eprintln!("report {mails}: explicit {total:.0} MiB; {}", parts.join(" "));
+}
+
+/// The policy of the page's `<meta http-equiv=Content-Security-Policy>`.
+fn meta_csp(doc: &str) -> Option<String> {
+    let at = doc.find("Content-Security-Policy\" content=\"")? + "Content-Security-Policy\" content=\"".len();
+    let end = doc[at..].find('"')?;
+    Some(doc[at..at + end].replace("&#39;", "'"))
 }
 
 /// (resident now, peak resident) in MiB, from /proc/self/status.
@@ -85,6 +126,8 @@ fn main() {
     let fresh = args.iter().any(|a| a == "--fresh");
     // --viewport: capture the 800x600 viewport only, as a reader pane shows it (no full-height grow)
     let viewport = args.iter().any(|a| a == "--viewport");
+    let unique = args.iter().any(|a| a == "--unique");
+    let report = flag("--report");
     let corpus = PathBuf::from(args.get(1).expect("corpus dir"));
     let out = PathBuf::from(args.get(2).expect("out dir"));
     std::fs::create_dir_all(&out).unwrap();
@@ -125,12 +168,29 @@ fn main() {
         if fresh { webview = None; }
         let name = mail.file_stem().unwrap().to_string_lossy().to_string();
         let body = std::fs::read_to_string(mail).unwrap_or_else(|_| String::from_utf8_lossy(&std::fs::read(mail).unwrap()).into_owned());
+        // --unique: every round's copy of a mail is a different document (no cache can hand back
+        // an earlier one): a hidden line with the round goes at its end
+        let body = if unique { format!("{body}<p style=\"display:none\">round {round} {}</p>", "x".repeat(round as usize % 97)) } else { body };
         // SPIKE_RAW=1: the body as the whole document, no reader page around it (a control run)
         let (doc, mode) = if std::env::var_os("SPIKE_RAW").is_some() { (body.clone(), page::Mode::Light) } else { page::page_with(&body, dark, std::env::var_os("SPIKE_IMAGES").is_some()) };
+        // SPIKE_FRAME=1: the page inside a sandboxed srcdoc frame in a shell with the reader's shell
+        // CSP, as src/mailview.rs shows a message
+        let doc = if std::env::var_os("SPIKE_FRAME").is_some() {
+            let sandbox = if matches!(mode, page::Mode::Recolor) { "allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-scripts" } else { "allow-same-origin allow-popups allow-popups-to-escape-sandbox" };
+            format!("<!doctype html><html><head><meta charset=utf-8><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' *; font-src * data:; img-src * data:; script-src 'unsafe-inline'; base-uri 'none'; frame-src 'self' about:; object-src 'none'; form-action 'none'\"><style>html,body,iframe{{margin:0;border:0;width:100%;height:100%}}</style></head><body><iframe sandbox=\"{sandbox}\" srcdoc=\"{}\"></iframe></body></html>", doc.replace('&', "&amp;").replace('"', "&quot;"))
+        } else { doc };
         let mode_s = match mode { page::Mode::Light => "light", page::Mode::Themed => "themed", page::Mode::Recolor => "recolor" };
         let file = pages.join(format!("{name}.{}.html", if dark { "dark" } else { "light" }));
         std::fs::write(&file, &doc).unwrap();
-        let url = Url::from_file_path(std::fs::canonicalize(&file).unwrap()).unwrap();
+        let mut url = Url::from_file_path(std::fs::canonicalize(&file).unwrap()).unwrap();
+        // SPIKE_SERVE=meta: served by the embedder, CSP only in the page's <meta> (as a file is);
+        // SPIKE_SERVE=header: the same, plus the CSP as a response header (SPIKE_CSP, else the
+        // page's own <meta> policy)
+        if let Ok(how) = std::env::var("SPIKE_SERVE") {
+            let csp = (how == "header").then(|| std::env::var("SPIKE_CSP").ok().or_else(|| meta_csp(&doc))).flatten();
+            *delegate.serve.borrow_mut() = Some((doc.clone(), csp));
+            url = Url::parse(&format!("http://mail.invalid/{name}.html")).unwrap();
+        }
 
         delegate.complete.set(false);
         delegate.refused.set(0);
@@ -191,6 +251,8 @@ fn main() {
         println!("{name}\t{mode_s}\t{}\t{:.0}\t{:.0}\t{:.0}\t{height}\t{dark_ran}\t{}\t{now:.0}\t{peak:.0}\t{}",
             body.len(), load.as_secs_f64() * 1e3, shot.as_secs_f64() * 1e3, total.as_secs_f64() * 1e3, delegate.refused.get(), note.trim());
         totals.push(total.as_secs_f64() * 1e3);
+        // --report N: every N mails, what Servo itself says it holds, by its top-level path
+        if report.is_some_and(|n| totals.len() % n as usize == 0) { memory_report(&servo, &spin, totals.len()); }
     }
     let (now, peak) = rss();
     let mut sorted = totals.clone();

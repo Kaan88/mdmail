@@ -23,10 +23,31 @@ target/release/servo-reader-spike /tmp/spike/corpus /tmp/spike/vp --viewport --r
 ```
 
 Flags: `--width N` (800), `--max-height N` (6000), `--dark`, `--viewport` (capture the 800x600
-view only, as a reader pane shows it), `--repeat N`, `--fresh` (a new WebView per message).
+view only, as a reader pane shows it), `--repeat N`, `--fresh` (a new WebView per message),
+`--unique` (each round's copy of a mail is a different document), `--report N` (Servo's own
+memory report every N mails, on stderr).
 Environment: `SPIKE_RAW=1` loads the files as they are, without the reader page around them;
-`SPIKE_PASS_LOCAL=1` lets requests to 127.0.0.1 through (to see what the page's CSP blocks by
-itself); `SPIKE_LOG_REFUSED=1` lists the requests the embedder refused.
+`SPIKE_PASS_LOCAL=1` lets requests to 127.0.0.1 through (to see what the page blocks by itself);
+`SPIKE_LOG_REFUSED=1` lists the requests the embedder refused; `SPIKE_IMAGES=1` allows remote
+content (the reader's "Show images") and counts the pictures shown; `SPIKE_FRAME=1` puts the page
+in a sandboxed `srcdoc` frame inside a shell with the reader's shell CSP; `SPIKE_SERVE=meta|header`
+serves the page from the embedder at `http://mail.invalid/` instead of a file, with the CSP also
+as a response header for `header`; `SPIKE_NO_QUIET=1` leaves out `quiet_remote` (below).
+
+## Remote content: the prefetch gap
+
+Servo 0.9's speculative parser (`script/dom/servoparser/prefetch.rs`) starts after the first
+`</script>` and fetches `<img src>`, `<link href>` and `<script src>` with a copy of the document's
+policy container taken when the parser was made, before the CSP from a `<meta>` or a response
+header is in it, so those requests are never checked against the CSP. Any page with a script
+before mail content is affected: ours in dark mode, or a mail's own `<script>` (the CSP stops it
+from running, but its end tag still starts the prefetcher). `page::quiet_remote` moves those three
+attributes aside before Servo sees the mail when remote content is off, and the embedder's
+`load_web_resource` refuses http(s) as the second layer. `sh results/csp-check.sh` shows both
+with a local server standing in for the web (`results/csp-check.txt`): without `quiet_remote` 3 to
+5 requests reach it, with it none, light, dark and inside the sandboxed frame. `cargo test --test
+quiet` covers the rewrite. Serving the page with the CSP as a header does not help (tried with
+`SPIKE_SERVE=header`).
 
 `cargo build --release --no-default-features --features lean` builds Servo without its devtools,
 clipboard, JS JIT and multiprocess features; `--profile small` adds thin LTO and strips symbols.
@@ -35,14 +56,15 @@ clipboard, JS JIT and multiprocess features; `--profile small` adds thin LTO and
 
 `src/page.rs` copies the reader's document (`page()` and `csp_with()` in `src/main.rs`,
 `html_uncolored`, `dark_mail::css_on` and `resolve_color_scheme_media`) and includes
-`src/email_dark.js` as is. Not mirrored: the sanitiser and the blocked-picture placeholders
-(see the module comment). The reader shows that document in a sandboxed `srcdoc` frame inside its
+`src/email_dark.js` as is. Not mirrored: the sanitiser and `blocked_images` (`quiet_remote` covers
+what it does and more; see the module comment). The reader shows that document in a sandboxed `srcdoc` frame inside its
 shell page; the spike loads it as the top-level document.
 
 ## Results
 
-`results/` holds the measurements of the run in the pull request (TSV, one line per message) and a
-few renders.
+`results/` holds the measurements of the run in the pull request (TSV, one line per message), a
+few renders, the remote-content check and `memory-long.txt` (memory over up to 4960 different
+mails, with Servo's own memory report).
 
 ## The Windows viewer
 

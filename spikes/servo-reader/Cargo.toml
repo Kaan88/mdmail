@@ -23,6 +23,8 @@ winit = "0.30.13"
 euclid = "0.22"
 mail-parser = "0.11"
 # servo's https needs a crypto provider installed by the embedder
+# memory reports (--report): Servo's own count of what it holds
+servo-base = "=0.9.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [[bin]]
