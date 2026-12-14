@@ -246,6 +246,48 @@ pub fn mouse_mods(keys: u32) -> u32 {
     (if keys & MK_SHIFT != 0 { abi::MOD_SHIFT } else { 0 }) | (if keys & MK_CONTROL != 0 { abi::MOD_CONTROL } else { 0 })
 }
 
+/// A key the window got (by its name and the text it typed), as Servo takes it: its DOM key
+/// value and code. None for a key with neither (a modifier alone).
+pub fn dom_key(name: Option<&mdshared_ui::keys::KeyName>, text: Option<&str>) -> Option<(String, String)> {
+    use mdshared_ui::keys::KeyName as K;
+    let named = |key: &str, code: &str| Some((key.to_owned(), code.to_owned()));
+    // the text typed, when it is text (Ctrl with a letter types a control character)
+    let typed = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
+    match name {
+        Some(K::Tab) => named("Tab", "Tab"),
+        Some(K::Escape) => named("Escape", "Escape"),
+        Some(K::Enter) => named("Enter", "Enter"),
+        Some(K::Space) => named(" ", "Space"),
+        Some(K::Backspace) => named("Backspace", "Backspace"),
+        Some(K::Delete) => named("Delete", "Delete"),
+        Some(K::Home) => named("Home", "Home"),
+        Some(K::End) => named("End", "End"),
+        Some(K::PageUp) => named("PageUp", "PageUp"),
+        Some(K::PageDown) => named("PageDown", "PageDown"),
+        Some(K::Up) => named("ArrowUp", "ArrowUp"),
+        Some(K::Down) => named("ArrowDown", "ArrowDown"),
+        Some(K::Left) => named("ArrowLeft", "ArrowLeft"),
+        Some(K::Right) => named("ArrowRight", "ArrowRight"),
+        Some(K::F(n)) => Some((format!("F{n}"), format!("F{n}"))),
+        Some(K::Char(c)) => {
+            let code = if c.is_ascii_alphabetic() { format!("Key{}", c.to_ascii_uppercase()) }
+                else if c.is_ascii_digit() { format!("Digit{c}") } else { "Unidentified".into() };
+            Some((typed.map_or_else(|| c.to_string(), str::to_owned), code))
+        }
+        None => typed.map(|t| (t.to_owned(), "Unidentified".to_owned())),
+    }
+}
+
+/// The window's modifiers as Servo's (the primary one is Command on a Mac).
+pub fn key_mods(m: mdshared_ui::keys::Mods) -> u32 {
+    let primary = if mdshared_ui::keys::MAC { abi::MOD_META } else { abi::MOD_CONTROL };
+    (if m.ctrl { primary } else { 0 }) | (if m.shift { abi::MOD_SHIFT } else { 0 })
+        | (if m.alt { abi::MOD_ALT } else { 0 }) | (if m.control { abi::MOD_CONTROL } else { 0 })
+}
+
+/// The text selected in the page: in the shell's document, else in a message's frame.
+pub const SELECTION_JS: &str = "(function(){try{var s=String(getSelection());if(s)return s;var fs=document.querySelectorAll('iframe');for(var i=0;i<fs.length;i++){try{var t=String(fs[i].contentWindow.getSelection());if(t)return t}catch(e){}}}catch(e){}return ''})()";
+
 /// One page of the engine. Dropped, the page goes.
 pub struct View {
     id: u64,
@@ -315,6 +357,12 @@ impl View {
     pub fn key(&self, down: bool, key: &str, code: &str, mods: u32, repeat: bool) {
         // SAFETY: as above.
         unsafe { (self.api.key)(self.id, down, key.as_ptr(), key.len(), code.as_ptr(), code.len(), mods, repeat) }
+    }
+
+    /// A key pressed and let go (the window hears only the press), by its DOM key and code.
+    pub fn press(&self, key: &str, code: &str, mods: u32, repeat: bool) {
+        self.key(true, key, code, mods, repeat);
+        self.key(false, key, code, mods, false);
     }
 
     pub fn focus(&self, focused: bool) {
@@ -441,6 +489,58 @@ mod tests {
         spin_until(Duration::from_secs(20), || dark() > 200);
         let dark = dark();
         assert!(dark > 200, "the text is drawn ({dark} dark pixels)");
+
+        // where the text is: the rows and columns that have dark pixels
+        let (mut top, mut bottom, mut left, mut right) = (u32::MAX, 0, u32::MAX, 0);
+        {
+            let f = view.frame().unwrap();
+            // SAFETY: as above
+            let px = unsafe { std::slice::from_raw_parts(f.pixels, (f.stride * f.height) as usize) };
+            for y in 0..f.height {
+                for x in 0..f.width {
+                    let p = &px[(y * f.stride + x * 4) as usize..][..4];
+                    if p[0] < 100 && p[1] < 100 && p[2] < 100 { top = top.min(y); bottom = bottom.max(y); left = left.min(x); right = right.max(x); }
+                }
+            }
+        }
+        let mid = ((top + bottom) / 2) as f32;
+        // a drag across the text selects it, and the window reads the selection for a copy
+        let picked: Rc<RefCell<Vec<(u64, String)>>> = Rc::default();
+        {
+            // the scripts' results come to the view's handler: watch them from here on
+            let p = picked.clone();
+            let h = HANDLERS.with(|h| h.borrow().get(&view.id()).cloned()).unwrap();
+            HANDLERS.with(|hs| hs.borrow_mut().insert(view.id(), Rc::new(move |ev: Event<'_>| {
+                if let Event::Script(n, v) = ev { p.borrow_mut().push((n, v.to_owned())); }
+                h(ev);
+            })));
+        }
+        let selected = |token: u64| -> String {
+            view.script(SELECTION_JS, token);
+            assert!(spin_until(Duration::from_secs(10), || picked.borrow().iter().any(|(n, _)| *n == token)), "the selection is read");
+            let v = picked.borrow().iter().find(|(n, _)| *n == token).map(|(_, v)| v.clone()).unwrap();
+            serde_json::from_str::<String>(&v).unwrap_or_else(|_| panic!("a string: {v}"))
+        };
+        assert_eq!(selected(1), "", "nothing is selected yet");
+        view.pointer(abi::POINTER_MOVE, (left as f32 - 2.0, mid), abi::BUTTON_LEFT, 0);
+        view.pointer(abi::POINTER_DOWN, (left as f32 - 2.0, mid), abi::BUTTON_LEFT, 0);
+        for i in 1..=10 { view.pointer(abi::POINTER_MOVE, (left as f32 + (right - left) as f32 * i as f32 / 10.0 + 2.0, mid), abi::BUTTON_LEFT, 0); spin(); }
+        view.pointer(abi::POINTER_UP, (right as f32 + 2.0, mid), abi::BUTTON_LEFT, 0);
+        let mut got = String::new();
+        let mut token = 1;
+        spin_until(Duration::from_secs(10), || { token += 1; got = selected(token); got.contains("Servo") });
+        assert!(got.contains("Hello from Servo"), "a drag selects the text: {got:?}");
+        // a click clears it; Ctrl+A in the message selects the message
+        view.pointer(abi::POINTER_DOWN, (left as f32 + 5.0, mid), abi::BUTTON_LEFT, 0);
+        view.pointer(abi::POINTER_UP, (left as f32 + 5.0, mid), abi::BUTTON_LEFT, 0);
+        assert!(spin_until(Duration::from_secs(10), || { token += 1; selected(token).is_empty() }), "a click clears the selection");
+        view.focus(true);
+        let (key, code) = dom_key(Some(&mdshared_ui::keys::KeyName::Char('a')), Some("\u{1}")).unwrap();
+        assert_eq!((key.as_str(), code.as_str()), ("a", "KeyA"));
+        view.press(&key, &code, key_mods(mdshared_ui::keys::Mods { ctrl: true, ..Default::default() }), false);
+        got.clear();
+        spin_until(Duration::from_secs(10), || { token += 1; got = selected(token); got.contains("Servo") });
+        assert!(got.contains("Hello from Servo"), "Ctrl+A selects the message: {got:?}");
         drop(view);
 
         // the window's wheel scrolls a page the way it scrolls the window's own lists: a notch

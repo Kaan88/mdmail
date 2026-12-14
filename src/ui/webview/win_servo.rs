@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
-use mdshared_ui::host::{Cx, LayerId, LayerTarget};
+use mdshared_ui::host::{Cx, KeyPress, LayerId, LayerTarget};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
@@ -31,6 +31,9 @@ use super::layer_input::MouseKind;
 use super::servo::{self, Event, View};
 use super::win_layer;
 use crate::ui::Msg;
+
+/// The script token of a copy: the page's selection comes back with it.
+const COPY: u64 = u64::MAX;
 
 /// The size a page lays out at before its first slot (device px).
 const FIRST_SIZE: (u32, u32) = (800, 600);
@@ -155,6 +158,12 @@ impl ServoWeb {
             Event::Cursor(n) => {
                 let c = servo::cursor(n);
                 if heard.cursor.replace(c) != c { crate::ui::post::hop(|sh, cx| sh.page_cursor_changed(cx)); }
+            }
+            // a copy: the page's selection to the clipboard (nothing selected copies nothing)
+            Event::Script(COPY, v) => {
+                if let Some(text) = serde_json::from_str::<String>(v).ok().filter(|t| !t.is_empty()) {
+                    crate::ui::body_menu::copy_text(&text);
+                }
             }
             // the shell routes link clicks itself (`link:`); a refused navigation says nothing more
             Event::Navigate(_) | Event::Loaded(_) | Event::Script(..) | Event::Console(_) => {}
@@ -312,6 +321,23 @@ impl ServoWeb {
     pub fn focus(&self, into: bool) {
         if self.keyboard.replace(into) != into { self.view.focus(into); }
     }
+
+    /// A key the window got while the page has the keyboard: pressed and let go in the page.
+    pub fn key(&self, key: &KeyPress) {
+        if let Some((k, code)) = servo::dom_key(key.name.as_ref(), key.text.as_deref()) {
+            self.view.press(&k, &code, servo::key_mods(key.mods), key.repeat);
+        }
+    }
+
+    /// Text an input method committed, into the page.
+    pub fn text(&self, text: &str) {
+        for c in text.chars().filter(|c| !c.is_control()) {
+            self.view.press(&c.to_string(), "Unidentified", 0, false);
+        }
+    }
+
+    /// Copies the page's selection to the clipboard.
+    pub fn copy(&self) { self.view.script(servo::SELECTION_JS, COPY); }
 
     /// Takes the page out: the view, its chain and its layer.
     pub fn forget(self, cx: &mut Cx<'_, Msg>) {

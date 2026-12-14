@@ -342,6 +342,58 @@ pub fn accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName
     Some((name, mods))
 }
 
+/// [`accel_key`] for a key the window got itself, by its name: a Servo page has no window of its
+/// own, so the window passes it every key but these, the window's own shortcuts.
+#[cfg_attr(not(all(windows, feature = "servo-reader")), allow(dead_code))]
+pub fn accel_of(name: &KeyName, mods: Mods) -> Option<(KeyName, Mods)> {
+    let (ctrl, shift, alt) = (mods.ctrl, mods.shift, mods.alt);
+    let out = Mods { ctrl, shift, alt, ..Mods::default() };
+    let name = match *name {
+        KeyName::Escape => KeyName::Escape,
+        KeyName::Left if alt && !ctrl && !shift => KeyName::Left,
+        KeyName::F(n @ 1..=12) => KeyName::F(n),
+        KeyName::Delete if ctrl || shift || alt => KeyName::Delete,
+        KeyName::Char(c @ ('[' | ']')) if mdshared_ui::keys::MAC && ctrl && !alt && !shift => KeyName::Char(c),
+        KeyName::Char(c) if ctrl && !alt && c.is_ascii_alphanumeric() => {
+            let c = c.to_ascii_lowercase();
+            if matches!(c, 'c' | 'a' | 'x' | 'v' | 'z' | 'y') { return None; }
+            KeyName::Char(c)
+        }
+        _ => return None,
+    };
+    Some((name, out))
+}
+
+#[cfg(test)]
+#[test]
+fn the_window_keeps_the_same_shortcuts_from_a_servo_page_as_from_webview2() {
+    let named = |vk: u32| -> Option<KeyName> {
+        Some(match vk {
+            0x1B => KeyName::Escape,
+            0x25 => KeyName::Left,
+            0x2E => KeyName::Delete,
+            0x70..=0x7B => KeyName::F((vk - 0x6F) as u8),
+            0x30..=0x39 | 0x41..=0x5A => KeyName::Char(char::from_u32(vk)?.to_ascii_lowercase()),
+            0x0D => KeyName::Enter,
+            0x09 => KeyName::Tab,
+            0x20 => KeyName::Space,
+            0x21 => KeyName::PageUp,
+            0x22 => KeyName::PageDown,
+            0x26 => KeyName::Up,
+            0x28 => KeyName::Down,
+            _ => return None,
+        })
+    };
+    for vk in 0..=0xFFu32 {
+        let Some(name) = named(vk) else { continue };
+        for bits in 0..8u8 {
+            let (ctrl, shift, alt) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let mods = Mods { ctrl, shift, alt, ..Mods::default() };
+            assert_eq!(accel_of(&name, mods), accel_key(vk, ctrl, shift, alt), "{name:?} {mods:?}");
+        }
+    }
+}
+
 /// File previews own horizontal navigation even when WebView2 has the keyboard.
 pub fn file_accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool, app_undo: bool) -> Option<(KeyName, Mods)> {
     let mods = Mods { ctrl, shift, alt, ..Mods::default() };
@@ -1389,6 +1441,49 @@ mod imp {
                 Engine::Servo(s) => s.show_cursor(cx),
                 Engine::Child { .. } => cx.set_cursor(Cursor::Default),
             }
+        }
+
+        /// A Servo page has the keyboard (the window passes it its keys).
+        pub fn servo_has_keyboard(&self) -> bool {
+            match &self.engine {
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.has_keyboard(),
+                _ => false,
+            }
+        }
+
+        /// A key the window got while a Servo page has the keyboard (a Servo page has no window
+        /// of its own): the window's own shortcuts go to it as they come from a WebView2 page
+        /// (`accel_key`), a copy reads the page's selection, and the rest are the page's. False
+        /// when this page does not have the keyboard.
+        pub fn servo_key(&self, key: &mdshared_ui::host::KeyPress) -> bool {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine {
+                if !s.has_keyboard() { return false; }
+                if let Some((name, mods)) = key.name.as_ref().and_then(|n| super::accel_of(n, key.mods)) {
+                    send_input(self.tag, self.card_show.get().1, WebEvent::Key { name, mods, repeat: key.repeat });
+                    return true;
+                }
+                // a page is read-only, so a cut copies too
+                let m = key.mods;
+                let copy = m.ctrl && !m.shift && !m.alt && matches!(key.name, Some(mdshared_ui::keys::KeyName::Char('c' | 'x')));
+                if copy { s.copy(); } else { s.key(key); }
+                return true;
+            }
+            let _ = key;
+            false
+        }
+
+        /// Text an input method committed while a Servo page has the keyboard.
+        pub fn servo_text(&self, text: &str) -> bool {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine {
+                if !s.has_keyboard() { return false; }
+                s.text(text);
+                return true;
+            }
+            let _ = text;
+            false
         }
 
         /// Layers: the page's layer.

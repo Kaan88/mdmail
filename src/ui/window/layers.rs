@@ -133,6 +133,40 @@ impl Shell {
         taken
     }
 
+    /// The keyboard of a Servo page (`MDMAIL_WEBVIEW=servo`): such a page has no window of its
+    /// own, so the window's keys and typed text go to the shown page that has the keyboard, the
+    /// window's own shortcuts coming back as they do from a WebView2 page (`MailWeb::servo_key`).
+    /// A press anywhere but on that page takes its keyboard back to the window, as a click out
+    /// of a WebView2 page does; a popup over the pages takes it too (`window/page_keys.rs`).
+    /// True when the event was a page's.
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn servo_keys(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !webview::servo_pages() { return false; }
+        let over = self.popups().any() || self.modal_open();
+        match event {
+            Event::Key(k) if !over => self.keyed_servo().is_some_and(|w| w.servo_key(k)),
+            Event::Text(t) if !over => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
+            Event::Press { .. } => {
+                let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
+                let at = if webview::layers_active() { self.page_at(cx, point.0, point.1) } else { None };
+                let mut out = false;
+                for (r, _) in self.shown_pages() {
+                    if Some(r) == at { continue; }
+                    if let Some(w) = self.page_web(r).filter(|w| w.servo_has_keyboard()) { w.focus(false); out = true; }
+                }
+                if out { self.rx.web_focus = false; }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The shown Servo page that has the keyboard.
+    #[cfg(feature = "servo-reader")]
+    fn keyed_servo(&self) -> Option<&MailWeb> {
+        self.shown_pages().into_iter().filter_map(|(r, _)| self.page_web(r)).find(|w| w.servo_has_keyboard())
+    }
+
     /// For the automation's `reader` probe: whether the pages are layers, the pages shown and
     /// their slots, where the pointer is among them, and what the last frame drew over them.
     pub(super) fn layers_state(&self) -> Value {

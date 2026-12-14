@@ -5995,6 +5995,8 @@ impl App for Shell {
             cx.request_redraw_all();
         }
         // a page shown as a layer (Windows) has no window of its own: the pointer over it is its
+        #[cfg(all(windows, feature = "servo-reader"))]
+        if self.servo_keys(cx, &event) { return; }
         #[cfg(windows)]
         if self.page_pointer(cx, &event) { return; }
         // a key, typed text or a press: the caret is solid from here and blinks again later
