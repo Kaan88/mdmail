@@ -1574,7 +1574,7 @@ impl Shell {
                 match self.fm.reorder.release() {
                     Release::Click(id) if matches!(self.target(cx, x, y), Some(Target::TreeRow(i))
                         if self.tree.outline.visible().get(i).is_some_and(|r| r.id == Key::Folder(id.clone()))) => {
-                            self.open_folder(cx, &id);
+                            self.activate_tree_item(cx, Key::Folder(id));
                             self.finish_tree_press(cx);
                         }
                     Release::Drop { source, target } => self.reorder_folder(cx, source, target),

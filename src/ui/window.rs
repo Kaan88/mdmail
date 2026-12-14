@@ -3549,9 +3549,9 @@ impl Shell {
             }
             Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
-            Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); self.fold_compact_sidebar(cx); }
-            Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.open_folder(cx, &id); self.fold_compact_sidebar(cx); }
-            Key::Tag(id) => { let id = id.clone(); self.open_tag(cx, &id); self.fold_compact_sidebar(cx); }
+            Key::Folder(id) => { let id = id.clone(); self.activate_tree_item(cx, Key::Folder(id)); }
+            Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.activate_tree_item(cx, Key::Favourite(id)); }
+            Key::Tag(id) => { let id = id.clone(); self.activate_tree_item(cx, Key::Tag(id)); }
         }
         self.finish_tree_press(cx);
     }
@@ -3569,6 +3569,13 @@ impl Shell {
             Key::Tag(id) => self.open_tag(cx, &id),
             _ => {}
         }
+    }
+
+    /// Explicit activation (click or Enter/Space) of a sidebar folder, favourite, or tag:
+    /// opens it and folds a temporarily expanded compact sidebar back to its icon strip (SG-2, SG-9).
+    pub(super) fn activate_tree_item(&mut self, cx: &mut Cx<'_, Msg>, key: Key) {
+        self.open_tree_item(cx, key);
+        self.fold_compact_sidebar(cx);
     }
 
     fn open_menu(&mut self, anchor: Rect, window_h: f32, high_contrast: bool) {
@@ -3855,7 +3862,7 @@ impl Shell {
                         }
                     }
                     Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
-                    Some(key) => { self.open_tree_item(cx, key); self.fold_compact_sidebar(cx); }
+                    Some(key) => self.activate_tree_item(cx, key),
                     None => {}
                 }
                 return;
