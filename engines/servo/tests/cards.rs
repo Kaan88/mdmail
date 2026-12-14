@@ -111,10 +111,17 @@ fn twenty_cards_open_on_one_servo() {
     assert_eq!(framed.len(), CARDS, "all {CARDS} cards painted (got {})", framed.len());
 
     let mut total_frame_bytes = 0usize;
-    for &v in &views {
+    for (i, &v) in views.iter().enumerate() {
         let mut frame = abi::Frame::EMPTY;
         assert!(unsafe { (api.frame)(v, &mut frame) }, "card {v} has a frame");
         assert_eq!((frame.width, frame.height), (800, 300));
+        // S01 regression: each card must read back its own GL context (distinct background colour),
+        // not another card's pixels from the same spin.
+        let px = unsafe { std::slice::from_raw_parts(frame.pixels, (frame.stride * frame.height) as usize) };
+        let at = &px[(280 * frame.stride + 700 * 4) as usize..][..4];
+        let r = (40 + (i * 9) % 200) as u8;
+        let g = (80 + (i * 13) % 150) as u8;
+        assert_eq!(at, [180, g, r, 255], "card {i} (view {v}) read back wrong BGRA pixel {at:?}, expected [180, {g}, {r}, 255]");
         total_frame_bytes += (frame.stride * frame.height) as usize;
     }
     let rss_20 = rss_mib();

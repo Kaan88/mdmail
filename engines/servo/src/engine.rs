@@ -13,8 +13,8 @@ use dpi::PhysicalSize;
 use servo::{
     Code, ConsoleLogLevel, Cursor, DevicePoint, EventLoopWaker, InputEvent, JSValue, Key, KeyState, KeyboardEvent,
     LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent,
-    MouseMoveEvent, NavigationRequest, Preferences, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext,
-    WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate,
+    MouseMoveEvent, NavigationRequest, Preferences, RenderingContext, Servo, ServoBuilder, ServoDelegate,
+    SoftwareRenderingContext, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate,
     WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
@@ -84,6 +84,20 @@ impl EventLoopWaker for Waker {
     fn wake(&self) {
         let h = self.0.0;
         unsafe { (h.wake)(h.ctx) }
+    }
+}
+
+/// Deny-by-default global delegate: Servo routes requests without a live WebView (e.g. while a
+/// view is closing) here instead of to a view's `Page`. Only in-document schemes pass.
+struct GlobalDelegate;
+impl ServoDelegate for GlobalDelegate {
+    fn load_web_resource(&self, load: WebResourceLoad) {
+        let url = load.request().url.clone().into_url();
+        log(format_args!("global resource {url}"));
+        match url.scheme() {
+            "data" | "about" | "blob" => {}
+            _ => load.intercept(WebResourceResponse::new(url).status_code(http::StatusCode::FORBIDDEN)).finish(),
+        }
     }
 }
 
@@ -238,6 +252,7 @@ pub fn start(host: abi::Host) -> bool {
         ServoBuilder::default().preferences(prefs).event_loop_waker(Box::new(Waker(HostRef(host)))).build()
     }));
     let Ok(servo) = built else { return false };
+    servo.set_delegate(Rc::new(GlobalDelegate));
     ENGINE.with(|e| {
         *e.borrow_mut() = Some(Engine {
             servo,
@@ -387,6 +402,11 @@ pub fn frame(id: u64, out: &mut abi::Frame) -> bool {
             return false;
         }
         if v.page.dirty.replace(false) || v.frame.is_empty() {
+            // Make this view's GL context current before reading back: another view may have
+            // painted during the same spin and left its own context bound.
+            if v.context.make_current().is_err() {
+                return false;
+            }
             let size = v.context.size();
             let rect = servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(size.width as i32, size.height as i32));
             let Some(img) = v.context.read_to_image(rect) else { return false };

@@ -174,4 +174,22 @@ fn the_engine_shows_a_page_and_keeps_it_in() {
     unsafe { (api.view_drop)(view) };
     let mut frame = abi::Frame::EMPTY;
     assert!(!unsafe { (api.frame)(view, &mut frame) });
+
+    // S04 regression: closing a view immediately after starting a remote load must not leak
+    // requests through the global delegate (deny-by-default).
+    let server2 = Server::new();
+    let v2 = unsafe { (api.view_new)(200, 150, 1.0) };
+    assert_ne!(v2, 0);
+    let closing_page = format!(
+        "<!doctype html><html><body><img src=\"http://127.0.0.1:{}/a.png\"><img src=\"http://127.0.0.1:{}/b.png\"></body></html>",
+        server2.port, server2.port
+    );
+    let _ = load(api, v2, &closing_page);
+    unsafe { (api.view_drop)(v2) };
+    let settle = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < settle {
+        unsafe { (api.spin)() };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server2.hits(), 0, "global delegate must refuse requests after view drop");
 }
