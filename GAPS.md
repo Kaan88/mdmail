@@ -104,6 +104,11 @@ planned, or delete it:
 
 ## Future todos (owner decisions, 2026-12-05)
 
+- **Stalwart 1.3.0 scheduling objects (maybe, low priority; owner 2026-12-14: no personal use).** Stalwart
+  1.3.0 added booking pages (`x:BookingProfile`, `x:BookingPage`, `x:Booking`, computed `x:BookingSlot`),
+  meeting polls (`x:Poll`, `x:PollResponse`) and video meeting providers (Zoom, Jitsi, BigBlueButton and
+  others). Calendar could list your booking pages and incoming bookings and vote on polls. Not for the next
+  release; only if someone asks for it.
 - **Servo reader experiment (very future, owner 2026-12-14).** Try Servo (crates.io `servo`, 0.9.0 in
   December 2026) as an optional HTML backend for the reader, behind a feature flag, next to WebView2,
   WKWebView and WebKitGTK (`src/ui/webview.rs`, the `MailWeb` interface). Servo is embeddable but not yet
