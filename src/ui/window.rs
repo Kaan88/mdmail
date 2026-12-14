@@ -2712,12 +2712,37 @@ impl Shell {
         self.more_if_near_end(cx);
     }
 
+    /// Whether reopening `id` in `open_full` can reuse the retained reader (already loaded, not a
+    /// draft), and if so the read-activation state (`unread`, `MarkRead` plan) to run on reuse.
+    fn retained_reopen(&self, id: &str) -> Option<(bool, MarkRead)> {
+        if !(self.reader.guard.is_open(id) && self.reader.is_ready() && !self.message_is_draft(id)) {
+            return None;
+        }
+        let unread = mail::email(id).as_ref()
+            .or_else(|| self.rx.msg.as_deref())
+            .is_some_and(|m| m["keywords"]["$seen"] != true);
+        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true);
+        Some((unread, plan))
+    }
+
     /// The pane is off: the selected message takes the list's place.
     fn open_full(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(id) = self.mlist.single().map(|m| m.id.clone()) else { return };
         self.show_full_reader(cx);
-        if self.reader.guard.is_open(&id) && self.reader.is_ready() && !self.message_is_draft(&id) {
+        if let Some((unread, plan)) = self.retained_reopen(&id) {
+            self.rx.layout_preview = false;
             self.refresh_retained_header();
+            if self.reader.conv.is_some() {
+                self.rx.cards.start_read_tracking(plan);
+            } else if unread {
+                self.mark_when_shown(cx, &id, plan);
+            }
+            if let (Some(c), Some(m)) = (self.row_client(&id), self.rx.msg.clone()) {
+                if let Some(f) = crate::reader::auto_receipt_followup(c, &m, &id, &settings::snapshot()) {
+                    self.followup(f);
+                    self.refresh_banners();
+                }
+            }
         } else {
             self.open_message(cx, &id);
         }
@@ -2731,15 +2756,26 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Back from a message shown in the list's place.
-    /// Retains the loaded message and its reading position until the user opens another message.
-    fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.reader_can_go_back() || self.non_reader_modal() { return; }
+    /// Leaves full-width reading mode. Returns `true` when the reader had no ready message (e.g.
+    /// an in-flight load) and must be closed to invalidate its pending activation.
+    fn leave_full_reader(&mut self) -> bool {
         self.dismiss_reader_overlays();
         self.reading = false;
         self.clear_reader_engaged();
+        self.reader.mark = rp::PendingMark::default();
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
+        !self.reader.is_ready()
+    }
+
+    /// Back from a message shown in the list's place.
+    /// Retains a successfully loaded message and its reading position until the user opens another
+    /// message; invalidates any in-flight load so it cannot activate behind the list.
+    fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.reader_can_go_back() || self.non_reader_modal() { return; }
+        if self.leave_full_reader() {
+            self.close_reader(cx);
+        }
         if let Some(r) = self.mlist.sel.cursor() { self.mlist.reveal(r); }
         self.move_layout_focus(Fid::List);
         cx.request_redraw_all();
@@ -7482,25 +7518,74 @@ mod tests {
         assert!(!sh.should_keep_reader_on_narrow());
         sh.reader.shown = rp::Shown::Empty;
         assert!(!sh.should_keep_reader_on_narrow());
+    }
 
-        // NR-03: Back retains the reader and its scroll offset; reopening the same row keeps it.
+    #[test]
+    fn narrow_back_reopen_pending_delayed_draft_and_removal_transitions() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
         sh.responsive = layout::Responsive::at(600.0);
-        sh.mlist.replace(vec![mail::Mail { id: "nl-1".into(), ..Default::default() }]);
-        sh.mlist.select_id("nl-1");
-        sh.reader.opening("nl-1", Some(&msg), &[]);
-        sh.reader.shown = rp::Shown::Ready;
+
+        // 1. NR-03a: Back during an in-flight load must close & invalidate the pending load.
+        let slow_msg = json!({"id": "slow-unread", "subject": "Slow", "keywords": {}});
+        let pending_seq = sh.reader.opening("slow-unread", Some(&slow_msg), &[]);
+        assert_eq!(sh.reader.shown, rp::Shown::Loading);
+        sh.reading = true;
+        sh.reader_engaged = true;
+        assert!(sh.leave_full_reader(), "in-flight load must not be retained on Back");
+        sh.reader.clear(0);
+        assert!(!sh.reader.landed(pending_seq, "slow-unread", Ok(&slow_msg), &[], true),
+            "invalidated pending load must not land or activate after Back");
+        assert!(sh.reader.guard.current().is_none());
+
+        // 2. NR-03b: Back on a ready unread message retains scroll, cancels MarkRead, and
+        //    reopening the same row re-triggers read activation while keeping scroll.
+        let unread_msg = json!({
+            "id": "unread-1", "subject": "Newsletter", "keywords": {},
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "Body text"}},
+        });
+        let load = mail::start_list(json!({}));
+        assert!(mail::restore_rows(load.generation, &[(0, unread_msg.clone())]));
+        let seq = sh.reader.opening("unread-1", Some(&unread_msg), &[]);
+        assert!(sh.reader.landed(seq, "unread-1", Ok(&unread_msg), &[], true));
+        sh.rx.msg = Some(Arc::new(unread_msg.clone()));
         sh.reader.scroll.set_view((495.0, 600.0));
         sh.reader.scroll.set_content((495.0, 2000.0));
         sh.reader.scroll.set_offset((0.0, 420.0));
+        sh.reader.mark.arm("unread-1");
+        sh.timers.arm_in(Timer::MarkRead, std::time::Instant::now(), Duration::from_secs(3));
         sh.reading = true;
         sh.reader_engaged = true;
-        // Simulate Back (dismiss overlays, leave reading mode, retain reader & scroll):
-        sh.dismiss_reader_overlays();
-        sh.reading = false;
-        sh.clear_reader_engaged();
-        assert_eq!(sh.reader.guard.current(), Some("nl-1"));
+
+        assert!(!sh.leave_full_reader(), "ready message is retained on Back");
+        assert!(!sh.reading && !sh.reader_engaged);
+        assert!(!sh.timers.is_armed(Timer::MarkRead), "delayed mark cancelled on Back");
+        assert!(sh.reader.mark.0.is_none(), "pending mark cleared on Back");
+        assert_eq!(sh.reader.guard.current(), Some("unread-1"));
+        assert_eq!(sh.reader.scroll.offset().1, 420.0, "reading scroll retained across Back");
+
+        // Reopening the same row reuses the retained reader and re-runs activation for unread.
+        let (unread, _plan) = sh.retained_reopen("unread-1").expect("same row reuses retained reader");
+        assert!(unread, "unread message re-activates read policy on reopen");
         assert_eq!(sh.reader.scroll.offset().1, 420.0);
-        assert!(!sh.reader_engaged);
+
+        // Reopening a different row does not reuse the retained reader.
+        assert!(sh.retained_reopen("other-row").is_none());
+
+        // 3. Draft: never reused as a plain reader view; must route to composer open.
+        let draft_msg = json!({"id": "draft-1", "subject": "Draft", "keywords": {"$draft": true}});
+        let seq = sh.reader.opening("draft-1", Some(&draft_msg), &[]);
+        assert!(sh.reader.landed(seq, "draft-1", Ok(&draft_msg), &[], true));
+        sh.rx.msg = Some(Arc::new(draft_msg));
+        assert!(sh.retained_reopen("draft-1").is_none(), "drafts must not bypass composer activation");
+
+        // 4. NR-09: Removing the open message (Archive/Delete) closes and detaches the reader.
+        sh.reading = true;
+        sh.reader.clear(0);
+        assert!(sh.leave_full_reader());
+        assert!(!sh.reading && sh.reader.guard.current().is_none());
     }
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};

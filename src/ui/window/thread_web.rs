@@ -756,7 +756,10 @@ impl Shell {
         {
             let me = self.me();
             let mine = |k: &Card| me.iter().any(|a| a.eq_ignore_ascii_case(&k.email));
-            if let Some(k) = added_cards.iter().chain(&went).filter(|k| !k.draft && (mine(k) || (near_bottom && seen))).max_by(|a, b| a.received.cmp(&b.received)) { self.reader.reveal_new = Some(k.id.clone()); }
+            if let Some(k) = added_cards.iter().chain(&went).filter(|k| !k.draft && (mine(k) || (near_bottom && seen))).max_by(|a, b| a.received.cmp(&b.received)) {
+                self.reader.conv_anchor = None;
+                self.reader.reveal_new = Some(k.id.clone());
+            }
         }
         cx.request_redraw_all();
     }
@@ -780,7 +783,10 @@ impl Shell {
         for k in &others { anim.set(("thread-card", k.id.as_str()), 0.0f32); anim.set(("thread-row", k.id.as_str()), 0.0f32); }
         self.reader.open_scroll = false;
         if seen && !quiet {
-            if let Some(k) = others.iter().rev().find(|k| !k.draft) { self.reader.reveal_new = Some(k.id.clone()); }
+            if let Some(k) = others.iter().rev().find(|k| !k.draft) {
+                self.reader.conv_anchor = None;
+                self.reader.reveal_new = Some(k.id.clone());
+            }
         }
         cx.request_redraw_all();
     }
@@ -1007,6 +1013,19 @@ impl Shell {
             WebEvent::Engaged(n) => {
                 if n == w.seq {
                     self.engage_reader();
+                }
+            }
+            WebEvent::Anchor(n, y) => {
+                if n == w.seq {
+                    if let Some(card_i) = w.owner.as_deref().and_then(|id| self.reader.conv.as_ref()?.index_of(id)) {
+                        if matches!(
+                            self.reader.conv_anchor,
+                            Some(rp::ConvAnchor::CardBodyFrac { card, .. } | rp::ConvAnchor::CardDomY { card, .. }) if card == card_i
+                        ) {
+                            self.reader.conv_anchor = Some(rp::ConvAnchor::CardDomY { card: card_i, y });
+                            cx.request_redraw_all();
+                        }
+                    }
                 }
             }
             WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); cx.request_redraw_all(); }

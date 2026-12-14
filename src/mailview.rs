@@ -95,7 +95,7 @@ addL.call(d,'wheel',wh,{passive:false,capture:true});
 addL.call(d,'scroll',function(){p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
 addL.call(d,'load',p,true);
 addL.call(d,'selectionchange',function(){p();try{var s=gSel.call(gView.call(d));if(s&&!gCol.call(s))noteEng(f)}catch(x){}});
-addL.call(gView.call(d),'resize',function(){p();if(conv||cur!==f)return;try{var w=gView.call(d),nw=w.innerWidth;if(f._w&&nw&&nw!==f._w&&f._anch){f._w=nw;restAnch(f)}else if(nw){f._w=nw}}catch(x){}});
+addL.call(gView.call(d),'resize',function(){p();if(cur!==f)return;try{var w=gView.call(d),nw=w.innerWidth;if(f._w&&nw&&nw!==f._w&&f._anch){f._w=nw;restAnch(f)}else if(nw){f._w=nw}}catch(x){}});
 // the body's own right-click menu (ui/body_menu.rs JS)
  var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
  readerTools(d,f)}}catch(e){}}
@@ -219,7 +219,7 @@ function noteEng(f){if(!f||cur!==f)return;var now=Date.now();if(now-(f._et||0)>1
 // restored after width changes so the line stays at the top when text rewraps
 function lineTop(d,n,off){try{var v=gNV.call(n),r=mkRng.call(d);rSS.call(r,n,off);rSE.call(r,n,Math.min(off+1,v.length));var rs=rGCR.call(r);
 if(!rs.length&&off>0){rSE.call(r,n,off);rSS.call(r,n,off-1);rs=rGCR.call(r)}return rs.length?rs[0].top:null}catch(e){return null}}
-function capAnch(d){try{if(gST.call(gDE.call(d))<=1)return null;var b=gBody.call(d);if(!b)return null;
+function capAnch(d){try{if((conv?atY:gST.call(gDE.call(d)))<=1)return null;var b=gBody.call(d);if(!b)return null;
 var w=mkTW.call(d,b,4),n,cnt=0;
 while(cnt++<5000&&(n=twNext.call(w))){var pe=gPE.call(n);if(!pe)continue;var tn=gTN.call(pe);
 if(tn==='STYLE'||tn==='SCRIPT'||tn==='NOSCRIPT'||tn==='TITLE'||tn==='HEAD')continue;
@@ -232,11 +232,11 @@ best=Math.min(best,v.length-1);var top=lineTop(d,n,best);
 if(top!==null)return {n:n,o:best,g:top}}
 var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){var ir=gBCR.call(im[i]);if(ir.height>0&&ir.bottom>1)return {el:im[i],g:ir.top}}
 return null}catch(e){return null}}
-function restAnch(f){try{var a=f&&f._anch;if(!a||conv)return;var d=f.contentDocument,t=null;
+function restAnch(f){try{var a=f&&f._anch;if(!a)return;var d=f.contentDocument,t=null;
 if(a.el){if(!gConn.call(a.el))return;t=gBCR.call(a.el).top}
 else if(a.n){if(!gConn.call(a.n))return;t=lineTop(d,a.n,a.o)}
 if(t===null)return;var de=gDE.call(d),st=gST.call(de)||0,sl=gSL.call(de)||0,want=Math.max(0,Math.round(st+t-a.g));
-f._exp=want;f.contentWindow.scrollTo(sl,want)}catch(e){}}
+if(conv){post('anchor:'+f._s+':'+want)}else{f._exp=want;f.contentWindow.scrollTo(sl,want)}}catch(e){}}
 // the shell's own rule in the page: code reads left to right, in a right-to-left mail too
 function codeSheet(d){try{if(sheeted.has(d))return;sheeted.add(d);var s=mkEl.call(d,'style');ownSheets.add(s);sTC.call(s,'pre,pre code{direction:ltr!important;unicode-bidi:isolate!important}');addC.call(gDE.call(d),s)}catch(e){}}
 // the code element's text as textContent has it (a <br> as a line break); null past CODE_MAX
@@ -311,7 +311,8 @@ else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
-at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}if(cbox)codePlace()},
+at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
+var f=cur;if(y<=1){f._anch=null}else if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv)f._anch=capAnch(f.contentDocument)})}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
 // the same message shown again (images allowed, new colours, a conversation's fill): the frame on
 // screen comes back under the new one, which fades in over it (`away` took it from view)
@@ -858,6 +859,7 @@ pub(crate) mod tests {
         assert!(js.contains("nw!==f._w&&f._anch"));
         assert!(js.contains("gSL=Object.getOwnPropertyDescriptor(EP,'scrollLeft').get"));
         assert!(js.contains("scrollTo(sl,want)"));
+        assert!(js.contains("post('anchor:'+f._s+':'+want)"));
     }
 
     /// Every saved prototype the shell calls (`name.call(`) is defined in it: a missing one is a

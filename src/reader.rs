@@ -436,6 +436,25 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     f
 }
 
+/// Automatic read-receipt followup when reopening a retained message that was previously only
+/// previewed (or whose receipt has not yet been sent this run).
+pub fn auto_receipt_followup(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snapshot) -> Option<Followup> {
+    let roles = mail::message_roles(id, m);
+    let shared = mail::shared_account(id).is_some();
+    let response = crate::settings::get_str(prefs, "readReceiptResponse", "ask");
+    let other_login = mail::owner(id).is_some_and(|o| o != crate::unified::active_user());
+    let offer = !shared && crate::mdn::should_offer(m, &roles, &response) && !crate::mdn::sent_this_run(&c, id);
+    let auto = offer && response == "always" && !other_login && crate::mdn::auto_send_ok(m);
+    if !auto { return None; }
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.id == id { s.mdn = false; }
+    });
+    let mut m2 = m.clone();
+    m2["id"] = json!(crate::unified::real_id(id));
+    Some(Followup { auto_receipt: Some((c, m2)), ..Default::default() })
+}
+
 /// The open message is shown with no server behind it (the demo data source, src/ui/demo.rs):
 /// its banners from the message alone (list, read receipt, phishing), and an invitation given
 /// already read (`invite`: the event, answerable). Nothing loads in the background; actions that

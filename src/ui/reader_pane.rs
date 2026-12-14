@@ -718,8 +718,12 @@ pub enum ConvAnchor {
     CardLine(String, usize, f32),
     /// Over a card's header: card index and `card_top - oy`.
     CardHeader(usize, f32),
-    /// Inside an HTML card's body: card index and relative fraction (0..1) through the body.
+    /// Inside an HTML card's body: card index and relative fraction (0..1) through the body
+    /// (instant estimate until the WebView reports its exact DOM line offset via `CardDomY`).
     CardBodyFrac { card: usize, frac: f32 },
+    /// Inside an HTML card's body: card index and exact vertical CSS-px offset of the anchored DOM
+    /// line reported by the WebView after rewrapping.
+    CardDomY { card: usize, y: f32 },
 }
 
 pub struct Reader {
@@ -2150,6 +2154,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     // Keep the top visible line/card in place across width, header-height, or WebView-height changes.
     if conv {
+        // Any intentional reveal, card anchor, or initial open scroll supersedes a resize anchor (NR-08).
+        if rd.anchor.is_some() || rd.scroll_goal.is_some() || rd.reveal_new.is_some() || rd.open_scroll {
+            rd.conv_anchor = None;
+        }
         let free_scroll = rd.anchor.is_none() && rd.scroll_goal.is_none()
             && rd.reveal_new.is_none() && !rd.open_scroll && rd.checks_scroll.is_none();
         if free_scroll {
@@ -2198,6 +2206,16 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                             .map(|&(_, _, head_end, bottom)| {
                                 (head_end + frac * (bottom - head_end).max(0.0)).clamp(0.0, (content_h - view.h).max(0.0))
                             })
+                    }
+                    ConvAnchor::CardDomY { card, y } => {
+                        let base = if card == main_i {
+                            Some(body_y)
+                        } else {
+                            entries.iter().enumerate().find_map(|(k, e)| {
+                                (*e == Entry::Card(card)).then(|| layouts.get(&card).map(|l| places[k].0 + l.body_y)).flatten()
+                            })
+                        };
+                        base.map(|by| (by + y).clamp(0.0, (content_h - view.h).max(0.0)))
                     }
                     _ => None,
                 };
@@ -4469,5 +4487,18 @@ mod tests {
                     "thread w={w} h={h}: expected top {anchored_gap}, got {screen_top}");
             }
         }
+
+        // NR-01: DOM anchor offset from an HTML conversation card translates directly into
+        // the native conversation scroll (body_y + dom_y).
+        rd.conv_anchor = Some(ConvAnchor::CardDomY { card: 1, y: 180.0 });
+        draw_at(&mut rd, 495.0, 600.0, true);
+        let expected_scroll = (rd.geo.body.y + 180.0).clamp(0.0, (rd.geo.content_h - rd.geo.view.h).max(0.0));
+        assert!((rd.scroll.offset().1 as f32 - expected_scroll).abs() <= 1.0,
+            "CardDomY must translate to body_y + dom_y: got {}, want {expected_scroll}", rd.scroll.offset().1);
+
+        // NR-08: An intentional new-message reveal clears conv_anchor so it never pulls back.
+        rd.reveal_new = Some("t-1".into());
+        draw_at(&mut rd, 495.0, 600.0, true);
+        assert!(rd.conv_anchor.is_none(), "NR-08: reveal_new must clear conv_anchor");
     }
 }

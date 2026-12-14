@@ -718,6 +718,19 @@ impl Shell {
                     self.engage_reader();
                 }
             }
+            WebEvent::Anchor(n, y) => {
+                if n == self.rx.seq && n == self.rx.revealed {
+                    if let Some(main) = self.reader.conv.as_ref().map(|c| c.main) {
+                        if matches!(
+                            self.reader.conv_anchor,
+                            Some(rp::ConvAnchor::CardBodyFrac { card, .. } | rp::ConvAnchor::CardDomY { card, .. }) if card == main
+                        ) {
+                            self.reader.conv_anchor = Some(rp::ConvAnchor::CardDomY { card: main, y });
+                            cx.request_redraw_all();
+                        }
+                    }
+                }
+            }
             WebEvent::Shell => {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
@@ -1290,7 +1303,7 @@ impl Shell {
     }
 
     /// The background work a shown message starts (an invitation to read, an automatic receipt).
-    fn followup(&mut self, f: crate::reader::Followup) {
+    pub(super) fn followup(&mut self, f: crate::reader::Followup) {
         if let Some(job) = f.invite {
             std::thread::spawn(move || {
                 let r = crate::reader::load_invite(job);
@@ -1991,7 +2004,10 @@ impl Shell {
         if plan.close_reader {
             match plan.open_next.clone() {
                 Some(next) => { self.mlist.select_id(&next); self.open_message(cx, &next); }
-                None if self.reading => self.back_to_list(cx),
+                None if self.reading => {
+                    self.close_reader(cx);
+                    self.back_to_list(cx);
+                }
                 None => self.close_reader(cx),
             }
         } else {

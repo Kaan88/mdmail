@@ -103,6 +103,9 @@ pub enum WebEvent {
     Input,
     /// The user scrolled, clicked, selected or focused inside show `n`.
     Engaged(u64),
+    /// A conversation HTML card finished rewrapping after a width change and reports the new
+    /// vertical offset (CSS px) of the anchored DOM line inside show `n`.
+    Anchor(u64, f32),
     /// A shortcut pressed in the page.
     Key { name: KeyName, mods: Mods, repeat: bool },
     /// A link was clicked (or a navigation was refused and wants the browser).
@@ -456,11 +459,20 @@ fn send_input(tag: u32, show: u64, ev: WebEvent) {
 }
 
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(test, windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn parse_engaged(s: &str) -> Option<WebEvent> {
     s.strip_prefix("engaged:").and_then(|n| n.parse().ok()).map(WebEvent::Engaged)
 }
 
+#[cfg(any(test, windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+fn parse_anchor(s: &str) -> Option<WebEvent> {
+    let (seq, y) = s.strip_prefix("anchor:")?.split_once(':')?;
+    let seq = seq.parse().ok()?;
+    let y: f32 = y.parse().ok()?;
+    (y.is_finite() && y >= 0.0).then_some(WebEvent::Anchor(seq, y))
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
     let ev = if b == "shell" { Some(WebEvent::Shell) }
         // `ready:n:colour`: the page's own background comes with it (a layer's ground, `win_layer.rs`)
@@ -480,6 +492,7 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let Some(m) = b.strip_prefix("resize:") { measured(m).map(WebEvent::Revealed) }
         else if b == "input" { Some(WebEvent::Input) }
         else if let Some(ev) = parse_engaged(b) { Some(ev) }
+        else if let Some(ev) = parse_anchor(b) { Some(ev) }
         else if let Some(k) = b.strip_prefix("key:") {
             if let Some((show, key)) = page_input(k) {
                 if let Some(event) = page_key(key) { send_input(tag, show, event); }
@@ -1835,5 +1848,10 @@ mod tests {
         assert_eq!(parse_engaged("engaged:bad"), None);
         assert_eq!(parse_engaged("engaged:"), None);
         assert_eq!(parse_engaged("other:42"), None);
+        assert_eq!(parse_anchor("anchor:7:320"), Some(WebEvent::Anchor(7, 320.0)));
+        assert_eq!(parse_anchor("anchor:7:0"), Some(WebEvent::Anchor(7, 0.0)));
+        assert_eq!(parse_anchor("anchor:7:-5"), None);
+        assert_eq!(parse_anchor("anchor:7:NaN"), None);
+        assert_eq!(parse_anchor("anchor:bad:10"), None);
     }
 }
