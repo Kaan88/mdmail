@@ -199,12 +199,19 @@ jobs:
           test "$(uname -m)" = arm64
           v="${GITHUB_REF_NAME#v}"
           sed -i '' "s/^version = \".*\"/version = \"${v}\"/" Cargo.toml
+      - name: Build and test the Servo message engine
+        working-directory: engines/servo
+        run: |
+          cargo build --release --locked -j 4
+          cargo test --release --locked -j 4
       - name: Test
-        run: cargo test --release -j 4
+        env:
+          MDMAIL_SERVO_LIBRARY: ${{ github.workspace }}/engines/servo/target/release/libmdmail_servo.dylib
+        run: cargo test --release --features servo-reader -j 4
       - name: Build
-        run: cargo build --release -j 4
+        run: cargo build --release --features servo-reader -j 4
       - name: App bundle, ZIP and DMG
-        run: bash packaging/macos/make-bundle.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}"
+        run: bash packaging/macos/make-bundle.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}" engines/servo/target/release/libmdmail_servo.dylib
       - uses: actions/upload-artifact@v7
         with:
           name: macos

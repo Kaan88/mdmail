@@ -13,7 +13,7 @@
 //! carries every frame's posts the same way, so the token tells the shell's own apart) and route
 //! link clicks themselves (`card=true`), since a new window is refused without its address.
 
-#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
 
 #[path = "../../../engines/servo/src/abi.rs"]
 mod abi;

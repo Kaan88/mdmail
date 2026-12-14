@@ -1,6 +1,7 @@
 # The opt-in Servo message engine (engines/servo, docs/SERVO-READER-PLAN.md): builds the engine
-# library and runs its offscreen tests on Windows and Linux, and builds and tests mdmail with the
-# `servo-reader` feature on both. The library is its own workspace, so ci.yml never builds it.
+# library and runs its offscreen tests on Windows, Linux and macOS, and builds and tests mdmail
+# with the `servo-reader` feature on all three. The library is its own workspace, so ci.yml never
+# builds it.
 name: Servo engine
 on:
   push:
@@ -124,3 +125,42 @@ jobs:
         with:
           name: mdmail-servo-linux
           path: dist/mdmail-servo
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            engines/servo
+            .
+          cache-on-failure: true
+      - name: Build the engine library
+        working-directory: engines/servo
+        run: |
+          test "$(uname -m)" = arm64
+          cargo build --release --locked -j 4
+      - name: Test the engine offscreen
+        working-directory: engines/servo
+        run: cargo test --release --locked -j 4
+      - name: Build mdmail with the servo-reader feature
+        run: cargo build --release --locked --features servo-reader -j 4
+      - name: Test mdmail with the servo-reader feature
+        env:
+          MDMAIL_SERVO_LIBRARY: ${{ github.workspace }}/engines/servo/target/release/libmdmail_servo.dylib
+        run: cargo test --release --locked --features servo-reader -j 4
+      - name: Bundle and verify the .app with libmdmail_servo.dylib
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          bash packaging/macos/make-bundle.sh target/release/mdmail target/servo-dist "$v" engines/servo/target/release/libmdmail_servo.dylib
+          ditto -x -k "target/servo-dist/mdmail-$v-macos-aarch64.zip" target/servo-app
+          test -f target/servo-app/mdmail.app/Contents/Frameworks/libmdmail_servo.dylib
+          codesign --verify --deep --strict target/servo-app/mdmail.app
+          codesign --display --verbose=4 target/servo-app/mdmail.app/Contents/Frameworks/libmdmail_servo.dylib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mdmail-servo-macos
+          path: target/servo-dist/*

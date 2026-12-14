@@ -516,7 +516,7 @@ pub struct Rx {
     /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
     pub cards: super::thread_web::Pool,
     /// Layers: where the pointer is among the pages (`window/layers.rs`).
-    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+    #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) page_ptr: super::layers::PagePointer,
 }
 
@@ -671,7 +671,7 @@ impl Shell {
         }
     }
 
-    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+    #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) fn reader_resume_html(&mut self, cx: &mut Cx<'_, Msg>) {
         // Make the page for the message currently open, even if selection changed during startup.
         if self.reader.is_ready() && crate::current_state().is_some_and(|(html, ..)| html) && !self.reader.html {
@@ -876,9 +876,9 @@ impl Shell {
     /// What the open message's slot shows while its page is held (`held_ground`), for the draw.
     pub(super) fn reader_ground(&self) -> Option<[u8; 3]> {
         if !self.page_layered() { return None; }
-        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+        #[cfg(any(windows, feature = "servo-reader"))]
         let last = self.rx.page_on.as_ref().and(self.web.as_ref()).map(MailWeb::ground);
-        #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
+        #[cfg(not(any(windows, feature = "servo-reader")))]
         let last = None;
         held_ground(&self.reader.shown, self.reader.web_waiting, self.reader.web_fresh, self.rx.page_asked, last)
     }
@@ -891,9 +891,9 @@ impl Shell {
 
     /// The open message's page is a composition layer that can be held.
     fn page_layered(&self) -> bool {
-        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+        #[cfg(any(windows, feature = "servo-reader"))]
         { self.web.as_ref().is_some_and(MailWeb::can_hold) }
-        #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
+        #[cfg(not(any(windows, feature = "servo-reader")))]
         { false }
     }
 
@@ -1121,9 +1121,9 @@ impl Shell {
 
     /// The automation's view of the pages as layers (null where layers are not built).
     fn layers_probe(&self) -> Value {
-        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+        #[cfg(any(windows, feature = "servo-reader"))]
         { self.layers_state() }
-        #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
+        #[cfg(not(any(windows, feature = "servo-reader")))]
         { Value::Null }
     }
 
@@ -1155,7 +1155,7 @@ impl Shell {
         self.apply_timers(cx);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
-        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+        #[cfg(any(windows, feature = "servo-reader"))]
         if self.page_hold_now() { w.hold(cx); self.rx.place = Some(Place::Parked); return; }
         let slot = self.reader_page_slot(f);
         // layers: a still shows only for a screenshot (the page is not in the frame's pixels)
@@ -1166,7 +1166,11 @@ impl Shell {
             self.rx.covered || slot.is_some_and(|slot| self.rx.web_cover.covers(slot))
         };
         #[cfg(target_os = "macos")]
-        let covered = slot.is_some_and(|slot| self.rx.web_cover.covers(slot));
+        let covered = if w.layered() {
+            self.reader.show_still
+        } else {
+            slot.is_some_and(|slot| self.rx.web_cover.covers(slot))
+        };
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), covered);
         // During an Assistant resize, keep the reader's existing order while it moves.
         // Reveal remains in effect when the drag ends and for other native children.

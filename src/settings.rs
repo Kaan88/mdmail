@@ -1640,11 +1640,13 @@ impl Settings {
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
                 // the opt-in Servo reader (feature `servo-reader`)
-                if tab == "reading" && cfg!(all(any(windows, target_os = "linux"), feature = "servo-reader")) {
+                if tab == "reading" && cfg!(feature = "servo-reader") {
                     out.push(row("section", "", "Message engine", "What draws messages. Servo is built into mdmail; it is new, so some messages may look different. A change applies when mdmail starts again."));
                     let servo = self.prefs.get(MESSAGE_ENGINE_KEY).and_then(Value::as_i64) == Some(1);
                     let desc = if cfg!(windows) {
                         "System uses Microsoft Edge WebView2. While a screen reader runs, messages use the system engine."
+                    } else if cfg!(target_os = "macos") {
+                        "System uses Apple WebKit (WKWebView)."
                     } else {
                         "System uses WebKitGTK."
                     };

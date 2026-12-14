@@ -557,6 +557,10 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::MailWeb;
 
+/// macOS: a page drawn by Servo as an AppKit composition layer (`mac_servo.rs`).
+#[cfg(all(target_os = "macos", feature = "servo-reader"))]
+pub mod mac_servo;
+
 #[cfg(all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")))]
 mod linux;
 #[cfg(all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")))]
@@ -608,9 +612,9 @@ pub fn servo_status() -> Option<String> {
 pub fn layers_active() -> bool {
     #[cfg(windows)]
     { win_layer::active() }
-    #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+    #[cfg(all(not(windows), feature = "servo-reader"))]
     { servo::layers_active() }
-    #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
+    #[cfg(not(any(windows, feature = "servo-reader")))]
     { false }
 }
 

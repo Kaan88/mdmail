@@ -1,4 +1,5 @@
-//! WKWebView backend for mdmail's toolkit child slots.
+//! macOS HTML views: WKWebView inside AppKit child slots (default) and opt-in Servo AppKit
+//! composition layers (`servo-reader`, `mac_servo.rs`).
 use super::{
     file_tag, frame_navigation_allowed, receive_page, send_from, send_input, FileFailure, Place,
     WebEvent,
@@ -129,7 +130,7 @@ extern "C" fn mdmail_wk_snapshot_done(context: *mut c_void, data: *const u8, len
     done(result);
 }
 
-pub struct MailWeb {
+struct WebKitView {
     view: WebView,
     child: Id,
     file: Option<FileResource>,
@@ -145,17 +146,7 @@ pub struct MailWeb {
     previews: u64,
 }
 
-impl MailWeb {
-    pub fn create(cx: &mut Cx<'_, Msg>) -> Result<Self, String> {
-        Self::build(cx, ViewKind::Mail(0))
-    }
-    pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, String> {
-        Self::build(cx, ViewKind::Mail(tag))
-    }
-    pub fn create_file(cx: &mut Cx<'_, Msg>, pdf: bool) -> Result<Self, String> {
-        Self::build(cx, ViewKind::File { pdf })
-    }
-
+impl WebKitView {
     fn build(cx: &mut Cx<'_, Msg>, kind: ViewKind) -> Result<Self, String> {
         if !cx.child_window_capabilities().embedding {
             return Err("This window cannot embed a web view.".into());
@@ -424,14 +415,11 @@ impl MailWeb {
     pub fn at(&mut self, y: f32) {
         self.run(format!("window.__bb.at({})", y.max(0.0).round()));
     }
-    pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
+    fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
         self.document(html, script, bg, super::Under::Ground)
     }
-    pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
-        self.document(html, script, bg, super::Under::Keep)
-    }
     /// Loads a message page with `under` under it until it is laid out (see [`super::Under`]).
-    pub fn show_under(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
+    fn show_under(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
         self.document(html, script, bg, under)
     }
 
@@ -474,10 +462,7 @@ impl MailWeb {
         self.script(&format!("window.__bb.scroll({})", serde_json::json!(key)));
     }
 
-    /// Whether the page is a composition layer (Windows only).
-    pub fn layered(&self) -> bool { false }
-
-    pub fn seq(&self) -> u64 {
+    fn seq(&self) -> u64 {
         self.seq
     }
 
@@ -534,16 +519,432 @@ impl MailWeb {
         };
     }
 
-    pub fn forget(self, cx: &mut Cx<'_, Msg>) {
+    fn forget(self, cx: &mut Cx<'_, Msg>) {
         cx.unregister_child(self.child);
     }
 }
 
-impl Drop for MailWeb {
+impl Drop for WebKitView {
     fn drop(&mut self) {
         // SAFETY: remove the monitor on the same thread before dropping its key state.
         unsafe {
             mdmail_wk_unmonitor(self.monitor);
+        }
+    }
+}
+
+enum Engine {
+    WebKit(Box<WebKitView>),
+    #[cfg(feature = "servo-reader")]
+    Servo(Box<super::mac_servo::ServoPage>),
+}
+
+pub struct MailWeb {
+    engine: Engine,
+}
+
+impl MailWeb {
+    pub fn create(cx: &mut Cx<'_, Msg>) -> Result<Self, String> {
+        Self::build(cx, ViewKind::Mail(0))
+    }
+    pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, String> {
+        Self::build(cx, ViewKind::Mail(tag.max(1)))
+    }
+    pub fn create_file(cx: &mut Cx<'_, Msg>, pdf: bool) -> Result<Self, String> {
+        Self::build(cx, ViewKind::File { pdf })
+    }
+
+    fn build(cx: &mut Cx<'_, Msg>, kind: ViewKind) -> Result<Self, String> {
+        #[cfg(feature = "servo-reader")]
+        if let ViewKind::Mail(tag) = kind {
+            if super::servo::wanted() {
+                match super::mac_servo::ServoPage::create(cx, tag) {
+                    Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
+                    Err(e) => eprintln!("mdmail: the Servo page could not be made ({e}); WKWebView shows it"),
+                }
+            }
+        }
+        Ok(Self { engine: Engine::WebKit(Box::new(WebKitView::build(cx, kind)?)) })
+    }
+
+    pub fn set_file_undo(&self, enabled: bool) {
+        match &self.engine {
+            Engine::WebKit(w) => w.set_file_undo(enabled),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = enabled; }
+        }
+    }
+
+    pub fn file_visible(&self) -> bool {
+        match &self.engine {
+            Engine::WebKit(w) => w.file_visible(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => false,
+        }
+    }
+
+    pub fn file_loaded(&self) -> bool {
+        match &self.engine {
+            Engine::WebKit(w) => w.file_loaded(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => false,
+        }
+    }
+
+    pub fn process_failed(&self) -> bool {
+        match &self.engine {
+            Engine::WebKit(w) => w.process_failed(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => false,
+        }
+    }
+
+    pub fn file_clear_ready(&self) -> bool {
+        match &self.engine {
+            Engine::WebKit(w) => w.file_clear_ready(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => false,
+        }
+    }
+
+    pub fn file_failure(&self) -> Option<FileFailure> {
+        match &self.engine {
+            Engine::WebKit(w) => w.file_failure(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => None,
+        }
+    }
+
+    pub fn expire_file_clear(&self, now: Instant) -> bool {
+        match &self.engine {
+            Engine::WebKit(w) => w.expire_file_clear(now),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = now; false }
+        }
+    }
+
+    pub fn clear_file(&mut self, deadline: Instant) -> bool {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.clear_file(deadline),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = deadline; false }
+        }
+    }
+
+    pub fn show_file(&mut self, generation: u64, html: Option<&str>, pdf: Option<Vec<u8>>) -> Result<(), String> {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.show_file(generation, html, pdf),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = (generation, html, pdf); Err("This web view is not a file preview.".into()) }
+        }
+    }
+
+    pub fn shell_loaded(&mut self) {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.shell_loaded(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.shell_loaded(),
+        }
+    }
+
+    pub fn conv(&mut self, on: bool) {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.conv(on),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.conv(on),
+        }
+    }
+
+    pub fn set_links_off(&mut self, on: bool) {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.set_links_off(on),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.set_links_off(on),
+        }
+    }
+
+    pub fn links_off(&self) -> bool {
+        match &self.engine {
+            Engine::WebKit(w) => w.links_off(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.links_off(),
+        }
+    }
+
+    pub fn monitor_link_check(&mut self, on: bool) {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.monitor_link_check(on),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.monitor_link_check(on),
+        }
+    }
+
+    pub fn at(&mut self, y: f32) {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.at(y),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.at(y),
+        }
+    }
+
+    pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
+        self.show_under(html, script, bg, super::Under::Ground)
+    }
+
+    pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
+        self.show_under(html, script, bg, super::Under::Keep)
+    }
+
+    pub fn show_under(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.show_under(html, script, bg, under),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.show_under(html, script, bg, under),
+        }
+    }
+
+    pub fn reveal(&mut self, n: u64, fade: bool) {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.reveal(n, fade),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.reveal(n, fade),
+        }
+    }
+
+    pub fn set_background(&self, bg: &str) {
+        match &self.engine {
+            Engine::WebKit(w) => w.set_background(bg),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.set_background(bg),
+        }
+    }
+
+    pub fn blank(&mut self, bg: &str) {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.blank(bg),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.blank(bg),
+        }
+    }
+
+    pub fn scroll(&self, key: &str) {
+        match &self.engine {
+            Engine::WebKit(w) => w.scroll(key),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.scroll(key),
+        }
+    }
+
+    pub fn layered(&self) -> bool {
+        match &self.engine {
+            Engine::WebKit(_) => false,
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => true,
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn put(&self, cx: &mut Cx<'_, Msg>, p: &mut mdshared_ui::gfx::Painter, slot: Rect) -> bool {
+        match &self.engine {
+            Engine::Servo(s) => s.put(cx, p, slot),
+            Engine::WebKit(_) => false,
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn size_held(&self, p: &mdshared_ui::gfx::Painter, slot: Rect) {
+        match &self.engine {
+            Engine::Servo(s) => s.size_held(p, slot),
+            Engine::WebKit(_) => {}
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn ground(&self) -> [u8; 3] {
+        match &self.engine {
+            Engine::Servo(s) => s.ground(),
+            Engine::WebKit(_) => super::rgb_of(&crate::mailview::reader_bg()),
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn page_slot(&self) -> Option<Rect> {
+        match &self.engine {
+            Engine::Servo(s) => s.page_slot(),
+            Engine::WebKit(_) => None,
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn page_mouse(&self, kind: super::layer_input::MouseKind, keys: u32, data: u32, at: (f32, f32)) {
+        match &self.engine {
+            Engine::Servo(s) => s.page_mouse(kind, keys, data, at),
+            Engine::WebKit(_) => {}
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn page_mouse_away(&self, kind: super::layer_input::MouseKind, keys: u32, data: u32) {
+        match &self.engine {
+            Engine::Servo(s) => s.page_mouse_away(kind, keys, data),
+            Engine::WebKit(_) => {}
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn show_page_cursor(&self, cx: &mut Cx<'_, Msg>) {
+        match &self.engine {
+            Engine::Servo(s) => s.show_page_cursor(cx),
+            Engine::WebKit(_) => cx.set_cursor(mdshared_ui::cursor::Cursor::Default),
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn is_servo(&self) -> bool {
+        matches!(self.engine, Engine::Servo(_))
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn servo_has_keyboard(&self) -> bool {
+        match &self.engine {
+            Engine::Servo(s) => s.has_keyboard(),
+            Engine::WebKit(_) => false,
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn servo_key(&self, key: &mdshared_ui::host::KeyPress) -> bool {
+        match &self.engine {
+            Engine::Servo(s) => s.servo_key(key),
+            Engine::WebKit(_) => false,
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn servo_text(&self, text: &str) -> bool {
+        match &self.engine {
+            Engine::Servo(s) => s.servo_text(text),
+            Engine::WebKit(_) => false,
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn layer_id(&self) -> Option<mdshared_ui::host::LayerId> {
+        match &self.engine {
+            Engine::Servo(s) => s.layer_id(),
+            Engine::WebKit(_) => None,
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn reattach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
+        match &self.engine {
+            Engine::Servo(s) => s.reattach(cx),
+            Engine::WebKit(_) => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
+        match &self.engine {
+            Engine::Servo(s) => s.hold(cx),
+            Engine::WebKit(_) => {}
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub fn can_hold(&self) -> bool {
+        match &self.engine {
+            Engine::Servo(s) => s.can_hold(),
+            Engine::WebKit(_) => false,
+        }
+    }
+
+    pub fn seq(&self) -> u64 {
+        match &self.engine {
+            Engine::WebKit(w) => w.seq(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.seq(),
+        }
+    }
+
+    pub fn script(&self, js: &str) {
+        match &self.engine {
+            Engine::WebKit(w) => w.script(js),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.script(js),
+        }
+    }
+
+    pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: Place) {
+        match &self.engine {
+            Engine::WebKit(w) => w.place(cx, slot, place),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.place(cx, slot, place),
+        }
+    }
+
+    pub fn keep_order_this_frame(&self, cx: &mut Cx<'_, Msg>) {
+        match &self.engine {
+            Engine::WebKit(w) => w.keep_order_this_frame(cx),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = cx; }
+        }
+    }
+
+    pub fn capture(&self, cx: &Cx<'_, Msg>) -> Option<(u32, u32, Vec<u8>)> {
+        match &self.engine {
+            Engine::WebKit(w) => w.capture(cx),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = cx; None }
+        }
+    }
+
+    pub fn prime(&self, still: &(u32, u32, Vec<u8>)) {
+        match &self.engine {
+            Engine::WebKit(w) => w.prime(still),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = still; }
+        }
+    }
+
+    pub fn prime_show(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap) {
+        match &self.engine {
+            Engine::WebKit(w) => w.prime_show(slot, scale, bmp),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => { let _ = (slot, scale, bmp); }
+        }
+    }
+
+    pub fn preview(&mut self) -> Result<u64, String> {
+        match &mut self.engine {
+            Engine::WebKit(w) => w.preview(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(_) => Err("Servo pages do not use WKWebView snapshots.".into()),
+        }
+    }
+
+    pub fn has_keyboard(&self) -> bool {
+        match &self.engine {
+            Engine::WebKit(w) => w.has_keyboard(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.has_keyboard(),
+        }
+    }
+
+    pub fn focus(&self, into: bool) {
+        match &self.engine {
+            Engine::WebKit(w) => w.focus(into),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.focus(into),
+        }
+    }
+
+    pub fn forget(self, cx: &mut Cx<'_, Msg>) {
+        match self.engine {
+            Engine::WebKit(w) => w.forget(cx),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.forget(cx),
         }
     }
 }
