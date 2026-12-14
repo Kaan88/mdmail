@@ -124,8 +124,11 @@ planned, or delete it:
     `td[align=center i]{text-align:-webkit-center}` fixes it), and remote pictures after an inline
     script are fetched while the parser waits, past the meta CSP (so in dark mode, also in a
     sandboxed srcdoc frame); the embedder's `load_web_resource` still sees and can refuse them, so a
-    Servo reader must block remote content there, not by CSP. Not measured: Windows (GPU context),
-    a side-by-side with WebView2. Recommendation: go for the Windows-only reader experiment behind
+    Servo reader must block remote content there, not by CSP. On GitHub's Windows runner it builds
+    in 25 minutes (with ANGLE; bindgen needs `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` for the
+    VS 2026 STL), the exe is 112 MB unstripped (87 MB zipped with the viewer), the same 31 mails
+    render offscreen at a median of 51 ms light and 60 ms dark, and the viewer window opens. Not
+    measured: Windows memory, a real GPU, a side-by-side with WebView2. Recommendation: go for the Windows-only reader experiment behind
     a feature, if about 100 MB more per build is acceptable; handle the two problems first.
 - **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as
   sanitised HTML source.
