@@ -611,8 +611,9 @@ pub struct Page {
     /// The pointer's editing of the task field and the note (`ui::textin`).
     task_in: FieldInput,
     rsvp_in: FieldInput,
-    /// The event the note field was filled for.
+    /// The event the note field was filled for, and the last synced server/details note for it.
     rsvp_for: String,
+    rsvp_synced: String,
     // ---- Settings > Calendar > Views (`apply_prefs`) ----
     /// The hours the Day and Week grids draw (Limit visible hours, Day starts at, Day ends at);
     /// 0..24 when not limited.
@@ -804,7 +805,7 @@ impl Page {
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), rsvp_master_ok: HashMap::new(), card_meta: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
-            rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
+            rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), rsvp_synced: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_extending: false, agenda_row_scale: 1.0,
             hover_delay: 500, event_len: 60, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_anchor: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
@@ -4398,9 +4399,17 @@ impl Page {
     /// one given filled), and a note for the organizer that goes with the next answer. Returns
     /// where the panel goes on.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn draw_rsvp(&mut self, p: &mut Painter, pal: &Palette, r: Rect, mut y: f32, d: &Details, st: &str, m: &Metrics, keyed: bool) -> f32 {
-        if self.rsvp_for != d.id { self.rsvp_note.field_mut().set_text(&d.rsvp_note); self.rsvp_for = d.id.clone(); }
+        if self.rsvp_for != d.id {
+            self.rsvp_note.field_mut().set_text(&d.rsvp_note);
+            self.rsvp_for = d.id.clone();
+            self.rsvp_synced = d.rsvp_note.clone();
+        } else if self.rsvp_synced != d.rsvp_note {
+            if self.rsvp_note.text().trim() == self.rsvp_synced.trim() {
+                self.rsvp_note.field_mut().set_text(&d.rsvp_note);
+            }
+            self.rsvp_synced = d.rsvp_note.clone();
+        }
         p.fill(Rect::new(r.x + 16.0, y, r.w - 32.0, 1.0), pal.line);
         y += 12.0;
         p.text(Face::Semibold, m.text, r.x + 16.0, y + 8.0, rsvp_said(st), pal.text, r.w - 32.0);
@@ -4419,6 +4428,29 @@ impl Page {
         crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.rsvp_note, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused && keyed, fr));
         self.hits.push((Hit::RsvpNote, fr));
         y + 32.0 + 16.0
+    }
+
+    /// Synchronizes the Day details RSVP note field after a successful Undo of an RSVP comment,
+    /// restoring the previous comment while keeping any genuinely unsent user edits.
+    pub fn sync_rsvp_note_after_undo(&mut self, base: &str, rid: Option<&str>, expected_note: &str, restored_note: &str) {
+        let cur_id = if !self.rsvp_for.is_empty() {
+            self.rsvp_for.as_str()
+        } else if let Some(d) = self.details.as_ref() {
+            d.id.as_str()
+        } else {
+            return;
+        };
+        let matches = match rid {
+            Some(r) => cur_id == format!("{base}|{r}"),
+            None => crate::calendar::base_id(cur_id) == base
+                && self.details.as_ref().is_none_or(|d| d.id != cur_id || d.rsvp_note.trim() == restored_note.trim()),
+        };
+        if !matches { return; }
+        if self.rsvp_for.is_empty() { self.rsvp_for = cur_id.to_string(); }
+        if self.rsvp_note.text().trim() == expected_note.trim() {
+            self.rsvp_note.field_mut().set_text(restored_note);
+        }
+        self.rsvp_synced = restored_note.to_string();
     }
 
     /// An answer pressed (or Enter in the note): the status, and the note when it changed. The

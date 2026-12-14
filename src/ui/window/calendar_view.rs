@@ -1826,6 +1826,11 @@ impl Shell {
         // Only a save or a matching editor deletion can close the editor after its write.
         let save = matches!(op, Op::Save(..));
         let delete_id = match &op { Op::Delete { id, .. } => Some(id.clone()), _ => None };
+        let rsvp_undo_sync = match &op {
+            Op::RsvpUndo { id, rid, note: Some(restored), expected_note, .. } =>
+                Some((id.clone(), rid.clone(), expected_note.clone(), restored.clone())),
+            _ => None,
+        };
         if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::RsvpUndo { .. } | Op::EventPatch(..) | Op::EventColor(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
@@ -1849,6 +1854,11 @@ impl Shell {
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                             let saved = res.is_ok();
                             sh.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
+                            if saved {
+                                if let (Some(p), Some((base, rid, expected, restored))) = (sh.cal.page.as_mut(), rsvp_undo_sync) {
+                                    p.sync_rsvp_note_after_undo(&base, rid.as_deref(), &expected, &restored);
+                                }
+                            }
                             if save { sh.editor_save_done(cx, super::folder_menu::EditorKind::Calendar, saved); }
                         }
                         cx.request_redraw_all();
@@ -1858,10 +1868,16 @@ impl Shell {
             }
             _ => {
                 let res = self.cal_run_demo(op, &me);
+                let saved = res.is_ok();
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
                 let res = res.map(|_| ());
                 if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
                 self.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
+                if saved {
+                    if let (Some(p), Some((base, rid, expected, restored))) = (self.cal.page.as_mut(), rsvp_undo_sync) {
+                        p.sync_rsvp_note_after_undo(&base, rid.as_deref(), &expected, &restored);
+                    }
+                }
             }
         }
     }
@@ -2414,12 +2430,8 @@ impl Shell {
                 }
                 Ok(0)
             }
-            Op::RsvpUndo { id, rid, scope, pid, status, note, expected_status, expected_note } => {
-                let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
-                let patch = calendar::plan_rsvp_undo(&self.cal.events[at], rid.as_deref(), scope, &pid, &status, note.as_deref(), &expected_status, &expected_note)?;
-                apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
-                Ok(0)
-            }
+            // the loaded copy already validated and applied the undo patch once (cal_undo_rsvp)
+            Op::RsvpUndo { .. } => Ok(0),
             Op::EventColor(id, color, scope) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
                 let patch = cal_editor::color_patch(&self.cal.events[at], calendar::rid_of(&id), &json!(color), scope)?;
@@ -4318,6 +4330,8 @@ mod undo_tests {
             shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
         }
         assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted", "Undo restored master's accepted, not occurrence's tentative");
+        assert_eq!(shell.status.text(), "Reply undone.", "MC-1f: demo Undo must succeed once and show success status");
+        assert_eq!(shell.status.kind(), crate::ui::window::status::StatusKind::Success);
 
         // Scope 2 ("All events") on s2 (occurrence-only attendee) is refused and does not touch master
         let before = shell.cal.events[1].clone();
@@ -4518,5 +4532,115 @@ mod undo_tests {
         Shell::cal_wheel_page(&mut page, 0.0, 48.0);
         let pv_after_up = page.preview_scroll_for_test().unwrap();
         assert!(pv_after_up < pv_after_down, "winit dy=+48 must scroll preview card UP ({pv_after_down} -> {pv_after_up})");
+    }
+
+    #[test]
+    fn mc1f_mc1g_demo_undo_succeeds_and_syncs_rsvp_note_preserving_unsent_edits() {
+        use super::*;
+        use crate::ui::window::status::{StatusAction, StatusKind, UndoOp};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let me_addr = shell.cal_me()[0].clone();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+
+        let invite = json!({
+            "@type": "Event", "id": "e1", "title": "Design review", "start": "2026-11-26T10:00:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "organizerCalendarAddress": "mailto:ada@example.com",
+            "participants": {
+                "o": {"name": "Ada", "calendarAddress": "mailto:ada@example.com", "roles": {"owner": true}},
+                "m": {"name": "Me", "calendarAddress": format!("mailto:{me_addr}"), "roles": {"attendee": true}, "participationStatus": "needs-action"}
+            }
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true, "mayRSVP": true}})];
+        shell.cal.events = Arc::new(vec![invite]);
+        shell.cal.loaded = true;
+        let page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        shell.cal.page = Some(page);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().set_view(View::Day);
+        shell.cal_expand();
+        let details = shell.cal_details("e1").unwrap();
+        {
+            let p = shell.cal.page.as_mut().unwrap();
+            p.sel = Some("e1".into());
+            p.details = Some(details);
+        }
+
+        let draw_day = |sh: &mut Shell| {
+            let mut bmp = mdshared_text::Bitmap::new(1200, 700);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+            let m = crate::ui::metrics::Metrics::DEFAULT;
+            sh.cal.page.as_mut().unwrap().draw(&mut painter, &crate::ui::metrics::Colours::new(false),
+                Rect::new(0.0, 40.0, 200.0, 660.0), Rect::new(200.0, 40.0, 1000.0, 660.0), Rect::new(0.0, 0.0, 1200.0, 700.0), &m, false);
+        };
+        draw_day(&mut shell);
+
+        // 1. Reply with a comment ("Late 10m") via Day details
+        shell.cal.page.as_mut().unwrap().rsvp_note.field_mut().set_text("Late 10m");
+        match shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0) {
+            Act::Rsvp(id, st, note, scope) => {
+                assert_eq!(note.as_deref(), Some("Late 10m"));
+                shell.cal_apply_rsvp(id, st, note, scope);
+            }
+            other => panic!("expected Act::Rsvp, got {other:?}"),
+        }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted");
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationComment"], "Late 10m");
+        draw_day(&mut shell);
+
+        // 2. Undo in demo mode: must succeed once (MC-1f) and sync the Day details note field back to "" (MC-1g)
+        let undo_op = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
+        }
+        assert_eq!(shell.status.text(), "Reply undone.", "MC-1f: demo Undo must report success, not conflict");
+        assert_eq!(shell.status.kind(), StatusKind::Success);
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "needs-action");
+        assert!(shell.cal.events[0]["participants"]["m"].get("participationComment").is_none());
+        assert_eq!(shell.cal.page.as_ref().unwrap().rsvp_note.text(), "", "MC-1g: undone comment cleared from note field");
+        draw_day(&mut shell);
+
+        // 3. Another reply (Maybe) after Undo must NOT resend the undone comment
+        match shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(1) {
+            Act::Rsvp(id, st, note, scope) => {
+                assert_eq!(st, "tentative");
+                assert_eq!(note, None, "MC-1g: next reply after Undo must not resend the undone comment");
+                shell.cal_apply_rsvp(id, st, note, scope);
+            }
+            other => panic!("expected Act::Rsvp(tentative), got {other:?}"),
+        }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "tentative");
+        assert!(shell.cal.events[0]["participants"]["m"].get("participationComment").is_none());
+
+        // 4. Reply with comment, type a genuinely unsent edit, then Undo -> unsent edit must be preserved!
+        shell.cal.page.as_mut().unwrap().rsvp_note.field_mut().set_text("Joining late");
+        match shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0) {
+            Act::Rsvp(id, st, note, scope) => shell.cal_apply_rsvp(id, st, note, scope),
+            other => panic!("expected Act::Rsvp(accepted), got {other:?}"),
+        }
+        draw_day(&mut shell);
+        shell.cal.page.as_mut().unwrap().rsvp_note.field_mut().set_text("Actually on time");
+        let undo_op2 = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op2 {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
+        }
+        assert_eq!(shell.status.text(), "Reply undone.");
+        assert_eq!(shell.status.kind(), StatusKind::Success);
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "tentative");
+        assert!(shell.cal.events[0]["participants"]["m"].get("participationComment").is_none());
+        assert_eq!(shell.cal.page.as_ref().unwrap().rsvp_note.text(), "Actually on time", "genuinely unsent edit must be kept");
+        draw_day(&mut shell);
+        assert_eq!(shell.cal.page.as_ref().unwrap().rsvp_note.text(), "Actually on time", "unsent edit stays kept across redraw");
     }
 }
