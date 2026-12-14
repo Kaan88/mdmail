@@ -374,8 +374,8 @@ impl Shell {
     fn run_undo_op(&mut self, cx: &mut Cx<'_, Msg>, op: UndoOp) {
         match op {
             UndoOp::CalendarMove { id, to, all_day, scope } => self.cal_undo_move(id, to, all_day, scope),
-            UndoOp::CalendarRsvp { id, rid, scope, pid, status, note } =>
-                self.cal_undo_rsvp(id, rid, scope, pid, status, note),
+            UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } =>
+                self.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note),
             UndoOp::TaskReopen { id, rid } => self.cal_undo_task(id, rid),
             UndoOp::TaskBatch(restore) => self.cal_undo_task_batch(restore),
             UndoOp::TaskPending => self.cal_undo_waiting_task_ticks(),

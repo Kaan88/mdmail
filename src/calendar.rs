@@ -1339,9 +1339,16 @@ pub fn rsvp_patch_for(
     rsvp_update(pid, status, comment).as_object().cloned().unwrap_or_default()
 }
 
+/// Shared guest count wording used by both the meeting card and Day details.
+pub fn guest_count_label(n: usize) -> String {
+    if n == 1 { "1 guest".to_string() } else { format!("{n} guests") }
+}
+
 /// Validate and build the JMAP update patch that undoes an RSVP as a NEW scheduling reply with
-/// `prev_status` for the same `(scope, rid, pid)`. Never deletes an override and never restores
-/// a raw saved override blob (preserving concurrent room changes, reschedules, or cancellations).
+/// `prev_status` for the same `(scope, rid, pid)`. Never deletes an override, never restores
+/// a raw saved override blob, and refuses if another device changed the reply since
+/// `(expected_status, expected_note)` was submitted.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_rsvp_undo(
     master: &Value,
     rid: Option<&str>,
@@ -1349,10 +1356,26 @@ pub fn plan_rsvp_undo(
     pid: &str,
     prev_status: &str,
     prev_note: Option<&str>,
+    expected_status: &str,
+    expected_note: &str,
 ) -> Result<serde_json::Map<String, Value>, String> {
     if master["status"].as_str() == Some("cancelled") {
         return Err("This event was cancelled; reply could not be undone.".into());
     }
+    let check_participant = |target: &Value, scope_word: &str| -> Result<(), String> {
+        let Some(p) = target["participants"].as_object().and_then(|ps| ps.get(pid)).filter(|p| p.is_object()) else {
+            return Err(format!("You are no longer a guest of this {scope_word}; reply could not be undone."));
+        };
+        if p["roles"]["owner"] == true {
+            return Err(format!("You organise this {scope_word}; reply could not be undone."));
+        }
+        let cur_status = p["participationStatus"].as_str().unwrap_or("needs-action");
+        let cur_note = p["participationComment"].as_str().unwrap_or("").trim();
+        if cur_status != expected_status || cur_note != expected_note.trim() {
+            return Err("Your reply changed elsewhere; reply could not be undone.".into());
+        }
+        Ok(())
+    };
     if scope == 0 {
         if let Some(rid) = rid {
             if crate::recurrence::override_entry(master, rid).is_some_and(|(_, v)| v["excluded"] == true) {
@@ -1362,26 +1385,18 @@ pub fn plan_rsvp_undo(
             if merged["status"].as_str() == Some("cancelled") {
                 return Err("This occurrence was cancelled; reply could not be undone.".into());
             }
-            let Some(p) = merged["participants"].as_object().and_then(|ps| ps.get(pid)).filter(|p| p.is_object()) else {
-                return Err("You are no longer a guest of this occurrence; reply could not be undone.".into());
-            };
-            if p["roles"]["owner"] == true {
-                return Err("You organise this occurrence; reply could not be undone.".into());
-            }
+            check_participant(&merged, "occurrence")?;
             return Ok(rsvp_patch_for(master, Some(rid), 0, pid, prev_status, prev_note));
         }
     }
-    let Some(p) = master["participants"].as_object().and_then(|ps| ps.get(pid)).filter(|p| p.is_object()) else {
-        return Err("You are no longer a guest of this event; reply could not be undone.".into());
-    };
-    if p["roles"]["owner"] == true {
-        return Err("You organise this event; reply could not be undone.".into());
-    }
+    check_participant(master, "event")?;
     Ok(rsvp_patch_for(master, None, 2, pid, prev_status, prev_note))
 }
 
 /// Live JMAP Undo for an RSVP: re-read the event and its state, verify the occurrence/participant
-/// still exists, build a fresh reply patch against the current server state, and send with `ifInState`.
+/// still exists and still holds `(expected_status, expected_note)`, build a fresh reply patch
+/// against the current server state, and send with `ifInState`.
+#[allow(clippy::too_many_arguments)]
 pub fn rsvp_undo_live(
     c: &Client,
     id: &str,
@@ -1390,11 +1405,13 @@ pub fn rsvp_undo_live(
     pid: &str,
     prev_status: &str,
     prev_note: Option<&str>,
+    expected_status: &str,
+    expected_note: &str,
 ) -> Result<(), String> {
     let base = base_id(id);
     let (fresh, state) = crate::cal_editor::read_event_with_state(c, base)?;
     let fresh = fresh.ok_or_else(|| "This event is no longer on the server; reply could not be undone.".to_string())?;
-    let patch = plan_rsvp_undo(&fresh, rid, scope, pid, prev_status, prev_note)?;
+    let patch = plan_rsvp_undo(&fresh, rid, scope, pid, prev_status, prev_note, expected_status, expected_note)?;
     crate::cal_editor::update_with_state(c, base, patch, true, &state)
 }
 
@@ -1758,7 +1775,7 @@ mod glance_tests {
         // and preserves the concurrent changes without overwriting or deleting the override.
         ev["recurrenceOverrides"][rid]["locations/l1/name"] = json!("Room 9");
         ev["recurrenceOverrides"][rid]["start"] = json!("2026-11-26T11:00:00");
-        let u0 = plan_rsvp_undo(&ev, Some(rid), 0, "m", "tentative", None).unwrap();
+        let u0 = plan_rsvp_undo(&ev, Some(rid), 0, "m", "tentative", None, "declined", "").unwrap();
         assert!(!u0.values().any(Value::is_null), "Undo must never delete an override: {u0:?}");
         apply_event_patch(&mut ev, &u0);
         let restored = crate::cal_editor::occurrence_event(&ev, rid);
@@ -1772,7 +1789,7 @@ mod glance_tests {
         let p_new = rsvp_patch_for(&ev, Some(rid2), 0, "m", "accepted", None);
         apply_event_patch(&mut ev, &p_new);
         assert_eq!(my_rsvp(&crate::cal_editor::occurrence_event(&ev, rid2), &mine).unwrap().1, "accepted");
-        let u_new = plan_rsvp_undo(&ev, Some(rid2), 0, "m", "needs-action", None).unwrap();
+        let u_new = plan_rsvp_undo(&ev, Some(rid2), 0, "m", "needs-action", None, "accepted", "").unwrap();
         assert!(!u_new[&format!("recurrenceOverrides/{rid2}")].is_null(), "Undo must not delete override (would look like Decline)");
         apply_event_patch(&mut ev, &u_new);
         assert!(ev["recurrenceOverrides"].get(rid2).is_some_and(Value::is_object));
@@ -1809,10 +1826,10 @@ mod glance_tests {
         // Refusals: excluded occurrence or removed participant refuses Undo
         let mut excluded = ev.clone();
         excluded["recurrenceOverrides"][rid]["excluded"] = json!(true);
-        assert!(plan_rsvp_undo(&excluded, Some(rid), 0, "m", "tentative", None).is_err());
+        assert!(plan_rsvp_undo(&excluded, Some(rid), 0, "m", "tentative", None, "tentative", "").is_err());
         let mut removed = extra_master.clone();
         removed["recurrenceOverrides"][rid3] = json!({});
-        assert!(plan_rsvp_undo(&removed, Some(rid3), 0, "extra", "needs-action", None).is_err());
+        assert!(plan_rsvp_undo(&removed, Some(rid3), 0, "extra", "needs-action", None, "accepted", "").is_err());
 
         // Scope 2: updates master directly and Undo restores master
         let p2 = rsvp_patch_for(&master, Some(rid), 2, "m", "accepted", Some("See you"));
@@ -1820,7 +1837,7 @@ mod glance_tests {
         let mut ev2 = master.clone();
         apply_event_patch(&mut ev2, &p2);
         assert_eq!(my_rsvp(&ev2, &mine), Some(("m".into(), "accepted".into(), "See you".into())));
-        let u2 = plan_rsvp_undo(&ev2, None, 2, "m", "needs-action", Some("")).unwrap();
+        let u2 = plan_rsvp_undo(&ev2, None, 2, "m", "needs-action", Some(""), "accepted", "See you").unwrap();
         apply_event_patch(&mut ev2, &u2);
         assert_eq!(my_rsvp(&ev2, &mine), Some(("m".into(), "needs-action".into(), String::new())));
     }
@@ -1867,7 +1884,7 @@ mod glance_tests {
             };
             Ok(vec![json!([call[0], body, call[2]])])
         });
-        rsvp_undo_live(&c1, "s1", Some(rid), 0, "m", "needs-action", None).unwrap();
+        rsvp_undo_live(&c1, "s1", Some(rid), 0, "m", "needs-action", None, "accepted", "").unwrap();
         assert!(state.lock().unwrap().2);
 
         // 2. stateMismatch refusal from server
@@ -1884,7 +1901,7 @@ mod glance_tests {
             };
             Ok(vec![json!([call[0], body, call[2]])])
         });
-        assert!(rsvp_undo_live(&c2, "s1", Some(rid), 0, "m", "needs-action", None).is_err());
+        assert!(rsvp_undo_live(&c2, "s1", Some(rid), 0, "m", "needs-action", None, "accepted", "").is_err());
 
         // 3. Excluded occurrence on server refuses before CalendarEvent/set is ever called
         let mut ev3 = server_event.clone();
@@ -1896,8 +1913,21 @@ mod glance_tests {
                 m => panic!("CalendarEvent/set must not be called for excluded occurrence: {m}"),
             }
         });
-        let err = rsvp_undo_live(&c3, "s1", Some(rid), 0, "m", "needs-action", None).unwrap_err();
+        let err = rsvp_undo_live(&c3, "s1", Some(rid), 0, "m", "needs-action", None, "accepted", "").unwrap_err();
         assert!(err.contains("removed"), "unexpected err: {err}");
+
+        // 4. MC-1c: another device changed the reply in between -> refuses before CalendarEvent/set
+        let mut ev4 = server_event.clone();
+        ev4["recurrenceOverrides"][rid]["participants/m/participationStatus"] = json!("declined");
+        let c4 = Client::fake("https://example.test", "alice", &[CAL], move |calls| {
+            let call = &calls[0];
+            match call[0].as_str().unwrap() {
+                "CalendarEvent/get" => Ok(vec![json!(["CalendarEvent/get", {"state": "st-10", "list": [ev4]}, call[2]])]),
+                m => panic!("CalendarEvent/set must not overwrite newer reply: {m}"),
+            }
+        });
+        let err = rsvp_undo_live(&c4, "s1", Some(rid), 0, "m", "needs-action", None, "accepted", "").unwrap_err();
+        assert!(err.contains("changed elsewhere"), "unexpected err: {err}");
     }
 
     #[test]

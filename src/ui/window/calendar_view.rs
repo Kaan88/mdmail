@@ -288,25 +288,39 @@ enum Op {
     TaskPatch(String, serde_json::Map<String, Value>),
     /// An answer to an invitation: the master event id and the scoped JMAP update patch.
     Rsvp { id: String, patch: serde_json::Map<String, Value> },
-    /// Undo of an invitation reply: re-read the event on the server, validate occurrence/participant,
-    /// build a fresh reply patch for `status` on `(scope, rid, pid)`, and send with `ifInState`.
-    RsvpUndo { id: String, rid: Option<String>, scope: i32, pid: String, status: String, note: Option<String> },
+    /// Undo of an invitation reply: re-read the event on the server, validate occurrence/participant
+    /// and that the current answer still matches `(expected_status, expected_note)`, build a fresh
+    /// reply patch for `status` on `(scope, rid, pid)`, and send with `ifInState`.
+    RsvpUndo {
+        id: String,
+        rid: Option<String>,
+        scope: i32,
+        pid: String,
+        status: String,
+        note: Option<String>,
+        expected_status: String,
+        expected_note: String,
+    },
     /// Changes to an event as a whole (another calendar, a colour of its own), no messages sent.
     EventPatch(String, serde_json::Map<String, Value>),
     EventColor(String, Option<String>, i32),
 }
 
-/// Compact meeting-card metadata extracted from a JMAP CalendarEvent: valid http(s) meeting link,
-/// organiser `(name, is_me)`, other guests' names for the avatar stack, and guest status summary.
-fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
-    let meeting_link = reqwest::Url::parse(cal_editor::meeting_link_of(event).trim()).ok()
-        .filter(|url| matches!(url.scheme(), "https" | "http") && url.has_host()).map(String::from);
+/// Shared attendee summary used by both the meeting card (`cal_card_meta`) and Day details (`cal_details`).
+struct GuestSummary {
+    organiser: Option<(String, bool)>,
+    other_guests: Vec<String>,
+    guest_count: usize,
+    guests_line: String,
+}
+
+fn guest_summary(event: &Value, me: &[String]) -> GuestSummary {
     let org_addr = event["organizerCalendarAddress"].as_str().unwrap_or("")
         .trim().strip_prefix("mailto:").unwrap_or_else(|| event["organizerCalendarAddress"].as_str().unwrap_or("").trim());
     let mut organiser: Option<(String, bool)> = None;
     let mut other_guests: Vec<String> = Vec::new();
     let mut counts = [0usize; 4]; // accepted, tentative, declined, waiting
-    let mut total = 0usize;
+    let mut guest_count = 0usize;
     if let Some(ps) = event["participants"].as_object() {
         for p in ps.values() {
             let email = calendar::participant_email(p);
@@ -323,7 +337,7 @@ fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
                 "declined" => counts[2] += 1,
                 _ => counts[3] += 1,
             }
-            total += 1;
+            guest_count += 1;
             if !name.is_empty() {
                 other_guests.push(name);
             }
@@ -333,16 +347,32 @@ fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
         let is_me = me.iter().any(|m| m.eq_ignore_ascii_case(org_addr));
         organiser = Some((org_addr.to_string(), is_me));
     }
-    let guests_line = if total > 0 {
+    let guests_line = if guest_count > 0 {
         let parts: Vec<String> = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "declined"), (counts[3], "waiting")].iter()
             .filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
-        let word = if total == 1 { "guest" } else { "guests" };
-        if parts.is_empty() { format!("{total} {word}") } else { format!("{total} {word}: {}", parts.join(", ")) }
+        let heading = calendar::guest_count_label(guest_count);
+        if parts.is_empty() { heading } else { format!("{heading}: {}", parts.join(", ")) }
     } else {
         String::new()
     };
+    GuestSummary { organiser, other_guests, guest_count, guests_line }
+}
+
+/// Compact meeting-card metadata extracted from a JMAP CalendarEvent: valid http(s) meeting link,
+/// organiser `(name, is_me)`, other guests' names for the avatar stack, and guest status summary.
+fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
+    let meeting_link = reqwest::Url::parse(cal_editor::meeting_link_of(event).trim()).ok()
+        .filter(|url| matches!(url.scheme(), "https" | "http") && url.has_host()).map(String::from);
+    let summary = guest_summary(event, me);
     let location = calendar::physical_location_of(event);
-    cp::CardMeta { location, meeting_link, organiser, other_guests, guests_line }
+    cp::CardMeta {
+        location,
+        meeting_link,
+        organiser: summary.organiser,
+        other_guests: summary.other_guests,
+        guest_count: summary.guest_count,
+        guests_line: summary.guests_line,
+    }
 }
 
 use crate::calendar::apply_event_patch as apply_patch;
@@ -1071,12 +1101,13 @@ impl Shell {
         };
         let color = calendar::event_color(&event).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_else(|| page.color_for(&o.calendar));
         let meeting_link = meta.meeting_link;
+        let display_location = calendar::location_of(&event);
         let physical = calendar::physical_location_of(&event);
         Some(Details {
             id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat,
-            location: physical.clone(), physical_location: Some(physical),
+            location: display_location, physical_location: Some(physical),
             meeting_link, calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color, duration,
-            organiser: meta.organiser, other_guests: meta.other_guests,
+            organiser: meta.organiser, other_guests: meta.other_guests, guest_count: Some(meta.guest_count),
             guests, guests_line: line, guests_note, notes: cal_editor::description_text(&event), editable: o.kind == 0 && page.writable(&o.calendar),
             rsvp_note: mine.as_ref().map(|m| m.2.clone()).unwrap_or_default(), rsvp: mine.map(|m| m.1),
         })
@@ -1705,21 +1736,27 @@ impl Shell {
         });
         match resolved {
             Some((pid, prev_status, prev_note, eff_scope, patch)) => {
+                let note_changed = note.as_deref().is_some_and(|n| n.trim() != prev_note.trim());
+                if prev_status == status && !note_changed {
+                    self.status = "That is your answer already.".as_warning();
+                    return;
+                }
                 if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
                     apply_patch(ev, &patch);
                 }
                 self.cal_expand();
                 let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
-                let note_changed = note.as_deref().is_some_and(|n| n.trim() != prev_note.trim());
-                let undo = (prev_status != status || note_changed)
-                    .then(|| UndoOp::CalendarRsvp {
-                        id: base.clone(),
-                        rid: if eff_scope == 0 { rid } else { None },
-                        scope: eff_scope,
-                        pid,
-                        status: prev_status,
-                        note: note_changed.then_some(prev_note),
-                    });
+                let expected_note = note.as_deref().map(str::trim).unwrap_or(prev_note.trim()).to_string();
+                let undo = Some(UndoOp::CalendarRsvp {
+                    id: base.clone(),
+                    rid: if eff_scope == 0 { rid } else { None },
+                    scope: eff_scope,
+                    pid,
+                    status: prev_status,
+                    note: note_changed.then_some(prev_note),
+                    expected_status: status,
+                    expected_note,
+                });
                 self.cal_write_with(Op::Rsvp { id: base, patch }, format!("{said} The organiser is told."), undo);
             }
             None => self.status = if occ_scope {
@@ -1731,14 +1768,26 @@ impl Shell {
     }
 
     /// Undo of an invitation reply: send a new RSVP restoring the previous answer for the same
-    /// scope (re-reading the event and guarding with `ifInState` on live JMAP; never deleting overrides).
-    pub(super) fn cal_undo_rsvp(&mut self, id: String, rid: Option<String>, scope: i32, pid: String, status: String, note: Option<String>) {
+    /// scope (re-reading the event, checking the current answer still matches what this device
+    /// submitted, and guarding with `ifInState` on live JMAP; never deleting overrides).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cal_undo_rsvp(
+        &mut self,
+        id: String,
+        rid: Option<String>,
+        scope: i32,
+        pid: String,
+        status: String,
+        note: Option<String>,
+        expected_status: String,
+        expected_note: String,
+    ) {
         let base = calendar::base_id(&id).to_string();
         let Some(master) = self.cal.events.iter().find(|e| e["id"] == base.as_str()) else {
             self.status = "This event is no longer loaded; reply could not be undone.".as_warning();
             return;
         };
-        let patch = match calendar::plan_rsvp_undo(master, rid.as_deref(), scope, &pid, &status, note.as_deref()) {
+        let patch = match calendar::plan_rsvp_undo(master, rid.as_deref(), scope, &pid, &status, note.as_deref(), &expected_status, &expected_note) {
             Ok(p) => p,
             Err(why) => {
                 self.status = why.as_warning();
@@ -1749,7 +1798,7 @@ impl Shell {
             apply_patch(ev, &patch);
         }
         self.cal_expand();
-        self.cal_write_with(Op::RsvpUndo { id: base, rid, scope, pid, status, note }, "Reply undone.".into(), None);
+        self.cal_write_with(Op::RsvpUndo { id: base, rid, scope, pid, status, note, expected_status, expected_note }, "Reply undone.".into(), None);
     }
 
     fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
@@ -1925,8 +1974,8 @@ impl Shell {
                 calendar::create_in(c, &list, t)
             }
             Op::Rsvp { id, patch } => calendar::rsvp_with_patch(c, &id, &patch),
-            Op::RsvpUndo { id, rid, scope, pid, status, note } =>
-                calendar::rsvp_undo_live(c, &id, rid.as_deref(), scope, &pid, &status, note.as_deref()),
+            Op::RsvpUndo { id, rid, scope, pid, status, note, expected_status, expected_note } =>
+                calendar::rsvp_undo_live(c, &id, rid.as_deref(), scope, &pid, &status, note.as_deref(), &expected_status, &expected_note),
             Op::EventColor(id, color, scope) => cal_editor::recolor(c, &id, &json!(color), scope),
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
         }.map(|_| 0)
@@ -2365,9 +2414,9 @@ impl Shell {
                 }
                 Ok(0)
             }
-            Op::RsvpUndo { id, rid, scope, pid, status, note } => {
+            Op::RsvpUndo { id, rid, scope, pid, status, note, expected_status, expected_note } => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
-                let patch = calendar::plan_rsvp_undo(&self.cal.events[at], rid.as_deref(), scope, &pid, &status, note.as_deref())?;
+                let patch = calendar::plan_rsvp_undo(&self.cal.events[at], rid.as_deref(), scope, &pid, &status, note.as_deref(), &expected_status, &expected_note)?;
                 apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
                 Ok(0)
             }
@@ -4263,10 +4312,10 @@ mod undo_tests {
             Some(StatusAction::Undo { op, .. }) => op.clone(),
             other => panic!("expected Undo action, got {other:?}"),
         };
-        assert!(matches!(&undo_op, UndoOp::CalendarRsvp { id, rid: None, scope: 2, pid, status, note: None }
-            if id == "s1" && pid == "m" && status == "accepted"), "unexpected undo: {undo_op:?}");
-        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note } = undo_op {
-            shell.cal_undo_rsvp(id, rid, scope, pid, status, note);
+        assert!(matches!(&undo_op, UndoOp::CalendarRsvp { id, rid: None, scope: 2, pid, status, note: None, expected_status, expected_note }
+            if id == "s1" && pid == "m" && status == "accepted" && expected_status == "declined" && expected_note.is_empty()), "unexpected undo: {undo_op:?}");
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
         }
         assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted", "Undo restored master's accepted, not occurrence's tentative");
 
@@ -4315,10 +4364,100 @@ mod undo_tests {
         assert_eq!(p.card_meta["o1"].meeting_link.as_deref(), Some("https://meet.example.com/only"));
 
         let d_occ = shell.cal_details(&format!("s1|{rid}")).unwrap();
+        assert_eq!(d_occ.location, "Room 9");
         assert_eq!(d_occ.physical_location.as_deref(), Some("Room 9"));
         let d_online = shell.cal_details("o1").unwrap();
-        assert_eq!(d_online.physical_location.as_deref(), Some(""), "online-only Details must have empty physical_location");
+        assert_eq!(d_online.location, "https://meet.example.com/only", "MC-2b: Day details keeps online meeting address for display");
+        assert_eq!(d_online.physical_location.as_deref(), Some(""), "online-only Details physical_location stays empty for card map/address logic");
         assert_eq!(d_online.meeting_link.as_deref(), Some("https://meet.example.com/only"));
+    }
+
+    #[test]
+    fn mc1c_mc1e_mc4a_undo_conflict_day_details_scope_and_shared_guest_count() {
+        use super::*;
+        use crate::ui::window::status::{StatusAction, UndoOp};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let me_addr = shell.cal_me()[0].clone();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let rid = "2026-11-26T09:30:00";
+
+        let part = |name: &str, email: &str, status: &str, owner: bool| json!({
+            "name": name, "calendarAddress": format!("mailto:{email}"),
+            "roles": if owner { json!({"owner": true, "attendee": true}) } else { json!({"attendee": true}) },
+            "participationStatus": status
+        });
+        // Series master is needs-action, this occurrence is already accepted; organiser + 4 attendees
+        let series = json!({
+            "@type": "Event", "id": "s1", "title": "Weekly sync", "start": "2026-11-19T09:30:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "organizerCalendarAddress": "mailto:ada@example.com",
+            "participants": {
+                "o": part("Ada Fernwood", "ada@example.com", "accepted", true),
+                "p2": part("Basil Quarry", "basil@example.com", "accepted", false),
+                "p3": part("Delia Marsh", "delia@example.com", "tentative", false),
+                "p4": part("Lena Sorrel", "lena@example.com", "accepted", false),
+                "m": part("Me", &me_addr, "needs-action", false),
+            },
+            "recurrenceOverrides": {
+                (rid): {"participants/m/participationStatus": "accepted"}
+            }
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true, "mayRSVP": true}})];
+        shell.cal.events = Arc::new(vec![series]);
+        shell.cal.loaded = true;
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Day);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        shell.cal.page = Some(page);
+        shell.cal_expand();
+
+        let occ_id = format!("s1|{rid}");
+        // MC-4a: Day details and meeting card report the exact same guest count (4, excluding organiser)
+        let details = shell.cal_details(&occ_id).unwrap();
+        let meta = shell.cal.page.as_ref().unwrap().card_meta[&occ_id].clone();
+        assert_eq!(meta.guest_count, 4);
+        assert_eq!(details.guest_count(), 4);
+        assert_eq!(details.guest_heading(), "4 guests");
+        assert!(meta.guests_line.starts_with("4 guests:"));
+        assert_eq!(details.guests_line, meta.guests_line);
+
+        // MC-1e: Day details Accept on an already-accepted occurrence opens scope dialog instead of blocking
+        shell.cal.page.as_mut().unwrap().details = Some(details);
+        let first_act = shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0);
+        assert!(matches!(first_act, Act::Redraw), "recurring occurrence must ask scope before saying unchanged: {first_act:?}");
+        assert!(shell.cal.page.as_ref().unwrap().has_ask());
+        // Choosing "This event" (0) says already answered and writes nothing
+        let act_this = shell.cal.page.as_mut().unwrap().answer(0);
+        if let Act::Rsvp(id, st, note, scope) = act_this {
+            shell.cal_apply_rsvp(id, st, note, scope);
+        } else { panic!("expected Act::Rsvp(.., 0), got {act_this:?}"); }
+        assert_eq!(shell.status.text(), "That is your answer already.");
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "needs-action", "master still needs-action");
+
+        // Choosing "All events" (2) succeeds against master!
+        let _ = shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0);
+        let act_all = shell.cal.page.as_mut().unwrap().answer(2);
+        if let Act::Rsvp(id, st, note, scope) = act_all {
+            shell.cal_apply_rsvp(id, st, note, scope);
+        } else { panic!("expected Act::Rsvp(.., 2), got {act_all:?}"); }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted");
+
+        // MC-1c: Another device changes master reply to "tentative" before Undo -> Undo refuses and keeps "tentative"
+        let undo_op = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        Arc::make_mut(&mut shell.cal.events)[0]["participants"]["m"]["participationStatus"] = json!("tentative");
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
+        }
+        assert!(shell.status.text().contains("changed elsewhere"), "expected conflict warning, got {:?}", shell.status.text());
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "tentative", "newer reply preserved");
     }
 
     #[test]

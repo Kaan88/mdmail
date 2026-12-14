@@ -113,6 +113,8 @@ pub struct CardMeta {
     pub organiser: Option<(String, bool)>,
     /// Other guests' display names (for the overlapping avatar stack).
     pub other_guests: Vec<String>,
+    /// Attendee count excluding the organiser (shared with Day details).
+    pub guest_count: usize,
     /// Summary line, e.g. `"4 guests: 2 accepted, 1 maybe, 1 waiting"`.
     pub guests_line: String,
 }
@@ -135,6 +137,8 @@ pub struct Details {
     pub organiser: Option<(String, bool)>,
     /// Other guests' display names (excluding the organiser) for the card's avatar stack.
     pub other_guests: Vec<String>,
+    /// Attendee count excluding the organiser (from the same helper as `CardMeta`).
+    pub guest_count: Option<usize>,
     /// (name, status label, tone: 1 accepted, 2 waiting, 0 other)
     pub guests: Vec<(String, String, i32)>,
     pub guests_line: String,
@@ -147,6 +151,24 @@ pub struct Details {
     pub rsvp: Option<String>,
     /// The note they sent with their answer.
     pub rsvp_note: String,
+}
+
+impl Details {
+    /// Guest count excluding the organiser, matching the meeting card.
+    pub fn guest_count(&self) -> usize {
+        self.guest_count.unwrap_or_else(|| {
+            if !self.other_guests.is_empty() || self.organiser.is_some() {
+                self.other_guests.len()
+            } else {
+                self.guests.iter().filter(|(n, _, _)| !n.ends_with(" (organiser)")).count()
+            }
+        })
+    }
+
+    /// Day details guest section heading, using the same counting helper as the meeting card.
+    pub fn guest_heading(&self) -> String {
+        crate::calendar::guest_count_label(self.guest_count())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1371,6 +1393,11 @@ impl Page {
     #[cfg(test)]
     pub(super) fn preview_scroll_for_test(&self) -> Option<f32> {
         self.preview.as_ref().map(|p| p.scroll)
+    }
+
+    #[cfg(test)]
+    pub(super) fn rsvp_answer_for_test(&mut self, i: usize) -> Act {
+        self.rsvp_answer(i)
     }
 
     /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
@@ -2761,30 +2788,26 @@ impl Page {
         let Some(preview) = self.preview.as_ref() else { return Act::None };
         let id = preview.id.clone();
         match action {
-            PreviewAction::Join => {
-                return self.meeting_link_for(&id).map_or(Act::Redraw, Act::OpenMeeting);
-            }
-            PreviewAction::CopyLink => {
-                return self.meeting_link_for(&id).map_or(Act::Redraw, |text| Act::CopyText { text, said: "Meeting link copied".into() });
-            }
+            PreviewAction::Join => self.meeting_link_for(&id).map_or(Act::Redraw, Act::OpenMeeting),
+            PreviewAction::CopyLink => self.meeting_link_for(&id).map_or(Act::Redraw, |text| Act::CopyText { text, said: "Meeting link copied".into() }),
             PreviewAction::OpenMap => {
                 let room = self.room_for(&id);
-                return if room.trim().is_empty() { Act::Redraw } else { Act::OpenMap(room) };
+                if room.trim().is_empty() { Act::Redraw } else { Act::OpenMap(room) }
             }
             PreviewAction::CopyRoom => {
                 let room = self.room_for(&id);
-                return if room.trim().is_empty() { Act::Redraw } else { Act::CopyText { text: room, said: "Address copied".into() } };
+                if room.trim().is_empty() { Act::Redraw } else { Act::CopyText { text: room, said: "Address copied".into() } }
             }
             PreviewAction::Rsvp(i) => {
                 let Some((_, st)) = ANSWERS.get(i) else { return Act::None };
-                return self.begin_rsvp(id, (*st).to_string(), None);
+                self.begin_rsvp(id, (*st).to_string(), None)
             }
             PreviewAction::More => {
                 let anchor = self.hits.iter().find(|(h, _)| *h == Hit::Preview(Some(action))).map_or(preview.rect, |(_, r)| *r);
                 let items = self.event_menu(&id);
                 self.ctx_for = Some(id);
                 self.ctx = Some(Menu::new_marked(items, anchor.x, anchor.bottom(), false).access_keys(true).min_width(220.0));
-                return Act::Redraw;
+                Act::Redraw
             }
             PreviewAction::Edit => { self.close_preview(); Act::Edit(id) }
             PreviewAction::Duplicate => { self.close_preview(); Act::Duplicate(id) }
@@ -2810,6 +2833,7 @@ impl Page {
     }
 
     /// Draws the subtle footer button with an optional danger-hover tint (used for Delete).
+    #[allow(clippy::too_many_arguments)]
     fn draw_card_foot_btn(&mut self, p: &mut Painter, pal: &Palette, r: Rect, icon: &str, label: &str, hit: Hit, danger_hover: bool, focused: bool, m: &Metrics) {
         let ix = self.ix(&hit);
         if danger_hover && (ix.hovered || ix.pressed) {
@@ -4341,7 +4365,7 @@ impl Page {
         if !d.guests.is_empty() {
             p.fill(Rect::new(r.x + 16.0, y, r.w - 32.0, 1.0), pal.line);
             y += 12.0;
-            p.text(Face::Semibold, m.text, r.x + 16.0, y + 8.0, &format!("{} guests", d.guests.len()), pal.text, r.w - 32.0);
+            p.text(Face::Semibold, m.text, r.x + 16.0, y + 8.0, &d.guest_heading(), pal.text, r.w - 32.0);
             y += 20.0;
             p.text(Face::Ui, m.text_small, r.x + 16.0, y + 8.0, &d.guests_line, pal.muted, r.w - 32.0);
             y += 24.0;
@@ -4404,7 +4428,10 @@ impl Page {
         let Some((_, st)) = ANSWERS.get(i) else { return Act::None };
         let typed = self.rsvp_note.text().trim().to_string();
         let note = (typed != d.rsvp_note.trim()).then_some(typed);
-        if note.is_none() && d.rsvp.as_deref() == Some(*st) { return Act::Say("That is your answer already.".into()); }
+        let recurring = self.occ(&d.id).is_some_and(|o| o.rid.is_some());
+        if !recurring && note.is_none() && d.rsvp.as_deref() == Some(*st) {
+            return Act::Say("That is your answer already.".into());
+        }
         self.rsvp_focus = false;
         self.begin_rsvp(d.id.clone(), (*st).to_string(), note)
     }
@@ -6892,6 +6919,7 @@ mod tests {
             meeting_link: Some("https://meet.example.com/design-call".into()),
             organiser: Some(("Robin Ashgrove".into(), true)),
             other_guests: vec!["Ada Fernwood".into(), "Basil Quarry".into()],
+            guest_count: 2,
             guests_line: "2 guests: 1 accepted, 1 waiting".into(),
         });
         drawn(&mut p);
@@ -6950,7 +6978,8 @@ mod tests {
             meeting_link: Some("https://meet.example.com/standup".into()),
             organiser: Some(("Ada Fernwood".into(), false)),
             other_guests: vec!["Basil Quarry".into()],
-            guests_line: "2 guests: 1 accepted, 1 waiting".into(),
+            guest_count: 1,
+            guests_line: "1 guest: 1 accepted".into(),
         });
         drawn(&mut p);
         let ev_r = p.hits.iter().find(|(h, _)| *h == Hit::Event("e".into())).unwrap().1;
@@ -7152,6 +7181,7 @@ mod tests {
                     meeting_link: Some("https://meet.example.com/design-call".into()),
                     organiser: Some(("Ada Fernwood".into(), false)),
                     other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into(), "Lena Sorrel".into()],
+                    guest_count: 3,
                     guests_line: "3 guests: 1 accepted, 1 maybe, 1 waiting".into(),
                 });
 
