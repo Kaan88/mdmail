@@ -1,7 +1,37 @@
 # Servo as an opt-in reader engine: plan
 
-Status: plan, 2026-12-14. Follows the spike in `spikes/servo-reader` (pull request 72, GAPS.md
-"Servo reader experiment"). Nothing here is built yet.
+Status: being built for 0.16.0 on branch `claude/servo-reader-pn17ii` (see "Progress" at the
+end). Follows the spike in `spikes/servo-reader` (pull request 72, GAPS.md "Servo reader
+experiment").
+
+## Changes made while building
+
+Three things changed from the plan below once the work started. Where the rest of this document
+disagrees, these win.
+
+1. **Servo is an engine library, not a dependency of mdmail.** Servo 0.9's mozjs pins
+   `icu_capi =2.1.2` (so `icu_* ~2.1`), and the toolkit pins `icu_properties =2.4.0`; cargo allows
+   one `icu_collections` 2.x in a build, so the two cannot be resolved together. The engine is the
+   crate `engines/servo` (`mdmail_servo`, a `cdylib` with its own workspace and lockfile, like
+   the spike), with a small C interface (`engines/servo/src/abi.rs`, shared by both sides). mdmail
+   with the feature `servo-reader` loads it at run time when the setting is on, and checks its
+   interface version; without the library, or with a wrong one, the reader stays on the system
+   engine. This also keeps mdmail.exe at its size (the library is the 100 MB), keeps Servo's
+   updates from ever fighting mdmail's dependencies, and leaves room to move the engine into its
+   own process later behind the same interface.
+2. **The shell stays.** Servo loads the same shell page (`mailview::shell_html`) and each message
+   still goes into its sandboxed `srcdoc` frame, so the shell's script does on Servo what it does
+   elsewhere: measuring, revealing with the fade, search highlights, Copy code buttons, the link
+   tip and risky links, keys, the wheel in a conversation, the body menu. The one thing Servo
+   lacks is `window.ipc`: the engine defines it (a queue, `window.ipc.postMessage`) and drains it
+   after each turn of Servo's event loop, so every message reaches the same `receive_page` as on
+   WebView2. The table below that maps each piece to Rust is replaced by this.
+3. **The page is a composition layer.** On Windows the toolkit's layer takes a composition swap
+   chain on the host's own D3D11 device (`LayerTarget::device`, `SetContent`): each new Servo
+   frame is read back and uploaded into it. So a Servo page is a layer like WebView2's
+   (`win_layer.rs`): the window's pointer routing, popups over the page, holding and placing all
+   work as they do, and the system engine's windowed fallback is untouched. On Linux a layer
+   takes pixels (`LayerPixels`), which makes the later Linux step small.
 
 ## Goal and limits
 
@@ -187,3 +217,13 @@ problem, not on every release.
   matters.
 - **Build.** The Windows build depends on the prebuilt mozjs download and two workarounds for the
   runner's toolchain.
+
+## Progress
+
+Kept current on the branch, so a new session can pick up from it.
+
+- Done: `mailview::quiet_remote` (step 4's markup layer) and `page_allows_remote`, with tests;
+  the feature `servo-reader`.
+- Next: the engine library `engines/servo` (step 2's core, the C interface, `window.ipc`, the
+  shell served from memory, the resource hook), with tests that render offscreen on Linux; then
+  the Windows layer and `Engine::Servo` in `webview.rs`.
