@@ -1469,8 +1469,8 @@ impl Page {
         }
         let stable_fields = matches!(tab.as_str(), settings::page::SECURITY | settings::page::FOLDERS | settings::page::CALENDAR
             | settings::page::AI | settings::page::NOTIFICATIONS | settings::page::PRIVACY | settings::page::GENERAL
-            | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING)
-            || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
+            | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING
+            | settings::page::FILTERS);
         if !same_page { self.editor_ids.clear(); }
         if stable_fields {
             // A preview can arrive while another field still has local typing. When the
@@ -1497,9 +1497,9 @@ impl Page {
         for r in rows.iter_mut() {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
-        let focused_key = if !reflow && same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::CALENDAR | settings::page::VACATION) {
+        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::CALENDAR | settings::page::VACATION) {
             self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i))
-                .filter(|row| !row.key.is_empty() && (row.kind == "rule" || tab != settings::page::FILTERS)).map(|row| row.key.clone())
+                .filter(|row| !row.key.is_empty() && (reflow || row.kind == "rule" || tab != settings::page::FILTERS)).map(|row| row.key.clone())
         } else { None };
         // The toolkit remembers text history by row id. Our ids are positions in this page,
         // so a server refresh can also move a different setting into an existing id.
@@ -3416,7 +3416,6 @@ impl Page {
             } else {
                 account_line = m.text * 1.5;
                 heading_address = Some((title_x, page.y + 64.0 + title_extra, heading_w, address.to_owned()));
-                title_width = heading_w;
             }
         }
         if self.account_heading.chooser.w == 0.0 { self.account_heading.focused = false; }

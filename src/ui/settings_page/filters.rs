@@ -365,7 +365,7 @@ impl Page {
         };
         if self.filter_drop_pending() && hit.action.reorders() { return Some(Act::Redraw); }
         self.kb = false;
-        self.form.focus_row(hit.row as u32);
+        self.form.focus_row(self.control_id(hit.row));
         self.filters.pointer = Some((x, y));
         if hit.action == Action::Grip {
             let card = self.filters.cards.iter().find(|c| c.row == hit.row)?;
@@ -569,9 +569,10 @@ impl Page {
         let count = self.rows.iter().filter(|r| r.kind == "rule").count();
         if let Some(toolbar_i) = toolbar {
             if let Some(head) = self.row_rect_of(toolbar_i) {
+                let col = self.form.column_rect();
                 let extra = self.filters.toolbar_extra_rows;
                 let tail = self.row_rect_of(toolbar_i + extra).unwrap_or(head);
-                let bar = Rect::new(head.x, head.y, head.w, tail.bottom() - head.y);
+                let bar = Rect::new(col.x, head.y, col.w, tail.bottom() - head.y);
                 p.fill(bar, pal.page);
                 let title = self.filter_toolbar_title(new.is_some(), count);
                 let metrics = ToolbarMetrics::compute(p, bar.w, text, &title, new.is_some(), code.is_some());
@@ -685,7 +686,7 @@ impl Page {
         let body = self.filters.body;
         if rect.bottom() + 8.0 < body.y || rect.y - 8.0 > body.bottom() { return; }
         let hovered = self.filters.pointer.is_some_and(|(x, y)| body.contains(x, y) && rect.contains(x, y));
-        let focused = self.kb && !self.find_focus && self.form.focus_id() == Some(i as u32);
+        let focused = self.kb && !self.find_focus && self.form.focus_id() == Some(self.control_id(i));
         let dragging = self.filters.drag.is_some();
         let pending = self.filter_drop_pending();
         let line = if focused || lifted { pal.accent } else if hovered { pal.popup_line } else { pal.line };
@@ -1003,7 +1004,7 @@ mod tests {
         assert!(page.filters.at(gutter, y).is_none());
         assert_eq!(page.press(gutter, y, Mods::default(), 1), Act::Redraw);
         assert_eq!(page.release(gutter, y), Act::Redraw);
-        assert!(matches!(page.form.value(i as u32), Some(FormValue::Bool(true))));
+        assert!(matches!(page.form.value(page.control_id(i)), Some(FormValue::Bool(true))));
         assert_eq!(page.key(&KeyName::Space, Mods::default(), None),
             Act::Server("server.rule.toggle:reviews".into(), json!(false)));
     }
@@ -1039,7 +1040,7 @@ mod tests {
 
         draw(&mut page);
         let row = page.rows.iter().position(|r| r.key == "disk").unwrap();
-        assert!(page.form.focus_row(row as u32));
+        assert!(page.form.focus_row(page.control_id(row)));
         let action = page.key(&KeyName::Up, Mods { alt: true, ..Default::default() }, None);
         run(&mut page, &shared, action);
         assert_eq!(shared.lock().unwrap().rules[1]["id"], "disk");
@@ -1406,5 +1407,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn filters_toolbar_reflow_preserves_toggle_values_and_focus_by_stable_key() {
+        use crate::settings::{self, Settings};
+        use crate::ui::metrics::{Colours, Metrics};
+
+        let shared = demo();
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.filters_loaded = true;
+            cache.rules_compact = false;
+            // Mixed enabled/disabled rules with the first rule disabled.
+            for (i, rule) in cache.rules.iter_mut().enumerate() {
+                rule["enabled"] = json!(i % 2 == 1);
+            }
+        }
+        let expected_rules: Vec<(String, bool)> = shared.lock().unwrap().rules.iter()
+            .map(|r| (r["id"].as_str().unwrap().to_string(), r["enabled"] == true))
+            .collect();
+        assert!(!expected_rules[0].1, "first rule must be disabled for this regression test");
+
+        let pal = Colours::new(false).pal;
+        let mut gfx = Gfx::new();
+        let normal = Metrics::DEFAULT;
+        let mut scaled = Metrics::DEFAULT;
+        scaled.apply_readability(&Settings::with_prefs(json!({"fontSize": "xx-large"}).as_object().unwrap().clone()));
+
+        let assert_values = |page: &Page, stage: &str| {
+            let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details row");
+            assert_eq!(page.form.value(page.control_id(details_i)), Some(FormValue::Bool(true)),
+                "{stage}: details toggle value corrupted across reflow");
+            for (id, enabled) in &expected_rules {
+                let i = page.rows.iter().position(|r| r.key == *id).expect("rule row");
+                assert_eq!(page.form.value(page.control_id(i)), Some(FormValue::Bool(*enabled)),
+                    "{stage}: rule {id:?} toggle value corrupted across reflow");
+            }
+        };
+
+        // 1. Opening directly at 520x480 / 150% triggers toolbar stacking on first draw.
+        let mut narrow_page = Page::new(false, settings::Account::default());
+        narrow_page.srv = Some(shared.clone());
+        narrow_page.server_ready = true;
+        narrow_page.single = true;
+        assert!(narrow_page.open_id(settings::page::FILTERS));
+        let mut bmp_narrow = mdshared_text::Bitmap::new(520, 480);
+        narrow_page.draw(&mut Painter::new(&mut bmp_narrow, &mut gfx, 1.0), &pal,
+            Rect::new(104.0, 40.0, 520.0 - 104.0, 480.0 - 40.0), &scaled, false, &mut Animator::new());
+        assert!(narrow_page.filters.toolbar_extra_rows > 0, "expected stacked toolbar at 520x480 / 150%");
+        assert_values(&narrow_page, "open narrow 150%");
+
+        // 2. Resizing wide -> narrow (150%) -> wide keeps focus on the same rule and preserves all toggle values.
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(shared.clone());
+        page.server_ready = true;
+        assert!(page.open_id(settings::page::FILTERS));
+        let mut bmp_wide = mdshared_text::Bitmap::new(1280, 800);
+        let wide_area = Rect::new(104.0, 40.0, 1280.0 - 104.0, 800.0 - 40.0);
+        let narrow_area = Rect::new(104.0, 40.0, 520.0 - 104.0, 480.0 - 40.0);
+        page.draw(&mut Painter::new(&mut bmp_wide, &mut gfx, 1.0), &pal, wide_area, &normal, false, &mut Animator::new());
+        assert_eq!(page.filters.toolbar_extra_rows, 0);
+        assert_values(&page, "initial wide");
+
+        let focus_target = expected_rules[1].0.clone();
+        let target_row = page.rows.iter().position(|r| r.key == focus_target).unwrap();
+        assert!(page.form.focus_row(page.control_id(target_row)));
+
+        page.single = true;
+        page.draw(&mut Painter::new(&mut bmp_narrow, &mut gfx, 1.0), &pal, narrow_area, &scaled, false, &mut Animator::new());
+        assert!(page.filters.toolbar_extra_rows > 0);
+        assert_values(&page, "after resize to narrow 150%");
+        let focused_narrow = page.form.focus_id().and_then(|id| page.form_row_index(id)).map(|i| page.rows[i].key.as_str());
+        assert_eq!(focused_narrow, Some(focus_target.as_str()), "focus moved to another row when stacking toolbar");
+
+        page.single = false;
+        page.draw(&mut Painter::new(&mut bmp_wide, &mut gfx, 1.0), &pal, wide_area, &normal, false, &mut Animator::new());
+        assert_eq!(page.filters.toolbar_extra_rows, 0);
+        assert_values(&page, "after resize back to wide 100%");
+        let focused_wide = page.form.focus_id().and_then(|id| page.form_row_index(id)).map(|i| page.rows[i].key.as_str());
+        assert_eq!(focused_wide, Some(focus_target.as_str()), "focus moved to another row when unstacking toolbar");
     }
 }
