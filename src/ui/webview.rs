@@ -496,15 +496,33 @@ pub fn rgb_of(hex: &str) -> [u8; 3] {
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn rgba_of(hex: &str) -> (u8, u8, u8, u8) { let [r, g, b] = rgb_of(hex); (r, g, b, 255) }
 
+/// Monotonic generation counter for main reader views (`tag == 0`): carried through async UI
+/// callbacks so events from a retired reader are dropped instead of mutating its replacement
+/// (SL-16).
+static READER_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a fresh nonzero reader generation.
+pub fn next_reader_gen() -> u64 {
+    READER_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
 /// page has its own number (`window/thread_web.rs`).
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
-fn send_from(tag: u32, ev: WebEvent) { send_input(tag, 0, ev); }
+#[allow(dead_code)]
+fn send_from(tag: u32, ev: WebEvent) { send_input_for(tag, 0, 0, ev); }
 
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
-fn send_input(tag: u32, show: u64, ev: WebEvent) {
+fn send_from_for(tag: u32, reader_gen: u64, ev: WebEvent) { send_input_for(tag, reader_gen, 0, ev); }
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
+#[allow(dead_code)]
+fn send_input(tag: u32, show: u64, ev: WebEvent) { send_input_for(tag, 0, show, ev); }
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
+fn send_input_for(tag: u32, reader_gen: u64, show: u64, ev: WebEvent) {
     match tag {
-        0 => crate::ui::post::hop(move |sh, cx| sh.web_event(cx, ev)),
+        0 => crate::ui::post::hop(move |sh, cx| sh.web_event_for(cx, reader_gen, ev)),
         tag if tag & FILES_TAG != 0 => crate::ui::post::hop(move |sh, cx| sh.files_web_event(cx, tag, ev)),
         _ => crate::ui::post::hop(move |sh, cx| sh.card_web_event(cx, tag, show, ev)),
     };
@@ -525,7 +543,13 @@ fn parse_anchor(s: &str) -> Option<WebEvent> {
 }
 
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
+#[allow(dead_code)]
 fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
+    receive_page_for(tag, 0, b, stamped_links, revealed);
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
+fn receive_page_for(tag: u32, reader_gen: u64, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
     let ev = if b == "shell" { Some(WebEvent::Shell) }
         // `ready:n:colour`: the page's own background comes with it (a layer's ground, `win_layer.rs`)
         else if let Some(n) = b.strip_prefix("ready:") { parse_ready(n).map(|(n, _)| WebEvent::Ready(n)) }
@@ -547,13 +571,13 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let Some(ev) = parse_anchor(b) { Some(ev) }
         else if let Some(k) = b.strip_prefix("key:") {
             if let Some((show, key)) = page_input(k) {
-                if let Some(event) = page_key(key) { send_input(tag, show, event); }
+                if let Some(event) = page_key(key) { send_input_for(tag, reader_gen, show, event); }
             }
             None
         }
         else if let (true, Some(u)) = (stamped_links || (tag != 0 && tag & FILES_TAG == 0), b.strip_prefix("link:")) {
             if let Some((show, url)) = page_input(u) {
-                send_input(tag, show, WebEvent::Link(url.into()));
+                send_input_for(tag, reader_gen, show, WebEvent::Link(url.into()));
             }
             None
         }
@@ -561,7 +585,7 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
             if let Some((show, ev)) = page_input(r).and_then(|(show, j)| risky_link(j).map(|ev| (show, ev))) {
                 // a file preview has no question: its link goes the plain way
                 let ev = match ev { WebEvent::RiskyLink(u, _) if tag & FILES_TAG != 0 => WebEvent::Link(u), ev => ev };
-                send_input(tag, show, ev);
+                send_input_for(tag, reader_gen, show, ev);
             }
             None
         }
@@ -569,7 +593,7 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let Some(j) = b.strip_prefix("code:") { page_code(j) }
         else if let Some(d) = b.strip_prefix("wheel:") { parse_wheel(d).map(WebEvent::Wheel) }
         else { None };
-    if let Some(ev) = ev { send_from(tag, ev); }
+    if let Some(ev) = ev { send_from_for(tag, reader_gen, ev); }
 }
 
 #[cfg(target_os = "macos")]
@@ -605,11 +629,30 @@ pub mod win_servo;
 #[cfg(windows)]
 const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
 
-/// Whether the message pages are to be drawn by Servo (feature `servo-reader`: asked for, and
-/// the engine has not failed). They are then made at once, with no WebView2 startup to wait for.
+/// Whether the message pages are requested to use Servo (feature `servo-reader`: asked for,
+/// and the engine has not failed or timed out). Use [`servo_ready`] before skipping async
+/// system-engine startup so Windows does not stall while Servo initializes off-thread (SL-09).
 pub fn servo_pages() -> bool {
     #[cfg(feature = "servo-reader")]
     { servo::wanted() }
+    #[cfg(not(feature = "servo-reader"))]
+    { false }
+}
+
+/// Whether Servo is both requested and finished off-thread initialization (ready to create
+/// views immediately).
+pub fn servo_ready() -> bool {
+    #[cfg(feature = "servo-reader")]
+    { servo::wanted() && servo::is_ready() }
+    #[cfg(not(feature = "servo-reader"))]
+    { false }
+}
+
+/// Whether Servo is requested and currently initializing off the UI thread (transient state,
+/// never stored as a permanent error: SL-10).
+pub fn servo_starting() -> bool {
+    #[cfg(feature = "servo-reader")]
+    { servo::wanted() && servo::is_starting() }
     #[cfg(not(feature = "servo-reader"))]
     { false }
 }
@@ -639,7 +682,7 @@ pub use imp::MailWeb;
 
 #[cfg(windows)]
 mod imp {
-    use super::{send_from, send_input, FileFailure, FILES_TAG, FILE_ORIGIN, WebEvent};
+    use super::{next_reader_gen, send_from, send_from_for, send_input_for, FileFailure, FILES_TAG, FILE_ORIGIN, WebEvent};
     use super::win_layer::{self, LayerWeb};
     use crate::ui::{post, window::file_drop::DropSource, Msg};
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
@@ -1000,6 +1043,8 @@ mod imp {
         card_show: Rc<Cell<(u64, u64)>>,
         /// 0 for the reader's own view, else the conversation card's number.
         tag: u32,
+        /// Monotonic generation of this main reader instance (0 for cards/files; SL-16).
+        reader_gen: u64,
         /// A card page's links are off (its message was reported as phishing).
         links_off: Rc<Cell<bool>>,
         file: Option<Arc<FileView>>,
@@ -1201,6 +1246,7 @@ mod imp {
             // a Servo page's posts are the shell's own (its token checked), links included
             let stamped = Rc::new(Cell::new(false));
             let ipc_stamped = stamped.clone();
+            let reader_gen = if tag == 0 && file.is_none() { next_reader_gen() } else { 0 };
             // What the page says, the same for both kinds of view: `source` is the document that
             // posted (a Files document must be the one asked for).
             let ipc: win_layer::Ipc = Rc::new(move |source: &str, b: &str| {
@@ -1211,7 +1257,7 @@ mod imp {
                 } else { tag };
                 // the shown page's own background, for the layer's ground once it is revealed
                 if let Some((n, Some(rgb))) = b.strip_prefix("ready:").and_then(super::parse_ready) { ready_bg.set((n, rgb)); }
-                super::receive_page(tag, b, ipc_stamped.get(), |n| {
+                super::receive_page_for(tag, reader_gen, b, ipc_stamped.get(), |n| {
                     if ipc_show.get().0 == n { ipc_show.set((n, n)); }
                     let (ready, asked) = (ready_bg.get(), page_asked.get());
                     if ready.0 == n { page_ground.set(ready.1); } else if asked.0 == n { page_ground.set(asked.1); }
@@ -1228,7 +1274,7 @@ mod imp {
                 }
                 let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                 let (allow, link) = super::navigation(&url, lock.get(), off);
-                if let (0, Some(u)) = (tag, link) { send_from(tag, WebEvent::Link(u)); }
+                if let (0, Some(u)) = (tag, link) { send_from_for(tag, reader_gen, WebEvent::Link(u)); }
                 allow
             });
             let new_window: win_layer::NewWindow = Rc::new(move |url: String| {
@@ -1236,21 +1282,25 @@ mod imp {
                 if let Some(file) = &popup_file {
                     let file = content(file);
                     if (file.document() && popup_ready.get()) || file.pdf_link(&url) { send_from(file.tag(), WebEvent::Link(url)); }
-                } else if tag == 0 { send_from(tag, WebEvent::Link(url)); }
+                } else if tag == 0 { send_from_for(tag, reader_gen, WebEvent::Link(url)); }
             });
             static DROP_ID: super::AtomicU64 = super::AtomicU64::new(0);
             let drop_source = DropSource::Web(DROP_ID.fetch_add(1, super::Ordering::Relaxed));
             // a composition layer when the window has layers (drops on it reach the window's own
             // drop target, as `DropSource::Host`); a windowed view else, or when the layer failed
             let mut engine = None;
-            // Servo's page when it is asked for (a message page, never the Files view); the
-            // system's when Servo cannot start
+            // Servo's page only once off-thread engine init is ready (while Starting, callers use
+            // the async WebView2 LayerStartup path: SL-09). Never used for Files previews.
             #[cfg(feature = "servo-reader")]
-            if file.is_none() && win_layer::wanted() && super::servo::wanted() {
-                match super::win_servo::ServoWeb::create(cx, ipc.clone(), navigation.clone()) {
-                    Ok(s) => { stamped.set(true); engine = Some(Engine::Servo(s)); }
-                    Err(super::servo::StartError::Starting) => {}
-                    Err(super::servo::StartError::Failed(e)) => eprintln!("mdmail: the Servo page could not be made ({e}); WebView2 shows it"),
+            if file.is_none() && ready.is_none() && win_layer::wanted() && super::servo::wanted() {
+                if super::servo::is_ready() {
+                    match super::win_servo::ServoWeb::create(cx, ipc.clone(), navigation.clone()) {
+                        Ok(s) => { stamped.set(true); engine = Some(Engine::Servo(s)); }
+                        Err(super::servo::StartError::Starting) => {}
+                        Err(super::servo::StartError::Failed(e)) => eprintln!("mdmail: the Servo page could not be made ({e}); WebView2 shows it"),
+                    }
+                } else {
+                    super::servo::warm_up();
                 }
             }
             if engine.is_none() && win_layer::wanted() {
@@ -1299,14 +1349,14 @@ mod imp {
                     // SAFETY: as above.
                     unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
                     let source = key_file.as_ref().map_or(tag, |file| content(file).tag());
-                    send_input(source, key_show.get().1, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
+                    send_input_for(source, reader_gen, key_show.get().1, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
                 }
                 Ok(())
             }));
             let mut token = 0i64;
             // the view is only used locked down: any step that fails refuses it (the text shows)
             let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
-            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file: file.clone(), file_undo, link_check_monitor: false, conv_on: false, at_y: None, ground, asked_bg };
+            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, reader_gen, links_off, file: file.clone(), file_undo, link_check_monitor: false, conv_on: false, at_y: None, ground, asked_bg };
             let locking = (|| {
                 // a Servo page is locked down by its engine (engines/servo: no navigation, no
                 // new window, no download, its own address only)
@@ -1472,6 +1522,9 @@ mod imp {
             }
         }
 
+        /// Monotonic generation of this main reader instance (0 for cards/files; SL-16).
+        pub fn reader_gen(&self) -> u64 { self.reader_gen }
+
         /// The page is Servo's.
         pub fn is_servo(&self) -> bool {
             #[cfg(feature = "servo-reader")]
@@ -1498,7 +1551,7 @@ mod imp {
                 if !s.has_keyboard() { return false; }
                 match super::servo::classify_key(key) {
                     super::servo::ServoKeyAction::Accelerator { name, mods, repeat } => {
-                        send_input(self.tag, self.card_show.get().1, WebEvent::Key { name, mods, repeat });
+                        send_input_for(self.tag, self.reader_gen, self.card_show.get().1, WebEvent::Key { name, mods, repeat });
                     }
                     super::servo::ServoKeyAction::Copy => s.copy(),
                     super::servo::ServoKeyAction::Page => s.key(key),
@@ -1867,7 +1920,7 @@ mod imp {
         /// Asks WebView2 for its own picture; it comes back as `WebEvent::Preview(n, png)`.
         pub fn preview(&mut self) -> Result<u64, String> {
             self.previews += 1;
-            let (n, tag) = (self.previews, self.file.as_ref().map_or(self.tag, |f| content(f).tag()));
+            let (n, tag, reader_gen) = (self.previews, self.file.as_ref().map_or(self.tag, |f| content(f).tag()), self.reader_gen);
             let wv = self.engine.core().ok_or(NOT_WEBVIEW2)?;
             // SAFETY: COM calls on the thread that made the view; the stream frees its memory
             // when released, and WebView2 keeps the handler and stream until it answers.
@@ -1875,7 +1928,7 @@ mod imp {
             let read = stream.clone();
             let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
                 let out = res.map_err(|e| e.to_string()).and_then(|()| read_stream(&read).map_err(|e| e.to_string()));
-                send_from(tag, WebEvent::Preview(n, out));
+                send_from_for(tag, reader_gen, WebEvent::Preview(n, out));
                 Ok(())
             }));
             unsafe { wv.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler) }.map_err(|e| e.to_string())?;
@@ -1970,6 +2023,7 @@ impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_file(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
+    pub fn reader_gen(&self) -> u64 { 0 }
     pub fn clear_file(&mut self, _deadline: std::time::Instant) -> bool { false }
     pub fn set_file_undo(&self, _enabled: bool) {}
     pub fn file_visible(&self) -> bool { false }

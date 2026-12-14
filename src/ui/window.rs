@@ -2565,7 +2565,11 @@ impl Shell {
         let me = self.me();
         // the message on screen goes at the click, its page too: the reader's own ground shows
         // until the next one is ready (then its skeleton, after `SHOW_AFTER`), never the one before
-        if self.reader.guard.current() != Some(id) { self.page_away(); }
+        if self.reader.guard.current() != Some(id) {
+            #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+            self.upgrade_reader_to_servo_on_open(cx);
+            self.page_away();
+        }
         let seq = self.reader.opening(id, listed.as_ref(), &me);
         // the messages next to it are warmed now, alongside its own load
         self.prefetch_bodies(id, &[]);

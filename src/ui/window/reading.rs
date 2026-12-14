@@ -521,6 +521,38 @@ pub struct Rx {
     /// True while replaying a `WebEvent::Key` into `Shell::event` so `servo_keys` does not
     /// re-intercept a page-originated accelerator or single-key shortcut into an infinite loop.
     pub(super) web_key_replay: bool,
+    /// Generation of the active main reader `MailWeb` instance (SL-16): queued `post::hop`
+    /// events tagged with an older non-zero generation are dropped after a reader is retired.
+    pub(super) web_gen: u64,
+}
+
+/// Whether a reader `WebEvent` tagged with `event_gen` belongs to the active reader
+/// `current_gen` (`0` is reserved for untagged synthetic/automation events).
+pub(super) fn web_event_accepts_gen(current_gen: u64, event_gen: u64) -> bool {
+    event_gen == 0 || event_gen == current_gen
+}
+
+/// Builds the `KeyPress` replayed into `Shell::event` for a page-originated `WebEvent::Key`.
+pub(super) fn replay_web_key_press(name: KeyName, mods: Mods, repeat: bool) -> KeyPress {
+    let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
+    KeyPress { name: Some(name), mods, text, repeat }
+}
+
+/// Whether popup overlay cover must be computed for the backends actually visible in the
+/// active view (SL-11): even when composition layers are active globally, any visible
+/// non-layered reader, card, or Files child still requires overlay parking.
+pub(super) fn overlays_needed_for_visible_backends(
+    layers_active: bool,
+    in_files: bool,
+    files_non_layered: bool,
+    in_mail: bool,
+    reader_non_layered: bool,
+    any_card_non_layered: bool,
+) -> bool {
+    if !layers_active { return true; }
+    if in_files { return files_non_layered; }
+    if in_mail { return reader_non_layered || any_card_non_layered; }
+    false
 }
 
 /// The longest a page laying out another message is kept out of view (`Shell::page_held`): one
@@ -604,9 +636,25 @@ impl Shell {
         if self.web.is_none() && self.rx.web_error.is_none() {
             #[cfg(windows)]
             if self.start_reader_layer(cx, 0) { return false; }
+            // On Linux without an available system child webview (Servo-only builds or Wayland),
+            // Servo's off-thread startup is transient: show plain text while it initializes and
+            // never record "initializing" as a permanent `web_error` (SL-10).
+            #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+            if webview::servo_pages() && !webview::servo_ready() {
+                webview::servo::warm_up();
+                let has_system_web = cfg!(feature = "linux-web") && cx.child_window_capabilities().embedding;
+                if !has_system_web && webview::servo_starting() {
+                    return false;
+                }
+            }
             match MailWeb::create(cx) {
                 // a new page knows nothing of the conversation or its scroll: told again (M3)
-                Ok(w) => { self.web = Some(w); self.rx.shell_ready = false; self.rx.cards.main_page_replaced(); }
+                Ok(w) => {
+                    self.rx.web_gen = w.reader_gen();
+                    self.web = Some(w);
+                    self.rx.shell_ready = false;
+                    self.rx.cards.main_page_replaced();
+                }
                 Err(e) => {
                     // the reader says "no HTML view on this system"; the line says what went wrong,
                     // so the failure is not taken for a mail without formatting
@@ -625,8 +673,13 @@ impl Shell {
     pub(super) fn start_reader_layer(&mut self, cx: &mut Cx<'_, Msg>, tag: u32) -> bool {
         use webview::win_layer;
         if !win_layer::wanted() { return false; }
-        // a Servo page is made at once (`MailWeb::create`), with no startup to wait for
-        if webview::servo_pages() { return false; }
+        // Only skip async WebView2 startup once Servo is actually ready; while Servo is still
+        // initializing off-thread, warm it up and let WebView2 start asynchronously (SL-09).
+        #[cfg(feature = "servo-reader")]
+        if webview::servo_pages() {
+            if webview::servo_ready() { return false; }
+            webview::servo::warm_up();
+        }
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system { return false; }
         if self.rx.web_start.is_some() { return true; }
@@ -655,6 +708,7 @@ impl Shell {
         self.timers.cancel(Timer::WebStart);
         match result {
             Ok(web) if tag == 0 => {
+                self.rx.web_gen = web.reader_gen();
                 self.web = Some(web);
                 self.rx.shell_ready = false;
                 self.rx.cards.main_page_replaced();
@@ -703,6 +757,14 @@ impl Shell {
             SwitchGate::Drop => true,
             SwitchGate::Cancel => { self.cancel_account_transition(cx); true }
         }
+    }
+
+    /// What the view said, filtered by the emitting reader's generation (SL-16): queued
+    /// callbacks from a retired reader are dropped instead of mutating the active reader.
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
+    pub(crate) fn web_event_for(&mut self, cx: &mut Cx<'_, Msg>, reader_gen: u64, ev: WebEvent) {
+        if !web_event_accepts_gen(self.rx.web_gen, reader_gen) { return; }
+        self.web_event(cx, ev);
     }
 
     /// What the view said.
@@ -770,12 +832,12 @@ impl Shell {
                 self.focus_next_pane(cx, mods.shift);
             }
             WebEvent::Key { name, mods, repeat } => {
-                let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
+                let press = replay_web_key_press(name, mods, repeat);
                 self.focus.focus(Fid::Reader);
                 self.run_with_web_key_replay(|sh| {
-                    sh.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
+                    sh.event(cx, Event::Key(press));
                 });
-                #[cfg(feature = "servo-reader")]
+                #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
                 if self.focus.focused() != Some(Fid::Reader) || !self.reader_shown() || self.composer.is_some() {
                     self.blur_servo_pages();
                 }
@@ -966,13 +1028,20 @@ impl Shell {
     }
 
     /// Native children need only yield the slots an in-window popup actually paints over. Pages
-    /// shown as layers (Windows) yield nothing: what is drawn over them shows over them.
+    /// shown as layers yield nothing, but overlay parking is computed from the backends actually
+    /// visible so a non-layered reader, card, or Files preview still parks under popups (SL-11).
     fn web_overlays(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
-        // When every active view in the current pane is a composition layer, nothing needs
-        // parking under popups. Keep overlays computed for a non-layered Files preview child.
-        if webview::layers_active()
-            && (self.view != RailItem::Files || self.files_web().is_none_or(MailWeb::layered))
-        {
+        let files_non_layered = self.files_web().is_some_and(|w| !w.layered());
+        let reader_non_layered = self.web.as_ref().is_some_and(|w| !w.layered());
+        let any_card_non_layered = self.has_non_layered_visible_card();
+        if !overlays_needed_for_visible_backends(
+            webview::layers_active(),
+            self.view == RailItem::Files,
+            files_non_layered,
+            self.view == RailItem::Mail,
+            reader_non_layered,
+            any_card_non_layered,
+        ) {
             return WebCover::default();
         }
         self.overlay_cover(p, w, h)
@@ -1056,7 +1125,8 @@ impl Shell {
 
     #[cfg(target_os = "macos")]
     fn mac_reader_covered(&self) -> bool {
-        self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot))
+        self.web.as_ref().is_some_and(|w| !w.layered())
+            && self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot))
     }
 
     /// A press in a live page while a light popup (a menu, the Filters panel, the centre) is open
@@ -1082,7 +1152,8 @@ impl Shell {
         self.rx.open_last = true;
         self.rx.linger_cut = false;
         self.rx.web_cover = cover;
-        let covered = self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot));
+        let covered = self.web.as_ref().is_some_and(|w| !w.layered())
+            && self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot));
         let cards = self.reader.covered_cards.clone();
         let was = self.rx.covered;
         self.update_web_cover(cx, covered);
@@ -1095,6 +1166,7 @@ impl Shell {
         #[cfg(any(target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
         if self.web.as_ref().is_some_and(MailWeb::process_failed) {
             if let Some(web) = self.web.take() { web.forget(cx); }
+            self.rx.web_gen = webview::next_reader_gen();
             self.rx.shell_ready = false;
             self.reader.html = false;
             self.reader.web_waiting = false;
@@ -1119,7 +1191,8 @@ impl Shell {
             self.rx.open_last = open;
             if open || !lingering { self.rx.linger_cut = false; }
             if open { self.rx.web_cover = cover; } else if !lingering { self.rx.web_cover = WebCover::default(); }
-            self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot))
+            self.web.as_ref().is_some_and(|w| !w.layered())
+                && self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot))
         };
         #[cfg(target_os = "macos")]
         let covered = self.mac_reader_covered();
@@ -1204,7 +1277,11 @@ impl Shell {
             self.rx.covered || slot.is_some_and(|slot| self.rx.web_cover.covers(slot))
         };
         #[cfg(target_os = "macos")]
-        let covered = slot.is_some_and(|slot| self.rx.web_cover.covers(slot));
+        let covered = if w.layered() {
+            self.reader.show_still
+        } else {
+            slot.is_some_and(|slot| self.rx.web_cover.covers(slot))
+        };
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), covered);
         // During an Assistant resize, keep the reader's existing order while it moves.
         // Reveal remains in effect when the drag ends and for other native children.

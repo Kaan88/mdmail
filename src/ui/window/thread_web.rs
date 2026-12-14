@@ -1232,6 +1232,16 @@ impl Shell {
         let tag = self.rx.cards.next_tag;
         #[cfg(windows)]
         if self.start_reader_layer(cx, tag) { return None; }
+        // On Linux without an available system child webview (Servo-only builds or Wayland),
+        // Servo's off-thread startup is transient: never record "initializing" in `cards.error` (SL-10).
+        #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+        if webview::servo_pages() && !webview::servo_ready() {
+            webview::servo::warm_up();
+            let has_system_web = cfg!(feature = "linux-web") && cx.child_window_capabilities().embedding;
+            if !has_system_web && webview::servo_starting() {
+                return None;
+            }
+        }
         match MailWeb::create_card(cx, tag) {
             Ok(web) => Some(self.install_card_web(tag, web)),
             Err(e) => { self.rx.cards.error = Some(e); None }
@@ -1308,7 +1318,11 @@ impl Shell {
                         self.reader.covered_cards.contains(&s.id) || self.rx.web_cover.covers(s.slot)
                     };
                     #[cfg(target_os = "macos")]
-                    let covered = self.rx.web_cover.covers(s.slot);
+                    let covered = if w.web.layered() {
+                        self.reader.card_stills
+                    } else {
+                        self.rx.web_cover.covers(s.slot)
+                    };
                     // not on screen before its shell page loaded: nothing of it has drawn (R4)
                     let p = webview::placement(s.slot, w.shell, covered);
                     w.web.place(cx, s.slot, p);
@@ -1348,6 +1362,10 @@ impl Shell {
         self.rx.cards.webs.iter().filter_map(|w| Some((w.tag, w.web.page_slot()?))).collect()
     }
 
+    pub(super) fn has_non_layered_visible_card(&self) -> bool {
+        self.rx.cards.webs.iter().any(|c| c.owner.is_some() && !c.web.layered())
+    }
+
     pub(super) fn card_web_of(&self, tag: u32) -> Option<&MailWeb> {
         self.rx.cards.webs.iter().find(|w| w.tag == tag).map(|w| &w.web)
     }
@@ -1370,6 +1388,19 @@ impl Shell {
         true
     }
 
+    /// Retires system-engine card pages when opening a new message/conversation after Servo
+    /// has finished initializing (never called on a currently showing conversation).
+    #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+    pub(super) fn release_non_servo_cards(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if !self.rx.cards.webs.iter().any(|w| !w.web.is_servo()) { return false; }
+        self.release_card_pages();
+        let (keep, gone): (Vec<CardWeb>, Vec<CardWeb>) = std::mem::take(&mut self.rx.cards.webs).into_iter().partition(|w| w.web.is_servo());
+        self.rx.cards.webs = keep;
+        for w in gone { w.web.forget(cx); }
+        self.rx.cards.shots.clear();
+        true
+    }
+
     /// Every card page blanked and freed.
     pub(super) fn release_card_pages(&mut self) {
         let bg = crate::mailview::reader_bg();
@@ -1386,7 +1417,13 @@ impl Shell {
     /// synchronous capture (WebKitGTK) the page is asked for its own picture.
     #[cfg(not(target_os = "macos"))]
     pub(super) fn card_stills(&mut self, cx: &mut Cx<'_, Msg>) {
-        let now: Vec<String> = self.reader.card_slots.iter().filter(|c| self.rx.web_cover.covers(c.slot)).map(|c| c.id.clone()).collect();
+        let now: Vec<String> = self.reader.card_slots.iter()
+            .filter(|c| {
+                self.rx.cards.webs.iter().any(|w| w.owner.as_deref() == Some(c.id.as_str()) && !w.web.layered())
+                    && self.rx.web_cover.covers(c.slot)
+            })
+            .map(|c| c.id.clone())
+            .collect();
         self.card_cover_pictures(Some(cx), &now);
         self.reader.covered_cards = now;
     }
