@@ -128,6 +128,10 @@ linux-appimage-loader = ["dep:libloading"]
 linux-appimage-engine = ["linux-web"]
 # the automation channel's writing test commands (rx-import / rx-find / rx-destroy); test builds only
 automation-writes = []
+# Servo as an opt-in engine for the message pages (Settings, Reader; docs/SERVO-READER-PLAN.md).
+# Servo itself is the engine library in `engines/servo` (its own workspace and lockfile), loaded
+# at run time when the setting is on. Not in the default build.
+servo-reader = []
 
 # The optional AppImage engine runs inside the normal mdmail executable.
 [[example]]
