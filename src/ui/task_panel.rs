@@ -178,39 +178,49 @@ impl TaskPanel {
     pub fn notes_edited(&self) -> bool { self.notes.text() != self.opened_notes }
     pub fn priority_edited(&self) -> bool { self.priority != self.opened_priority }
 
-    /// Apply still-in-flight writes when reopening a panel before server acknowledgement,
-    /// advancing its comparison baseline so further edits do not lose the pending change.
-    pub(super) fn apply_pending(&mut self, title: Option<&str>, notes: Option<&str>, priority: Option<i32>) {
+    /// Advance the panel's baseline and opened_* reference for fields that have been dispatched
+    /// or acknowledged, leaving any newer unsaved edits in the fields untouched.
+    pub(super) fn advance_baseline(&mut self, title: Option<&str>, notes: Option<&str>, priority: Option<i32>) {
         if let Some(t) = title {
-            self.title.field_mut().set_text(t);
             self.base.title = t.to_string();
             self.opened_title = t.to_string();
         }
         if let Some(n) = notes {
-            self.notes.set_text(n);
             self.base.notes = n.to_string();
             self.opened_notes = n.to_string();
         }
         if let Some(p) = priority {
-            self.priority = p.clamp(0, 3);
-            self.base.priority = self.priority;
-            self.opened_priority = self.priority;
+            let p = p.clamp(0, 3);
+            self.base.priority = p;
+            self.opened_priority = p;
         }
     }
 
-    /// Revert unacknowledged non-note fields after a failed server write so the panel matches
-    /// the acknowledged `item` (leaving any currently focused field untouched).
-    pub(super) fn revert_failed(&mut self, item: &TaskItem) {
-        if self.focus != PFoc::Title {
-            self.title.field_mut().set_text(&item.form.title);
-            self.base.title = item.form.title.clone();
-            self.opened_title = item.form.title.clone();
-        } else {
-            self.base.title = item.form.title.clone();
+    /// Revert a single field after its write failed, touching the visible control ONLY if it
+    /// still holds `sent` (the user has not changed it since that write was sent).
+    pub(super) fn revert_field_title(&mut self, sent: &str, previous: &str) {
+        if self.title.text() == sent {
+            self.title.field_mut().set_text(previous);
         }
-        self.priority = item.form.priority;
-        self.base.priority = item.form.priority;
-        self.opened_priority = item.form.priority;
+        self.base.title = previous.to_string();
+        self.opened_title = previous.to_string();
+    }
+
+    pub(super) fn revert_field_notes(&mut self, sent: &str, previous: &str) {
+        if !self.notes_failed && self.notes.text() == sent {
+            self.notes.set_text(previous);
+        }
+        self.base.notes = previous.to_string();
+        self.opened_notes = previous.to_string();
+    }
+
+    pub(super) fn revert_field_priority(&mut self, sent: i32, previous: i32) {
+        let prev = previous.clamp(0, 3);
+        if self.priority == sent.clamp(0, 3) {
+            self.priority = prev;
+        }
+        self.base.priority = prev;
+        self.opened_priority = prev;
     }
 
     /// Nothing typed or chosen is waiting to be written.

@@ -34,6 +34,7 @@ pub(super) struct CalUi {
     #[cfg(test)]
     task_results: Option<std::sync::mpsc::Sender<TaskBatchCompletion>>,
     task_batch_events: Option<Arc<Vec<Value>>>,
+    task_batch_tokens: HashMap<u64, Vec<(String, cp::TaskWriteToken)>>,
     task_write_revision: u64,
     /// The subscription calendars' ids.
     subs: Vec<String>,
@@ -637,6 +638,9 @@ impl Shell {
                                         jmap::account_supports(&session, calendar::CAL, account)));
                                     sh.cal.cals = l.cals;
                                     sh.cal.events = Arc::new(l.events);
+                                    if let Some(page) = sh.cal.page.as_mut() {
+                                        page.reconcile_cached_events(Arc::make_mut(&mut sh.cal.events));
+                                    }
                                     sh.cal.subs = subs;
                                     sh.cal.sub_recs = recs;
                                     sh.cal.loaded = true;
@@ -669,6 +673,9 @@ impl Shell {
         let colors = settings::snapshot().get(calendar::SHARED_COLORS).cloned().unwrap_or(Value::Null);
         calendar::apply_deltas(&mut self.cal.cals, Arc::make_mut(&mut self.cal.events), &calendar::calendar_accounts(c),
             &c.account_for(calendar::CAL), c.login_key(), &colors, ds);
+        if let Some(page) = self.cal.page.as_mut() {
+            page.reconcile_cached_events(Arc::make_mut(&mut self.cal.events));
+        }
         self.cal_sync();
         if ds.iter().any(|(_, _, _, delta)| !delta.fetched.is_empty() || !delta.destroyed.is_empty()) { self.fetch_reminders(cx, true); }
     }
@@ -833,6 +840,7 @@ impl Shell {
             if page.task_list.as_ref().is_some_and(|l| page.task_lists.iter().all(|x| &x.0 != l)) { page.task_list = None; }
             // nested again: a parent in another list is not shown with one list picked
             page.tasks = match page.task_list.as_ref() { Some(l) => cal_extra::nest_tasks(tasks.into_iter().filter(|t| &t.form.list == l).collect()), None => tasks };
+            page.reconcile_in_flight_tasks();
             page.task_counts = counts;
             page.task_links = links;
             page.refresh_task_parents();
@@ -1395,6 +1403,19 @@ impl Shell {
                 self.status = Status::info("Saving task completion…").with_action(self.undo_action(UndoOp::TaskSaving(batch)));
             }
         }
+        let mut batch_tokens = Vec::new();
+        for change in &changes {
+            if let TaskChange::Complete { id, edits, .. } = change {
+                if !edits.is_empty() {
+                    if let Some(token) = self.cal_begin_task_write(id, edits) {
+                        batch_tokens.push((change.occurrence_id(), token));
+                    }
+                }
+            }
+        }
+        if !batch_tokens.is_empty() {
+            self.cal.task_batch_tokens.insert(batch, batch_tokens);
+        }
         let events = self.cal.events.clone();
         self.cal.task_batch_events.get_or_insert_with(|| events.clone());
         let (cals, subs) = (self.cal.cals.clone(), self.cal.subs.clone());
@@ -1446,6 +1467,7 @@ impl Shell {
         let tracked = self.cal_task_receipts.get_mut(login).is_some_and(|batches| batches.remove(&batch).is_some());
         if self.cal_task_receipts.get(login).is_some_and(HashMap::is_empty) { self.cal_task_receipts.remove(login); }
         if !self.is_live(&client) || !tracked {
+            self.cal.task_batch_tokens.remove(&batch);
             if let Some(error) = result.error {
                 self.status = format!("Could not save task changes for {}: {error}", client.username).as_warning();
             }
@@ -1537,6 +1559,12 @@ impl Shell {
                 if let Some(task) = events.iter_mut().find(|task| task["id"] == id && **task == previous) {
                     *task = current;
                 } else { reload = true; }
+            }
+        }
+        if let Some(tokens) = self.cal.task_batch_tokens.remove(&batch) {
+            for (occurrence, token) in tokens {
+                let ok = result.written.contains(&occurrence);
+                self.cal_finish_task_write(token, ok);
             }
         }
         if undo_requested && !result.restore.is_empty() {
@@ -1637,10 +1665,13 @@ impl Shell {
             }),
             _ => None,
         };
-        let pending_patch = match (&op, self.cal.page.as_mut()) {
-            (Op::TaskPatch(id, patch), Some(page)) => Some((id.clone(), patch.clone(), page.task_patch_submitted(id, patch))),
+        let pending_patch = match &op {
+            Op::TaskPatch(id, patch) => self.cal_begin_task_write(id, patch),
             _ => None,
         };
+        if pending_patch.is_some() && self.cal.expansion.is_some() {
+            self.cal_expand();
+        }
         // Only a save or a matching editor deletion can close the editor after its write.
         let save = matches!(op, Op::Save(..));
         let delete_id = match &op { Op::Delete { id, .. } => Some(id.clone()), _ => None };
@@ -1664,7 +1695,7 @@ impl Shell {
                     post::hop(move |sh, cx| {
                         if let Some(note) = note { sh.cal_note_finished(&c.state_key(), note, &res); }
                         if sh.is_live(&c) {
-                            if let Some(pp) = pending_patch { sh.cal_task_patch_finished(pp, &res); }
+                            if let Some(token) = pending_patch { sh.cal_finish_task_write(token, res.is_ok()); }
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                             let saved = res.is_ok();
                             sh.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
@@ -1680,7 +1711,7 @@ impl Shell {
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
                 let res = res.map(|_| ());
                 if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
-                if let Some(pp) = pending_patch { self.cal_task_patch_finished(pp, &res); }
+                if let Some(token) = pending_patch { self.cal_finish_task_write(token, res.is_ok()); }
                 self.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
             }
         }
@@ -1704,21 +1735,66 @@ impl Shell {
                 }
             }
         } else if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
-            event["description"] = json!(text);
+            let superseded = self.cal.page.as_ref().is_some_and(|p| p.notes_superseded_by_push(&id, event["description"].as_str().unwrap_or("")));
+            if !superseded { event["description"] = json!(text); }
         }
     }
 
-    fn cal_task_patch_finished(&mut self, (id, patch, ticket): (String, TaskPatch, u64), res: &Result<(), String>) {
-        if res.is_ok() {
-            if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
+    fn cal_apply_optimistic_patch(&mut self, id: &str, patch: &TaskPatch) {
+        let apply = |events: &mut Vec<Value>| {
+            if let Some(ev) = events.iter_mut().find(|e| e["id"] == id) {
                 for key in ["title", "description", "priority"] {
-                    if let Some(val) = patch.get(key) { event[key] = val.clone(); }
+                    if let Some(val) = patch.get(key) { ev[key] = val.clone(); }
                 }
             }
-            self.cal_sync();
+        };
+        apply(Arc::make_mut(&mut self.cal.events));
+        if let Some(batch_events) = self.cal.task_batch_events.as_mut() {
+            apply(Arc::make_mut(batch_events));
         }
-        if let Some(page) = self.cal.page.as_mut() {
-            page.task_patch_finished(&id, ticket, res.is_ok());
+    }
+
+    fn cal_revert_cached_task(&mut self, revert: &cp::TaskWriteRevert) {
+        if revert.is_empty() { return; }
+        let apply = |events: &mut Vec<Value>| {
+            let Some(ev) = events.iter_mut().find(|e| e["id"] == revert.id) else { return };
+            if let Some((ref sent, ref prev)) = revert.title {
+                if ev["title"].as_str().unwrap_or("") == sent {
+                    ev["title"] = json!(prev);
+                }
+            }
+            if let Some((ref sent, ref prev)) = revert.notes {
+                if ev["description"].as_str().unwrap_or("") == sent {
+                    ev["description"] = json!(prev);
+                }
+            }
+            if let Some((sent, prev)) = revert.priority {
+                if cal_extra::priority_level(ev["priority"].as_i64().unwrap_or(0)) == sent {
+                    ev["priority"] = json!([0, 1, 5, 9][prev.clamp(0, 3) as usize]);
+                }
+            }
+        };
+        apply(Arc::make_mut(&mut self.cal.events));
+        if let Some(batch_events) = self.cal.task_batch_events.as_mut() {
+            apply(Arc::make_mut(batch_events));
+        }
+    }
+
+    fn cal_begin_task_write(&mut self, id: &str, patch: &TaskPatch) -> Option<cp::TaskWriteToken> {
+        let token = self.cal.page.as_mut().and_then(|page| page.begin_task_write(id, patch));
+        if token.is_some() {
+            self.cal_apply_optimistic_patch(id, patch);
+        }
+        token
+    }
+
+    fn cal_finish_task_write(&mut self, token: cp::TaskWriteToken, ok: bool) {
+        let revert = self.cal.page.as_mut().map(|page| page.finish_task_write(&token, ok));
+        if !ok {
+            if let Some(revert) = revert.filter(|r| !r.is_empty()) {
+                self.cal_revert_cached_task(&revert);
+                self.cal_sync();
+            }
         }
     }
 
@@ -4007,6 +4083,168 @@ mod tests {
         // a series' first occurrence: "this and following" is all of it
         let first = plan_save(&master, "2026-11-02T09:00:00", &data, 1, None, &[]);
         assert!(matches!(&first.0[..], [Step::Update(..)]));
+    }
+
+    #[test]
+    fn fx_tasks_r2_async_expansion_after_ack_does_not_flicker_back() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Dispatch optimistic edit -> both page.tasks and cached events immediately hold "Renamed".
+        let patch = TaskPatch::from_iter([("title".into(), json!("Renamed"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("Renamed");
+        let token = shell.cal_begin_task_write("a", &patch).expect("title token");
+
+        // Snapshot an async expansion job from the updated cache BEFORE ack, as live mode does.
+        let (from, to) = shell.cal.page.as_ref().unwrap().range();
+        let job = Arc::new(CalExpansion {
+            events: shell.cal.events.clone(),
+            prefs: calendar::cal_prefs(),
+            from, to,
+            people: Default::default(),
+            hidden: Default::default(),
+            query: String::new(),
+            view: View::Tasks,
+            fmt: shell.cal.page.as_ref().unwrap().fmt,
+            today: shell.cal.page.as_ref().unwrap().today,
+            cals: shell.cal.cals.clone(),
+            subs: shell.cal.subs.clone(),
+            tasks_enabled: true,
+            task_list: None,
+        });
+
+        // Ack arrives BEFORE async CalExpansion delivers new TaskRows.
+        shell.cal_finish_task_write(token, true);
+        let task_a = |sh: &Shell| sh.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().clone();
+        assert_eq!(task_a(&shell).title, "Renamed", "optimistic page.tasks already holds Renamed");
+        assert_eq!(task_a(&shell).form.title, "Renamed");
+        assert_eq!(shell.cal.events[0]["title"], "Renamed");
+
+        // Redrawing between ack and async expansion must NOT rebuild the panel back to Original.
+        let mut bmp = mdshared_text::Bitmap::new(800, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+        shell.cal.page.as_mut().unwrap().draw(&mut painter, &crate::ui::metrics::Colours::new(false),
+            Rect::new(0.0, 40.0, 52.0, 560.0), Rect::new(52.0, 40.0, 748.0, 560.0),
+            Rect::new(0.0, 0.0, 800.0, 600.0), &crate::ui::metrics::Metrics::DEFAULT, false);
+        assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_title(), "Renamed");
+
+        // Async expansion finally lands after ack: both list and panel stay Renamed with zero flicker.
+        let rows = job.build();
+        shell.cal_expanded(job, rows);
+        assert_eq!(task_a(&shell).title, "Renamed");
+        assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_title(), "Renamed");
+    }
+
+    #[test]
+    fn fx_tasks_r2_two_field_partial_failure_reverts_only_failed_field() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        Arc::make_mut(&mut shell.cal.events)[0]["priority"] = json!(5);
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Independent field writes: priority -> High (1), title -> "Changed".
+        let prio_patch = TaskPatch::from_iter([("priority".into(), json!(1))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_priority(1);
+        let tok_prio = shell.cal_begin_task_write("a", &prio_patch).expect("prio token");
+
+        let title_patch = TaskPatch::from_iter([("title".into(), json!("Changed"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("Changed");
+        let tok_title = shell.cal_begin_task_write("a", &title_patch).expect("title token");
+
+        // Priority succeeds, title fails.
+        shell.cal_finish_task_write(tok_prio, true);
+        shell.cal_finish_task_write(tok_title, false);
+
+        assert_eq!(shell.cal.events[0]["priority"], 1, "acknowledged priority stays in cache");
+        assert_eq!(shell.cal.events[0]["title"], "Original", "failed title reverts in cache");
+        let page = shell.cal.page.as_ref().unwrap();
+        let ta = page.tasks.iter().find(|t| t.id == "a").unwrap();
+        assert_eq!(ta.priority, 1);
+        assert_eq!(ta.title, "Original");
+        let panel = page.task_panel.as_ref().unwrap();
+        assert_eq!(panel.live_priority(), 1);
+        assert_eq!(panel.live_title(), "Original");
+    }
+
+    #[test]
+    fn fx_tasks_r2_completion_with_pending_title_resolves_on_success_and_failure() {
+        // Case 1: completion with title edit succeeds -> resolves cleanly, zero stuck in-flight entries.
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        let target = shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().tick_target.clone();
+        let patch = TaskPatch::from_iter([("title".into(), json!("Done title")), ("progress".into(), json!("completed"))]);
+        shell.cal_task_act(Act::CompleteTask { id: "a".into(), target, patch, tab: false }, Instant::now());
+        assert!(shell.cal.task_batch_tokens.is_empty(), "batch tokens drained on success");
+        assert!(!shell.cal.page.as_ref().unwrap().has_in_flight_task("a"), "no stuck in-flight entry after completion");
+        assert_eq!(shell.cal.events[0]["title"], "Done title");
+
+        // Case 2: completion batch fails/rejects -> resolves cleanly and reverts the title edit.
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        let edits = TaskPatch::from_iter([("title".into(), json!("Rejected title"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("Rejected title");
+        let token = shell.cal_begin_task_write("a", &edits).expect("batch edit token");
+        shell.cal.task_batch_writes = 1;
+        shell.cal.task_batch_tokens.insert(99, vec![("a".into(), token)]);
+        assert!(shell.cal.page.as_ref().unwrap().has_in_flight_task("a"));
+
+        let failed = TaskBatchResult { error: Some("That task changed before the update could be saved.".into()), ..Default::default() };
+        shell.cal_finish_task_batch(99, failed, &["a".into()]);
+        assert!(shell.cal.task_batch_tokens.is_empty());
+        assert!(!shell.cal.page.as_ref().unwrap().has_in_flight_task("a"), "failed batch clears in-flight state");
+        assert_eq!(shell.cal.events[0]["title"], "Original", "failed completion batch reverts title in cache");
+        assert_eq!(shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().title, "Original");
+        assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_title(), "Original");
+    }
+
+    #[test]
+    fn fx_tasks_r2_server_push_during_flight_ignores_stale_and_preserves_newer() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("A");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Dispatch local write A -> B.
+        let patch = TaskPatch::from_iter([("title".into(), json!("B"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("B");
+        let token = shell.cal_begin_task_write("a", &patch).expect("write token");
+
+        // Stale server push carrying old value "A" arrives during flight: must be ignored.
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("A");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events));
+        shell.cal_sync();
+        assert_eq!(shell.cal.events[0]["title"], "B", "stale server push does not revert cache");
+        assert_eq!(shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().title, "B", "stale server push does not revert list");
+
+        // Newer server push carrying remote edit "C" arrives during flight: preserved in cache.
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("C");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events));
+        shell.cal_sync();
+        assert_eq!(shell.cal.events[0]["title"], "C", "newer server push is preserved in cache");
+
+        // Our ack arrives: must NOT overwrite newer server-pushed "C" back to "B".
+        shell.cal_finish_task_write(token, true);
+        assert_eq!(shell.cal.events[0]["title"], "C", "ack does not overwrite newer server push");
+
+        // Also verify: if our write fails after newer push "C", cache keeps "C" (not stale "A").
+        let patch2 = TaskPatch::from_iter([("title".into(), json!("D"))]);
+        let tok2 = shell.cal_begin_task_write("a", &patch2).expect("write 2 token");
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("E");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events));
+        shell.cal_finish_task_write(tok2, false);
+        assert_eq!(shell.cal.events[0]["title"], "E", "failure after newer push preserves newer server value");
     }
 }
 

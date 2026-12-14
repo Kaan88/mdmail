@@ -432,13 +432,78 @@ impl Drop for EventMotion {
     }
 }
 
-/// In-flight task edits submitted by the detail panel and waiting for server acknowledgement.
-#[derive(Clone, Debug, Default)]
-struct PendingTaskEdit {
+/// One field of a task that has a write in flight.
+#[derive(Clone, Debug)]
+struct InFlightField<T> {
     ticket: u64,
-    title: Option<String>,
-    notes: Option<String>,
-    priority: Option<i32>,
+    sent: T,
+    /// Last server-acknowledged value to restore if this write fails.
+    revert_to: T,
+}
+
+/// Per-field in-flight edits for a single task (independent fields reconcile independently).
+#[derive(Clone, Debug, Default)]
+struct InFlightTaskFields {
+    title: Option<InFlightField<String>>,
+    notes: Option<InFlightField<String>>,
+    priority: Option<InFlightField<i32>>,
+}
+
+impl InFlightTaskFields {
+    fn is_empty(&self) -> bool {
+        self.title.is_none() && self.notes.is_none() && self.priority.is_none()
+    }
+}
+
+/// Handle returned when a task write is dispatched; resolved on success, failure, or rejection.
+#[derive(Clone, Debug)]
+pub(super) struct TaskWriteToken {
+    pub id: String,
+    pub ticket: u64,
+    pub title: Option<String>,
+    pub notes: Option<String>,
+    pub priority: Option<i32>,
+}
+
+/// Fields reverted after a failed write (each `(sent, revert_to)` pair) so the caller can
+/// conditionally restore the cached event only if it still holds `sent`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TaskWriteRevert {
+    pub id: String,
+    pub title: Option<(String, String)>,
+    pub notes: Option<(String, String)>,
+    pub priority: Option<(i32, i32)>,
+}
+
+impl TaskWriteRevert {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.notes.is_none() && self.priority.is_none()
+    }
+}
+
+fn apply_item_title(t: &mut TaskItem, new_title: &str) {
+    let matched_master = t.title == t.form.title
+        || (t.form.title.is_empty() && t.title == "(untitled task)");
+    t.form.title = new_title.to_string();
+    if matched_master {
+        t.title = if new_title.is_empty() { "(untitled task)".into() } else { new_title.to_string() };
+    }
+}
+
+fn apply_item_notes(t: &mut TaskItem, new_notes: &str) {
+    let matched_master = t.notes == t.form.notes.lines().next().unwrap_or("");
+    t.form.notes = new_notes.to_string();
+    if matched_master {
+        t.notes = new_notes.lines().next().unwrap_or("").to_string();
+    }
+}
+
+fn apply_item_priority(t: &mut TaskItem, new_priority: i32) {
+    let matched_master = t.priority == t.form.priority;
+    t.form.priority = new_priority;
+    if matched_master {
+        t.priority = new_priority;
+    }
 }
 
 pub struct Page {
@@ -526,9 +591,9 @@ pub struct Page {
     task_compact_list: bool,
     /// One-shot accent flash on the row we returned to via Back in compact mode.
     task_flash: Option<(String, std::time::Instant)>,
-    /// In-flight task patches (by task id) kept until the server acknowledges or rejects them.
-    pending_task_edits: HashMap<String, PendingTaskEdit>,
-    pending_task_seq: u64,
+    /// Per-field in-flight writes (by task id) to ignore stale pushes and revert only failed fields.
+    in_flight_tasks: HashMap<String, InFlightTaskFields>,
+    in_flight_seq: u64,
     /// The panel of that task (its fields).
     pub task_panel: Option<TaskPanel>,
     pub(super) task_notes: std::rc::Rc<std::cell::RefCell<TaskNotes>>,
@@ -734,7 +799,7 @@ impl Page {
             scope_calendars: vec![], scope_me: vec![], pending_editor_delete: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_compact_list: false, task_flash: None, pending_task_edits: HashMap::new(), pending_task_seq: 0, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_compact_list: false, task_flash: None, in_flight_tasks: HashMap::new(), in_flight_seq: 0, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
@@ -775,7 +840,7 @@ impl Page {
             self.task_sel = None;
             self.task_compact_list = false;
             self.task_flash = None;
-            self.pending_task_edits.clear();
+            self.in_flight_tasks.clear();
             self.task_panel = None;
             self.task_list = None;
             self.task_in = textin::input("mdmail.field.cal-task");
@@ -1094,17 +1159,14 @@ impl Page {
         let lists: Vec<(String, String, Rgb)> = self.cals.iter().filter(|c| c.id == item.form.list || (c.writable && c.id != crate::calendar::BIRTHDAY_CAL && (!flagged || c.tasks) && crate::calendar::split_ns(&c.id).0 == acc))
             .map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
         let locked = !self.cals.iter().find(|c| c.id == item.form.list).is_none_or(|c| c.writable);
-        let has_pending = self.pending_task_edits.contains_key(&id);
-        let stale = !has_pending && self.task_panel.as_ref().is_some_and(|tp| tp.id == id && !tp.captures() && tp.is_clean()
+        let has_in_flight = self.in_flight_tasks.contains_key(&id);
+        let stale = !has_in_flight && self.task_panel.as_ref().is_some_and(|tp| tp.id == id && !tp.captures() && tp.is_clean()
             && (tp.written() != &item.form || tp.tick_target != item.tick_target));
         if self.task_panel.as_ref().is_none_or(|tp| tp.id != id) || stale {
             let scroll = self.task_panel.as_ref().map(|tp| tp.scroll_pos());
             let mut tp = TaskPanel::new(&item, lists, self.today, self.first_dow);
             if let Some(s) = scroll { tp.set_scroll(s); }
             tp.set_locked(locked);
-            if let Some(pending) = self.pending_task_edits.get(&id) {
-                tp.apply_pending(pending.title.as_deref(), pending.notes.as_deref(), pending.priority);
-            }
             if let Some(draft) = self.task_notes.borrow().drafts.get(&id) {
                 tp.set_notes(&draft.text);
                 if draft.failed { tp.notes_failed(&draft.acknowledged.1); }
@@ -1156,38 +1218,193 @@ impl Page {
         self.panel_act(act)
     }
 
-    /// Record an in-flight task patch so the list preview and reopened panel keep the submitted
-    /// values until the server acknowledges or rejects the write.
-    pub(super) fn task_patch_submitted(&mut self, id: &str, patch: &serde_json::Map<String, serde_json::Value>) -> u64 {
-        self.pending_task_seq += 1;
-        let ticket = self.pending_task_seq;
-        let entry = self.pending_task_edits.entry(id.into()).or_default();
-        entry.ticket = ticket;
-        if let Some(title) = patch.get("title").and_then(serde_json::Value::as_str) {
-            entry.title = Some(title.to_string());
+    /// Optimistically apply a dispatched task patch to `self.tasks` and record per-field
+    /// in-flight values so stale server pushes are ignored and failures revert only their fields.
+    pub(super) fn begin_task_write(&mut self, id: &str, patch: &serde_json::Map<String, serde_json::Value>) -> Option<TaskWriteToken> {
+        let title = patch.get("title").and_then(serde_json::Value::as_str).map(String::from);
+        let notes = patch.get("description").and_then(serde_json::Value::as_str).map(String::from);
+        let priority = patch.get("priority").and_then(serde_json::Value::as_i64).map(crate::cal_extra::priority_level);
+        if title.is_none() && notes.is_none() && priority.is_none() { return None; }
+        self.in_flight_seq += 1;
+        let ticket = self.in_flight_seq;
+        let prev = self.tasks.iter().find(|t| t.id == id)
+            .map(|t| (t.form.title.clone(), t.form.notes.clone(), t.form.priority));
+        let entry = self.in_flight_tasks.entry(id.into()).or_default();
+        if let Some(ref t) = title {
+            let revert_to = entry.title.as_ref().map(|f| f.revert_to.clone())
+                .unwrap_or_else(|| prev.as_ref().map_or_else(String::new, |p| p.0.clone()));
+            entry.title = Some(InFlightField { ticket, sent: t.clone(), revert_to });
         }
-        if let Some(notes) = patch.get("description").and_then(serde_json::Value::as_str) {
-            entry.notes = Some(notes.to_string());
+        if let Some(ref n) = notes {
+            let revert_to = entry.notes.as_ref().map(|f| f.revert_to.clone())
+                .unwrap_or_else(|| prev.as_ref().map_or_else(String::new, |p| p.1.clone()));
+            entry.notes = Some(InFlightField { ticket, sent: n.clone(), revert_to });
         }
-        if let Some(priority) = patch.get("priority").and_then(serde_json::Value::as_i64) {
-            entry.priority = Some(crate::cal_extra::priority_level(priority));
+        if let Some(p) = priority {
+            let revert_to = entry.priority.as_ref().map(|f| f.revert_to)
+                .unwrap_or_else(|| prev.as_ref().map_or(0, |x| x.2));
+            entry.priority = Some(InFlightField { ticket, sent: p, revert_to });
         }
-        ticket
+        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == id) {
+            if let Some(ref t) = title { apply_item_title(item, t); }
+            if let Some(ref n) = notes { apply_item_notes(item, n); }
+            if let Some(p) = priority { apply_item_priority(item, p); }
+        }
+        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == id) {
+            panel.advance_baseline(title.as_deref(), notes.as_deref(), priority);
+        }
+        Some(TaskWriteToken { id: id.into(), ticket, title, notes, priority })
     }
 
-    /// Resolve an in-flight task patch once the server replies; ignores stale tickets when a newer
-    /// write for the same task is already in flight.
-    pub(super) fn task_patch_finished(&mut self, id: &str, ticket: u64, ok: bool) {
-        let is_latest = self.pending_task_edits.get(id).is_some_and(|e| e.ticket == ticket);
-        if !is_latest { return; }
-        self.pending_task_edits.remove(id);
-        if !ok {
-            if let Some(item) = self.tasks.iter().find(|t| t.id == id).cloned() {
-                if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == id) {
-                    panel.revert_failed(&item);
+    #[cfg(test)]
+    pub(super) fn has_in_flight_task(&self, id: &str) -> bool { self.in_flight_tasks.contains_key(id) }
+
+    /// True when a newer remote server push replaced cached notes while a local write was in flight.
+    pub(super) fn notes_superseded_by_push(&self, id: &str, cached: &str) -> bool {
+        self.in_flight_tasks.get(id).and_then(|f| f.notes.as_ref())
+            .is_some_and(|f| cached != f.sent && cached == f.revert_to)
+    }
+
+    /// Reconcile cached server events after a push or full load against any in-flight field writes:
+    /// stale server values (matching `revert_to`) keep `sent` in the cache, while genuinely newer
+    /// remote values are preserved and become the new `revert_to` baseline.
+    pub(super) fn reconcile_cached_events(&mut self, events: &mut Vec<serde_json::Value>) {
+        if self.in_flight_tasks.is_empty() { return; }
+        for (id, fields) in &mut self.in_flight_tasks {
+            let Some(ev) = events.iter_mut().find(|e| e["id"] == *id) else { continue };
+            if let Some(ref mut f) = fields.title {
+                let incoming = ev["title"].as_str().unwrap_or("");
+                if incoming == f.revert_to {
+                    ev["title"] = serde_json::json!(f.sent);
+                } else if incoming != f.sent {
+                    f.revert_to = incoming.to_string();
+                }
+            }
+            if let Some(ref mut f) = fields.notes {
+                let incoming = ev["description"].as_str().unwrap_or("");
+                if incoming == f.revert_to {
+                    ev["description"] = serde_json::json!(f.sent);
+                } else if incoming != f.sent {
+                    f.revert_to = incoming.to_string();
+                }
+            }
+            if let Some(ref mut f) = fields.priority {
+                let incoming = crate::cal_extra::priority_level(ev["priority"].as_i64().unwrap_or(0));
+                if incoming == f.revert_to {
+                    ev["priority"] = serde_json::json!([0, 1, 5, 9][f.sent.clamp(0, 3) as usize]);
+                } else if incoming != f.sent {
+                    f.revert_to = incoming;
                 }
             }
         }
+    }
+
+    /// Reconcile a freshly expanded task list against any in-flight writes:
+    /// ignore stale snapshots (matching `revert_to`) by re-applying `sent`, and update `revert_to`
+    /// if a genuinely newer remote change arrived while our write is in flight.
+    pub(super) fn reconcile_in_flight_tasks(&mut self) {
+        if self.in_flight_tasks.is_empty() { return; }
+        for (id, fields) in &mut self.in_flight_tasks {
+            let Some(item) = self.tasks.iter_mut().find(|t| t.id == *id) else { continue };
+            if let Some(ref mut f) = fields.title {
+                if item.form.title == f.revert_to {
+                    apply_item_title(item, &f.sent);
+                } else if item.form.title != f.sent {
+                    f.revert_to = item.form.title.clone();
+                }
+            }
+            if let Some(ref mut f) = fields.notes {
+                if item.form.notes == f.revert_to {
+                    apply_item_notes(item, &f.sent);
+                } else if item.form.notes != f.sent {
+                    f.revert_to = item.form.notes.clone();
+                }
+            }
+            if let Some(ref mut f) = fields.priority {
+                if item.form.priority == f.revert_to {
+                    apply_item_priority(item, f.sent);
+                } else if item.form.priority != f.sent {
+                    f.revert_to = item.form.priority;
+                }
+            }
+        }
+    }
+
+    /// Resolve a dispatched task write on ack (`ok == true`) or failure/rejection (`ok == false`).
+    /// Reconciles each field independently and returns the fields that reverted (if any).
+    pub(super) fn finish_task_write(&mut self, token: &TaskWriteToken, ok: bool) -> TaskWriteRevert {
+        let mut revert = TaskWriteRevert { id: token.id.clone(), ..Default::default() };
+        let Some(entry) = self.in_flight_tasks.get_mut(&token.id) else { return revert };
+        if let Some(ref sent) = token.title {
+            if let Some(f) = entry.title.as_mut() {
+                if f.ticket == token.ticket {
+                    let f = entry.title.take().unwrap();
+                    if ok {
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.advance_baseline(Some(&f.sent), None, None);
+                        }
+                    } else {
+                        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
+                            if item.form.title == f.sent { apply_item_title(item, &f.revert_to); }
+                        }
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.revert_field_title(&f.sent, &f.revert_to);
+                        }
+                        revert.title = Some((f.sent, f.revert_to));
+                    }
+                } else if ok {
+                    f.revert_to = sent.clone();
+                }
+            }
+        }
+        if let Some(ref sent) = token.notes {
+            if let Some(f) = entry.notes.as_mut() {
+                if f.ticket == token.ticket {
+                    let f = entry.notes.take().unwrap();
+                    if ok {
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.advance_baseline(None, Some(&f.sent), None);
+                        }
+                    } else {
+                        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
+                            if item.form.notes == f.sent { apply_item_notes(item, &f.revert_to); }
+                        }
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.revert_field_notes(&f.sent, &f.revert_to);
+                        }
+                        revert.notes = Some((f.sent, f.revert_to));
+                    }
+                } else if ok {
+                    f.revert_to = sent.clone();
+                }
+            }
+        }
+        if let Some(sent) = token.priority {
+            if let Some(f) = entry.priority.as_mut() {
+                if f.ticket == token.ticket {
+                    let f = entry.priority.take().unwrap();
+                    if ok {
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.advance_baseline(None, None, Some(f.sent));
+                        }
+                    } else {
+                        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
+                            if item.form.priority == f.sent { apply_item_priority(item, f.revert_to); }
+                        }
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.revert_field_priority(f.sent, f.revert_to);
+                        }
+                        revert.priority = Some((f.sent, f.revert_to));
+                    }
+                } else if ok {
+                    f.revert_to = sent;
+                }
+            }
+        }
+        if entry.is_empty() {
+            self.in_flight_tasks.remove(&token.id);
+        }
+        revert
     }
 
     /// What the task panel asked for.
@@ -1213,10 +1430,7 @@ impl Page {
         }
     }
 
-    fn task_panel_patch(&mut self, id: String, patch: serde_json::Map<String, serde_json::Value>, tab: bool) -> Act {
-        if patch.contains_key("title") || patch.contains_key("description") || patch.contains_key("priority") {
-            self.task_patch_submitted(&id, &patch);
-        }
+    fn task_panel_patch(&self, id: String, patch: serde_json::Map<String, serde_json::Value>, tab: bool) -> Act {
         if patch.get("progress").and_then(serde_json::Value::as_str) == Some("completed") {
             if let Some(panel) = self.task_panel.as_ref().filter(|panel| panel.id == id) {
                 return Act::CompleteTask { id, target: panel.tick_target.clone(), patch, tab };
@@ -3780,17 +3994,13 @@ impl Page {
                 } else {
                     kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
                 }
-                let pending = self.pending_task_edits.get(&t.id);
                 let live_for = live.as_ref().filter(|(id, ..)| id == &t.id);
                 let row_title = live_for.and_then(|(_, lt, _, _)| lt.as_deref())
-                    .or_else(|| pending.and_then(|pe| pe.title.as_deref()))
                     .map(|s| if s.is_empty() { "Untitled task" } else { s })
                     .unwrap_or(t.title.as_str());
                 let row_notes = live_for.and_then(|(_, _, ln, _)| ln.as_deref())
-                    .or_else(|| pending.and_then(|pe| pe.notes.as_deref()).map(|s| s.lines().next().unwrap_or("").trim()))
                     .unwrap_or(t.notes.as_str());
                 let priority = live_for.and_then(|(_, _, _, lp)| *lp)
-                    .or_else(|| pending.and_then(|pe| pe.priority))
                     .unwrap_or(t.priority);
                 let high_prio = priority == 1;
                 // a subtask starts further in, one step per level, up to four (Bulwark DEPTH_INDENT),
@@ -6591,17 +6801,18 @@ mod tests {
     #[test]
     fn fx_tasks_responsive_pending_writes_survive_redraw_reopen_and_revert_on_failure() {
         let mut p = many_tasks();
+        let orig_title = p.tasks.iter().find(|t| t.id == "t3").unwrap().title.clone();
         p.select_task(Some("t3".into()));
         fixloop_draw(&mut p, 800, 600, 52.0);
 
-        // Change priority to High (1) and flush -> emits TaskPatch, records pending write.
+        // Change priority to High (1) and dispatch write 1 -> optimistically updates page.tasks + panel baseline.
         let act = p.panel_do(|tp| tp.set_priority(1)).unwrap();
-        let (id, patch) = match act {
+        let (id, patch1) = match act {
             Act::TaskPatch(id, patch) => (id, patch),
             other => panic!("expected TaskPatch, got {other:?}"),
         };
         assert_eq!(id, "t3");
-        let t1 = p.task_patch_submitted(&id, &patch);
+        let tok1 = p.begin_task_write(&id, &patch1).expect("priority token");
 
         // Redraw before server ack: sync_panel must NOT revert the panel to the stale TaskItem.
         fixloop_draw(&mut p, 800, 600, 52.0);
@@ -6615,19 +6826,67 @@ mod tests {
         fixloop_draw(&mut p, 620, 560, 52.0);
         assert_eq!(p.task_panel.as_ref().unwrap().live_priority(), 1, "reopened panel keeps pending priority");
 
-        // Submit a newer title edit while the first ticket is still in flight.
+        // Dispatch a second independent write for title while write 1 (priority) is still in flight.
         let mut patch2 = serde_json::Map::new();
         patch2.insert("title".into(), serde_json::json!("Updated contract title"));
-        let t2 = p.task_patch_submitted("t3", &patch2);
+        p.task_panel.as_mut().unwrap().set_title("Updated contract title");
+        let tok2 = p.begin_task_write("t3", &patch2).expect("title token");
 
-        // Older ticket finishing must not clear the newer in-flight edit.
-        p.task_patch_finished("t3", t1, true);
-        assert!(p.pending_task_edits.contains_key("t3"), "stale ticket does not clear newer pending edit");
+        // Priority write succeeds; title write fails -> priority STAYS 1, ONLY title reverts.
+        p.finish_task_write(&tok1, true);
+        assert!(p.in_flight_tasks.contains_key("t3"), "title write is still in flight");
+        let revert = p.finish_task_write(&tok2, false);
+        assert!(!p.in_flight_tasks.contains_key("t3"));
+        assert!(revert.priority.is_none(), "acknowledged priority is never reverted");
+        assert_eq!(revert.title, Some(("Updated contract title".to_string(), orig_title.clone())));
+        assert_eq!(p.task_panel.as_ref().unwrap().live_priority(), 1, "acknowledged priority stays High");
+        assert_eq!(p.tasks.iter().find(|t| t.id == "t3").unwrap().priority, 1);
+        assert_eq!(p.task_panel.as_ref().unwrap().live_title(), orig_title, "failed title reverts");
+        assert_eq!(p.tasks.iter().find(|t| t.id == "t3").unwrap().title, orig_title);
 
-        // Latest ticket failing clears pending edits and reverts unacknowledged panel fields.
-        p.task_patch_finished("t3", t2, false);
-        assert!(!p.pending_task_edits.contains_key("t3"));
-        assert_eq!(p.task_panel.as_ref().unwrap().live_priority(), 2, "failed write reverts priority to server state");
+        // If the user edits title again before a failure arrives, failure must NOT clobber the newer text.
+        let mut patch3 = serde_json::Map::new();
+        patch3.insert("title".into(), serde_json::json!("Attempt 3"));
+        p.task_panel.as_mut().unwrap().set_title("Attempt 3");
+        let tok3 = p.begin_task_write("t3", &patch3).expect("attempt 3 token");
+        p.task_panel.as_mut().unwrap().set_title("User kept typing");
+        p.finish_task_write(&tok3, false);
+        assert_eq!(p.task_panel.as_ref().unwrap().live_title(), "User kept typing", "failure does not overwrite newer user typing");
+        assert!(p.task_panel.as_ref().unwrap().title_edited(), "newer typing stays marked dirty");
+    }
+
+    #[test]
+    fn fx_tasks_responsive_edit_back_to_original_after_save() {
+        let mut p = many_tasks();
+        let orig = p.tasks.iter().find(|t| t.id == "t1").unwrap().title.clone();
+        p.select_task(Some("t1".into()));
+        let bmp_a = fixloop_draw(&mut p, 800, 600, 52.0);
+        let row = task_row(&p, "t1");
+
+        // Edit A -> B, dispatch and ack.
+        p.task_panel.as_mut().unwrap().set_title("Completely different title");
+        let mut patch = serde_json::Map::new();
+        patch.insert("title".into(), serde_json::json!("Completely different title"));
+        let tok = p.begin_task_write("t1", &patch).expect("title token");
+        p.finish_task_write(&tok, true);
+        let bmp_b = fixloop_draw(&mut p, 800, 600, 52.0);
+        assert!(!p.task_panel.as_ref().unwrap().title_edited(), "after ack, opened_title matches saved B");
+
+        // Now edit BACK to the original value A without pressing Enter: row must show A, not B.
+        p.task_panel.as_mut().unwrap().set_title(&orig);
+        assert!(p.task_panel.as_ref().unwrap().title_edited(), "editing back to A after saving B is detected as an edit");
+        let bmp_back = fixloop_draw(&mut p, 800, 600, 52.0);
+        let mut diff_from_b = 0usize;
+        let mut diff_from_a = 0usize;
+        for y in (row.y as u32)..(row.cy() as u32) {
+            for x in ((row.x + 40.0) as u32)..((row.right() - 12.0) as u32) {
+                let i = ((y * bmp_b.width + x) * 4) as usize;
+                if bmp_back.pixels[i..i + 3] != bmp_b.pixels[i..i + 3] { diff_from_b += 1; }
+                if bmp_back.pixels[i..i + 3] != bmp_a.pixels[i..i + 3] { diff_from_a += 1; }
+            }
+        }
+        assert!(diff_from_b > 0, "editing back to original A changes the row away from saved B");
+        assert_eq!(diff_from_a, 0, "editing back to original A matches the original A row pixels");
     }
 
     #[test]
@@ -6760,7 +7019,7 @@ mod tests {
         let mut p = with_tasks();
         p.set_view(View::Tasks);
         let base = p.tasks[0].clone();
-        p.tasks = (0..5).map(|d| {
+        let flat: Vec<TaskItem> = (0..5).map(|d| {
             let mut t = base.clone();
             t.id = format!("n{d}");
             t.title = format!("A very long deeply nested task title at depth {d} that must stay readable");
@@ -6773,16 +7032,22 @@ mod tests {
             t.form.priority = 1;
             t
         }).collect();
+        p.tasks = crate::cal_extra::nest_tasks(flat);
+        assert_eq!(p.tasks.iter().find(|t| t.id == "n4").unwrap().depth, 4, "nest_tasks assigns depth 4");
         // Exact minimum two-pane content width: 664 px (324 px list + 340 px detail) with side = 52 px.
         p.select_task(Some("n0".into()));
         fixloop_draw(&mut p, 716, 600, 52.0);
         assert_eq!(p.scroll_area.w, 324.0);
+        let r0 = task_row(&p, "n0");
         let r4 = task_row(&p, "n4");
+        let tick0 = p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskBox(id, _) if id == "n0")).unwrap().1;
         let tick4 = p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskBox(id, _) if id == "n4")).unwrap().1;
+        assert!(tick4.x > tick0.x, "depth-4 row is actually indented relative to depth-0 ({} vs {})", tick4.x, tick0.x);
         // Circle right edge is tick4.x + 6 + 16 = tick4.x + 22; title starts 12 px after that; right pad is 12 px.
         let title_x = tick4.x + 22.0 + 12.0;
         let title_w = (r4.right() - 12.0) - title_x;
         assert!(title_w >= 220.0 - 0.5, "depth-4 task at 324 px list keeps >= 220 px for title (got {title_w})");
+        assert!(r0.w > 0.0);
     }
 
     #[test]
