@@ -563,3 +563,65 @@ fn pr65_10_one_check_restores_the_reader_and_keeps_the_bulk_target() {
     assert!(!test.has_row(DIGEST), "Archive must use the remaining check");
     assert!(test.has_row(HANA), "the restored reader is not the bulk target");
 }
+
+#[test]
+fn sg9_sg10_compact_sidebar_user_folder_click_and_keyboard_traversal() {
+    let mut test = PointerDemo::start();
+    test.send("resize 860 640");
+    test.repaint();
+    assert_eq!(test.state("shell")["folded"], true, "860px window auto-folds the sidebar");
+
+    // SG-3 / SG-10: real keyboard Tab + Enter opens the folded list-title folder menu.
+    for _ in 0..30 {
+        if test.state("shell")["focus"] == "ListHead(Name)" { break; }
+        test.send("key Tab");
+    }
+    assert_eq!(test.state("shell")["focus"], "ListHead(Name)");
+    test.send("key Enter");
+    assert_eq!(test.state("shell")["menu"], true, "Enter on folded list title opens folder menu");
+    test.send("key Escape");
+    assert_eq!(test.state("shell")["menu"], false);
+
+    // SG-9: clicking a user folder (and a nested subfolder) in a temporarily opened compact sidebar
+    // goes through folder_drag_event Release::Click and must fold the sidebar back.
+    let click_tree_row = |test: &mut PointerDemo, target_label: &str| {
+        assert_eq!(command(&mut test.io, "fold off"), "folded false");
+        test.repaint();
+        assert_eq!(test.state("shell")["folded"], false);
+        let tree = test.state("tree");
+        let row = tree.as_array().unwrap().iter()
+            .find(|r| r["label"] == target_label)
+            .unwrap_or_else(|| panic!("row {target_label:?} missing from tree: {tree}"));
+        let x = row["x"].as_f64().unwrap() + row["w"].as_f64().unwrap() * 0.5;
+        let y = row["y"].as_f64().unwrap() + row["h"].as_f64().unwrap() * 0.5;
+        test.send(&format!("click {x:.1} {y:.1}"));
+    };
+
+    click_tree_row(&mut test, "Projects");
+    let shell = test.state("shell");
+    assert_eq!(shell["folder"], "a0-projects");
+    assert_eq!(shell["folded"], true, "clicking user folder Projects must fold compact sidebar back (SG-9)");
+
+    click_tree_row(&mut test, "Q3 report");
+    let shell = test.state("shell");
+    assert_eq!(shell["folder"], "a0-q3");
+    assert_eq!(shell["folded"], true, "clicking nested user subfolder must fold compact sidebar back (SG-9)");
+
+    // SG-2 / SG-10: real keyboard arrow traversal inside the temporarily opened compact sidebar
+    // must keep it open; explicit Enter folds it back.
+    assert_eq!(command(&mut test.io, "fold off"), "folded false");
+    test.repaint();
+    assert_eq!(test.state("shell")["folded"], false);
+    for _ in 0..30 {
+        if test.state("shell")["focus"] == "Tree" { break; }
+        test.send("key Tab");
+    }
+    assert_eq!(test.state("shell")["focus"], "Tree");
+    let before = test.state("shell")["folder"].clone();
+    test.send("key Down");
+    let after_down = test.state("shell");
+    assert_ne!(after_down["folder"], before, "Down arrow moves to the next folder");
+    assert_eq!(after_down["folded"], false, "arrow traversal must not auto-fold compact sidebar (SG-2)");
+    test.send("key Enter");
+    assert_eq!(test.state("shell")["folded"], true, "Enter explicitly activates and folds compact sidebar");
+}

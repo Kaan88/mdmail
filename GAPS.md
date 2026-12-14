@@ -18,11 +18,9 @@ partial, 55 deferred and 59 wont-do.
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
    existing hardware input guard [AI-M13].
-3. **Packaging and updater (M).** The keyless updater reads stable releases from Hub's `hub.txt`.
-   Loopback tests cover verified downloads, pending approval and withdrawn releases [G-088].
-   To release, add the `## 0.5.0` heading and notes to the changelog and push the `v0.5.0` tag.
-   The actual install and Hub's quit signal are post-release checks [G-087, G-088].
-   See [RELEASING.md](docs/RELEASING.md).
+3. **Packaging and updater (M).** The keyless updater reads stable releases from Hub's `hub.txt`;
+   Hub installs and updates the Windows build, and the macOS and Linux builds update themselves.
+   Release steps are in [RELEASING.md](docs/RELEASING.md) [G-087, G-088].
 4. **Reset a sign-in client while signed out (S).** The repair screen has no control to clear a
    bad saved sign-in client. Leave the username blank and use browser single sign-on to get back
    into the account, then clear the client in Password & sign-in [#44, L1].
@@ -109,65 +107,13 @@ planned, or delete it:
   meeting polls (`x:Poll`, `x:PollResponse`) and video meeting providers (Zoom, Jitsi, BigBlueButton and
   others). Calendar could list your booking pages and incoming bookings and vote on polls. Not for the next
   release; only if someone asks for it.
-- **Servo reader experiment (very future, owner 2026-12-14).** Try Servo (crates.io `servo`, 0.9.0 in
-  December 2026) as an optional HTML backend for the reader, behind a feature flag, next to WebView2,
-  WKWebView and WebKitGTK (`src/ui/webview.rs`, the `MailWeb` interface). Servo is embeddable but not yet
-  stable: 0.x with monthly releases and no API promise, a heavy build through its `mach` tool, and its
-  book still calls webview embedding work in progress. Start with a 3–6 agent-hour spike: build it as a
-  plain cargo dependency and render 10–20 real mails to images, measuring binary size and memory. Then
-  decide on a Windows-only reader experiment (about 20–40 agent hours; all systems with cards and file
-  previews about 60–100). Linux gains most, since it would drop WebKitGTK.
-  - *Spike, 2026-12-14 (`spikes/servo-reader`, its own workspace; Linux, 4 cores).* `servo` 0.9.0
-    builds as a plain dependency in about 9 minutes; mozjs comes prebuilt, no `mach` (only with
-    Servo's `js_jit` on: without it SpiderMonkey builds from source, about 18 minutes, and on
-    Windows needs MozTools). 31 mails (repo fixtures, Cerberus, Postmark, Mailchimp, two made) wrapped in a copy of the
-    reader's page all rendered offscreen, light and dark, with no crash or console error; the dark
-    script ran in every recoloured mail. About 40 ms a mail after a 40 ms start (cold start 2.4 s);
-    memory about 110 MiB with no page, about 420 MiB after 310 mails, flat. Size: 105–117 MB
-    stripped, 40–44 MB gzipped (mdmail.exe is 53 MB today). Two problems: a `<td align=center>`
-    does not centre a nested table (Mailchimp-style layouts sit left; the CSS rule
-    `td[align=center i]{text-align:-webkit-center}` fixes it), and remote pictures after an inline
-    script are fetched while the parser waits, past the meta CSP (so in dark mode, also in a
-    sandboxed srcdoc frame); the embedder's `load_web_resource` still sees and can refuse them, so a
-    Servo reader must block remote content there, not by CSP. On GitHub's Windows runner it builds
-    in 25 minutes (with ANGLE; bindgen needs `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` for the
-    VS 2026 STL), the exe is 112 MB unstripped (87 MB zipped with the viewer), the same 31 mails
-    render offscreen at a median of 51 ms light and 60 ms dark, and the viewer window opens. Not
-    measured: Windows memory, a real GPU, a side-by-side with WebView2. Later the same day: the
-    remote-content gap is Servo's speculative parser copying the policy before any CSP (meta or
-    header) applies; `quiet_remote` moves remote `src`/`href` aside and the hook refuses http(s),
-    and nothing gets out in light, dark or the sandboxed frame. Memory is not a leak: over 2480
-    different mails Servo's own count stays at 126 MiB and the live heap near 205 MiB; resident
-    memory creeps to about 480 MiB as the allocator keeps freed memory. Next:
-    [docs/SERVO-READER-PLAN.md](docs/SERVO-READER-PLAN.md), Servo as an opt-in engine. Recommendation: go for the Windows-only reader experiment behind
-    a feature, if about 100 MB more per build is acceptable; handle the two problems first.
+- **Servo reader.** Shipped on Windows in 0.16.0 as an opt-in message engine (#73); Linux and macOS
+  are in progress. The plan and the spike notes are in [docs/SERVO-READER-PLAN.md](docs/SERVO-READER-PLAN.md).
 - **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as
   sanitised HTML source.
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
-- **Settings pages: room at the end, scrollbar over the boxes (S, owner 2026-12-13).** The last box
-  sits flush against the bottom of a settings page; leave some space after it. The scrollbar draws
-  underneath the boxes' right edges (Filters page: Server rules, Script); keep boxes clear of the
-  scrollbar's lane.
-- **Filters page look and feel (S, owner 2026-12-13).** Dragging should feel alive, as in Bulwark:
-  - the lifted card is highlighted and follows the pointer;
-  - a faded ghost marks where it will land;
-  - the other cards slide aside with a short fade rather than jumping.
-
-  The expanded conditions and actions use boxed pills. Bulwark draws them as coloured inline text
-  ("If **From** contains "x"", "Then **Move to folder** "y""), which reads lighter. Compare with
-  Bulwark's filters page.
-- **Page scope chips (S, owner 2026-12-13).** The chip at the top of a settings page ("Account:
-  mail@…", "Synced · …", "Mixed scope · …", `src/ui/settings_page/catalog.rs:396-408`) tells where the
-  page's settings are stored, but "Mixed scope" says almost nothing and Bulwark has no such chip.
-  Owner asked what they are for. Proposal: drop the page chip; mark only a row whose storage differs
-  from its page, in plain words ("Only on this computer").
-- **Settings icon looks like a sun (S, owner 2026-12-13).** The Settings icon on the left bar reads
-  as a sun or brightness symbol, not a gear: a small circle with separate rays. It is the toolkit's
-  `mdshared_ui::glyph::GEAR` (re-exported in `src/ui/icons.rs:5`, also used for Manage accounts,
-  Edit addresses and the General settings tab). Redraw it as a recognisable cog with solid teeth,
-  in the toolkit so every app gets it, or as an mdmail-own glyph.
 
 ## Owner todos (2026-12-14)
 
@@ -326,7 +272,7 @@ planned, or delete it:
 ## Next release (0.16.0, owner decisions 2026-12-14)
 
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
-  the window narrows, combined mailboxes in their own group, a meeting card built around the next action, a Tasks
+  the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), a meeting card built around the next action, a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
   compose window, AI approval in a narrow window, and where settings are stored.
 - Done in 0.16.0 (#75): **Left-aligned Settings.** The seven redesigned pages (Account, Password & sign-in,
@@ -338,6 +284,7 @@ planned, or delete it:
   per-address `GEO` coordinates and `TZ` time zones on `ADR` parameters (plus vCard 3.0 top-level fallback); and
   nickname `PREF`/contexts/labels and organization contexts/units/sortAs. Older than 0.15.0 (fixloop #68 round 6,
   R6-3/R6-4/R6-6).
+- Done in 0.16.0 (#76): **Keep reading when the window narrows** (`docs/mockups/fx-mail-narrow-reader.html`).
 - Done in 0.16.0 (#75): **Smallest window (520 × 480).** Attach from Files keeps file names, Search filters keep
   their footer in the window, People rows no longer overlap a long address, and the phishing warning shows in full.
 

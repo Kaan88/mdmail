@@ -8,6 +8,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Windows: messages can now be drawn by Servo, the independent web engine written in Rust, built into mdmail. Turn it on in Settings > Reading > Message engine; the system engine stays the default, and mdmail goes back to it by itself if Servo can't start or stops. The installer is about 120 MB larger because it carries the engine.
+- Mail: in a narrow window the open message stays open and takes the whole window, with Back to the list, instead of closing when the window gets too narrow for both.
+- Mail: All inboxes, Unread, Starred and All mail sit together under "Across accounts" in the sidebar, each with its own icon, and the account you are in is shown above its folders. In a compact window the sidebar folds back after you pick a folder or tag, and the list title opens a folder menu.
 - Mail: the pointer over the message's scrollbar is the arrow again, not the text cursor.
 - Settings: the redesigned pages (Account, Password & sign-in, Folders & tags, Out of office, Calendar, Contacts and Filters) now sit at the same left edge as the other settings pages instead of in a centred column.
 - Smallest window: Attach from Files keeps the file names visible, the search filter buttons stay inside the window, long addresses in People search results no longer run into the name, and the phishing warning is shown in full.

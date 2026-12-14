@@ -383,6 +383,9 @@ pub struct Shell {
     conn: crate::ui::conn::Conn,
     /// The pane is off and a message took the list's place.
     reading: bool,
+    /// The user has engaged with the open message since it opened (scrolled, clicked, selected, or
+    /// moved keyboard focus into the reader): narrowing below 760 px keeps the message full-width.
+    reader_engaged: bool,
     toolbar: ToolbarAt,
     /// The search the list shows (None: the folder's own list).
     searching: Option<ActiveSearch>,
@@ -762,6 +765,7 @@ impl Shell {
             retry_btns: Vec::new(),
             conn: Default::default(),
             reading: false,
+            reader_engaged: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
             open_tag: None,
@@ -967,6 +971,34 @@ impl Shell {
         if self.auto_sidebar() { !self.compact_side_open } else { self.side.collapsed() == Some(Side::A) }
     }
 
+    pub(super) fn engage_reader(&mut self) {
+        if self.reader_shown()
+            && self.reader.guard.current().is_some()
+            && !matches!(self.reader.shown, rp::Shown::Empty | rp::Shown::Many(_))
+        {
+            self.reader_engaged = true;
+        }
+    }
+
+    pub(super) fn clear_reader_engaged(&mut self) {
+        self.reader_engaged = false;
+    }
+
+    fn sync_reader_engagement_for_focus(&mut self) {
+        match self.focus.focused() {
+            Some(Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails) => self.engage_reader(),
+            Some(Fid::List | Fid::ListHead(_) | Fid::RowActions | Fid::EmptyAction) => self.clear_reader_engaged(),
+            _ => {}
+        }
+    }
+
+    fn should_keep_reader_on_narrow(&self) -> bool {
+        self.reader_engaged
+            && self.reader.guard.current().is_some()
+            && !matches!(self.reader.shown, rp::Shown::Empty | rp::Shown::Many(_))
+            && !self.mlist.checking()
+    }
+
     fn resize_layout(&mut self, cx: &mut Cx<'_, Msg>) {
         let responsive = self.responsive.resized(layout::client_size(cx).0);
         if responsive == self.responsive { return; }
@@ -990,9 +1022,13 @@ impl Shell {
                 self.head_menu = None;
             }
             if self.list_only() && !was_single && self.composer.is_none() {
-                self.dismiss_reader_overlays();
-                // The WebView parks with the hidden pane. Keep the opened message and the
-                // assistant's context until the user actually navigates.
+                if self.should_keep_reader_on_narrow() {
+                    self.reading = true;
+                } else {
+                    self.dismiss_reader_overlays();
+                }
+                // If staying in the list, the WebView parks with the hidden pane while keeping the
+                // opened message and the assistant's context until the user actually navigates.
             } else if !self.list_only() && was_single && !was_reading && self.composer.is_none() {
                 self.selection_changed_for(cx, OpenMode::LayoutPreview);
             }
@@ -1897,6 +1933,14 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// The active account's (name, email) for the in-tree account row (`Key::Account`).
+    /// Suppressed when `sidebarAccountHead` (`show_head`) is on so two account switchers never show at once (SG-4).
+    fn tree_account(&self) -> Option<(String, String)> {
+        (!self.show_head)
+            .then(|| self.accounts.get(self.active).map(|a| (a.name.clone(), a.email.clone())))
+            .flatten()
+    }
+
     /// The folders were (re)loaded: the tree, the counts, the title.
     fn folders_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.show_head = crate::settings::Settings::load().bool(HEAD_KEY, false);
@@ -1905,6 +1949,8 @@ impl Shell {
         let inbox_id = inbox.map(|f| f.id.clone());
         let inbox = inbox.map_or(0, |f| f.unread as i64);
         let tags = mail::tag_rows();
+        self.tree.set_combined_cross_account(crate::unified::cross_account());
+        self.tree.set_account(self.tree_account());
         self.tree.set_favourites(mail::favourite_ids());
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
         // An aggregate folder can disappear after a settings change.
@@ -1935,6 +1981,22 @@ impl Shell {
     fn follow_selection(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some(id) = self.tree.selected_folder().map(String::from) {
             if self.open.as_deref() != Some(id.as_str()) { self.open_folder(cx, &id); }
+        }
+    }
+
+    /// Folds the temporarily opened compact sidebar after an explicit user activation
+    /// (click or Enter/Space), keeping arrow-key traversal open (SG-2).
+    fn finish_compact_activation(&mut self) -> bool {
+        if self.auto_sidebar() && self.compact_side_open {
+            self.compact_side_open = false;
+            return true;
+        }
+        false
+    }
+
+    fn fold_compact_sidebar(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.finish_compact_activation() {
+            self.reveal_strip_selection(self.frame(cx).side);
         }
     }
 
@@ -2404,6 +2466,7 @@ impl Shell {
     }
 
     fn close_reader_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        self.clear_reader_engaged();
         if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
@@ -2518,7 +2581,10 @@ impl Shell {
     }
 
     fn open_message_in(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) {
-        if self.reader.guard.current() != Some(id) { self.reader_context_changed(cx, mode, Some(id)); }
+        if self.reader.guard.current() != Some(id) {
+            self.reader_engaged = self.reading;
+            self.reader_context_changed(cx, mode, Some(id));
+        }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -2672,26 +2738,105 @@ impl Shell {
         self.more_if_near_end(cx);
     }
 
+    /// Whether reopening `id` in `open_full` can reuse the retained reader (already loaded, not a
+    /// draft), and if so the read-activation state (`unread`, `MarkRead` plan) to run on reuse.
+    fn retained_reopen(&self, id: &str) -> Option<(bool, MarkRead)> {
+        if !(self.reader.guard.is_open(id) && self.reader.is_ready() && !self.message_is_draft(id)) {
+            return None;
+        }
+        let unread = mail::email(id).as_ref()
+            .or_else(|| self.rx.msg.as_deref())
+            .is_some_and(|m| m["keywords"]["$seen"] != true);
+        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true);
+        Some((unread, plan))
+    }
+
+    /// Reconciles cached reader metadata (`rx.msg` keywords/mailboxIds and conversation card
+    /// `unread` flags) against the current mail store before re-activating a retained message.
+    fn refresh_retained_metadata(&mut self, id: &str) {
+        self.refresh_retained_header();
+        if let Some(live) = mail::email(id) {
+            if let Some(cached) = self.rx.msg.as_mut() {
+                let keywords_changed = cached["keywords"] != live["keywords"];
+                let mailboxes_changed = live.get("mailboxIds").is_some() && cached["mailboxIds"] != live["mailboxIds"];
+                if keywords_changed || mailboxes_changed {
+                    let mut updated = (**cached).clone();
+                    updated["keywords"] = live["keywords"].clone();
+                    if let Some(mb) = live.get("mailboxIds") {
+                        updated["mailboxIds"] = mb.clone();
+                    }
+                    *cached = Arc::new(updated);
+                }
+            }
+        }
+        if let Some(conv) = self.reader.conv.as_mut() {
+            for card in &mut conv.cards {
+                if let Some(live) = mail::email(&card.id).or_else(|| mail::conv_message(&card.id)) {
+                    card.unread = live["keywords"]["$seen"] != true;
+                }
+            }
+        }
+    }
+
+    /// Re-activates a retained non-draft message on reopen (read tracking and receipt metadata
+    /// refresh) without touching its scroll position. Returns `Some((unread, plan))` when reused.
+    fn reopen_retained_metadata(&mut self, id: &str) -> Option<(bool, MarkRead)> {
+        let (unread, plan) = self.retained_reopen(id)?;
+        self.rx.layout_preview = false;
+        self.refresh_retained_metadata(id);
+        if self.reader.conv.is_some() {
+            self.rx.cards.start_read_tracking(plan);
+        }
+        Some((unread, plan))
+    }
+
     /// The pane is off: the selected message takes the list's place.
     fn open_full(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(id) = self.mlist.single().map(|m| m.id.clone()) else { return };
         self.show_full_reader(cx);
-        self.open_message(cx, &id);
+        if let Some((unread, plan)) = self.reopen_retained_metadata(&id) {
+            if self.reader.conv.is_none() && unread {
+                self.mark_when_shown(cx, &id, plan);
+            }
+            if let (Some(c), Some(m)) = (self.row_client(&id), self.rx.msg.clone()) {
+                if let Some(f) = crate::reader::auto_receipt_followup(c, &m, &id, &settings::snapshot()) {
+                    self.followup(f);
+                    self.refresh_banners();
+                }
+            }
+        } else {
+            self.open_message(cx, &id);
+        }
     }
 
     fn show_full_reader(&mut self, cx: &mut Cx<'_, Msg>) {
         self.reading = true;
+        self.reader_engaged = true;
         self.compact_side_open = false;
         self.move_layout_focus(Fid::Reader);
         cx.request_redraw_all();
     }
 
-    /// Back from a message shown in the list's place.
-    fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.reader_can_go_back() || self.non_reader_modal() { return; }
+    /// Leaves full-width reading mode. Returns `true` when the reader had no ready message (e.g.
+    /// an in-flight load) and must be closed to invalidate its pending activation.
+    fn leave_full_reader(&mut self) -> bool {
         self.dismiss_reader_overlays();
         self.reading = false;
-        self.close_reader(cx);
+        self.clear_reader_engaged();
+        self.reader.mark = rp::PendingMark::default();
+        self.timers.cancel(Timer::MarkRead);
+        self.timers.cancel(Timer::Open);
+        !self.reader.is_ready()
+    }
+
+    /// Back from a message shown in the list's place.
+    /// Retains a successfully loaded message and its reading position until the user opens another
+    /// message; invalidates any in-flight load so it cannot activate behind the list.
+    fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.reader_can_go_back() || self.non_reader_modal() { return; }
+        if self.leave_full_reader() {
+            self.close_reader(cx);
+        }
         if let Some(r) = self.mlist.sel.cursor() { self.mlist.reveal(r); }
         self.move_layout_focus(Fid::List);
         cx.request_redraw_all();
@@ -3158,7 +3303,7 @@ impl Shell {
         if let Some(body) = self.list_bar_at.filter(|_| self.list_shown()) {
             let ext = self.mlist.extent(body);
             let out = self.mlist.bar.event(cx, ext, event, self.list_surface(body));
-            if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
+            if let Some(o) = out.offset { self.clear_reader_engaged(); self.mlist.set_scroll(o); self.more_if_near_end(cx); }
             if out.taken { return true; }
         }
         if let Some(area) = self.tree_bar_at {
@@ -3183,7 +3328,7 @@ impl Shell {
         if name == mlist::BAR_TIMER {
             if let Some(body) = self.list_bar_at {
                 let out = self.mlist.bar.timer(cx, self.mlist.extent(body), name, self.list_surface(body));
-                if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
+                if let Some(o) = out.offset { self.clear_reader_engaged(); self.mlist.set_scroll(o); self.more_if_near_end(cx); }
             }
             return true;
         }
@@ -3515,11 +3660,17 @@ impl Shell {
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
         if clicks == 1 && !on_chev && self.arm_folder_drag(cx, i, &row.id, x, y) { return; }
         match &row.id {
+            Key::Account => {
+                if let Some(r) = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i) {
+                    self.open_menu(row_box(r, &self.m), cx.size().1, cx.high_contrast());
+                }
+                return;
+            }
             Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
-            Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
-            Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.open_folder(cx, &id); }
-            Key::Tag(id) => self.open_tag(cx, id),
+            Key::Folder(id) => { let id = id.clone(); self.activate_tree_item(cx, Key::Folder(id)); }
+            Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.activate_tree_item(cx, Key::Favourite(id)); }
+            Key::Tag(id) => { let id = id.clone(); self.activate_tree_item(cx, Key::Tag(id)); }
         }
         self.finish_tree_press(cx);
     }
@@ -3537,6 +3688,13 @@ impl Shell {
             Key::Tag(id) => self.open_tag(cx, &id),
             _ => {}
         }
+    }
+
+    /// Explicit activation (click or Enter/Space) of a sidebar folder, favourite, or tag:
+    /// opens it and folds a temporarily expanded compact sidebar back to its icon strip (SG-2, SG-9).
+    pub(super) fn activate_tree_item(&mut self, cx: &mut Cx<'_, Msg>, key: Key) {
+        self.open_tree_item(cx, key);
+        self.fold_compact_sidebar(cx);
     }
 
     fn open_menu(&mut self, anchor: Rect, window_h: f32, high_contrast: bool) {
@@ -3575,6 +3733,9 @@ impl Shell {
         self.drop_hover(cx);
         let a = match a {
             Pick::Acct(a) => a,
+            Pick::NavFolder(id) => { if !id.is_empty() { self.open_folder(cx, &id); } return; }
+            Pick::NavTag(id) => { if !id.is_empty() { self.open_tag(cx, &id); } return; }
+            Pick::OpenAccountMenu(anchor) => { self.open_menu(anchor, cx.size().1, cx.high_contrast()); return; }
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::SearchChip(term) => return self.remove_search_term(cx, term),
             Pick::ClearSearchFilters => return self.chip_removed(cx, list_head::HeadPart::ClearAll),
@@ -3713,7 +3874,7 @@ impl Shell {
         let plain = k.mods == Mods::default();
         match name {
             KeyName::F(6) => self.focus_next_pane(cx, k.mods.shift),
-            KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
+            KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); self.sync_reader_engagement_for_focus(); }
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
             // and the last mail actions (one stack, newest first)
@@ -3812,8 +3973,15 @@ impl Shell {
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
+                    Some(Key::Account) => {
+                        if let Some(i) = self.tree.outline.selected_index() {
+                            if let Some(r) = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i) {
+                                self.open_menu(row_box(r, &self.m), cx.size().1, cx.high_contrast());
+                            }
+                        }
+                    }
                     Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
-                    Some(key) => self.open_tree_item(cx, key),
+                    Some(key) => self.activate_tree_item(cx, key),
                     None => {}
                 }
                 return;
@@ -3855,6 +4023,7 @@ impl Shell {
             KeyName::PageUp => Nav::PageUp,
             KeyName::PageDown => Nav::PageDown,
             KeyName::Char('a') | KeyName::Char('A') if mods.ctrl => {
+                self.clear_reader_engaged();
                 self.mlist.select_all();
                 return self.selection_changed(cx);
             }
@@ -3879,6 +4048,7 @@ impl Shell {
             _ => return,
         };
         // in check mode the arrows move the cursor and leave the checks (x / Space check its row)
+        self.clear_reader_engaged();
         if self.mlist.checks() && !mods.shift {
             if self.mlist.key_cursor(nav).is_some() { self.more_if_near_end(cx); }
             return;
@@ -3913,6 +4083,7 @@ impl Shell {
     /// `x` / Space in the list: the cursor's row checked or unchecked (check mode).
     fn toggle_check(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.mlist.toggle_check() {
+            self.clear_reader_engaged();
             self.check_selection_changed(cx);
         }
     }
@@ -3954,6 +4125,7 @@ impl Shell {
     /// A checked avatar released on its tick removes the check and leaves the reader in sync.
     fn finish_list_tick(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
         if !self.mlist.release_tick(self.list_body(&self.frame(cx)), x, y) { return false; }
+        self.clear_reader_engaged();
         self.check_selection_changed(cx);
         cx.request_redraw_all();
         true
@@ -3964,7 +4136,7 @@ impl Shell {
     pub(super) fn child_focus(&mut self, cx: &mut Cx<'_, Msg>, into: bool) {
         let into = into && self.reader_shown();
         self.rx.web_focus = into;
-        if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
+        if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; self.engage_reader(); }
         cx.request_redraw_all();
     }
 
@@ -4000,9 +4172,12 @@ impl Shell {
             KeyName::Backspace if self.reading => self.back_to_list(cx),
             // the page scrolls itself (in a conversation the pane scrolls it)
             KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End if self.reader.html && self.reader.conv.is_none() => {
+                self.engage_reader();
                 if let Some(w) = &self.web { w.scroll(&format!("{name:?}")); }
             }
-            _ => { self.reader.scroll_key(name.clone(), mods); }
+            _ => {
+                if self.reader.scroll_key(name.clone(), mods) { self.engage_reader(); }
+            }
         }
     }
 
@@ -4460,7 +4635,7 @@ impl Shell {
                 let want = match rest { "on" => true, "off" => false, _ => !self.show_head };
                 crate::settings::Settings::put(HEAD_KEY, Some(serde_json::Value::Bool(want)));
                 self.show_head = want;
-                cx.request_redraw_all();
+                self.folders_changed(cx);
                 format!("head {want}")
             }
             // `tags nested|default`: the mockup demo's tags, saved for the account shown (the
@@ -4787,6 +4962,7 @@ impl Shell {
             "listOnly": self.list_only(),
             "readerOverflow": if self.reader_shown() { self.reader.hidden_tools().iter().map(|tool| format!("{tool:?}")).collect::<Vec<_>>() } else { Vec::new() },
             "reading": self.reading,
+            "readerEngaged": self.reader_engaged,
             "toolbar": self.toolbar.setting(),
             "reader": match &self.reader.shown {
                 rp::Shown::Empty => "empty".to_string(), rp::Shown::Many(n) => format!("{n} selected"), rp::Shown::Loading => "loading".into(),
@@ -4831,6 +5007,7 @@ impl Shell {
         let was_assistant = self.focus.is_focused(Fid::Assistant);
         self.focus.key_used();
         self.focus.next_group(backwards);
+        self.sync_reader_engagement_for_focus();
         if self.focus.is_focused(Fid::Assistant) {
             self.ai_focus_pane(cx);
         } else {
@@ -5153,13 +5330,13 @@ impl Shell {
         (self.page_draws_side() || (self.view == RailItem::Settings && self.settings_page.is_some())) && !self.signed_out()
     }
 
-    fn draw_sidebar(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
+    fn draw_sidebar(&mut self, anim: &mut mdshared_ui::anim::Animator, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.side, pal.title);
         self.tree_bar_at = None;
         if !self.has_folders() { return; }
-        if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
+        if self.settings_side() { return self.draw_settings_list(p, f, anim); }
         if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
         if self.own_side_drawn() {
@@ -5169,7 +5346,7 @@ impl Shell {
             p.icon_rotated(icons::CHEV_DOUBLE, m.icon, s.unfold.cx(), s.unfold.cy(), 180.0, if self.hover == Some(Target::Fold) { pal.text } else { pal.muted });
             return;
         }
-        if self.folded() { return self.draw_strip(cx, p, f); }
+        if self.folded() { return self.draw_strip(anim, p, f); }
         let s = self.side_parts(f.side);
         // the account head (when on)
         if self.show_head { self.button_fill(p, s.head, Target::Head, self.menu.is_some()); }
@@ -5198,8 +5375,8 @@ impl Shell {
                 || matches!(&row.id, Key::Favourite(id) if self.open.as_deref() == Some(id.as_str()) && self.searching.is_none());
             let hot = self.hover == Some(Target::TreeRow(i));
             let rk = kit::key(("tree-row", format!("{:?}", row.id)));
-            if matches!(row.id, Key::Section(_)) {
-                // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
+            if matches!(row.id, Key::Account | Key::Section(_)) {
+                // the kit's .exp-head:hover and .acct-row:hover: the hover fill, radius 6, no press fill
                 kit::nav_fill(p, &pal, rk, b, 6.0, hot);
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             } else {
@@ -5207,8 +5384,11 @@ impl Shell {
                 // the row a right-click or Shift+F10 menu is open for
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             }
+            if i > 0 && combined_row(&visible[i - 1]) && !combined_row(row) {
+                p.fill(Rect::new(b.x + 10.0, b.y - 1.0, (b.w - 20.0).max(0.0), 1.0), pal.line);
+            }
             // carried mail over it: the drop target lights up (the toolkit's fade)
-            let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop:{:?}", row.id).as_str(), self.drop_lit(&row.id));
+            let lit = mdshared_ui::dnd::lit(anim, format!("drop:{:?}", row.id).as_str(), self.drop_lit(&row.id));
             self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
@@ -5220,6 +5400,7 @@ impl Shell {
             // the mockups: their icons line up, and one with subfolders has its chevron at the
             // row's end instead, left of the count
             let top = top_system(row);
+            let combined = combined_row(row);
             // the tags: the mockups' flat list (dot at 18) unless nestedTags, when they take the
             // folder rows' gutter and indent (a tag can hold tags)
             let flat_tag = matches!(row.id, Key::Tag(_) | Key::TagGroup(_)) && !self.tree.tags_nested();
@@ -5230,13 +5411,24 @@ impl Shell {
             let chev_cx = if top { tail_chevron(b, &m).cx() } else { b.x + 16.0 + (row.depth.max(1) - 1) as f32 * m.indent };
             let id = format!("tree:{:?}", row.id);
             if row.has_children {
-                glyph::draw_disclosure_animated(p, cx.anim(), id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
+                glyph::draw_disclosure_animated(p, anim, id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
             }
-            let icon_cx = if top || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
+            let icon_cx = if top || combined || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
             let text_x = icon_cx + 18.0;
             match &row.id {
+                Key::Account => {
+                    if let Some((name, email)) = self.tree.account() {
+                        let (name, email) = (name.to_string(), email.to_string());
+                        let av = Rect::new(b.x + 10.0, b.cy() - 10.0, 20.0, 20.0);
+                        self.avatar(p, av, &name);
+                        let tx = av.right() + 8.0;
+                        let tw = (b.right() - 26.0 - tx).max(0.0);
+                        p.text(Face::Semibold, m.text, tx, b.cy() - 1.0, &email, pal.text, tw);
+                        p.icon(glyph::DOWN, 12.0, b.right() - 16.0, b.cy(), pal.muted);
+                    }
+                }
                 Key::Section(sec) => {
-                    p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
+                    p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy() - 1.0, self.tree.section_label(*sec), pal.muted, b.right() - x - 34.0);
                 }
                 // a level with no tag of its own: the name over the tags under it, no dot
                 Key::TagGroup(_) => {
@@ -5249,20 +5441,24 @@ impl Shell {
                 }
                 Key::Folder(fid) | Key::Favourite(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
+                    let dim_nodrop = self.fm.drag.is_dragging() && combined;
+                    let dim = |c: Rgb| if dim_nodrop { mix(c, pal.title, 0.55) } else { c };
                     // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
-                    draw_sidebar_folder_icon(p, fid, &folder.icon, m.icon, icon_cx, b.cy(),
-                        if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
+                    let icon_ink = dim(if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, fid, &folder.icon, m.icon, icon_cx, b.cy(), icon_ink);
                     let unread = self.tree.unread(&row.id);
                     let count = if !row.expanded && row.has_children && unread > folder.unread as i64 { unread.to_string() } else { folder.count.clone() };
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Semibold, m.text_small, &count) + 8.0 };
                     let inbox = mail::mailbox_role(fid) == "inbox";
                     // the mockups' names are regular, only an unread Inbox's count is semibold
                     let face = Face::Ui;
-                    p.text(face, m.text, text_x, b.cy() - 1.0, &folder.name, if folder.muted { pal.muted } else { pal.text }, b.right() - tail - text_x - cw - 6.0);
+                    let label = self.tree.sidebar_label(&row.id);
+                    let text_ink = dim(if folder.muted { pal.muted } else { pal.text });
+                    p.text(face, m.text, text_x, b.cy() - 1.0, &label, text_ink, b.right() - tail - text_x - cw - 6.0);
                     if !count.is_empty() {
                         // the mockups: the count is muted, but an unread Inbox's is the accent
                         let (face, c) = if unread > 0 && inbox { (Face::Semibold, pal.accent) } else { (Face::Ui, pal.muted) };
-                        p.text_right(face, m.text_small, b.right() - tail - 10.0, b.cy() - 1.0, &count, c);
+                        p.text_right(face, m.text_small, b.right() - tail - 10.0, b.cy() - 1.0, &count, dim(c));
                     }
                 }
             }
@@ -5301,7 +5497,7 @@ impl Shell {
         }
     }
 
-    fn draw_strip(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
+    fn draw_strip(&mut self, anim: &mut mdshared_ui::anim::Animator, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
         let s = layout::strip_parts(f.side, &m);
@@ -5321,7 +5517,7 @@ impl Shell {
             self.button_fill(p, r, Target::Strip(i), selected);
             if self.tree.ctx() == Some(k) { ctxtarget::mark(p, &self.col.pal, r, 6.0); }
             // carried mail over it: the drop target lights up, as in the tree
-            let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop-strip:{k:?}").as_str(), self.drop_lit(k));
+            let lit = mdshared_ui::dnd::lit(anim, format!("drop-strip:{k:?}").as_str(), self.drop_lit(k));
             if lit > 0.0 { mdshared_ui::dnd::draw_lit(p, &pal, r, lit); }
             if selected {
                 p.rbox(Rect::new(r.x, r.y + 7.0, m.mark_bar_w, r.h - 14.0), tk::RADIUS_BAR, pal.accent);
@@ -5333,11 +5529,14 @@ impl Shell {
                 }
                 Key::Folder(id) => {
                     let folder = self.tree.folder(id).cloned().unwrap_or_default();
-                    draw_sidebar_folder_icon(p, id, &folder.icon, m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
+                    let dim_nodrop = self.fm.drag.is_dragging() && crate::unified::is_folder(id);
+                    let ink = if selected { pal.text } else { pal.muted };
+                    let ink = if dim_nodrop { mix(ink, pal.title, 0.55) } else { ink };
+                    draw_sidebar_folder_icon(p, id, &folder.icon, m.icon, r.cx(), r.cy(), ink);
                     let inbox = mail::mailbox_role(id) == "inbox";
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
-                Key::Section(_) | Key::Favourite(_) => {}
+                Key::Account | Key::Section(_) | Key::Favourite(_) => {}
                 Key::TagGroup(_) => {}
             }
         }
@@ -5570,6 +5769,7 @@ fn reader_back_chord(key: &KeyPress) -> bool {
 fn responsive_focus(before: Option<Fid>, reader: bool, back: bool, folded: bool) -> Option<Fid> {
     match before {
         Some(Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails | Fid::AssistantDrawer) if !reader => Some(Fid::List),
+        Some(Fid::List | Fid::ListHead(_) | Fid::RowActions | Fid::EmptyAction) if back => Some(Fid::Reader),
         Some(Fid::ReaderTool(Tool::Back)) if !back => Some(Fid::Reader),
         Some(Fid::Head) if folded => Some(Fid::Tree),
         _ => before,
@@ -5592,6 +5792,11 @@ fn initials(name: &str) -> String {
 /// A top-level system folder row (Inbox, Starred, Drafts, ...: not under "Folders").
 fn top_system(row: &mdshared_ui::outline::Row<Key>) -> bool { row.depth == 0 && matches!(row.id, Key::Folder(_)) }
 
+/// A combined-mailbox row under "Across accounts".
+fn combined_row(row: &mdshared_ui::outline::Row<Key>) -> bool {
+    matches!(&row.id, Key::Folder(id) if crate::unified::is_folder(id))
+}
+
 /// The chevron of a top-level system folder with subfolders: at the row's end (x span of `r`).
 fn tail_chevron(r: Rect, m: &Metrics) -> Rect { Rect::new(r.right() - m.chevron - 10.0, r.y, m.chevron + 10.0, r.h) }
 
@@ -5604,14 +5809,23 @@ fn rgb_of(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
 fn fmt_count(n: usize) -> String { mdshared_app::fmt::count(n as u64) }
 
+/// The pre-composed 16 px glyph of each combined view, including its stacked lower-right mark
+/// and Unread dot (shared across sidebar rows, folded strip, and grouped folder menu, SG-6).
+pub(super) fn combined_folder_glyph(id: &str) -> &'static str {
+    match id {
+        crate::unified::FOLDER_ID => icons::COMBINED_INBOX,
+        crate::unified::UNREAD_FOLDER => icons::COMBINED_UNREAD,
+        crate::unified::STARRED_FOLDER => icons::COMBINED_STAR,
+        crate::shared_mail::ALL_MAIL => icons::COMBINED_ALL_MAIL,
+        _ => icons::COMBINED_INBOX,
+    }
+}
+
 fn draw_sidebar_folder_icon(p: &mut Painter, id: &str, code: &str, size: f32, x: f32, y: f32, ink: Rgb) {
-    let glyph = folder_icon(code);
     if crate::unified::is_folder(id) {
-        // A second outline peeks out behind the base icon, away from the unread badge.
-        p.icon(icons::COMBINED_VIEW_MARK, size, x, y, ink);
-        p.icon(glyph, size * 0.78, x + size * 0.10, y + size * 0.11, ink);
+        p.icon(combined_folder_glyph(id), size, x, y, ink);
     } else {
-        p.icon(glyph, size, x, y, ink);
+        p.icon(folder_icon(code), size, x, y, ink);
     }
 }
 
@@ -6209,6 +6423,13 @@ impl App for Shell {
                 if t != self.hover {
                     let old = std::mem::replace(&mut self.hover, t);
                     self.redraw_targets(cx, old, t);
+                    // Genuine pointer movement into list rows counts as browsing the list.
+                    if (x, y) != self.last_move
+                        && !self.side.dragging() && !self.list.dragging() && !self.reader.selecting
+                        && matches!(t, Some(Target::ListRow(_) | Target::RowControl(..)))
+                    {
+                        self.clear_reader_engaged();
+                    }
                     // resting on a folder fetches its list ahead of the click, on a message its body
                     if matches!(t, Some(Target::TreeRow(_) | Target::ListRow(_) | Target::RowControl(..))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
                 }
@@ -6258,6 +6479,7 @@ impl App for Shell {
                     Some(Target::Title) if self.background => {}
                     Some(Target::Title) => cx.drag_window(),
                     Some(Target::ListRow(r)) => {
+                        self.clear_reader_engaged();
                         self.focus.focus(Fid::List);
                         // A plain click waits for release so a possible drag never opens mail.
                         let row = self.mlist.row_rect(self.list_body(&f), r).unwrap_or_default();
@@ -6292,6 +6514,11 @@ impl App for Shell {
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
                         if let Target::Part(part) = t {
                             self.focus.focus(if part == rp::Part::Details { Fid::ReaderDetails } else { Fid::Reader });
+                            self.engage_reader();
+                        } else if matches!(t, Target::Tool(tool) if tool != Tool::Back) {
+                            self.engage_reader();
+                        } else if matches!(t, Target::RowControl(_, _)) {
+                            self.clear_reader_engaged();
                         }
                         // a pointer press takes the keyboard's ring away from the conversation's cards
                         self.reader.kb_focus = false;
@@ -6301,8 +6528,12 @@ impl App for Shell {
                         if self.reader_shown() && f.reader.contains(x, y) {
                             self.reader.kb_focus = false;
                             self.focus.focus(Fid::Reader);
+                            self.engage_reader();
                             self.reader.press(x, y, cx.mods(), clicks);
-                        } else if self.list_shown() && f.list.contains(x, y) { self.focus.focus(Fid::List); }
+                        } else if self.list_shown() && f.list.contains(x, y) {
+                            self.clear_reader_engaged();
+                            self.focus.focus(Fid::List);
+                        }
                     }
                 }
                 cx.request_redraw_all();
@@ -6317,6 +6548,7 @@ impl App for Shell {
                     // the row is targeted for the menu (alone, when it is not in the selection):
                     // the selection and the reader stay as they are
                     Some(Target::ListRow(r) | Target::RowControl(r, _)) => {
+                        self.clear_reader_engaged();
                         self.mlist.forget_tick();
                         self.mlist.context_press(r);
                         self.focus.focus(Fid::List);
@@ -6328,14 +6560,17 @@ impl App for Shell {
                     // an expanded conversation card's text: the body's menu for that card
                     _ if self.reader_shown() && self.reader.card_text_at(x, y).is_some() => {
                         self.focus.focus(Fid::Reader);
+                        self.engage_reader();
                         if let Some(id) = self.reader.card_text_at(x, y) { self.body_text_menu_of(cx, crate::ui::body_menu::BodyPage::Card(id), (x, y), false); }
                     }
                     _ if self.reader_shown() && self.reader.on_text(x, y) => {
                         self.focus.focus(Fid::Reader);
+                        self.engage_reader();
                         self.body_text_menu(cx, (x, y), false);
                     }
                     _ if self.reader_shown() && f.reader.contains(x, y) && self.reader.is_ready() => {
                         self.focus.focus(Fid::Reader);
+                        self.engage_reader();
                         self.context_menu(cx, (x, y), false);
                     }
                     _ => {}
@@ -6380,12 +6615,13 @@ impl App for Shell {
                 let tree = self.side_parts(f.side).tree;
                 if self.list_shown() && self.list_body(&f).contains(px, py) {
                     if self.mlist.scroll_by(dy) {
+                        self.clear_reader_engaged();
                         self.hover = self.target(cx, px, py);
                         cx.request_redraw(f.list);
                         self.more_if_near_end(cx);
                     }
                 } else if self.reader_shown() && f.reader.contains(px, py) {
-                    if self.reader.wheel(dx, dy) { cx.request_redraw(f.reader); }
+                    if self.reader.wheel(dx, dy) { self.engage_reader(); cx.request_redraw(f.reader); }
                 } else if self.has_folders() && self.folded() && !self.own_side_drawn() {
                     let strip = layout::strip_parts(f.side, &self.m).items;
                     if strip.contains(px, py) {
@@ -6720,7 +6956,7 @@ impl App for Shell {
         } else {
             if meets(damage, f.rail) { self.draw_rail(p, &f); }
             if meets(damage, f.side) || meets(damage, f.side_grip) {
-                self.draw_sidebar(cx, p, &f);
+                self.draw_sidebar(cx.anim(), p, &f);
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
                 if self.auto_sidebar() {
                     p.fill(Rect::new(f.side.right() - layout::SPLIT, f.side.y, layout::SPLIT, f.side.h), pal.line);
@@ -7358,10 +7594,146 @@ mod tests {
         use super::*;
         assert_eq!(responsive_focus(Some(Fid::Reader), false, false, true), Some(Fid::List));
         assert_eq!(responsive_focus(Some(Fid::ReaderTool(Tool::More)), false, false, true), Some(Fid::List));
+        assert_eq!(responsive_focus(Some(Fid::List), true, true, true), Some(Fid::Reader));
+        assert_eq!(responsive_focus(Some(Fid::RowActions), true, true, true), Some(Fid::Reader));
+        assert_eq!(responsive_focus(Some(Fid::EmptyAction), true, true, true), Some(Fid::Reader));
         assert_eq!(responsive_focus(Some(Fid::ReaderTool(Tool::Back)), true, false, false), Some(Fid::Reader));
         assert_eq!(responsive_focus(Some(Fid::Reader), true, false, false), Some(Fid::Reader));
         assert_eq!(responsive_focus(Some(Fid::Head), true, false, true), Some(Fid::Tree));
         assert_eq!(responsive_focus(Some(Fid::Search), false, false, true), Some(Fid::Search));
+    }
+
+    #[test]
+    fn narrowing_keeps_the_reader_open_only_when_the_user_was_reading() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.pane_off = false;
+        sh.responsive = layout::Responsive::at(1280.0);
+        let msg = json!({"id": "nl-1", "subject": "Twelve small tools", "keywords": {}});
+        sh.reader.opening("nl-1", Some(&msg), &[]);
+        sh.reader.shown = rp::Shown::Ready;
+        // Simply selecting a message from the list does not count as reading it.
+        assert!(!sh.reader_engaged);
+        assert!(!sh.should_keep_reader_on_narrow());
+
+        // Engaging the reader (scroll, click, selection, or keyboard focus) marks it for narrow.
+        sh.engage_reader();
+        assert!(sh.reader_engaged);
+        assert!(sh.should_keep_reader_on_narrow());
+
+        // Moving back to the list clears engagement.
+        sh.clear_reader_engaged();
+        assert!(!sh.should_keep_reader_on_narrow());
+
+        // Focus into the reader engages; focus into the list clears.
+        sh.focus.focus(Fid::Reader);
+        sh.sync_reader_engagement_for_focus();
+        assert!(sh.should_keep_reader_on_narrow());
+        sh.focus.focus(Fid::List);
+        sh.sync_reader_engagement_for_focus();
+        assert!(!sh.should_keep_reader_on_narrow());
+
+        // Empty or multi-selection summary never keeps the reader open on narrow.
+        sh.engage_reader();
+        sh.reader.shown = rp::Shown::Many(2);
+        assert!(!sh.should_keep_reader_on_narrow());
+        sh.reader.shown = rp::Shown::Empty;
+        assert!(!sh.should_keep_reader_on_narrow());
+    }
+
+    #[test]
+    fn narrow_back_reopen_pending_delayed_draft_and_removal_transitions() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.responsive = layout::Responsive::at(600.0);
+
+        // 1. NR-03a: Back during an in-flight load must close & invalidate the pending load.
+        let slow_msg = json!({"id": "slow-unread", "subject": "Slow", "keywords": {}});
+        let pending_seq = sh.reader.opening("slow-unread", Some(&slow_msg), &[]);
+        assert_eq!(sh.reader.shown, rp::Shown::Loading);
+        sh.reading = true;
+        sh.reader_engaged = true;
+        assert!(sh.leave_full_reader(), "in-flight load must not be retained on Back");
+        sh.reader.clear(0);
+        assert!(!sh.reader.landed(pending_seq, "slow-unread", Ok(&slow_msg), &[], true),
+            "invalidated pending load must not land or activate after Back");
+        assert!(sh.reader.guard.current().is_none());
+
+        // 2. NR-03b: Back on a ready unread message retains scroll, cancels MarkRead, and
+        //    reopening the same row re-triggers read activation while keeping scroll.
+        let unread_msg = json!({
+            "id": "unread-1", "subject": "Newsletter", "keywords": {},
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "Body text"}},
+        });
+        let load = mail::start_list(json!({}));
+        assert!(mail::restore_rows(load.generation, &[(0, unread_msg.clone())]));
+        let seq = sh.reader.opening("unread-1", Some(&unread_msg), &[]);
+        assert!(sh.reader.landed(seq, "unread-1", Ok(&unread_msg), &[], true));
+        sh.rx.msg = Some(Arc::new(unread_msg.clone()));
+        sh.reader.scroll.set_view((495.0, 600.0));
+        sh.reader.scroll.set_content((495.0, 2000.0));
+        sh.reader.scroll.set_offset((0.0, 420.0));
+        sh.reader.mark.arm("unread-1");
+        sh.timers.arm_in(Timer::MarkRead, std::time::Instant::now(), Duration::from_secs(3));
+        sh.reading = true;
+        sh.reader_engaged = true;
+
+        assert!(!sh.leave_full_reader(), "ready message is retained on Back");
+        assert!(!sh.reading && !sh.reader_engaged);
+        assert!(!sh.timers.is_armed(Timer::MarkRead), "delayed mark cancelled on Back");
+        assert!(sh.reader.mark.0.is_none(), "pending mark cleared on Back");
+        assert_eq!(sh.reader.guard.current(), Some("unread-1"));
+        assert_eq!(sh.reader.scroll.offset().1, 420.0, "reading scroll retained across Back");
+
+        // Reopening the same row runs the full retained reopen path (metadata refresh + activation).
+        let (unread, _plan) = sh.reopen_retained_metadata("unread-1").expect("same row reuses retained reader");
+        assert!(unread, "unread message re-activates read policy on reopen");
+        assert_eq!(sh.reader.scroll.offset().1, 420.0);
+
+        // NR-03b + NR-11: Updating keywords & mailboxIds in the mail store while retained is
+        // reconciled into cached conversation card `unread` flags and `rx.msg` on reopen.
+        let mut conv = crate::ui::thread_view::Conv::new(vec![
+            crate::ui::thread_view::Card { id: "unread-1".into(), unread: false, ..Default::default() },
+        ], "unread-1");
+        conv.cards[0].unread = false;
+        sh.reader.conv = Some(conv);
+        let updated = json!({
+            "id": "unread-1", "subject": "Newsletter",
+            "keywords": {"$mdnsent": true},
+            "mailboxIds": {"junk-box": true},
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "Body text"}},
+        });
+        let load2 = mail::start_list(json!({}));
+        assert!(mail::list_landed_local(load2.generation, crate::jmap::ListPage {
+            emails: vec![updated], total: 1, ..Default::default()
+        }).is_some());
+        let (unread_after, _) = sh.reopen_retained_metadata("unread-1").expect("reopen retained thread");
+        assert!(unread_after, "unread status comes from live mail store");
+        assert!(sh.reader.conv.as_ref().unwrap().cards[0].unread, "NR-03b: card unread flag refreshed from live store");
+        let cached = sh.rx.msg.as_ref().unwrap();
+        assert_eq!(cached["keywords"]["$mdnsent"], true, "NR-11: rx.msg keywords reconciled before receipt check");
+        assert_eq!(cached["mailboxIds"]["junk-box"], true, "NR-11: rx.msg mailboxIds reconciled before receipt check");
+        sh.reader.conv = None;
+
+        // Reopening a different row does not reuse the retained reader.
+        assert!(sh.reopen_retained_metadata("other-row").is_none());
+
+        // 3. Draft: never reused as a plain reader view; must route to composer open.
+        let draft_msg = json!({"id": "draft-1", "subject": "Draft", "keywords": {"$draft": true}});
+        let seq = sh.reader.opening("draft-1", Some(&draft_msg), &[]);
+        assert!(sh.reader.landed(seq, "draft-1", Ok(&draft_msg), &[], true));
+        sh.rx.msg = Some(Arc::new(draft_msg));
+        assert!(sh.retained_reopen("draft-1").is_none(), "drafts must not bypass composer activation");
+
+        // 4. NR-09: Removing the open message (Archive/Delete) closes and detaches the reader.
+        sh.reading = true;
+        sh.reader.clear(0);
+        assert!(sh.leave_full_reader());
+        assert!(!sh.reading && sh.reader.guard.current().is_none());
     }
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};
@@ -7578,6 +7950,178 @@ mod tests {
         assert_eq!(super::initials("support@example.org"), "SU");
         assert_eq!(super::initials("Robin (work)"), "RW");
         assert_eq!(super::initials(""), "?");
+    }
+
+    #[test]
+    fn combined_sidebar_icons_are_distinct_and_render_with_stacked_mark() {
+        use mdshared_ui::gfx::{Gfx, Painter};
+        use std::collections::HashSet;
+
+        let ids = [
+            crate::unified::FOLDER_ID,
+            crate::unified::UNREAD_FOLDER,
+            crate::unified::STARRED_FOLDER,
+            crate::shared_mail::ALL_MAIL,
+        ];
+        let glyphs: HashSet<&str> = ids.iter().map(|id| super::combined_folder_glyph(id)).collect();
+        assert_eq!(glyphs.len(), 4, "each combined view has its own distinct glyph");
+        for id in ids {
+            assert!(super::combined_folder_glyph(id).contains(super::icons::COMBINED_VIEW_MARK),
+                "{id} menu/sidebar glyph must include the stacked mark (SG-6)");
+        }
+        assert!(super::combined_folder_glyph(crate::unified::UNREAD_FOLDER).contains("M11.3 2.3a0.8 0.8"),
+            "combined Unread glyph must include the unread dot (SG-6)");
+
+        let mut gfx = Gfx::new();
+        for scale in [1.0_f32, 1.5_f32] {
+            for dark in [false, true] {
+                let pal = super::Colours::new(dark).pal;
+                let mut render = |id: &str, code: &str| {
+                    let side = (24.0 * scale).ceil() as u32;
+                    let mut bmp = mdshared_text::Bitmap::new(side, side);
+                    bmp.clear(pal.title);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                    super::draw_sidebar_folder_icon(&mut p, id, code, 16.0, 12.0, 12.0, pal.muted);
+                    bmp.pixels
+                };
+                let plain_inbox = render("inbox", "\u{E715}");
+                let plain_star = render(crate::mail::STARRED, "\u{E734}");
+                let all_inboxes = render(crate::unified::FOLDER_ID, "\u{E715}");
+                let all_starred = render(crate::unified::STARRED_FOLDER, "\u{E734}");
+                let all_unread = render(crate::unified::UNREAD_FOLDER, "\u{E8C3}");
+                let all_mail = render(crate::shared_mail::ALL_MAIL, "\u{E119}");
+                assert_ne!(all_inboxes, plain_inbox, "combined All inboxes differs from plain Inbox ({scale}x dark={dark})");
+                assert_ne!(all_starred, plain_star, "combined Starred differs from plain Starred ({scale}x dark={dark})");
+                assert_ne!(all_inboxes, all_unread);
+                assert_ne!(all_inboxes, all_mail);
+                assert_ne!(all_unread, all_mail);
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_groups_and_folded_list_head_layout_at_smallest_window_and_150_percent_text() {
+        use super::{layout, list_head::HeadPart, winmenu::WinMenu, Key, Metrics, Rect, Session, Shell};
+        use mdshared_ui::{gfx::{Gfx, Painter}, menu::Menu};
+
+        let prefs_150 = crate::settings::Settings::with_prefs(
+            serde_json::Map::from_iter([("fontSize".into(), serde_json::json!("xx-large"))]),
+        );
+        let mut m150 = Metrics::DEFAULT;
+        m150.apply_readability(&prefs_150);
+        assert!((m150.text_scale - 1.5).abs() < 1e-6, "xx-large must exercise 150% text scale, got {}", m150.text_scale);
+
+        for dark in [false, true] {
+            for m in [Metrics::DEFAULT, m150] {
+                let mut sh = Shell::new(true);
+                sh.col = super::Colours::new(dark);
+                sh.m = m;
+                sh.session = Session::Demo { account: 0 };
+                sh.accounts = vec![super::Account {
+                    name: "Robin Ashgrove".into(),
+                    email: "robin@example.com".into(),
+                    unread: 23,
+                    login: crate::oauth::LoginId::from_entry(&serde_json::json!({"user": "robin@example.com"})),
+                    needs_attention: false,
+                    demo_index: Some(0),
+                }];
+                // SG-4: centralized tree_account suppresses Key::Account when sidebarAccountHead is on.
+                sh.show_head = true;
+                assert!(sh.tree_account().is_none(), "no duplicate account switcher when show_head is on");
+                sh.show_head = false;
+                assert!(sh.tree_account().is_some());
+
+                // Formatted count "\u{25CF}" (dot style) exercises SG-5 in the grouped folder menu.
+                let rows = vec![
+                    crate::mail::Folder { id: crate::unified::FOLDER_ID.into(), name: "All inboxes".into(), unread: 39, count: "\u{25CF}".into(), ..Default::default() },
+                    crate::mail::Folder { id: crate::unified::UNREAD_FOLDER.into(), name: "Unread".into(), ..Default::default() },
+                    crate::mail::Folder { id: crate::unified::STARRED_FOLDER.into(), name: "Starred across accounts".into(), ..Default::default() },
+                    crate::mail::Folder { id: crate::shared_mail::ALL_MAIL.into(), name: "All mail".into(), ..Default::default() },
+                    crate::mail::Folder { id: "inbox".into(), name: "Inbox".into(), unread: 23, count: "\u{25CF}".into(), ..Default::default() },
+                    crate::mail::Folder { id: "projects".into(), name: "Projects".into(), ..Default::default() },
+                ];
+                let tags = vec![crate::mail::Tag { id: "work".into(), name: "Work".into(), ..Default::default() }];
+                sh.tree.set_combined_cross_account(false);
+                sh.tree.set_account(sh.tree_account());
+                sh.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || f.id == "inbox");
+                sh.open = Some(crate::unified::STARRED_FOLDER.into());
+                assert_eq!(sh.list_title(), "Starred across accounts");
+                assert_eq!(sh.tree.sidebar_label(&Key::Folder(crate::unified::STARRED_FOLDER.into())), "Starred");
+
+                // Combined views and Account row are not mail drop targets; regular folders are.
+                assert!(sh.drop_target_for(&Key::Folder(crate::unified::FOLDER_ID.into())).is_none());
+                assert!(sh.drop_target_for(&Key::Folder(crate::unified::STARRED_FOLDER.into())).is_none());
+                assert!(sh.drop_target_for(&Key::Account).is_none());
+                assert!(sh.drop_target_for(&Key::Folder("projects".into())).is_some());
+
+                // SG-1 / SG-5 / SG-6: folder menu items use scope-aware heading, formatted count, and combined glyph.
+                let anchor = Rect::new(60.0, 40.0, 120.0, 32.0);
+                let local_menu = Menu::new_marked(sh.build_folder_menu_items(anchor), 0.0, 0.0, false);
+                assert_eq!(local_menu.items[0].label, "Combined views");
+                assert_eq!(local_menu.items[1].hint, "\u{25CF}", "folder menu must use formatted folder count (SG-5)");
+                assert_eq!(local_menu.items[1].icon, super::icons::COMBINED_INBOX, "menu icon must include stacked mark (SG-6)");
+                assert_eq!(local_menu.items[2].icon, super::icons::COMBINED_UNREAD, "Unread menu icon must include dot + stacked mark (SG-6)");
+                sh.tree.set_combined_cross_account(true);
+                let cross_menu = Menu::new_marked(sh.build_folder_menu_items(anchor), 0.0, 0.0, false);
+                assert_eq!(cross_menu.items[0].label, "Across accounts");
+
+                // Smallest window (520 x 480): auto-folded strip + folded list head with folder-menu chevron.
+                sh.responsive = sh.responsive.resized(520.0);
+                assert!(sh.folded());
+                let f_folded = sh.layout_frame(520.0, 480.0, &m);
+                let strip = layout::strip_parts(f_folded.side, &m);
+                assert!(strip.compose.w > 0.0 && strip.items.h > 0.0 && strip.unfold.w > 0.0);
+                let head = Rect::new(f_folded.list.x, f_folded.list.y, f_folded.list.w, m.pane_head);
+                let mut bmp = mdshared_text::Bitmap::new(520, 480);
+                let mut gfx = Gfx::new();
+                let mut anim = mdshared_ui::anim::Animator::new();
+                bmp.clear(sh.col.pal.page);
+                {
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    sh.draw_sidebar(&mut anim, &mut p, &f_folded);
+                    sh.draw_list_head(&mut p, head);
+                }
+                let name_rect = sh.head_rect(HeadPart::Name).expect("list title rect");
+                let more_rect = sh.head_rect(HeadPart::More).expect("more button rect");
+                assert!(name_rect.right() <= more_rect.x, "folded list title + chevron must not overlap More at 520x480");
+                // SG-3: folded list title is a keyboard stop when the folder menu is available.
+                assert!(sh.head_stops().contains(&HeadPart::Name), "folded list title must be a keyboard stop (SG-3)");
+
+                // SG-8: render the grouped folder menu in both themes at 100% and 150% text scale.
+                let menu_items = sh.build_folder_menu_items(name_rect);
+                let mut menu = WinMenu::Flat(Menu::new_marked(menu_items, name_rect.x, name_rect.bottom() + 2.0, false).around(name_rect).min_width(280.0));
+                let before_menu = bmp.pixels.clone();
+                {
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    menu.draw(&mut p, &sh.col.pal, Rect::new(0.0, 0.0, 520.0, 480.0), mdshared_ui::menu::Look::default(), false);
+                }
+                assert_ne!(bmp.pixels, before_menu, "folder menu must paint (dark={dark}, scale={})", m.text_scale);
+
+                // Smallest window (520 x 480) with sidebar temporarily opened via compact_side_open.
+                sh.compact_side_open = true;
+                assert!(!sh.folded());
+                let f_open = sh.layout_frame(520.0, 480.0, &m);
+                let parts = sh.side_parts(f_open.side);
+                assert!(parts.compose.w > 0.0 && parts.tree.h > 0.0 && parts.fold.w > 0.0);
+                let mut bmp_open = mdshared_text::Bitmap::new(520, 480);
+                bmp_open.clear(sh.col.pal.page);
+                let empty_open = bmp_open.pixels.clone();
+                {
+                    let mut p = Painter::new(&mut bmp_open, &mut gfx, 1.0);
+                    sh.draw_sidebar(&mut anim, &mut p, &f_open);
+                    sh.draw_list_head(&mut p, Rect::new(f_open.list.x, f_open.list.y, f_open.list.w, m.pane_head));
+                }
+                assert_ne!(bmp_open.pixels, empty_open, "open sidebar must paint (dark={dark}, scale={})", m.text_scale);
+                assert!(!sh.head_stops().contains(&HeadPart::Name), "unfolded list title is not a folder-menu stop");
+
+                // SG-2: arrow traversal inside the temporarily opened compact sidebar keeps it open;
+                // only explicit activation folds it.
+                assert!(sh.tree.outline.key(mdshared_ui::outline::Key::Down, 10));
+                assert!(sh.compact_side_open, "arrow traversal must not auto-fold compact sidebar (SG-2)");
+                assert!(sh.finish_compact_activation(), "explicit activation folds compact sidebar");
+                assert!(!sh.compact_side_open);
+            }
+        }
     }
 }
 

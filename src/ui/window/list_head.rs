@@ -427,7 +427,11 @@ impl Shell {
     pub(super) fn head_part(&mut self, cx: &mut Cx<'_, Msg>, part: HeadPart) {
         let rect = self.head_rect(part).unwrap_or_default();
         match part {
-            HeadPart::Name => {}
+            HeadPart::Name => {
+                if self.folder_menu_available() {
+                    self.open_folder_menu(cx, rect);
+                }
+            }
             HeadPart::Tab(t) => if t != self.tab { self.tab = t; self.relist(cx); },
             HeadPart::Refresh => self.refresh_mail(cx),
             HeadPart::Retry => self.retry_now(cx),
@@ -535,9 +539,18 @@ impl Shell {
         self.head_geo.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
     }
 
-    /// The head's keyboard stops, in order (the name is not one).
+    /// Whether the list title acts as a folded folder-menu trigger (SG-3).
+    pub(super) fn folder_menu_available(&self) -> bool {
+        self.folded() && self.has_folders() && !self.selection_bar()
+            && self.searching.is_none() && self.search.text().trim().is_empty()
+    }
+
+    /// The head's keyboard stops, in order (the name is a stop when the folded folder menu is available).
     pub(super) fn head_stops(&self) -> Vec<HeadPart> {
-        self.head_geo.iter().map(|(p, _)| *p).filter(|p| *p != HeadPart::Name).collect()
+        let folder_btn = self.folder_menu_available();
+        self.head_geo.iter().map(|(p, _)| *p)
+            .filter(|p| *p != HeadPart::Name || folder_btn)
+            .collect()
     }
 
     pub(super) fn head_rect(&self, part: HeadPart) -> Option<Rect> {
@@ -564,17 +577,26 @@ impl Shell {
             HeadPart::Tab(t), p.measure(Face::Semibold, m.text_small, t.label()) + 2.0 * SWITCH_PAD,
         )).collect();
         actions.push((HeadPart::Refresh, BTN));
-        let name_min = p.measure(Face::Semibold, m.text_title, &name).min(64.0);
+        let folder_menu_btn = self.folder_menu_available();
+        let chev_w = if folder_menu_btn { 18.0 } else { 0.0 };
+        let name_min = p.measure(Face::Semibold, m.text_title, &name).min(64.0) + chev_w;
         let room = more.x - GAP - head.x - PAD_L - 8.0 - GAP;
         let widths = actions.iter().map(|(_, w)| w + GAP).collect::<Vec<_>>();
         let shown = layout::toolbar_prefix(room - name_min, &widths, 0.0, false);
         self.head_hidden.extend(actions[shown..].iter().map(|(p, _)| *p));
         let tabs_w: f32 = widths[..shown].iter().sum();
         let room = (room - tabs_w).max(0.0);
-        let name_w = p.measure(Face::Semibold, m.text_title, &name).min(room);
-        let nr = Rect::new(head.x + PAD_L, head.y, name_w, head.h);
-        p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), &name, pal.text, name_w + 1.0);
-        self.head_geo.push((HeadPart::Name, nr));
+        let text_w = p.measure(Face::Semibold, m.text_title, &name).min((room - chev_w).max(0.0));
+        let nr = Rect::new(head.x + PAD_L, head.y, text_w + chev_w, head.h);
+        let btn = Rect::new((nr.x - 6.0).max(head.x), (head.cy() - SWITCH_H / 2.0).round(), nr.w + 10.0, SWITCH_H);
+        if folder_menu_btn {
+            self.part_fill(p, btn, HeadPart::Name);
+        }
+        p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), &name, pal.text, text_w + 1.0);
+        if folder_menu_btn {
+            p.icon(glyph::DOWN, 12.0, nr.x + text_w + 10.0, nr.cy(), pal.muted);
+        }
+        self.head_geo.push((HeadPart::Name, if folder_menu_btn { btn } else { nr }));
         let mut x = nr.right() + 8.0 + GAP;
         let y = (head.cy() - SWITCH_H / 2.0).round();
         for t in Tab::ALL {
@@ -716,6 +738,96 @@ impl Shell {
         let ink = if self.hover == Some(Target::ListHead(part)) { self.col.pal.text } else { self.col.pal.muted };
         p.icon(icon, self.m.icon, r.cx(), r.cy(), ink);
         self.head_geo.push((part, r));
+    }
+
+    /// Builds the items for the grouped folder menu under the folded list title
+    /// (fx-mail-sidebar-groups: scope-aware combined heading, then the active account's folders and tags).
+    pub(super) fn build_folder_menu_items(&self, anchor: Rect) -> Vec<MarkedItem<Pick>> {
+        use crate::ui::folder_tree::Section;
+        let mut items: Vec<MarkedItem<Pick>> = Vec::new();
+        let has_combined = self.tree.has_combined();
+        if has_combined {
+            items.push(Item::new(Pick::NavFolder(String::new()), self.tree.section_label(Section::AcrossAccounts)).heading());
+            for key in self.tree.outline.children(Some(&Key::Section(Section::AcrossAccounts))) {
+                let Key::Folder(id) = key else { continue };
+                let label = menu::escape_access(&self.tree.sidebar_label(key));
+                let hint = self.tree.folder(id).map(|f| f.count.clone()).unwrap_or_default();
+                let on = self.open.as_deref() == Some(id.as_str()) && self.open_tag.is_none();
+                let icon = combined_folder_glyph(id);
+                items.push(Item::new(Pick::NavFolder(id.clone()), label).icon(icon).hint(hint).checked(on).into());
+            }
+        }
+        if let Some(a) = self.accounts.get(self.active) {
+            let mut acct = Item::new(Pick::OpenAccountMenu(anchor), menu::escape_access(&a.email));
+            if has_combined { acct = acct.sep(); }
+            items.push(MarkedItem::from(acct).lead(menu::Lead::Tile { text: initials(&a.name), fill: self.col.tile(&a.name) }));
+        }
+        fn push_folder(sh: &Shell, key: &Key, depth: usize, items: &mut Vec<MarkedItem<Pick>>) {
+            let Key::Folder(id) = key else { return };
+            let Some(f) = sh.tree.folder(id) else { return };
+            let prefix = "  ".repeat(depth);
+            let label = format!("{prefix}{}", menu::escape_access(&f.name));
+            let on = sh.open.as_deref() == Some(id.as_str()) && sh.open_tag.is_none();
+            items.push(Item::new(Pick::NavFolder(id.clone()), label)
+                .icon(folder_icon(&f.icon)).hint(f.count.clone()).checked(on).into());
+            if sh.tree.outline.is_expanded(key) {
+                for child in sh.tree.outline.children(Some(key)) {
+                    push_folder(sh, child, depth + 1, items);
+                }
+            }
+        }
+        for key in self.tree.outline.children(None) {
+            if matches!(key, Key::Folder(_)) {
+                push_folder(self, key, 0, &mut items);
+            }
+        }
+        let user_folders = self.tree.outline.children(Some(&Key::Section(Section::Folders)));
+        if !user_folders.is_empty() {
+            items.push(Item::new(Pick::NavFolder(String::new()), Section::Folders.label()).sep().heading());
+            for key in user_folders {
+                push_folder(self, key, 0, &mut items);
+            }
+        }
+        let tags = self.tree.outline.children(Some(&Key::Section(Section::Tags)));
+        if !tags.is_empty() {
+            items.push(Item::new(Pick::NavTag(String::new()), Section::Tags.label()).sep().heading());
+            fn push_tag(sh: &Shell, key: &Key, depth: usize, items: &mut Vec<MarkedItem<Pick>>) {
+                match key {
+                    Key::Tag(id) => {
+                        let prefix = "  ".repeat(depth);
+                        let label = format!("{prefix}{}", menu::escape_access(&sh.tree.label(key)));
+                        let on = sh.open_tag.as_deref() == Some(id.as_str());
+                        items.push(Item::new(Pick::NavTag(id.clone()), label).icon(icons::TAG).checked(on).into());
+                        if sh.tree.outline.is_expanded(key) {
+                            for child in sh.tree.outline.children(Some(key)) {
+                                push_tag(sh, child, depth + 1, items);
+                            }
+                        }
+                    }
+                    Key::TagGroup(_) => {
+                        for child in sh.tree.outline.children(Some(key)) {
+                            push_tag(sh, child, depth, items);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for key in tags {
+                push_tag(self, key, 0, &mut items);
+            }
+        }
+        items
+    }
+
+    /// Opens a grouped folder menu under the list title when the sidebar is folded.
+    pub(super) fn open_folder_menu(&mut self, cx: &mut Cx<'_, Msg>, anchor: Rect) {
+        let items = self.build_folder_menu_items(anchor);
+        if items.is_empty() { return; }
+        let mut m = Menu::new_marked(items, anchor.x, anchor.bottom() + 2.0, false).around(anchor).min_width(280.0);
+        m.set_high_contrast(cx.high_contrast());
+        self.menu = Some(winmenu::WinMenu::Flat(m));
+        self.head_menu = Some(HeadPart::Name);
+        self.tip_hide();
     }
 
     /// A head part's hover or pressed fill; pressed too while the menu it opened is up.

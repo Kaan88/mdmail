@@ -289,7 +289,11 @@ impl Shell {
             }
             Target::TreeRow(i) => {
                 let row = self.tree.outline.visible().get(i)?;
-                let text = unified_folder_tip(&row.id)?;
+                let text = match &row.id {
+                    Key::Account => "Switch account".to_string(),
+                    Key::Section(crate::ui::folder_tree::Section::AcrossAccounts) => "Show or hide the combined views".to_string(),
+                    _ => unified_folder_tip(&row.id)?,
+                };
                 let rect = self.target_rect(cx, Target::TreeRow(i))?;
                 over(format!("{BESIDE}tree:{i}"), text, rect)
             }
@@ -298,7 +302,15 @@ impl Shell {
                 let items = layout::strip_parts(f.side, &self.m).items;
                 let r = rp::clip_to_view(self.strip_rect(items, i)?, items)?;
                 let n = self.tree.unread(&k);
-                let label = unified_folder_tip(&k).unwrap_or_else(|| self.tree.label(&k));
+                let label = unified_folder_tip(&k).unwrap_or_else(|| {
+                    let base = self.tree.label(&k);
+                    if self.tree.has_combined() && matches!(k, Key::Folder(_)) {
+                        if let Some((_, email)) = self.tree.account() {
+                            return format!("{base} in {email}");
+                        }
+                    }
+                    base
+                });
                 let text = if n > 0 { format!("{label} \u{b7} {n}") } else { label };
                 over(format!("{BESIDE}strip:{i}"), text, r)
             }

@@ -950,7 +950,10 @@ impl Shell {
                 }
             }
             "enableCalendarTasks" => self.cal_sync(),
-            "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
+            "sidebarAccountHead" => {
+                self.show_head = settings::Settings::load().bool("sidebarAccountHead", false);
+                self.folders_changed(cx);
+            }
             "disableThreading" => {
                 self.close_reader(cx);
                 self.relist(cx);
@@ -965,7 +968,10 @@ impl Shell {
             | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" | "hideUnsubscribedFolders" => self.folders_changed(cx),
             // the Email tags section: a tag's name or colour changed (the page saved it)
             k if k.starts_with("tag.") => self.folders_changed(cx),
-            "unifiedCrossAccount" if mail::showing_unified() => { self.reload_list(); }
+            "unifiedCrossAccount" => {
+                self.folders_changed(cx);
+                if mail::showing_unified() { self.reload_list(); }
+            }
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
             // Settings > Files: an open Files page follows (its layout, order, icons, hidden files)
             k if k.starts_with("files:") => {

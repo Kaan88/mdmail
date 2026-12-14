@@ -101,6 +101,11 @@ pub enum WebEvent {
     Revealed(u64),
     /// Trusted input in the page which may not have a host action.
     Input,
+    /// The user scrolled, clicked, selected or focused inside show `n`.
+    Engaged(u64),
+    /// A conversation HTML card finished rewrapping after a width change and reports the new
+    /// vertical offset (CSS px) of the anchored DOM line inside show `n`.
+    Anchor(u64, f32),
     /// A shortcut pressed in the page.
     Key { name: KeyName, mods: Mods, repeat: bool },
     /// A link was clicked (or a navigation was refused and wants the browser).
@@ -524,6 +529,19 @@ fn send_input(tag: u32, show: u64, ev: WebEvent) {
 }
 
 
+#[cfg(any(test, windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+fn parse_engaged(s: &str) -> Option<WebEvent> {
+    s.strip_prefix("engaged:").and_then(|n| n.parse().ok()).map(WebEvent::Engaged)
+}
+
+#[cfg(any(test, windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+fn parse_anchor(s: &str) -> Option<WebEvent> {
+    let (seq, y) = s.strip_prefix("anchor:")?.split_once(':')?;
+    let seq = seq.parse().ok()?;
+    let y: f32 = y.parse().ok()?;
+    (y.is_finite() && y >= 0.0).then_some(WebEvent::Anchor(seq, y))
+}
+
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
     let ev = if b == "shell" { Some(WebEvent::Shell) }
@@ -543,6 +561,8 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let Some(m) = b.strip_prefix("height:") { measured(m); None }
         else if let Some(m) = b.strip_prefix("resize:") { measured(m).map(WebEvent::Revealed) }
         else if b == "input" { Some(WebEvent::Input) }
+        else if let Some(ev) = parse_engaged(b) { Some(ev) }
+        else if let Some(ev) = parse_anchor(b) { Some(ev) }
         else if let Some(k) = b.strip_prefix("key:") {
             if let Some((show, key)) = page_input(k) {
                 if let Some(event) = page_key(key) { send_input(tag, show, event); }
@@ -1640,7 +1660,10 @@ mod imp {
         pub fn links_off(&self) -> bool { self.links_off.get() }
 
         /// Scrolls the page to `y` CSS px (the part of a conversation's page the view shows).
-        pub fn at(&mut self, y: f32) { self.run(format!("window.__bb.at({})", y.max(0.0).round())); }
+        /// When `keep_anchor` is true (resize restoration), the DOM reading anchor is preserved.
+        pub fn at(&mut self, y: f32, keep_anchor: bool) {
+            self.run(format!("window.__bb.at({},{})", y.max(0.0).round(), if keep_anchor { 1 } else { 0 }));
+        }
 
         /// Loads a message page (hidden until laid out; the message before goes from view at
         /// once). Answers its show number.
@@ -1953,7 +1976,7 @@ impl MailWeb {
     pub fn set_links_off(&self, _on: bool) {}
     pub fn monitor_link_check(&mut self, _on: bool) {}
     pub fn links_off(&self) -> bool { false }
-    pub fn at(&mut self, _y: f32) {}
+    pub fn at(&mut self, _y: f32, _keep_anchor: bool) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn show_under(&mut self, _html: &str, _script: bool, _bg: &str, _under: Under) -> u64 { 0 }
@@ -2088,5 +2111,19 @@ mod tests {
         assert_eq!(placement(slot, false, false), Place::Hidden);
         assert!(all_black(&[0, 0, 0, 255, 1, 2, 3, 255]));
         assert!(!all_black(&[200, 0, 0, 255]));
+    }
+
+    #[test]
+    fn engaged_ipc_message_parses_show_sequence() {
+        assert_eq!(parse_engaged("engaged:42"), Some(WebEvent::Engaged(42)));
+        assert_eq!(parse_engaged("engaged:0"), Some(WebEvent::Engaged(0)));
+        assert_eq!(parse_engaged("engaged:bad"), None);
+        assert_eq!(parse_engaged("engaged:"), None);
+        assert_eq!(parse_engaged("other:42"), None);
+        assert_eq!(parse_anchor("anchor:7:320"), Some(WebEvent::Anchor(7, 320.0)));
+        assert_eq!(parse_anchor("anchor:7:0"), Some(WebEvent::Anchor(7, 0.0)));
+        assert_eq!(parse_anchor("anchor:7:-5"), None);
+        assert_eq!(parse_anchor("anchor:7:NaN"), None);
+        assert_eq!(parse_anchor("anchor:bad:10"), None);
     }
 }
