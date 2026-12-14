@@ -87,7 +87,9 @@ jobs:
         shell: pwsh
         env:
           MDMAIL_SERVO_LIBRARY: ${{ runner.temp }}\mdmail-servo\mdmail_servo.dll
-        run: cargo test --release --features servo-reader -j 4
+        run: |
+          $env:PATH = "$env:RUNNER_TEMP\mdmail-servo;$env:PATH"
+          cargo test --release --features servo-reader -j 4
       - name: Build
         run: cargo build --release --features servo-reader -j 4
       - name: mdmail.exe carries the release version (Hub reads it)

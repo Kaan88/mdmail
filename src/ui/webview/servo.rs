@@ -83,6 +83,8 @@ enum State {
 thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State::Untried) };
     static HANDLERS: RefCell<HashMap<u64, Handler>> = RefCell::new(HashMap::new());
+    /// Whether at least one Servo shell page has reported ready (`shell`).
+    static SHELL_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why the Servo pages stopped for the rest of the run (a page crashed).
     static STOPPED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -141,13 +143,17 @@ pub fn engine() -> Result<&'static abi::Api, String> {
 /// Whether the engine started (without trying to start it).
 pub fn started() -> bool { STATE.with(|s| matches!(*s.borrow(), State::Ready(_))) }
 
-/// For the automation's `reader` probe: "servo", "servo untried" or "servo failed: why".
+/// Marks that a Servo shell page finished starting up.
+pub fn mark_running() { SHELL_READY.with(|r| r.set(true)); }
+
+/// For the automation's `reader` probe: "never tried", "starting", "running", "failed: <reason>",
+/// or "stopped: <reason>".
 pub fn status() -> String {
-    if let Some(why) = STOPPED.with(|s| s.borrow().clone()) { return format!("servo stopped: {why}"); }
+    if let Some(why) = STOPPED.with(|s| s.borrow().clone()) { return format!("stopped: {why}"); }
     STATE.with(|s| match &*s.borrow() {
-        State::Ready(_) => "servo".into(),
-        State::Untried => "servo untried".into(),
-        State::Failed(e) => format!("servo failed: {e}"),
+        State::Ready(_) => if SHELL_READY.with(|r| r.get()) { "running".into() } else { "starting".into() },
+        State::Untried => "never tried".into(),
+        State::Failed(e) => format!("failed: {e}"),
     })
 }
 

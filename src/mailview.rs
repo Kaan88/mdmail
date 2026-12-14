@@ -628,8 +628,7 @@ fn quiet_pass(html: &str, faithful: bool) -> std::borrow::Cow<'_, str> {
     const RAW: &[&str] = &["script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "textarea", "title"];
     let b = html.as_bytes();
     let lower = html.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut copied = 0;
+    let mut edits: Vec<(usize, &'static str)> = Vec::new();
     let mut i = 0;
     while let Some(k) = html[i..].find('<').map(|k| k + i) {
         i = k + 1;
@@ -672,14 +671,9 @@ fn quiet_pass(html: &str, faithful: bool) -> std::borrow::Cow<'_, str> {
             if !aside.is_empty() {
                 // a picture whose own source went is a placeholder (one whose srcset alone went shows its local copy)
                 let placeholder = img && attrs.iter().any(|a| a.name == "src" && !own(a)) && !attrs.iter().any(|a| a.name == "data-blocked");
-                out.push_str(&html[copied..j]);
-                if placeholder { out.push_str(" data-blocked"); }
-                copied = j;
+                if placeholder { edits.push((j, " data-blocked")); }
                 for a in aside {
-                    out.push_str(&html[copied..a.start]);
-                    out.push_str("data-blocked-");
-                    out.push_str(&html[a.start..a.name_end]);
-                    copied = a.name_end;
+                    edits.push((a.start, "data-blocked-"));
                 }
             }
         }
@@ -695,7 +689,17 @@ fn quiet_pass(html: &str, faithful: bool) -> std::borrow::Cow<'_, str> {
             i = e;
         }
     }
-    if copied == 0 { return std::borrow::Cow::Borrowed(html); }
+    if edits.is_empty() { return std::borrow::Cow::Borrowed(html); }
+    edits.sort_by_key(|&(pos, _)| pos);
+    edits.dedup();
+    let mut out = String::with_capacity(html.len() + edits.len() * 14);
+    let mut copied = 0;
+    for (pos, ins) in edits {
+        if pos < copied { continue; }
+        out.push_str(&html[copied..pos]);
+        out.push_str(ins);
+        copied = pos;
+    }
     out.push_str(&html[copied..]);
     std::borrow::Cow::Owned(out)
 }
@@ -1680,6 +1684,18 @@ mod blocked_image_tests {
         assert!(o.contains("<img data-blocked=\"1\" data-blocked-src=\"http://e.x/a.png\" role=\"img\""), "the label sits where alt was: {o}");
         // a name without a value and an alt-less picture
         assert!(blocked_images("<img src=http://e.x/a.png>").contains("data-blocked-src=http://e.x/a.png"));
+    }
+
+    #[test]
+    fn quiet_remote_handles_overlapping_nested_tags_in_comments_without_panicking() {
+        // S03 regression: a nested image-like tag inside a quoted attribute inside commented HTML
+        // must not panic in the second (!faithful) pass when tag ranges overlap.
+        let h = "<!-- <img alt=\"<img src=https://a.test/1.png>\" src=\"https://b.test/2.png\"> -->";
+        let o = super::quiet_remote(h);
+        assert!(!o.contains(" src=\"https://b.test/2.png\""), "outer src blocked: {o}");
+        assert!(!o.contains(" src=https://a.test/1.png"), "inner src blocked: {o}");
+        assert!(o.contains("data-blocked-src=\"https://b.test/2.png\""), "{o}");
+        assert!(o.contains("data-blocked-src=https://a.test/1.png"), "{o}");
     }
 }
 

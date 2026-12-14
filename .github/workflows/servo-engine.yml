@@ -67,7 +67,9 @@ jobs:
         env:
           CARGO_TARGET_DIR: D:\mdmail-target
           MDMAIL_SERVO_LIBRARY: D:\dist\mdmail-servo\mdmail_servo.dll
-        run: cargo test --release --locked --features servo-reader -j 4
+        run: |
+          $env:PATH = "D:\dist\mdmail-servo;$env:PATH"
+          cargo test --release --locked --features servo-reader -j 4
       - uses: actions/upload-artifact@v4
         with:
           name: mdmail-servo-windows

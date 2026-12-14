@@ -150,9 +150,12 @@ impl Shell {
                 let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
                 let at = if webview::layers_active() { self.page_at(cx, point.0, point.1) } else { None };
                 let mut out = false;
-                for (r, _) in self.shown_pages() {
-                    if Some(r) == at { continue; }
-                    if let Some(w) = self.page_web(r).filter(|w| w.servo_has_keyboard()) { w.focus(false); out = true; }
+                if at != Some(PageRef::Reader) {
+                    if let Some(w) = self.web.as_ref().filter(|w| w.servo_has_keyboard()) { w.focus(false); out = true; }
+                }
+                for cw in &self.rx.cards.webs {
+                    if at == Some(PageRef::Card(cw.tag)) { continue; }
+                    if cw.web.servo_has_keyboard() { cw.web.focus(false); out = true; }
                 }
                 if out { self.rx.web_focus = false; }
                 false

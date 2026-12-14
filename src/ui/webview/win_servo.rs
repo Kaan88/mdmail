@@ -14,6 +14,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
@@ -119,10 +122,16 @@ impl Screen {
     }
 }
 
+/// Maximum time to wait for a newly created Servo view's shell page to report ready before
+/// falling back to WebView2.
+const SHELL_START_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// One page drawn by Servo, as a layer.
 pub struct ServoWeb {
     view: View,
     screen: Rc<Screen>,
+    /// Set once the shell posts `"shell"` or this view is dropped (stops the startup timeout).
+    shell_done: Arc<AtomicBool>,
     /// The layer, until the page is let go of ([`Self::forget`] takes it out itself; a drop
     /// leaves it for the next draw, `win_layer::reap`).
     layer: Cell<Option<LayerId>>,
@@ -153,9 +162,17 @@ impl ServoWeb {
         let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default) });
         let heard = screen.clone();
         let shell_token = token.clone();
+        let shell_done = Arc::new(AtomicBool::new(false));
+        let shell_flag = shell_done.clone();
         let scale = cx.scale();
         let view = View::new(FIRST_SIZE.0, FIRST_SIZE.1, scale, move |ev| match ev {
-            Event::Message(m) => if let Some(b) = servo::shell_post(m, &shell_token) { ipc("", b) },
+            Event::Message(m) => if let Some(b) = servo::shell_post(m, &shell_token) {
+                if b == "shell" {
+                    shell_flag.store(true, Ordering::Release);
+                    servo::mark_running();
+                }
+                ipc("", b);
+            },
             Event::Frame => heard.present(),
             Event::Cursor(n) => {
                 let c = servo::cursor(n);
@@ -180,10 +197,12 @@ impl ServoWeb {
         })?;
         screen.view.set(view.id());
         view.set_remote(false);
-        view.load(&crate::mailview::gtk_shell_html(&token));
+        if view.load(&crate::mailview::gtk_shell_html(&token)) == 0 {
+            return Err("Servo could not load the shell".into());
+        }
         let layer = cx.create_layer().map_err(|e| format!("layer: {e}"))?;
         let web = ServoWeb {
-            view, screen, layer: Cell::new(Some(layer)), size: Cell::new(FIRST_SIZE), scale: Cell::new(scale),
+            view, screen, shell_done: shell_done.clone(), layer: Cell::new(Some(layer)), size: Cell::new(FIRST_SIZE), scale: Cell::new(scale),
             dev: Cell::new((0, 0, 0, 0)), slot: Cell::new(None), visible: Cell::new(true), put_now: Cell::new(false),
             refused: Cell::new(false), keyboard: Cell::new(false), remote_next: Cell::new(None),
         };
@@ -192,6 +211,18 @@ impl ServoWeb {
             cx.remove_layer(layer);
             return Err(e);
         }
+        let _ = std::thread::Builder::new().name("servo-shell-timeout".into()).spawn(move || {
+            let deadline = Instant::now() + SHELL_START_TIMEOUT;
+            while Instant::now() < deadline {
+                if shell_done.load(Ordering::Acquire) { return; }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if !shell_done.load(Ordering::Acquire) {
+                crate::ui::post::hop(|sh, cx| {
+                    if servo::stopped("the Servo shell did not start in time") { sh.servo_check(cx); }
+                });
+            }
+        });
         win_layer::layer_made();
         Ok(web)
     }
@@ -362,6 +393,7 @@ impl ServoWeb {
 impl Drop for ServoWeb {
     /// The view goes now; a layer still held goes at the next draw (`win_layer::reap`).
     fn drop(&mut self) {
+        self.shell_done.store(true, Ordering::Release);
         if let Some(chain) = self.screen.chain.borrow_mut().take() { chain.detach(); }
         if let Some(layer) = self.layer.take() { win_layer::retire(layer); }
     }
