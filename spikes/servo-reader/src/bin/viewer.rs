@@ -8,8 +8,8 @@
 //! with inline `cid:` pictures turned into `data:` URIs. Each body is wrapped in the reader's page
 //! (`page.rs`), light or dark.
 //!
-//! Keys: Left/Right previous/next mail, D dark or light, I remote pictures on or off (off by
-//! default, as in the reader), A the td-align centring fix on or off. Mouse wheel scrolls. The
+//! Keys: Left/Right previous/next mail, D dark or light, I remote pictures on or off (on by
+//! default in this test build; the reader starts with them off), A the td-align centring fix on or off. Mouse wheel scrolls. The
 //! title shows the mail, the mode and how long Servo took to load it.
 
 #[path = "../page.rs"]
@@ -165,6 +165,7 @@ impl ApplicationHandler<()> for App {
         let _ = ctx.make_current();
         let servo = ServoBuilder::default().event_loop_waker(Box::new(Waker(proxy.clone()))).build();
         let delegate = Rc::new(Delegate::default());
+        delegate.remote.set(true);
         *delegate.window.borrow_mut() = Some(window.clone());
         let pages = std::env::temp_dir().join(format!("servo-mail-viewer-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&pages);
@@ -224,6 +225,7 @@ impl ApplicationHandler<()> for App {
 }
 
 fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let folder = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| {
         std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("mails"))).unwrap_or_else(|| PathBuf::from("mails"))
     });

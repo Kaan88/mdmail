@@ -55,6 +55,8 @@ impl WebViewDelegate for Delegate {
         // (img-src data:) blocks them on its own: Servo asks the embedder even about a request
         // its CSP check already turned into a network error
         if std::env::var_os("SPIKE_PASS_LOCAL").is_some() && url.host_str() == Some("127.0.0.1") { return; }
+        // SPIKE_IMAGES=1: remote content allowed, as with the reader's "Show images"
+        if std::env::var_os("SPIKE_IMAGES").is_some() { return; }
         if matches!(url.scheme(), "http" | "https") {
             self.refused.set(self.refused.get() + 1);
             if std::env::var_os("SPIKE_LOG_REFUSED").is_some() { eprintln!("refused {:?} {url}", load.request().destination); }
@@ -71,6 +73,7 @@ fn rss() -> (f64, f64) {
 }
 
 fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<u32>().ok());
     let width = flag("--width").unwrap_or(800);
@@ -123,7 +126,7 @@ fn main() {
         let name = mail.file_stem().unwrap().to_string_lossy().to_string();
         let body = std::fs::read_to_string(mail).unwrap_or_else(|_| String::from_utf8_lossy(&std::fs::read(mail).unwrap()).into_owned());
         // SPIKE_RAW=1: the body as the whole document, no reader page around it (a control run)
-        let (doc, mode) = if std::env::var_os("SPIKE_RAW").is_some() { (body.clone(), page::Mode::Light) } else { page::page(&body, dark) };
+        let (doc, mode) = if std::env::var_os("SPIKE_RAW").is_some() { (body.clone(), page::Mode::Light) } else { page::page_with(&body, dark, std::env::var_os("SPIKE_IMAGES").is_some()) };
         let mode_s = match mode { page::Mode::Light => "light", page::Mode::Themed => "themed", page::Mode::Recolor => "recolor" };
         let file = pages.join(format!("{name}.{}.html", if dark { "dark" } else { "light" }));
         std::fs::write(&file, &doc).unwrap();
@@ -155,13 +158,14 @@ fn main() {
         {
             let m = measured.clone();
             w.evaluate_javascript(
-                "JSON.stringify([Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), document.documentElement.className])",
+                "JSON.stringify([Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), document.documentElement.className, Array.from(document.images).filter(i => i.complete && i.naturalWidth > 0).length, document.images.length])",
                 move |r| *m.borrow_mut() = Some(match r { Ok(JSValue::String(s)) => s, Ok(v) => format!("{v:?}"), Err(e) => format!("error {e:?}") }),
             );
         }
         spin(&|| measured.borrow().is_some(), Duration::from_secs(10));
         let measured = measured.borrow().clone().unwrap_or_default();
-        let (height, class) = serde_json::from_str::<(f64, String)>(&measured).map(|(h, c)| (h as u32, c)).unwrap_or((600, format!("?{measured}")));
+        let (height, class, imgs_ok, imgs) = serde_json::from_str::<(f64, String, u32, u32)>(&measured).map(|(h, c, a, b)| (h as u32, c, a, b)).unwrap_or((600, format!("?{measured}"), 0, 0));
+        if imgs > 0 { note.push_str(&format!(" pictures {imgs_ok}/{imgs} shown")); }
         let dark_ran = match mode { page::Mode::Recolor => if class.contains("mdmail-dark-pending") { "no" } else { "yes" }, _ => "-" };
         let h = if viewport { 600 } else { height.clamp(1, max_h) };
 

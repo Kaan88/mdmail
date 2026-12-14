@@ -10,7 +10,7 @@ files into that folder, or start it with a folder:  servo-mail-viewer.exe C:\pat
 Keys
   Left / Right   previous / next mail
   D              dark or light (dark runs mdmail's own dark-mode script)
-  I              remote pictures on or off (off at the start, as in mdmail)
+  I              remote pictures on or off (on at the start in this build)
   A              the table-centring fix on or off (Servo 0.9 does not centre tables inside
                  <td align=center>; off shows how it draws without the fix)
   Mouse wheel    scroll

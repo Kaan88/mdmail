@@ -22,6 +22,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 winit = "0.30.13"
 euclid = "0.22"
 mail-parser = "0.11"
+# servo's https needs a crypto provider installed by the embedder
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [[bin]]
 name = "servo-reader-spike"

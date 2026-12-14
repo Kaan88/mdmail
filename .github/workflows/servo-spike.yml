@@ -60,6 +60,10 @@ jobs:
           .\servo-reader-spike.exe D:\corpus D:\render > D:\render-light.tsv
           .\servo-reader-spike.exe D:\corpus D:\render --dark > D:\render-dark.tsv
           Get-Content D:\render-light.tsv
+          # remote pictures allowed: the note column counts pictures shown out of all <img>
+          $env:SPIKE_IMAGES = '1'
+          .\servo-reader-spike.exe D:\corpus D:\render-images > D:\render-images.tsv
+          Get-Content D:\render-images.tsv
       - name: Start the viewer and take a screenshot
         continue-on-error: true
         working-directory: D:\dist\servo-mail-viewer
