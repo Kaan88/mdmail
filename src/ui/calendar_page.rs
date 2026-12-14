@@ -405,10 +405,16 @@ struct TaskNoteDraft {
 #[derive(Default)]
 pub(super) struct TaskNotes {
     drafts: std::collections::HashMap<String, TaskNoteDraft>,
+    latest: std::collections::HashMap<String, u64>,
     sequence: u64,
 }
 
 impl TaskNotes {
+    /// True when a newer notes write has been submitted for `id` after `ticket`.
+    pub(super) fn is_stale(&self, id: &str, ticket: u64) -> bool {
+        self.latest.get(id).is_some_and(|&latest| ticket < latest)
+    }
+
     /// On a failed current write, return the last text the server acknowledged.
     pub(super) fn finish(&mut self, id: &str, ticket: u64, saved: Option<&str>) -> Option<String> {
         let draft = self.drafts.get_mut(id)?;
@@ -439,6 +445,9 @@ struct InFlightField<T> {
     sent: T,
     /// Last server-acknowledged value to restore if this write fails.
     revert_to: T,
+    /// True once a genuinely newer remote push/load replaced this field in the cache while our
+    /// write was still in flight, so later reconciliations never undo the remote value.
+    superseded: bool,
 }
 
 /// Per-field in-flight edits for a single task (independent fields reconcile independently).
@@ -1203,6 +1212,7 @@ impl Page {
         notes.sequence += 1;
         let ticket = notes.sequence;
         let acknowledged = notes.drafts.get(id).map_or_else(|| (0, server_note.into()), |draft| draft.acknowledged.clone());
+        notes.latest.insert(id.into(), ticket);
         notes.drafts.insert(id.into(), TaskNoteDraft { ticket, text: note.into(), acknowledged, failed: false });
         if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_submitted(); }
         ticket
@@ -1233,17 +1243,17 @@ impl Page {
         if let Some(ref t) = title {
             let revert_to = entry.title.as_ref().map(|f| f.revert_to.clone())
                 .unwrap_or_else(|| prev.as_ref().map_or_else(String::new, |p| p.0.clone()));
-            entry.title = Some(InFlightField { ticket, sent: t.clone(), revert_to });
+            entry.title = Some(InFlightField { ticket, sent: t.clone(), revert_to, superseded: false });
         }
         if let Some(ref n) = notes {
             let revert_to = entry.notes.as_ref().map(|f| f.revert_to.clone())
                 .unwrap_or_else(|| prev.as_ref().map_or_else(String::new, |p| p.1.clone()));
-            entry.notes = Some(InFlightField { ticket, sent: n.clone(), revert_to });
+            entry.notes = Some(InFlightField { ticket, sent: n.clone(), revert_to, superseded: false });
         }
         if let Some(p) = priority {
             let revert_to = entry.priority.as_ref().map(|f| f.revert_to)
                 .unwrap_or_else(|| prev.as_ref().map_or(0, |x| x.2));
-            entry.priority = Some(InFlightField { ticket, sent: p, revert_to });
+            entry.priority = Some(InFlightField { ticket, sent: p, revert_to, superseded: false });
         }
         if let Some(item) = self.tasks.iter_mut().find(|t| t.id == id) {
             if let Some(ref t) = title { apply_item_title(item, t); }
@@ -1262,69 +1272,48 @@ impl Page {
     /// True when a newer remote server push replaced cached notes while a local write was in flight.
     pub(super) fn notes_superseded_by_push(&self, id: &str, cached: &str) -> bool {
         self.in_flight_tasks.get(id).and_then(|f| f.notes.as_ref())
-            .is_some_and(|f| cached != f.sent && cached == f.revert_to)
+            .is_some_and(|f| f.superseded || (cached != f.sent && cached == f.revert_to))
     }
 
-    /// Reconcile cached server events after a push or full load against any in-flight field writes:
-    /// stale server values (matching `revert_to`) keep `sent` in the cache, while genuinely newer
-    /// remote values are preserved and become the new `revert_to` baseline.
-    pub(super) fn reconcile_cached_events(&mut self, events: &mut Vec<serde_json::Value>) {
+    /// Reconcile cached server events ONCE after a push or full load against any in-flight field
+    /// writes: stale server values (matching `revert_to` while not yet superseded) keep `sent` in
+    /// the cache, while genuinely newer remote values are preserved and mark the field superseded
+    /// so later reconciliations never undo them.
+    pub(super) fn reconcile_cached_events(&mut self, events: &mut [serde_json::Value]) {
         if self.in_flight_tasks.is_empty() { return; }
         for (id, fields) in &mut self.in_flight_tasks {
             let Some(ev) = events.iter_mut().find(|e| e["id"] == *id) else { continue };
             if let Some(ref mut f) = fields.title {
                 let incoming = ev["title"].as_str().unwrap_or("");
-                if incoming == f.revert_to {
+                if f.superseded {
+                    f.revert_to = incoming.to_string();
+                } else if incoming == f.revert_to {
                     ev["title"] = serde_json::json!(f.sent);
                 } else if incoming != f.sent {
                     f.revert_to = incoming.to_string();
+                    f.superseded = true;
                 }
             }
             if let Some(ref mut f) = fields.notes {
                 let incoming = ev["description"].as_str().unwrap_or("");
-                if incoming == f.revert_to {
+                if f.superseded {
+                    f.revert_to = incoming.to_string();
+                } else if incoming == f.revert_to {
                     ev["description"] = serde_json::json!(f.sent);
                 } else if incoming != f.sent {
                     f.revert_to = incoming.to_string();
+                    f.superseded = true;
                 }
             }
             if let Some(ref mut f) = fields.priority {
                 let incoming = crate::cal_extra::priority_level(ev["priority"].as_i64().unwrap_or(0));
-                if incoming == f.revert_to {
+                if f.superseded {
+                    f.revert_to = incoming;
+                } else if incoming == f.revert_to {
                     ev["priority"] = serde_json::json!([0, 1, 5, 9][f.sent.clamp(0, 3) as usize]);
                 } else if incoming != f.sent {
                     f.revert_to = incoming;
-                }
-            }
-        }
-    }
-
-    /// Reconcile a freshly expanded task list against any in-flight writes:
-    /// ignore stale snapshots (matching `revert_to`) by re-applying `sent`, and update `revert_to`
-    /// if a genuinely newer remote change arrived while our write is in flight.
-    pub(super) fn reconcile_in_flight_tasks(&mut self) {
-        if self.in_flight_tasks.is_empty() { return; }
-        for (id, fields) in &mut self.in_flight_tasks {
-            let Some(item) = self.tasks.iter_mut().find(|t| t.id == *id) else { continue };
-            if let Some(ref mut f) = fields.title {
-                if item.form.title == f.revert_to {
-                    apply_item_title(item, &f.sent);
-                } else if item.form.title != f.sent {
-                    f.revert_to = item.form.title.clone();
-                }
-            }
-            if let Some(ref mut f) = fields.notes {
-                if item.form.notes == f.revert_to {
-                    apply_item_notes(item, &f.sent);
-                } else if item.form.notes != f.sent {
-                    f.revert_to = item.form.notes.clone();
-                }
-            }
-            if let Some(ref mut f) = fields.priority {
-                if item.form.priority == f.revert_to {
-                    apply_item_priority(item, f.sent);
-                } else if item.form.priority != f.sent {
-                    f.revert_to = item.form.priority;
+                    f.superseded = true;
                 }
             }
         }
@@ -1340,8 +1329,10 @@ impl Page {
                 if f.ticket == token.ticket {
                     let f = entry.title.take().unwrap();
                     if ok {
-                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
-                            panel.advance_baseline(Some(&f.sent), None, None);
+                        if !f.superseded {
+                            if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                                panel.advance_baseline(Some(&f.sent), None, None);
+                            }
                         }
                     } else {
                         if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
@@ -1352,7 +1343,7 @@ impl Page {
                         }
                         revert.title = Some((f.sent, f.revert_to));
                     }
-                } else if ok {
+                } else if ok && !f.superseded {
                     f.revert_to = sent.clone();
                 }
             }
@@ -1362,8 +1353,10 @@ impl Page {
                 if f.ticket == token.ticket {
                     let f = entry.notes.take().unwrap();
                     if ok {
-                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
-                            panel.advance_baseline(None, Some(&f.sent), None);
+                        if !f.superseded {
+                            if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                                panel.advance_baseline(None, Some(&f.sent), None);
+                            }
                         }
                     } else {
                         if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
@@ -1374,7 +1367,7 @@ impl Page {
                         }
                         revert.notes = Some((f.sent, f.revert_to));
                     }
-                } else if ok {
+                } else if ok && !f.superseded {
                     f.revert_to = sent.clone();
                 }
             }
@@ -1384,8 +1377,10 @@ impl Page {
                 if f.ticket == token.ticket {
                     let f = entry.priority.take().unwrap();
                     if ok {
-                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
-                            panel.advance_baseline(None, None, Some(f.sent));
+                        if !f.superseded {
+                            if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                                panel.advance_baseline(None, None, Some(f.sent));
+                            }
                         }
                     } else {
                         if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
@@ -1396,7 +1391,7 @@ impl Page {
                         }
                         revert.priority = Some((f.sent, f.revert_to));
                     }
-                } else if ok {
+                } else if ok && !f.superseded {
                     f.revert_to = sent;
                 }
             }
