@@ -1,7 +1,7 @@
 //! Linux HTML views: WebKitGTK inside X11 child slots (`linux-web`) and opt-in Servo pixel
 //! composition layers (`servo-reader`, `linux_servo.rs`).
 #[cfg(feature = "linux-web")]
-use super::{file_tag, receive_page, send_from, send_input, WebEvent};
+use super::{file_tag, next_reader_gen, receive_page_for, send_from, send_from_for, send_input_for, WebEvent};
 use super::{FileFailure, Place, Under};
 #[cfg(feature = "linux-web")]
 use crate::ui::post;
@@ -149,10 +149,12 @@ pub(super) struct WebKitView {
     link_check: bool,
     pending: Vec<String>,
     previews: u64,
+    reader_gen: u64,
 }
 
 impl WebKitView {
     pub(super) fn build(cx: &mut Cx<'_, Msg>, tag: u32, file_kind: Option<bool>) -> Result<Self, String> {
+        let reader_gen = if tag == 0 && file_kind.is_none() { next_reader_gen() } else { 0 };
         if !cx.child_window_capabilities().embedding {
             return Err("This window cannot embed WebKitGTK.".into());
         }
@@ -254,7 +256,7 @@ impl WebKitView {
                         return;
                     }
                 }
-                receive_page(tag, message, true, |show| {
+                receive_page_for(tag, reader_gen, message, true, |show| {
                     if show == input.requested.get() {
                         input.revealed.set(show);
                     }
@@ -329,8 +331,9 @@ impl WebKitView {
                 }
             });
             if let Some((name, mods)) = key {
-                send_input(
+                send_input_for(
                     keys.tag.get(),
+                    reader_gen,
                     keys.revealed.get(),
                     WebEvent::Key {
                         name,
@@ -367,7 +370,12 @@ impl WebKitView {
             link_check: false,
             pending: Vec::new(),
             previews: 0,
+            reader_gen,
         })
+    }
+
+    pub fn reader_gen(&self) -> u64 {
+        self.reader_gen
     }
 
     pub fn process_failed(&self) -> bool {
@@ -454,8 +462,8 @@ impl WebKitView {
     pub fn conv(&mut self, on: bool) {
         self.run(format!("window.__bb.conv({on})"));
     }
-    pub fn at(&mut self, y: f32) {
-        self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
+        self.run(format!("window.__bb.at({},{})", y.max(0.0).round(), if keep_anchor { 1 } else { 0 }));
     }
     pub fn set_links_off(&mut self, on: bool) {
         self.links_off = on;
@@ -550,7 +558,7 @@ impl WebKitView {
             return Err("The WebKitGTK preview has no capturable viewport.".into());
         }
         self.previews += 1;
-        let (request, tag) = (self.previews, self.input.tag.get());
+        let (request, tag, reader_gen) = (self.previews, self.input.tag.get(), self.reader_gen);
         widget.snapshot(
             webkit2gtk::SnapshotRegion::Visible,
             webkit2gtk::SnapshotOptions::NONE,
@@ -561,7 +569,7 @@ impl WebKitView {
                         .ok_or("WebKitGTK returned an empty picture.")?;
                     image.save_to_bufferv("png", &[]).map_err(|e| e.to_string())
                 });
-                send_from(tag, WebEvent::Preview(request, result));
+                send_from_for(tag, reader_gen, WebEvent::Preview(request, result));
             },
         );
         Ok(request)
@@ -613,17 +621,18 @@ impl MailWeb {
     fn build(cx: &mut Cx<'_, Msg>, tag: u32, file_kind: Option<bool>) -> Result<Self, String> {
         #[cfg(feature = "servo-reader")]
         if file_kind.is_none() && super::servo::wanted() {
-            match super::linux_servo::ServoPage::create(cx, tag) {
-                Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
-                Err(super::servo::StartError::Starting) => {
-                    #[cfg(not(feature = "linux-web"))]
-                    return Err("Servo engine is initializing".into());
+            if super::servo::is_ready() {
+                match super::linux_servo::ServoPage::create(cx, tag) {
+                    Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
+                    Err(super::servo::StartError::Starting) => {}
+                    Err(super::servo::StartError::Failed(e)) => {
+                        eprintln!("mdmail: the Servo page could not be made ({e}); falling back to the system engine");
+                        #[cfg(not(feature = "linux-web"))]
+                        return Err(e);
+                    }
                 }
-                Err(super::servo::StartError::Failed(e)) => {
-                    eprintln!("mdmail: the Servo page could not be made ({e}); falling back to the system engine");
-                    #[cfg(not(feature = "linux-web"))]
-                    return Err(e);
-                }
+            } else {
+                super::servo::warm_up();
             }
         }
         #[cfg(feature = "linux-web")]
@@ -736,12 +745,12 @@ impl MailWeb {
         }
     }
 
-    pub fn at(&mut self, y: f32) {
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
         match &mut self.engine {
             #[cfg(feature = "linux-web")]
-            Engine::WebKit(w) => w.at(y),
+            Engine::WebKit(w) => w.at(y, keep_anchor),
             #[cfg(feature = "servo-reader")]
-            Engine::Servo(s) => s.at(y),
+            Engine::Servo(s) => s.at(y, keep_anchor),
         }
     }
 
@@ -822,6 +831,15 @@ impl MailWeb {
             Engine::WebKit(w) => w.scroll(key),
             #[cfg(feature = "servo-reader")]
             Engine::Servo(s) => s.scroll(key),
+        }
+    }
+
+    pub fn reader_gen(&self) -> u64 {
+        match &self.engine {
+            #[cfg(feature = "linux-web")]
+            Engine::WebKit(w) => w.reader_gen(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.reader_gen(),
         }
     }
 

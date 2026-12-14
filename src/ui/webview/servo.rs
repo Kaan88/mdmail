@@ -168,6 +168,10 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
         matches!(*self.state.0.lock().unwrap(), InitPhase::Ready(_))
     }
 
+    pub fn is_starting(&self) -> bool {
+        matches!(*self.state.0.lock().unwrap(), InitPhase::Starting)
+    }
+
     pub fn is_failed(&self) -> bool {
         matches!(
             *self.state.0.lock().unwrap(),
@@ -471,31 +475,89 @@ enum DeliveredEvent {
     },
 }
 
-struct WorkerState {
-    cmds: Mutex<VecDeque<Cmd>>,
-    woken: AtomicBool,
+/// Mutex-guarded command and wake queue for the dedicated `"servo-engine"` worker thread.
+///
+/// Keeping both the command queue and the pending-wake flag under the exact same [`Mutex`]
+/// paired with [`Condvar`] prevents the classic lost-wake race where a wake fires between an
+/// unlocked predicate read and `Condvar::wait` (SL-13/SM-11).
+pub(crate) struct WakeQueue<C> {
+    state: Mutex<(VecDeque<C>, bool)>,
     cv: Condvar,
+}
+
+impl<C> WakeQueue<C> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new((VecDeque::new(), false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn push(&self, cmd: C) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0.push_back(cmd);
+        self.cv.notify_one();
+    }
+
+    pub(crate) fn wake(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.cv.notify_one();
+    }
+
+    /// Blocks until at least one command or wake is pending (or `cancelled` is set), then
+    /// atomically drains queued commands and clears the pending-wake bit.
+    pub(crate) fn take_blocking(&self, cancelled: &AtomicBool) -> Option<(Vec<C>, bool)> {
+        let mut guard = self.state.lock().unwrap();
+        while guard.0.is_empty() && !guard.1 {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap();
+        }
+        let cmds: Vec<C> = guard.0.drain(..).collect();
+        let woken = std::mem::replace(&mut guard.1, false);
+        Some((cmds, woken))
+    }
+}
+
+struct WorkerState {
+    queue: WakeQueue<Cmd>,
     frames: Mutex<HashMap<u64, Arc<FrameBuf>>>,
 }
 
 impl WorkerState {
     fn new() -> Self {
         Self {
-            cmds: Mutex::new(VecDeque::new()),
-            woken: AtomicBool::new(false),
-            cv: Condvar::new(),
+            queue: WakeQueue::new(),
             frames: Mutex::new(HashMap::new()),
         }
     }
 
     fn send(&self, cmd: Cmd) {
-        self.cmds.lock().unwrap().push_back(cmd);
-        self.cv.notify_one();
+        self.queue.push(cmd);
     }
 
     fn wake(&self) {
-        self.woken.store(true, Ordering::Release);
-        self.cv.notify_one();
+        self.queue.wake();
+    }
+}
+
+/// Validates the loaded `mdmail_servo` library's ABI version and function table header before
+/// starting Servo or creating any views (SL-14/SM-12).
+pub(crate) fn validate_abi_table(
+    reported_abi: u32,
+    table_version: Option<u32>,
+) -> Result<(), String> {
+    if reported_abi != abi::ABI_VERSION {
+        return Err(format!(
+            "engine interface {reported_abi}, this build speaks {}",
+            abi::ABI_VERSION
+        ));
+    }
+    match table_version {
+        Some(v) if v == abi::ABI_VERSION => Ok(()),
+        _ => Err("engine table of another version".into()),
     }
 }
 
@@ -617,25 +679,18 @@ fn load_library_and_start_worker(cancelled: Arc<AtomicBool>) -> Result<EngineCli
                     Err(e) => Err(e.to_string()),
                     Ok(version) => {
                         let v = version();
-                        if v != abi::ABI_VERSION {
-                            Err(format!(
-                                "engine interface {v}, this build speaks {}",
-                                abi::ABI_VERSION
-                            ))
-                        } else {
-                            match lib
+                        match validate_abi_table(v, Some(v)) {
+                            Err(e) => Err(e),
+                            Ok(()) => match lib
                                 .get::<unsafe extern "C" fn() -> *const abi::Api>(abi::API_SYMBOL)
                             {
                                 Err(e) => Err(e.to_string()),
                                 Ok(table) => {
                                     let ptr = table();
-                                    if ptr.is_null() || (*ptr).version != abi::ABI_VERSION {
-                                        Err("engine table of another version".into())
-                                    } else {
-                                        Ok(&*ptr)
-                                    }
+                                    let table_ver = (!ptr.is_null()).then(|| (*ptr).version);
+                                    validate_abi_table(v, table_ver).map(|()| &*ptr)
                                 }
-                            }
+                            },
                         }
                     }
                 }
@@ -777,21 +832,8 @@ unsafe extern "C" fn bridge_event(
 fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: Arc<AtomicBool>) {
     let mut handle_to_eid: HashMap<u64, u64> = HashMap::new();
     let worker = &bridge.worker;
-    loop {
-        if cancelled.load(Ordering::Acquire) {
-            break;
-        }
-        let batch: Vec<Cmd> = {
-            let mut cmds = worker.cmds.lock().unwrap();
-            while cmds.is_empty() && !worker.woken.load(Ordering::Acquire) {
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                cmds = worker.cv.wait(cmds).unwrap();
-            }
-            cmds.drain(..).collect()
-        };
-        let had_work = !batch.is_empty() | worker.woken.swap(false, Ordering::AcqRel);
+    while let Some((batch, woken)) = worker.queue.take_blocking(&cancelled) {
+        let had_work = !batch.is_empty() || woken;
         for cmd in batch {
             match cmd {
                 Cmd::ViewNew {
@@ -930,7 +972,7 @@ fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: A
 /// Kicks off bounded off-UI-thread Servo initialization without blocking the caller.
 ///
 /// While initialization is in flight, callers keep using the system engine. When initialization
-/// completes, the UI thread is notified (`Shell::servo_ready` on success, `Shell::servo_check`
+/// completes, the UI thread is notified (`Shell::servo_init_ready` on success, `Shell::servo_check`
 /// on timeout or failure).
 pub fn warm_up() {
     if !wanted() {
@@ -942,8 +984,11 @@ pub fn warm_up() {
 fn begin_engine_init() -> InitCheck<EngineClient> {
     init_gate().begin(ENGINE_INIT_TIMEOUT, load_library_and_start_worker, |outcome| match outcome {
         InitOutcome::Ready => {
+            // Coordinator decision: no mid-reading migration. Only wake the UI so a text-only
+            // transient view (Linux AppImage without WebKitGTK) can pick up Servo and future
+            // messages/conversations use Servo on next open.
             if WAKE_BY_HOP.load(Ordering::Relaxed) {
-                let _ = crate::ui::post::hop(|sh, cx| sh.servo_ready(cx));
+                let _ = crate::ui::post::hop(|sh, cx| sh.servo_init_ready(cx));
             }
         }
         InitOutcome::TimedOut(why) => {
@@ -964,6 +1009,11 @@ fn begin_engine_init() -> InitCheck<EngineClient> {
 /// Whether the Servo engine finished off-thread initialization and is ready to create views.
 pub fn is_ready() -> bool {
     init_gate().is_ready() && STOPPED.lock().unwrap().is_none()
+}
+
+/// Whether the Servo engine is currently initializing off the UI thread (transient state).
+pub fn is_starting() -> bool {
+    init_gate().is_starting() && STOPPED.lock().unwrap().is_none()
 }
 
 /// Whether the engine started (without trying to start it).
@@ -1012,11 +1062,9 @@ pub fn drain_events() {
     }
 }
 
-/// Wakes the engine worker (if running) and drains delivered events on the calling thread.
+/// Drains delivered engine events on the calling thread without poking the worker's wake
+/// primitive (so tests exercise Servo's own `bridge_wake` path rather than masking lost wakes).
 pub fn spin() {
-    if let InitCheck::Ready(client) = begin_engine_init_if_started() {
-        client.worker.wake();
-    }
     drain_events();
 }
 
@@ -1292,7 +1340,7 @@ pub const SELECTION_JS: &str = "(function(){try{var s=String(getSelection());if(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StartError {
     /// The Servo engine is still initializing off the UI thread; keep using the system reader
-    /// until `Shell::servo_ready` fires.
+    /// until `Shell::servo_init_ready` fires.
     Starting,
     /// Initialization failed or timed out; stay on the system reader.
     Failed(String),
@@ -1676,6 +1724,121 @@ mod tests {
         );
         assert_eq!(remote_transition(true, true), RemoteTransition::Keep);
         assert_eq!(remote_transition(true, false), RemoteTransition::Tighten);
+    }
+
+    /// SL-13/SM-11: `WakeQueue` protects its wake bit under the condvar's mutex, so a wake
+    /// sent before or concurrently with `take_blocking` is never lost.
+    #[test]
+    fn wake_queue_never_loses_a_wake() {
+        use std::sync::Barrier;
+
+        let q = Arc::new(WakeQueue::<u32>::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        // 1. Pre-pending wake before waiting returns immediately and resets the bit.
+        q.wake();
+        let (cmds, woken) = q.take_blocking(&cancelled).expect("pending wake delivered");
+        assert!(cmds.is_empty() && woken);
+
+        // 2. Concurrent barrier stress: producer wakes right as consumer enters wait.
+        const ROUNDS: usize = 200;
+        let barrier = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        let q_prod = q.clone();
+        let b_prod = barrier.clone();
+        let producer = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                b_prod.wait();
+                q_prod.wake();
+            }
+        });
+        let q_cons = q.clone();
+        let c_cons = cancelled.clone();
+        let b_cons = barrier.clone();
+        let consumer = std::thread::spawn(move || {
+            for _ in 0..ROUNDS {
+                b_cons.wait();
+                let (_, woken) = q_cons
+                    .take_blocking(&c_cons)
+                    .expect("wake must not be lost");
+                assert!(woken);
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("lost wake detected: consumer hung waiting for condvar");
+        producer.join().unwrap();
+        consumer.join().unwrap();
+    }
+
+    /// SL-14/SM-12: ABI v2 rejects older v1 engine libraries before starting Servo or creating
+    /// any views.
+    #[test]
+    fn abi_version_two_rejects_older_v1_engine_libraries() {
+        assert_eq!(abi::ABI_VERSION, 2);
+        let err = validate_abi_table(1, Some(1)).expect_err("v1 library must be rejected");
+        assert!(
+            err.contains("engine interface 1") && err.contains("2"),
+            "{err}"
+        );
+        assert!(
+            validate_abi_table(2, Some(1)).is_err(),
+            "mismatched table version rejected"
+        );
+        assert!(validate_abi_table(2, None).is_err(), "null table rejected");
+        assert!(
+            validate_abi_table(2, Some(2)).is_ok(),
+            "matching v2 table accepted"
+        );
+
+        // Through BoundedInit, a rejected v1 engine fails before creating any view.
+        let gate: BoundedInit<u32> = BoundedInit::new();
+        let (tx, rx) = mpsc::channel();
+        let _ = gate.begin(
+            Duration::from_secs(2),
+            |_| validate_abi_table(1, Some(1)).map(|()| 1),
+            move |outcome| {
+                let _ = tx.send(outcome);
+            },
+        );
+        let outcome = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(outcome, InitOutcome::Failed(ref e) if e.contains("engine interface 1")),
+            "expected Failed for v1 library, got {outcome:?}"
+        );
+        assert!(gate.is_failed());
+        assert!(!gate.is_ready());
+    }
+
+    /// SL-15/SM-10: replacing a shell watchdog for a rotated-token reload cancels the old
+    /// generation's watchdog while bounding the new reload generation independently.
+    #[test]
+    fn rearmed_shell_watchdog_cancels_previous_generation_and_bounds_reload() {
+        let (tx, rx) = mpsc::channel::<u64>();
+        let tx1 = tx.clone();
+        let slot: RefCell<Option<ShellWatchdog>> = RefCell::new(Some(ShellWatchdog::start(
+            Duration::from_millis(60),
+            move || {
+                let _ = tx1.send(1);
+            },
+        )));
+        // Reload replaces gen 1 with gen 2 before gen 1 can expire.
+        let tx2 = tx.clone();
+        *slot.borrow_mut() = Some(ShellWatchdog::start(Duration::from_millis(80), move || {
+            let _ = tx2.send(2);
+        }));
+        let fired = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("gen 2 watchdog fires");
+        assert_eq!(
+            fired, 2,
+            "gen 1 watchdog must be cancelled when gen 2 is armed"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "only gen 2 should have fired"
+        );
     }
 
     /// The reader's own shell in Servo: it starts, shows a message in its frame, measures and
