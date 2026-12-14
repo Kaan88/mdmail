@@ -1025,21 +1025,27 @@ mod imp {
 
     impl MailWeb {
         /// Makes the view, hidden, as a child of the window, and registers it with the host.
-        pub fn create(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> { Self::create_with(cx, 0) }
+        pub fn create(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> { Self::create_with(cx, 0, None) }
 
         /// A conversation card's page (v29-thread): the same locked-down view, its events tagged
         /// `tag` (never 0) and its height its own (`WebEvent::Height`).
         pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> {
-            let mut web = Self::create_with(cx, tag.max(1))?;
+            let mut web = Self::create_with(cx, tag.max(1), None)?;
             web.run("window.__bb.card()".into());
             Ok(web)
         }
 
         pub fn create_file(cx: &mut Cx<'_, Msg>) -> Result<MailWeb, String> {
-            Self::create_with(cx, FILES_TAG)
+            Self::create_with(cx, FILES_TAG, None)
         }
 
-        fn create_with(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<MailWeb, String> {
+        pub(crate) fn from_ready(cx: &mut Cx<'_, Msg>, tag: u32, layer: win_layer::ReadyLayer) -> Result<Self, String> {
+            let mut web = Self::create_with(cx, tag, Some(layer))?;
+            if tag != 0 { web.run("window.__bb.card()".into()); }
+            Ok(web)
+        }
+
+        fn create_with(cx: &mut Cx<'_, Msg>, tag: u32, ready: Option<win_layer::ReadyLayer>) -> Result<MailWeb, String> {
             let locked = Rc::new(Cell::new(false));
             let links_off = Rc::new(Cell::new(false));
             let card_off = links_off.clone();
@@ -1112,15 +1118,24 @@ mod imp {
                     new_window: new_window.clone(),
                     file: file.clone().map(|f| Rc::new(move |method: &str, uri: &str| file_reply(&f, method, uri)) as win_layer::Serve),
                 };
-                match LayerWeb::create(cx, super::rgb_of(&initial_bg), hooks) {
-                    Ok(l) => engine = Some(Engine::Layer(l)),
-                    // the window lets go of the layered pages it has (`Shell::layers_check`)
-                    Err(e) => win_layer::give_up(&e),
+                if let Some(ready) = ready {
+                    engine = Some(Engine::Layer(LayerWeb::from_ready(cx, ready, hooks)?));
+                } else {
+                    match LayerWeb::create(cx, super::rgb_of(&initial_bg), hooks) {
+                        Ok(l) => engine = Some(Engine::Layer(l)),
+                        // the window lets go of the layered pages it has (`Shell::layers_check`)
+                        Err(e) => win_layer::give_up(&e),
+                    }
                 }
             }
             let engine = match engine {
                 Some(e) => e,
-                None => Self::child(cx, file.as_ref(), &initial_bg, drop_source, ipc, navigation, new_window)?,
+                None => {
+                    win_layer::trace_start("windowed", "building");
+                    let engine = Self::child(cx, file.as_ref(), &initial_bg, drop_source, ipc, navigation, new_window)?;
+                    win_layer::trace_start("windowed", "ready");
+                    engine
+                }
             };
             // the window's shortcuts while the page has the keyboard
             let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {

@@ -166,6 +166,21 @@ fn user_language() -> String {
 /// The environment (made once on this thread, as wry would make it, in mdmail's WebView2 folder).
 fn environment() -> Result<ICoreWebView2Environment, String> {
     if let Some(env) = ENV.with(|e| e.borrow().clone()) { return Ok(env); }
+    let rx = start_environment(false)?;
+    let env = webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 environment: {e:?}"))??;
+    ENV.with(|e| *e.borrow_mut() = Some(env.clone()));
+    Ok(env)
+}
+
+type StartupResult<T> = mpsc::Receiver<Result<T, String>>;
+
+fn complete<T>(tx: mpsc::Sender<Result<T, String>>, value: Result<T, String>, wake: bool) {
+    if tx.send(value).is_ok() && wake {
+        crate::ui::post::hop(|sh, cx| sh.reader_web_start_wake(cx));
+    }
+}
+
+fn start_environment(wake: bool) -> Result<StartupResult<ICoreWebView2Environment>, String> {
     let dir = HSTRING::from(crate::platform::webview_dir().to_string_lossy().as_ref());
     let (tx, rx) = mpsc::channel();
     let options = CoreWebView2EnvironmentOptions::default();
@@ -179,15 +194,15 @@ fn environment() -> Result<ICoreWebView2Environment, String> {
             &dir,
             &ICoreWebView2EnvironmentOptions::from(options),
             &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |err, env| {
-                let _ = tx.send(err.and_then(|()| env.ok_or_else(|| windows::core::Error::from(E_POINTER))));
+                let result = err.and_then(|()| env.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+                    .map_err(|e| format!("WebView2 environment: {e}"));
+                complete(tx, result, wake);
                 Ok(())
             })),
         )
         .map_err(|e| format!("WebView2 environment: {e}"))?;
     }
-    let env = webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 environment: {e:?}"))?.map_err(|e| format!("WebView2 environment: {e}"))?;
-    ENV.with(|e| *e.borrow_mut() = Some(env.clone()));
-    Ok(env)
+    Ok(rx)
 }
 
 fn colour(c: Rgb) -> COREWEBVIEW2_COLOR { COREWEBVIEW2_COLOR { A: 255, R: c[0], G: c[1], B: c[2] } }
@@ -195,9 +210,16 @@ fn colour(c: Rgb) -> COREWEBVIEW2_COLOR { COREWEBVIEW2_COLOR { A: 255, R: c[0], 
 /// The composition controller in `parent`, its background `bg` from before it exists (no white
 /// frame), made while this thread's messages are pumped (as wry makes its controller).
 fn controller(env: &ICoreWebView2Environment, parent: HWND, bg: Rgb) -> Result<ICoreWebView2CompositionController, String> {
+    let rx = start_controller(env, parent, bg, false)?;
+    webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 composition controller: {e:?}"))?.map(StartingController::take)
+}
+
+fn start_controller(env: &ICoreWebView2Environment, parent: HWND, bg: Rgb, wake: bool) -> Result<StartupResult<StartingController>, String> {
     let (tx, rx) = mpsc::channel();
     let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(move |err, comp| {
-        let _ = tx.send(err.and_then(|()| comp.ok_or_else(|| windows::core::Error::from(E_POINTER))));
+        let result = err.and_then(|()| comp.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+            .map(StartingController::new).map_err(|e| format!("WebView2 composition controller: {e}"));
+        complete(tx, result, wake);
         Ok(())
     }));
     // SAFETY: COM calls on live objects on this thread; WebView2 keeps the handler until it runs.
@@ -213,23 +235,143 @@ fn controller(env: &ICoreWebView2Environment, parent: HWND, bg: Rgb) -> Result<I
         }
         .map_err(|e| format!("WebView2 composition controller: {e}"))?;
     }
-    webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 composition controller: {e:?}"))?.map_err(|e| format!("WebView2 composition controller: {e}"))
+    Ok(rx)
 }
 
-/// This thread's messages pumped for about `d` (a thread posts a message to end the wait).
-fn pump_for(d: std::time::Duration) {
-    use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
-    // SAFETY: the id of this thread.
-    let me = unsafe { GetCurrentThreadId() };
+/// Close a controller whose startup was abandoned, including late COM completions.
+struct StartingController(Option<ICoreWebView2CompositionController>);
+
+impl StartingController {
+    fn new(comp: ICoreWebView2CompositionController) -> Self { Self(Some(comp)) }
+    fn get(&self) -> &ICoreWebView2CompositionController { self.0.as_ref().unwrap() }
+    fn take(mut self) -> ICoreWebView2CompositionController { self.0.take().unwrap() }
+}
+
+impl Drop for StartingController {
+    fn drop(&mut self) {
+        if let Some(comp) = self.0.take() {
+            // WebView2 creates and returns the controller on this STA.
+            unsafe { if let Ok(ctl) = comp.cast::<ICoreWebView2Controller>() { let _ = ctl.Close(); } }
+        }
+    }
+}
+
+fn start_script(comp: &ICoreWebView2CompositionController, wake: bool) -> Result<StartupResult<()>, String> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        std::thread::sleep(d);
-        let _ = tx.send(());
-        // SAFETY: a message with no window to the thread that waits; WM_NULL does nothing.
-        let _ = unsafe { PostThreadMessageW(me, WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
-    });
-    let _ = webview2_com::wait_with_pump(rx);
+    // Install the bridge before navigating to the shell page.
+    unsafe {
+        comp.cast::<ICoreWebView2Controller>().and_then(|ctl| ctl.CoreWebView2()).and_then(|core| {
+            core.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(format!("Object.defineProperty(window, 'ipc', {{ value: Object.freeze({{ postMessage: s => window.chrome.webview.postMessage(s) }}) }}); {SIZED_SCRIPT}")),
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |err, _id| {
+                    complete(tx, err.map_err(|e| format!("WebView2 script: {e}")), wake);
+                    Ok(())
+                })),
+            )
+        }).map_err(|e| format!("WebView2 script: {e}"))?;
+    }
+    Ok(rx)
+}
+
+enum Startup {
+    Deferred(StartupResult<()>),
+    Environment(StartupResult<ICoreWebView2Environment>),
+    Controller(ICoreWebView2Environment, Vec<HWND>, StartupResult<StartingController>),
+    Script(ICoreWebView2Environment, Vec<HWND>, StartingController, StartupResult<()>),
+}
+
+/// Drive WebView2 startup from the ordinary UI loop. Completion handlers only post a wake;
+/// they never dispatch a nested Windows message loop inside a command or a frame.
+pub(crate) struct LayerStartup {
+    parent: HWND,
+    bg: Rgb,
+    stage: Startup,
+    started: Instant,
+}
+
+pub(crate) struct ReadyLayer {
+    parent: HWND,
+    env: ICoreWebView2Environment,
+    before: Vec<HWND>,
+    comp: StartingController,
+}
+
+impl LayerStartup {
+    pub(crate) fn start(cx: &mut Cx<'_, Msg>, bg: Rgb) -> Result<Self, String> {
+        let parent = LayerWeb::parent_window(cx)?;
+        let delay = crate::automation::enabled().then(|| std::env::var("MDMAIL_DEMO_WEBVIEW_START_DELAY_MS").ok())
+            .flatten().and_then(|value| value.parse::<u64>().ok()).filter(|&ms| ms > 0);
+        let stage = if let Some(ms) = delay {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms.min(12_000)));
+                complete(tx, Ok(()), true);
+            });
+            Startup::Deferred(rx)
+        } else {
+            Self::initial(parent, bg)?
+        };
+        trace_start("reader", "requested");
+        Ok(Self { parent, bg, stage, started: Instant::now() })
+    }
+
+    fn initial(parent: HWND, bg: Rgb) -> Result<Startup, String> {
+        if let Some(env) = ENV.with(|e| e.borrow().clone()) {
+            Self::controller(parent, bg, env)
+        } else {
+            Ok(Startup::Environment(start_environment(true)?))
+        }
+    }
+
+    fn controller(parent: HWND, bg: Rgb, env: ICoreWebView2Environment) -> Result<Startup, String> {
+        let before = keyboard_windows(parent);
+        let result = start_controller(&env, parent, bg, true)?;
+        Ok(Startup::Controller(env, before, result))
+    }
+
+    pub(crate) fn poll(&mut self) -> Result<Option<ReadyLayer>, String> {
+        let parent = self.parent;
+        loop {
+            self.stage = match &mut self.stage {
+                Startup::Deferred(rx) => {
+                    let Some(()) = take_startup(rx)? else { return Ok(None) };
+                    Self::initial(parent, self.bg)?
+                }
+                Startup::Environment(rx) => {
+                    let Some(env) = take_startup(rx)? else { return Ok(None) };
+                    trace_start("reader environment", &format!("ready after {} ms", self.started.elapsed().as_millis()));
+                    ENV.with(|e| *e.borrow_mut() = Some(env.clone()));
+                    Self::controller(parent, self.bg, env)?
+                }
+                Startup::Controller(env, before, rx) => {
+                    let Some(comp) = take_startup(rx)? else { return Ok(None) };
+                    trace_start("reader controller", &format!("ready after {} ms", self.started.elapsed().as_millis()));
+                    let done = start_script(comp.get(), true)?;
+                    Startup::Script(env.clone(), before.clone(), comp, done)
+                }
+                Startup::Script(env, before, comp, rx) => {
+                    let Some(()) = take_startup(rx)? else { return Ok(None) };
+                    trace_start("reader script", &format!("ready after {} ms", self.started.elapsed().as_millis()));
+                    return Ok(Some(ReadyLayer { parent, env: env.clone(), before: before.clone(),
+                        comp: StartingController(comp.0.take()) }));
+                }
+            };
+        }
+    }
+}
+
+pub(crate) fn trace_start(stage: &str, detail: &str) {
+    if crate::automation::enabled() && std::env::var_os("MDMAIL_DEMO_WEBVIEW_TRACE").is_some() {
+        eprintln!("WebView2 startup {stage}: {detail}");
+    }
+}
+
+fn take_startup<T>(rx: &StartupResult<T>) -> Result<Option<T>, String> {
+    match rx.try_recv() {
+        Ok(result) => result.map(Some),
+        Err(mpsc::TryRecvError::Empty) => Ok(None),
+        Err(mpsc::TryRecvError::Disconnected) => Err("WebView2 startup callback was dropped.".into()),
+    }
 }
 
 /// For the probe: how long the last page's keyboard window was waited for, and how many new
@@ -548,6 +690,7 @@ pub struct LayerWeb {
     /// The target's generation the page is attached to (`LayerTarget::generation`).
     attached: Cell<Option<u64>>,
     focus: Cell<Option<(ChildId, isize)>>,
+    keyboard_pending: RefCell<Option<(Instant, Vec<HWND>)>>,
     /// The controller's bounds (device px of the window), and what waits for the frame.
     sizer: Rc<Sizer>,
     /// The slot in device px as last put (the pointer's origin).
@@ -569,6 +712,16 @@ pub struct LayerWeb {
 impl LayerWeb {
     /// Makes the page as a layer of the window, hidden until its first [`Self::put`].
     pub fn create(cx: &mut Cx<'_, Msg>, bg: Rgb, hooks: Hooks) -> Result<LayerWeb, String> {
+        let parent = Self::parent_window(cx)?;
+        let env = environment()?;
+        let before = keyboard_windows(parent);
+        let comp = StartingController::new(controller(&env, parent, bg)?);
+        let rx = start_script(comp.get(), false)?;
+        webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 script: {e:?}"))??;
+        Self::from_ready(cx, ReadyLayer { parent, env, before, comp }, hooks)
+    }
+
+    fn parent_window(cx: &mut Cx<'_, Msg>) -> Result<HWND, String> {
         let parent = cx.window().window_handle().ok().and_then(|h| match h.as_raw() {
             RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
             _ => None,
@@ -576,9 +729,15 @@ impl LayerWeb {
         // WebView2 draws into a system compositor's visual (`LayerTarget::visual`)
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system { return Err("the window's layers take no system visual".into()); }
+        Ok(parent)
+    }
+
+    pub(super) fn from_ready(cx: &mut Cx<'_, Msg>, ready: ReadyLayer, hooks: Hooks) -> Result<LayerWeb, String> {
+        let ReadyLayer { parent, env, before, comp } = ready;
         let layer = cx.create_layer().map_err(|e| format!("layer: {e}"))?;
-        match Self::make(cx, parent, layer, bg, hooks) {
+        match Self::setup(cx, parent, layer, env, comp.get().clone(), hooks, &before) {
             Ok(web) => {
+                let _ = comp.take();
                 MODE.with(|m| m.set(Mode::On));
                 Ok(web)
             }
@@ -587,22 +746,6 @@ impl LayerWeb {
                 Err(e)
             }
         }
-    }
-
-    fn make(cx: &mut Cx<'_, Msg>, parent: HWND, layer: LayerId, bg: Rgb, hooks: Hooks) -> Result<LayerWeb, String> {
-        let env = environment()?;
-        let before = keyboard_windows(parent);
-        let comp = controller(&env, parent, bg)?;
-        let made = Self::setup(cx, parent, layer, env, comp.clone(), hooks, &before);
-        if made.is_err() {
-            // a controller that is not kept is closed, not left to its last reference
-            // SAFETY: COM calls on the live controller just made.
-            unsafe {
-                let _ = comp.SetRootVisualTarget(None);
-                if let Ok(ctl) = comp.cast::<ICoreWebView2Controller>() { let _ = ctl.Close(); }
-            }
-        }
-        made
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -639,17 +782,6 @@ impl LayerWeb {
             if let Ok(s6) = s.cast::<ICoreWebView2Settings6>() { let _ = s6.SetIsSwipeNavigationEnabled(false); }
             let _ = s.cast::<ICoreWebView2Settings3>();
             let mut token = 0i64;
-            // window.ipc, as wry defines it, and the page's word that it painted a new size
-            // (waited for, as wry waits: the shell page must not load before it is in place)
-            let (tx, rx) = mpsc::channel();
-            core.AddScriptToExecuteOnDocumentCreated(
-                &HSTRING::from(format!("Object.defineProperty(window, 'ipc', {{ value: Object.freeze({{ postMessage: s => window.chrome.webview.postMessage(s) }}) }}); {SIZED_SCRIPT}")),
-                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |err, _id| {
-                    let _ = tx.send(err);
-                    Ok(())
-                })),
-            ).map_err(fail("script"))?;
-            webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 script: {e:?}"))?.map_err(fail("script"))?;
             let ipc = hooks.ipc.clone();
             core.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -747,12 +879,13 @@ impl LayerWeb {
         }
         let web = LayerWeb {
             ctl, comp, core, env, parent, layer,
-            attached: Cell::new(None), focus: Cell::new(None), sizer, dev: Cell::new((0, 0, 0, 0)),
+            attached: Cell::new(None), focus: Cell::new(None),
+            keyboard_pending: RefCell::new(Some((Instant::now(), before.to_vec()))), sizer, dev: Cell::new((0, 0, 0, 0)),
             scale: Cell::new(cx.scale()), visible: Cell::new(false), put_now: Cell::new(false), refused: Cell::new(false),
             slot: Cell::new(None), cursor, raw_cursor, serial,
         };
         web.attach(cx)?;
-        web.find_keyboard(cx, before);
+        web.find_keyboard(cx);
         Ok(web)
     }
 
@@ -778,24 +911,20 @@ impl LayerWeb {
         self.attach(cx)
     }
 
-    /// The controller's keyboard window, registered as a focus child: the one `Chrome_WidgetWin_0`
-    /// child of the window that came with this controller. Pages are made one at a time (the
-    /// make waits for its controller), so a window that was not there before this make and that
-    /// no page claimed is this controller's; it is waited for (the messages pumped) for up to a
-    /// second. Two such windows, or none, register nothing: the page's keyboard then reads as
-    /// the window losing the keyboard, never as another page's.
-    fn find_keyboard(&self, cx: &mut Cx<'_, Msg>, before: &[HWND]) {
-        let claimed = CLAIMED.with(|c| c.borrow().clone());
-        let fresh = || -> Vec<HWND> {
-            keyboard_windows(self.parent).into_iter().filter(|h| !before.contains(h) && !claimed.contains(&(h.0 as isize))).collect()
-        };
-        let mut found = fresh();
-        let t0 = std::time::Instant::now();
-        while found.is_empty() && t0.elapsed() < std::time::Duration::from_secs(1) {
-            pump_for(std::time::Duration::from_millis(15));
-            found = fresh();
-        }
-        KEYBOARD_WAIT.with(|k| k.set(Some((t0.elapsed().as_millis() as u64, found.len()))));
+    /// Register the single unclaimed child that appeared during controller startup.
+    /// A late child is checked again on placement, with no wait inside a frame.
+    fn find_keyboard(&self, cx: &mut Cx<'_, Msg>) {
+        let mut pending = self.keyboard_pending.borrow_mut();
+        let Some((since, before)) = pending.as_ref() else { return };
+        let found: Vec<_> = CLAIMED.with(|claimed| {
+            let claimed = claimed.borrow();
+            keyboard_windows(self.parent).into_iter()
+                .filter(|h| !before.contains(h) && !claimed.contains(&(h.0 as isize))).collect()
+        });
+        let elapsed = since.elapsed();
+        if found.is_empty() && elapsed < Duration::from_secs(1) { return; }
+        KEYBOARD_WAIT.with(|k| k.set(Some((elapsed.as_millis() as u64, found.len()))));
+        *pending = None;
         let [h] = found[..] else { return };
         let Some(raw) = std::num::NonZeroIsize::new(h.0 as isize) else { return };
         let handle: RawWindowHandle = Win32WindowHandle::new(raw).into();
@@ -814,6 +943,7 @@ impl LayerWeb {
     /// under it, under what is over it): the slot (logical px) over the page's ground. Shows
     /// the page and sizes it to the slot. False when the host refused (the page is not shown).
     pub fn put(&self, cx: &mut Cx<'_, Msg>, p: &mut Painter, slot: Rect, ground: Rgb) -> bool {
+        self.find_keyboard(cx);
         match cx.place_layer(p, self.layer, slot, ground) {
             Ok(()) => {}
             Err(_) => { self.put_now.set(false); self.refused.set(true); self.slot.set(None); return false; }

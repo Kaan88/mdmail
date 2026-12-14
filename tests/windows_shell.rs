@@ -16,12 +16,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY,
 };
 
-struct Demo(Child);
+struct Demo(Child, Option<PathBuf>);
 
 impl Drop for Demo {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        if std::thread::panicking() {
+            if let Some(trace) = self.1.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
+                eprintln!("{trace}");
+            }
+        }
     }
 }
 
@@ -58,6 +63,10 @@ fn start_demo(scratch: Option<&Path>) -> (Demo, BufReader<TcpStream>) {
 }
 
 fn start_demo_with_data(scratch: Option<&Path>, data: &str) -> (Demo, BufReader<TcpStream>) {
+    start_demo_with_options(scratch, data, &[])
+}
+
+fn start_demo_with_options(scratch: Option<&Path>, data: &str, options: &[(&str, &str)]) -> (Demo, BufReader<TcpStream>) {
     let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
     let mut app = Command::new(env!("CARGO_BIN_EXE_mdmail"));
     app
@@ -67,10 +76,14 @@ fn start_demo_with_data(scratch: Option<&Path>, data: &str) -> (Demo, BufReader<
         .env("MDMAIL_DEMO", data)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .creation_flags(0x08000000);
-    if let Some(root) = scratch {
+    let trace = if let Some(root) = scratch {
         app.env("APPDATA", root).env("LOCALAPPDATA", root).env("MDMAIL_SHOTS_DIR", root);
-    }
-    let mut demo = Demo(app.spawn().unwrap());
+        let trace = root.join("demo-stderr.log");
+        app.env("MDMAIL_DEMO_WEBVIEW_TRACE", "1").stderr(std::fs::File::create(&trace).unwrap());
+        Some(trace)
+    } else { None };
+    app.envs(options.iter().copied());
+    let mut demo = Demo(app.spawn().unwrap(), trace);
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut io = loop {
@@ -84,6 +97,39 @@ fn start_demo_with_data(scratch: Option<&Path>, data: &str) -> (Demo, BufReader<
     };
     assert!(command(&mut io, "desk").starts_with('{'), "demo is ready");
     (demo, io)
+}
+
+#[test]
+fn reader_answers_and_switches_messages_during_slow_webview_startup() {
+    let scratch = Scratch::new("slow-web");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[
+        ("MDMAIL_WEBVIEW", "layers"),
+        ("MDMAIL_DEMO_WEBVIEW_START_DELAY_MS", "6000"),
+    ]);
+    let state = |io: &mut BufReader<TcpStream>| -> Value {
+        serde_json::from_str(&command(io, "reader")).unwrap()
+    };
+    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+    let first = state(&mut io);
+    assert_eq!(first["shown"], "ready");
+    assert_eq!(first["web"]["starting"], 0, "{first}");
+    assert_eq!(first["web"]["made"], false);
+    assert!(command(&mut io, "open a0-inbox-m1").starts_with("ok "));
+    let second = state(&mut io);
+    assert_eq!(second["id"], "a0-inbox-m1");
+    assert_eq!(second["shown"], "ready");
+    assert_eq!(second["web"]["starting"], 0);
+    let deadline = Instant::now() + Duration::from_secs(18);
+    loop {
+        let current = state(&mut io);
+        assert_eq!(current["id"], "a0-inbox-m1");
+        if current["web"]["starting"].is_null() {
+            assert!(current["web"]["made"] == true || current["web"]["error"].is_string(), "{current}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "WebView2 startup never settled: {current}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
 }
 
 struct Scratch(PathBuf);

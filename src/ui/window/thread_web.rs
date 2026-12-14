@@ -1144,8 +1144,10 @@ impl Shell {
                 None if self.rx.cards.webs.len() < POOL_MAX && self.cards_web_ok(embedding) => match self.new_card_web(cx) {
                     Some(k) => k,
                     None => {
-                        self.update_card_page_intents(embedding);
-                        cx.request_redraw_all();
+                        if self.rx.cards.error.is_some() {
+                            self.update_card_page_intents(embedding);
+                            cx.request_redraw_all();
+                        }
                         break;
                     }
                 },
@@ -1171,17 +1173,26 @@ impl Shell {
     /// A new card page (hidden until a card takes it); None when WebView2 refused (the cards
     /// show their text from then on).
     fn new_card_web(&mut self, cx: &mut Cx<'_, Msg>) -> Option<usize> {
+        #[cfg(windows)]
+        if self.rx.web_start.is_some() { return None; }
         self.rx.cards.next_tag += 1;
         let tag = self.rx.cards.next_tag;
+        #[cfg(windows)]
+        if self.start_reader_layer(cx, tag) { return None; }
         match MailWeb::create_card(cx, tag) {
-            Ok(mut web) => {
-                web.conv(true);
-                self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, place: None, bg: String::new() });
-                Some(self.rx.cards.webs.len() - 1)
-            }
+            Ok(web) => Some(self.install_card_web(tag, web)),
             Err(e) => { self.rx.cards.error = Some(e); None }
         }
     }
+
+    pub(super) fn install_card_web(&mut self, tag: u32, mut web: MailWeb) -> usize {
+        web.conv(true);
+        self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, place: None, bg: String::new() });
+        self.rx.cards.webs.len() - 1
+    }
+
+    #[cfg(windows)]
+    pub(super) fn card_web_start_failed(&mut self, error: String) { self.rx.cards.error = Some(error); }
 
     /// While a conversation shows and nothing moves, one card page is kept ready (made, its
     /// shell loaded): a card expanded then shows its page as fast as the reader's own (making a

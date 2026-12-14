@@ -75,6 +75,9 @@ pub enum Timer {
     /// A page held out of view while it lays out another message has reached its limit
     /// (`window/reading.rs` `PAGE_HOLD_MAX`): the window is drawn again and the page shows.
     PageHold,
+    /// Time limit for the WebView2 callbacks that create a reader or conversation page.
+    #[cfg(windows)]
+    WebStart,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +108,10 @@ fn task_ticks_wait_four_seconds_after_the_latest_tick() {
 }
 
 impl Timer {
-    pub const ALL: [Timer; 29] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::ScheduledFiling, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 29 + cfg!(windows) as usize] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::ScheduledFiling, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge,
+        #[cfg(windows)]
+        Timer::WebStart,
+    ];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -140,6 +146,8 @@ impl Timer {
             Timer::TaskTicks => "mdmail.task-ticks",
             Timer::CalImportResult => "mdmail.cal-import-result",
             Timer::PageHold => "mdmail.page-hold",
+            #[cfg(windows)]
+            Timer::WebStart => "mdmail.web-start",
         }
     }
 
@@ -182,11 +190,15 @@ impl Timer {
             Timer::CalImportResult => crate::ui::cal_dialogs::IMPORT_RESULT_GRACE,
             // the caller names the moment (the hold's start and `PAGE_HOLD_MAX`)
             Timer::PageHold => Duration::from_millis(2500),
+            #[cfg(windows)]
+            Timer::WebStart => Duration::from_secs(15),
         }
     }
 
     pub fn policy(self) -> Policy {
         match self {
+            #[cfg(windows)]
+            Timer::WebStart => Policy::Once,
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Updates => Policy::Repeat,
