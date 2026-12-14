@@ -1421,7 +1421,10 @@ mod imp {
         pub fn links_off(&self) -> bool { self.links_off.get() }
 
         /// Scrolls the page to `y` CSS px (the part of a conversation's page the view shows).
-        pub fn at(&mut self, y: f32) { self.run(format!("window.__bb.at({})", y.max(0.0).round())); }
+        /// When `keep_anchor` is true (resize restoration), the DOM reading anchor is preserved.
+        pub fn at(&mut self, y: f32, keep_anchor: bool) {
+            self.run(format!("window.__bb.at({},{})", y.max(0.0).round(), if keep_anchor { 1 } else { 0 }));
+        }
 
         /// Loads a message page (hidden until laid out; the message before goes from view at
         /// once). Answers its show number.
@@ -1704,7 +1707,7 @@ impl MailWeb {
     pub fn set_links_off(&self, _on: bool) {}
     pub fn monitor_link_check(&mut self, _on: bool) {}
     pub fn links_off(&self) -> bool { false }
-    pub fn at(&mut self, _y: f32) {}
+    pub fn at(&mut self, _y: f32, _keep_anchor: bool) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn show_under(&mut self, _html: &str, _script: bool, _bg: &str, _under: Under) -> u64 { 0 }

@@ -65,8 +65,9 @@ pub(super) struct CardWeb {
     owner: Option<String>,
     shell: bool,
     seq: u64,
-    /// The scroll last sent (`at`), and where it was placed.
+    /// The scroll last sent (`at`), whether it was a resize restoration, and where it was placed.
     at: f32,
+    restoring: bool,
     place: Option<Place>,
     /// The page colour it was shown on (a theme change shows it again).
     bg: String,
@@ -79,6 +80,7 @@ impl CardWeb {
         self.owner = None;
         self.web.blank(bg);
         self.at = 0.0;
+        self.restoring = false;
     }
 }
 
@@ -118,15 +120,27 @@ impl CardReadMarks {
 /// reader scrolled it. A page made again (a fallback from layers to a windowed page, a crashed
 /// view) starts with neither: [`MainPage::replaced`] makes the next frame tell it both again.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct MainPage { conv: bool, at: f32 }
+pub(super) struct MainPage { conv: bool, at: f32, restoring: bool }
 
 impl MainPage {
     /// For the reader's state (`conv`, the page's `top`): what to tell the page, (its
     /// conversation mode, its scroll), each only when it changed.
+    #[cfg(test)]
     pub(super) fn sync(&mut self, conv: bool, top: f32) -> (Option<bool>, Option<f32>) {
+        let (mode, at) = self.sync_scroll(conv, top, false);
+        (mode, at.map(|(y, _)| y))
+    }
+
+    /// Like [`Self::sync`], also tracking whether `top` came from resize restoration (`restoring`)
+    /// so restoration preserves the DOM anchor and leaving restoration re-enables capture.
+    pub(super) fn sync_scroll(&mut self, conv: bool, top: f32, restoring: bool) -> (Option<bool>, Option<(f32, bool)>) {
         let mut out = (None, None);
-        if self.conv != conv { out.0 = Some(conv); self.conv = conv; self.at = 0.0; }
-        if conv && (top - self.at).abs() >= 0.5 { out.1 = Some(top); self.at = top; }
+        if self.conv != conv { out.0 = Some(conv); self.conv = conv; self.at = 0.0; self.restoring = false; }
+        if conv && ((top - self.at).abs() >= 0.5 || (self.restoring && !restoring)) {
+            out.1 = Some((top, restoring));
+            self.at = top;
+            self.restoring = restoring;
+        }
         out
     }
 
@@ -1217,7 +1231,7 @@ impl Shell {
 
     pub(super) fn install_card_web(&mut self, tag: u32, mut web: MailWeb) -> usize {
         web.conv(true);
-        self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, place: None, bg: String::new() });
+        self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, restoring: false, place: None, bg: String::new() });
         self.rx.cards.webs.len() - 1
     }
 
@@ -1260,10 +1274,11 @@ impl Shell {
         }
         // the pages take the card's fill: a theme change shows the open page again in the new one
         if crate::mailview::set_conv_bg(conv.then(|| self.card_bg())) && conv && self.reader.html && self.reader.is_ready() { self.show_page(); }
+        let restoring = self.reader.conv_anchor.is_some();
         if let Some(w) = self.web.as_mut() {
-            let (mode, at) = self.rx.cards.main.sync(conv, self.reader.page_top);
+            let (mode, at) = self.rx.cards.main.sync_scroll(conv, self.reader.page_top, restoring);
             if let Some(on) = mode { w.conv(on); }
-            if let Some(top) = at { w.at(top); }
+            if let Some((top, keep)) = at { w.at(top, keep); }
         }
         if on && conv { self.card_pages(cx); self.spare_card_web(cx); }
         // no conversation: the pages are blanked and freed (nothing of theirs keeps running)
@@ -1272,7 +1287,11 @@ impl Shell {
             let slot = if on { w.owner.as_ref().and_then(|o| self.reader.card_slots.iter().find(|s| &s.id == o)) } else { None };
             let place = match (slot, &w.owner) {
                 (Some(s), Some(_)) => {
-                    if (s.top - w.at).abs() >= 0.5 { w.web.at(s.top); w.at = s.top; }
+                    if (s.top - w.at).abs() >= 0.5 || (w.restoring && !restoring) {
+                        w.web.at(s.top, restoring);
+                        w.at = s.top;
+                        w.restoring = restoring;
+                    }
                     #[cfg(not(target_os = "macos"))]
                     let covered = self.reader.covered_cards.contains(&s.id) || self.rx.web_cover.covers(s.slot)
                         // layers: a still shows only for a screenshot
@@ -1687,5 +1706,51 @@ mod tests {
         assert_eq!(c.cards[0].email, "al@x.test");
         // the newest real message (the open one) is expanded, the draft is a card
         assert_eq!(c.opened(), [1]);
+    }
+
+    /// NR-01 + NR-07: Across 20 incremental resizes from 400 px to 600 px, `MainPage::sync_scroll`
+    /// keeps `keep_anchor = true` on every restoration scroll so the original character offset
+    /// never drifts; once the user scrolls (`restoring = false`), anchor capture re-enables.
+    #[test]
+    fn incremental_conversation_resizes_keep_original_anchor_without_drift() {
+        let mut page = MainPage::default();
+        // Model a 2400-char monospace paragraph: chars per line scales linearly with width.
+        let line_h = 20.0_f32;
+        let char_w = 8.0_f32;
+        let char_y = |ch: usize, w: f32| -> f32 {
+            let cpl = (w / char_w).floor().max(1.0) as usize;
+            (ch / cpl) as f32 * line_h
+        };
+        let first_char_at = |y: f32, w: f32| -> usize {
+            let cpl = (w / char_w).floor().max(1.0) as usize;
+            ((y / line_h).floor().max(0.0) as usize) * cpl
+        };
+
+        // 1. User scrolls to char 1200 at 400 px (`restoring = false`).
+        let y0 = char_y(1200, 400.0);
+        let (mode, sent) = page.sync_scroll(true, y0, false);
+        assert_eq!(mode, Some(true));
+        assert_eq!(sent, Some((y0, false)));
+        let mut dom_anchor = first_char_at(y0, 400.0);
+        assert_eq!(dom_anchor, 1200);
+
+        // 2. Run 20 incremental resizes (400 -> 600 px in 10 px steps) with restoration feedback.
+        for step in 1..=20 {
+            let w = 400.0 + step as f32 * 10.0;
+            // JS restAnch computes new Y from the original `dom_anchor`.
+            let want = char_y(dom_anchor, w);
+            // Rust applies ConvAnchor::CardDomY and syncs the page with `restoring = true`.
+            if let (_, Some((y, keep))) = page.sync_scroll(true, want, true) {
+                assert!(keep, "step {step}: restoration scroll must pass keep_anchor=true");
+                // Only recapture when !keep (mirroring SHELL_JS `at(y, keep)`).
+                if !keep { dom_anchor = first_char_at(y, w); }
+            }
+        }
+        assert_eq!(dom_anchor, 1200, "anchor must stay at char 1200 across all 20 incremental resizes");
+
+        // 3. Once the user scrolls (`restoring = false`), even at the same Y, keep_anchor flips
+        //    back to false so a new reading position can be captured.
+        let (_, unlocked) = page.sync_scroll(true, page.at, false);
+        assert_eq!(unlocked, Some((page.at, false)));
     }
 }

@@ -95,7 +95,7 @@ addL.call(d,'wheel',wh,{passive:false,capture:true});
 addL.call(d,'scroll',function(){p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
 addL.call(d,'load',p,true);
 addL.call(d,'selectionchange',function(){p();try{var s=gSel.call(gView.call(d));if(s&&!gCol.call(s))noteEng(f)}catch(x){}});
-addL.call(gView.call(d),'resize',function(){p();if(cur!==f)return;try{var w=gView.call(d),nw=w.innerWidth;if(f._w&&nw&&nw!==f._w&&f._anch){f._w=nw;restAnch(f)}else if(nw){f._w=nw}}catch(x){}});
+addL.call(gView.call(d),'resize',function(){p();checkW(f)});
 // the body's own right-click menu (ui/body_menu.rs JS)
  var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
  readerTools(d,f)}}catch(e){}}
@@ -194,7 +194,7 @@ function m(first){if(seq!==s||cur!==f)return;var h=height(f,last,conv),now=Date.
 // a settled height that grew again overflowed: not tried again
 if(hist.length===1&&hist[0].from&&h>last)bad[last]=1;
 hist.push({h:h,t:now});if(hist.length>4)hist.shift();last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
-m(true);try{new ResizeObserver(function(){m(false);if(cbox&&cur===f)requestAnimationFrame(codePlace)}).observe(gBody.call(f.contentDocument))}catch(e){}
+m(true);try{new ResizeObserver(function(){m(false);checkW(f);if(cbox&&cur===f)requestAnimationFrame(codePlace)}).observe(gBody.call(f.contentDocument))}catch(e){}
 // the view itself resized (the slot took the new height or width): what overflows it now counts
 // (in a conversation the view is cut to what shows, every scroll: that is no new height)
 try{addL.call(gView.call(f.contentDocument),'resize',function(){if(!conv)requestAnimationFrame(function(){m(false)})})}catch(e){}}
@@ -219,7 +219,7 @@ function noteEng(f){if(!f||cur!==f)return;var now=Date.now();if(now-(f._et||0)>1
 // restored after width changes so the line stays at the top when text rewraps
 function lineTop(d,n,off){try{var v=gNV.call(n),r=mkRng.call(d);rSS.call(r,n,off);rSE.call(r,n,Math.min(off+1,v.length));var rs=rGCR.call(r);
 if(!rs.length&&off>0){rSE.call(r,n,off);rSS.call(r,n,off-1);rs=rGCR.call(r)}return rs.length?rs[0].top:null}catch(e){return null}}
-function capAnch(d){try{if((conv?atY:gST.call(gDE.call(d)))<=1)return null;var b=gBody.call(d);if(!b)return null;
+function capAnch(d){try{var de=gDE.call(d),b=gBody.call(d),st=conv?atY:(gST.call(de)||(b?gST.call(b):0)||0);if(st<=1||!b)return null;
 var w=mkTW.call(d,b,4),n,cnt=0;
 while(cnt++<5000&&(n=twNext.call(w))){var pe=gPE.call(n);if(!pe)continue;var tn=gTN.call(pe);
 if(tn==='STYLE'||tn==='SCRIPT'||tn==='NOSCRIPT'||tn==='TITLE'||tn==='HEAD')continue;
@@ -235,8 +235,9 @@ return null}catch(e){return null}}
 function restAnch(f){try{var a=f&&f._anch;if(!a)return;var d=f.contentDocument,t=null;
 if(a.el){if(!gConn.call(a.el))return;t=gBCR.call(a.el).top}
 else if(a.n){if(!gConn.call(a.n))return;t=lineTop(d,a.n,a.o)}
-if(t===null)return;var de=gDE.call(d),st=gST.call(de)||0,sl=gSL.call(de)||0,want=Math.max(0,Math.round(st+t-a.g));
-if(conv){post('anchor:'+f._s+':'+want)}else{f._exp=want;f.contentWindow.scrollTo(sl,want)}}catch(e){}}
+if(t===null)return;var de=gDE.call(d),b=gBody.call(d),st=gST.call(de)||(b?gST.call(b):0)||0,sl=gSL.call(de)||(b?gSL.call(b):0)||0,want=Math.max(0,Math.round(st+t-a.g));
+if(conv){f._keepAnch=1;post('anchor:'+f._s+':'+want)}else{f._exp=want;f.contentWindow.scrollTo(sl,want)}}catch(e){}}
+function checkW(f){if(cur!==f)return;try{var w=gView.call(f.contentDocument),nw=w.innerWidth;if(f._w&&nw&&nw!==f._w&&f._anch){f._w=nw;restAnch(f)}else if(nw){f._w=nw}}catch(x){}}
 // the shell's own rule in the page: code reads left to right, in a right-to-left mail too
 function codeSheet(d){try{if(sheeted.has(d))return;sheeted.add(d);var s=mkEl.call(d,'style');ownSheets.add(s);sTC.call(s,'pre,pre code{direction:ltr!important;unicode-bidi:isolate!important}');addC.call(gDE.call(d),s)}catch(e){}}
 // the code element's text as textContent has it (a <br> as a line break); null past CODE_MAX
@@ -297,7 +298,7 @@ function ready(){if(done||seq!==s)return;done=true;post('ready:'+s+':'+pageBg(f)
  if(d&&laidOut(d)){fix(d,f);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
 requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
-f._exp=null;f._anch=null;try{f._w=f.contentWindow.innerWidth}catch(e){f._w=0}
+f._exp=null;f._anch=null;f._keepAnch=0;try{f._w=f.contentWindow.innerWidth}catch(e){f._w=0}
 if(f._keep&&cur){try{var kst=gST.call(gDE.call(cur.contentDocument));f._exp=kst;sST.call(gDE.call(f.contentDocument),kst)}catch(e){}}
 tipHide();var old=cur;cur=f;ov(f);codeBuild();
 if(fade){f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
@@ -311,8 +312,8 @@ else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
-at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
-var f=cur;if(y<=1){f._anch=null}else if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv)f._anch=capAnch(f.contentDocument)})}if(cbox)codePlace()},
+at:function(y,keep){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
+var f=cur;if(keep){f._keepAnch=1;f._af=0}else{f._keepAnch=0;if(y<=1){f._anch=null}else{if(!f._anch)f._anch=capAnch(f.contentDocument);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)})}}}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
 // the same message shown again (images allowed, new colours, a conversation's fill): the frame on
 // screen comes back under the new one, which fades in over it (`away` took it from view)
@@ -859,7 +860,10 @@ pub(crate) mod tests {
         assert!(js.contains("nw!==f._w&&f._anch"));
         assert!(js.contains("gSL=Object.getOwnPropertyDescriptor(EP,'scrollLeft').get"));
         assert!(js.contains("scrollTo(sl,want)"));
-        assert!(js.contains("post('anchor:'+f._s+':'+want)"));
+        assert!(js.contains("if(conv){f._keepAnch=1;post('anchor:'+f._s+':'+want)}"));
+        assert!(js.contains("at:function(y,keep)"));
+        assert!(js.contains("if(keep){f._keepAnch=1;f._af=0}"));
+        assert!(js.contains("if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)"));
     }
 
     /// Every saved prototype the shell calls (`name.call(`) is defined in it: a missing one is a
@@ -944,6 +948,70 @@ setTimeout(function(){{{script}}},300)}})();
     pub(crate) const EACH: &str = r#"var fr=document.querySelector('iframe'),pres=fr.contentDocument.querySelectorAll('pre'),out=[];
 for(var i=0;i<pres.length;i++){try{pres[i].scrollIntoView({block:'start'})}catch(e){}out.push(__bb.codes()[i])}
 console.log('RESULT'+JSON.stringify({codes:out,posted:window.__posted.filter(function(m){return m.indexOf('code:')===0})}).replace(/[\u007f-\uffff]/g,function(c){return '\\u'+('000'+c.charCodeAt(0).toString(16)).slice(-4)})+'END')"#;
+
+    /// NR-01 in a real browser (headless Edge): 20 incremental resizes from 400 px to 600 px in
+    /// conversation mode keep the original anchored character at the top with zero drift.
+    /// `cargo test -- --ignored conversation_html_anchor_holds_character_across_20_incremental_resizes`
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn conversation_html_anchor_holds_character_across_20_incremental_resizes() {
+        let words: String = (0..320).map(|i| format!("word{i:03} ")).collect();
+        let mail = format!("<!doctype html><html><body style='margin:0;font:16px/24px monospace'><p id='p'>{words}</p></body></html>");
+        let script = r#"
+var fr = __bb.cur();
+fr.style.width = '400px';
+fr.style.height = '300px';
+void fr.contentDocument.body.offsetHeight;
+fr.contentWindow.dispatchEvent(new Event('resize'));
+__bb.conv(true);
+setTimeout(function() {
+  var d = fr.contentDocument, p = d.getElementById('p'), tn = p.firstChild;
+  var r = d.createRange(); r.setStart(tn, 1200); r.setEnd(tn, 1201);
+  var y0 = Math.round(r.getClientRects()[0].top);
+  __bb.at(y0, 0);
+  setTimeout(function() {
+    var origOff = fr._anch ? fr._anch.o : -1;
+    var step = 0;
+    function next() {
+      if (step >= 20) {
+        var r2 = d.createRange(); r2.setStart(tn, origOff); r2.setEnd(tn, origOff + 1);
+        var topAfter = r2.getClientRects()[0].top;
+        console.log('RESULT' + JSON.stringify({
+          origOff: origOff,
+          finalOff: fr._anch ? fr._anch.o : -1,
+          topAfter: Math.round(topAfter),
+          origGap: fr._anch ? Math.round(fr._anch.g) : -999,
+          anchors: window.__posted.filter(function(m){return m.indexOf('anchor:')===0}).length
+        }) + 'END');
+        return;
+      }
+      step++;
+      var beforeLen = window.__posted.length;
+      fr.style.width = (400 + step * 10) + 'px';
+      void fr.contentDocument.body.offsetHeight;
+      fr.contentWindow.dispatchEvent(new Event('resize'));
+      for (var i = beforeLen; i < window.__posted.length; i++) {
+        var m = window.__posted[i];
+        if (m.indexOf('anchor:1:') === 0) {
+          __bb.at(parseInt(m.slice(9), 10), 1);
+        }
+      }
+      setTimeout(next, 20);
+    }
+    next();
+  }, 60);
+}, 60);
+"#;
+        let v = edge_run(&mail, script);
+        let orig = v["origOff"].as_i64().unwrap();
+        let final_off = v["finalOff"].as_i64().unwrap();
+        let top_after = v["topAfter"].as_i64().unwrap();
+        let orig_gap = v["origGap"].as_i64().unwrap();
+        assert_eq!(v["anchors"], 20, "all 20 incremental resizes must report an anchor: {v}");
+        assert!(orig > 900, "anchored near char 1200: {v}");
+        assert_eq!(final_off, orig, "NR-01: original DOM anchor must not drift across 20 incremental resizes: {v}");
+        assert!((top_after - orig_gap).abs() <= 2, "NR-01: anchored character must stay at viewport top: {v}");
+    }
 
     /// Another message opening while a page still lays out (`away`): that page goes, so its late
     /// `ready` (answered with `reveal`) shows nothing of it over the next message's ground.

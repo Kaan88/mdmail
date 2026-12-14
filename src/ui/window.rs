@@ -2725,16 +2725,51 @@ impl Shell {
         Some((unread, plan))
     }
 
+    /// Reconciles cached reader metadata (`rx.msg` keywords/mailboxIds and conversation card
+    /// `unread` flags) against the current mail store before re-activating a retained message.
+    fn refresh_retained_metadata(&mut self, id: &str) {
+        self.refresh_retained_header();
+        if let Some(live) = mail::email(id) {
+            if let Some(cached) = self.rx.msg.as_mut() {
+                let keywords_changed = cached["keywords"] != live["keywords"];
+                let mailboxes_changed = live.get("mailboxIds").is_some() && cached["mailboxIds"] != live["mailboxIds"];
+                if keywords_changed || mailboxes_changed {
+                    let mut updated = (**cached).clone();
+                    updated["keywords"] = live["keywords"].clone();
+                    if let Some(mb) = live.get("mailboxIds") {
+                        updated["mailboxIds"] = mb.clone();
+                    }
+                    *cached = Arc::new(updated);
+                }
+            }
+        }
+        if let Some(conv) = self.reader.conv.as_mut() {
+            for card in &mut conv.cards {
+                if let Some(live) = mail::email(&card.id).or_else(|| mail::conv_message(&card.id)) {
+                    card.unread = live["keywords"]["$seen"] != true;
+                }
+            }
+        }
+    }
+
+    /// Re-activates a retained non-draft message on reopen (read tracking and receipt metadata
+    /// refresh) without touching its scroll position. Returns `Some((unread, plan))` when reused.
+    fn reopen_retained_metadata(&mut self, id: &str) -> Option<(bool, MarkRead)> {
+        let (unread, plan) = self.retained_reopen(id)?;
+        self.rx.layout_preview = false;
+        self.refresh_retained_metadata(id);
+        if self.reader.conv.is_some() {
+            self.rx.cards.start_read_tracking(plan);
+        }
+        Some((unread, plan))
+    }
+
     /// The pane is off: the selected message takes the list's place.
     fn open_full(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(id) = self.mlist.single().map(|m| m.id.clone()) else { return };
         self.show_full_reader(cx);
-        if let Some((unread, plan)) = self.retained_reopen(&id) {
-            self.rx.layout_preview = false;
-            self.refresh_retained_header();
-            if self.reader.conv.is_some() {
-                self.rx.cards.start_read_tracking(plan);
-            } else if unread {
+        if let Some((unread, plan)) = self.reopen_retained_metadata(&id) {
+            if self.reader.conv.is_none() && unread {
                 self.mark_when_shown(cx, &id, plan);
             }
             if let (Some(c), Some(m)) = (self.row_client(&id), self.rx.msg.clone()) {
@@ -7566,13 +7601,39 @@ mod tests {
         assert_eq!(sh.reader.guard.current(), Some("unread-1"));
         assert_eq!(sh.reader.scroll.offset().1, 420.0, "reading scroll retained across Back");
 
-        // Reopening the same row reuses the retained reader and re-runs activation for unread.
-        let (unread, _plan) = sh.retained_reopen("unread-1").expect("same row reuses retained reader");
+        // Reopening the same row runs the full retained reopen path (metadata refresh + activation).
+        let (unread, _plan) = sh.reopen_retained_metadata("unread-1").expect("same row reuses retained reader");
         assert!(unread, "unread message re-activates read policy on reopen");
         assert_eq!(sh.reader.scroll.offset().1, 420.0);
 
+        // NR-03b + NR-11: Updating keywords & mailboxIds in the mail store while retained is
+        // reconciled into cached conversation card `unread` flags and `rx.msg` on reopen.
+        let mut conv = crate::ui::thread_view::Conv::new(vec![
+            crate::ui::thread_view::Card { id: "unread-1".into(), unread: false, ..Default::default() },
+        ], "unread-1");
+        conv.cards[0].unread = false;
+        sh.reader.conv = Some(conv);
+        let updated = json!({
+            "id": "unread-1", "subject": "Newsletter",
+            "keywords": {"$mdnsent": true},
+            "mailboxIds": {"junk-box": true},
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "Body text"}},
+        });
+        let load2 = mail::start_list(json!({}));
+        assert!(mail::list_landed_local(load2.generation, crate::jmap::ListPage {
+            emails: vec![updated], total: 1, ..Default::default()
+        }).is_some());
+        let (unread_after, _) = sh.reopen_retained_metadata("unread-1").expect("reopen retained thread");
+        assert!(unread_after, "unread status comes from live mail store");
+        assert!(sh.reader.conv.as_ref().unwrap().cards[0].unread, "NR-03b: card unread flag refreshed from live store");
+        let cached = sh.rx.msg.as_ref().unwrap();
+        assert_eq!(cached["keywords"]["$mdnsent"], true, "NR-11: rx.msg keywords reconciled before receipt check");
+        assert_eq!(cached["mailboxIds"]["junk-box"], true, "NR-11: rx.msg mailboxIds reconciled before receipt check");
+        sh.reader.conv = None;
+
         // Reopening a different row does not reuse the retained reader.
-        assert!(sh.retained_reopen("other-row").is_none());
+        assert!(sh.reopen_retained_metadata("other-row").is_none());
 
         // 3. Draft: never reused as a plain reader view; must route to composer open.
         let draft_msg = json!({"id": "draft-1", "subject": "Draft", "keywords": {"$draft": true}});
