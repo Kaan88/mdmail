@@ -11,12 +11,9 @@
 //! view and `Shell::page_pointer`) and does not take first responder (so winit keeps keyboard
 //! focus and `Shell::servo_keys` drives the page).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
@@ -32,10 +29,6 @@ const COPY: u64 = u64::MAX;
 
 /// The size a page lays out at before its first slot (device px).
 const FIRST_SIZE: (u32, u32) = (800, 600);
-
-/// Maximum time to wait for a newly created Servo view's shell page to report ready before
-/// falling back to WKWebView.
-const SHELL_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 extern "C" {
     fn mdmail_servo_layer_attach(target: *mut c_void) -> *mut c_void;
@@ -65,16 +58,24 @@ impl Screen {
         if ptr.is_null() {
             return;
         }
-        let Some(f) = servo::frame_of(self.view.get()) else { return };
-        if f.width == 0 || f.height == 0 || f.pixels.is_null() || f.stride < f.width * 4 {
+        let Some(f) = servo::frame_of(self.view.get()) else {
+            return;
+        };
+        if f.width == 0 || f.height == 0 || f.stride < f.width * 4 {
+            return;
+        }
+        let Some(len) = (f.stride as usize).checked_mul(f.height as usize) else {
+            return;
+        };
+        if f.pixels.len() < len {
             return;
         }
         // SAFETY: main thread; `ptr` is a live `MdmailServoView` retained by `Screen`, and
-        // `f.pixels` holds `stride * height` premultiplied BGRA bytes valid for this call (abi.rs).
+        // `f.pixels` holds at least `stride * height` premultiplied BGRA bytes.
         unsafe {
             mdmail_servo_layer_present(
                 ptr,
-                f.pixels,
+                f.pixels.as_ptr(),
                 f.width,
                 f.height,
                 f.stride,
@@ -96,8 +97,10 @@ impl Screen {
 pub struct ServoWeb {
     view: View,
     screen: Rc<Screen>,
-    /// Set once the shell posts `"shell"` or this view is dropped (stops the startup timeout).
-    shell_done: Arc<AtomicBool>,
+    /// Current unguessable IPC token of the loaded shell; rotated on blocked -> allowed reload.
+    shell_token: Rc<RefCell<String>>,
+    /// Per-view watchdog that trips if the shell fails to post `"shell"` in time.
+    _shell_watchdog: Rc<servo::ShellWatchdog>,
     /// The layer, until the page is let go of (`forget` removes it itself; `Drop` queues it
     /// for `servo::reap`).
     layer: Cell<Option<LayerId>>,
@@ -112,18 +115,27 @@ pub struct ServoWeb {
     put_now: Cell<bool>,
     refused: Cell<bool>,
     keyboard: Cell<bool>,
-    /// The remote switch of the message whose show runs next (`window.__bb.show`).
-    remote_next: Cell<Option<bool>>,
+    /// Whether the current shell WebView's remote-content gate is open (`false` at start).
+    remote_open: Cell<bool>,
 }
 
 impl ServoWeb {
-    /// Starts the engine (once), makes the page with the reader's shell and its AppKit layer.
-    pub fn create(cx: &mut Cx<'_, Msg>, ipc: servo::Ipc, navigation: servo::Navigation) -> Result<ServoWeb, String> {
+    /// Starts the engine (once, off the UI thread), makes the page with the reader's shell and
+    /// its AppKit layer. Returns [`servo::StartError::Starting`] without blocking if the engine
+    /// is still initializing off-thread so the caller stays on WKWebView until ready.
+    pub fn create(
+        cx: &mut Cx<'_, Msg>,
+        ipc: servo::Ipc,
+        navigation: servo::Navigation,
+    ) -> Result<ServoWeb, servo::StartError> {
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system {
-            return Err("the window's layers take no AppKit view".into());
+            return Err(servo::StartError::Failed(
+                "the window's layers take no AppKit view".into(),
+            ));
         }
-        let token = servo::token()?;
+        let token = servo::token().map_err(servo::StartError::Failed)?;
+        let shell_token = Rc::new(RefCell::new(token.clone()));
         let scale = cx.scale();
         let screen = Rc::new(Screen {
             view: Cell::new(0),
@@ -132,14 +144,24 @@ impl ServoWeb {
             cursor: Cell::new(Cursor::Default),
         });
         let heard = screen.clone();
-        let shell_token = token.clone();
-        let shell_done = Arc::new(AtomicBool::new(false));
-        let shell_flag = shell_done.clone();
+        let ipc_token = shell_token.clone();
+        let watchdog = Rc::new(servo::ShellWatchdog::start(
+            servo::SHELL_START_TIMEOUT,
+            || {
+                crate::ui::post::hop(|sh, cx| {
+                    if servo::stopped("the Servo shell did not start in time") {
+                        sh.servo_check(cx);
+                    }
+                });
+            },
+        ));
+        let watchdog_cb = watchdog.clone();
         let view = View::new(FIRST_SIZE.0, FIRST_SIZE.1, scale, move |ev| match ev {
             Event::Message(m) => {
-                if let Some(b) = servo::shell_post(m, &shell_token) {
+                let tok = ipc_token.borrow().clone();
+                if let Some(b) = servo::shell_post(m, &tok) {
                     if b == "shell" {
-                        shell_flag.store(true, Ordering::Release);
+                        watchdog_cb.mark_ready();
                         servo::mark_running();
                     }
                     ipc("", b);
@@ -153,7 +175,10 @@ impl ServoWeb {
                 }
             }
             Event::Script(COPY, v) => {
-                if let Some(text) = serde_json::from_str::<String>(v).ok().filter(|t| !t.is_empty()) {
+                if let Some(text) = serde_json::from_str::<String>(v)
+                    .ok()
+                    .filter(|t| !t.is_empty())
+                {
                     crate::ui::body_menu::copy_text(&text);
                 }
             }
@@ -170,14 +195,15 @@ impl ServoWeb {
         })?;
         screen.view.set(view.id());
         view.set_remote(false);
-        if view.load(&crate::mailview::gtk_shell_html(&token)) == 0 {
-            return Err("Servo could not load the shell".into());
-        }
-        let layer = cx.create_layer().map_err(|e| format!("layer: {e}"))?;
+        view.load(&crate::mailview::gtk_shell_html(&token));
+        let layer = cx
+            .create_layer()
+            .map_err(|e| servo::StartError::Failed(format!("layer: {e}")))?;
         let web = ServoWeb {
             view,
             screen,
-            shell_done: shell_done.clone(),
+            shell_token,
+            _shell_watchdog: watchdog,
             layer: Cell::new(Some(layer)),
             size: Cell::new(FIRST_SIZE),
             scale: Cell::new(scale),
@@ -187,40 +213,26 @@ impl ServoWeb {
             put_now: Cell::new(false),
             refused: Cell::new(false),
             keyboard: Cell::new(false),
-            remote_next: Cell::new(None),
+            remote_open: Cell::new(false),
         };
         if let Err(e) = web.attach(cx) {
             web.layer.take();
             cx.remove_layer(layer);
-            return Err(e);
+            return Err(servo::StartError::Failed(e));
         }
-        let _ = std::thread::Builder::new()
-            .name("servo-shell-timeout".into())
-            .spawn(move || {
-                let deadline = Instant::now() + SHELL_START_TIMEOUT;
-                while Instant::now() < deadline {
-                    if shell_done.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                if !shell_done.load(Ordering::Acquire) {
-                    crate::ui::post::hop(|sh, cx| {
-                        if servo::stopped("the Servo shell did not start in time") {
-                            sh.servo_check(cx);
-                        }
-                    });
-                }
-            });
         servo::layer_made();
         Ok(web)
     }
 
-    fn layer_id(&self) -> Option<LayerId> { self.layer.get() }
+    fn layer_id(&self) -> Option<LayerId> {
+        self.layer.get()
+    }
 
     fn attach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
         let layer = self.layer_id().ok_or("the page has no layer")?;
-        let target = cx.layer_target(layer).map_err(|e| format!("layer target: {e}"))?;
+        let target = cx
+            .layer_target(layer)
+            .map_err(|e| format!("layer target: {e}"))?;
         if target.visual.is_null() {
             return Err("layer target: no AppKit view".into());
         }
@@ -241,15 +253,36 @@ impl ServoWeb {
     }
 
     pub fn eval(&self, js: &str) {
-        if js.starts_with("window.__bb.show(") {
-            if let Some(remote) = self.remote_next.take() {
-                self.view.set_remote(remote);
-            }
-        }
         self.view.script(js, 0);
     }
 
-    pub fn set_remote_next(&self, remote: bool) { self.remote_next.set(Some(remote)); }
+    /// Prepares the remote-content gate for the next show (`SM-03`).
+    ///
+    /// Tightening closes the current document's gate immediately in place. Opening
+    /// (`false -> true`) rotates the shell token and reloads the shell into a fresh Servo
+    /// `WebView` + `Page` so any still-alive blocked iframe can never ride on the newly opened
+    /// gate. Returns `true` when the shell was reloaded and the caller must re-queue pending
+    /// scripts until `"shell"` arrives again.
+    pub fn prepare_remote(&self, allow: bool) -> bool {
+        match servo::remote_transition(self.remote_open.get(), allow) {
+            servo::RemoteTransition::Keep => false,
+            servo::RemoteTransition::Tighten => {
+                self.remote_open.set(false);
+                self.view.set_remote(false);
+                false
+            }
+            servo::RemoteTransition::ReloadFreshWebView => {
+                let Ok(new_token) = servo::token() else {
+                    return false;
+                };
+                *self.shell_token.borrow_mut() = new_token.clone();
+                self.remote_open.set(true);
+                self.view.set_remote(true);
+                self.view.load(&crate::mailview::gtk_shell_html(&new_token));
+                true
+            }
+        }
+    }
 
     fn size_to(&self, d: (i32, i32, i32, i32), scale: f32) {
         let (w, h) = ((d.2 - d.0).max(1) as u32, (d.3 - d.1).max(1) as u32);
@@ -269,7 +302,9 @@ impl ServoWeb {
     }
 
     pub fn put(&self, cx: &mut Cx<'_, Msg>, p: &mut Painter, slot: Rect, ground: Rgb) -> bool {
-        let Some(layer) = self.layer_id() else { return false };
+        let Some(layer) = self.layer_id() else {
+            return false;
+        };
         if cx.place_layer(p, layer, slot, ground).is_err() {
             self.put_now.set(false);
             self.refused.set(true);
@@ -335,11 +370,22 @@ impl ServoWeb {
         d.2 > d.0 && d.3 > d.1
     }
 
-    pub fn slot(&self) -> Option<Rect> { self.slot.get() }
-    pub fn origin(&self) -> (i32, i32) { let d = self.dev.get(); (d.0, d.1) }
-    pub fn scale(&self) -> f32 { self.scale.get() }
-    pub fn layer(&self) -> Option<LayerId> { self.layer_id() }
-    pub fn show_cursor(&self, cx: &mut Cx<'_, Msg>) { cx.set_cursor(self.screen.cursor.get()); }
+    pub fn slot(&self) -> Option<Rect> {
+        self.slot.get()
+    }
+    pub fn origin(&self) -> (i32, i32) {
+        let d = self.dev.get();
+        (d.0, d.1)
+    }
+    pub fn scale(&self) -> f32 {
+        self.scale.get()
+    }
+    pub fn layer(&self) -> Option<LayerId> {
+        self.layer_id()
+    }
+    pub fn show_cursor(&self, cx: &mut Cx<'_, Msg>) {
+        cx.set_cursor(self.screen.cursor.get());
+    }
 
     pub fn mouse(&self, kind: MouseKind, keys: u32, data: u32, at: (i32, i32)) {
         self.view.mouse(
@@ -349,7 +395,9 @@ impl ServoWeb {
         );
     }
 
-    pub fn has_keyboard(&self) -> bool { self.keyboard.get() }
+    pub fn has_keyboard(&self) -> bool {
+        self.keyboard.get()
+    }
 
     pub fn focus(&self, into: bool) {
         if self.keyboard.replace(into) != into {
@@ -359,7 +407,8 @@ impl ServoWeb {
 
     pub fn key(&self, key: &KeyPress) {
         if let Some((k, code)) = servo::dom_key(key.name.as_ref(), key.text.as_deref()) {
-            self.view.press(&k, &code, servo::key_mods(key.mods), key.repeat);
+            self.view
+                .press(&k, &code, servo::key_mods(key.mods), key.repeat);
         }
     }
 
@@ -369,7 +418,9 @@ impl ServoWeb {
         }
     }
 
-    pub fn copy(&self) { self.view.script(servo::SELECTION_JS, COPY); }
+    pub fn copy(&self) {
+        self.view.script(servo::SELECTION_JS, COPY);
+    }
 
     pub fn forget(self, cx: &mut Cx<'_, Msg>) {
         let layer = self.layer.take();
@@ -383,7 +434,6 @@ impl ServoWeb {
 
 impl Drop for ServoWeb {
     fn drop(&mut self) {
-        self.shell_done.store(true, Ordering::Release);
         self.screen.detach();
         if let Some(layer) = self.layer.take() {
             servo::retire(layer);
@@ -400,6 +450,8 @@ pub struct ServoPage {
     locked: Rc<Cell<bool>>,
     links_off: Rc<Cell<bool>>,
     link_check: bool,
+    conv_on: bool,
+    at_y: Option<f32>,
     pending: Vec<String>,
     seq: u64,
     ground: Rc<Cell<[u8; 3]>>,
@@ -407,7 +459,7 @@ pub struct ServoPage {
 }
 
 impl ServoPage {
-    pub fn create(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, String> {
+    pub fn create(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, servo::StartError> {
         let locked = Rc::new(Cell::new(false));
         let links_off = Rc::new(Cell::new(false));
         let card_show = Rc::new(Cell::new((0u64, 0u64)));
@@ -448,7 +500,11 @@ impl ServoPage {
         let lock = locked.clone();
         let card_off = links_off.clone();
         let navigation: servo::Navigation = Rc::new(move |url: String| {
-            let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
+            let off = if tag == 0 {
+                crate::mailview::links_off()
+            } else {
+                card_off.get()
+            };
             let (allow, link) = super::navigation(&url, lock.get(), off);
             if let (0, Some(u)) = (tag, link) {
                 super::send_from(tag, WebEvent::Link(u));
@@ -464,6 +520,8 @@ impl ServoPage {
             locked,
             links_off,
             link_check: false,
+            conv_on: false,
+            at_y: None,
             pending: Vec::new(),
             seq: 0,
             ground,
@@ -493,10 +551,23 @@ impl ServoPage {
         }
     }
 
-    pub fn conv(&mut self, on: bool) { self.run(format!("window.__bb.conv({on})")); }
-    pub fn at(&mut self, y: f32) { self.run(format!("window.__bb.at({})", y.max(0.0).round())); }
-    pub fn set_links_off(&self, on: bool) { self.links_off.set(on); }
-    pub fn links_off(&self) -> bool { self.links_off.get() }
+    pub fn conv(&mut self, on: bool) {
+        self.conv_on = on;
+        if !on {
+            self.at_y = None;
+        }
+        self.run(format!("window.__bb.conv({on})"));
+    }
+    pub fn at(&mut self, y: f32) {
+        self.at_y = Some(y);
+        self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+    }
+    pub fn set_links_off(&self, on: bool) {
+        self.links_off.set(on);
+    }
+    pub fn links_off(&self) -> bool {
+        self.links_off.get()
+    }
     pub fn monitor_link_check(&mut self, on: bool) {
         if self.link_check != on {
             self.link_check = on;
@@ -506,7 +577,23 @@ impl ServoPage {
 
     pub fn show_under(&mut self, html: &str, script: bool, bg: &str, under: Under) -> u64 {
         let (page, remote) = servo::page(html);
-        self.view.set_remote_next(remote);
+        if self.view.prepare_remote(remote) {
+            self.locked.set(false);
+            self.pending.clear();
+            if self.tag != 0 {
+                self.pending.push("window.__bb.card()".into());
+            }
+            if self.conv_on {
+                self.pending.push("window.__bb.conv(true)".into());
+            }
+            if let Some(y) = self.at_y {
+                self.pending
+                    .push(format!("window.__bb.at({})", y.max(0.0).round()));
+            }
+            if self.link_check {
+                self.pending.push("window.__bb.linkCheck(true)".into());
+            }
+        }
         self.seq += 1;
         self.card_show.set((self.seq, 0));
         self.asked_bg.set((self.seq, super::rgb_of(bg)));
@@ -537,20 +624,29 @@ impl ServoPage {
     }
 
     pub fn blank(&mut self, bg: &str) {
+        self.view.prepare_remote(false);
         self.seq += 1;
         self.card_show.set((self.seq, 0));
         self.ground.set(super::rgb_of(bg));
         if self.tag == 0 {
             super::shown(self.seq);
         }
-        self.run(format!("window.__bb.blank({})", serde_json::Value::from(bg)));
+        self.run(format!(
+            "window.__bb.blank({})",
+            serde_json::Value::from(bg)
+        ));
     }
 
     pub fn scroll(&self, key: &str) {
-        self.view.eval(&format!("window.__bb.scroll({})", serde_json::Value::from(key)));
+        self.view.eval(&format!(
+            "window.__bb.scroll({})",
+            serde_json::Value::from(key)
+        ));
     }
 
-    pub fn seq(&self) -> u64 { self.seq }
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
 
     pub fn script(&self, js: &str) {
         if self.locked.get() {
@@ -562,15 +658,33 @@ impl ServoPage {
         self.view.put(cx, p, slot, self.ground.get())
     }
 
-    pub fn size_held(&self, p: &Painter, slot: Rect) { self.view.size_held(p, slot); }
-    pub fn ground(&self) -> [u8; 3] { self.ground.get() }
-    pub fn page_slot(&self) -> Option<Rect> { self.view.slot() }
-    pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: Place) { self.view.place(cx, slot, place); }
-    pub fn hold(&self, cx: &mut Cx<'_, Msg>) { self.view.hold(cx); }
-    pub fn can_hold(&self) -> bool { self.view.can_hold() }
-    pub fn layer_id(&self) -> Option<LayerId> { self.view.layer() }
-    pub fn reattach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> { self.view.reattach(cx) }
-    pub fn show_page_cursor(&self, cx: &mut Cx<'_, Msg>) { self.view.show_cursor(cx); }
+    pub fn size_held(&self, p: &Painter, slot: Rect) {
+        self.view.size_held(p, slot);
+    }
+    pub fn ground(&self) -> [u8; 3] {
+        self.ground.get()
+    }
+    pub fn page_slot(&self) -> Option<Rect> {
+        self.view.slot()
+    }
+    pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: Place) {
+        self.view.place(cx, slot, place);
+    }
+    pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
+        self.view.hold(cx);
+    }
+    pub fn can_hold(&self) -> bool {
+        self.view.can_hold()
+    }
+    pub fn layer_id(&self) -> Option<LayerId> {
+        self.view.layer()
+    }
+    pub fn reattach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
+        self.view.reattach(cx)
+    }
+    pub fn show_page_cursor(&self, cx: &mut Cx<'_, Msg>) {
+        self.view.show_cursor(cx);
+    }
 
     pub fn page_mouse(&self, kind: MouseKind, keys: u32, data: u32, (x, y): (f32, f32)) {
         self.view.mouse(
@@ -585,30 +699,27 @@ impl ServoPage {
         self.view.mouse(kind, keys, data, layer_input::AWAY);
     }
 
-    pub fn has_keyboard(&self) -> bool { self.view.has_keyboard() }
-    pub fn focus(&self, into: bool) { self.view.focus(into); }
+    pub fn has_keyboard(&self) -> bool {
+        self.view.has_keyboard()
+    }
+    pub fn focus(&self, into: bool) {
+        self.view.focus(into);
+    }
 
     pub fn servo_key(&self, key: &KeyPress) -> bool {
         if !self.view.has_keyboard() {
             return false;
         }
-        if let Some((name, mods)) = key.name.as_ref().and_then(|n| super::accel_of(n, key.mods)) {
-            super::send_input(
-                self.tag,
-                self.card_show.get().1,
-                WebEvent::Key { name, mods, repeat: key.repeat },
-            );
-            return true;
-        }
-        let m = key.mods;
-        let copy = m.ctrl
-            && !m.shift
-            && !m.alt
-            && matches!(key.name, Some(mdshared_ui::keys::KeyName::Char('c' | 'x')));
-        if copy {
-            self.view.copy();
-        } else {
-            self.view.key(key);
+        match servo::classify_key(key) {
+            servo::ServoKeyAction::Accelerator { name, mods, repeat } => {
+                super::send_input(
+                    self.tag,
+                    self.card_show.get().1,
+                    WebEvent::Key { name, mods, repeat },
+                );
+            }
+            servo::ServoKeyAction::Copy => self.view.copy(),
+            servo::ServoKeyAction::Page => self.view.key(key),
         }
         true
     }
@@ -621,5 +732,7 @@ impl ServoPage {
         true
     }
 
-    pub fn forget(self, cx: &mut Cx<'_, Msg>) { self.view.forget(cx); }
+    pub fn forget(self, cx: &mut Cx<'_, Msg>) {
+        self.view.forget(cx);
+    }
 }

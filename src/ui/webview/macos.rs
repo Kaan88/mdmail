@@ -560,7 +560,10 @@ impl MailWeb {
             if super::servo::wanted() {
                 match super::mac_servo::ServoPage::create(cx, tag) {
                     Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
-                    Err(e) => eprintln!("mdmail: the Servo page could not be made ({e}); WKWebView shows it"),
+                    Err(super::servo::StartError::Starting) => {}
+                    Err(super::servo::StartError::Failed(e)) => {
+                        eprintln!("mdmail: the Servo page could not be made ({e}); WKWebView shows it");
+                    }
                 }
             }
         }
