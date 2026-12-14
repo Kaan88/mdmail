@@ -429,7 +429,23 @@ pub fn cursor(n: i64) -> mdshared_ui::cursor::Cursor {
 /// switch refuses the rest ([`View::set_remote`]).
 pub fn page(html: &str) -> (Cow<'_, str>, bool) {
     let remote = crate::mailview::page_allows_remote(html);
-    (if remote { Cow::Borrowed(html) } else { crate::mailview::quiet_remote(html) }, remote)
+    let page = if remote { Cow::Borrowed(html) } else { crate::mailview::quiet_remote(html) };
+    (Cow::Owned(centred(&page)), remote)
+}
+
+/// What Chromium and WebKit do and Servo does not: `<td align=center>` centres the blocks in the
+/// cell too (a nested table), not only its text. The rule has no weight (`:where`), so any rule
+/// of the message's own wins, as over the other engines' hint.
+const CENTRING: &str = r#"<style>:where(td[align="center" i],th[align="center" i]){text-align:-webkit-center}</style>"#;
+
+/// `html` with [`CENTRING`] first, after a leading doctype (so the page keeps its mode).
+fn centred(html: &str) -> String {
+    let start = html.len() - html.trim_start().len();
+    let rest = &html[start..];
+    let at = if rest.get(..9).is_some_and(|d| d.eq_ignore_ascii_case("<!doctype")) {
+        rest.find('>').map_or(html.len(), |e| start + e + 1)
+    } else { 0 };
+    format!("{}{CENTRING}{}", &html[..at], &html[at..])
 }
 
 /// A fresh token for the shell's posts (hex, 32 digits).
@@ -605,6 +621,17 @@ mod tests {
         tall.mouse(mouse(MouseKind::HWheel, 120, 1.0), (100.0, 100.0), 0);
         spin_until(Duration::from_secs(5), || { at = scrolled(); at.0 > 0.0 });
         assert!(at.0 > 0.0, "a notch right scrolls right: {at:?}");
+    }
+
+    #[test]
+    fn the_centring_rule_goes_first_after_the_doctype() {
+        assert_eq!(centred("<p>x"), format!("{CENTRING}<p>x"));
+        assert_eq!(centred("\n <!DOCTYPE html>\n<html>"), format!("\n <!DOCTYPE html>{CENTRING}\n<html>"));
+        assert_eq!(centred("<!doctype html PUBLIC \"x\"><b>"), format!("<!doctype html PUBLIC \"x\">{CENTRING}<b>"));
+        assert_eq!(centred(""), CENTRING);
+        // the remote switch is read before, from the message's own markup
+        let (p, remote) = page("<!DOCTYPE html><img src=\"https://e.test/a.png\">");
+        assert!(p.starts_with("<!DOCTYPE html><style>") && !remote);
     }
 
     #[test]

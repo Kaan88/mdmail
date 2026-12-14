@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# one run of the branch at a time (a Windows run takes the better part of an hour); a push while
+# one runs waits, and a newer push takes the waiting one's place
+concurrency:
+  group: servo-engine-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 

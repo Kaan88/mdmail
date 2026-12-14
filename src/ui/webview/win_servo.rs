@@ -143,8 +143,10 @@ pub struct ServoWeb {
 
 impl ServoWeb {
     /// Starts the engine (once), makes the page with the reader's shell and its layer. `ipc`
-    /// hears the shell's own posts, its token taken off.
-    pub fn create(cx: &mut Cx<'_, Msg>, ipc: win_layer::Ipc) -> Result<ServoWeb, String> {
+    /// hears the shell's own posts, its token taken off; `navigation` each navigation of the page
+    /// that the engine refused (every one but the shell's own and its frames'), as a WebView2
+    /// page's hook hears it, so a link that left the shell's routing opens as from WebView2.
+    pub fn create(cx: &mut Cx<'_, Msg>, ipc: win_layer::Ipc, navigation: win_layer::Navigation) -> Result<ServoWeb, String> {
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system { return Err("the window's layers take no system visual".into()); }
         let token = servo::token()?;
@@ -165,8 +167,11 @@ impl ServoWeb {
                     crate::ui::body_menu::copy_text(&text);
                 }
             }
-            // the shell routes link clicks itself (`link:`); a refused navigation says nothing more
-            Event::Navigate(_) | Event::Loaded(_) | Event::Script(..) | Event::Console(_) => {}
+            // the shell routes link clicks itself (`link:`); anything else that would leave the
+            // page was refused, and goes to the window as WebView2's hook sends it (its answer is
+            // moot: the page stays)
+            Event::Navigate(url) => { let _ = navigation(url.to_string()); }
+            Event::Loaded(_) | Event::Script(..) | Event::Console(_) => {}
             // the system's engine for the rest of the run: the window makes its pages again
             Event::Crashed(why) => {
                 eprintln!("mdmail: the Servo page stopped: {why}");

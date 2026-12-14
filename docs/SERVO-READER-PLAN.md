@@ -272,6 +272,12 @@ Kept current on the branch, so a new session can pick up from it.
   status line. A screen reader turns the layers off and with them Servo (`layers_check` takes
   the Servo pages too, as layers). Changed from the plan: a crash moves every page, not only the
   crashed view's, because one Servo runs them all.
+- Done (step 3): a navigation the engine refused goes to the window through the same hook as a
+  WebView2 page's (`navigation`: an outside link of the open message opens as a link; a card's,
+  or one while the page is locked, does nothing), and each show gets the centring rule first
+  (`servo::page`, with no weight, so the message's own rules win). New windows: the engine never
+  answers Servo's request, which carries no address, and the shell routes link clicks itself, so
+  nothing is lost. The CSP stays the shell's `<meta>` (no header): with `quiet_remote` and the
+  engine's refusal of every outside request it is the third check, as on WebKitGTK.
 - Next: run it on Windows (the CI artifact `mdmail-servo-windows`, with the setting or
-  `MDMAIL_WEBVIEW=servo`); then step 3 (what a page may load and where its links go, checked
-  against WebView2's), and the body menu.
+  `MDMAIL_WEBVIEW=servo`); the body menu (right-click); step 6 (cards' cost with 20 open).

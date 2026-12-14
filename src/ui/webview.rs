@@ -1219,7 +1219,7 @@ mod imp {
             // system's when Servo cannot start
             #[cfg(feature = "servo-reader")]
             if file.is_none() && win_layer::wanted() && super::servo::wanted() {
-                match super::win_servo::ServoWeb::create(cx, ipc.clone()) {
+                match super::win_servo::ServoWeb::create(cx, ipc.clone(), navigation.clone()) {
                     Ok(s) => { stamped.set(true); engine = Some(Engine::Servo(s)); }
                     Err(e) => eprintln!("mdmail: the Servo page could not be made ({e}); WebView2 shows it"),
                 }
