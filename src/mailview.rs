@@ -23,9 +23,8 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false;
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false,reportSelection=false;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
-function sel(d,f){if(!card||cur!==f)return;try{var w=gView.call(d),s=w&&w.getSelection&&w.getSelection();var on=!!(s&&!s.isCollapsed&&String(s).length>0);if(on!==selOn){selOn=on;post('sel:'+f._s+':'+(on?1:0))}}catch(x){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e,f){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,back=k==='ArrowLeft'&&a&&!c&&!e.shiftKey&&!arrows;
@@ -95,7 +94,7 @@ if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'aux
 addL.call(d,'wheel',wh,{passive:false,capture:true});
 addL.call(d,'scroll',function(){p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
 addL.call(d,'load',p,true);
-addL.call(d,'selectionchange',function(){p();sel(d,f);try{var s=gSel.call(gView.call(d));if(s&&!gCol.call(s))noteEng(f)}catch(x){}});
+addL.call(d,'selectionchange',function(){p();try{var s=gSel.call(gView.call(d)),on=!!(s&&!gCol.call(s));if(on)noteEng(f);if(reportSelection&&cur===f&&on!==selOn){selOn=on;post('sel:'+f._s+':'+(on?1:0))}}catch(x){}});
 addL.call(gView.call(d),'resize',function(){p();checkW(f)});
 // the body's own right-click menu (ui/body_menu.rs JS)
  var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
@@ -406,6 +405,12 @@ const PLAIN_POST: &str = "function post(m){try{window.ipc.postMessage(m)}catch(e
 pub(crate) fn gtk_shell_html(nonce: &str) -> String {
     let js = SHELL_JS.replacen("card=false", "card=true", 1);
     shell_page(&stamp_post(&js, nonce), &stamp_post(crate::ui::body_menu::JS, nonce))
+}
+
+#[cfg(feature = "servo-reader")]
+pub(crate) fn servo_shell_html(nonce: &str, card: bool) -> String {
+    let html = gtk_shell_html(nonce);
+    if card { html.replacen("reportSelection=false", "reportSelection=true", 1) } else { html }
 }
 
 /// WebKitGTK's wry IPC callback reports the top-level URL even for senders in a frame, so the

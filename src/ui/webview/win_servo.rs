@@ -16,7 +16,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
@@ -83,11 +82,13 @@ impl Chain {
     }
 
     /// Shows Servo's frame (premultiplied BGRA rows of `stride` bytes), at its own size.
-    fn show(&mut self, f: &servo::Frame) -> windows::core::Result<()> {
-        if f.width == 0 || f.height == 0 || f.pixels.is_null() || f.stride < f.width * 4 { return Ok(()); }
+    fn show(&mut self, f: &servo::FrameBuf) -> windows::core::Result<()> {
+        if f.width == 0 || f.height == 0 || f.stride < f.width * 4 { return Ok(()); }
+        let Some(need) = (f.stride as usize).checked_mul(f.height as usize) else { return Ok(()); };
+        if f.pixels.len() < need { return Ok(()); }
         // SAFETY: COM calls on live objects. No buffer of the chain is held across the resize
-        // (each `GetBuffer` below is released at the end of the call). The engine's frame holds
-        // `stride` x `height` bytes, alive until its next call (abi.rs), read with that pitch.
+        // (each `GetBuffer` below is released at the end of the call). `f.pixels` holds at least
+        // `stride * height` valid premultiplied BGRA bytes.
         unsafe {
             if (f.width, f.height) != self.size {
                 self.chain.ResizeBuffers(0, f.width, f.height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
@@ -95,7 +96,7 @@ impl Chain {
             }
             let tex: ID3D11Texture2D = self.chain.GetBuffer(0)?;
             let res: ID3D11Resource = tex.cast()?;
-            self.ctx.UpdateSubresource(&res, 0, None, f.pixels.cast(), f.stride, 0);
+            self.ctx.UpdateSubresource(&res, 0, None, f.pixels.as_ptr().cast(), f.stride, 0);
             self.chain.Present(0, DXGI_PRESENT(0)).ok()
         }
     }
@@ -142,16 +143,19 @@ impl Screen {
     }
 }
 
-/// Maximum time to wait for a newly created Servo view's shell page to report ready before
-/// falling back to WebView2.
-const SHELL_START_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// One page drawn by Servo, as a layer.
 pub struct ServoWeb {
     view: View,
     screen: Rc<Screen>,
-    /// Set once the shell posts `"shell"` or this view is dropped (stops the startup timeout).
-    shell_done: Arc<AtomicBool>,
+    /// Current unguessable IPC token of the loaded shell; rotated on blocked -> allowed reload.
+    shell_token: Rc<RefCell<String>>,
+    /// Generation counter for shell loads (initial load = 1; rotated-token reloads increment).
+    shell_gen: Rc<Cell<u64>>,
+    card: bool,
+    /// Per-generation watchdog that trips if the active shell fails to post `"shell"` in time.
+    shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>>,
+    /// Cleared on drop so an already-queued watchdog callback from a retired view is ignored.
+    alive: Arc<AtomicBool>,
     /// The layer, until the page is let go of ([`Self::forget`] takes it out itself; a drop
     /// leaves it for the next draw, `win_layer::reap`).
     layer: Cell<Option<LayerId>>,
@@ -166,33 +170,70 @@ pub struct ServoWeb {
     put_now: Cell<bool>,
     refused: Cell<bool>,
     keyboard: Cell<bool>,
-    /// The remote switch of the message whose show runs next (`window.__bb.show`).
-    remote_next: Cell<Option<bool>>,
+    /// Whether the current shell WebView's remote-content gate is open (`false` at start).
+    remote_open: Cell<bool>,
+}
+
+fn arm_shell_watchdog(
+    slot: &Rc<RefCell<Option<servo::ShellWatchdog>>>,
+    gen: u64,
+    current_gen: &Rc<Cell<u64>>,
+    alive: &Arc<AtomicBool>,
+) {
+    let alive_cb = alive.clone();
+    // Dropping any previous watchdog cancels it before arming the new generation (SL-15).
+    *slot.borrow_mut() = None;
+    let current = current_gen.get();
+    debug_assert_eq!(gen, current);
+    let watchdog = servo::ShellWatchdog::start(servo::SHELL_START_TIMEOUT, move || {
+        let alive_ui = alive_cb.clone();
+        crate::ui::post::hop(move |sh, cx| {
+            if !alive_ui.load(Ordering::Acquire) {
+                return;
+            }
+            if servo::stopped("the Servo shell did not start in time") {
+                sh.servo_check(cx);
+            }
+        });
+    });
+    *slot.borrow_mut() = Some(watchdog);
 }
 
 impl ServoWeb {
-    /// Starts the engine (once), makes the page with the reader's shell and its layer. `ipc`
-    /// hears the shell's own posts, its token taken off; `navigation` each navigation of the page
-    /// that the engine refused (every one but the shell's own and its frames'), as a WebView2
-    /// page's hook hears it, so a link that left the shell's routing opens as from WebView2.
-    pub fn create(cx: &mut Cx<'_, Msg>, ipc: win_layer::Ipc, navigation: win_layer::Navigation) -> Result<ServoWeb, String> {
+    /// Starts the engine (once, off the UI thread), makes the page with the reader's shell and
+    /// its layer. Returns [`servo::StartError::Starting`] without blocking if the engine is
+    /// still initializing off-thread so the caller stays on WebView2 until ready.
+    pub fn create(cx: &mut Cx<'_, Msg>, ipc: win_layer::Ipc, navigation: win_layer::Navigation, tag: u32, reader_gen: u64) -> Result<ServoWeb, servo::StartError> {
         let can = cx.layer_capabilities();
-        if !can.embedding || !can.system { return Err("the window's layers take no system visual".into()); }
-        let token = servo::token()?;
+        if !can.embedding || !can.system {
+            return Err(servo::StartError::Failed("the window's layers take no system visual".into()));
+        }
+        let token = servo::token().map_err(servo::StartError::Failed)?;
+        let shell_token = Rc::new(RefCell::new(token.clone()));
+        let shell_gen = Rc::new(Cell::new(1u64));
+        let shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>> = Rc::new(RefCell::new(None));
+        let alive = Arc::new(AtomicBool::new(true));
         let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default), shown: Cell::new(true) });
         let heard = screen.clone();
-        let shell_token = token.clone();
-        let shell_done = Arc::new(AtomicBool::new(false));
-        let shell_flag = shell_done.clone();
+        let ipc_token = shell_token.clone();
+        let watchdog_cb = shell_watchdog.clone();
+        let alive_ev = alive.clone();
         let scale = cx.scale();
         let view = View::new(FIRST_SIZE.0, FIRST_SIZE.1, scale, move |ev| match ev {
-            Event::Message(m) => if let Some(b) = servo::shell_post(m, &shell_token) {
-                if b == "shell" {
-                    shell_flag.store(true, Ordering::Release);
-                    servo::mark_running();
+            Event::Message(m) => {
+                let tok = ipc_token.borrow().clone();
+                if let Some(b) = servo::shell_post(m, &tok) {
+                    if b == "shell" {
+                        if let Some(w) = watchdog_cb.borrow().as_ref() { w.mark_ready(); }
+                        servo::mark_running();
+                    }
+                    ipc("", b);
                 }
-                ipc("", b);
-            },
+            }
+            Event::Capacity => {
+                if let Some(w) = watchdog_cb.borrow().as_ref() { w.mark_ready(); }
+                crate::ui::post::hop(move |sh, cx| sh.servo_capacity(cx, tag, reader_gen));
+            }
             Event::Frame => heard.present(),
             Event::Cursor(n) => {
                 let c = servo::cursor(n);
@@ -211,38 +252,40 @@ impl ServoWeb {
             Event::Loaded(_) | Event::Script(..) | Event::Console(_) => {}
             // the system's engine for the rest of the run: the window makes its pages again
             Event::Crashed(why) => {
+                if !alive_ev.load(Ordering::Acquire) { return; }
                 eprintln!("mdmail: the Servo page stopped: {why}");
-                if servo::stopped(&why) { crate::ui::post::hop(|sh, cx| sh.servo_check(cx)); }
+                if servo::stopped(why) { crate::ui::post::hop(|sh, cx| sh.servo_check(cx)); }
             }
         })?;
         screen.view.set(view.id());
+        arm_shell_watchdog(&shell_watchdog, 1, &shell_gen, &alive);
         view.set_remote(false);
-        if view.load(&crate::mailview::gtk_shell_html(&token)) == 0 {
-            return Err("Servo could not load the shell".into());
-        }
-        let layer = cx.create_layer().map_err(|e| format!("layer: {e}"))?;
+        view.load(&crate::mailview::servo_shell_html(&token, tag != 0));
+        let layer = cx.create_layer().map_err(|e| servo::StartError::Failed(format!("layer: {e}")))?;
         let web = ServoWeb {
-            view, screen, shell_done: shell_done.clone(), layer: Cell::new(Some(layer)), size: Cell::new(FIRST_SIZE), scale: Cell::new(scale),
-            dev: Cell::new((0, 0, 0, 0)), slot: Cell::new(None), visible: Cell::new(true), put_now: Cell::new(false),
-            refused: Cell::new(false), keyboard: Cell::new(false), remote_next: Cell::new(None),
+            view,
+            screen,
+            shell_token,
+            shell_gen,
+            card: tag != 0,
+            shell_watchdog,
+            alive,
+            layer: Cell::new(Some(layer)),
+            size: Cell::new(FIRST_SIZE),
+            scale: Cell::new(scale),
+            dev: Cell::new((0, 0, 0, 0)),
+            slot: Cell::new(None),
+            visible: Cell::new(true),
+            put_now: Cell::new(false),
+            refused: Cell::new(false),
+            keyboard: Cell::new(false),
+            remote_open: Cell::new(false),
         };
         if let Err(e) = web.attach(cx) {
             web.layer.take();
             cx.remove_layer(layer);
-            return Err(e);
+            return Err(servo::StartError::Failed(e));
         }
-        let _ = std::thread::Builder::new().name("servo-shell-timeout".into()).spawn(move || {
-            let deadline = Instant::now() + SHELL_START_TIMEOUT;
-            while Instant::now() < deadline {
-                if shell_done.load(Ordering::Acquire) { return; }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            if !shell_done.load(Ordering::Acquire) {
-                crate::ui::post::hop(|sh, cx| {
-                    if servo::stopped("the Servo shell did not start in time") { sh.servo_check(cx); }
-                });
-            }
-        });
         win_layer::layer_made();
         Ok(web)
     }
@@ -266,16 +309,42 @@ impl ServoWeb {
         self.attach(cx)
     }
 
-    /// Runs one of the shell's own calls. A show takes its message's remote switch with it.
+    /// Runs one of the shell's own calls.
     pub fn eval(&self, js: &str) {
-        if js.starts_with("window.__bb.show(") {
-            if let Some(remote) = self.remote_next.take() { self.view.set_remote(remote); }
-        }
         self.view.script(js, 0);
     }
 
-    /// The message of the next show may (or may not) fetch remote content ([`servo::page`]).
-    pub fn set_remote_next(&self, remote: bool) { self.remote_next.set(Some(remote)); }
+    /// Prepares the remote-content gate for the next show (`SL-03`/`SM-03`).
+    ///
+    /// Tightening closes the current document's gate immediately in place. Opening
+    /// (`false -> true`) rotates the shell token and reloads the shell into a fresh Servo
+    /// `WebView` + `Page` so any still-alive blocked iframe can never ride on the newly opened
+    /// gate. Returns `true` when the shell was reloaded and the caller must re-queue pending
+    /// scripts until `"shell"` arrives again.
+    pub fn prepare_remote(&self, allow: bool) -> bool {
+        match servo::remote_transition(self.remote_open.get(), allow) {
+            servo::RemoteTransition::Keep => false,
+            servo::RemoteTransition::Tighten => {
+                self.remote_open.set(false);
+                self.view.set_remote(false);
+                false
+            }
+            servo::RemoteTransition::ReloadFreshWebView => {
+                let Ok(new_token) = servo::token() else {
+                    return false;
+                };
+                let next_gen = self.shell_gen.get().saturating_add(1);
+                self.shell_gen.set(next_gen);
+                *self.shell_token.borrow_mut() = new_token.clone();
+                arm_shell_watchdog(&self.shell_watchdog, next_gen, &self.shell_gen, &self.alive);
+                self.remote_open.set(true);
+                self.view.set_remote(true);
+                if let Some(chain) = self.screen.chain.borrow_mut().as_mut() { chain.shrink(); }
+                self.view.load(&crate::mailview::servo_shell_html(&new_token, self.card));
+                true
+            }
+        }
+    }
 
     /// The page lays out at `d`'s size (device px) and the window's scale.
     fn size_to(&self, d: (i32, i32, i32, i32), scale: f32) {
@@ -289,11 +358,7 @@ impl ServoWeb {
     fn set_visible(&self, on: bool) {
         if self.visible.replace(on) != on {
             self.view.set_visible(on);
-            if !on {
-                // Release the engine's readback buffer at the documented `frame` invalidation
-                // point (`abi.rs`) while the view is hidden.
-                let _ = self.view.frame();
-            }
+
         }
     }
 
@@ -428,7 +493,8 @@ impl ServoWeb {
 impl Drop for ServoWeb {
     /// The view goes now; a layer still held goes at the next draw (`win_layer::reap`).
     fn drop(&mut self) {
-        self.shell_done.store(true, Ordering::Release);
+        self.alive.store(false, Ordering::Release);
+        *self.shell_watchdog.borrow_mut() = None;
         if let Some(chain) = self.screen.chain.borrow_mut().take() { chain.detach(); }
         if let Some(layer) = self.layer.take() { win_layer::retire(layer); }
     }

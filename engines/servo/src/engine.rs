@@ -201,11 +201,7 @@ struct Page {
     html: RefCell<String>,
     serial: Cell<u64>,
     load: RefCell<LoadTracker>,
-    /// True while Servo has a top-level navigation in flight; Servo 0.9 silently drops a new
-    /// `WebView::load` while `pending_changes` is non-empty, so rapid replacements wait in
-    /// `pending_load` and dispatch the latest URL as soon as the in-flight load finishes.
-    in_flight: Cell<bool>,
-    pending_load: RefCell<Option<Url>>,
+    live: Cell<bool>,
     remote: Cell<bool>,
     visible: Cell<bool>,
     /// True once this view has painted at least one frame for its current load. Prevents
@@ -215,34 +211,29 @@ struct Page {
 }
 
 impl Page {
+    fn retire(&self) {
+        self.live.set(false);
+        self.remote.set(false);
+        self.painted.set(false);
+        self.queue.borrow_mut().retain(|ev| ev.view != self.id);
+    }
     fn url(&self) -> String {
         format!("http://{HOST}/{}/{}", self.id, self.serial.get())
     }
     fn push(&self, kind: u32, value: i64, text: String) {
+        if !self.live.get() { return; }
         self.queue.borrow_mut().push(Event { view: self.id, kind, value, text });
     }
     fn emit_loaded(&self, serial: u64) {
-        if self.pending_load.borrow().is_none() {
-            self.in_flight.set(false);
-        }
         // Release the served HTML buffer now that the document finished loading.
         *self.html.borrow_mut() = String::new();
         self.push(abi::EV_LOADED, serial as i64, String::new());
-    }
-    fn flush_pending_load(&self, webview: &WebView) {
-        let next = self.pending_load.borrow_mut().take();
-        if let Some(url) = next {
-            self.in_flight.set(true);
-            webview.load(url);
-        } else {
-            self.in_flight.set(false);
-        }
     }
 }
 
 impl WebViewDelegate for Page {
     fn notify_new_frame_ready(&self, webview: WebView) {
-        if !self.visible.get() {
+        if !self.live.get() || !self.visible.get() {
             return;
         }
         webview.paint();
@@ -265,13 +256,6 @@ impl WebViewDelegate for Page {
         let done = self.load.borrow_mut().on_status(status, matches);
         if let Some(serial) = done {
             self.emit_loaded(serial);
-        }
-        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
-            if self.pending_load.borrow().is_some() {
-                self.flush_pending_load(&webview);
-            } else if matches!(status, LoadStatus::Stopped) {
-                self.in_flight.set(false);
-            }
         }
     }
 
@@ -344,6 +328,12 @@ struct View {
     /// Made at the first `load`: Servo drops a `load` on a view that has not shown a page yet.
     webview: Option<WebView>,
     scale: f32,
+    size: PhysicalSize<u32>,
+    pending: Option<Rc<Page>>,
+    focused: bool,
+    /// Remote-content permission staged for the next document `load()`. Opening remote content
+    /// never mutates an already-live blocked `Page`, so a still-alive document cannot ride on it.
+    next_remote: bool,
     page: Rc<Page>,
     /// Last published BGRA frame buffer. Kept valid until the next `frame` call or `view_drop`
     /// (`abi.rs`).
@@ -357,6 +347,7 @@ struct Engine {
     /// Idle contexts returned by dropped views (shrunk to 1x1). Never dropped while the engine
     /// runs so ANGLE/WARP devices do not leak; total created is capped at [`MAX_CONTEXTS`].
     free_contexts: Vec<Rc<SoftwareRenderingContext>>,
+    quarantined: Vec<Rc<SoftwareRenderingContext>>,
     allocated_contexts: usize,
     views: HashMap<u64, View>,
     next: u64,
@@ -365,37 +356,30 @@ struct Engine {
 
 impl Engine {
     fn take_context(&mut self, size: PhysicalSize<u32>) -> Option<Rc<SoftwareRenderingContext>> {
-        if let Some(ctx) = self.free_contexts.pop() {
-            if ctx.make_current().is_ok() {
+        loop {
+            let ctx = if let Some(ctx) = self.free_contexts.pop() {
+                ctx
+            } else {
+                if self.allocated_contexts >= MAX_CONTEXTS { return None; }
+                let ctx = Rc::new(SoftwareRenderingContext::new(size).ok()?);
+                self.allocated_contexts += 1;
+                ctx
+            };
+            if Rc::strong_count(&ctx) == 1 && ctx.make_current().is_ok() {
                 ctx.resize(size);
                 return Some(ctx);
             }
-            // Keep failed context in the pool rather than dropping it so we never leak its device.
-            self.free_contexts.push(ctx);
-            return None;
+            self.quarantined.push(ctx);
         }
-        if self.allocated_contexts >= MAX_CONTEXTS {
-            return None;
-        }
-        let ctx = Rc::new(SoftwareRenderingContext::new(size).ok()?);
-        if ctx.make_current().is_err() {
-            // Keep rather than drop so surfman teardown does not leak the device.
-            self.allocated_contexts += 1;
-            self.free_contexts.push(ctx);
-            return None;
-        }
-        self.allocated_contexts += 1;
-        Some(ctx)
     }
 
     fn return_context(&mut self, ctx: Rc<SoftwareRenderingContext>) {
-        // Shrink the swapchain to 1x1 and swap so old message pixels and large surfaces are
-        // discarded while the context sits idle in the pool. Always retain the context so no
-        // ANGLE/WARP device is ever torn down while the engine runs.
-        if Rc::strong_count(&ctx) == 1 && ctx.make_current().is_ok() {
-            ctx.resize(PhysicalSize { width: 1, height: 1 });
-            ctx.present();
+        if Rc::strong_count(&ctx) != 1 || ctx.make_current().is_err() {
+            self.quarantined.push(ctx);
+            return;
         }
+        ctx.resize(PhysicalSize { width: 1, height: 1 });
+        ctx.present();
         self.free_contexts.push(ctx);
     }
 }
@@ -469,6 +453,7 @@ pub fn start(host: abi::Host) -> bool {
             host,
             queue: Rc::default(),
             free_contexts: Vec::new(),
+            quarantined: Vec::new(),
             allocated_contexts: 0,
             views: HashMap::new(),
             next: 1,
@@ -480,6 +465,8 @@ pub fn start(host: abi::Host) -> bool {
 
 pub fn spin() {
     let Some((servo, host, queue)) = with(|e| (e.servo.clone(), e.host, e.queue.clone())) else { return };
+    let pending = with(|e| e.views.iter().filter_map(|(&id, v)| v.pending.is_some().then_some(id)).collect::<Vec<_>>()).unwrap_or_default();
+    for id in pending { start_pending(&servo, id); }
     servo.spin_event_loop();
     let events: Vec<Event> = std::mem::take(&mut *queue.borrow_mut());
     for ev in events {
@@ -502,14 +489,26 @@ pub fn view_new(width: u32, height: u32, s: f32) -> u64 {
             html: RefCell::new(String::new()),
             serial: Cell::new(0),
             load: RefCell::new(LoadTracker::default()),
-            in_flight: Cell::new(false),
-            pending_load: RefCell::new(None),
+            live: Cell::new(true),
             remote: Cell::new(false),
             visible: Cell::new(true),
             painted: Cell::new(false),
             queue: e.queue.clone(),
         });
-        e.views.insert(id, View { context, webview: None, scale: s, page, frame: Vec::new() });
+        e.views.insert(
+            id,
+            View {
+                webview: None,
+                scale: s,
+                size,
+                pending: None,
+                focused: false,
+                next_remote: false,
+                context,
+                page,
+                frame: Vec::new(),
+            },
+        );
         id
     })
     .unwrap_or(0)
@@ -520,6 +519,7 @@ pub fn view_drop(id: u64) {
     // `Paint::remove_webview` and tears down its Painter before the context returns to the pool.
     let gone = with(|e| e.views.remove(&id)).flatten();
     if let Some(View { context, webview, page, frame, .. }) = gone {
+        page.retire();
         drop(webview);
         drop(page);
         drop(frame);
@@ -528,40 +528,43 @@ pub fn view_drop(id: u64) {
 }
 
 pub fn load(id: u64, html: String) -> u64 {
-    let Some((servo, ctx, w, url, serial, page, s)) = with(|e| {
-        let servo = e.servo.clone();
-        e.views.get_mut(&id).map(|v| {
-            let serial = v.page.serial.get() + 1;
-            v.page.serial.set(serial);
-            v.page.load.borrow_mut().begin(serial);
-            v.page.painted.set(false);
-            *v.page.html.borrow_mut() = with_ipc(&html);
-            let url = Url::parse(&v.page.url()).expect("own url");
-            (servo, v.context.clone(), v.webview.clone(), url, serial, v.page.clone(), v.scale)
-        })
-    })
-    .flatten() else { return 0 };
-    match w {
-        Some(w) => {
-            if page.in_flight.get() {
-                *page.pending_load.borrow_mut() = Some(url);
-            } else {
-                page.in_flight.set(true);
-                *page.pending_load.borrow_mut() = None;
-                w.load(url);
-            }
-        }
-        None => {
-            page.in_flight.set(true);
-            *page.pending_load.borrow_mut() = None;
-            let built = WebViewBuilder::new(&servo, ctx).url(url).delegate(page.clone()).hidpi_scale_factor(scale(s)).build();
-            if !page.visible.get() {
-                built.hide();
-            }
-            view(id, |v| v.webview = Some(built));
-        }
-    }
-    serial
+    // Each request owns its HTML, permission and tracker. Coalesce replacements between
+    // spins. A fresh WebView can start even when the old navigation never completes.
+    view(id, |v| {
+        let serial = v.pending.as_ref().unwrap_or(&v.page).serial.get() + 1;
+        let mut tracker = LoadTracker::default();
+        tracker.begin(serial);
+        v.page.retire();
+        v.pending = Some(Rc::new(Page {
+            id,
+            html: RefCell::new(with_ipc(&html)),
+            serial: Cell::new(serial),
+            load: RefCell::new(tracker),
+            live: Cell::new(true),
+            remote: Cell::new(v.next_remote),
+            visible: Cell::new(v.page.visible.get()),
+            painted: Cell::new(false),
+            queue: v.page.queue.clone(),
+        }));
+        serial
+    }).unwrap_or(0)
+}
+
+fn start_pending(servo: &Servo, id: u64) {
+    let Some((old, context, page, s, size, focused)) = view(id, |v| {
+        let page = v.pending.take()?;
+        page.visible.set(v.page.visible.get());
+        v.page = page.clone();
+        Some((v.webview.take(), v.context.clone(), page, v.scale, v.size, v.focused))
+    }).flatten() else { return };
+    // Tear down the previous Painter before binding this view's pooled context again.
+    drop(old);
+    let url = Url::parse(&page.url()).expect("own url");
+    let built = WebViewBuilder::new(servo, context).url(url).delegate(page.clone()).hidpi_scale_factor(scale(s)).build();
+    built.resize(size);
+    if !page.visible.get() { built.hide(); }
+    if focused { built.set_focused(true); }
+    view(id, |v| v.webview = Some(built));
 }
 
 /// The view's WebView, once it has shown a page.
@@ -570,7 +573,15 @@ fn webview(id: u64) -> Option<WebView> {
 }
 
 pub fn set_remote(id: u64, allow: bool) {
-    view(id, |v| v.page.remote.set(allow));
+    view(id, |v| {
+        v.next_remote = allow;
+        // Tighten an active document immediately; opening remote content only takes effect on
+        // the next `load()` (which mints a fresh WebView + Page).
+        if !allow {
+            v.page.remote.set(false);
+            if let Some(p) = &v.pending { p.remote.set(false); }
+        }
+    });
 }
 
 pub fn script(id: u64, js: String, token: u64) {
@@ -618,6 +629,7 @@ pub fn resize(id: u64, width: u32, height: u32, s: f32) {
     let size = PhysicalSize { width: width.max(1), height: height.max(1) };
     let Some((ctx, w)) = view(id, |v| {
         v.scale = s;
+        v.size = size;
         (v.context.clone(), v.webview.clone())
     }) else { return };
     match w {
@@ -635,7 +647,7 @@ pub fn resize(id: u64, width: u32, height: u32, s: f32) {
 
 pub fn frame(id: u64, out: &mut abi::Frame) -> bool {
     view(id, |v| {
-        if !v.page.visible.get() {
+        if !v.page.visible.get() || v.pending.is_some() {
             // Releasing the buffer on a `frame` call honours `abi.rs` ("valid until the next
             // `frame` call or `drop`") while freeing hidden readback memory.
             v.frame = Vec::new();
@@ -723,7 +735,12 @@ pub fn key(id: u64, down: bool, key: &str, code: &str, mods: u32, repeat: bool) 
 }
 
 pub fn focus(id: u64, focused: bool) {
-    if let Some(w) = webview(id) {
+    if let Some(w) = view(id, |v| {
+        v.focused = focused;
+        v.webview.clone()
+    })
+    .flatten()
+    {
         w.set_focused(focused);
     }
 }
