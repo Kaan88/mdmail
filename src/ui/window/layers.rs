@@ -153,9 +153,9 @@ impl Shell {
                 if at != Some(PageRef::Reader) {
                     if let Some(w) = self.web.as_ref().filter(|w| w.servo_has_keyboard()) { w.focus(false); out = true; }
                 }
-                for cw in &self.rx.cards.webs {
-                    if at == Some(PageRef::Card(cw.tag)) { continue; }
-                    if cw.web.servo_has_keyboard() { cw.web.focus(false); out = true; }
+                for (tag, w) in self.tagged_card_webs() {
+                    if at == Some(PageRef::Card(tag)) { continue; }
+                    if w.servo_has_keyboard() { w.focus(false); out = true; }
                 }
                 if out { self.rx.web_focus = false; }
                 false

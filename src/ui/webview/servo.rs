@@ -575,6 +575,8 @@ mod tests {
         assert_eq!(selected(1), "", "nothing is selected yet");
         view.pointer(abi::POINTER_MOVE, (left as f32 - 2.0, mid), abi::BUTTON_LEFT, 0);
         view.pointer(abi::POINTER_DOWN, (left as f32 - 2.0, mid), abi::BUTTON_LEFT, 0);
+        spin();
+        std::thread::sleep(Duration::from_millis(5));
         for i in 1..=10 { view.pointer(abi::POINTER_MOVE, (left as f32 + (right - left) as f32 * i as f32 / 10.0 + 2.0, mid), abi::BUTTON_LEFT, 0); spin(); }
         view.pointer(abi::POINTER_UP, (right as f32 + 2.0, mid), abi::BUTTON_LEFT, 0);
         let mut got = String::new();
