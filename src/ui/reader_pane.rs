@@ -709,6 +709,19 @@ type DetailKey = (Option<usize>, (usize, usize));
 pub const EDGE_TIMER: &str = "mdmail.reader.edge";
 pub const EDGE_TICK: std::time::Duration = std::time::Duration::from_millis(30);
 
+/// A conversation's reading anchor across width and WebView-height changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConvAnchor {
+    /// Inside the main card's plain-text body: byte offset and px gap from viewport top.
+    MainLine(usize, f32),
+    /// Inside another expanded plain-text card's body: card id, byte offset, and px gap.
+    CardLine(String, usize, f32),
+    /// Over a card's header: card index and `card_top - oy`.
+    CardHeader(usize, f32),
+    /// Inside an HTML card's body: card index and relative fraction (0..1) through the body.
+    CardBodyFrac { card: usize, frac: f32 },
+}
+
 pub struct Reader {
     pub guard: OpenGuard,
     pub mark: PendingMark,
@@ -774,6 +787,9 @@ pub struct Reader {
     /// view's top) across width changes so text rewrapping keeps the same line at the top.
     /// Cleared on any user scroll or message change.
     pub line_anchor: Option<(usize, f32)>,
+    /// A conversation reading position held across width and WebView-height updates.
+    /// Cleared on any user scroll, card anchor, or message change.
+    pub conv_anchor: Option<ConvAnchor>,
     /// The conversation just opened: the first layout goes to its newest (or first unread) card.
     pub open_scroll: bool,
     /// The keyboard walks the cards (its card shows a ring).
@@ -866,6 +882,7 @@ impl Reader {
             row_frac: HashMap::new(),
             anchor: None,
             line_anchor: None,
+            conv_anchor: None,
             open_scroll: false,
             kb_focus: false,
             quick_who: String::new(),
@@ -922,6 +939,7 @@ impl Reader {
         self.row_frac.clear();
         self.anchor = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.open_scroll = false;
         self.kb_focus = false;
         self.quick_who.clear();
@@ -1017,6 +1035,7 @@ impl Reader {
         }
         self.geo.lines_for = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.checks_scroll = None;
         self.scroll.set_offset((0.0, 0.0));
     }
@@ -1029,6 +1048,7 @@ impl Reader {
         self.body.set_text(&text);
         self.geo.lines_for = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.fresh = true;
         true
     }
@@ -1268,6 +1288,7 @@ impl Reader {
         let off = (self.scroll.offset().1 as f32 + step).clamp(0.0, self.scroll.max().1 as f32);
         self.anchor = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -1331,6 +1352,7 @@ impl Reader {
         self.checks_scroll = None;
         self.anchor = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -1347,6 +1369,7 @@ impl Reader {
         self.open_scroll = false;
         self.anchor = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.reveal_new = None;
         self.scroll_goal = None;
         self.scroll_from = None;
@@ -1360,6 +1383,7 @@ impl Reader {
         self.kb_focus = false;
         self.anchor = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -1371,6 +1395,7 @@ impl Reader {
         self.checks_scroll = None;
         self.anchor = None;
         self.line_anchor = None;
+        self.conv_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -1423,6 +1448,7 @@ impl Reader {
     /// and while bodies above it load.
     pub fn anchor_card(&mut self, i: usize) {
         self.checks_scroll = None;
+        self.conv_anchor = None;
         let oy = self.scroll.offset().1 as f32;
         if let Some(&(_, top, ..)) = self.geo.cards.iter().find(|(c, ..)| *c == i) { self.anchor = Some((i, top - oy)); }
     }
@@ -1940,13 +1966,18 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     if top || look.assistant_bar.is_some() {
         view = Rect::new(area.x, area.y + m.toolbar_h, area.w, (area.h - m.toolbar_h).max(0.0));
     }
+    // Capture previous scroll & geometry BEFORE set_view/set_content clamps the offset (NR-02).
+    let old_oy = rd.scroll.offset().1 as f32;
+    let old_view_w = rd.geo.view.w;
+    let old_body = rd.geo.body;
+    let old_lines_for = rd.geo.lines_for;
+    let old_cards = std::mem::take(&mut rd.geo.cards);
+    let old_card_bodies = std::mem::take(&mut rd.geo.card_bodies);
     rd.geo.view = view;
     rd.geo.parts.clear();
     rd.geo.detail_values.clear();
     rd.geo.attachment_tips.clear();
     rd.geo.web = None;
-    rd.geo.cards.clear();
-    rd.geo.card_bodies.clear();
     rd.card_slots.clear();
     rd.page_top = 0.0;
     // the content, in its own px: subject, (toolbar), the conversation's cards (the open message's
@@ -2117,15 +2148,69 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         rd.checks_scroll = None;
         settle_scroll(rd, view.h, content_h);
     }
-    let old_body_y = rd.geo.body.y;
-    let old_lines_for = rd.geo.lines_for;
-    // Keep the top visible line in place across width or header-height changes on plain-text mail.
-    if !web && !conv && rd.shown == Shown::Ready && !rd.body.text().is_empty() {
+    // Keep the top visible line/card in place across width, header-height, or WebView-height changes.
+    if conv {
+        let free_scroll = rd.anchor.is_none() && rd.scroll_goal.is_none()
+            && rd.reveal_new.is_none() && !rd.open_scroll && rd.checks_scroll.is_none();
+        if free_scroll {
+            if rd.conv_anchor.is_none() && old_view_w > 0.0 && (old_view_w - view.w).abs() > 0.5 && old_oy > 0.0 {
+                rd.conv_anchor = capture_conv_anchor(
+                    old_oy, web, old_body, old_lines_for.is_some(), &rd.geo.lines,
+                    &old_cards, &old_card_bodies, &rd.cards,
+                );
+            }
+            if let Some(anchor) = rd.conv_anchor.clone() {
+                let target = match anchor {
+                    ConvAnchor::MainLine(byte_off, gap) if !web && rd.shown == Shown::Ready && !rd.body.text().is_empty() => {
+                        let key = LayoutKey::new(p.scale, body_w, face, m.text_body, rd.body.text().len());
+                        if rd.geo.lines_for != Some(key) {
+                            rd.geo.lines = seltext::lines(p, &pal, body_w, face, m.text_body, &rd.body);
+                            rd.body.set_lines(&rd.geo.lines);
+                            rd.geo.lines_for = Some(key);
+                        }
+                        Some(restored_body_scroll(&rd.geo.lines, body_y, byte_off, gap, view.h, content_h))
+                    }
+                    ConvAnchor::CardLine(id, byte_off, gap) => {
+                        let found = entries.iter().enumerate().find_map(|(k, e)| {
+                            let Entry::Card(i) = *e else { return None };
+                            let card = rd.conv.as_ref()?.cards.get(i)?;
+                            (card.id == id).then_some((k, i))
+                        });
+                        found.and_then(|(k, i)| {
+                            let card_body_y = places[k].0 + layouts.get(&i)?.body_y;
+                            let b = rd.cards.get_mut(&id)?;
+                            if b.state != Shown::Ready || b.text.text().is_empty() { return None; }
+                            let key = LayoutKey::new(p.scale, bw, Face::Ui, m.text_body, b.text.text().len());
+                            if b.lines_for != Some(key) {
+                                b.lines = seltext::lines(p, &pal, bw, Face::Ui, m.text_body, &b.text);
+                                b.text.set_lines(&b.lines);
+                                b.lines_for = Some(key);
+                            }
+                            Some(restored_body_scroll(&b.lines, card_body_y, byte_off, gap, view.h, content_h))
+                        })
+                    }
+                    ConvAnchor::CardHeader(card, gap) => {
+                        rd.geo.cards.iter().find(|&&(c, ..)| c == card)
+                            .map(|&(_, top, ..)| (top - gap).clamp(0.0, (content_h - view.h).max(0.0)))
+                    }
+                    ConvAnchor::CardBodyFrac { card, frac } => {
+                        rd.geo.cards.iter().find(|&&(c, ..)| c == card)
+                            .map(|&(_, _, head_end, bottom)| {
+                                (head_end + frac * (bottom - head_end).max(0.0)).clamp(0.0, (content_h - view.h).max(0.0))
+                            })
+                    }
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    rd.scroll.set_offset((0.0, f64::from(target)));
+                }
+            }
+        }
+    } else if !web && rd.shown == Shown::Ready && !rd.body.text().is_empty() {
         let key = LayoutKey::new(p.scale, body_w, face, m.text_body, rd.body.text().len());
-        let width_or_head_changed = old_lines_for != Some(key) || (old_body_y - body_y).abs() > 0.5;
+        let width_or_head_changed = old_lines_for != Some(key) || (old_body.y - body_y).abs() > 0.5;
         if width_or_head_changed && old_lines_for.is_some() && rd.line_anchor.is_none() && rd.checks_scroll.is_none() {
-            let oy = rd.scroll.offset().1 as f32;
-            rd.line_anchor = top_body_line(&rd.geo.lines, old_body_y, oy);
+            rd.line_anchor = top_body_line(&rd.geo.lines, old_body.y, old_oy);
         }
         if rd.geo.lines_for != Some(key) {
             rd.geo.lines = seltext::lines(p, &pal, body_w, face, m.text_body, &rd.body);
@@ -2136,10 +2221,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
             let target = restored_body_scroll(&rd.geo.lines, body_y, byte_off, gap, view.h, content_h);
             rd.scroll.set_offset((0.0, f64::from(target)));
         }
-    } else if web && !conv && rd.shown == Shown::Ready && old_body_y > 0.0 && (body_y - old_body_y).abs() > 0.5 && rd.checks_scroll.is_none() {
-        let oy = rd.scroll.offset().1 as f32;
-        if oy >= old_body_y {
-            let target = (oy + (body_y - old_body_y)).clamp(0.0, (content_h - view.h).max(0.0));
+    } else if web && rd.shown == Shown::Ready && old_body.y > 0.0 && (body_y - old_body.y).abs() > 0.5 && rd.checks_scroll.is_none() {
+        if old_oy >= old_body.y {
+            let target = (old_oy + (body_y - old_body.y)).clamp(0.0, (content_h - view.h).max(0.0));
             rd.scroll.set_offset((0.0, f64::from(target)));
         }
     }
@@ -3227,6 +3311,34 @@ fn draw_quote_lines(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metr
     if let Some((a, b)) = top { p.fill(Rect::new(body_r.x, a + 3.0, 2.0, (b - a - 6.0).max(0.0)), pal.line); }
 }
 
+/// Captures the visible reading position in a conversation before width/height reflows.
+#[allow(clippy::too_many_arguments)]
+fn capture_conv_anchor(
+    old_oy: f32, web: bool, old_body: Rect, main_has_lines: bool, main_lines: &[Line],
+    old_cards: &[(usize, f32, f32, f32)], old_card_bodies: &[(String, Rect)],
+    cards: &HashMap<String, CardBody>,
+) -> Option<ConvAnchor> {
+    if !web && main_has_lines && old_oy + 1.0 >= old_body.y && old_oy < old_body.bottom() {
+        if let Some((off, gap)) = top_body_line(main_lines, old_body.y, old_oy) {
+            return Some(ConvAnchor::MainLine(off, gap));
+        }
+    }
+    if let Some((id, rect)) = old_card_bodies.iter().find(|(_, r)| old_oy + 1.0 >= r.y && old_oy < r.bottom()) {
+        if let Some(b) = cards.get(id) {
+            if let Some((off, gap)) = top_body_line(&b.lines, rect.y, old_oy) {
+                return Some(ConvAnchor::CardLine(id.clone(), off, gap));
+            }
+        }
+    }
+    let &(card, top, head_end, bottom) = old_cards.iter().find(|&&(_, _, _, b)| b > old_oy + 1.0).or_else(|| old_cards.last())?;
+    if old_oy < head_end {
+        Some(ConvAnchor::CardHeader(card, top - old_oy))
+    } else {
+        let frac = ((old_oy - head_end) / (bottom - head_end).max(1.0)).clamp(0.0, 1.0);
+        Some(ConvAnchor::CardBodyFrac { card, frac })
+    }
+}
+
 /// The first wrapped body line at or below the top of the scrolled viewport: its starting byte
 /// offset in the body text and its pixel gap from the viewport's top edge.
 fn top_body_line(lines: &[Line], body_y: f32, oy: f32) -> Option<(usize, f32)> {
@@ -4145,7 +4257,7 @@ mod tests {
     #[test]
     fn narrowing_a_scrolled_plain_text_message_keeps_the_top_line_at_standard_and_large_text() {
         let mut body = String::new();
-        for i in 1..=14 {
+        for i in 1..=28 {
             body.push_str(&format!(
                 "{i}. Tool number {i} solves one focused job cleanly and stays out of the way while you read through a long newsletter paragraph at any window width.\n\n"
             ));
@@ -4193,6 +4305,7 @@ mod tests {
             draw_at(&mut rd, 640.0, 760.0, false);
             let marker = rd.body.text().find("5. Tool number 5").unwrap();
             let wide_line = rd.geo.lines.iter().find(|l| l.range.start <= marker && marker < l.range.end).unwrap();
+            let expected_off = wide_line.range.start;
             let wide_y = rd.geo.body.y + wide_line.y;
             rd.scroll_to(f64::from(wide_y));
             draw_at(&mut rd, 640.0, 760.0, false);
@@ -4203,7 +4316,7 @@ mod tests {
             for (w, h, back) in [(320.0, 760.0, false), (495.0, 760.0, true), (415.0, 440.0, true), (640.0, 760.0, false)] {
                 draw_at(&mut rd, w, h, back);
                 let (anchored_off, anchored_gap) = rd.line_anchor.expect("line anchor captured on resize");
-                assert!(rd.geo.lines.iter().any(|l| l.range.start <= anchored_off && anchored_off < l.range.end));
+                assert_eq!(anchored_off, expected_off, "anchor must track the original marker line");
                 let cur_line = rd.geo.lines.iter().find(|l| l.range.start <= anchored_off && anchored_off < l.range.end).unwrap();
                 let oy = rd.scroll.offset().1 as f32;
                 let max_oy = (rd.geo.content_h - rd.geo.view.h).max(0.0);
@@ -4220,6 +4333,141 @@ mod tests {
             draw_at(&mut rd, 415.0, 440.0, true);
             assert_eq!(rd.scroll.offset().1, 0.0);
             assert!(rd.line_anchor.is_none());
+        }
+    }
+
+    #[test]
+    fn narrowing_near_the_bottom_captures_offset_before_clamping() {
+        let mut body = String::new();
+        for i in 1..=20 {
+            body.push_str(&format!(
+                "{i}. Tool number {i} solves one focused job cleanly and stays out of the way while you read through a long newsletter paragraph at any window width.\n\n"
+            ));
+        }
+        let msg = json!({
+            "id": "nl-bottom",
+            "subject": "Long newsletter",
+            "from": [{"name": "Digest", "email": "digest@example.net"}],
+            "to": [{"name": "Robin", "email": "robin@example.net"}],
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": body}},
+        });
+        let cols = Colours::new(false);
+        let senders = super::super::senders::Look {
+            access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false,
+        };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut rd = Reader::new();
+        let seq = rd.opening("nl-bottom", Some(&msg), &["robin@example.net".into()]);
+        assert!(rd.landed(seq, "nl-bottom", Ok(&msg), &["robin@example.net".into()], true));
+
+        let mut draw_at = |rd: &mut Reader, w: f32, h: f32, back: bool| {
+            let mut bmp = mdshared_text::Bitmap::new(w.ceil() as u32, h.ceil() as u32);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let look = Look {
+                toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
+                pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
+                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+            };
+            draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
+        };
+
+        // At 800 px window, the reader pane is ~320 px wide (tall wrapped text).
+        draw_at(&mut rd, 320.0, 600.0, false);
+        let narrow_max = (rd.geo.content_h - rd.geo.view.h).max(0.0);
+        let marker = rd.body.text().find("14. Tool number 14").unwrap();
+        let marker_line = rd.geo.lines.iter().find(|l| l.range.start <= marker && marker < l.range.end).unwrap();
+        let expected_off = marker_line.range.start;
+        let target_oy = (rd.geo.body.y + marker_line.y).min(narrow_max);
+        rd.scroll_to(f64::from(target_oy));
+        draw_at(&mut rd, 320.0, 600.0, false);
+
+        // Narrowing window to 600 px gives the full-width reader ~495 px (shorter content!).
+        // Even though max_oy shrinks below target_oy, the anchor must capture expected_off
+        // BEFORE set_content clamps the old scroll offset.
+        draw_at(&mut rd, 495.0, 600.0, true);
+        let (anchored_off, _) = rd.line_anchor.expect("anchor captured before clamping");
+        assert_eq!(anchored_off, expected_off, "NR-02: must capture pre-clamp line, not an earlier clamped line");
+    }
+
+    #[test]
+    fn narrowing_a_scrolled_conversation_keeps_the_top_line_in_place() {
+        let mut body = String::new();
+        for i in 1..=14 {
+            body.push_str(&format!(
+                "{i}. Thread paragraph {i} keeps its exact reading position when a conversation reflows across 800 px and 600 px widths.\n\n"
+            ));
+        }
+        let older = json!({
+            "id": "t-1",
+            "subject": "Re: Design notes",
+            "from": [{"name": "Hana Ito", "email": "hana@example.net"}],
+            "to": [{"name": "Robin", "email": "robin@example.net"}],
+            "receivedAt": "2026-12-12T09:00:00Z",
+            "preview": "Earlier message in the thread",
+            "keywords": {"$seen": true},
+        });
+        let latest = json!({
+            "id": "t-2",
+            "subject": "Re: Design notes",
+            "from": [{"name": "Delia Marsh", "email": "delia@example.net"}],
+            "to": [{"name": "Robin", "email": "robin@example.net"}],
+            "receivedAt": "2026-12-13T10:00:00Z",
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": body}},
+            "keywords": {"$seen": true},
+        });
+        let cols = Colours::new(false);
+        let senders = super::super::senders::Look {
+            access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false,
+        };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut rd = Reader::new();
+        let seq = rd.opening("t-2", Some(&latest), &["robin@example.net".into()]);
+        assert!(rd.landed(seq, "t-2", Ok(&latest), &["robin@example.net".into()], true));
+        let conv = tv::Conv::new(vec![
+            tv::Card { id: "t-1".into(), sender: "Hana Ito".into(), initials: "HI".into(), ..Default::default() },
+            tv::Card { id: "t-2".into(), sender: "Delia Marsh".into(), initials: "DM".into(), ..Default::default() },
+        ], "t-2");
+        let _ = older;
+        rd.conv = Some(conv);
+        rd.open_scroll = false;
+
+        let mut draw_at = |rd: &mut Reader, w: f32, h: f32, back: bool| {
+            let mut bmp = mdshared_text::Bitmap::new(w.ceil() as u32, h.ceil() as u32);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let look = Look {
+                toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
+                pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
+                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+            };
+            draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
+        };
+
+        draw_at(&mut rd, 640.0, 600.0, false);
+        let marker = rd.body.text().find("6. Thread paragraph 6").unwrap();
+        let wide_line = rd.geo.lines.iter().find(|l| l.range.start <= marker && marker < l.range.end).unwrap();
+        let expected_off = wide_line.range.start;
+        rd.scroll_to(f64::from(rd.geo.body.y + wide_line.y));
+        draw_at(&mut rd, 640.0, 600.0, false);
+        assert!(rd.conv_anchor.is_none());
+
+        for (w, h, back) in [(320.0, 600.0, false), (495.0, 600.0, true), (415.0, 440.0, true), (640.0, 600.0, false)] {
+            draw_at(&mut rd, w, h, back);
+            let Some(ConvAnchor::MainLine(anchored_off, anchored_gap)) = rd.conv_anchor else {
+                panic!("expected MainLine conv anchor at {w}x{h}, got {:?}", rd.conv_anchor);
+            };
+            assert_eq!(anchored_off, expected_off, "NR-01: thread anchor must keep the exact marker line");
+            let cur_line = rd.geo.lines.iter().find(|l| l.range.start <= anchored_off && anchored_off < l.range.end).unwrap();
+            let oy = rd.scroll.offset().1 as f32;
+            let max_oy = (rd.geo.content_h - rd.geo.view.h).max(0.0);
+            if oy < max_oy - 1.0 {
+                let screen_top = rd.geo.body.y + cur_line.y - oy;
+                assert!((screen_top - anchored_gap).abs() <= 1.5,
+                    "thread w={w} h={h}: expected top {anchored_gap}, got {screen_top}");
+            }
         }
     }
 }

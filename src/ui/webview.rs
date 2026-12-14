@@ -457,6 +457,10 @@ fn send_input(tag: u32, show: u64, ev: WebEvent) {
 
 
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+fn parse_engaged(s: &str) -> Option<WebEvent> {
+    s.strip_prefix("engaged:").and_then(|n| n.parse().ok()).map(WebEvent::Engaged)
+}
+
 fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
     let ev = if b == "shell" { Some(WebEvent::Shell) }
         // `ready:n:colour`: the page's own background comes with it (a layer's ground, `win_layer.rs`)
@@ -475,7 +479,7 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let Some(m) = b.strip_prefix("height:") { measured(m); None }
         else if let Some(m) = b.strip_prefix("resize:") { measured(m).map(WebEvent::Revealed) }
         else if b == "input" { Some(WebEvent::Input) }
-        else if let Some(n) = b.strip_prefix("engaged:") { n.parse().ok().map(WebEvent::Engaged) }
+        else if let Some(ev) = parse_engaged(b) { Some(ev) }
         else if let Some(k) = b.strip_prefix("key:") {
             if let Some((show, key)) = page_input(k) {
                 if let Some(event) = page_key(key) { send_input(tag, show, event); }
@@ -1826,7 +1830,10 @@ mod tests {
 
     #[test]
     fn engaged_ipc_message_parses_show_sequence() {
-        assert_eq!("engaged:42".strip_prefix("engaged:").and_then(|n| n.parse::<u64>().ok()).map(WebEvent::Engaged), Some(WebEvent::Engaged(42)));
-        assert_eq!("engaged:bad".strip_prefix("engaged:").and_then(|n| n.parse::<u64>().ok()).map(WebEvent::Engaged), None);
+        assert_eq!(parse_engaged("engaged:42"), Some(WebEvent::Engaged(42)));
+        assert_eq!(parse_engaged("engaged:0"), Some(WebEvent::Engaged(0)));
+        assert_eq!(parse_engaged("engaged:bad"), None);
+        assert_eq!(parse_engaged("engaged:"), None);
+        assert_eq!(parse_engaged("other:42"), None);
     }
 }

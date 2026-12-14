@@ -164,6 +164,7 @@ function laidOut(d){try{return gURL.call(d)==='about:srcdoc'&&gReady.call(d)!=='
 // goes, or a cycle of them) settles on the largest of them.
 var gCS=window.getComputedStyle,mkEl=DP.createElement,addC=Node.prototype.appendChild,gBCR=EP.getBoundingClientRect,
 gST=Object.getOwnPropertyDescriptor(EP,'scrollTop').get,sST=Object.getOwnPropertyDescriptor(EP,'scrollTop').set,
+gSL=Object.getOwnPropertyDescriptor(EP,'scrollLeft').get,
 gSW=Object.getOwnPropertyDescriptor(EP,'scrollWidth').get,gCW=Object.getOwnPropertyDescriptor(EP,'clientWidth').get,
 gCH=Object.getOwnPropertyDescriptor(EP,'clientHeight').get,gSH=Object.getOwnPropertyDescriptor(EP,'scrollHeight').get,
 gPE=Object.getOwnPropertyDescriptor(Node.prototype,'parentElement').get,gNT=Object.getOwnPropertyDescriptor(Node.prototype,'nodeType').get,
@@ -234,8 +235,8 @@ return null}catch(e){return null}}
 function restAnch(f){try{var a=f&&f._anch;if(!a||conv)return;var d=f.contentDocument,t=null;
 if(a.el){if(!gConn.call(a.el))return;t=gBCR.call(a.el).top}
 else if(a.n){if(!gConn.call(a.n))return;t=lineTop(d,a.n,a.o)}
-if(t===null)return;var st=gST.call(gDE.call(d))||0,want=Math.max(0,Math.round(st+t-a.g));
-f._exp=want;f.contentWindow.scrollTo(0,want)}catch(e){}}
+if(t===null)return;var de=gDE.call(d),st=gST.call(de)||0,sl=gSL.call(de)||0,want=Math.max(0,Math.round(st+t-a.g));
+f._exp=want;f.contentWindow.scrollTo(sl,want)}catch(e){}}
 // the shell's own rule in the page: code reads left to right, in a right-to-left mail too
 function codeSheet(d){try{if(sheeted.has(d))return;sheeted.add(d);var s=mkEl.call(d,'style');ownSheets.add(s);sTC.call(s,'pre,pre code{direction:ltr!important;unicode-bidi:isolate!important}');addC.call(gDE.call(d),s)}catch(e){}}
 // the code element's text as textContent has it (a <br> as a line break); null past CODE_MAX
@@ -855,6 +856,8 @@ pub(crate) mod tests {
         assert!(js.contains("function restAnch(f)"));
         assert!(js.contains("f._exp!=null&&Math.abs(st-f._exp)<2"));
         assert!(js.contains("nw!==f._w&&f._anch"));
+        assert!(js.contains("gSL=Object.getOwnPropertyDescriptor(EP,'scrollLeft').get"));
+        assert!(js.contains("scrollTo(sl,want)"));
     }
 
     /// Every saved prototype the shell calls (`name.call(`) is defined in it: a missing one is a

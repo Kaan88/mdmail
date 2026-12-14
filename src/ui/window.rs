@@ -2716,7 +2716,11 @@ impl Shell {
     fn open_full(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(id) = self.mlist.single().map(|m| m.id.clone()) else { return };
         self.show_full_reader(cx);
-        self.open_message(cx, &id);
+        if self.reader.guard.is_open(&id) && self.reader.is_ready() && !self.message_is_draft(&id) {
+            self.refresh_retained_header();
+        } else {
+            self.open_message(cx, &id);
+        }
     }
 
     fn show_full_reader(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2728,11 +2732,14 @@ impl Shell {
     }
 
     /// Back from a message shown in the list's place.
+    /// Retains the loaded message and its reading position until the user opens another message.
     fn back_to_list(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.reader_can_go_back() || self.non_reader_modal() { return; }
         self.dismiss_reader_overlays();
         self.reading = false;
-        self.close_reader(cx);
+        self.clear_reader_engaged();
+        self.timers.cancel(Timer::MarkRead);
+        self.timers.cancel(Timer::Open);
         if let Some(r) = self.mlist.sel.cursor() { self.mlist.reveal(r); }
         self.move_layout_focus(Fid::List);
         cx.request_redraw_all();
@@ -3199,7 +3206,7 @@ impl Shell {
         if let Some(body) = self.list_bar_at.filter(|_| self.list_shown()) {
             let ext = self.mlist.extent(body);
             let out = self.mlist.bar.event(cx, ext, event, self.list_surface(body));
-            if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
+            if let Some(o) = out.offset { self.clear_reader_engaged(); self.mlist.set_scroll(o); self.more_if_near_end(cx); }
             if out.taken { return true; }
         }
         if let Some(area) = self.tree_bar_at {
@@ -3224,7 +3231,7 @@ impl Shell {
         if name == mlist::BAR_TIMER {
             if let Some(body) = self.list_bar_at {
                 let out = self.mlist.bar.timer(cx, self.mlist.extent(body), name, self.list_surface(body));
-                if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
+                if let Some(o) = out.offset { self.clear_reader_engaged(); self.mlist.set_scroll(o); self.more_if_near_end(cx); }
             }
             return true;
         }
@@ -6258,6 +6265,13 @@ impl App for Shell {
                 if t != self.hover {
                     let old = std::mem::replace(&mut self.hover, t);
                     self.redraw_targets(cx, old, t);
+                    // Genuine pointer movement into list rows counts as browsing the list.
+                    if (x, y) != self.last_move
+                        && !self.side.dragging() && !self.list.dragging() && !self.reader.selecting
+                        && matches!(t, Some(Target::ListRow(_) | Target::RowControl(..)))
+                    {
+                        self.clear_reader_engaged();
+                    }
                     // resting on a folder fetches its list ahead of the click, on a message its body
                     if matches!(t, Some(Target::TreeRow(_) | Target::ListRow(_) | Target::RowControl(..))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
                 }
@@ -7468,6 +7482,25 @@ mod tests {
         assert!(!sh.should_keep_reader_on_narrow());
         sh.reader.shown = rp::Shown::Empty;
         assert!(!sh.should_keep_reader_on_narrow());
+
+        // NR-03: Back retains the reader and its scroll offset; reopening the same row keeps it.
+        sh.responsive = layout::Responsive::at(600.0);
+        sh.mlist.replace(vec![mail::Mail { id: "nl-1".into(), ..Default::default() }]);
+        sh.mlist.select_id("nl-1");
+        sh.reader.opening("nl-1", Some(&msg), &[]);
+        sh.reader.shown = rp::Shown::Ready;
+        sh.reader.scroll.set_view((495.0, 600.0));
+        sh.reader.scroll.set_content((495.0, 2000.0));
+        sh.reader.scroll.set_offset((0.0, 420.0));
+        sh.reading = true;
+        sh.reader_engaged = true;
+        // Simulate Back (dismiss overlays, leave reading mode, retain reader & scroll):
+        sh.dismiss_reader_overlays();
+        sh.reading = false;
+        sh.clear_reader_engaged();
+        assert_eq!(sh.reader.guard.current(), Some("nl-1"));
+        assert_eq!(sh.reader.scroll.offset().1, 420.0);
+        assert!(!sh.reader_engaged);
     }
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};
