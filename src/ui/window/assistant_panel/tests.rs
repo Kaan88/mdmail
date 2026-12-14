@@ -1206,6 +1206,7 @@ fn an_unconfigured_assistant_is_closed_for_good_by_a_settings_refresh() {
 fn pr70_1_compact_notice_owns_the_click_and_preserves_approval() {
     let mut shell = Shell::new(true);
     shell.session = Session::Demo { account: 0 };
+    shell.reading = true;
     shell.ai.open = true;
     let (event, reply) = approval_event("Send the update", tools::Approve {
         report_after: false, html_links: None, name: "send_message", details: None,
@@ -1217,8 +1218,9 @@ fn pr70_1_compact_notice_owns_the_click_and_preserves_approval() {
     let mut gfx = mdshared_ui::gfx::Gfx::new();
     let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
     shell.draw_hidden_approval(&mut painter, &frame);
+    let notice = shell.ov.approval_notice.expect("fallback notice when list is hidden");
     for clicks in [1, 2] {
-        assert_eq!(shell.overlay_pointer(&Event::Press { x: 390.0, y: 570.0, button: Button::Left, clicks }, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&Event::Press { x: notice.cx(), y: notice.cy(), button: Button::Left, clicks }, None), Some(None));
         assert_eq!(shell.overlay_pointer(&Event::PointerMove { x: 250.0, y: 330.0 }, None), Some(None));
         assert_eq!(shell.overlay_pointer(&Event::Release { x: 250.0, y: 330.0, button: Button::Left }, None), Some(None));
     }
@@ -1682,4 +1684,192 @@ fn raw_thread_ids_resolve_member_mail_before_activation() {
     shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
     assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
     assert!(store.calls("Thread/get").last().is_some_and(|call| call["ids"] == json!([thread])));
+}
+
+fn compact_approval_fixture() -> (Shell, mpsc::Receiver<bool>) {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.accounts = vec![Account {
+        name: "Robin Ashgrove".into(),
+        email: "robin@example.com".into(),
+        unread: 3,
+        login: crate::oauth::LoginId::from_entry(&json!({"key": "demo:0", "url": "https://demo.invalid", "user": "robin@example.com"})),
+        needs_attention: false,
+        demo_index: Some(0),
+    }];
+    shell.active = 0;
+    let folder = crate::mail::Folder {
+        id: "inbox".into(),
+        name: "Inbox".into(),
+        icon: "inbox".into(),
+        depth: 0,
+        unread: 3,
+        total: 10,
+        color: crate::ui_types::Color::default(),
+        count: "3".into(),
+        chevron: 0,
+        muted: false,
+        pinned: true,
+        quiet: false,
+    };
+    shell.tree.sync(&[folder], &[], |_| true);
+    shell.ai.open = true;
+    let (event, reply) = approval_event("Send 1 email from this account", tools::Approve {
+        report_after: false,
+        html_links: Some("Project agenda\nhttps://example.test/review-agenda\n\nJoin the review\nhttps://meet.example.test/project".into()),
+        name: "send_message",
+        details: Some("To: review@example.test\nSubject: Project review\nReply-To: replies@example.test\n\nThe project review is on Thursday.".into()),
+        confirm_label: Some("Send email".into()),
+        always: true,
+        danger: true,
+    });
+    shell.ai.event(event);
+    (shell, reply.unwrap())
+}
+
+#[test]
+fn narrow_split_opens_compact_approval_and_back_shows_list_header_notice() {
+    let (mut shell, reply) = compact_approval_fixture();
+    shell.responsive = layout::Responsive::at(820.0);
+    assert!(!shell.list_only());
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    assert!(shell.ai.width_hidden);
+    assert!(shell.ai_compact_approval_open());
+    assert!(shell.list_shown());
+    assert!(!shell.reader_shown());
+    assert!(!shell.ai_approval_notice_open());
+
+    let frame = shell.layout_frame(820.0, 620.0, &shell.m);
+    assert!(shell.ai_compact_approval_active(&frame));
+    assert_eq!(shell.ai_surface(&frame), Some(frame.reader));
+    assert!(!shell.ai_rail_dot(&frame));
+
+    // Going back to the message keeps the approval pending and shows the list-header notice + rail dot.
+    shell.ai.compact_approval = false;
+    assert!(!shell.ai_compact_approval_open());
+    assert!(shell.reader_shown());
+    assert!(shell.ai_approval_notice_open());
+    assert!(shell.approval_notice_h() >= 34.0);
+    assert!(shell.ai_rail_dot(&frame));
+    assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    // List body shifts down by the approval notice height.
+    let body_with_notice = shell.list_body(&frame);
+    let notice_h = shell.approval_notice_h();
+    assert!((body_with_notice.y - (frame.list.y + shell.m.pane_head + notice_h)).abs() < 0.5);
+
+    // Drawing the notice registers HeadPart::ApprovalReview inside the notice row.
+    let mut bmp = mdshared_text::Bitmap::new(820, 620);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let notice_row = Rect::new(frame.list.x, frame.list.y + shell.m.pane_head, frame.list.w, notice_h);
+    shell.head_geo.clear();
+    shell.draw_approval_notice(&mut painter, notice_row);
+    let review_rect = shell.head_rect(list_head::HeadPart::ApprovalReview).expect("Review button rect");
+    assert!(review_rect.x >= notice_row.x && review_rect.right() <= notice_row.right());
+    assert!(review_rect.y >= notice_row.y && review_rect.bottom() <= notice_row.bottom());
+
+    // Widening back restores the wide panel and clears compact mode.
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN + 16.0));
+    assert!(!shell.ai.width_hidden);
+    assert!(!shell.ai.compact_approval);
+    assert!(shell.ai.view.reveal_pending);
+    assert!(shell.reader_shown());
+    assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn compact_approval_fits_smallest_window_and_150_percent_text_light_and_dark() {
+    use crate::ui::code_dialog::InputTime;
+    for &dark in &[false, true] {
+        for &font_size in &["medium", "xx-large"] {
+            let (mut shell, reply) = compact_approval_fixture();
+            let mut prefs = crate::settings::Settings::load();
+            prefs.prefs.insert("fontSize".into(), json!(font_size));
+            shell.m.apply_readability(&prefs);
+            let text_scale = shell.m.text_scale;
+            if font_size == "xx-large" { assert!(text_scale >= 1.45, "expected ~150% text scale, got {text_scale}"); }
+            shell.col = crate::ui::metrics::Colours::new(dark);
+            shell.responsive = layout::Responsive::at(520.0);
+            assert!(shell.list_only());
+            assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+
+            // List-only mode: when compact_approval is closed, list + approval notice show.
+            shell.ai.compact_approval = false;
+            assert!(shell.list_shown());
+            assert!(shell.ai_approval_notice_open());
+            let mut frame = shell.layout_frame(520.0, 480.0, &shell.m);
+            frame.list = frame.content;
+            frame.reader = frame.content;
+            let notice_h = shell.approval_notice_h();
+            let notice_row = Rect::new(frame.list.x, frame.list.y + shell.m.pane_head, frame.list.w, notice_h);
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+            shell.head_geo.clear();
+            shell.draw_approval_notice(&mut painter, notice_row);
+            let review = shell.head_rect(list_head::HeadPart::ApprovalReview).expect("Review button at 520x480");
+            assert!(review.w >= 40.0 && review.h >= 20.0);
+            assert!(review.x >= notice_row.x && review.right() <= notice_row.right());
+
+            // Opening compact approval fills the content area and hides the list.
+            shell.ai.compact_approval = true;
+            assert!(!shell.list_shown());
+            assert!(!shell.reader_shown());
+            assert_eq!(shell.ai_surface(&frame), Some(frame.reader));
+
+            let now = Instant::now();
+            shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+            let back = shell.ai.view.rect(Hit::CompactBack).expect("Back button");
+            assert!(back.x >= frame.reader.x && back.right() <= frame.reader.right());
+
+            // Scroll to bottom so HTML links, Approve and Skip are fully inside the viewport.
+            shell.ai.compact_scroll = shell.ai.compact_scroll_max;
+            shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+            assert!(shell.ai.view.rect(Hit::HtmlLinks(0)).is_some());
+            let approve = shell.ai.view.rect(Hit::Approve(0)).expect("Approve button visible after scroll");
+            let skip = shell.ai.view.rect(Hit::Skip(0)).expect("Skip button visible after scroll");
+            assert!(approve.x >= frame.reader.x && approve.right() <= frame.reader.right());
+            assert!(skip.x >= frame.reader.x && skip.right() <= frame.reader.right());
+            assert!(approve.bottom() <= frame.reader.bottom() + 0.5);
+            assert!(skip.bottom() <= frame.reader.bottom() + 0.5);
+            // Approve and Skip must never overlap.
+            let overlap = approve.x < skip.right() && skip.x < approve.right()
+                && approve.y < skip.bottom() && skip.y < approve.bottom();
+            assert!(!overlap, "Approve and Skip must not overlap at 520x480 scale={text_scale} dark={dark}");
+
+            // Hardware input guard: buttons are NOT ready before settled hardware input after 2-frame paint.
+            let (_, samples) = shell.ai.view.record_geometry(frame.reader, frame.reader, vec![], false);
+            assert!(samples.iter().any(|(h, _)| *h == Hit::Approve(0)));
+            assert!(samples.iter().any(|(h, _)| *h == Hit::Skip(0)));
+            let t0 = now;
+            let guard = Duration::from_millis(500);
+            assert!(!shell.ai.view.action_ready(Hit::Approve(0), Some(InputTime::new(t0, Some(100))), guard));
+            shell.ai.view.card_presented(true, samples.iter().map(|&(h, r)| (h, r, true)), InputTime::new(t0, Some(100)));
+            shell.ai.view.card_presented(true, samples.iter().map(|&(h, r)| (h, r, true)), InputTime::new(t0, Some(100)));
+            assert!(!shell.ai.view.action_ready(Hit::Approve(0), Some(InputTime::new(t0 + Duration::from_millis(200), Some(300))), guard));
+            assert!(shell.ai.view.action_ready(Hit::Approve(0), Some(InputTime::new(t0 + Duration::from_millis(600), Some(700))), guard));
+
+            // Expanding HTML links increases scroll extent cleanly.
+            let before_max = shell.ai.compact_scroll_max;
+            shell.ai.log.toggle_links(0);
+            shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+            assert!(shell.ai.compact_scroll_max > before_max);
+
+            // AccessKit exposes Approve and Skip without Action::Click (hardware guard preserved).
+            let mut tree = mdshared_ui::a11y::Tree::new(mdshared_ui::a11y::id("test"));
+            let (region, _) = shell.ai.accessibility_tree(frame.reader, 1.0, true, false, &mut tree);
+            tree.add(tree.root(), mdshared_ui::a11y::window("Test", 1.0, vec![region]));
+            let update = tree.end(tree.root());
+            let approve_node = update.nodes.iter().find(|(_, n)| n.label() == Some("Send email")).expect("Approve a11y node");
+            assert!(!approve_node.1.supports_action(mdshared_ui::a11y::accesskit::Action::Click));
+            let back_node = update.nodes.iter().find(|(_, n)| n.label() == Some("Back to message")).expect("Back a11y node");
+            assert!(back_node.1.supports_action(mdshared_ui::a11y::accesskit::Action::Click));
+
+            // Answering Skip resolves the approval cleanly.
+            shell.ai.log.answer(0, false);
+            assert_eq!(reply.try_recv(), Ok(false));
+            assert!(shell.ai.log.pending.is_none());
+        }
+    }
 }

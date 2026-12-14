@@ -240,7 +240,7 @@ impl View {
 
     pub(super) fn presented_in(&self, panel: Rect) -> bool { self.presented == Some(panel) }
 
-    fn record_geometry(&mut self, panel: Rect, damage: Rect, covered: Vec<Rect>,
+    pub(super) fn record_geometry(&mut self, panel: Rect, damage: Rect, covered: Vec<Rect>,
         prompt_menu: bool) -> (bool, Vec<(Hit, Rect)>) {
         if !self.presented_in(panel) {
             self.pressed = None;
@@ -269,7 +269,7 @@ impl View {
         (repaint, samples)
     }
 
-    fn card_presented(&mut self, visible: bool, samples: impl IntoIterator<Item = (Hit, Rect, bool)>, input: InputTime) -> bool {
+    pub(super) fn card_presented(&mut self, visible: bool, samples: impl IntoIterator<Item = (Hit, Rect, bool)>, input: InputTime) -> bool {
         if !visible {
             self.card_painted.clear();
             self.pressed = self.pressed.filter(|hit| !card_action(*hit));
@@ -307,7 +307,7 @@ impl View {
                 || !self.confirmation_rect.is_some_and(|overlay| meets(overlay, r))))
     }
 
-    fn action_ready(&self, hit: Hit, input: Option<InputTime>, guard_time: Duration) -> bool {
+    pub(super) fn action_ready(&self, hit: Hit, input: Option<InputTime>, guard_time: Duration) -> bool {
         self.control_visible(hit) && (!card_action(hit) || input.is_some_and(|input| self.card_painted.get(&hit)
             .and_then(|frame| frame.since).is_some_and(|since| input.settled_after(since, guard_time))))
     }
@@ -723,8 +723,9 @@ impl Paint<'_, '_> {
 
 impl Shell {
     pub(in crate::ui::window) fn ai_redraw(&self, cx: &mut Cx<'_, Msg>) {
-        let panel = self.frame(cx).assistant;
-        if panel.w > 0.0 && panel.h > 0.0 { cx.request_redraw(panel); }
+        if let Some(surface) = self.ai_surface(&self.frame(cx)) {
+            cx.request_redraw(surface);
+        }
     }
 
     pub(in crate::ui::window) fn ai_wake(&self, cx: &mut Cx<'_, Msg>) {
@@ -733,7 +734,12 @@ impl Shell {
 
     pub(in crate::ui::window) fn draw_ai(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let panel = f.assistant;
-        if panel.w <= 0.0 { return; }
+        if panel.w <= 0.0 || panel.h <= 0.0 {
+            if self.ai_compact_approval_active(f) {
+                self.draw_compact_approval(cx, p, f.reader);
+            }
+            return;
+        }
         let row = self.reader.guard.current();
         let subject = row.map(|_| self.reader.head.as_ref().map_or("", |h| h.subject.as_str()));
         let fixture_contrast = self.demo && self.background && self.ai.view.demo_contrast;
@@ -918,17 +924,267 @@ impl Shell {
         ai.prompt.draw_menu(paint.p, &pal, Rect::new(0.0, 0.0, w, h));
     }
 
+    fn draw_compact_approval(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect) {
+        let fixture_contrast = self.demo && self.background && self.ai.view.demo_contrast;
+        let hc = cx.high_contrast() || fixture_contrast;
+        let pointer = self.content_pointer();
+        self.draw_compact_approval_in(p, area, pointer, hc, cx.now());
+    }
+
+    pub(super) fn draw_compact_approval_in(&mut self, p: &mut Painter, area: Rect, pointer: (f32, f32), hc: bool, now: Instant) {
+        let Some(index) = self.ai.log.pending else { return; };
+        let Some(log::Entry { row: Row::Approval { card, links_open, .. }, .. }) = self.ai.log.rows.get(index) else { return; };
+        let card = (
+            card.description.clone(),
+            card.details.clone(),
+            card.html_links.clone(),
+            card.confirm_label.clone(),
+            card.danger,
+            *links_open,
+        );
+        let (description, details, html_links, confirm_label, danger, links_open) = card;
+        let pal = if hc && self.demo && self.background && self.ai.view.demo_contrast {
+            if self.dark() { mdshared_ui::tokens::HIGH_CONTRAST_DARK } else { mdshared_ui::tokens::HIGH_CONTRAST_LIGHT }
+        } else { self.col.pal };
+        let m = self.m;
+        let size = m.text;
+        let small = m.text_small;
+        let caption = m.text_caption;
+        let title_size = m.text_title;
+        let back_to_list = self.list_only() && !self.reading;
+        let (acct_name, acct_label) = self.accounts.get(self.active).map(|a| {
+            let label = if !a.email.is_empty() { a.email.clone() } else { a.name.clone() };
+            (a.name.clone(), label)
+        }).unwrap_or_else(|| (String::new(), "Active account".into()));
+
+        self.ai.view.hit_rects.clear();
+        self.ai.view.links.clear();
+        self.ai.view.bars.clear();
+        self.ai.view.rich_rows.clear();
+        self.ai.view.drawn_rows = 0..0;
+        self.ai.view.input = None;
+        self.ai.view.caret = None;
+        self.ai.view.context = None;
+        self.ai.view.selection_tip = None;
+        self.ai.view.confirmation_rect = None;
+
+        p.fill(area, pal.page);
+        let clip = p.clip(area);
+
+        // Header (.ap-head)
+        let head_h = m.pane_head.max((size * 2.8).ceil());
+        let head = Rect::new(area.x, area.y, area.w, head_h);
+        p.fill(head, pal.bar);
+        p.fill(Rect::new(head.x, head.bottom() - 1.0, head.w, 1.0), pal.line);
+        p.icon(SPARKLE, 16.0, head.x + 14.0 + 8.0, head.cy(), pal.accent);
+        let back_label = if back_to_list { "Back to list" } else { "Back to message" };
+        let back_h = (small * 2.1).ceil().clamp(26.0, (head_h - 8.0).max(24.0));
+        let back_text_w = p.measure(Face::Ui, small, back_label);
+        let back_w = (back_text_w + 32.0).ceil().min((head.w - 90.0).max(40.0));
+        let back_rect = Rect::new(head.right() - 8.0 - back_w, head.cy() - back_h / 2.0, back_w, back_h);
+        let title_x = head.x + 14.0 + 16.0 + 8.0;
+        let title_w = (back_rect.x - title_x - 8.0).max(0.0);
+        if title_w > 12.0 {
+            p.text(Face::Semibold, size, title_x, head.cy(), "Assistant", pal.text, title_w);
+        }
+        // Back button
+        self.ai.view.add(Hit::CompactBack, back_rect, true);
+        let back_hot = back_rect.contains(pointer.0, pointer.1);
+        let back_pressed = self.ai.view.pressed == Some(Hit::CompactBack) && back_hot;
+        if back_pressed {
+            p.frame(back_rect, m.radius.min(6.0), pal.on, pal.line);
+        } else if back_hot {
+            p.frame(back_rect, m.radius.min(6.0), pal.hover, pal.hover);
+        }
+        p.icon(icons::BACK, 14.0, back_rect.x + 12.0, back_rect.cy(), pal.text);
+        p.text(Face::Ui, small, back_rect.x + 24.0, back_rect.cy(), back_label, pal.text, (back_rect.w - 30.0).max(0.0));
+        self.ai.view.ring(p, &pal, Hit::CompactBack, back_rect);
+
+        // Scrollable body (.ap-body)
+        let body = Rect::new(area.x, head.bottom(), area.w, (area.bottom() - head.bottom()).max(0.0));
+        self.ai.view.body = body;
+        let pad_x = 16.0_f32.min((body.w * 0.08).max(8.0));
+        let scrollbar_reserve = 10.0;
+        let content_w = (body.w - pad_x * 2.0 - scrollbar_reserve).max(80.0);
+        let x = body.x + pad_x;
+
+        // Pre-measure total height for accurate scrollbar and scroll clamping.
+        let heading = "Approval needed";
+        let subtitle = "The assistant has stopped and waits for your answer.";
+        let heading_h = p.paragraph_height(Face::Semibold, title_size, content_w, heading);
+        let subtitle_h = p.paragraph_height(Face::Ui, small, content_w, subtitle);
+
+        let key_w = p.measure(Face::Ui, caption, "Account").max(p.measure(Face::Ui, caption, "Action")).ceil().max(52.0);
+        let fact_inner_w = (content_w - 24.0).max(40.0);
+        let av_size: f32 = 20.0;
+        let acct_row_h = av_size.max((size * 1.45).ceil());
+        let action_val_w = (fact_inner_w - key_w - 8.0).max(40.0);
+        let action_val_h = p.paragraph_height(Face::Semibold, size, action_val_w, &description).max((size * 1.45).ceil());
+        let facts_h = 10.0 + acct_row_h + 8.0 + action_val_h + 10.0;
+
+        let card_inner_w = (content_w - 24.0).max(40.0);
+        let (card_icon, card_title) = if confirm_label.to_ascii_lowercase().contains("send") {
+            (icons::SEND, "Email to send")
+        } else if confirm_label.to_ascii_lowercase().contains("delete") {
+            (icons::DELETE, "What will be deleted")
+        } else {
+            (icons::SPARKLE, "Details")
+        };
+        let card_head_h = (size * 1.45).ceil().max(18.0);
+        let pre_text = details.as_deref().unwrap_or(&description);
+        let pre_inner_w = (card_inner_w - 20.0).max(40.0);
+        let pre_text_h = p.paragraph_height(Face::Ui, small, pre_inner_w, pre_text);
+        let pre_box_h = pre_text_h + 16.0;
+        let card_h = 10.0 + card_head_h + 8.0 + pre_box_h + 10.0;
+
+        let links_btn_h = (small * 2.0).ceil().max(24.0);
+        let links_box_h = if let Some(links) = html_links.as_deref().filter(|_| links_open) {
+            p.paragraph_height(Face::Ui, small, (content_w - 20.0).max(40.0), links) + 16.0
+        } else {
+            0.0
+        };
+        let links_total_h = if html_links.is_some() {
+            links_btn_h + if links_open { 6.0 + links_box_h } else { 0.0 }
+        } else {
+            0.0
+        };
+
+        let confirm_text = if confirm_label.is_empty() { "Do it" } else { &confirm_label };
+        let btn_h = (size * 2.3).ceil().max(32.0);
+        let confirm_w = (p.measure(Face::Semibold, size, confirm_text) + 28.0).ceil().min(content_w);
+        let skip_w = (p.measure(Face::Ui, size, "Skip") + 28.0).ceil().min(content_w);
+        let stacked_btns = confirm_w + 8.0 + skip_w > content_w;
+        let actions_h = if stacked_btns { btn_h * 2.0 + 8.0 } else { btn_h };
+
+        let note = if back_to_list { "Your list comes back after you choose." } else { "Your message comes back after you choose." };
+        let note_h = p.paragraph_height(Face::Ui, small, content_w, note);
+
+        let extent = 14.0 + heading_h + 6.0 + subtitle_h + 12.0 + facts_h + 12.0 + card_h
+            + if html_links.is_some() { 10.0 + links_total_h } else { 0.0 }
+            + 12.0 + actions_h + 10.0 + note_h + 16.0;
+        self.ai.compact_scroll_max = (extent - body.h).max(0.0);
+        self.ai.compact_scroll = self.ai.compact_scroll.clamp(0.0, self.ai.compact_scroll_max);
+        let scroll_y = self.ai.compact_scroll;
+
+        let body_clip = p.clip(body);
+        let mut y = body.y + 14.0 - scroll_y;
+
+        // Title + Subtitle
+        p.paragraph(Face::Semibold, title_size, x, y, content_w, heading, pal.text);
+        y += heading_h + 6.0;
+        p.paragraph(Face::Ui, small, x, y, content_w, subtitle, pal.muted);
+        y += subtitle_h + 12.0;
+
+        // Facts box (.ap-facts)
+        let facts_rect = Rect::new(x, y, content_w, facts_h);
+        p.frame(facts_rect, m.radius, pal.bar, pal.line);
+        let fx = x + 12.0;
+        let fy = y + 10.0;
+        p.text(Face::Ui, caption, fx, fy + acct_row_h / 2.0, "Account", pal.muted, key_w);
+        let av_rect = Rect::new(fx + key_w + 8.0, fy + (acct_row_h - av_size) / 2.0, av_size, av_size);
+        let av_seed = if !acct_name.is_empty() { acct_name.as_str() } else { acct_label.as_str() };
+        self.avatar(p, av_rect, av_seed);
+        let acct_x = av_rect.right() + 8.0;
+        let acct_w = (facts_rect.right() - 12.0 - acct_x).max(0.0);
+        p.text(Face::Semibold, size, acct_x, fy + acct_row_h / 2.0, &acct_label, pal.text, acct_w);
+
+        let ay = fy + acct_row_h + 8.0;
+        p.text(Face::Ui, caption, fx, ay + (size * 1.45) / 2.0, "Action", pal.muted, key_w);
+        p.paragraph(Face::Semibold, size, fx + key_w + 8.0, ay, action_val_w, &description, pal.text);
+        y += facts_h + 12.0;
+
+        // Details card (.ap-card)
+        let card_rect = Rect::new(x, y, content_w, card_h);
+        let card_fill = if hc { pal.page } else { pal.on };
+        let card_line = if danger { pal.danger } else { pal.accent };
+        p.frame(card_rect, 8.0, card_fill, card_line);
+        let cx_in = x + 12.0;
+        let cy_in = y + 10.0;
+        p.icon(card_icon, 15.0, cx_in + 7.5, cy_in + card_head_h / 2.0, pal.text);
+        p.text(Face::Semibold, size, cx_in + 21.0, cy_in + card_head_h / 2.0, card_title, pal.text, (card_inner_w - 21.0).max(0.0));
+        let pre_rect = Rect::new(cx_in, cy_in + card_head_h + 8.0, card_inner_w, pre_box_h);
+        p.frame(pre_rect, 5.0, pal.field, pal.line);
+        p.paragraph(Face::Ui, small, pre_rect.x + 10.0, pre_rect.y + 8.0, pre_inner_w, pre_text, pal.text);
+        y += card_h;
+
+        // Optional HTML links disclosure (.ap-links)
+        if let Some(links) = html_links.as_deref() {
+            y += 10.0;
+            let count = links.split("\n\n").filter(|s| !s.trim().is_empty()).count().max(1);
+            let links_label = if links_open {
+                format!("⌄  HTML links ({count})")
+            } else {
+                format!("›  HTML links ({count})")
+            };
+            let btn_rect = Rect::new(x, y, content_w, links_btn_h);
+            let visible = intersection(btn_rect, body);
+            let clickable = visible.w > 0.0 && visible.h > 0.0;
+            let mut paint = Paint { p, pal, view: &mut self.ai.view, pointer, size, small, busy: false, high_contrast: hc, now };
+            paint.frame_button(Hit::HtmlLinks(index), btn_rect, &links_label, button::Kind::Subtle, clickable);
+            if clickable {
+                if let Some(last) = paint.view.hit_rects.last_mut() { last.1 = visible; }
+            }
+            y += links_btn_h;
+            if links_open {
+                y += 6.0;
+                let box_rect = Rect::new(x, y, content_w, links_box_h);
+                p.frame(box_rect, 5.0, pal.field, pal.line);
+                p.paragraph(Face::Ui, small, box_rect.x + 10.0, box_rect.y + 8.0, (content_w - 20.0).max(40.0), links, pal.text);
+                y += links_box_h;
+            }
+        }
+
+        // Action buttons (.ap-actions): Confirm + Skip, guarded by full-visibility check + hardware input guard.
+        y += 12.0;
+        let approve_rect = Rect::new(x, y, confirm_w, btn_h);
+        let skip_rect = if stacked_btns {
+            Rect::new(x, y + btn_h + 8.0, skip_w, btn_h)
+        } else {
+            Rect::new(x + confirm_w + 8.0, y, skip_w, btn_h)
+        };
+        let approve_kind = if danger { button::Kind::Destructive } else { button::Kind::Primary };
+        {
+            let mut paint = Paint { p, pal, view: &mut self.ai.view, pointer, size, small, busy: false, high_contrast: hc, now };
+            for (hit, rect, label, kind) in [
+                (Hit::Approve(index), approve_rect, confirm_text, approve_kind),
+                (Hit::Skip(index), skip_rect, "Skip", button::Kind::Secondary),
+            ] {
+                let visible = intersection(rect, body);
+                let clickable = covers(visible, rect);
+                paint.frame_button(hit, rect, label, kind, clickable);
+                if clickable {
+                    if let Some(last) = paint.view.hit_rects.last_mut() { last.1 = visible; }
+                }
+            }
+        }
+        y += actions_h + 10.0;
+
+        // Footer note (.ap-note)
+        p.paragraph(Face::Ui, small, x, y, content_w, note, pal.muted);
+
+        p.restore(body_clip);
+
+        // Scrollbar when content overflows body height.
+        if self.ai.compact_scroll_max > 0.5 {
+            let mut paint = Paint { p, pal, view: &mut self.ai.view, pointer, size, small, busy: false, high_contrast: hc, now };
+            paint.scrollbar(body, extent, scroll_y, false, ScrollId::Log);
+        }
+
+        p.restore(clip);
+    }
+
     /// Record the controls after the shell has painted every layer above the assistant.
     pub(in crate::ui::window) fn finish_ai_frame(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame, damage: Rect, covered: Vec<Rect>) {
+        let Some(surface) = self.ai_surface(f) else { return; };
         let was_ready = self.ai_presented_in(f);
-        let (repaint, samples) = self.ai.view.record_geometry(f.assistant, damage, covered, self.ai.prompt.menu_open());
+        let (repaint, samples) = self.ai.view.record_geometry(surface, damage, covered, self.ai.prompt.menu_open());
         let hardware = !self.demo_approval_automation();
         self.ai.view.card_samples = samples.into_iter().map(|(hit, rect)| {
             let sample = hardware.then(|| FrameSample::paint_at(p, rect.x + rect.w.min(6.0) / 2.0,
                 rect.cy(), cx.scale(), self.col.pal.field));
             (hit, rect, sample)
         }).collect();
-        if repaint { cx.request_redraw(f.assistant); }
+        if repaint { cx.request_redraw(surface); }
         if !self.ai_presented_in(f) { return; }
         if std::mem::take(&mut self.ai.view.focus_after_draw) {
             self.ai_focus_pane(cx);
@@ -973,6 +1229,11 @@ impl Shell {
                 Hit::Close => "Close", Hit::Settings => "Settings", Hit::Reset => "New chat",
                 Hit::Provider => "AI service and model", Hit::Effort => "Effort: how long the model may think",
                 Hit::Stop => "Stop", Hit::Send => "Send (Enter)", Hit::ClearSelection => "Don't use the highlighted passage",
+                Hit::CompactBack => if self.list_only() && !self.reading {
+                    "Return to the list while the approval waits"
+                } else {
+                    "Keep reading while the approval waits"
+                },
                 Hit::Navigate(i) => {
                     let Row::Step { result, .. } = &self.ai.log.rows.get(i)?.row else { return None; };
                     result.navigation.as_ref()?.1.as_str()
@@ -1192,6 +1453,10 @@ impl Shell {
                 self.ai.view.focus = Some(Hit::Prompt);
             }
             Hit::Close | Hit::ConfirmClose => self.ai_request_close(cx),
+            Hit::CompactBack => {
+                self.ai_compact_back(cx);
+                return;
+            }
             Hit::Reset => self.ai.new_chat(),
             Hit::CancelLink => { self.ai.view.link_confirmation = None; }
             Hit::ConfirmLink => {
@@ -1212,6 +1477,11 @@ impl Shell {
             Hit::Skip(i) | Hit::Approve(i) => {
                 self.ai.log.answer(i, matches!(hit, Hit::Approve(_)));
                 self.ai.view.offer_close(None);
+                if self.ai.compact_approval {
+                    self.ai_compact_finish(cx);
+                    self.ai_wake(cx);
+                    return;
+                }
                 self.ai.view.focus = Some(Hit::Prompt);
 
                 self.ai_wake(cx);
@@ -1338,8 +1608,15 @@ impl Shell {
     }
 
     fn ai_scroll_to(&mut self, id: ScrollId, offset: f32) {
-        if id == ScrollId::Log { self.ai.log.feed.scroll_to(f64::from(offset)); }
-        else { self.ai.view.offsets.insert(id, offset); }
+        if id == ScrollId::Log {
+            if self.ai_compact_approval_open() {
+                self.ai.compact_scroll = offset.clamp(0.0, self.ai.compact_scroll_max);
+            } else {
+                self.ai.log.feed.scroll_to(f64::from(offset));
+            }
+        } else {
+            self.ai.view.offsets.insert(id, offset);
+        }
     }
 
     fn ai_drag_bar(&mut self, bar: Scrollbar, value: f32) {
@@ -1606,14 +1883,26 @@ impl Shell {
             self.ai_click(cx, hit);
             return true;
         }
+        let compact = self.ai_compact_approval_open();
         let delta = match name {
             KeyName::PageDown => self.ai.view.body.h * 0.9, KeyName::PageUp => -self.ai.view.body.h * 0.9,
             KeyName::Down => 32.0, KeyName::Up => -32.0,
-            KeyName::End => { self.ai.log.feed.jump_to_latest(); return true; }
+            KeyName::End => {
+                if compact {
+                    self.ai.compact_scroll = self.ai.compact_scroll_max;
+                } else {
+                    self.ai.log.feed.jump_to_latest();
+                }
+                return true;
+            }
             KeyName::Home => f32::NEG_INFINITY,
             _ => return false,
         };
-        self.ai.log.feed.scroll_by(f64::from(delta));
+        if compact {
+            self.ai.compact_scroll = (self.ai.compact_scroll + delta).clamp(0.0, self.ai.compact_scroll_max);
+        } else {
+            self.ai.log.feed.scroll_by(f64::from(delta));
+        }
         true
     }
 
@@ -1640,6 +1929,10 @@ impl Shell {
         // Escape does not hit-test. An assistant that still owns the keyboard keeps its
         // Escape rules while a resize is waiting for its new geometry to be painted.
         if let Some(repeat) = assistant_escape(self.focus.focused(), event) {
+            if self.ai_compact_approval_open() {
+                if !repeat { self.ai_compact_back(cx); }
+                return true;
+            }
             if self.ai_menu_event(cx, event) { return true; }
             if !self.ai.view.handles_escape(&self.ai.prompt) {
                 if let Some(area) = self.ai.view.input {
@@ -1686,10 +1979,12 @@ impl Shell {
             }
             return has_keyboard;
         }
+        let surface = self.ai_surface(&f).unwrap_or_default();
+        let compact = self.ai_compact_approval_active(&f);
         if self.ai_menu_event(cx, event) { return true; }
-        if self.ai.view.input.is_none() {
+        if !compact && self.ai.view.input.is_none() {
             return (has_keyboard && matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_)))
-                || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if f.assistant.contains(*x, *y));
+                || matches!(event, Event::Press { x, y, .. } | Event::Release { x, y, .. } if surface.contains(*x, *y));
         }
         let pointer = self.pointer;
         if let Event::Wheel { dy, .. } = event {
@@ -1774,7 +2069,7 @@ impl Shell {
             Event::Press { x, y, button: Button::Right, .. } if self.ai.view.body.contains(x, y) => {
                 if let Some(row) = self.ai_rich_at(x, y) { self.ai_rich_menu(cx, row, x, y); }
             }
-            Event::Press { x, y, button: Button::Left, clicks, .. } if f.assistant.contains(x, y) => {
+            Event::Press { x, y, button: Button::Left, clicks, .. } if surface.contains(x, y) => {
                 if let Some(bar) = self.ai.view.bars.iter().rev()
                     .find(|b| self.ai.view.body.contains(x, y) && b.track.contains(x, y)).copied() {
                     let (pointer, start, half) = if bar.horizontal { (x, bar.thumb.x, bar.thumb.w / 2.0) } else { (y, bar.thumb.y, bar.thumb.h / 2.0) };
@@ -1811,7 +2106,7 @@ impl Shell {
                 }
                 cx.set_cursor(Cursor::Text);
             }
-            Event::PointerMove { x, y } if f.assistant.contains(x, y) => {
+            Event::PointerMove { x, y } if surface.contains(x, y) => {
                 if self.hover.is_some() { self.drop_hover(cx); }
                 let row = self.ai_rich_at(x, y);
                 let previous = std::mem::replace(&mut self.ai.view.hover_row, row.map(|row| row.id));
@@ -1826,7 +2121,7 @@ impl Shell {
                 }
                 cx.set_cursor(cursor);
             }
-            Event::Release { x, y, button: Button::Left } if f.assistant.contains(x, y) || self.ai.view.pressed.is_some()
+            Event::Release { x, y, button: Button::Left } if surface.contains(x, y) || self.ai.view.pressed.is_some()
                 || self.ai.view.drag_row.is_some() || self.ai.view.bar_drag.is_some() => {
                 let owner = self.ai.view.drag_row.take();
                 let armed = self.ai.view.armed_link.take();
@@ -1841,8 +2136,12 @@ impl Shell {
                 }
                 self.ai.view.bar_drag = None;
             }
-            Event::Wheel { dx, dy, .. } if f.assistant.contains(pointer.0, pointer.1) => {
-                if let Some(row) = self.ai_rich_at(pointer.0, pointer.1) {
+            Event::Wheel { dx, dy, .. } if surface.contains(pointer.0, pointer.1) => {
+                if compact {
+                    if self.ai.view.body.contains(pointer.0, pointer.1) {
+                        self.ai.compact_scroll = (self.ai.compact_scroll - dy).clamp(0.0, self.ai.compact_scroll_max);
+                    }
+                } else if let Some(row) = self.ai_rich_at(pointer.0, pointer.1) {
                     let entry = &mut self.ai.log.rows[row.index];
                     let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
                     let wheeled = entry.rich.as_mut().unwrap().wheel(&geometry.flow(row.scale), pointer.0, pointer.1,

@@ -274,7 +274,7 @@ planned, or delete it:
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
   the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), a meeting card built around the next action, a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
-  compose window, AI approval in a narrow window, and where settings are stored.
+  compose window, ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #TBD), and where settings are stored.
 - Done in 0.16.0 (#75): **Left-aligned Settings.** The seven redesigned pages (Account, Password & sign-in,
   Folders & tags, Out of office, Calendar, Contacts, Filters) use the same left inset as the older pages and keep
   their narrower column; later redesigns start left-aligned.

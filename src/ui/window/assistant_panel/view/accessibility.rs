@@ -144,7 +144,7 @@ impl Panel {
         }
     }
 
-    pub(super) fn accessibility_tree(&mut self, panel: Rect, scale: f32, focused: bool, disabled: bool, tree: &mut mdshared_ui::a11y::Tree)
+    pub(in super::super) fn accessibility_tree(&mut self, panel: Rect, scale: f32, focused: bool, disabled: bool, tree: &mut mdshared_ui::a11y::Tree)
         -> (NodeId, Option<NodeId>) {
         self.accessibility_dirty(Some(panel), scale, focused, disabled);
         if self.view.a11y_nodes.is_none() {
@@ -179,6 +179,7 @@ impl Panel {
             (Hit::Reset, "New chat"), (Hit::Settings, "Assistant settings"), (Hit::Close, "Close assistant"),
             (Hit::ConfirmClose, "Close panel and deny the pending action"),
             (Hit::ConfirmLink, "Open confirmed URL"), (Hit::CancelLink, "Cancel URL confirmation"),
+            (Hit::CompactBack, "Back to message"),
         ] {
             let Some(rect) = view.hit_rects.iter().find_map(|(h, r)| (*h == hit).then_some(*r)) else { continue; };
             let author = format!("assistant.{hit:?}");
@@ -235,6 +236,15 @@ impl Panel {
                         }
                     }
                     if card.reply.is_some() {
+                        if card.html_links.is_some() && entry.page.is_none() {
+                            let hit = Hit::HtmlLinks(index);
+                            if let Some(rect) = view.hit_rects.iter().find_map(|(h, r)| (*h == hit).then_some(*r)) {
+                                let key = format!("{author}.{hit:?}");
+                                let mut node = a11y::button("HTML links", &key, rect, disabled);
+                                node.remove_action(Action::Click);
+                                content.push(add(&key, node, Some(hit), Some(entry.id)));
+                            }
+                        }
                         let label = if card.confirm_label.is_empty() { "Approve" } else { &card.confirm_label };
                         for (kind, hit, name) in [("approve", Hit::Approve(index), label), ("skip", Hit::Skip(index), "Skip")] {
                             let key = format!("{author}.{kind}");
@@ -316,7 +326,7 @@ impl Shell {
     }
 
     pub(in crate::ui::window) fn ai_sync_accessibility(&mut self, cx: &mut Cx<'_, Msg>, frame: &Frame) {
-        let panel = self.ai_panel_visible(frame).then_some(frame.assistant);
+        let panel = self.ai_panel_visible(frame).then(|| self.ai_surface(frame)).flatten();
         let focused = self.ai_has_keyboard();
         let disabled = self.ai_accessibility_disabled();
         if self.ai.accessibility_dirty(panel, cx.scale(), focused, disabled) { cx.accessibility_changed(); }
@@ -326,9 +336,10 @@ impl Shell {
         -> Option<(mdshared_ui::a11y::accesskit::NodeId, Option<mdshared_ui::a11y::accesskit::NodeId>)>
     {
         let frame = self.frame(cx);
-        if !self.ai_panel_visible(&frame) { self.ai.view.accessible.clear(); return None; }
+        let surface = self.ai_panel_visible(&frame).then(|| self.ai_surface(&frame)).flatten();
+        let Some(surface) = surface else { self.ai.view.accessible.clear(); return None; };
         let disabled = self.ai_accessibility_disabled();
-        Some(self.ai.accessibility_tree(frame.assistant, cx.scale(), self.ai_has_keyboard(), disabled, tree))
+        Some(self.ai.accessibility_tree(surface, cx.scale(), self.ai_has_keyboard(), disabled, tree))
     }
 
     pub(in crate::ui::window) fn ai_access_action(&mut self, cx: &mut Cx<'_, Msg>, req: &mdshared_ui::a11y::accesskit::ActionRequest) -> bool {

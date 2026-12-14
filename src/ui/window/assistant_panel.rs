@@ -25,7 +25,7 @@ enum DraftAction { Reply, ReplyAll, Forward, New, Copy }
 enum Hit {
     Prompt, Transcript, Send, Stop, Close, Reset, Settings, OpenAiSettings, Actions, Provider, Effort, ClearSelection, Chip(usize),
     Skip(usize), Approve(usize), Step(usize), Found(usize, usize), Draft(usize, usize, DraftAction),
-    Copy(usize), Link(usize, u64, u64), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose, ConfirmLink, CancelLink,
+    Copy(usize), Link(usize, u64, u64), Navigate(usize), HtmlLinks(usize), Undo(usize), DismissUndo(usize), ConfirmClose, ConfirmLink, CancelLink, CompactBack,
 }
 
 impl Hit {
@@ -79,6 +79,9 @@ impl Run {
 pub(super) struct Panel {
     pub open: bool,
     width_hidden: bool,
+    compact_approval: bool,
+    compact_scroll: f32,
+    compact_scroll_max: f32,
     prompt: TextArea,
     settings: config::Settings,
     providers: Vec<config::Provider>,
@@ -180,6 +183,9 @@ impl Default for Panel {
         Self {
             open: false,
             width_hidden: false,
+            compact_approval: false,
+            compact_scroll: 0.0,
+            compact_scroll_max: 0.0,
             prompt: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus)
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.assistant"),
             settings: config::Settings::default(), providers: vec![], preferred: None,
@@ -229,6 +235,9 @@ impl Panel {
     fn deny_approvals(&mut self) {
         if let Some(run) = &self.run { run.approval_scope.cancel(); }
         while let Some(i) = self.log.pending { self.log.answer(i, false); }
+        self.compact_approval = false;
+        self.compact_scroll = 0.0;
+        self.compact_scroll_max = 0.0;
         self.view.pressed = None;
         self.view.offer_close(None);
     }
@@ -242,8 +251,19 @@ impl Panel {
         let hidden = self.open && room < layout::ASSISTANT_MIN + resume_margin;
         if self.width_hidden == hidden { return false; }
         self.width_hidden = hidden;
-        if hidden { self.view.hide(&mut self.log); }
-        else { self.view.reveal_pending = self.log.pending.is_some(); }
+        if hidden {
+            self.view.hide(&mut self.log);
+            if self.log.pending.is_some() {
+                self.compact_approval = true;
+                self.compact_scroll = 0.0;
+            }
+        } else {
+            self.compact_approval = false;
+            self.compact_scroll = 0.0;
+            self.compact_scroll_max = 0.0;
+            self.view.hide(&mut self.log);
+            self.view.reveal_pending = self.log.pending.is_some();
+        }
         true
     }
 
@@ -251,6 +271,9 @@ impl Panel {
         self.stop();
         self.open = false;
         self.width_hidden = false;
+        self.compact_approval = false;
+        self.compact_scroll = 0.0;
+        self.compact_scroll_max = 0.0;
         self.view.hide(&mut self.log);
     }
 
@@ -290,6 +313,9 @@ impl Panel {
         self.context_changed();
         self.open = false;
         self.width_hidden = false;
+        self.compact_approval = false;
+        self.compact_scroll = 0.0;
+        self.compact_scroll_max = 0.0;
         self.view.hide(&mut self.log);
     }
 
@@ -362,7 +388,13 @@ impl Panel {
             if result.mail_change.as_ref().is_some_and(tools::mail::MailChange::can_undo));
         match &event {
             AnswerEvent::Done => self.announce("Assistant answer complete"),
-            AnswerEvent::Approval(card) if card.reply.is_some() => self.announce("Assistant approval pending"),
+            AnswerEvent::Approval(card) if card.reply.is_some() => {
+                self.announce("Assistant approval pending");
+                if self.width_hidden && !self.compact_approval {
+                    self.compact_approval = true;
+                    self.compact_scroll = 0.0;
+                }
+            }
             _ => {}
         }
         let redactions = self.log.redactions;
@@ -571,8 +603,16 @@ impl UiHost {
         post::hop(move |shell, cx| {
             let batch = std::mem::take(&mut *events.lock().unwrap_or_else(|e| e.into_inner()));
             if !app::is_current(generation) || !shell.ai_matches(&id) { return; }
+            let had_pending = shell.ai.log.pending.is_some();
             for event in batch { shell.ai.event(event); }
-            shell.ai_redraw(cx);
+            if !had_pending && shell.ai.log.pending.is_some() && shell.ai.width_hidden {
+                if shell.list_only() && !shell.reading {
+                    shell.ai.compact_approval = false;
+                }
+                cx.request_redraw_all();
+            } else {
+                shell.ai_redraw(cx);
+            }
         })
     }
 
@@ -747,13 +787,75 @@ impl Shell {
     }
 
     pub(super) fn ai_toggle_drawer(&mut self, cx: &mut Cx<'_, Msg>) {
-        let action = self.ai_drawer_action(self.assistant_room(cx));
+        let room = self.assistant_room(cx);
+        if !self.ai_fits_layout(room) && self.ai.open && self.ai.log.pending.is_some() {
+            self.ai_review_pending(cx);
+            return;
+        }
+        let action = self.ai_drawer_action(room);
         self.ai_activate_panel(cx, action);
     }
 
     pub(super) fn ai_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
-        let action = panel_shortcut(self.ai_panel_visible(&self.frame(cx)), self.ai_has_keyboard());
+        let f = self.frame(cx);
+        if self.ai.open && self.ai.width_hidden && self.ai.log.pending.is_some() && f.assistant.w <= 0.0 {
+            if !self.ai.compact_approval {
+                self.ai_review_pending(cx);
+            } else if self.ai_has_keyboard() {
+                self.ai_compact_back(cx);
+            } else {
+                self.ai_focus_pane(cx);
+            }
+            return;
+        }
+        let action = panel_shortcut(self.ai_panel_visible(&f), self.ai_has_keyboard());
         self.ai_activate_panel(cx, action);
+    }
+
+    pub(super) fn ai_review_pending(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.ai.open || self.ai.log.pending.is_none() || self.switching || self.signing_out || self.modal_open() || self.cal_modal() {
+            return;
+        }
+        if self.view != RailItem::Mail { self.go_view(cx, RailItem::Mail); }
+        if self.view != RailItem::Mail || self.composer.is_some() { return; }
+        let room = self.assistant_room(cx);
+        if self.ai_fits_layout(room) {
+            self.ai.view.reveal_pending = true;
+            self.ai_focus_pane(cx);
+        } else {
+            self.ai.compact_approval = true;
+            self.ai.compact_scroll = 0.0;
+            self.ai.view.invalidate_geometry(&mut self.ai.log);
+            self.ai.view.focus_after_draw = true;
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn ai_compact_back(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.ai.compact_approval { return; }
+        self.ai.compact_approval = false;
+        self.ai.compact_scroll = 0.0;
+        self.ai.compact_scroll_max = 0.0;
+        self.ai.view.hide(&mut self.ai.log);
+        self.ai_clear_focus(cx);
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn ai_compact_finish(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.ai.compact_approval { return; }
+        if self.ai.log.pending.is_some() {
+            self.ai.compact_scroll = 0.0;
+            self.ai.compact_scroll_max = 0.0;
+            self.ai.view.invalidate_geometry(&mut self.ai.log);
+            self.ai.view.focus_after_draw = true;
+        } else {
+            self.ai.compact_approval = false;
+            self.ai.compact_scroll = 0.0;
+            self.ai.compact_scroll_max = 0.0;
+            self.ai.view.hide(&mut self.ai.log);
+            self.ai_clear_focus(cx);
+        }
+        cx.request_redraw_all();
     }
 
     fn ai_activate_panel(&mut self, cx: &mut Cx<'_, Msg>, action: PanelAction) {
@@ -807,13 +909,14 @@ impl Shell {
     }
 
     pub(super) fn ai_focus_pane(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.ai_panel_visible(&self.frame(cx)) {
+        let f = self.frame(cx);
+        if !self.ai_panel_visible(&f) {
             self.ai.view.focus_after_draw = true;
             return cx.request_redraw_all();
         }
-        self.declare_focus(&self.frame(cx));
+        self.declare_focus(&f);
         self.focus.focus(Fid::Assistant);
-        self.ai.view.focus = Some(Hit::Prompt);
+        self.ai.view.focus = Some(if self.ai_compact_approval_active(&f) { Hit::CompactBack } else { Hit::Prompt });
         self.ai.view.reveal_pending = true;
         if !self.background {
             if let Some(id) = self.body.key_card.clone() {
@@ -864,9 +967,12 @@ impl Shell {
     }
 
     fn ai_reveal(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.frame(cx).assistant.w <= 0.0 {
+        let f = self.frame(cx);
+        if self.ai_surface(&f).is_none() {
             if self.ai.log.pending.is_none() {
                 self.status = "Widen the window to show the assistant.".as_warning();
+            } else {
+                self.ai_review_pending(cx);
             }
             return cx.request_redraw_all();
         }
@@ -964,12 +1070,52 @@ impl Shell {
         self.ai_open_intent() && !self.ai.width_hidden && room >= layout::ASSISTANT_MIN
     }
 
+    pub(super) fn ai_compact_approval_open(&self) -> bool {
+        self.ai_open_intent() && self.ai.width_hidden && self.ai.log.pending.is_some()
+            && self.ai.compact_approval && !self.conn_pane()
+    }
+
+    pub(super) fn ai_compact_approval_active(&self, f: &Frame) -> bool {
+        self.ai_compact_approval_open() && f.assistant.w <= 0.0 && f.reader.w > 0.0 && f.reader.h > 0.0
+    }
+
+    pub(super) fn ai_surface(&self, f: &Frame) -> Option<Rect> {
+        if f.assistant.w > 0.0 && f.assistant.h > 0.0 {
+            Some(f.assistant)
+        } else if self.ai_compact_approval_active(f) {
+            Some(f.reader)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn ai_approval_on_screen(&self, f: &Frame) -> bool {
+        self.ai.log.pending.is_some() && self.ai_surface(f).is_some()
+    }
+
+    pub(super) fn ai_approval_notice_open(&self) -> bool {
+        self.ai_open_intent() && self.ai.width_hidden && self.ai.log.pending.is_some()
+            && !self.ai.compact_approval && !self.conn_pane()
+    }
+
+    pub(super) fn approval_notice_h(&self) -> f32 {
+        if self.ai_approval_notice_open() { (self.m.text * 2.4).ceil().max(34.0) } else { 0.0 }
+    }
+
+    pub(super) fn ai_rail_active(&self, f: &Frame) -> bool {
+        self.ai_surface(f).is_some() || (!self.ai.width_hidden && self.ai_open_intent())
+    }
+
+    pub(super) fn ai_rail_dot(&self, f: &Frame) -> bool {
+        self.ai.open && self.ai.log.pending.is_some() && !self.ai_approval_on_screen(f)
+    }
+
     pub(super) fn ai_panel_visible(&self, frame: &Frame) -> bool {
-        frame.assistant.w > 0.0 && frame.assistant.h > 0.0 && self.ai.view.is_presented()
+        self.ai_surface(frame).is_some() && self.ai.view.is_presented()
     }
 
     pub(super) fn ai_presented_in(&self, frame: &Frame) -> bool {
-        self.ai.view.presented_in(frame.assistant)
+        self.ai_surface(frame).is_some_and(|surface| self.ai.view.presented_in(surface))
     }
 
     pub(super) fn ai_input_visible(&self, cx: &Cx<'_, Msg>) -> bool {
@@ -977,8 +1123,8 @@ impl Shell {
     }
 
     pub(super) fn ai_hide_unplaced(&mut self, cx: &mut Cx<'_, Msg>, frame: &Frame) {
-        if frame.assistant.w > 0.0 && frame.assistant.h > 0.0 { return; }
-        if self.ai.view.forget_unplaced_panel(frame.assistant, &mut self.ai.log) || self.focus.is_focused(Fid::Assistant) {
+        if self.ai_surface(frame).is_some() { return; }
+        if self.ai.view.forget_unplaced_panel(Rect::default(), &mut self.ai.log) || self.focus.is_focused(Fid::Assistant) {
             self.ai_clear_focus(cx);
         }
     }
@@ -987,23 +1133,69 @@ impl Shell {
         if self.timers.is_armed(super::Timer::DpiLayout) { return; }
         if !self.ai.sync_width(self.assistant_room(cx)) { return; }
         if self.ai.width_hidden {
+            if self.list_only() && !self.reading {
+                self.ai.compact_approval = false;
+            }
             self.ai_clear_focus(cx);
+            if self.ai.compact_approval {
+                self.ai.view.focus_after_draw = true;
+            }
         } else if self.ai.run.is_some() {
             self.ai_wake(cx);
         }
         cx.request_redraw_all();
     }
 
+    pub(super) fn draw_approval_notice(&mut self, p: &mut Painter, row: Rect) {
+        let Some(index) = self.ai.log.pending else { return; };
+        let Some(log::Entry { row: Row::Approval { card, .. }, .. }) = self.ai.log.rows.get(index) else { return; };
+        let (pal, m) = (self.col.pal, self.m);
+        let clip = p.clip(row);
+        let fill = states::mix(pal.accent, pal.page, 0.09);
+        let border = states::mix(pal.accent, pal.line, 0.30);
+        p.fill(row, fill);
+        p.fill(Rect::new(row.x, row.bottom() - 1.0, row.w, 1.0), border);
+        let icon_x = row.x + 14.0 + 7.5;
+        p.icon(icons::SPARKLE, 15.0, icon_x, row.cy(), pal.accent);
+        let btn_label = "Review";
+        let btn_h = (m.text_small * 1.9).ceil().clamp(24.0, (row.h - 6.0).max(20.0));
+        let btn_w = (p.measure(Face::Semibold, m.text_small, btn_label) + 18.0).ceil().min((row.w - 32.0).max(40.0));
+        let btn_rect = Rect::new(row.right() - 8.0 - btn_w, row.cy() - btn_h / 2.0, btn_w, btn_h);
+        let part = list_head::HeadPart::ApprovalReview;
+        let hot = self.hover == Some(Target::ListHead(part));
+        let pressed = self.pressed == Some(Target::ListHead(part)) && hot;
+        let btn_fill = if pressed { pal.on } else if hot { pal.hover } else { pal.popup };
+        p.frame(btn_rect, m.radius.min(6.0), btn_fill, pal.line);
+        p.text_center(Face::Semibold, m.text_small, btn_rect, btn_label, pal.text);
+        self.head_geo.push((part, btn_rect));
+        let title_x = row.x + 14.0 + 15.0 + 8.0;
+        let max_text_right = btn_rect.x - 8.0;
+        if max_text_right > title_x + 20.0 {
+            let title = "Approval waiting";
+            let title_w = p.measure(Face::Semibold, m.text_small, title);
+            let avail = max_text_right - title_x;
+            p.text(Face::Semibold, m.text_small, title_x, row.cy(), title, pal.text, avail);
+            let what_x = title_x + title_w + 8.0;
+            let what_w = max_text_right - what_x;
+            if what_w >= 48.0 {
+                let what = context::one_line(&card.description);
+                p.text(Face::Ui, m.text_small, what_x, row.cy(), &what, pal.muted, what_w);
+            }
+        }
+        p.restore(clip);
+    }
+
     pub(super) fn draw_hidden_approval(&mut self, p: &mut Painter, frame: &Frame) {
         self.ov.approval_notice = None;
-        if !self.ai_open_intent() || self.ai.log.pending.is_none() || frame.assistant.w > 0.0 { return; }
+        if !self.ai_open_intent() || self.ai.log.pending.is_none() || self.ai_surface(frame).is_some()
+            || self.list_shown() { return; }
         let room = frame.content;
         let w = (room.w - 24.0).min(340.0);
         if w <= 24.0 { return; }
         let pal = &self.col.pal;
         let (text, small) = (self.m.text, self.m.text_small);
         let title = "Approval waiting";
-        let help = "Widen the window to open the assistant and review the request.";
+        let help = "Press the assistant button to review the request.";
         let title_h = p.paragraph_height(Face::Semibold, text, w - 24.0, title);
         let help_h = p.paragraph_height(Face::Ui, small, w - 24.0, help);
         let height = title_h + help_h + 26.0;
@@ -1038,6 +1230,8 @@ impl Shell {
                 "open": self.ai_panel_visible(&self.frame(cx)), "requested": self.ai.open, "focused": self.ai_has_keyboard(), "busy": self.ai.run.is_some(),
                 "drawer": self.reader_drawer_on(), "controls_active": self.ai_open_intent(),
                 "approval": self.ai.log.pending.is_some(), "rows": self.ai.log.rows.len(),
+                "compact_approval": self.ai_compact_approval_open(),
+                "approval_notice": self.ai_approval_notice_open(),
                 "details_scrolled": self.ai.view.details_scrolled(),
                 "html_links_open": self.ai.log.rows.iter().any(|entry| matches!(&entry.row, Row::Approval { links_open: true, .. })),
                 "undo_available": self.ai.log.rows.iter().filter_map(|entry| entry.row.transfer())
