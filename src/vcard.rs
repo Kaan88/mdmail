@@ -434,32 +434,49 @@ enum ParsedTz {
     RawOffset(String),
 }
 
+/// Parse a UTC offset in vCard 3.0 (`±HH:MM`), vCard 4.0 (`±HHMM`), or short (`±HH`) form.
+fn parse_utc_offset(s: &str) -> Option<(char, i32, i32)> {
+    let rest = s.strip_prefix(['+', '-'])?;
+    let sign_char = if s.starts_with('-') { '-' } else { '+' };
+    let (hours, minutes) = if let Some((h, m)) = rest.split_once(':') {
+        if h.len() == 2 && m.len() == 2 && h.bytes().all(|b| b.is_ascii_digit()) && m.bytes().all(|b| b.is_ascii_digit()) {
+            h.parse::<i32>().ok().zip(m.parse::<i32>().ok())?
+        } else {
+            return None;
+        }
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        rest[..2].parse::<i32>().ok().zip(rest[2..].parse::<i32>().ok())?
+    } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (rest.parse::<i32>().ok()?, 0)
+    } else {
+        return None;
+    };
+    (hours <= 23 && minutes <= 59).then_some((sign_char, hours, minutes))
+}
+
+/// Format an unrepresentable UTC offset for vCard 4.0 export (RFC 6350 §4.7: `±HHMM`).
+fn utc_offset_to_vcard(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some((sign_char, hours, minutes)) = parse_utc_offset(s) {
+        format!("{sign_char}{hours:02}{minutes:02}")
+    } else {
+        s.to_string()
+    }
+}
+
 /// RFC 9555 §2.8.2: convert representable whole-hour UTC offsets (-12..=+14) to IANA
 /// `Etc/UTC` / `Etc/GMT±H` names (with inverted sign), and keep unrepresentable offsets
-/// separate from `Address.timeZone` (RFC 9553 §2.5.1).
+/// separate from `Address.timeZone` (RFC 9553 §2.5.1), normalised to RFC 7095 §3.5.9
+/// jCard `±HH:MM` syntax.
 fn parse_tz(raw: &str) -> Option<ParsedTz> {
     let s = raw.trim();
     if s.is_empty() { return None; }
     if s.eq_ignore_ascii_case("Z") {
         return Some(ParsedTz::Iana("Etc/UTC".into()));
     }
-    if let Some(rest) = s.strip_prefix(['+', '-']) {
-        let sign = if s.starts_with('-') { -1 } else { 1 };
-        let parsed = if let Some((h, m)) = rest.split_once(':') {
-            if h.len() == 2 && m.len() == 2 && h.bytes().all(|b| b.is_ascii_digit()) && m.bytes().all(|b| b.is_ascii_digit()) {
-                h.parse::<i32>().ok().zip(m.parse::<i32>().ok())
-            } else {
-                None
-            }
-        } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
-            rest[..2].parse::<i32>().ok().zip(rest[2..].parse::<i32>().ok())
-        } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
-            rest.parse::<i32>().ok().map(|h| (h, 0))
-        } else {
-            None
-        };
-        if let Some((hours, minutes)) = parsed {
-            let signed = sign * hours;
+    if s.starts_with(['+', '-']) {
+        if let Some((sign_char, hours, minutes)) = parse_utc_offset(s) {
+            let signed = if sign_char == '-' { -hours } else { hours };
             if minutes == 0 && (-12..=14).contains(&signed) {
                 let iana = if signed == 0 {
                     "Etc/UTC".to_string()
@@ -470,13 +487,31 @@ fn parse_tz(raw: &str) -> Option<ParsedTz> {
                 };
                 return Some(ParsedTz::Iana(iana));
             }
+            return Some(ParsedTz::RawOffset(format!("{sign_char}{hours:02}:{minutes:02}")));
         }
         return Some(ParsedTz::RawOffset(s.to_string()));
     }
     Some(ParsedTz::Iana(s.to_string()))
 }
 
-fn push_labeled(l: &mut Vec<String>, next_item: &mut usize, prop_line: String, label: Option<&str>, existing_group: Option<&str>) {
+fn alloc_group(prefix: &str, next: &mut usize, reserved: &mut std::collections::HashSet<String>) -> String {
+    loop {
+        let g = format!("{prefix}{}", *next);
+        *next += 1;
+        if reserved.insert(g.to_ascii_lowercase()) {
+            return g;
+        }
+    }
+}
+
+fn push_labeled(
+    l: &mut Vec<String>,
+    next_item: &mut usize,
+    reserved: &mut std::collections::HashSet<String>,
+    prop_line: String,
+    label: Option<&str>,
+    existing_group: Option<&str>,
+) {
     let label = label.filter(|s| !s.is_empty());
     match (existing_group, label) {
         (Some(g), Some(lab)) => {
@@ -485,8 +520,7 @@ fn push_labeled(l: &mut Vec<String>, next_item: &mut usize, prop_line: String, l
         }
         (Some(g), None) => l.push(format!("{g}.{prop_line}")),
         (None, Some(lab)) => {
-            let g = format!("item{next_item}");
-            *next_item += 1;
+            let g = alloc_group("item", next_item, reserved);
             l.push(format!("{g}.{prop_line}"));
             l.push(format!("{g}.X-ABLabel:{}", encode_value(lab)));
         }
@@ -958,6 +992,10 @@ fn address_parts_for(a: &Value, show_all_street_parts: bool) -> (String, String,
 
 fn one(c: &Value) -> String {
     let mut l: Vec<String> = vec!["BEGIN:VCARD".into(), "VERSION:4.0".into(), "PRODID:-//mdmail//mdmail Mail//EN".into()];
+    let mut reserved_groups: std::collections::HashSet<String> = c["vCardProps"].as_array().into_iter().flatten()
+        .filter_map(|vp| vp.as_array()?.get(1)?.as_object()?.get("group")?.as_str().and_then(safe_token))
+        .map(str::to_ascii_lowercase)
+        .collect();
     let mut next_item_group = 1usize;
     if let Some(u) = c["uid"].as_str() { l.push(if has_scheme(u) { format!("UID:{u}") } else { format!("UID;VALUE=text:{u}") }); }
     if let Some(k) = c["kind"].as_str() { l.push(format!("KIND:{k}")); }
@@ -979,13 +1017,13 @@ fn one(c: &Value) -> String {
         let mut p = vec![];
         let t = context_type(&n["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(pf) = n["pref"].as_i64() { p.push(format!("PREF={pf}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("NICKNAME{}:{}", params_str(&p), encode_value(x)), n["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("NICKNAME{}:{}", params_str(&p), encode_value(x)), n["label"].as_str(), None);
     }
     for e in vals(c, "emails") {
         let mut p = vec![];
         let t = context_type(&e["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = e["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("EMAIL{}:{}", params_str(&p), e["address"].as_str().unwrap_or("")), e["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("EMAIL{}:{}", params_str(&p), e["address"].as_str().unwrap_or("")), e["label"].as_str(), None);
     }
     for ph in vals(c, "phones") {
         let mut types: Vec<String> = vec![];
@@ -994,7 +1032,7 @@ fn one(c: &Value) -> String {
         let mut p = vec![];
         if !types.is_empty() { p.push(format!("TYPE={}", types.join(","))); }
         if let Some(n) = ph["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("TEL{}:{}", params_str(&p), ph["number"].as_str().unwrap_or("")), ph["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("TEL{}:{}", params_str(&p), ph["number"].as_str().unwrap_or("")), ph["label"].as_str(), None);
     }
     let referenced_orgs: std::collections::HashSet<&str> = c["titles"].as_object().into_iter().flatten()
         .filter_map(|(_, t)| t["organizationId"].as_str().filter(|s| !s.is_empty())).collect();
@@ -1007,15 +1045,14 @@ fn one(c: &Value) -> String {
             if let Some(pf) = o["pref"].as_i64() { p.push(format!("PREF={pf}")); }
             if let Some(sa) = o["sortAs"].as_str().filter(|s| !s.is_empty()) { p.push(format!("SORT-AS=\"{}\"", encode_param(sa))); }
             let existing = if referenced_orgs.contains(org_key.as_str()) {
-                let g = format!("org{next_org_group}");
-                next_org_group += 1;
+                let g = alloc_group("org", &mut next_org_group, &mut reserved_groups);
                 org_group.insert(org_key.as_str(), g.clone());
                 Some(g)
             } else { None };
             let mut parts = vec![o["name"].as_str().unwrap_or("").to_string()];
             parts.extend(o["units"].as_array().map(|u| u.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
             let prop_line = format!("ORG{}:{}", params_str(&p), parts.iter().map(|x| encode_value(x)).collect::<Vec<_>>().join(";"));
-            push_labeled(&mut l, &mut next_item_group, prop_line, o["label"].as_str(), existing.as_deref());
+            push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, prop_line, o["label"].as_str(), existing.as_deref());
         }
     }
     for t in vals(c, "titles") {
@@ -1032,7 +1069,7 @@ fn one(c: &Value) -> String {
         if let Some(tz) = a["timeZone"].as_str().filter(|s| !s.is_empty()) {
             p.push(format!("TZ=\"{}\"", encode_param(tz)));
         } else if let Some(raw_tz) = a["vCardParams"]["tz"].as_str().filter(|s| !s.is_empty()) {
-            p.push(format!("TZ=\"{}\"", encode_param(raw_tz)));
+            p.push(format!("TZ=\"{}\"", encode_param(&utc_offset_to_vcard(raw_tz))));
         }
         if let Some(n) = a["pref"].as_i64() { p.push(format!("PREF={n}")); }
         let flat = ["postOfficeBox", "extendedAddress", "street", "locality", "region", "postcode", "country"];
@@ -1055,7 +1092,7 @@ fn one(c: &Value) -> String {
         if parts[2].is_empty() {
             parts[2] = encode_value(formatted_address(&a).unwrap_or(""));
         }
-        push_labeled(&mut l, &mut next_item_group, format!("ADR{}:{}", params_str(&p), parts.join(";")), a["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("ADR{}:{}", params_str(&p), parts.join(";")), a["label"].as_str(), None);
     }
     for an in vals(c, "anniversaries") {
         let d = date_to_vcard(&an["date"]);
@@ -1076,14 +1113,14 @@ fn one(c: &Value) -> String {
             p.push(format!("X-USER=\"{}\"", encode_param(user)));
         }
         let uri = s["uri"].as_str().or(s["user"].as_str()).unwrap_or("");
-        push_labeled(&mut l, &mut next_item_group, format!("IMPP{}:{uri}", params_str(&p)), s["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("IMPP{}:{uri}", params_str(&p)), s["label"].as_str(), None);
     }
     for k in vals(c, "links") {
         let mut p = vec![];
         let t = context_type(&k["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = k["pref"].as_i64() { p.push(format!("PREF={n}")); }
         let prop_line = format!("{}{}:{}", if k["kind"] == "contact" { "CONTACT-URI" } else { "URL" }, params_str(&p), k["uri"].as_str().unwrap_or(""));
-        push_labeled(&mut l, &mut next_item_group, prop_line, k["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, prop_line, k["label"].as_str(), None);
     }
     if let Some(kw) = c["keywords"].as_object() {
         let cats: Vec<String> = kw.iter().filter(|(_, v)| **v == true).map(|(k, _)| encode_value(k)).collect();
@@ -1131,14 +1168,14 @@ fn one(c: &Value) -> String {
         let t = context_type(&cal["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = cal["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(mt) = cal["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("{prop}{}:{uri}", params_str(&p)), cal["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("{prop}{}:{uri}", params_str(&p)), cal["label"].as_str(), None);
     }
     for sa in vals(c, "schedulingAddresses") {
         let Some(uri) = sa["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
         let mut p = vec![];
         let t = context_type(&sa["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = sa["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("CALADRURI{}:{uri}", params_str(&p)), sa["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("CALADRURI{}:{uri}", params_str(&p)), sa["label"].as_str(), None);
     }
     for ck in vals(c, "cryptoKeys") {
         let Some(uri) = ck["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
@@ -1149,7 +1186,7 @@ fn one(c: &Value) -> String {
         let t = context_type(&ck["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = ck["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(mt) = ck["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("KEY{}:{uri}", params_str(&p)), ck["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("KEY{}:{uri}", params_str(&p)), ck["label"].as_str(), None);
     }
     for dir in vals(c, "directories") {
         let Some(uri) = dir["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
@@ -1159,7 +1196,7 @@ fn one(c: &Value) -> String {
         if let Some(n) = dir["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(idx) = dir["listAs"].as_i64() { p.push(format!("INDEX={idx}")); }
         if let Some(mt) = dir["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("{prop}{}:{uri}", params_str(&p)), dir["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("{prop}{}:{uri}", params_str(&p)), dir["label"].as_str(), None);
     }
     for pi in vals(c, "personalInfo") {
         let Some(val) = pi["value"].as_str().filter(|s| !s.is_empty()) else { continue };
@@ -1177,7 +1214,7 @@ fn one(c: &Value) -> String {
         if let Some(idx) = pi["listAs"].as_i64() { p.push(format!("INDEX={idx}")); }
         let t = context_type(&pi["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = pi["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        push_labeled(&mut l, &mut next_item_group, format!("{prop}{}:{}", params_str(&p), encode_value(val)), pi["label"].as_str(), None);
+        push_labeled(&mut l, &mut next_item_group, &mut reserved_groups, format!("{prop}{}:{}", params_str(&p), encode_value(val)), pi["label"].as_str(), None);
     }
     if let Some(vprops) = c["vCardProps"].as_array() {
         for vp in vprops {
@@ -1192,12 +1229,14 @@ fn one(c: &Value) -> String {
                 let types: Vec<String> = ty.split(',').filter_map(safe_token).map(str::to_uppercase).collect();
                 if !types.is_empty() { p.push(format!("TYPE={}", types.join(","))); }
             }
-            if arr[2].as_str().is_some_and(|vt| vt.eq_ignore_ascii_case("utc-offset")) {
+            let is_utc_offset = arr[2].as_str().is_some_and(|vt| vt.eq_ignore_ascii_case("utc-offset"));
+            if is_utc_offset {
                 p.push("VALUE=utc-offset".to_string());
             }
+            let out_val = if is_utc_offset { utc_offset_to_vcard(val) } else { val.to_string() };
             let prefix = params_obj.and_then(|o| o.get("group")).and_then(|v| v.as_str())
                 .and_then(safe_token).map(|g| format!("{g}.")).unwrap_or_default();
-            l.push(format!("{prefix}TZ{}:{val}", params_str(&p)));
+            l.push(format!("{prefix}TZ{}:{out_val}", params_str(&p)));
         }
     }
     if let Some(cr) = c["created"].as_str() { l.push(format!("CREATED:{}", vcard_ts(cr))); }
@@ -1962,8 +2001,10 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
             "ADR;TZ=\"+00:00\":;;5 Prime Meridian;London;;;UK\r\n",
             "ADR;TZ=\"Z\":;;6 Greenwich;London;;;UK\r\n",
             "ADR;TZ=\"+05:30\":;;7 MG Road;Bengaluru;;;IN\r\n",
-            "ADR;TZ=\"+15:00\":;;8 Out of Range;;;;XX\r\n",
+            "ADR;TZ=\"+0545\":;;8 Durbar Marg;Kathmandu;;;NP\r\n",
+            "ADR;TZ=\"+15:00\":;;9 Out of Range;;;;XX\r\n",
             "TZ;TYPE=WORK:+05:30\r\n",
+            "TZ;VALUE=utc-offset:-0930\r\n",
             "TZ:-13:00"
         ));
         let cards = parse(&vcf);
@@ -1974,17 +2015,21 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         assert_eq!(addrs["a3"]["timeZone"], "Etc/GMT+12");
         assert_eq!(addrs["a4"]["timeZone"], "Etc/UTC");
         assert_eq!(addrs["a5"]["timeZone"], "Etc/UTC");
-        // Unrepresentable offsets on ADR stay out of Address.timeZone and live in vCardParams.
+        // Unrepresentable offsets on ADR stay out of Address.timeZone and normalise to RFC 7095 ±HH:MM in vCardParams.
         assert!(addrs["a6"].get("timeZone").is_none());
         assert_eq!(addrs["a6"]["vCardParams"]["tz"], "+05:30");
         assert!(addrs["a7"].get("timeZone").is_none());
-        assert_eq!(addrs["a7"]["vCardParams"]["tz"], "+15:00");
-        // Unrepresentable top-level TZ offsets stay out of Address.timeZone and live in vCardProps.
+        assert_eq!(addrs["a7"]["vCardParams"]["tz"], "+05:45");
+        assert!(addrs["a8"].get("timeZone").is_none());
+        assert_eq!(addrs["a8"]["vCardParams"]["tz"], "+15:00");
+        // Unrepresentable top-level TZ offsets stay out of Address.timeZone and normalise to RFC 7095 §3.5.9 ±HH:MM in vCardProps.
         assert_eq!(cards[0]["vCardProps"], json!([
             ["tz", {"type": "work"}, "utc-offset", "+05:30"],
+            ["tz", {}, "utc-offset", "-09:30"],
             ["tz", {}, "utc-offset", "-13:00"]
         ]));
 
+        // Export uses RFC 6350 §4.7 vCard 4.0 utc-offset syntax (±HHMM, no colon) for both ADR;TZ= and top-level TZ.
         let exported = generate(&cards);
         let unfolded = exported.replace("\r\n ", "");
         assert!(unfolded.contains("TZ=\"Etc/GMT+6\""), "{unfolded}");
@@ -1992,10 +2037,47 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         assert!(unfolded.contains("TZ=\"Etc/GMT-14\""), "{unfolded}");
         assert!(unfolded.contains("TZ=\"Etc/GMT+12\""), "{unfolded}");
         assert!(unfolded.contains("TZ=\"Etc/UTC\""), "{unfolded}");
-        assert!(unfolded.contains("TZ=\"+05:30\""), "{unfolded}");
-        assert!(unfolded.contains("TZ=\"+15:00\""), "{unfolded}");
-        assert!(unfolded.contains("TZ;TYPE=WORK;VALUE=utc-offset:+05:30\r\n"), "{unfolded}");
-        assert!(unfolded.contains("TZ;VALUE=utc-offset:-13:00\r\n"), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"+0530\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"+0545\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"+1500\""), "{unfolded}");
+        assert!(!unfolded.contains("TZ=\"+05:30\""), "{unfolded}");
+        assert!(!unfolded.contains("TZ=\"+15:00\""), "{unfolded}");
+        assert!(unfolded.contains("TZ;TYPE=WORK;VALUE=utc-offset:+0530\r\n"), "{unfolded}");
+        assert!(unfolded.contains("TZ;VALUE=utc-offset:-0930\r\n"), "{unfolded}");
+        assert!(unfolded.contains("TZ;VALUE=utc-offset:-1300\r\n"), "{unfolded}");
+        assert!(!unfolded.contains("VALUE=utc-offset:+05:30"), "{unfolded}");
+        assert!(!unfolded.contains("VALUE=utc-offset:-13:00"), "{unfolded}");
+        assert_eq!(parse(&exported), cards);
+    }
+
+    #[test]
+    fn a3_r1_preserved_groups_do_not_collide_with_allocated_item_or_org_groups() {
+        let vcf = one_card(concat!(
+            "FN:Mixed Groups\r\n",
+            "item1.TZ;VALUE=utc-offset:+0530\r\n",
+            "org0.TZ;VALUE=utc-offset:-0930\r\n",
+            "EMAIL;X-ABLABEL=\"Billing\":billing@example.test\r\n",
+            "TEL;X-ABLABEL=\"Desk\":+1 555 0101\r\n",
+            "g.ORG:Acme\r\n",
+            "g.X-ABLabel:Employer\r\n",
+            "g.TITLE:CTO"
+        ));
+        let cards = parse(&vcf);
+        assert_eq!(cards.len(), 1);
+        let exported = generate(&cards);
+        let unfolded = exported.replace("\r\n ", "");
+        // Preserved groups keep their names and values (normalised to RFC 6350 ±HHMM).
+        assert!(unfolded.contains("item1.TZ;VALUE=utc-offset:+0530\r\n"), "{unfolded}");
+        assert!(unfolded.contains("org0.TZ;VALUE=utc-offset:-0930\r\n"), "{unfolded}");
+        // Newly allocated itemN and orgN groups skip reserved item1 and org0.
+        assert!(!unfolded.contains("item1.EMAIL"), "{unfolded}");
+        assert!(!unfolded.contains("item1.X-ABLabel"), "{unfolded}");
+        assert!(!unfolded.contains("org0.ORG"), "{unfolded}");
+        assert!(!unfolded.contains("org0.TITLE"), "{unfolded}");
+        assert!(unfolded.contains("item2.EMAIL:billing@example.test\r\nitem2.X-ABLabel:Billing\r\n"), "{unfolded}");
+        assert!(unfolded.contains("item3.TEL:+1 555 0101\r\nitem3.X-ABLabel:Desk\r\n"), "{unfolded}");
+        assert!(unfolded.contains("org1.ORG:Acme\r\norg1.X-ABLabel:Employer\r\n"), "{unfolded}");
+        assert!(unfolded.contains("org1.TITLE:CTO\r\n"), "{unfolded}");
         assert_eq!(parse(&exported), cards);
     }
 
