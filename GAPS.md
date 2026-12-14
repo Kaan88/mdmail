@@ -171,6 +171,11 @@ planned, or delete it:
 
 ## Owner todos (2026-12-14)
 
+- **Copying a masked address says "Saving…" and "Saved".** In Settings > Password & sign-in > Masked
+  addresses, Copy only puts the address on the clipboard, but the page shows "Saving…" and a "Saved"
+  notification as if something was written to the server. The copy is local
+  (`src/server_settings.rs:1674`) yet returns the same `noop()` step that server writes go through; Copy
+  (and likely Open, Prev and Next there) should show only "Address copied." with no save state.
 - **Preview PDFs and other attachments from the reader.** Files already previews PDFs, images,
   HTML, .eml, Markdown and text in the app, and hands audio, video and SVG to another app
   (`src/files_view.rs`: `preview_kind`, `preview_start`, `load_preview`). The reader's attachments
