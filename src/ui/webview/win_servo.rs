@@ -287,7 +287,14 @@ impl ServoWeb {
     }
 
     fn set_visible(&self, on: bool) {
-        if self.visible.replace(on) != on { self.view.set_visible(on); }
+        if self.visible.replace(on) != on {
+            self.view.set_visible(on);
+            if !on {
+                // Release the engine's readback buffer at the documented `frame` invalidation
+                // point (`abi.rs`) while the view is hidden.
+                let _ = self.view.frame();
+            }
+        }
     }
 
     /// During the window's draw: the page in `slot` (logical px) over `ground`, sized to it. False

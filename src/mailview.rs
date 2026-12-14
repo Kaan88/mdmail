@@ -23,9 +23,8 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,gcN=0;
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
-function maybeGc(){try{if(globalThis.TestUtils)TestUtils.gc()}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e,f){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,back=k==='ArrowLeft'&&a&&!c&&!e.shiftKey&&!arrows;
@@ -272,8 +271,8 @@ if(fade){f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibi
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own
 // (now fading) frame underneath until its own fade is done, so nothing flashes
-setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}if(mine.length&&++gcN>=5){gcN=0;maybeGc()}},180)}
-else{f.style.opacity='1';f.style.visibility='visible';if(old){old.remove();if(++gcN>=5){gcN=0;maybeGc()}}}
+setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}},180)}
+else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 // (posted once the frame that shows it has been drawn, at the next frame's start: a page held
 // out of view, `Shell::page_held`, comes back on it and must not bring the picture before along)
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
@@ -296,7 +295,7 @@ v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;codeClear();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg;gcN=0;maybeGc()},
+blank:function(bg){seq++;codeClear();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes

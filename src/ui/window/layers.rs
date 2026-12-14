@@ -209,6 +209,14 @@ impl Shell {
         self.shown_pages().into_iter().filter_map(|(r, _)| self.page_web(r)).find(|w| w.servo_has_keyboard())
     }
 
+    /// The card page tag currently holding a pointer press (e.g. while dragging a selection).
+    pub(super) fn card_pointer_held(&self) -> Option<u32> {
+        match self.rx.page_ptr.route.held() {
+            Some(PageRef::Card(tag)) => Some(tag),
+            _ => None,
+        }
+    }
+
     /// For the automation's `reader` probe: whether the pages are layers, the pages shown and
     /// their slots, where the pointer is among them, and what the last frame drew over them.
     pub(super) fn layers_state(&self) -> Value {

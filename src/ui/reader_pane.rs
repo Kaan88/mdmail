@@ -498,6 +498,15 @@ impl CardBody {
         self.still = None;
     }
 
+    /// Evicts a live page view while keeping its measured HTML height (`page_h`) and blocked-image
+    /// banner state so an off-screen card keeps its exact height and does not shift the scroll
+    /// position when recreated on scroll-in.
+    pub fn suspend_page(&mut self) {
+        self.html = false;
+        self.page_shown = false;
+        self.still = None;
+    }
+
     pub fn failed(&mut self, e: String) { self.state = Shown::Failed(e); }
 
     fn set_text(&mut self, text: &str) {
@@ -2904,16 +2913,17 @@ fn card_layout(p: &mut Painter, cols: &Colours, m: &Metrics, b: &CardBody, g: &C
     } else { (Vec::new(), 0.0) };
     let head_h = 15.0 + meta_h.max(32.0) + 6.0;
     let mut y = head_h + details_h + 4.0;
-    let images_y = (ready && b.html && b.images_blocked).then(|| { let v = y; y += 30.0 + 8.0; v });
+    let html_box = b.html || b.page_h.is_some();
+    let images_y = (ready && html_box && b.images_blocked).then(|| { let v = y; y += 30.0 + 8.0; v });
     let body_y = y;
     let body_h = match &b.state {
-        Shown::Ready if b.html => b.page_h.map(|h| (h + 1.0).clamp(24.0, PAGE_MAX)).unwrap_or(120.0),
+        Shown::Ready if html_box => b.page_h.map(|h| (h + 1.0).clamp(24.0, PAGE_MAX)).unwrap_or(120.0),
         Shown::Ready if !b.text.text().is_empty() => p.paragraph_height(Face::Ui, m.text_body, bw, b.text.text()),
         Shown::Loading => 3.0 * p.paragraph_height(Face::Ui, m.text_body, bw, "Ag"),
         _ => 22.0,
     };
     y += body_h;
-    let pill_y = (ready && !b.html && b.quote_at.is_some()).then(|| { let v = y + 8.0; y += 28.0; v });
+    let pill_y = (ready && !html_box && b.quote_at.is_some()).then(|| { let v = y + 8.0; y += 28.0; v });
     let cols_n = ((bw + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
     let att_y = (!b.atts.is_empty()).then(|| { let v = y + 10.0; y += 10.0 + 30.0 + b.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0); v });
     CardLayout { head_h, meta_h, details, images_y, body_y, body_h, pill_y, att_y, cols_n, full: y + 15.0 }
@@ -3055,8 +3065,9 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
         rd.geo.parts.push((Part::CardImages(i as u16), to_screen(lr)));
     }
     let body_r = Rect::new(tx, r.y + l.body_y, g.bw, l.body_h);
+    let html_box = b.html || b.page_h.is_some();
     match &b.state {
-        Shown::Ready if b.html => {
+        Shown::Ready if html_box => {
             let slot = Rect::new(tx - WEB_MARGIN, body_r.y, g.bw + WEB_MARGIN, body_r.h);
             p.fill(slot, card_fill(&pal));
             if !b.page_shown || !still {
@@ -3065,7 +3076,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
                 super::skeleton::body(p, &pal, tx, body_r.y + 2.0, g.bw, line, rd.skeleton.unwrap_or(0.5));
                 p.restore(sk);
             }
-            if still {
+            if b.html && still {
                 // on screen: cut to the view and to the card, the page scrolled to the part that shows
                 let sr = to_screen(slot);
                 let cr = to_screen(r);
