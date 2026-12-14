@@ -121,6 +121,8 @@ pub enum WebEvent {
     Height(u64, f32, bool),
     /// The wheel over a page in a conversation, passed on (CSS px down): the conversation scrolls.
     Wheel(f32),
+    /// Whether a conversation card's DOM currently holds a non-empty text selection in show `n`.
+    Selection(u64, bool),
 }
 
 impl WebEvent {
@@ -267,12 +269,28 @@ pub fn navigation(url: &str, locked: bool, links_off: bool) -> (bool, Option<Str
     }
 }
 
+/// "show:0|1" from a card shell's `selectionchange`: non-empty DOM selection state.
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"), test))]
+pub(crate) fn parse_selection(spec: &str) -> Option<(u64, bool)> {
+    let (show, flag) = page_input(spec)?;
+    if show == 0 { return None; }
+    match flag {
+        "0" => Some((show, false)),
+        "1" => Some((show, true)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn page_input_keeps_the_source_show_separate_from_the_payload() {
     assert_eq!(page_input("7:https://example.test/path"), Some((7, "https://example.test/path")));
     assert_eq!(page_input("4:s|ArrowUp"), Some((4, "s|ArrowUp")));
     assert_eq!(page_input("s|ArrowUp"), None);
+    assert_eq!(parse_selection("7:1"), Some((7, true)));
+    assert_eq!(parse_selection("7:0"), Some((7, false)));
+    assert_eq!(parse_selection("0:1"), None);
+    assert_eq!(parse_selection("7:yes"), None);
 }
 
 /// A key the page posted (`flags|key`: c Ctrl, s Shift, a Alt, r repeat).
@@ -548,6 +566,12 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let Some(j) = b.strip_prefix("ctx:") { crate::ui::body_menu::parse(j).map(WebEvent::Body) }
         else if let Some(j) = b.strip_prefix("code:") { page_code(j) }
         else if let Some(d) = b.strip_prefix("wheel:") { parse_wheel(d).map(WebEvent::Wheel) }
+        else if let Some(s) = b.strip_prefix("sel:") {
+            if let Some((show, on)) = parse_selection(s) {
+                send_input(tag, show, WebEvent::Selection(show, on));
+            }
+            None
+        }
         else { None };
     if let Some(ev) = ev { send_from(tag, ev); }
 }

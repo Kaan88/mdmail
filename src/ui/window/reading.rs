@@ -763,7 +763,7 @@ impl Shell {
             }
             // a conversation's page passes the wheel on: the pane scrolls
             WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
-            WebEvent::Height(..) => {}
+            WebEvent::Height(..) | WebEvent::Selection(..) => {}
             WebEvent::Preview(n, res) => {
                 let Some((want, purpose)) = self.rx.preview else { return };
                 if want != n { return; }

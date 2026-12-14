@@ -30,10 +30,12 @@ use crate::abi;
 /// request for it itself.
 pub const HOST: &str = "mdmail.invalid";
 
-/// Maximum number of idle [`SoftwareRenderingContext`] instances kept for reuse when views are
-/// dropped (matches 1 main reader + 3 live conversation cards). Reusing contexts avoids surfman's
-/// leaked ANGLE/WARP devices accumulating over repeated message and conversation opens.
-const CONTEXT_POOL_CAP: usize = 4;
+/// Hard upper bound on [`SoftwareRenderingContext`] instances ever allocated while the engine
+/// runs (1 main reader + up to 7 live conversation cards). Contexts are never destroyed while
+/// the engine runs — dropped views always return their context to `free_contexts` so surfman's
+/// ANGLE/WARP device teardown leak cannot accumulate. When all `MAX_CONTEXTS` are in use,
+/// `view_new` returns `0` until an existing view drops.
+const MAX_CONTEXTS: usize = 8;
 
 /// What a page's `window.ipc.postMessage(m)` becomes: a debug console line that starts with this
 /// marker, which the console handler turns back into the message. `%s` keeps Servo's console
@@ -111,12 +113,99 @@ impl ServoDelegate for GlobalDelegate {
     }
 }
 
+/// Tracks per-serial load progress so stale `LoadStatus::Complete` or `Url` notifications from
+/// an earlier navigation can never satisfy a newer serial, regardless of notification order.
+#[derive(Default)]
+struct LoadTracker {
+    serial: u64,
+    loaded_serial: u64,
+    served: bool,
+    started: bool,
+    completed: bool,
+    url_matched: bool,
+}
+
+impl LoadTracker {
+    fn begin(&mut self, serial: u64) {
+        self.serial = serial;
+        self.served = false;
+        self.started = false;
+        self.completed = false;
+        self.url_matched = false;
+    }
+
+    fn on_resource(&mut self, url_matches: bool) {
+        if url_matches && self.serial != 0 {
+            self.served = true;
+        }
+    }
+
+    fn on_url(&mut self, url_matches: bool) -> Option<u64> {
+        if url_matches && self.serial != 0 {
+            self.url_matched = true;
+            return self.try_finish();
+        }
+        None
+    }
+
+    fn on_status(&mut self, status: LoadStatus, url_matches: bool) -> Option<u64> {
+        if self.serial == 0 {
+            return None;
+        }
+        if url_matches {
+            self.url_matched = true;
+        }
+        match status {
+            // Only count a navigation as started for this serial once its own resource has been
+            // served (or its URL already matches), rejecting stale events from an earlier load.
+            // Note: on a WebView's initial load (serial 1), Servo starts in `LoadStatus::Started`
+            // and only emits `HeadParsed` then `Complete`.
+            LoadStatus::Started | LoadStatus::HeadParsed => {
+                if self.served || url_matches {
+                    self.started = true;
+                    self.completed = false;
+                }
+                None
+            }
+            LoadStatus::Complete => {
+                if self.started {
+                    self.completed = true;
+                    self.try_finish()
+                } else {
+                    None
+                }
+            }
+            LoadStatus::Stopped => None,
+        }
+    }
+
+    fn try_finish(&mut self) -> Option<u64> {
+        if self.serial != 0
+            && self.loaded_serial != self.serial
+            && self.served
+            && self.started
+            && self.completed
+            && self.url_matched
+        {
+            self.loaded_serial = self.serial;
+            Some(self.serial)
+        } else {
+            None
+        }
+    }
+}
+
 /// What a view's delegate knows: the page it serves and whether remote content may load.
 struct Page {
     id: u64,
     html: RefCell<String>,
     serial: Cell<u64>,
-    loaded_serial: Cell<u64>,
+    load: RefCell<LoadTracker>,
+    /// True while Servo has a top-level navigation in flight; Servo 0.9 silently drops a new
+    /// `WebView::load` while `pending_changes` is non-empty, so rapid replacements wait in
+    /// `pending_load` and dispatch the latest URL as soon as the in-flight load finishes.
+    in_flight: Cell<bool>,
+    pending_load: RefCell<Option<Url>>,
     remote: Cell<bool>,
     visible: Cell<bool>,
     /// True once this view has painted at least one frame for its current load. Prevents
@@ -132,19 +221,21 @@ impl Page {
     fn push(&self, kind: u32, value: i64, text: String) {
         self.queue.borrow_mut().push(Event { view: self.id, kind, value, text });
     }
-    fn maybe_finish_load(&self, webview: &WebView) {
-        let serial = self.serial.get();
-        // only the page this view serves now: not the blank page before it, not an older load.
-        // Checked on both `LoadStatus` and `Url` changes because Servo delivers them separately.
-        if serial != 0
-            && self.loaded_serial.get() != serial
-            && matches!(webview.load_status(), LoadStatus::Complete)
-            && webview.url().is_some_and(|u| u.as_str() == self.url())
-        {
-            self.loaded_serial.set(serial);
-            // Release the served HTML buffer now that the document finished loading.
-            *self.html.borrow_mut() = String::new();
-            self.push(abi::EV_LOADED, serial as i64, String::new());
+    fn emit_loaded(&self, serial: u64) {
+        if self.pending_load.borrow().is_none() {
+            self.in_flight.set(false);
+        }
+        // Release the served HTML buffer now that the document finished loading.
+        *self.html.borrow_mut() = String::new();
+        self.push(abi::EV_LOADED, serial as i64, String::new());
+    }
+    fn flush_pending_load(&self, webview: &WebView) {
+        let next = self.pending_load.borrow_mut().take();
+        if let Some(url) = next {
+            self.in_flight.set(true);
+            webview.load(url);
+        } else {
+            self.in_flight.set(false);
         }
     }
 }
@@ -159,13 +250,29 @@ impl WebViewDelegate for Page {
         self.push(abi::EV_FRAME, 0, String::new());
     }
 
-    fn notify_url_changed(&self, webview: WebView, _url: Url) {
-        self.maybe_finish_load(&webview);
+    fn notify_url_changed(&self, _webview: WebView, url: Url) {
+        let matches = url.as_str() == self.url();
+        let done = self.load.borrow_mut().on_url(matches);
+        if let Some(serial) = done {
+            self.emit_loaded(serial);
+        }
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
-        log(format_args!("view {} load {status:?} at {:?}", self.id, webview.url().map(|u| u.to_string())));
-        self.maybe_finish_load(&webview);
+        let cur_url = webview.url();
+        log(format_args!("view {} load {status:?} at {:?}", self.id, cur_url.as_ref().map(|u| u.to_string())));
+        let matches = cur_url.as_ref().is_some_and(|u| u.as_str() == self.url());
+        let done = self.load.borrow_mut().on_status(status, matches);
+        if let Some(serial) = done {
+            self.emit_loaded(serial);
+        }
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+            if self.pending_load.borrow().is_some() {
+                self.flush_pending_load(&webview);
+            } else if matches!(status, LoadStatus::Stopped) {
+                self.in_flight.set(false);
+            }
+        }
     }
 
     fn notify_cursor_changed(&self, _: WebView, cursor: Cursor) {
@@ -210,6 +317,7 @@ impl WebViewDelegate for Page {
         if url.host_str() == Some(HOST) {
             let mut headers = http::HeaderMap::new();
             if url.as_str() == self.url() {
+                self.load.borrow_mut().on_resource(true);
                 headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/html; charset=utf-8"));
                 headers.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
                 let body = self.html.borrow().clone().into_bytes();
@@ -246,8 +354,10 @@ struct Engine {
     servo: Servo,
     host: abi::Host,
     queue: Queue,
-    /// Idle contexts returned by dropped views (shrunk to 1x1), up to [`CONTEXT_POOL_CAP`].
+    /// Idle contexts returned by dropped views (shrunk to 1x1). Never dropped while the engine
+    /// runs so ANGLE/WARP devices do not leak; total created is capped at [`MAX_CONTEXTS`].
     free_contexts: Vec<Rc<SoftwareRenderingContext>>,
+    allocated_contexts: usize,
     views: HashMap<u64, View>,
     next: u64,
     tokens: u64,
@@ -255,28 +365,38 @@ struct Engine {
 
 impl Engine {
     fn take_context(&mut self, size: PhysicalSize<u32>) -> Option<Rc<SoftwareRenderingContext>> {
-        while let Some(ctx) = self.free_contexts.pop() {
+        if let Some(ctx) = self.free_contexts.pop() {
             if ctx.make_current().is_ok() {
                 ctx.resize(size);
                 return Some(ctx);
             }
+            // Keep failed context in the pool rather than dropping it so we never leak its device.
+            self.free_contexts.push(ctx);
+            return None;
+        }
+        if self.allocated_contexts >= MAX_CONTEXTS {
+            return None;
         }
         let ctx = Rc::new(SoftwareRenderingContext::new(size).ok()?);
-        ctx.make_current().ok()?;
+        if ctx.make_current().is_err() {
+            // Keep rather than drop so surfman teardown does not leak the device.
+            self.allocated_contexts += 1;
+            self.free_contexts.push(ctx);
+            return None;
+        }
+        self.allocated_contexts += 1;
         Some(ctx)
     }
 
     fn return_context(&mut self, ctx: Rc<SoftwareRenderingContext>) {
-        if self.free_contexts.len() >= CONTEXT_POOL_CAP || Rc::strong_count(&ctx) != 1 {
-            return;
-        }
         // Shrink the swapchain to 1x1 and swap so old message pixels and large surfaces are
-        // discarded while the context sits idle in the pool.
-        if ctx.make_current().is_ok() {
+        // discarded while the context sits idle in the pool. Always retain the context so no
+        // ANGLE/WARP device is ever torn down while the engine runs.
+        if Rc::strong_count(&ctx) == 1 && ctx.make_current().is_ok() {
             ctx.resize(PhysicalSize { width: 1, height: 1 });
             ctx.present();
-            self.free_contexts.push(ctx);
         }
+        self.free_contexts.push(ctx);
     }
 }
 
@@ -349,6 +469,7 @@ pub fn start(host: abi::Host) -> bool {
             host,
             queue: Rc::default(),
             free_contexts: Vec::new(),
+            allocated_contexts: 0,
             views: HashMap::new(),
             next: 1,
             tokens: 0,
@@ -380,7 +501,9 @@ pub fn view_new(width: u32, height: u32, s: f32) -> u64 {
             id,
             html: RefCell::new(String::new()),
             serial: Cell::new(0),
-            loaded_serial: Cell::new(0),
+            load: RefCell::new(LoadTracker::default()),
+            in_flight: Cell::new(false),
+            pending_load: RefCell::new(None),
             remote: Cell::new(false),
             visible: Cell::new(true),
             painted: Cell::new(false),
@@ -410,6 +533,7 @@ pub fn load(id: u64, html: String) -> u64 {
         e.views.get_mut(&id).map(|v| {
             let serial = v.page.serial.get() + 1;
             v.page.serial.set(serial);
+            v.page.load.borrow_mut().begin(serial);
             v.page.painted.set(false);
             *v.page.html.borrow_mut() = with_ipc(&html);
             let url = Url::parse(&v.page.url()).expect("own url");
@@ -418,8 +542,18 @@ pub fn load(id: u64, html: String) -> u64 {
     })
     .flatten() else { return 0 };
     match w {
-        Some(w) => w.load(url),
+        Some(w) => {
+            if page.in_flight.get() {
+                *page.pending_load.borrow_mut() = Some(url);
+            } else {
+                page.in_flight.set(true);
+                *page.pending_load.borrow_mut() = None;
+                w.load(url);
+            }
+        }
         None => {
+            page.in_flight.set(true);
+            *page.pending_load.borrow_mut() = None;
             let built = WebViewBuilder::new(&servo, ctx).url(url).delegate(page.clone()).hidpi_scale_factor(scale(s)).build();
             if !page.visible.get() {
                 built.hide();
@@ -630,5 +764,46 @@ mod tests {
         // <header> is not <head>
         assert_eq!(with_ipc("<!DOCTYPE html><body><header>"), format!("<!DOCTYPE html>{tag}<body><header>"));
         assert_eq!(with_ipc("<p>x"), format!("{tag}<p>x"));
+    }
+
+    #[test]
+    fn load_tracker_handles_both_orders_and_rejects_stale_complete() {
+        // Order 1: initial load (HeadParsed -> Complete, no explicit Started event from Servo)
+        let mut t = LoadTracker::default();
+        t.begin(1);
+        t.on_resource(true);
+        assert_eq!(t.on_status(LoadStatus::HeadParsed, true), None);
+        assert_eq!(t.on_status(LoadStatus::Complete, true), Some(1));
+        assert_eq!(t.on_status(LoadStatus::Complete, true), None, "at most once per serial");
+        assert_eq!(t.on_url(true), None, "duplicate url notification does not re-emit");
+
+        // Order 2: Url changes BEFORE Started (while previous serial was Complete) must NOT emit
+        t.begin(2);
+        assert_eq!(t.on_url(true), None, "stale Complete cannot satisfy serial 2 before Started");
+        assert_eq!(t.on_status(LoadStatus::Complete, true), None, "Complete before Started is ignored");
+        t.on_resource(true);
+        assert_eq!(t.on_status(LoadStatus::Started, true), None);
+        assert_eq!(t.on_status(LoadStatus::Complete, true), Some(2));
+
+        // Order 3: Started -> Complete arrives BEFORE notify_url_changed
+        t.begin(3);
+        t.on_resource(true);
+        assert_eq!(t.on_status(LoadStatus::Started, false), None);
+        assert_eq!(t.on_status(LoadStatus::Complete, false), None, "waits for matching url");
+        assert_eq!(t.on_url(true), Some(3));
+        assert_eq!(t.on_url(true), None, "at most once");
+
+        // Rapid replacement: serial 4 superseded by serial 5 while serial 4 events are still in flight
+        t.begin(4);
+        t.on_resource(true);
+        t.begin(5);
+        // Stale events for serial 4 (url_matches = false, resource for 5 not served yet)
+        assert_eq!(t.on_status(LoadStatus::Started, false), None);
+        assert_eq!(t.on_status(LoadStatus::Complete, false), None);
+        assert_eq!(t.on_url(false), None);
+        // Now serial 5's own navigation runs
+        t.on_resource(true);
+        assert_eq!(t.on_status(LoadStatus::Started, false), None);
+        assert_eq!(t.on_status(LoadStatus::Complete, true), Some(5));
     }
 }

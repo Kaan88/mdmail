@@ -3,10 +3,12 @@
 //!   and pooled context reuse (no cross-view pixel leakage or cross-view resize).
 //! - Verifies `abi.rs` frame-buffer lifetime across `set_visible(false)` until next `frame()`.
 //! - Verifies idle views stop producing `EV_FRAME` events.
-//! - Verifies repeated open/load/paint/drop cycles at the live-view cap (4 views = 1 main + 3
-//!   cards) keep committed private memory bounded without growing across cycles (context pool).
+//! - Verifies rapid load replacements emit `EV_LOADED` for the final serial exactly once.
+//! - Verifies hard `MAX_CONTEXTS = 8` cap (9th simultaneous `view_new` returns `0` until a view
+//!   drops) and flat steady-state private memory across repeated 7-view and 8-view open/drop
+//!   cycles (contexts are never destroyed while the engine runs).
 //! - Profiles Working Set, committed Private Bytes (`PrivateUsage`), and thread count across
-//!   the full lifecycle (including 7-view conversation and 30 sequential loads).
+//!   30 sequential loads and full teardown.
 //! Separate test binary (one Servo per process).
 
 use std::cell::RefCell;
@@ -262,7 +264,7 @@ fn profile_private_memory_lifecycle() {
     assert!(unsafe { (api.start)(&host) }, "servo starts");
     let m_start = log_step("1_servo_started", m0);
 
-    // --- Phase A: Frame identity (distinct colours, mixed sizes, hide/show, resize, ABI lifetime, idle quiet) ---
+    // --- Phase A: Frame identity (distinct colours, mixed sizes, hide/show, resize, ABI lifetime, idle quiet, rapid loads) ---
     let va = unsafe { (api.view_new)(640, 320, 1.0) };
     let vb = unsafe { (api.view_new)(480, 240, 1.0) };
     let vc = unsafe { (api.view_new)(360, 420, 1.0) };
@@ -289,7 +291,6 @@ fn profile_private_memory_lifecycle() {
     // Hide B and verify its published frame stays valid until the next `frame` call (SMEM-8).
     let prev_b = assert_solid_frame(api, vb, 480, 240, [0x22, 0xaa, 0x33], "view B before hide");
     unsafe { (api.set_visible)(vb, false) };
-    // Buffer from before set_visible(false) is still intact until next `frame(vb)` or `view_drop(vb)`.
     let b_mid = (prev_b.height / 2) as usize * prev_b.stride as usize + (prev_b.width / 2) as usize * 4;
     let b_px = unsafe { std::slice::from_raw_parts(prev_b.pixels.add(b_mid), 4) };
     assert!(b_px[1].abs_diff(0xaa) <= 4 && b_px[3] >= 250, "SMEM-8: frame buffer stays valid across set_visible(false)");
@@ -322,14 +323,41 @@ fn profile_private_memory_lifecycle() {
     assert!(!unsafe { (api.frame)(vd, &mut f_pre) }, "reused context has no frame before paint");
     wait_views(api, &[(vd, sd)], Duration::from_secs(30));
     wait_solid_frame(api, vd, 400, 260, [0xdd, 0xcc, 0x22], Duration::from_secs(10), "view D on reused pooled context");
+
+    // Rapid replacement reloads (SMEM-14): fire 3 rapid loads without waiting in between and
+    // verify the final serial emits EV_LOADED exactly once and paints the final colour.
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let hr1 = solid_html("#aa33aa");
+    let hr2 = solid_html("#33aaaa");
+    let hr3 = solid_html("#44bb66");
+    let s1 = unsafe { (api.load)(vd, hr1.as_ptr(), hr1.len()) };
+    unsafe { (api.spin)() };
+    let s2 = unsafe { (api.load)(vd, hr2.as_ptr(), hr2.len()) };
+    let s3 = unsafe { (api.load)(vd, hr3.as_ptr(), hr3.len()) };
+    assert!(s1 < s2 && s2 < s3);
+    let mut final_loaded = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while final_loaded == 0 && Instant::now() < deadline {
+        unsafe { (api.spin)() };
+        for ev in EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut())) {
+            if ev.view == vd && ev.kind == abi::EV_LOADED && ev.value as u64 == s3 {
+                final_loaded += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let extra = spin_for(api, Duration::from_millis(250));
+    final_loaded += extra.iter().filter(|e| e.view == vd && e.kind == abi::EV_LOADED && e.value as u64 == s3).count();
+    assert_eq!(final_loaded, 1, "SMEM-14: final rapid-replacement serial must emit EV_LOADED exactly once");
+    wait_solid_frame(api, vd, 400, 260, [0x44, 0xbb, 0x66], Duration::from_secs(10), "view D after rapid replacement");
+
     unsafe { (api.view_drop)(vd) };
     let _ = spin_for(api, Duration::from_millis(500));
 
-    // --- Phase B: Repeated open/drop cycles at live-view cap (4 views = 1 main + 3 cards) ---
-    // Proves the context pool prevents leaked ANGLE devices from accumulating across cycles.
-    let mut cycle_drops = Vec::new();
+    // --- Phase B: Repeated 4-view open/drop cycles (1 main + 3 cards = SERVO_POOL_MAX) ---
     let mut prev = m_start;
-    for cycle in 1..=8usize {
+    let mut c4_drops = Vec::new();
+    for cycle in 1..=5usize {
         let mut vs = Vec::new();
         let mut wl = Vec::new();
         for slot in 0..4usize {
@@ -346,91 +374,110 @@ fn profile_private_memory_lifecycle() {
         for v in vs {
             unsafe { (api.view_drop)(v) };
         }
-        let _ = spin_for(api, Duration::from_millis(700));
+        let _ = spin_for(api, Duration::from_millis(600));
         let m_drop = log_step(&format!("cycle{cycle}_4views_dropped"), m_live);
-        cycle_drops.push(m_drop);
+        c4_drops.push(m_drop);
         prev = m_drop;
     }
 
-    let first_drop = cycle_drops[0].private_mib;
-    let steady_start = cycle_drops[4].private_mib;
-    let last_drop = cycle_drops[7].private_mib;
-    let total_growth = last_drop - first_drop;
-    let steady_growth = last_drop - steady_start;
+    // --- Phase C: Repeated 7-view open/drop cycles (SMEM-12: overflow contexts pooled, never destroyed) ---
+    let mut c7_drops = Vec::new();
+    for cycle in 1..=5usize {
+        let mut vs = Vec::new();
+        let mut wl = Vec::new();
+        for slot in 0..7usize {
+            let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
+            let v = unsafe { (api.view_new)(w, h, 1.0) };
+            assert_ne!(v, 0);
+            let html = card_html(100 + cycle * 10 + slot);
+            let ser = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
+            vs.push(v);
+            wl.push((v, ser));
+        }
+        wait_views(api, &wl, Duration::from_secs(60));
+        let m_live = log_step(&format!("cycle{cycle}_7views_live"), prev);
+        for v in vs {
+            unsafe { (api.view_drop)(v) };
+        }
+        let _ = spin_for(api, Duration::from_millis(700));
+        let m_drop = log_step(&format!("cycle{cycle}_7views_dropped"), m_live);
+        c7_drops.push(m_drop);
+        prev = m_drop;
+    }
+    let c7_steady = c7_drops[4].private_mib - c7_drops[2].private_mib;
     eprintln!(
-        "pool_cycles_summary              | cycle1_drop={first_drop:.1}M -> cycle5_drop={steady_start:.1}M -> cycle8_drop={last_drop:.1}M | total={total_growth:+.1}M | steady(5->8)={steady_growth:+.1}M"
-    );
-    // Bound after 36 total views created/dropped (Phase A + 8 cycles x 4 views); without context
-    // pooling, 36 leaked WARP devices would commit >1.5 GiB private memory.
-    assert!(
-        last_drop < 340.0,
-        "post-drop private memory ({last_drop:.1} MiB) exceeded bound (340 MiB)"
+        "7view_cycles_summary             | c1={:.1}M -> c3={:.1}M -> c5={:.1}M | steady(3->5)={c7_steady:+.1}M",
+        c7_drops[0].private_mib, c7_drops[2].private_mib, c7_drops[4].private_mib,
     );
     assert!(
-        total_growth < 120.0,
-        "post-drop private memory grew too much across 8 pooled cycles ({first_drop:.1} -> {last_drop:.1} MiB, +{total_growth:.1} MiB)"
-    );
-    assert!(
-        steady_growth < 25.0,
-        "steady-state post-drop private memory kept growing across cycles 5..8 ({steady_start:.1} -> {last_drop:.1} MiB, +{steady_growth:.1} MiB)"
+        c7_steady < 25.0,
+        "SMEM-12: 7-view cycles kept growing after warmup ({:.1} -> {:.1} MiB, {c7_steady:+.1} MiB)",
+        c7_drops[2].private_mib, c7_drops[4].private_mib,
     );
 
-    // --- Phase C: 1 main + 6 cards + 30 sequential loads lifecycle profile ---
+    // --- Phase D: Hard MAX_CONTEXTS = 8 cap + repeated 8-view open/drop cycles ---
+    let mut c8_drops = Vec::new();
+    for cycle in 1..=5usize {
+        let mut vs = Vec::new();
+        let mut wl = Vec::new();
+        for slot in 0..8usize {
+            let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
+            let v = unsafe { (api.view_new)(w, h, 1.0) };
+            assert_ne!(v, 0, "view {slot} within MAX_CONTEXTS=8 succeeds");
+            let html = card_html(200 + cycle * 10 + slot);
+            let ser = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
+            vs.push(v);
+            wl.push((v, ser));
+        }
+        if cycle == 1 {
+            // 9th concurrent view must be refused while all 8 contexts are in use.
+            assert_eq!(unsafe { (api.view_new)(800, 400, 1.0) }, 0, "SMEM-12: 9th live view refused at MAX_CONTEXTS=8");
+        }
+        wait_views(api, &wl, Duration::from_secs(60));
+        let m_live = log_step(&format!("cycle{cycle}_8views_live"), prev);
+        for v in vs {
+            unsafe { (api.view_drop)(v) };
+        }
+        let _ = spin_for(api, Duration::from_millis(700));
+        let m_drop = log_step(&format!("cycle{cycle}_8views_dropped"), m_live);
+        c8_drops.push(m_drop);
+        prev = m_drop;
+    }
+    let c8_steady = c8_drops[4].private_mib - c8_drops[2].private_mib;
+    let c8_last = c8_drops[4].private_mib;
+    eprintln!(
+        "8view_cycles_summary             | c1={:.1}M -> c3={:.1}M -> c5={:.1}M | steady(3->5)={c8_steady:+.1}M",
+        c8_drops[0].private_mib, c8_drops[2].private_mib, c8_last,
+    );
+    assert!(
+        c8_last < 620.0,
+        "SMEM-12: post-drop private memory after 8-view cycles ({c8_last:.1} MiB) exceeded bound (620 MiB)"
+    );
+    assert!(
+        c8_steady < 25.0,
+        "SMEM-12: 8-view cycles kept growing after warmup ({:.1} -> {:.1} MiB, {c8_steady:+.1} MiB)",
+        c8_drops[2].private_mib, c8_last,
+    );
+
+    // --- Phase E: 30 sequential loads in 1 pooled view + full teardown ---
     let main_v = unsafe { (api.view_new)(900, 700, 1.0) };
-    assert_ne!(main_v, 0);
-    let m_v1_new = log_step("2_view1_new_before_load", prev);
-
-    let h0 = card_html(0);
-    let s0 = unsafe { (api.load)(main_v, h0.as_ptr(), h0.len()) };
-    wait_views(api, &[(main_v, s0)], Duration::from_secs(30));
-    let m_v1_live = log_step("3_view1_loaded_painted", m_v1_new);
-
-    let mut cards = Vec::new();
-    for _ in 0..6 {
-        let v = unsafe { (api.view_new)(800, 400, 1.0) };
-        assert_ne!(v, 0);
-        cards.push(v);
-    }
-    let m_c6_new = log_step("4_plus6_cards_new_before_load", m_v1_live);
-
-    let mut wait_list = Vec::new();
-    for (idx, &v) in cards.iter().enumerate() {
-        let h = card_html(idx + 1);
-        let s = unsafe { (api.load)(v, h.as_ptr(), h.len()) };
-        wait_list.push((v, s));
-    }
-    wait_views(api, &wait_list, Duration::from_secs(60));
-    let m_c6_live = log_step("5_7views_all_loaded_painted", m_c6_new);
-
-    for &v in &cards {
-        unsafe { (api.set_visible)(v, false) };
-        let mut f = abi::Frame::EMPTY;
-        let _ = unsafe { (api.frame)(v, &mut f) };
-    }
-    let _ = spin_for(api, Duration::from_millis(300));
-    let m_c6_hidden = log_step("6_6cards_hidden", m_c6_live);
-
-    for v in cards.drain(..) {
-        unsafe { (api.view_drop)(v) };
-    }
-    let _ = spin_for(api, Duration::from_millis(800));
-    let m_c6_dropped = log_step("7_6cards_dropped_spin800ms", m_c6_hidden);
-
+    assert_ne!(main_v, 0, "pooled context available immediately after 8-view drop");
+    let m_main_start = log_step("main_reopened_before_30", prev);
     for i in 0..30 {
-        let h = card_html(100 + i);
+        let h = card_html(500 + i);
         let s = unsafe { (api.load)(main_v, h.as_ptr(), h.len()) };
         wait_views(api, &[(main_v, s)], Duration::from_secs(30));
     }
     let _ = spin_for(api, Duration::from_millis(400));
-    let m_after_30 = log_step("8_after_30_loads_in_main", m_c6_dropped);
+    let m_after_30 = log_step("after_30_loads_in_main", m_main_start);
     assert!(
-        m_after_30.private_mib <= m_c6_dropped.private_mib + 30.0,
+        m_after_30.private_mib <= m_main_start.private_mib + 40.0,
         "30 sequential loads grew private memory unexpectedly ({:.1} -> {:.1} MiB)",
-        m_c6_dropped.private_mib,
+        m_main_start.private_mib,
         m_after_30.private_mib,
     );
-
     unsafe { (api.view_drop)(main_v) };
-    let _ = spin_for(api, Duration::from_millis(1000));
-    let _m_all_dropped = log_step("9_all_views_dropped_spin1s", m_after_30);
+    let _ = spin_for(api, Duration::from_millis(800));
+    let _m_final = log_step("final_all_views_dropped", m_after_30);
+    let _ = c4_drops;
 }

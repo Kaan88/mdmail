@@ -196,6 +196,9 @@ impl Shell {
             any = true;
         }
         if self.card_webs().any(MailWeb::is_servo) { any |= self.release_layered_cards(cx); }
+        // Clear any off-screen Servo-suspended placeholders so cards beyond WebView2's POOL_MAX
+        // render fallback text instead of staying as permanent skeletons (SMEM-13).
+        any |= self.clear_suspended_card_pages();
         if any {
             self.rx.page_ptr = PagePointer::default();
             self.status = status::Status::warning("The Servo message engine stopped, so messages use the system engine until mdmail restarts.");

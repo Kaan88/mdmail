@@ -23,8 +23,9 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0;
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
+function sel(d,f){if(!card||cur!==f)return;try{var w=gView.call(d),s=w&&w.getSelection&&w.getSelection();var on=!!(s&&!s.isCollapsed&&String(s).length>0);if(on!==selOn){selOn=on;post('sel:'+f._s+':'+(on?1:0))}}catch(x){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e,f){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,back=k==='ArrowLeft'&&a&&!c&&!e.shiftKey&&!arrows;
@@ -90,7 +91,7 @@ addL.call(d,'mouseover',function(e){tipFor(e.target)},true);addL.call(d,'focusin
 addL.call(d,'mouseout',function(e){if(!e.relatedTarget)tipHide()},true);addL.call(d,'focusout',function(){tipHide()},true);
 addL.call(d,'click',function(e){riskLink(e,f,0)},true);addL.call(d,'auxclick',function(e){riskLink(e,f,1)},true);
 if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'auxclick',function(e){cardLink(e,f,1)},true)}
-addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
+addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',function(){p();sel(d,f)});addL.call(gView.call(d),'resize',p);
 // the body's own right-click menu (ui/body_menu.rs JS)
  var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
  readerTools(d,f)}}catch(e){}}
@@ -252,7 +253,7 @@ function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setPropert
 // under it), so nothing of it shows while the next one lays out or fades in. The next one fades
 // in from the page's own ground, never over the message before (fix/reader-open-flash); the
 // same message shown again puts it back (`over`).
-function away(bg){codeClear();tipHide();if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}
+function away(bg){codeClear();tipHide();selOn=false;if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}
 window.__bb={
  linkCheck:function(on){linkCheck=on},
  show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}away(bg);
@@ -295,7 +296,7 @@ v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;codeClear();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
+blank:function(bg){seq++;codeClear();selOn=false;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes
@@ -963,7 +964,7 @@ pub(crate) mod tests {
         // before its own frame is made, so nothing of the one before shows while it lays out or
         // fades in; the same message shown again (`over`, `keep`) puts it back under the new frame
         assert!(js.contains("show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}away(bg);\nvar f=document.createElement('iframe')"));
-        assert!(js.contains("function away(bg){codeClear();tipHide();if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}"));
+        assert!(js.contains("function away(bg){codeClear();tipHide();selOn=false;if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}"));
         assert!(js.contains("keep:function(){if(nxt)nxt._keep=1;window.__bb.over()}"));
         assert!(js.contains("over:function(){if(!cur)return;cur.style.visibility='visible';document.documentElement.style.background=cur._bg;codeBuild()}"));
         // another message opening: a page still laying out goes too (its late `ready` reveals nothing)

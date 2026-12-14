@@ -458,6 +458,9 @@ pub struct CardBody {
     /// The page's height once its shell measured it (CSS px), and whether it is on screen.
     pub page_h: Option<f32>,
     pub page_shown: bool,
+    /// True while a Servo card view was evicted off-screen and retains its measured `page_h`
+    /// placeholder until it scrolls back in. Cleared on collapse, release, or WebView2 fallback.
+    pub page_suspended: bool,
     /// The page's remote content is blocked: the card offers "Show images".
     pub images_blocked: bool,
     /// The whole message (answers, the menu, attachments, the page).
@@ -472,7 +475,7 @@ impl CardBody {
         CardBody {
             state: Shown::Loading, head, atts: Vec::new(), text: SelectableText::new(), lines: Vec::new(), lines_for: None,
             quote_full: String::new(), quote_at: None, quote_open: false, html: false, page_h: None, page_shown: false,
-            images_blocked: false, msg: None, still: None,
+            page_suspended: false, images_blocked: false, msg: None, still: None,
         }
     }
 
@@ -494,16 +497,18 @@ impl CardBody {
         self.html = false;
         self.page_h = None;
         self.page_shown = false;
+        self.page_suspended = false;
         self.images_blocked = false;
         self.still = None;
     }
 
-    /// Evicts a live page view while keeping its measured HTML height (`page_h`) and blocked-image
-    /// banner state so an off-screen card keeps its exact height and does not shift the scroll
-    /// position when recreated on scroll-in.
+    /// Evicts a live Servo page view while keeping its measured HTML height (`page_h`) and
+    /// blocked-image banner state so an off-screen card keeps its exact height and does not shift
+    /// the scroll position when recreated on scroll-in.
     pub fn suspend_page(&mut self) {
         self.html = false;
         self.page_shown = false;
+        self.page_suspended = self.page_h.is_some();
         self.still = None;
     }
 
@@ -2913,7 +2918,7 @@ fn card_layout(p: &mut Painter, cols: &Colours, m: &Metrics, b: &CardBody, g: &C
     } else { (Vec::new(), 0.0) };
     let head_h = 15.0 + meta_h.max(32.0) + 6.0;
     let mut y = head_h + details_h + 4.0;
-    let html_box = b.html || b.page_h.is_some();
+    let html_box = b.html || b.page_suspended;
     let images_y = (ready && html_box && b.images_blocked).then(|| { let v = y; y += 30.0 + 8.0; v });
     let body_y = y;
     let body_h = match &b.state {
@@ -3065,7 +3070,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
         rd.geo.parts.push((Part::CardImages(i as u16), to_screen(lr)));
     }
     let body_r = Rect::new(tx, r.y + l.body_y, g.bw, l.body_h);
-    let html_box = b.html || b.page_h.is_some();
+    let html_box = b.html || b.page_suspended;
     match &b.state {
         Shown::Ready if html_box => {
             let slot = Rect::new(tx - WEB_MARGIN, body_r.y, g.bw + WEB_MARGIN, body_r.h);
