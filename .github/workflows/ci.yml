@@ -19,11 +19,11 @@ env:
 
 jobs:
   build:
-    if: matrix.os != 'macos-latest' || github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04, macos-latest]
+        # macOS only on main and manual runs: PRs skip it (the account's macOS runners are few).
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest","ubuntu-22.04"]') || fromJSON('["windows-latest","ubuntu-22.04","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
