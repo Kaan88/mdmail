@@ -15,17 +15,24 @@ use std::collections::{HashMap, HashSet};
 
 /// A section heading in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Section { Favourites, Folders, Tags }
+pub enum Section { AcrossAccounts, Favourites, Folders, Tags }
 
 impl Section {
     pub fn label(self) -> &'static str {
-        match self { Section::Favourites => "Favourites", Section::Folders => "Folders", Section::Tags => "Tags" }
+        match self {
+            Section::AcrossAccounts => "Across accounts",
+            Section::Favourites => "Favourites",
+            Section::Folders => "Folders",
+            Section::Tags => "Tags",
+        }
     }
 }
 
 /// A node of the tree.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
+    /// The active account's header row above its folders and tags (opens the account switcher).
+    Account,
     Folder(String),
     /// A favourite folder's row under Favourites (Bulwark 1.22.2): the folder stays in the tree too.
     Favourite(String),
@@ -41,6 +48,8 @@ pub struct FolderTree {
     folders: HashMap<String, Folder>,
     /// The favourite folders' ids, in order (`set_favourites`); listed at the top.
     favourites: Vec<String>,
+    /// The active account's (name, email) for the account row above its folders.
+    account: Option<(String, String)>,
     tags: HashMap<String, Tag>,
     /// The tag rows are a tree (nestedTags and a tag under another, or a group): every tag row
     /// then takes the folder rows' chevron gutter.
@@ -67,6 +76,24 @@ impl FolderTree {
     /// The favourite folders (ids, in order) the next `sync` lists under Favourites.
     pub fn set_favourites(&mut self, ids: Vec<String>) { self.favourites = ids; }
 
+    /// The active account's (name, email) shown as a header row above its own folders.
+    pub fn set_account(&mut self, account: Option<(String, String)>) { self.account = account; }
+
+    /// The active account's (name, email), if shown in the tree.
+    pub fn account(&self) -> Option<(&str, &str)> {
+        self.account.as_ref().map(|(n, e)| (n.as_str(), e.as_str()))
+    }
+
+    /// Whether the sidebar currently has an "Across accounts" combined-views group.
+    pub fn has_combined(&self) -> bool {
+        self.outline.contains(&Key::Section(Section::AcrossAccounts))
+    }
+
+    /// Whether the "Across accounts" group is expanded.
+    pub fn combined_expanded(&self) -> bool {
+        self.outline.is_expanded(&Key::Section(Section::AcrossAccounts))
+    }
+
     /// The favourites listed now (a favourite whose folder is not in the tree is left out).
     pub fn favourites(&self) -> Vec<String> {
         self.outline.children(Some(&Key::Section(Section::Favourites))).iter()
@@ -81,6 +108,7 @@ impl FolderTree {
         let mut stack: Vec<String> = Vec::new();
         let mut kids: HashMap<Option<Key>, Vec<Key>> = HashMap::new();
         let mut order: Vec<Key> = Vec::new();
+        let mut combined: Vec<Key> = Vec::new();
         let mut roots: Vec<Key> = Vec::new();
         let mut user: Vec<Key> = Vec::new();
         for f in rows {
@@ -90,19 +118,30 @@ impl FolderTree {
             match stack.last() {
                 // a row deeper than one below the last is a gap in the list: under the last row
                 Some(p) => kids.entry(Some(Key::Folder(p.clone()))).or_default().push(key.clone()),
+                None if crate::unified::is_folder(&f.id) => combined.push(key.clone()),
                 None if system(f) => roots.push(key.clone()),
                 None => user.push(key.clone()),
             }
             stack.push(f.id.clone());
             order.push(key);
         }
-        // the favourites: a section of their own at the top, in the order the user put them
+        // the favourites: a section of their own under the account, in the order the user put them
         let favs: Vec<Key> = self.favourites.iter().filter(|id| rows.iter().any(|f| f.id == **id))
             .map(|id| Key::Favourite(id.clone())).collect();
+        let mut top: Vec<Key> = Vec::new();
+        if !combined.is_empty() {
+            top.push(Key::Section(Section::AcrossAccounts));
+            kids.insert(Some(Key::Section(Section::AcrossAccounts)), combined);
+        }
+        if self.account.is_some() {
+            top.push(Key::Account);
+        }
         if !favs.is_empty() {
-            roots.insert(0, Key::Section(Section::Favourites));
+            top.push(Key::Section(Section::Favourites));
             kids.insert(Some(Key::Section(Section::Favourites)), favs);
         }
+        top.extend(roots);
+        let mut roots = top;
         if !user.is_empty() {
             roots.push(Key::Section(Section::Folders));
             kids.insert(Some(Key::Section(Section::Folders)), user);
@@ -211,6 +250,7 @@ impl FolderTree {
     /// Forgets everything (sign-out, another account).
     pub fn clear(&mut self) {
         self.pending = None;
+        self.account = None;
         self.outline.clear();
         self.folders.clear();
         self.tags.clear();
@@ -289,11 +329,13 @@ impl FolderTree {
                 }
             }
         };
-        for (g, k) in self.outline.children(None).iter().enumerate() {
+        for k in self.outline.children(None) {
             match k {
-                Key::Section(Section::Favourites) => {}
-                Key::Section(_) => self.outline.children(Some(k)).iter().for_each(|child| push(child, g + 1)),
-                _ => push(k, 0),
+                Key::Account | Key::Section(Section::Favourites) => {}
+                Key::Section(Section::AcrossAccounts) => self.outline.children(Some(k)).iter().for_each(|child| push(child, 0)),
+                Key::Section(Section::Folders) => self.outline.children(Some(k)).iter().for_each(|child| push(child, 2)),
+                Key::Section(Section::Tags) => self.outline.children(Some(k)).iter().for_each(|child| push(child, 3)),
+                _ => push(k, 1),
             }
         }
         let mut last_group = out.first().map_or(0, |(group, _)| *group);
@@ -332,9 +374,19 @@ impl FolderTree {
     /// A node's label.
     pub fn label(&self, k: &Key) -> String {
         match k {
+            Key::Account => self.account.as_ref().map(|(_, email)| email.clone()).unwrap_or_default(),
             Key::Folder(id) | Key::Favourite(id) => self.folders.get(id).map(|f| f.name.clone()).unwrap_or_default(),
             Key::Tag(id) | Key::TagGroup(id) => self.tags.get(id).map(|t| t.name.clone()).unwrap_or_default(),
             Key::Section(s) => s.label().to_string(),
+        }
+    }
+
+    /// The short label shown inside the sidebar and grouped folder menu: under "Across accounts",
+    /// combined Starred keeps its short name ("Starred") while `label` / list title keeps the full one.
+    pub fn sidebar_label(&self, k: &Key) -> String {
+        match k {
+            Key::Folder(id) if id == crate::unified::STARRED_FOLDER => "Starred".to_string(),
+            _ => self.label(k),
         }
     }
 }
@@ -351,7 +403,7 @@ mod tests {
     fn system(x: &Folder) -> bool { ["inbox", "sent", "trash", "__scheduled"].contains(&x.id.as_str()) }
 
     fn ids(t: &FolderTree) -> Vec<(String, usize)> {
-        t.outline.visible().iter().map(|r| (match &r.id { Key::Folder(s) | Key::Tag(s) | Key::TagGroup(s) => s.clone(), Key::Favourite(s) => format!("*{s}"), Key::Section(s) => s.label().into() }, r.depth)).collect()
+        t.outline.visible().iter().map(|r| (match &r.id { Key::Account => "@account".into(), Key::Folder(s) | Key::Tag(s) | Key::TagGroup(s) => s.clone(), Key::Favourite(s) => format!("*{s}"), Key::Section(s) => s.label().into() }, r.depth)).collect()
     }
 
     fn rows() -> Vec<Folder> {
@@ -562,5 +614,73 @@ mod tests {
         assert_eq!(t.outline.parent(&Key::Folder("a0-team".into())), Some(&Key::Folder("a0-inbox".into())));
         assert!(t.folder("a0-inbox").is_some_and(|x| x.unread > 0));
         crate::mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn combined_views_sit_under_across_accounts_above_account_row_and_folders() {
+        let mut t = FolderTree::new();
+        t.set_account(Some(("Robin Ashgrove".into(), "robin@example.com".into())));
+        t.set_favourites(vec!["venue".into()]);
+        let mut all_rows = vec![
+            Folder { id: crate::unified::FOLDER_ID.into(), name: "All inboxes".into(), unread: 39, count: "39".into(), ..Default::default() },
+            Folder { id: crate::unified::UNREAD_FOLDER.into(), name: "Unread".into(), ..Default::default() },
+            Folder { id: crate::unified::STARRED_FOLDER.into(), name: "Starred across accounts".into(), ..Default::default() },
+            Folder { id: crate::shared_mail::ALL_MAIL.into(), name: "All mail".into(), ..Default::default() },
+        ];
+        all_rows.extend(rows());
+        let tag = Tag { id: "work".into(), name: "Work".into(), ..Default::default() };
+        t.sync(&all_rows, &[tag], |x| x.id.starts_with("__") || ["inbox", "sent", "trash"].contains(&x.id.as_str()));
+
+        assert!(t.has_combined());
+        assert!(t.combined_expanded());
+        let s = |x: &str, d| (x.to_string(), d);
+        let vis = ids(&t);
+        assert_eq!(&vis[..8], &[
+            s("Across accounts", 0),
+            s(crate::unified::FOLDER_ID, 1),
+            s(crate::unified::UNREAD_FOLDER, 1),
+            s(crate::unified::STARRED_FOLDER, 1),
+            s(crate::shared_mail::ALL_MAIL, 1),
+            s("@account", 0),
+            s("Favourites", 0),
+            s("*venue", 1),
+        ]);
+        assert_eq!(t.label(&Key::Account), "robin@example.com");
+        assert_eq!(t.sidebar_label(&Key::Folder(crate::unified::STARRED_FOLDER.into())), "Starred");
+        assert_eq!(t.label(&Key::Folder(crate::unified::STARRED_FOLDER.into())), "Starred across accounts");
+
+        // Collapsing "Across accounts" hides combined views while keeping the account row and folders visible, and survives reload.
+        t.outline.collapse(&Key::Section(Section::AcrossAccounts));
+        assert!(!t.combined_expanded());
+        t.sync(&all_rows, &[Tag { id: "work".into(), name: "Work".into(), ..Default::default() }],
+            |x| x.id.starts_with("__") || ["inbox", "sent", "trash"].contains(&x.id.as_str()));
+        assert!(!t.combined_expanded());
+        let vis = ids(&t);
+        assert_eq!(&vis[..3], &[s("Across accounts", 0), s("@account", 0), s("Favourites", 0)]);
+
+        // Folded strip separates combined views (group 0) from system folders (group 1), user folders (group 2), and tags (group 3).
+        let strip = t.strip_entries();
+        assert!(!strip.iter().any(|(_, k)| matches!(k, Key::Account | Key::Favourite(_))));
+        assert_eq!(strip[0], (0, Key::Folder(crate::unified::FOLDER_ID.into())));
+        assert_eq!(strip[3], (0, Key::Folder(crate::shared_mail::ALL_MAIL.into())));
+        assert_eq!(strip[4], (1, Key::Folder("inbox".into())));
+        let proj = strip.iter().find(|(_, k)| *k == Key::Folder("projects".into())).unwrap();
+        assert_eq!(proj.0, 2);
+        let work = strip.iter().find(|(_, k)| *k == Key::Tag("work".into())).unwrap();
+        assert_eq!(work.0, 3);
+    }
+
+    #[test]
+    fn without_combined_views_account_row_still_heads_folders_and_strip_starts_at_zero() {
+        let mut t = FolderTree::new();
+        t.set_account(Some(("Robin Ashgrove".into(), "robin@example.com".into())));
+        t.sync(&rows(), &[], system);
+        assert!(!t.has_combined());
+        assert_eq!(ids(&t)[0], ("@account".to_string(), 0));
+        assert_eq!(ids(&t)[1], ("inbox".to_string(), 0));
+        let strip = t.strip_entries();
+        assert_eq!(strip[0], (0, Key::Folder("inbox".into())));
+        let proj = strip.iter().find(|(_, k)| *k == Key::Folder("projects".into())).unwrap();
+        assert_eq!(proj.0, 1);
     }
 }

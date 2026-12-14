@@ -1905,6 +1905,11 @@ impl Shell {
         let inbox_id = inbox.map(|f| f.id.clone());
         let inbox = inbox.map_or(0, |f| f.unread as i64);
         let tags = mail::tag_rows();
+        let has_combined = rows.iter().any(|f| crate::unified::is_folder(&f.id));
+        let acct = (!self.show_head || has_combined)
+            .then(|| self.accounts.get(self.active).map(|a| (a.name.clone(), a.email.clone())))
+            .flatten();
+        self.tree.set_account(acct);
         self.tree.set_favourites(mail::favourite_ids());
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
         // An aggregate folder can disappear after a settings change.
@@ -1952,6 +1957,9 @@ impl Shell {
         if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
         self.open_tag = None;
+        if self.auto_sidebar() && self.compact_side_open {
+            self.compact_side_open = false;
+        }
         if !from_favourite { self.reveal_selection(cx); }
         if self.folded() { self.reveal_strip_selection(self.frame(cx).side); }
         if let Some(search) = retained {
@@ -1974,6 +1982,10 @@ impl Shell {
         self.reveal_selection(cx);
         self.open = None;
         self.open_tag = Some(id.to_string());
+        if self.auto_sidebar() && self.compact_side_open {
+            self.compact_side_open = false;
+            self.reveal_strip_selection(self.frame(cx).side);
+        }
         self.tab = Tab::All;
         self.timers.cancel(Timer::Search);
         if let Some(search) = retained { return self.load_search(cx, search); }
@@ -3515,6 +3527,12 @@ impl Shell {
         let on_chev = row.has_children && x >= chev.x && x < chev.right();
         if clicks == 1 && !on_chev && self.arm_folder_drag(cx, i, &row.id, x, y) { return; }
         match &row.id {
+            Key::Account => {
+                if let Some(r) = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i) {
+                    self.open_menu(row_box(r, &self.m), cx.size().1, cx.high_contrast());
+                }
+                return;
+            }
             Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
@@ -3575,6 +3593,9 @@ impl Shell {
         self.drop_hover(cx);
         let a = match a {
             Pick::Acct(a) => a,
+            Pick::NavFolder(id) => { if !id.is_empty() { self.open_folder(cx, &id); } return; }
+            Pick::NavTag(id) => { if !id.is_empty() { self.open_tag(cx, &id); } return; }
+            Pick::OpenAccountMenu(anchor) => { self.open_menu(anchor, cx.size().1, cx.high_contrast()); return; }
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::SearchChip(term) => return self.remove_search_term(cx, term),
             Pick::ClearSearchFilters => return self.chip_removed(cx, list_head::HeadPart::ClearAll),
@@ -3812,6 +3833,13 @@ impl Shell {
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
+                    Some(Key::Account) => {
+                        if let Some(i) = self.tree.outline.selected_index() {
+                            if let Some(r) = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i) {
+                                self.open_menu(row_box(r, &self.m), cx.size().1, cx.high_contrast());
+                            }
+                        }
+                    }
                     Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
                     Some(key) => self.open_tree_item(cx, key),
                     None => {}
@@ -5198,14 +5226,17 @@ impl Shell {
                 || matches!(&row.id, Key::Favourite(id) if self.open.as_deref() == Some(id.as_str()) && self.searching.is_none());
             let hot = self.hover == Some(Target::TreeRow(i));
             let rk = kit::key(("tree-row", format!("{:?}", row.id)));
-            if matches!(row.id, Key::Section(_)) {
-                // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
+            if matches!(row.id, Key::Account | Key::Section(_)) {
+                // the kit's .exp-head:hover and .acct-row:hover: the hover fill, radius 6, no press fill
                 kit::nav_fill(p, &pal, rk, b, 6.0, hot);
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             } else {
                 kit::row_fill(p, &pal, rk, b, selected, kit::Ix::of(hot, self.pressed == Some(Target::TreeRow(i))));
                 // the row a right-click or Shift+F10 menu is open for
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
+            }
+            if matches!(row.id, Key::Account) && self.tree.has_combined() && self.tree.combined_expanded() {
+                p.fill(Rect::new(b.x + 10.0, b.y - 1.0, (b.w - 20.0).max(0.0), 1.0), pal.line);
             }
             // carried mail over it: the drop target lights up (the toolkit's fade)
             let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop:{:?}", row.id).as_str(), self.drop_lit(&row.id));
@@ -5220,6 +5251,7 @@ impl Shell {
             // the mockups: their icons line up, and one with subfolders has its chevron at the
             // row's end instead, left of the count
             let top = top_system(row);
+            let combined = combined_row(row);
             // the tags: the mockups' flat list (dot at 18) unless nestedTags, when they take the
             // folder rows' gutter and indent (a tag can hold tags)
             let flat_tag = matches!(row.id, Key::Tag(_) | Key::TagGroup(_)) && !self.tree.tags_nested();
@@ -5232,9 +5264,20 @@ impl Shell {
             if row.has_children {
                 glyph::draw_disclosure_animated(p, cx.anim(), id.as_str(), chev_cx, b.cy(), m.chevron, row.expanded, pal.muted);
             }
-            let icon_cx = if top || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
+            let icon_cx = if top || combined || flat_tag { b.x + 18.0 } else { b.x + 40.0 + (row.depth.max(1) - 1) as f32 * m.indent };
             let text_x = icon_cx + 18.0;
             match &row.id {
+                Key::Account => {
+                    if let Some((name, email)) = self.tree.account() {
+                        let (name, email) = (name.to_string(), email.to_string());
+                        let av = Rect::new(b.x + 10.0, b.cy() - 10.0, 20.0, 20.0);
+                        self.avatar(p, av, &name);
+                        let tx = av.right() + 8.0;
+                        let tw = (b.right() - 26.0 - tx).max(0.0);
+                        p.text(Face::Semibold, m.text, tx, b.cy() - 1.0, &email, pal.text, tw);
+                        p.icon(glyph::DOWN, 12.0, b.right() - 16.0, b.cy(), pal.muted);
+                    }
+                }
                 Key::Section(sec) => {
                     p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy() - 1.0, sec.label(), pal.muted, b.right() - x - 34.0);
                 }
@@ -5249,20 +5292,24 @@ impl Shell {
                 }
                 Key::Folder(fid) | Key::Favourite(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
+                    let dim_nodrop = self.fm.drag.is_dragging() && combined;
+                    let dim = |c: Rgb| if dim_nodrop { mix(c, pal.title, 0.55) } else { c };
                     // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
-                    draw_sidebar_folder_icon(p, fid, &folder.icon, m.icon, icon_cx, b.cy(),
-                        if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
+                    let icon_ink = dim(if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
+                    draw_sidebar_folder_icon(p, fid, &folder.icon, m.icon, icon_cx, b.cy(), icon_ink);
                     let unread = self.tree.unread(&row.id);
                     let count = if !row.expanded && row.has_children && unread > folder.unread as i64 { unread.to_string() } else { folder.count.clone() };
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Semibold, m.text_small, &count) + 8.0 };
                     let inbox = mail::mailbox_role(fid) == "inbox";
                     // the mockups' names are regular, only an unread Inbox's count is semibold
                     let face = Face::Ui;
-                    p.text(face, m.text, text_x, b.cy() - 1.0, &folder.name, if folder.muted { pal.muted } else { pal.text }, b.right() - tail - text_x - cw - 6.0);
+                    let label = self.tree.sidebar_label(&row.id);
+                    let text_ink = dim(if folder.muted { pal.muted } else { pal.text });
+                    p.text(face, m.text, text_x, b.cy() - 1.0, &label, text_ink, b.right() - tail - text_x - cw - 6.0);
                     if !count.is_empty() {
                         // the mockups: the count is muted, but an unread Inbox's is the accent
                         let (face, c) = if unread > 0 && inbox { (Face::Semibold, pal.accent) } else { (Face::Ui, pal.muted) };
-                        p.text_right(face, m.text_small, b.right() - tail - 10.0, b.cy() - 1.0, &count, c);
+                        p.text_right(face, m.text_small, b.right() - tail - 10.0, b.cy() - 1.0, &count, dim(c));
                     }
                 }
             }
@@ -5333,11 +5380,14 @@ impl Shell {
                 }
                 Key::Folder(id) => {
                     let folder = self.tree.folder(id).cloned().unwrap_or_default();
-                    draw_sidebar_folder_icon(p, id, &folder.icon, m.icon, r.cx(), r.cy(), if selected { pal.text } else { pal.muted });
+                    let dim_nodrop = self.fm.drag.is_dragging() && crate::unified::is_folder(id);
+                    let ink = if selected { pal.text } else { pal.muted };
+                    let ink = if dim_nodrop { mix(ink, pal.title, 0.55) } else { ink };
+                    draw_sidebar_folder_icon(p, id, &folder.icon, m.icon, r.cx(), r.cy(), ink);
                     let inbox = mail::mailbox_role(id) == "inbox";
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
-                Key::Section(_) | Key::Favourite(_) => {}
+                Key::Account | Key::Section(_) | Key::Favourite(_) => {}
                 Key::TagGroup(_) => {}
             }
         }
@@ -5592,6 +5642,11 @@ fn initials(name: &str) -> String {
 /// A top-level system folder row (Inbox, Starred, Drafts, ...: not under "Folders").
 fn top_system(row: &mdshared_ui::outline::Row<Key>) -> bool { row.depth == 0 && matches!(row.id, Key::Folder(_)) }
 
+/// A combined-mailbox row under "Across accounts".
+fn combined_row(row: &mdshared_ui::outline::Row<Key>) -> bool {
+    matches!(&row.id, Key::Folder(id) if crate::unified::is_folder(id))
+}
+
 /// The chevron of a top-level system folder with subfolders: at the row's end (x span of `r`).
 fn tail_chevron(r: Rect, m: &Metrics) -> Rect { Rect::new(r.right() - m.chevron - 10.0, r.y, m.chevron + 10.0, r.h) }
 
@@ -5604,14 +5659,31 @@ fn rgb_of(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
 fn fmt_count(n: usize) -> String { mdshared_app::fmt::count(n as u64) }
 
+/// The distinct base glyph of each combined view (fx-mail-sidebar-groups).
+pub(super) fn combined_folder_glyph(id: &str) -> &'static str {
+    match id {
+        crate::unified::FOLDER_ID => icons::INBOX,
+        crate::unified::UNREAD_FOLDER => icons::UNREAD_ENVELOPE,
+        crate::unified::STARRED_FOLDER => icons::STAR,
+        crate::shared_mail::ALL_MAIL => icons::LAYERS,
+        _ => icons::INBOX,
+    }
+}
+
 fn draw_sidebar_folder_icon(p: &mut Painter, id: &str, code: &str, size: f32, x: f32, y: f32, ink: Rgb) {
-    let glyph = folder_icon(code);
     if crate::unified::is_folder(id) {
-        // A second outline peeks out behind the base icon, away from the unread badge.
+        // Distinct glyph scaled to 74% at upper-left, paired with the two stacked bars at lower-right.
+        let glyph = combined_folder_glyph(id);
+        p.icon(glyph, size * 0.74, x - size * 0.084, y - size * 0.144, ink);
+        if id == crate::unified::UNREAD_FOLDER {
+            let r = (size * 0.094).max(1.2);
+            let cx = x + size * 0.256;
+            let cy = y - size * 0.356;
+            p.rbox(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, ink);
+        }
         p.icon(icons::COMBINED_VIEW_MARK, size, x, y, ink);
-        p.icon(glyph, size * 0.78, x + size * 0.10, y + size * 0.11, ink);
     } else {
-        p.icon(glyph, size, x, y, ink);
+        p.icon(folder_icon(code), size, x, y, ink);
     }
 }
 
@@ -7576,6 +7648,115 @@ mod tests {
         assert_eq!(super::initials("support@example.org"), "SU");
         assert_eq!(super::initials("Robin (work)"), "RW");
         assert_eq!(super::initials(""), "?");
+    }
+
+    #[test]
+    fn combined_sidebar_icons_are_distinct_and_render_with_stacked_mark() {
+        use mdshared_ui::gfx::{Gfx, Painter};
+        use std::collections::HashSet;
+
+        let ids = [
+            crate::unified::FOLDER_ID,
+            crate::unified::UNREAD_FOLDER,
+            crate::unified::STARRED_FOLDER,
+            crate::shared_mail::ALL_MAIL,
+        ];
+        let glyphs: HashSet<&str> = ids.iter().map(|id| super::combined_folder_glyph(id)).collect();
+        assert_eq!(glyphs.len(), 4, "each combined view has its own distinct glyph");
+
+        let mut gfx = Gfx::new();
+        for scale in [1.0_f32, 1.5_f32] {
+            for dark in [false, true] {
+                let pal = super::Colours::new(dark).pal;
+                let mut render = |id: &str, code: &str| {
+                    let side = (24.0 * scale).ceil() as u32;
+                    let mut bmp = mdshared_text::Bitmap::new(side, side);
+                    bmp.clear(pal.title);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, scale);
+                    super::draw_sidebar_folder_icon(&mut p, id, code, 16.0, 12.0, 12.0, pal.muted);
+                    bmp.pixels
+                };
+                let plain_inbox = render("inbox", "\u{E715}");
+                let plain_star = render(crate::mail::STARRED, "\u{E734}");
+                let all_inboxes = render(crate::unified::FOLDER_ID, "\u{E715}");
+                let all_starred = render(crate::unified::STARRED_FOLDER, "\u{E734}");
+                let all_unread = render(crate::unified::UNREAD_FOLDER, "\u{E8C3}");
+                let all_mail = render(crate::shared_mail::ALL_MAIL, "\u{E119}");
+                assert_ne!(all_inboxes, plain_inbox, "combined All inboxes differs from plain Inbox ({scale}x dark={dark})");
+                assert_ne!(all_starred, plain_star, "combined Starred differs from plain Starred ({scale}x dark={dark})");
+                assert_ne!(all_inboxes, all_unread);
+                assert_ne!(all_inboxes, all_mail);
+                assert_ne!(all_unread, all_mail);
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_groups_and_folded_list_head_layout_at_smallest_window_and_150_percent_text() {
+        use super::{layout, Key, Metrics, Rect, Session, Shell};
+        use mdshared_ui::gfx::{Gfx, Painter};
+
+        let prefs_150 = crate::settings::Settings::with_prefs(
+            serde_json::Map::from_iter([("fontSize".into(), serde_json::json!("x-large"))]),
+        );
+        let mut m150 = Metrics::DEFAULT;
+        m150.apply_readability(&prefs_150);
+        assert!(m150.text_scale >= 1.25);
+
+        for m in [Metrics::DEFAULT, m150] {
+            let mut sh = Shell::new(true);
+            sh.m = m;
+            sh.session = Session::Demo { account: 0 };
+            sh.accounts = vec![super::Account {
+                name: "Robin Ashgrove".into(),
+                email: "robin@example.com".into(),
+                unread: 23,
+                login: crate::oauth::LoginId::from_entry(&serde_json::json!({"user": "robin@example.com"})),
+                needs_attention: false,
+                demo_index: Some(0),
+            }];
+            let rows = vec![
+                crate::mail::Folder { id: crate::unified::FOLDER_ID.into(), name: "All inboxes".into(), unread: 39, count: "39".into(), ..Default::default() },
+                crate::mail::Folder { id: crate::unified::STARRED_FOLDER.into(), name: "Starred across accounts".into(), ..Default::default() },
+                crate::mail::Folder { id: "inbox".into(), name: "Inbox".into(), unread: 23, count: "23".into(), ..Default::default() },
+                crate::mail::Folder { id: "projects".into(), name: "Projects".into(), ..Default::default() },
+            ];
+            sh.tree.set_account(Some(("Robin Ashgrove".into(), "robin@example.com".into())));
+            sh.tree.sync(&rows, &[], |f| f.id.starts_with("__") || f.id == "inbox");
+            sh.open = Some(crate::unified::STARRED_FOLDER.into());
+            assert_eq!(sh.list_title(), "Starred across accounts");
+            assert_eq!(sh.tree.sidebar_label(&Key::Folder(crate::unified::STARRED_FOLDER.into())), "Starred");
+
+            // Combined views and Account row are not mail drop targets; regular folders are.
+            assert!(sh.drop_target_for(&Key::Folder(crate::unified::FOLDER_ID.into())).is_none());
+            assert!(sh.drop_target_for(&Key::Folder(crate::unified::STARRED_FOLDER.into())).is_none());
+            assert!(sh.drop_target_for(&Key::Account).is_none());
+            assert!(sh.drop_target_for(&Key::Folder("projects".into())).is_some());
+
+            // Smallest window (520 x 480): auto-folded strip + folded list head with folder-menu chevron.
+            sh.responsive = sh.responsive.resized(520.0);
+            assert!(sh.folded());
+            let f_folded = sh.layout_frame(520.0, 480.0, &m);
+            let strip = layout::strip_parts(f_folded.side, &m);
+            assert!(strip.compose.w > 0.0 && strip.items.h > 0.0 && strip.unfold.w > 0.0);
+            let head = Rect::new(f_folded.list.x, f_folded.list.y, f_folded.list.w, m.pane_head);
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut gfx = Gfx::new();
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                sh.draw_list_head(&mut p, head);
+            }
+            let name_rect = sh.head_rect(super::list_head::HeadPart::Name).expect("list title rect");
+            let more_rect = sh.head_rect(super::list_head::HeadPart::More).expect("more button rect");
+            assert!(name_rect.right() <= more_rect.x, "folded list title + chevron must not overlap More at 520x480");
+
+            // Smallest window (520 x 480) with sidebar temporarily opened via compact_side_open.
+            sh.compact_side_open = true;
+            assert!(!sh.folded());
+            let f_open = sh.layout_frame(520.0, 480.0, &m);
+            let parts = sh.side_parts(f_open.side);
+            assert!(parts.compose.w > 0.0 && parts.tree.h > 0.0 && parts.fold.w > 0.0);
+        }
     }
 }
 
