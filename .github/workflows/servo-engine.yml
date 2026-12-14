@@ -91,7 +91,7 @@ jobs:
             libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libssl-dev hunspell \
             libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev \
-            libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev
+            libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev squashfs-tools
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -115,10 +115,20 @@ jobs:
         run: |
           export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
           cargo test --release --locked --features servo-reader -j 4
-      - name: Package the engine and mdmail
+      - name: Build and verify the AppImage with libmdmail_servo.so
         run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           mkdir -p dist/mdmail-servo
           cp target/release/mdmail engines/servo/target/release/libmdmail_servo.so dist/mdmail-servo/
+          bash packaging/linux/make-appimage.sh dist/mdmail-servo "$v" engines/servo/target/release/libmdmail_servo.so
+          img="dist/mdmail-servo/mdmail-$v-linux-x86_64.AppImage"
+          test -x "$img"
+          verify=$(mktemp -d)
+          (cd "$verify" && "$GITHUB_WORKSPACE/$img" --appimage-extract >/dev/null)
+          test -f "$verify/squashfs-root/usr/bin/mdmail"
+          test -f "$verify/squashfs-root/usr/lib/mdmail-web-engine.so"
+          test -f "$verify/squashfs-root/usr/lib/libmdmail_servo.so"
+          rm -rf "$verify"
           ls -lh dist/mdmail-servo
       - uses: actions/upload-artifact@v7
         with:
