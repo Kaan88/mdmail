@@ -1394,6 +1394,27 @@ impl Reader {
         Some((self.geo.view.y + top - oy, self.geo.view.y + head - oy))
     }
 
+    /// Expanded cards whose last laid-out bounds intersect the reader viewport (plus `margin`
+    /// logical px above and below). Returns `None` before the first layout pass.
+    pub fn near_viewport_cards(&self, margin: f32) -> Option<std::collections::HashSet<String>> {
+        let conv = self.conv.as_ref()?;
+        if self.geo.cards.is_empty() || self.geo.view.h <= 0.0 || self.geo.view.w <= 0.0 {
+            return None;
+        }
+        let start = self.scroll.offset().1 as f32 - margin.max(0.0);
+        let end = self.scroll.offset().1 as f32 + self.geo.view.h + margin.max(0.0);
+        let mut out = std::collections::HashSet::new();
+        for &(i, top, _, bottom) in &self.geo.cards {
+            if bottom <= start || top >= end || !conv.is_open(i) || conv.is_folded(i) || self.frac(i) <= 0.0 {
+                continue;
+            }
+            if let Some(card) = conv.cards.get(i) {
+                out.insert(card.id.clone());
+            }
+        }
+        Some(out)
+    }
+
     /// Unread messages whose expanded card has loaded and intersects the current viewport.
     pub fn visible_unread_cards(&self) -> impl Iterator<Item = &str> {
         let start = self.scroll.offset().1 as f32;

@@ -1,13 +1,20 @@
 //! One Servo per process, on the thread that started it, and the views mdmail shows with it.
 //!
+//! All views share a single [`SoftwareRenderingContext`] (and therefore a single WebRender
+//! `Painter`, shader cache, texture/glyph cache, worker pool, and ANGLE/D3D11 device). At most
+//! one view is shown on that shared context at a time; when multiple views are visible (e.g.
+//! conversation cards), `spin` time-slices them round-robin, reading each view's painted frame
+//! back into its own BGRA buffer before activating the next view.
+//!
 //! Servo calls the views' delegates from inside `spin_event_loop`; they only record what
 //! happened in a queue, which `spin` hands to the host once Servo has returned. So the host may
 //! call back into the engine from its event callback without meeting a borrowed engine.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use servo::{
@@ -24,6 +31,14 @@ use crate::abi;
 /// The host every page is served from. `.invalid` never resolves, and the engine answers every
 /// request for it itself.
 pub const HOST: &str = "mdmail.invalid";
+
+/// Maximum time one active view holds the shared rendering context while other views are queued
+/// to run `requestAnimationFrame` or paint.
+const PAINT_TIMESLICE: Duration = Duration::from_millis(16);
+
+/// Triggers SpiderMonkey garbage collection via `TestUtils.gc()` (enabled via
+/// `dom_testutils_enabled`, which exposes only `gc()`).
+const GC_SCRIPT: &str = "if(globalThis.TestUtils)TestUtils.gc()";
 
 /// What a page's `window.ipc.postMessage(m)` becomes: a debug console line that starts with this
 /// marker, which the console handler turns back into the message. `%s` keeps Servo's console
@@ -108,6 +123,8 @@ struct Page {
     serial: Cell<u64>,
     remote: Cell<bool>,
     dirty: Cell<bool>,
+    active_id: Rc<Cell<u64>>,
+    active_painted: Rc<Cell<bool>>,
     queue: Queue,
 }
 
@@ -122,15 +139,23 @@ impl Page {
 
 impl WebViewDelegate for Page {
     fn notify_new_frame_ready(&self, webview: WebView) {
-        webview.paint();
         self.dirty.set(true);
-        self.push(abi::EV_FRAME, 0, String::new());
+        if self.active_id.get() == self.id {
+            webview.paint();
+            self.active_painted.set(true);
+        }
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         log(format_args!("view {} load {status:?} at {:?}", self.id, webview.url().map(|u| u.to_string())));
         // only the page this view serves now: not the blank page before it, not an older load
         if matches!(status, LoadStatus::Complete) && webview.url().is_some_and(|u| u.as_str() == self.url()) {
+            // Release the served HTML buffer now that the document finished loading.
+            *self.html.borrow_mut() = String::new();
+            self.dirty.set(true);
+            if self.serial.get() > 1 {
+                webview.evaluate_javascript(GC_SCRIPT, |_| {});
+            }
             self.push(abi::EV_LOADED, self.serial.get() as i64, String::new());
         }
     }
@@ -201,8 +226,10 @@ impl WebViewDelegate for Page {
 struct View {
     /// Made at the first `load`: Servo drops a `load` on a view that has not shown a page yet.
     webview: Option<WebView>,
+    want_size: PhysicalSize<u32>,
     scale: f32,
-    context: Rc<SoftwareRenderingContext>,
+    visible: bool,
+    waiting_frame: bool,
     page: Rc<Page>,
     frame: Vec<u8>,
     frame_size: (u32, u32),
@@ -212,9 +239,129 @@ struct Engine {
     servo: Servo,
     host: abi::Host,
     queue: Queue,
+    /// One shared rendering context for all views: keeps a single WebRender Painter and a single
+    /// ANGLE/D3D11 device across the whole process instead of duplicating ~50-100 MiB per view.
+    shared_ctx: Option<Rc<SoftwareRenderingContext>>,
+    /// The single view currently unhidden (`WebView::show`) on `shared_ctx`.
+    active: Option<u64>,
+    active_id: Rc<Cell<u64>>,
+    active_painted: Rc<Cell<bool>>,
+    active_since: Instant,
+    /// Visible views waiting for a turn on `shared_ctx`.
+    paint_queue: VecDeque<u64>,
     views: HashMap<u64, View>,
     next: u64,
     tokens: u64,
+}
+
+impl Engine {
+    fn ensure_ctx(&mut self, size: PhysicalSize<u32>) -> Option<Rc<SoftwareRenderingContext>> {
+        if let Some(ctx) = &self.shared_ctx {
+            return Some(ctx.clone());
+        }
+        let ctx = Rc::new(SoftwareRenderingContext::new(size).ok()?);
+        if ctx.make_current().is_err() {
+            return None;
+        }
+        self.shared_ctx = Some(ctx.clone());
+        Some(ctx)
+    }
+
+    fn enqueue(&mut self, id: u64) {
+        if self.active == Some(id) {
+            return;
+        }
+        if !self.paint_queue.contains(&id) {
+            self.paint_queue.push_back(id);
+        }
+    }
+
+    fn activate(&mut self, id: u64) {
+        if self.active == Some(id) {
+            if let Some(v) = self.views.get_mut(&id) {
+                if let Some(w) = v.webview.as_ref() {
+                    if let Some(ctx) = &self.shared_ctx {
+                        if ctx.size() != v.want_size {
+                            w.resize(v.want_size);
+                        }
+                    }
+                    w.set_hidpi_scale_factor(scale(v.scale));
+                    w.show();
+                    v.waiting_frame = true;
+                }
+            }
+            self.active_since = Instant::now();
+            return;
+        }
+        if let Some(old_id) = self.active.take() {
+            if let Some(old) = self.views.get_mut(&old_id) {
+                if let Some(w) = old.webview.as_ref() {
+                    w.hide();
+                }
+                old.waiting_frame = false;
+            }
+        }
+        self.paint_queue.retain(|&q| q != id);
+        let Some(v) = self.views.get_mut(&id) else {
+            self.active_id.set(0);
+            self.active_painted.set(false);
+            return;
+        };
+        let Some(w) = v.webview.as_ref() else {
+            self.active_id.set(0);
+            self.active_painted.set(false);
+            return;
+        };
+        self.active = Some(id);
+        self.active_id.set(id);
+        self.active_painted.set(false);
+        self.active_since = Instant::now();
+        if let Some(ctx) = &self.shared_ctx {
+            if ctx.size() != v.want_size {
+                w.resize(v.want_size);
+            }
+        }
+        w.set_hidpi_scale_factor(scale(v.scale));
+        w.show();
+        v.waiting_frame = true;
+    }
+
+    fn readback_active(&mut self) -> bool {
+        let Some(aid) = self.active else { return false };
+        let Some(ctx) = self.shared_ctx.clone() else { return false };
+        let Some(v) = self.views.get_mut(&aid) else { return false };
+        if !v.visible || v.webview.is_none() {
+            return false;
+        }
+        if ctx.make_current().is_err() {
+            return false;
+        }
+        let ctx_size = ctx.size();
+        let rw = v.want_size.width.min(ctx_size.width).max(1);
+        let rh = v.want_size.height.min(ctx_size.height).max(1);
+        let rect = servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(rw as i32, rh as i32));
+        let Some(img) = ctx.read_to_image(rect) else { return false };
+        let (w, h) = img.dimensions();
+        let mut px = img.into_raw();
+        for p in px.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        v.frame = px;
+        v.frame_size = (w, h);
+        true
+    }
+
+    fn pop_next_ready(&mut self) -> Option<u64> {
+        while let Some(id) = self.paint_queue.pop_front() {
+            if self.active == Some(id) {
+                continue;
+            }
+            if self.views.get(&id).is_some_and(|v| v.visible && v.webview.is_some()) {
+                return Some(id);
+            }
+        }
+        None
+    }
 }
 
 thread_local! {
@@ -240,14 +387,43 @@ pub fn start(host: abi::Host) -> bool {
     // engines' does
     prefs.network_http_proxy_uri = String::new();
     prefs.network_https_proxy_uri = String::new();
-    // nothing a message loads is kept on disk
+    // nothing a message loads is kept on disk; keep in-memory cache modest
     prefs.network_http_disk_cache = String::new();
+    prefs.network_http_cache_size = 100;
     // only the app's own scripts run (a message's are blocked by its policy); the interpreter is
     // enough for them and keeps generated code out of the process
     prefs.js_disable_jit = true;
+    prefs.js_asmjs_enabled = false;
+    prefs.js_wasm_enabled = false;
+    // tighter SpiderMonkey GC thresholds so closed frames and messages reclaim promptly
+    prefs.js_mem_gc_empty_chunk_count_min = 0;
+    prefs.js_mem_gc_malloc_threshold_base_mb = 8;
+    prefs.js_mem_gc_urgent_threshold_mb = 8;
+    prefs.js_mem_gc_low_frequency_heap_growth = 125;
+    prefs.js_mem_gc_high_frequency_low_limit_mb = 32;
+    prefs.js_mem_gc_high_frequency_high_limit_mb = 128;
+    // no back-forward cache needed for mail views
+    prefs.session_history_max_length = 1;
+    // mail documents are small: small thread pools cut per-process threads and allocator arenas
+    prefs.layout_threads = 1;
+    prefs.thread_pool_workers_max = 2;
+    prefs.thread_pool_webrender_workers_max = 1;
+    prefs.thread_pool_async_runtime_workers_max = 2;
+    prefs.thread_pool_canvas_workers = 0;
+    // disable unused web platform subsystems
     prefs.dom_serviceworker_enabled = false;
+    prefs.dom_sharedworker_enabled = false;
     prefs.dom_indexeddb_enabled = false;
     prefs.dom_webgpu_enabled = false;
+    prefs.dom_gamepad_enabled = false;
+    prefs.dom_webxr_enabled = false;
+    prefs.dom_webxr_glwindow_enabled = false;
+    prefs.dom_webxr_openxr_enabled = false;
+    prefs.dom_webxr_hands_enabled = false;
+    prefs.dom_offscreen_canvas_enabled = false;
+    // exposes only TestUtils.gc() so we can collect JS heaps on blank/hide/navigation
+    prefs.dom_testutils_enabled = true;
+
     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ServoBuilder::default().preferences(prefs).event_loop_waker(Box::new(Waker(HostRef(host)))).build()
     }));
@@ -258,6 +434,12 @@ pub fn start(host: abi::Host) -> bool {
             servo,
             host,
             queue: Rc::default(),
+            shared_ctx: None,
+            active: None,
+            active_id: Rc::new(Cell::new(0)),
+            active_painted: Rc::new(Cell::new(false)),
+            active_since: Instant::now(),
+            paint_queue: VecDeque::new(),
             views: HashMap::new(),
             next: 1,
             tokens: 0,
@@ -269,9 +451,81 @@ pub fn start(host: abi::Host) -> bool {
 pub fn spin() {
     let Some((servo, host, queue)) = with(|e| (e.servo.clone(), e.host, e.queue.clone())) else { return };
     servo.spin_event_loop();
+
+    let need_wake = with(|e| {
+        // 1. If the active view just painted into the shared context, read back its pixels now
+        //    before any other view can take the context.
+        let active_just_painted = e.active_painted.replace(false);
+        if active_just_painted {
+            if let Some(aid) = e.active {
+                if e.readback_active() {
+                    e.queue.borrow_mut().push(Event { view: aid, kind: abi::EV_FRAME, value: 0, text: String::new() });
+                }
+                if let Some(v) = e.views.get_mut(&aid) {
+                    v.waiting_frame = false;
+                    v.page.dirty.set(false);
+                }
+            }
+        }
+
+        // 2. Collect any other visible views whose delegate saw a load or frame update.
+        let dirty_others: Vec<u64> = e
+            .views
+            .iter()
+            .filter_map(|(&id, v)| {
+                if Some(id) != e.active && v.visible && v.webview.is_some() && v.page.dirty.replace(false) {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in dirty_others {
+            e.enqueue(id);
+        }
+
+        // 3. Rotate the active view on the shared context when another view is queued.
+        let active_invalid = match e.active {
+            None => true,
+            Some(aid) => !e.views.get(&aid).is_some_and(|v| v.visible && v.webview.is_some()),
+        };
+        if active_invalid {
+            if let Some(next) = e.pop_next_ready() {
+                e.activate(next);
+            } else {
+                let fallback = e.views.iter().find_map(|(&id, v)| (v.visible && v.webview.is_some()).then_some(id));
+                if let Some(id) = fallback {
+                    e.activate(id);
+                } else {
+                    e.active = None;
+                    e.active_id.set(0);
+                }
+            }
+        } else if let Some(aid) = e.active {
+            let (waiting, animating) = e
+                .views
+                .get(&aid)
+                .map(|v| (v.waiting_frame, v.webview.as_ref().is_some_and(WebView::animating)))
+                .unwrap_or((false, false));
+            let slice_expired = e.active_since.elapsed() >= PAINT_TIMESLICE;
+            if let Some(next) = (!waiting || slice_expired).then(|| e.pop_next_ready()).flatten() {
+                if waiting || animating {
+                    e.paint_queue.push_back(aid);
+                }
+                e.activate(next);
+            }
+        }
+
+        !e.paint_queue.is_empty()
+    })
+    .unwrap_or(false);
+
     let events: Vec<Event> = std::mem::take(&mut *queue.borrow_mut());
     for ev in events {
         unsafe { (host.event)(host.ctx, ev.view, ev.kind, ev.value, ev.text.as_ptr(), ev.text.len()) }
+    }
+    if need_wake {
+        unsafe { (host.wake)(host.ctx) };
     }
 }
 
@@ -282,9 +536,7 @@ fn scale(s: f32) -> euclid::Scale<f32, servo::DeviceIndependentPixel, servo::Dev
 pub fn view_new(width: u32, height: u32, s: f32) -> u64 {
     with(|e| {
         let size = PhysicalSize { width: width.max(1), height: height.max(1) };
-        let Ok(context) = SoftwareRenderingContext::new(size) else { return 0 };
-        let context = Rc::new(context);
-        if context.make_current().is_err() {
+        if e.ensure_ctx(size).is_none() {
             return 0;
         }
         let id = e.next;
@@ -295,9 +547,23 @@ pub fn view_new(width: u32, height: u32, s: f32) -> u64 {
             serial: Cell::new(0),
             remote: Cell::new(false),
             dirty: Cell::new(false),
+            active_id: e.active_id.clone(),
+            active_painted: e.active_painted.clone(),
             queue: e.queue.clone(),
         });
-        e.views.insert(id, View { webview: None, scale: s, context, page, frame: Vec::new(), frame_size: (0, 0) });
+        e.views.insert(
+            id,
+            View {
+                webview: None,
+                want_size: size,
+                scale: s,
+                visible: true,
+                waiting_frame: false,
+                page,
+                frame: Vec::new(),
+                frame_size: (0, 0),
+            },
+        );
         id
     })
     .unwrap_or(0)
@@ -305,28 +571,87 @@ pub fn view_new(width: u32, height: u32, s: f32) -> u64 {
 
 pub fn view_drop(id: u64) {
     // the WebView goes after the borrow ends: dropping it may run Servo code
-    let gone = with(|e| e.views.remove(&id)).flatten();
+    let gone = with(|e| {
+        e.paint_queue.retain(|&q| q != id);
+        let was_active = e.active == Some(id);
+        if was_active {
+            e.active = None;
+            e.active_id.set(0);
+            e.active_painted.set(false);
+        }
+        let gone = e.views.remove(&id);
+        if was_active {
+            if let Some(next) = e.pop_next_ready() {
+                e.activate(next);
+            } else if let Some(fallback) = e.views.iter().find_map(|(&vid, v)| (v.visible && v.webview.is_some()).then_some(vid)) {
+                e.activate(fallback);
+            }
+        }
+        gone
+    })
+    .flatten();
     drop(gone);
 }
 
 pub fn load(id: u64, html: String) -> u64 {
-    let Some((servo, w, url, serial)) = with(|e| {
+    let Some((servo, ctx, w, url, serial, page, s, want_size)) = with(|e| {
         let servo = e.servo.clone();
+        let ctx = e.shared_ctx.clone()?;
         e.views.get_mut(&id).map(|v| {
             let serial = v.page.serial.get() + 1;
             v.page.serial.set(serial);
             *v.page.html.borrow_mut() = with_ipc(&html);
             let url = Url::parse(&v.page.url()).expect("own url");
-            (servo, v.webview.clone(), url, serial)
+            (servo, ctx, v.webview.clone(), url, serial, v.page.clone(), v.scale, v.want_size)
         })
     })
     .flatten() else { return 0 };
     match w {
-        Some(w) => w.load(url),
+        Some(w) => {
+            w.clear_session_history();
+            w.load(url);
+            with(|e| {
+                if e.active == Some(id) {
+                    if let Some(v) = e.views.get_mut(&id) {
+                        v.waiting_frame = true;
+                    }
+                    e.active_since = Instant::now();
+                } else if e.views.get(&id).is_some_and(|v| v.visible) {
+                    if e.active.is_none() {
+                        e.activate(id);
+                    } else {
+                        e.enqueue(id);
+                    }
+                }
+            });
+        }
         None => {
-            let Some((context, page, s)) = view(id, |v| (v.context.clone(), v.page.clone(), v.scale)) else { return 0 };
-            let built = WebViewBuilder::new(&servo, context).url(url).delegate(page).hidpi_scale_factor(scale(s)).build();
-            view(id, |v| v.webview = Some(built));
+            let no_active = with(|e| e.active.is_none() && e.views.get(&id).is_some_and(|v| v.visible)).unwrap_or(false);
+            if no_active && ctx.size() != want_size {
+                let _ = ctx.make_current();
+                ctx.resize(want_size);
+            }
+            let built = WebViewBuilder::new(&servo, ctx).url(url).delegate(page).hidpi_scale_factor(scale(s)).build();
+            with(|e| {
+                let visible = e.views.get(&id).is_some_and(|v| v.visible);
+                if let Some(v) = e.views.get_mut(&id) {
+                    v.webview = Some(built.clone());
+                }
+                if e.active.is_none() && visible {
+                    e.active = Some(id);
+                    e.active_id.set(id);
+                    e.active_painted.set(false);
+                    e.active_since = Instant::now();
+                    if let Some(v) = e.views.get_mut(&id) {
+                        v.waiting_frame = true;
+                    }
+                } else {
+                    built.hide();
+                    if visible {
+                        e.enqueue(id);
+                    }
+                }
+            });
         }
     }
     serial
@@ -342,7 +667,14 @@ pub fn set_remote(id: u64, allow: bool) {
 }
 
 pub fn script(id: u64, js: String, token: u64) {
-    let Some((Some(w), page)) = view(id, |v| (v.webview.clone(), v.page.clone())) else { return };
+    let Some((Some(w), page)) = with(|e| {
+        let out = e.views.get(&id).map(|v| (v.webview.clone(), v.page.clone()));
+        if e.active != Some(id) && e.views.get(&id).is_some_and(|v| v.visible && v.webview.is_some()) {
+            e.enqueue(id);
+        }
+        out
+    })
+    .flatten() else { return };
     w.evaluate_javascript(js, move |r| {
         if token != 0 {
             let text = match r {
@@ -384,42 +716,40 @@ fn json(v: &JSValue) -> String {
 
 pub fn resize(id: u64, width: u32, height: u32, s: f32) {
     let size = PhysicalSize { width: width.max(1), height: height.max(1) };
-    let Some(w) = view(id, |v| {
+    let active_w = with(|e| {
+        let is_active = e.active == Some(id);
+        let Some(v) = e.views.get_mut(&id) else { return None };
+        let changed = v.want_size != size || (v.scale - s).abs() > f32::EPSILON;
+        v.want_size = size;
         v.scale = s;
-        if v.webview.is_none() {
-            v.context.resize(size);
+        if is_active {
+            if changed {
+                v.waiting_frame = true;
+            }
+            v.webview.clone()
+        } else {
+            if changed && v.visible && v.webview.is_some() {
+                e.enqueue(id);
+            }
+            None
         }
-        v.webview.clone()
     })
-    .flatten() else { return };
-    w.set_hidpi_scale_factor(scale(s));
-    w.resize(size);
+    .flatten();
+    if let Some(w) = active_w {
+        w.set_hidpi_scale_factor(scale(s));
+        w.resize(size);
+    }
 }
 
 pub fn frame(id: u64, out: &mut abi::Frame) -> bool {
-    view(id, |v| {
-        if v.webview.is_none() {
-            return false;
+    with(|e| {
+        let is_active = e.active == Some(id);
+        let empty = e.views.get(&id).is_none_or(|v| v.webview.is_none() || v.frame.is_empty());
+        if empty && is_active {
+            let _ = e.readback_active();
         }
-        if v.page.dirty.replace(false) || v.frame.is_empty() {
-            // Make this view's GL context current before reading back: another view may have
-            // painted during the same spin and left its own context bound.
-            if v.context.make_current().is_err() {
-                return false;
-            }
-            let size = v.context.size();
-            let rect = servo::DeviceIntRect::from_size(servo::DeviceIntSize::new(size.width as i32, size.height as i32));
-            let Some(img) = v.context.read_to_image(rect) else { return false };
-            let (w, h) = img.dimensions();
-            let mut px = img.into_raw();
-            // RGBA to BGRA, in place
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2);
-            }
-            v.frame = px;
-            v.frame_size = (w, h);
-        }
-        if v.frame.is_empty() {
+        let Some(v) = e.views.get(&id) else { return false };
+        if v.webview.is_none() || v.frame.is_empty() {
             return false;
         }
         *out = abi::Frame { pixels: v.frame.as_ptr(), width: v.frame_size.0, height: v.frame_size.1, stride: v.frame_size.0 * 4 };
@@ -446,7 +776,14 @@ fn modifiers(m: u32) -> Modifiers {
 }
 
 fn send(id: u64, event: InputEvent) {
-    if let Some(w) = webview(id) {
+    let w = with(|e| {
+        if e.active != Some(id) && e.views.get(&id).is_some_and(|v| v.visible && v.webview.is_some()) {
+            e.activate(id);
+        }
+        e.views.get(&id).and_then(|v| v.webview.clone())
+    })
+    .flatten();
+    if let Some(w) = w {
         w.notify_input_event(event);
     }
 }
@@ -489,14 +826,56 @@ pub fn key(id: u64, down: bool, key: &str, code: &str, mods: u32, repeat: bool) 
 }
 
 pub fn focus(id: u64, focused: bool) {
+    if focused {
+        with(|e| {
+            if e.active != Some(id) && e.views.get(&id).is_some_and(|v| v.visible && v.webview.is_some()) {
+                e.activate(id);
+            }
+        });
+    }
     if let Some(w) = webview(id) {
         w.set_focused(focused);
     }
 }
 
 pub fn set_visible(id: u64, visible: bool) {
-    if let Some(w) = webview(id) {
-        if visible { w.show() } else { w.hide() }
+    let gc_w = with(|e| {
+        let Some(v) = e.views.get_mut(&id) else { return None };
+        let was = v.visible;
+        v.visible = visible;
+        if !visible {
+            // Drop the BGRA readback buffer while hidden and trigger GC.
+            v.frame = Vec::new();
+            v.frame_size = (0, 0);
+            v.waiting_frame = false;
+            let w = v.webview.clone();
+            e.paint_queue.retain(|&q| q != id);
+            if e.active == Some(id) {
+                if let Some(ref wv) = w {
+                    wv.hide();
+                }
+                e.active = None;
+                e.active_id.set(0);
+                e.active_painted.set(false);
+                if let Some(next) = e.pop_next_ready() {
+                    e.activate(next);
+                } else if let Some(fallback) = e.views.iter().find_map(|(&vid, v)| (v.visible && v.webview.is_some()).then_some(vid)) {
+                    e.activate(fallback);
+                }
+            }
+            return was.then_some(w).flatten();
+        } else if !was && v.webview.is_some() {
+            if e.active.is_none() {
+                e.activate(id);
+            } else {
+                e.enqueue(id);
+            }
+        }
+        None
+    })
+    .flatten();
+    if let Some(w) = gc_w {
+        w.evaluate_javascript(GC_SCRIPT, |_| {});
     }
 }
 

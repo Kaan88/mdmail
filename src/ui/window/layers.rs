@@ -40,11 +40,20 @@ pub(super) struct PagePointer {
     frames: LayerFrames,
     /// The screen reader's timer is armed.
     reader_timer: bool,
+    /// Idle timer armed to release a hidden main Servo view when no HTML message is shown.
+    #[cfg(feature = "servo-reader")]
+    servo_idle_timer: bool,
 }
 
 /// How often the system's screen reader flag is read while the pages are layers (S9).
 const SCREEN_READER_TIMER: &str = "layers-screen-reader";
 const SCREEN_READER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a hidden Servo reader view stays warm before being dropped to reclaim memory.
+#[cfg(feature = "servo-reader")]
+const SERVO_IDLE_TIMER: &str = "servo-idle-release";
+#[cfg(feature = "servo-reader")]
+const SERVO_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Default, Debug)]
 pub(super) struct LayerFrames { last: Option<u64>, committed: u64, whole: u64 }
@@ -351,11 +360,49 @@ impl Shell {
     /// layers the system's flag is read every [`SCREEN_READER_EVERY`]. True when `name` is it.
     pub(super) fn layers_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         if name == webview::win_layer::HOLD_TIMER { webview::win_layer::hold_timer(cx); return true; }
+        #[cfg(feature = "servo-reader")]
+        if name == SERVO_IDLE_TIMER {
+            self.rx.page_ptr.servo_idle_timer = false;
+            self.release_idle_servo_reader(cx);
+            return true;
+        }
         if name != SCREEN_READER_TIMER { return false; }
         self.rx.page_ptr.reader_timer = false;
         self.layers_screen_reader(cx);
         self.arm_screen_reader_timer(cx);
         true
+    }
+
+    /// Arms or cancels the idle release timer for a hidden main Servo view (plain-text view or
+    /// another rail view): keeps warm reveals instant during active reading while reclaiming
+    /// memory after [`SERVO_IDLE_AFTER`] of idle.
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn update_servo_idle_timer(&mut self, cx: &mut Cx<'_, Msg>, hidden: bool) {
+        let should_arm = hidden && self.web.as_ref().is_some_and(MailWeb::is_servo)
+            && !self.reader.html && self.reader.conv.is_none();
+        if should_arm {
+            if !self.rx.page_ptr.servo_idle_timer {
+                self.rx.page_ptr.servo_idle_timer = true;
+                cx.timer_at(SERVO_IDLE_TIMER, cx.now() + SERVO_IDLE_AFTER);
+            }
+        } else {
+            self.rx.page_ptr.servo_idle_timer = false;
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    fn release_idle_servo_reader(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.reader.html || self.reader.conv.is_some() || self.rx.place != Some(webview::Place::Hidden) {
+            return;
+        }
+        if self.web.as_ref().is_some_and(MailWeb::is_servo) {
+            if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+            self.rx.cards.main_page_replaced();
+        }
     }
 
     /// Armed only while a page shows in a window that is on screen: with no page shown (another

@@ -100,6 +100,18 @@ impl Chain {
         }
     }
 
+    /// Shrinks the swap chain backbuffers to 1x1 while the layer is hidden or parked so DXGI
+    /// releases the full-size surfaces until the page shows again.
+    fn shrink(&mut self) {
+        if self.size == (1, 1) { return; }
+        // SAFETY: COM call on a live swap chain with no buffer reference held.
+        unsafe {
+            if self.chain.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
+                self.size = (1, 1);
+            }
+        }
+    }
+
     /// Takes the swap chain off the visual (the layer goes, or the host made its layers again).
     fn detach(self) {
         // SAFETY: a COM call on a live visual; it only lets go of the content.
@@ -112,13 +124,21 @@ struct Screen {
     view: Cell<u64>,
     chain: RefCell<Option<Chain>>,
     cursor: Cell<Cursor>,
+    /// True while the layer is shown on screen; while hidden/parked we do not grow the swap chain.
+    shown: Cell<bool>,
 }
 
 impl Screen {
     /// The page's newest frame onto the layer.
     fn present(&self) {
+        if !self.shown.get() { return; }
         let Some(f) = servo::frame_of(self.view.get()) else { return };
         if let Some(chain) = self.chain.borrow_mut().as_mut() { let _ = chain.show(&f); }
+    }
+
+    fn shrink(&self) {
+        self.shown.set(false);
+        if let Some(chain) = self.chain.borrow_mut().as_mut() { chain.shrink(); }
     }
 }
 
@@ -159,7 +179,7 @@ impl ServoWeb {
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system { return Err("the window's layers take no system visual".into()); }
         let token = servo::token()?;
-        let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default) });
+        let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default), shown: Cell::new(true) });
         let heard = screen.clone();
         let shell_token = token.clone();
         let shell_done = Arc::new(AtomicBool::new(false));
@@ -286,6 +306,10 @@ impl ServoWeb {
         self.dev.set(d);
         self.size_to(d, cx.scale());
         self.set_visible(true);
+        let was_shown = self.screen.shown.replace(true);
+        if !was_shown {
+            self.screen.present();
+        }
         true
     }
 
@@ -303,15 +327,18 @@ impl ServoWeb {
             super::Place::Parked => {
                 let _ = cx.hide_layer(layer);
                 self.slot.set(None);
-                // alive at the slot's size, unseen (a card off screen keeps its height)
+                self.screen.shrink();
+                // alive at a bounded height while off screen (a card measuring its initial height
+                // stays unthrottled without allocating a multi-thousand-pixel framebuffer)
                 let s = cx.scale();
-                let (w, h) = ((slot.w * s).round() as i32, (slot.h * s).round() as i32);
+                let (w, h) = ((slot.w * s).round() as i32, (slot.h.min(900.0) * s).round() as i32);
                 if w > 0 && h > 0 { self.size_to((0, 0, w, h), s); }
                 self.set_visible(true);
             }
             super::Place::Hidden => {
                 let _ = cx.hide_layer(layer);
                 self.slot.set(None);
+                self.screen.shrink();
                 self.set_visible(false);
             }
         }
@@ -323,6 +350,7 @@ impl ServoWeb {
     pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
         if let Some(layer) = self.layer_id() { let _ = cx.hide_layer(layer); }
         self.slot.set(None);
+        self.screen.shown.set(false);
         self.set_visible(true);
         self.put_now.set(false);
         self.refused.set(false);

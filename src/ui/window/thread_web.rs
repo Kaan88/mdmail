@@ -21,6 +21,13 @@ use std::collections::HashMap;
 /// The most card pages alive at once (an expanded card past that shows its text).
 pub(super) const POOL_MAX: usize = 6;
 
+/// Cap on live Servo card views at once: Servo views are recreated on scroll-in and destroyed
+/// when cards scroll away or the conversation closes, keeping memory bounded on long threads.
+const SERVO_POOL_MAX: usize = 3;
+
+/// Extra vertical viewport margin (logical px) when deciding which cards get live Servo views.
+const SERVO_VIEWPORT_MARGIN: f32 = 200.0;
+
 /// How long a conversation is open before a spare card page is made.
 const SPARE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -33,6 +40,23 @@ fn plan_card_pages<'a>(mut ready: Vec<String>, owners: impl Iterator<Item = &'a 
     ready.sort_by_key(|id| !owners.contains(id.as_str()));
     ready.truncate(capacity);
     ready
+}
+
+/// Servo card plan: only cards near the viewport get live views (up to `capacity`), keeping
+/// already assigned visible cards first so scrolling smoothly recreates views on scroll-in and
+/// evicts off-screen ones. Before the first layout pass (`near` is `None`), falls back to the
+/// standard order capped at `capacity`.
+fn plan_servo_card_pages<'a>(
+    ready: Vec<String>,
+    owners: impl Iterator<Item = &'a str>,
+    near: Option<&HashSet<String>>,
+    capacity: usize,
+) -> Vec<String> {
+    let filtered = match near {
+        Some(vis) => ready.into_iter().filter(|id| vis.contains(id)).collect(),
+        None => ready,
+    };
+    plan_card_pages(filtered, owners, capacity)
 }
 
 struct CardPreview {
@@ -1078,12 +1102,20 @@ impl Shell {
     /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
     /// for promotion when one of its owners closes.
     fn planned_card_pages(&self, open: &[String], embedding: bool) -> Vec<String> {
-        let ready = open.iter().filter(|&id| {
+        let ready: Vec<String> = open.iter().filter(|&id| {
             self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready)
                 && self.rx.cards.prepared.get(id).is_some_and(|p| p.html.is_some())
         }).cloned().collect();
-        let capacity = if self.cards_web_ok(embedding) { POOL_MAX } else { self.rx.cards.webs.len() };
-        plan_card_pages(ready, self.rx.cards.webs.iter().filter_map(|w| w.owner.as_deref()), capacity)
+        let servo = webview::servo_pages();
+        let max_pool = if servo { SERVO_POOL_MAX } else { POOL_MAX };
+        let capacity = if self.cards_web_ok(embedding) { max_pool } else { self.rx.cards.webs.len().min(max_pool) };
+        let owners = self.rx.cards.webs.iter().filter_map(|w| w.owner.as_deref());
+        if servo {
+            let near = self.reader.near_viewport_cards(SERVO_VIEWPORT_MARGIN);
+            plan_servo_card_pages(ready, owners, near.as_ref(), capacity)
+        } else {
+            plan_card_pages(ready, owners, capacity)
+        }
     }
 
     /// Set the render path before painting, including for cached bodies and pages that are
@@ -1136,12 +1168,13 @@ impl Shell {
                 layout_changed = true;
             }
         }
+        let max_pool = if webview::servo_pages() { SERVO_POOL_MAX } else { POOL_MAX };
         for id in want {
             if self.rx.cards.webs.iter().any(|w| w.owner.as_deref() == Some(id.as_str())) { continue; }
             let free = self.rx.cards.webs.iter().position(|w| w.owner.is_none());
             let at = match free {
                 Some(k) => k,
-                None if self.rx.cards.webs.len() < POOL_MAX && self.cards_web_ok(embedding) => match self.new_card_web(cx) {
+                None if self.rx.cards.webs.len() < max_pool && self.cards_web_ok(embedding) => match self.new_card_web(cx) {
                     Some(k) => k,
                     None => {
                         if self.rx.cards.error.is_some() {
@@ -1167,7 +1200,28 @@ impl Shell {
             if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; }
             layout_changed = true;
         }
+        // Destroy any unowned Servo card views immediately so collapsed/off-screen cards free
+        // their Servo WebView, ScriptThread, and swap chain instead of lingering in the pool.
+        self.reap_idle_servo_cards(cx);
         if layout_changed { cx.request_redraw_all(); }
+    }
+
+    /// Destroys every unowned Servo card view (WebView2 keeps its warm pool; Servo recreates
+    /// cheaply on the shared engine when a card opens or scrolls back into view).
+    fn reap_idle_servo_cards(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(windows)]
+        {
+            if !self.rx.cards.webs.iter().any(|w| w.owner.is_none() && w.web.is_servo()) { return; }
+            let (keep, gone): (Vec<CardWeb>, Vec<CardWeb>) =
+                std::mem::take(&mut self.rx.cards.webs).into_iter().partition(|w| w.owner.is_some() || !w.web.is_servo());
+            self.rx.cards.webs = keep;
+            for w in gone {
+                self.rx.cards.shots.retain(|&(tag, _), _| tag != w.tag);
+                w.web.forget(cx);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = cx;
     }
 
     /// A new card page (hidden until a card takes it); None when WebView2 refused (the cards
@@ -1198,6 +1252,8 @@ impl Shell {
     /// shell loaded): a card expanded then shows its page as fast as the reader's own (making a
     /// WebView2 is most of a cold card's time).
     fn spare_card_web(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Servo creates a view quickly on the shared engine; never pre-allocate an idle spare.
+        if webview::servo_pages() { return; }
         let c = &self.rx.cards;
         if c.moving || c.error.is_some() || c.webs.len() >= POOL_MAX || c.webs.iter().any(|w| w.owner.is_none()) { return; }
         if !self.reader.is_ready() || !self.cards_web_ok(cx.child_window_capabilities().embedding) { return; }
@@ -1236,8 +1292,13 @@ impl Shell {
             if let Some(top) = at { w.at(top); }
         }
         if on && conv { self.card_pages(cx); self.spare_card_web(cx); }
-        // no conversation: the pages are blanked and freed (nothing of theirs keeps running)
-        if !conv { self.release_card_pages(); }
+        // no conversation (or reader not shown): blank and free card pages, and destroy idle Servo card views
+        if !conv {
+            self.release_card_pages();
+            self.reap_idle_servo_cards(cx);
+        } else if !on {
+            self.reap_idle_servo_cards(cx);
+        }
         for w in self.rx.cards.webs.iter_mut() {
             let slot = if on { w.owner.as_ref().and_then(|o| self.reader.card_slots.iter().find(|s| &s.id == o)) } else { None };
             let place = match (slot, &w.owner) {
@@ -1578,6 +1639,24 @@ mod tests {
         assert!(plan_card_pages(ready(), ["a", "b", "c", "d", "e"].into_iter(), POOL_MAX).contains(&"new".into()));
         assert!(!plan_card_pages(ready(), ["a", "b", "c", "d", "e", "f"].into_iter(), POOL_MAX).contains(&"new".into()));
         assert!(plan_card_pages(ready(), std::iter::empty(), 0).is_empty());
+    }
+
+    #[test]
+    fn servo_card_plan_caps_live_views_and_evicts_offscreen_cards() {
+        let ready = || ["c0", "c1", "c2", "c3", "c4", "c5"].map(String::from).to_vec();
+        let vis: HashSet<String> = ["c2", "c3", "c4", "c5"].into_iter().map(String::from).collect();
+        // Existing owner c0 scrolled out -> evicted; visible owner c3 kept; filled up to SERVO_POOL_MAX (3)
+        let planned = plan_servo_card_pages(ready(), ["c0", "c3"].into_iter(), Some(&vis), SERVO_POOL_MAX);
+        assert_eq!(planned.len(), SERVO_POOL_MAX);
+        assert!(!planned.contains(&"c0".into()), "off-screen card evicted");
+        assert!(planned.contains(&"c3".into()), "visible owner retained");
+        // Scrolling back to c0 recreates it
+        let vis_top: HashSet<String> = ["c0", "c1"].into_iter().map(String::from).collect();
+        let planned_top = plan_servo_card_pages(ready(), ["c3", "c2", "c4"].into_iter(), Some(&vis_top), SERVO_POOL_MAX);
+        assert_eq!(planned_top, vec!["c0".to_string(), "c1".to_string()]);
+        // Before first layout pass (near = None), caps at SERVO_POOL_MAX
+        let initial = plan_servo_card_pages(ready(), std::iter::empty(), None, SERVO_POOL_MAX);
+        assert_eq!(initial.len(), SERVO_POOL_MAX);
     }
 
     #[cfg(windows)]
