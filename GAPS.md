@@ -329,19 +329,17 @@ planned, or delete it:
   the window narrows, combined mailboxes in their own group, a meeting card built around the next action, a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
   compose window, AI approval in a narrow window, and where settings are stored.
-- **Left-aligned Settings (owner 2026-12-14).** The owner prefers the left-aligned layout of the older
-  Settings pages. Move the seven redesigned pages (Account, Password & sign-in, Folders & tags, Out of
-  office, Calendar, Contacts, Filters) to the same left inset, keeping their narrower column and content,
-  together with the remaining redesigns; those are also left-aligned (the mockups' centred column is
-  superseded). The centring is the `pad` match in `src/ui/settings_page.rs` near `column_limit`.
-- **vCard fidelity.** Export and import lose: the link between a job title and its company; calendar addresses
-  (CALURI/CALADRURI), keys, directory URLs and hobbies; per-address coordinates and time zones; nickname rank and
-  organisation contexts. Older than 0.15.0 (fixloop #68 round 6, R6-3/R6-4/R6-6).
-- **Smallest window (520 × 480).** Compose > Attach from Files hides every file name (`src/ui/files_page.rs:1038`,
-  `:1094`). Search filters put Save as, Save search, Cancel and Search outside the window
-  (`src/ui/window/searching.rs:83`, `:915-926`). Mail search People rows overlap the name and a long address
-  (`searching.rs:607`, `:645`). The phishing warning is cut off before "Its links are turned off."
-  (`src/reader.rs:598`, `src/ui/reader_pane.rs:1923`).
+- Done in 0.16.0 (#75): **Left-aligned Settings.** The seven redesigned pages (Account, Password & sign-in,
+  Folders & tags, Out of office, Calendar, Contacts, Filters) use the same left inset as the older pages and keep
+  their narrower column; later redesigns start left-aligned.
+- Done in 0.16.0: **vCard fidelity.** Export and import now preserve the link between job titles/roles and
+  organizations via vCard property groups; calendar addresses (`CALURI`/`FBURL`/`CALADRURI`), public keys (`KEY`),
+  directory URLs (`ORG-DIRECTORY`/`SOURCE`) and personal info (`HOBBY`/`INTEREST`/`EXPERTISE` per RFC 6715);
+  per-address `GEO` coordinates and `TZ` time zones on `ADR` parameters (plus vCard 3.0 top-level fallback); and
+  nickname `PREF`/contexts/labels and organization contexts/units/sortAs. Older than 0.15.0 (fixloop #68 round 6,
+  R6-3/R6-4/R6-6).
+- Done in 0.16.0 (#75): **Smallest window (520 × 480).** Attach from Files keeps file names, Search filters keep
+  their footer in the window, People rows no longer overlap a long address, and the phishing warning shows in full.
 
 ## Later (0.15.0 fixloop, deferred as unlikely, 2026-12-14)
 

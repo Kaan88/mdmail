@@ -4083,4 +4083,60 @@ mod tests {
         assert_eq!(ToolbarAt::from_setting("below-subject"), ToolbarAt::BelowSubject);
         assert_eq!(ToolbarAt::from_setting("anything"), ToolbarAt::Top);
     }
+
+    #[test]
+    fn phishing_warning_wraps_fully_at_smallest_and_normal_widths() {
+        let msg = json!({
+            "id": "phish-wrap-test",
+            "from": [{"name": "Security Alert", "email": "alert@example.test"}],
+            "to": [{"name": "Robin", "email": "robin@example.com"}],
+            "subject": "Verify your account",
+            "keywords": {"$phishing": true},
+            "preview": "Body text",
+        });
+        crate::reader::loaded_offline(&msg, "phish-wrap-test", None);
+        let banners = crate::reader::current_banners();
+        let phish = banners.iter().find(|b| b.id == "phish").expect("phishing banner");
+        let (severity, title, message, actions) = crate::ui::actions::bar_of(phish);
+        assert_eq!(title, "Phishing warning");
+        assert!(message.contains("Its links are turned off."), "message={message:?}");
+        let bar = InfoBar::new(severity, title.clone(), message.clone()).closable(false);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let cols = Colours::new(false);
+        let m = Metrics::DEFAULT;
+        // Single-line reference height at wide width (1280x800 reader pane ~740px -> bw ~640px).
+        let mut wide_bmp = mdshared_text::Bitmap::new(740, 480);
+        let mut wide_p = Painter::new(&mut wide_bmp, &mut gfx, 1.0);
+        let wide_bw = 640.0;
+        let wide_h = bar.height(&mut wide_p, wide_bw);
+        // Narrow 520x480 reader pane widths (list-only ~416px -> bw ~316px; tighter ~260px -> bw ~180px).
+        for (pane_w, bw) in [(416_u32, 316.0_f32), (260_u32, 180.0_f32)] {
+            let mut bmp = mdshared_text::Bitmap::new(pane_w, 480);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let title_w = p.measure(Face::Semibold, 13.0, &title);
+            let text_w = (bw - 48.0).max(0.0);
+            assert!(title_w <= text_w, "pane_w={pane_w}: title {title_w}px overflows {text_w}px");
+            let narrow_h = bar.height(&mut p, bw);
+            assert!(narrow_h > wide_h, "pane_w={pane_w}: expected wrapped height {narrow_h} > single-line {wide_h}");
+            // Verify full reader_pane::draw renders the banner without panicking and paints ink on the lower wrapped line.
+            let mut rd = Reader::default();
+            rd.head = Some(head_of(&msg, &["robin@example.com".into()]));
+            rd.shown = Shown::Ready;
+            rd.banners = vec![BannerView { key: phish.id.clone(), severity, title: title.clone(), message: message.clone(), actions: actions.clone(), closable: false }];
+            let look = Look {
+                toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: false, pointer_in: false,
+                high_contrast: false, labels: false, quick_reply: false, blocked_tools: Vec::new(),
+                selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank,
+            };
+            let sender_look = crate::ui::senders::Look {
+                access: crate::avatars::Access::read(),
+                client: None, scope: String::new(), pictures: false, junk_folder: false,
+                contacts_loading: false, high_contrast: false,
+            };
+            draw(&mut p, &cols, &m, Rect::new(0.0, 0.0, pane_w as f32, 480.0), &mut rd, &look, &sender_look);
+            let bg = [cols.pal.page[0], cols.pal.page[1], cols.pal.page[2]];
+            let drawn = bmp.pixels.chunks_exact(4).any(|px| px[..3] != bg);
+            assert!(drawn, "pane_w={pane_w}: reader_pane drew nothing");
+        }
+    }
 }

@@ -1386,6 +1386,7 @@ impl Page {
             settings::page::FOLDERS => folders::COLUMN,
             settings::page::VACATION => vacation::COLUMN,
             settings::page::CALENDAR => calendar::COLUMN,
+            settings::page::FILTERS => filters::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -3351,12 +3352,7 @@ impl Page {
         let vacation = self.tab_id() == settings::page::VACATION;
         let calendar = self.tab_id() == settings::page::CALENDAR;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
-        let pad = if account { ((page.w - account::COLUMN) / 2.0).max(24.0_f32.min(page.w * 0.07)).round() }
-            else if security || contacts || vacation { ((page.w - self.column_limit()) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
-            else if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
-            else if folders { ((page.w - folders::COLUMN) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
-            else if calendar { ((page.w - calendar::COLUMN) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
-            else { PAGE_PAD.min(page.w * 0.06).round() };
+        let pad = PAGE_PAD.min(page.w * 0.06).round();
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
         let subtitle_extra = ((m.text - Metrics::DEFAULT.text) * 1.38).max(0.0);
@@ -3454,7 +3450,6 @@ impl Page {
             editor_palette.page = pal.popup;
             &editor_palette
         } else {
-            if filters { body.w = (page.w - 2.0 * pad + 4.0).max(0.0); }
             pal
         };
         self.layout_ai_split(body.w, m.text_scale);
@@ -3480,9 +3475,9 @@ impl Page {
         // the content column gets narrower. Preserve Security's existing wider clearance.
         let lane = SCROLLBAR_LANE + if security { 6.0 } else { 0.0 };
         let form_width = (body.w - lane).clamp(1.0, self.column_limit());
-        // The toolkit's fixed text control starts 230 px from the right inset. Use the
-        // width-aware inline controls once that would put the text origin outside the column.
-        let fit_text_fields = form_width < 234.0 || (form_width < 244.0 && self.tab_id() == settings::page::MESSAGE_LIST);
+        // The toolkit's fixed text control is 230 px wide with a 14 px right inset. Use the
+        // width-aware inline controls once that would put the field outside the column.
+        let fit_text_fields = form_width < 244.0;
         let quantity_dropdown = self.quantity_dropdown_width(p, form_width);
         self.wrap_form_help(p, form_width, fit_text_fields, quantity_dropdown);
         self.fit_ai_tabs(p, form_width);
@@ -4933,24 +4928,45 @@ mod tests {
     }
 
     #[test]
-    fn account_column_is_centred_and_has_room_below_the_last_setting() {
+    fn redesigned_settings_pages_are_left_aligned_with_narrow_column_and_bottom_room() {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
-        assert!(page.open_id(settings::page::ACCOUNT));
         let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
+        let redesigned = [
+            (settings::page::ACCOUNT, account::COLUMN),
+            (settings::page::SECURITY, security::COLUMN_W),
+            (settings::page::FOLDERS, folders::COLUMN),
+            (settings::page::VACATION, vacation::COLUMN),
+            (settings::page::CALENDAR, calendar::COLUMN),
+            (settings::page::CONTACTS, contacts::COLUMN),
+            (settings::page::FILTERS, filters::COLUMN),
+        ];
         for width in [1200.0, 390.0] {
             let area = Rect::new(0.0, 0.0, width, 760.0);
+            assert!(page.open_id(settings::page::GENERAL));
             page.draw_page(&mut painter, &pal, area, &Metrics::DEFAULT, false, &mut anim);
-            let column = page.form.column_rect();
-            assert!(column.w <= account::COLUMN);
-            assert!(column.right() <= page.form.body_rect().right() - SCROLLBAR_LANE);
-            if width > account::COLUMN { assert!((column.cx() - area.cx()).abs() <= 2.0); }
-            let last = page.form.rows().last();
-            assert!(matches!(last, Some(Row::Header(title)) if title.is_empty()));
+            let reference_x = page.form.column_rect().x;
+            let expected_pad = PAGE_PAD.min(width * 0.06).round();
+            assert!((reference_x - (area.x + expected_pad - 2.0)).abs() <= 1.0);
+            for (tab, limit) in redesigned {
+                assert!(page.open_id(tab), "open {tab}");
+                page.draw_page(&mut painter, &pal, area, &Metrics::DEFAULT, false, &mut anim);
+                let column = page.form.column_rect();
+                assert!((column.x - reference_x).abs() <= 1.0, "{tab} at {width}px: column.x={} != {reference_x}", column.x);
+                assert!(column.w <= limit, "{tab} at {width}px: column.w={} > {limit}", column.w);
+                assert!(column.right() <= page.form.body_rect().right() - SCROLLBAR_LANE,
+                    "{tab} at {width}px: column.right()={} overlaps scrollbar", column.right());
+                if width > limit + 2.0 * PAGE_PAD + SCROLLBAR_LANE {
+                    assert!((column.w - limit).abs() <= 1.0, "{tab} at {width}px: column.w={} != {limit}", column.w);
+                }
+                let last = page.form.rows().last();
+                assert!(matches!(last, Some(Row::Header(title)) if title.is_empty()),
+                    "{tab} at {width}px: missing room below the last setting");
+            }
         }
     }
 
