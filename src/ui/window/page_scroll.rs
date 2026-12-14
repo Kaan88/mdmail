@@ -96,6 +96,9 @@ impl Shell {
             let out = input.handle(cx, &mut self.reader.bar, extent, extent.area);
             if let Some(offset) = out.offset { self.reader.scroll_to(offset); }
             if out.taken {
+                // the bar took the move or press: the window's cursor pass does not run, so the
+                // body's text cursor would stay; on the bar the pointer is the arrow
+                cx.set_cursor(mdshared_ui::cursor::Cursor::Default);
                 if self.hover.take().is_some() { cx.request_redraw_all(); }
                 return true;
             }
