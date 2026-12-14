@@ -1295,6 +1295,9 @@ impl Shell {
     #[cfg(windows)]
     pub(super) fn card_webs(&self) -> impl Iterator<Item = &MailWeb> { self.rx.cards.webs.iter().map(|w| &w.web) }
 
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn tagged_card_webs(&self) -> impl Iterator<Item = (u32, &MailWeb)> { self.rx.cards.webs.iter().map(|w| (w.tag, &w.web)) }
+
     /// Layers were turned off: the layered card pages go (the cards make windowed ones).
     #[cfg(windows)]
     pub(super) fn release_layered_cards(&mut self, cx: &mut Cx<'_, Msg>) -> bool {

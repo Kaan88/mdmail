@@ -514,6 +514,10 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
     })
 }
 
+/// Reading > Message engine (Windows with the Servo reader): 0 the system's engine, 1 Servo
+/// (`ui::webview::servo::ENGINE_KEY` reads it).
+pub const MESSAGE_ENGINE_KEY: &str = "desktop.messageEngine";
+
 /// Appearance > Colour: the key of the accent choice, and its custom colour.
 pub const ACCENT_KEY: &str = "accent";
 pub const ACCENT_CUSTOM_KEY: &str = "accentCustom";
@@ -1634,6 +1638,12 @@ impl Settings {
                     out.push(toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
                         "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\". Notifications may appear on your lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));
+                }
+                // the Servo reader is in the Windows build only (feature `servo-reader`)
+                if tab == "reading" && cfg!(all(windows, feature = "servo-reader")) {
+                    out.push(row("section", "", "Message engine", "What draws messages. Servo is built into mdmail; it is new, so some messages may look different. A change applies when mdmail starts again."));
+                    let servo = self.prefs.get(MESSAGE_ENGINE_KEY).and_then(Value::as_i64) == Some(1);
+                    out.push(select(MESSAGE_ENGINE_KEY, "Message engine", "System uses Microsoft Edge WebView2. While a screen reader runs, messages use the system engine.", &["System (default)", "Servo (experimental)"], i32::from(servo)));
                 }
                 if tab == "message_list" {
                     let active = self.hover_actions();

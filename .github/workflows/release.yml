@@ -44,6 +44,7 @@ jobs:
     needs: changelog
     runs-on: windows-latest
     steps:
+      - run: git config --global core.longpaths true
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -55,10 +56,42 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           sed -i "0,/^version = \".*\"/s//version = \"${v}\"/" Cargo.toml
           grep -m1 '^version' Cargo.toml
+      - name: Build and test the Servo message engine
+        working-directory: engines/servo
+        shell: pwsh
+        env:
+          # short paths: Servo's build trees are deep (mozjs wants the folder named target)
+          CARGO_TARGET_DIR: D:\target
+          # aws-lc-sys without NASM on the runner
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+          # mozangle runs bindgen on ANGLE's headers with the runner's libclang, which is older than
+          # the Clang the Visual Studio STL asks for
+          BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+        run: |
+          cargo build --release --locked -j 4
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo test --release --locked -j 4
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Collect the Servo engine DLLs
+        shell: pwsh
+        run: |
+          $d = "$env:RUNNER_TEMP\mdmail-servo"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item D:\target\release\mdmail_servo.dll $d\
+          Get-ChildItem -Recurse D:\target\release\build -Include libEGL.dll,libGLESv2.dll | Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName $d\ -Force }
+          foreach ($f in 'mdmail_servo.dll', 'libEGL.dll', 'libGLESv2.dll') {
+            if (-not (Test-Path -LiteralPath (Join-Path $d $f) -PathType Leaf)) { throw "missing $f in $d" }
+          }
+          Get-ChildItem $d | Format-Table Name, Length
       - name: Test
-        run: cargo test --release -j 4
+        shell: pwsh
+        env:
+          MDMAIL_SERVO_LIBRARY: ${{ runner.temp }}\mdmail-servo\mdmail_servo.dll
+        run: |
+          $env:PATH = "$env:RUNNER_TEMP\mdmail-servo;$env:PATH"
+          cargo test --release --features servo-reader -j 4
       - name: Build
-        run: cargo build --release -j 4
+        run: cargo build --release --features servo-reader -j 4
       - name: mdmail.exe carries the release version (Hub reads it)
         shell: pwsh
         run: |
@@ -70,7 +103,7 @@ jobs:
         shell: pwsh
         run: |
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
-          ./tools/build-inno.ps1 -Version $v -Out dist
+          ./tools/build-inno.ps1 -Version $v -Out dist -Servo "$env:RUNNER_TEMP\mdmail-servo"
           if (-not $?) { exit 1 }
       - name: WiX 3 toolset (MSI, on hold)
         if: vars.BUILD_MSI == 'true'
@@ -103,6 +136,7 @@ jobs:
           $d = "$env:RUNNER_TEMP\mdmail"
           New-Item -ItemType Directory -Force $d | Out-Null
           Copy-Item target\release\mdmail.exe $d
+          Copy-Item "$env:RUNNER_TEMP\mdmail-servo\*" $d
           Set-Content -NoNewline -Encoding ascii "$d\install-kind" "zip"
           Compress-Archive -Path "$d\*" -DestinationPath "dist\mdmail-$v-windows-x86_64.zip"
       - uses: actions/upload-artifact@v7

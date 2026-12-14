@@ -101,6 +101,15 @@ Plain paragraph first.
         [IO.File]::WriteAllText($stand, 'stand-in')
         & (Join-Path $PSScriptRoot 'build-inno.ps1') -Version 1.2.0-beta.1 -Exe $stand -Out (Join-Path $scratch 'inno') | Out-Null
         Check (Test-Path (Join-Path $scratch 'inno\mdmail-Setup-1.2.0-beta.1.exe')) 'mdmail.iss compiles (stand-in exe)'
+        $servo = Join-Path $scratch 'servo'
+        New-Item -ItemType Directory $servo | Out-Null
+        foreach ($f in 'mdmail_servo.dll', 'libEGL.dll', 'libGLESv2.dll') {
+            [IO.File]::WriteAllText((Join-Path $servo $f), 'stand-in')
+        }
+        & (Join-Path $PSScriptRoot 'build-inno.ps1') -Version 1.2.0-beta.1 -Exe $stand -Servo $servo -Out (Join-Path $scratch 'inno-servo') | Out-Null
+        Check (Test-Path (Join-Path $scratch 'inno-servo\mdmail-Setup-1.2.0-beta.1.exe')) 'mdmail.iss compiles with -Servo (stand-in DLLs)'
+        Remove-Item (Join-Path $servo 'libEGL.dll')
+        Check ((Run-Child @((Join-Path $PSScriptRoot 'build-inno.ps1'), '-Version', '1.2.0-beta.1', '-Exe', $stand, '-Servo', $servo, '-Out', (Join-Path $scratch 'inno-bad'))) -ne 0) 'build-inno refuses -Servo when a DLL is missing'
     } else { Write-Host 'skip  Inno Setup not installed' }
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue

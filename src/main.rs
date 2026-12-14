@@ -168,6 +168,17 @@ fn csp_with(images: bool, script: Option<&str>) -> String {
     )
 }
 
+/// The Servo reader reads a page's own policy to know whether its web requests may go
+/// (`mailview::page_allows_remote`): it must read what `csp_with` writes.
+#[cfg(test)]
+#[test]
+fn the_servo_reader_reads_the_pages_remote_content_switch() {
+    for script in [None, Some("x()")] {
+        assert!(mailview::page_allows_remote(&csp_with(true, script)));
+        assert!(!mailview::page_allows_remote(&csp_with(false, script)));
+    }
+}
+
 #[cfg(test)]
 mod webview_env_tests {
     use super::webview_env_to_clear;

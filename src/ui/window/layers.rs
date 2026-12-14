@@ -133,12 +133,80 @@ impl Shell {
         taken
     }
 
+    /// The keyboard of a Servo page (`MDMAIL_WEBVIEW=servo`): such a page has no window of its
+    /// own, so the window's keys and typed text go to the shown page that has the keyboard, the
+    /// window's own shortcuts coming back as they do from a WebView2 page (`MailWeb::servo_key`).
+    /// A press anywhere but on that page takes its keyboard back to the window, as a click out
+    /// of a WebView2 page does; a popup over the pages takes it too (`window/page_keys.rs`).
+    /// True when the event was a page's.
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn servo_keys(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !webview::servo_pages() { return false; }
+        let over = self.popups().any() || self.modal_open();
+        match event {
+            Event::Key(k) if !over => self.keyed_servo().is_some_and(|w| w.servo_key(k)),
+            Event::Text(t) if !over => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
+            Event::Press { .. } => {
+                let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
+                let at = if webview::layers_active() { self.page_at(cx, point.0, point.1) } else { None };
+                let mut out = false;
+                if at != Some(PageRef::Reader) {
+                    if let Some(w) = self.web.as_ref().filter(|w| w.servo_has_keyboard()) { w.focus(false); out = true; }
+                }
+                for (tag, w) in self.tagged_card_webs() {
+                    if at == Some(PageRef::Card(tag)) { continue; }
+                    if w.servo_has_keyboard() { w.focus(false); out = true; }
+                }
+                if out { self.rx.web_focus = false; }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Servo stopped (a page crashed): every Servo page goes, and the pages are made again with
+    /// the system engine: the open message's at once (its text shows while WebView2 starts), the
+    /// cards' when they are next shown.
+    #[cfg(feature = "servo-reader")]
+    pub(crate) fn servo_check(&mut self, cx: &mut Cx<'_, Msg>) {
+        if webview::servo_pages() { return; }
+        let keyed = self.web.iter().chain(self.card_webs()).any(|w| w.is_servo() && w.servo_has_keyboard());
+        if keyed {
+            self.rx.web_focus = false;
+            self.rx.page_keys = Default::default();
+        }
+        let mut any = false;
+        if self.web.as_ref().is_some_and(MailWeb::is_servo) {
+            if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+            self.reader.html = false;
+            self.reader_resume_html(cx);
+            any = true;
+        }
+        if self.card_webs().any(MailWeb::is_servo) { any |= self.release_layered_cards(cx); }
+        if any {
+            self.rx.page_ptr = PagePointer::default();
+            self.status = status::Status::warning("The Servo message engine stopped, so messages use the system engine until mdmail restarts.");
+            cx.request_redraw_all();
+        }
+    }
+
+    /// The shown Servo page that has the keyboard.
+    #[cfg(feature = "servo-reader")]
+    fn keyed_servo(&self) -> Option<&MailWeb> {
+        self.shown_pages().into_iter().filter_map(|(r, _)| self.page_web(r)).find(|w| w.servo_has_keyboard())
+    }
+
     /// For the automation's `reader` probe: whether the pages are layers, the pages shown and
     /// their slots, where the pointer is among them, and what the last frame drew over them.
     pub(super) fn layers_state(&self) -> Value {
         let pages: Vec<Value> = self.shown_pages().into_iter().map(|(r, s)| json!({"page": format!("{r:?}"), "slot": [s.x, s.y, s.w, s.h]})).collect();
         json!({
             "mode": webview::win_layer::status(),
+            "servo": webview::servo_status(),
             "reader_layered": self.web.as_ref().is_some_and(MailWeb::layered),
             "pages": pages,
             "over": self.rx.page_ptr.route.over().map(|r| format!("{r:?}")),
@@ -168,7 +236,16 @@ impl Shell {
                 self.layers_check(cx);
                 "ok".into()
             }
-            _ => "usage: layers state|rebuild|give-up".into(),
+            // the Servo crash fallback in the middle of a session: every Servo page goes and is
+            // made again with WebView2
+            #[cfg(feature = "servo-reader")]
+            "servo-crash" => {
+                if webview::servo::stopped("asked for (automation)") {
+                    self.servo_check(cx);
+                }
+                "ok".into()
+            }
+            _ => "usage: layers state|rebuild|give-up|servo-crash".into(),
         }
     }
 

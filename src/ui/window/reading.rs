@@ -622,6 +622,8 @@ impl Shell {
     pub(super) fn start_reader_layer(&mut self, cx: &mut Cx<'_, Msg>, tag: u32) -> bool {
         use webview::win_layer;
         if !win_layer::wanted() { return false; }
+        // a Servo page is made at once (`MailWeb::create`), with no startup to wait for
+        if webview::servo_pages() { return false; }
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system { return false; }
         if self.rx.web_start.is_some() { return true; }
@@ -670,7 +672,7 @@ impl Shell {
     }
 
     #[cfg(windows)]
-    fn reader_resume_html(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn reader_resume_html(&mut self, cx: &mut Cx<'_, Msg>) {
         // Make the page for the message currently open, even if selection changed during startup.
         if self.reader.is_ready() && crate::current_state().is_some_and(|(html, ..)| html) && !self.reader.html {
             self.reader.html = self.web_ok(cx);
@@ -3249,6 +3251,9 @@ impl Shell {
                         settings::Settings::put("showRowActionButton", Some(json!(rest.ends_with("on"))));
                     }
                     "fixture on" => self.rx.reader_fixture = true,
+                    "body-clear" => self.rx.demo_body = None,
+                    "thread-clear" => self.rx.demo_thread.clear(),
+                    "conv-expand-all" => self.conv_all(cx, true),
                     r if r.starts_with("body-from ") => match std::fs::read_to_string(r[10..].trim()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
                         Some(m) if m.is_object() => self.rx.demo_body = Some(m),
                         _ => return Some("error body-from: no message JSON there".into()),

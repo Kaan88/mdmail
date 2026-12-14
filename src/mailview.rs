@@ -363,10 +363,10 @@ pub fn shell_html() -> String {
 }
 
 /// How the shell's scripts post to the app; [`gtk_shell_html`] stamps it in each of them.
-#[cfg(any(test, all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(test, all(target_os = "linux", feature = "linux-web"), feature = "servo-reader"))]
 const PLAIN_POST: &str = "function post(m){try{window.ipc.postMessage(m)}catch(e){}}";
 
-#[cfg(all(target_os = "linux", feature = "linux-web"))]
+#[cfg(any(all(target_os = "linux", feature = "linux-web"), feature = "servo-reader"))]
 pub(crate) fn gtk_shell_html(nonce: &str) -> String {
     let js = SHELL_JS.replacen("card=false", "card=true", 1);
     shell_page(&stamp_post(&js, nonce), &stamp_post(crate::ui::body_menu::JS, nonce))
@@ -377,7 +377,7 @@ pub(crate) fn gtk_shell_html(nonce: &str) -> String {
 /// private closure; the script removes its source before any untrusted srcdoc exists. Both
 /// scripts post: the shell's and the body menu's (`ctx:`, the right-click menu). Without the
 /// token in the menu's, every right-click in a message was dropped (L1).
-#[cfg(any(test, all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(test, all(target_os = "linux", feature = "linux-web"), feature = "servo-reader"))]
 fn stamp_post(js: &str, nonce: &str) -> String {
     js.replacen(
         PLAIN_POST,
@@ -594,6 +594,126 @@ pub fn blocked_images(html: &str) -> std::borrow::Cow<'_, str> {
     if at == 0 { return std::borrow::Cow::Borrowed(html); }
     out.push_str(&html[at..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// The Servo reader's first layer against remote content (docs/SERVO-READER-PLAN.md, "Remote
+/// content"): `html` with every address Servo 0.9's speculative parser could fetch moved aside.
+/// That prefetcher (started by the first `</script>`, ours or a message's) fetches `<img src>`,
+/// `<link href>` and `<script src>` without checking the page's CSP, so with remote content off
+/// those attributes must not reach Servo at all. It works by allowlist: an `<img>` (or `<image>`,
+/// which the parser makes an `<img>`) keeps a `src` only when it is the message's own (`data:` or
+/// `cid:`), so an entity-encoded web address goes aside too, and then says `data-blocked`
+/// (`BLOCKED_IMG_CSS` draws the quiet box); a `srcset` is held to the same rule. Every `<link href>`
+/// and `<script src>` goes aside.
+///
+/// Two passes find the tags: one reads the text as the tokenizer does (comments, end tags and the
+/// raw text of `<script>`, `<style>` and the like hide nothing from it), the other takes every
+/// `<img`, `<link` and `<script` wherever it stands, quoted values and comments included. A
+/// renamed attribute changes no quote or bracket, so the second pass reads what the first read,
+/// and a tag only one of them reads as real (foreign content, a `<style>` inside `<svg>`) is still
+/// quieted. Anything the two miss is still refused by the embedder's hook (`webview/servo.rs`),
+/// which refuses every web request of a show with remote content off; the CSP is the third check.
+#[cfg(any(feature = "servo-reader", test))]
+pub(crate) fn quiet_remote(html: &str) -> std::borrow::Cow<'_, str> {
+    match quiet_pass(html, true) {
+        std::borrow::Cow::Borrowed(_) => quiet_pass(html, false),
+        std::borrow::Cow::Owned(once) => std::borrow::Cow::Owned(quiet_pass(&once, false).into_owned()),
+    }
+}
+
+/// One pass of [`quiet_remote`]: `faithful` reads the text as the tokenizer does, else every
+/// candidate tag is taken, wherever it stands.
+#[cfg(any(feature = "servo-reader", test))]
+fn quiet_pass(html: &str, faithful: bool) -> std::borrow::Cow<'_, str> {
+    const RAW: &[&str] = &["script", "style", "xmp", "iframe", "noembed", "noframes", "noscript", "textarea", "title"];
+    let b = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let mut edits: Vec<(usize, &'static str)> = Vec::new();
+    let mut i = 0;
+    while let Some(k) = html[i..].find('<').map(|k| k + i) {
+        i = k + 1;
+        let next = b.get(k + 1).copied();
+        if faithful && next != Some(b'/') && !next.is_some_and(|c| c.is_ascii_alphabetic()) {
+            // a comment ends at `-->` (or `--!>`), any other `<!` or `<?` at the next `>`
+            let ends = if lower[k..].starts_with("<!--") {
+                [lower[k + 2..].find("-->").map(|e| k + 2 + e + 3), lower[k + 4..].find("--!>").map(|e| k + 4 + e + 4)].into_iter().flatten().min()
+            } else if matches!(next, Some(b'!' | b'?')) { lower[k..].find('>').map(|e| k + e + 1) } else { Some(k + 1) };
+            let Some(e) = ends else { break };
+            i = e;
+            continue;
+        }
+        let close = next == Some(b'/');
+        let n0 = if close { k + 2 } else { k + 1 };
+        if !b.get(n0).is_some_and(u8::is_ascii_alphabetic) {
+            if faithful && close {
+                // `</>` is nothing; `</` and anything else is a comment to the next `>`
+                let Some(e) = lower[k..].find('>').map(|e| k + e + 1) else { break };
+                i = e;
+            }
+            continue;
+        }
+        let mut j = n0;
+        while j < b.len() && !is_html_ws(b[j]) && b[j] != b'/' && b[j] != b'>' { j += 1; }
+        let name = &lower[n0..j];
+        let target = match name { "img" | "image" | "script" | "link" if !close => true, _ => false };
+        if !faithful && !target { continue; }
+        // a tag the text ends inside is no tag (and nothing after it is one)
+        let Some((attrs, end)) = tag_attrs(html, j) else { break };
+        if faithful { i = end; }
+        if target {
+            let img = name == "img" || name == "image";
+            let own = |a: &TagAttr| {
+                let v = a.value(html).trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8)).to_ascii_lowercase();
+                v.starts_with("data:") || v.starts_with("cid:")
+            };
+            let wanted = if name == "link" { "href" } else { "src" };
+            let aside: Vec<&TagAttr> = attrs.iter().filter(|a| (a.name == wanted || (img && a.name == "srcset")) && !(img && own(a))).collect();
+            if !aside.is_empty() {
+                // a picture whose own source went is a placeholder (one whose srcset alone went shows its local copy)
+                let placeholder = img && attrs.iter().any(|a| a.name == "src" && !own(a)) && !attrs.iter().any(|a| a.name == "data-blocked");
+                if placeholder { edits.push((j, " data-blocked")); }
+                for a in aside {
+                    edits.push((a.start, "data-blocked-"));
+                }
+            }
+        }
+        if !faithful || close { continue; }
+        if name == "plaintext" { break; }
+        // raw text: no tag until this element's own end tag
+        if RAW.contains(&name) {
+            let from = end;
+            let found = lower[from..].match_indices("</").map(|(e, _)| from + e).find(|&e| {
+                lower[e + 2..].starts_with(name) && b.get(e + 2 + name.len()).is_none_or(|&c| is_html_ws(c) || c == b'/' || c == b'>')
+            });
+            let Some(e) = found else { break };
+            i = e;
+        }
+    }
+    if edits.is_empty() { return std::borrow::Cow::Borrowed(html); }
+    edits.sort_by_key(|&(pos, _)| pos);
+    edits.dedup();
+    let mut out = String::with_capacity(html.len() + edits.len() * 14);
+    let mut copied = 0;
+    for (pos, ins) in edits {
+        if pos < copied { continue; }
+        out.push_str(&html[copied..pos]);
+        out.push_str(ins);
+        copied = pos;
+    }
+    out.push_str(&html[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether a reader page (`page()` in main.rs) was made with remote content allowed: its CSP
+/// (main.rs `csp_with`) then lets pictures come from the web. The Servo reader lets web requests
+/// through for such a show only.
+#[cfg(any(feature = "servo-reader", test))]
+pub(crate) fn page_allows_remote(page: &str) -> bool {
+    const META: &str = "http-equiv=\"Content-Security-Policy\" content=\"";
+    let Some(at) = page.find(META) else { return false };
+    let policy = &page[at + META.len()..];
+    let policy = &policy[..policy.find('"').unwrap_or(policy.len())];
+    policy.split(';').any(|d| { let d = d.trim(); d.starts_with("img-src ") && d.split_whitespace().any(|s| s == "https:") })
 }
 
 /// Whether `html` has a `<link>` the sanitiser keeps as a stylesheet (`link_rel_is_stylesheet`)
@@ -1434,6 +1554,71 @@ console.log('RESULT'+JSON.stringify({{accepted:accepted,refused:__bb.codes()[0].
 }
 
 #[cfg(test)]
+mod quiet_remote_tests {
+    use super::quiet_remote as q;
+
+    #[test]
+    fn remote_sources_move_aside() {
+        assert_eq!(q(r#"<img src="https://x/a.png" width=1>"#), r#"<img data-blocked data-blocked-src="https://x/a.png" width=1>"#);
+        assert_eq!(q("<IMG\tSRC=http://x/a>"), "<IMG data-blocked\tdata-blocked-SRC=http://x/a>");
+        assert_eq!(q("<img/src='//x/a'>"), "<img data-blocked/data-blocked-src='//x/a'>");
+        // an entity-encoded scheme is still not data:, so it goes aside too
+        assert_eq!(q(r#"<img src="&#104;ttp://x/a">"#), r#"<img data-blocked data-blocked-src="&#104;ttp://x/a">"#);
+        assert_eq!(q(r#"<link rel=stylesheet href="https://x/s.css">"#), r#"<link rel=stylesheet data-blocked-href="https://x/s.css">"#);
+        assert_eq!(q(r#"<script src="https://x/s.js"></script>"#), r#"<script data-blocked-src="https://x/s.js"></script>"#);
+        assert_eq!(q("<img src=a src=b>"), "<img data-blocked data-blocked-src=a data-blocked-src=b>");
+        assert_eq!(q("<image src=//x/a>"), "<image data-blocked data-blocked-src=//x/a>");
+        // the value's quotes hide a `>`: the next tag is still found where the tokenizer finds it
+        assert!(q(r#"<p title="a > <img src=x>"><img src=https://x/b>"#).ends_with(r#"><img data-blocked data-blocked-src=https://x/b>"#));
+    }
+
+    /// Text that hides a real tag from one reading of the page does not hide it from both.
+    #[test]
+    fn a_real_tag_is_found_however_the_text_around_it_reads() {
+        let real = "<img data-blocked data-blocked-src=https://e/x>";
+        for page in [
+            // raw text ends at its own end tag, not at a quote
+            r#"<style>a<y z="</style><img src=https://e/x>"</style>"#,
+            r#"<title>a<y z="</title><img src=https://e/x>"</title>"#,
+            // a comment ends at -->, whatever quotes it holds
+            r#"<!-- <p title=" --><img src=https://e/x>" -->"#,
+            r#"<!--><img src=https://e/x>"#,
+            // a fake <img> in a value whose quote would swallow the real one
+            r#"<p title="<img alt='"><img src=https://e/x>'"#,
+            // an end tag's quoted value hides what it holds
+            r#"</p title="<img src=https://e/y>"><img src=https://e/x>"#,
+            // a <style> inside <svg> is markup, not raw text
+            r#"<svg><style><img src=https://e/x></style></svg>"#,
+        ] {
+            assert!(q(page).contains(real), "{page}\n=> {}", q(page));
+        }
+        // a script's own address goes too, and its text is no markup
+        assert_eq!(q("<script src=//e/s.js>if(a<b)x()</script>"), "<script data-blocked-src=//e/s.js>if(a<b)x()</script>");
+    }
+
+    #[test]
+    fn the_messages_own_pictures_and_other_tags_stay() {
+        for s in [r#"<img src="data:image/png;base64,AA==">"#, r#"<img src=" DATA:image/gif,x">"#, "<img src=\"cid:logo\">",
+            r#"<a href="https://x">x</a>"#, "<p>a < b</p>", "<img", "<img src=\"https://x", "<scripted src=//x>"] {
+            assert!(matches!(q(s), std::borrow::Cow::Borrowed(_)), "{s}");
+        }
+        // a local picture keeps its source; only its web copies go
+        assert_eq!(q(r#"<img src="data:image/png;base64,AA==" srcset="https://x/a 2x">"#), r#"<img src="data:image/png;base64,AA==" data-blocked-srcset="https://x/a 2x">"#);
+        // a picture the reader already made a placeholder (`blocked_images`) is not marked twice
+        let placed = super::blocked_images(r#"<img src="https://x/a.png" width=4>"#);
+        assert_eq!(q(&placed), placed.as_ref());
+    }
+
+    #[test]
+    fn a_page_says_whether_it_lets_remote_content_in() {
+        let page = |img: &str| format!("<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src {img}; script-src 'none'\"></head><body><img src=x></body></html>");
+        assert!(super::page_allows_remote(&page("http: https: data:")));
+        assert!(!super::page_allows_remote(&page("data:")));
+        assert!(!super::page_allows_remote("<p>img-src https:</p>"), "only the page's policy counts");
+    }
+}
+
+#[cfg(test)]
 mod blocked_image_tests {
     use super::{blocked_images, BROKEN_IMG_CSS};
 
@@ -1499,6 +1684,18 @@ mod blocked_image_tests {
         assert!(o.contains("<img data-blocked=\"1\" data-blocked-src=\"http://e.x/a.png\" role=\"img\""), "the label sits where alt was: {o}");
         // a name without a value and an alt-less picture
         assert!(blocked_images("<img src=http://e.x/a.png>").contains("data-blocked-src=http://e.x/a.png"));
+    }
+
+    #[test]
+    fn quiet_remote_handles_overlapping_nested_tags_in_comments_without_panicking() {
+        // S03 regression: a nested image-like tag inside a quoted attribute inside commented HTML
+        // must not panic in the second (!faithful) pass when tag ranges overlap.
+        let h = "<!-- <img alt=\"<img src=https://a.test/1.png>\" src=\"https://b.test/2.png\"> -->";
+        let o = super::quiet_remote(h);
+        assert!(!o.contains(" src=\"https://b.test/2.png\""), "outer src blocked: {o}");
+        assert!(!o.contains(" src=https://a.test/1.png"), "inner src blocked: {o}");
+        assert!(o.contains("data-blocked-src=\"https://b.test/2.png\""), "{o}");
+        assert!(o.contains("data-blocked-src=https://a.test/1.png"), "{o}");
     }
 }
 

@@ -11,13 +11,16 @@
   Looks for ISCC.exe on PATH, then under Program Files (Inno Setup 5, 6, 7). When none is there and
   this runs in CI ($env:CI), installs it with Chocolatey; a local run never installs anything.
   -Exe names another mdmail.exe (default target\release\mdmail.exe); a stand-in file is enough
-  to check that the script compiles.
+  to check that the script compiles. -Servo names a folder with the Servo message engine
+  (mdmail_servo.dll, libEGL.dll, libGLESv2.dll), installed next to the exe; without it there is
+  none.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Version,
     [string]$Exe = '',
-    [string]$Out = ''
+    [string]$Out = '',
+    [string]$Servo = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -47,7 +50,14 @@ if (-not $iscc) { throw 'ISCC.exe (Inno Setup) not found; install Inno Setup, or
 
 $exeFull = (Resolve-Path -LiteralPath $Exe).Path
 $outFull = (Resolve-Path -LiteralPath $Out).Path
-& $iscc /Q "/DAppVersion=$Version" "/DExeSource=$exeFull" "/O$outFull" (Join-Path $root 'packaging\inno\mdmail.iss')
+$defines = @("/DAppVersion=$Version", "/DExeSource=$exeFull")
+if ($Servo -ne '') {
+    foreach ($f in 'mdmail_servo.dll', 'libEGL.dll', 'libGLESv2.dll') {
+        if (-not (Test-Path -LiteralPath (Join-Path $Servo $f) -PathType Leaf)) { throw "$Servo has no $f" }
+    }
+    $defines += "/DServoSource=$((Resolve-Path -LiteralPath $Servo).Path)"
+}
+& $iscc /Q @defines "/O$outFull" (Join-Path $root 'packaging\inno\mdmail.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 $setup = Join-Path $outFull "mdmail-Setup-$Version.exe"
 if (-not (Test-Path -LiteralPath $setup)) { throw "$setup was not produced" }

@@ -68,6 +68,8 @@ mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 mail-parser = { version = "1.0.4", features = ["full_encoding"] }
+# loads a library at run time: the AppImage engine (Linux) and the Servo engine (servo-reader)
+libloading = { version = "=0.8.9", optional = true }
 
 # Platform layer (src/platform): Windows uses Credential Manager, the registry
 # theme, ISpellChecker and WinRT toasts; Linux uses Secret Service,
@@ -96,7 +98,6 @@ mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "025
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "=0.18.2", optional = true }
-libloading = { version = "=0.8.9", optional = true }
 webkit2gtk = { version = "=2.0.2", optional = true }
 wry = { version = "=0.57.2", default-features = false, features = ["os-webview", "x11"], optional = true }
 # winit's X11 error hook (src/ui/linux_host.rs): the feature the toolkit already builds winit with
@@ -128,6 +129,10 @@ linux-appimage-loader = ["dep:libloading"]
 linux-appimage-engine = ["linux-web"]
 # the automation channel's writing test commands (rx-import / rx-find / rx-destroy); test builds only
 automation-writes = []
+# Servo as an opt-in engine for the message pages (Settings, Reader; docs/SERVO-READER-PLAN.md).
+# Servo itself is the engine library in `engines/servo` (its own workspace and lockfile), loaded
+# at run time when the setting is on. Not in the default build.
+servo-reader = ["dep:libloading", "windows/Win32_Graphics_Direct3D", "windows/Win32_Graphics_Direct3D11", "windows/Win32_Graphics_Dxgi", "windows/Win32_Graphics_Dxgi_Common", "windows/Win32_Graphics_DirectComposition"]
 
 # The optional AppImage engine runs inside the normal mdmail executable.
 [[example]]
