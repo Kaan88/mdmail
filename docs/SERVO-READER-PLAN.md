@@ -283,18 +283,25 @@ Kept current on the branch, so a new session can pick up from it.
   its `ctx:` hit as from WebView2 and the window's own menu opens (tested in Servo: a right-click
   on selected text reports it). Shift+F10 and the Menu key come back to the window as a WebView2
   page's accelerator does, and the window asks the page (`__bb.menuKey()`).
-- Half done (step 9, WIP, not run): Hub's COMPLIANCE.md read (the installer stays the Hub asset;
-  hub.txt and the exe's version resource are unchanged; the owner releases). `tools/build-inno.ps1
-  -Servo <folder>` and `mdmail.iss` (`ServoSource`) install `mdmail_servo.dll`, `libEGL.dll` and
-  `libGLESv2.dll` next to the exe; without `-Servo` nothing changes. Not done: `release.yml`'s
-  Windows job (git `core.longpaths`, the env vars `AWS_LC_SYS_PREBUILT_NASM=1` and
-  `BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`, build `engines/servo`
-  with a short `CARGO_TARGET_DIR` such as `D:\servo-target`, collect the three DLLs as
-  servo-engine.yml's package step does, build and test mdmail `--features servo-reader` with
-  `MDMAIL_SERVO_LIBRARY`, pass `-Servo` to build-inno.ps1, copy the DLLs into the portable zip);
-  check `tools/test-release-tools.ps1` still passes. The zip's own updater only notifies, so no
-  half-updated engine. The servo-engine.yml artifact holds the DLLs only: add mdmail.exe to it
-  (copy `D:\mdmail-target\release\mdmail.exe` after the build step) for a test on a PC.
-- Next: finish step 9's release.yml; run it on Windows (the artifact, Settings > Reading > Message
-  engine = Servo, or `MDMAIL_WEBVIEW=servo`); step 6 (cards' cost with 20 open); step 8; drop
-  servo-spike.yml before main.
+- Done (step 9): Hub's COMPLIANCE.md checked (the installer stays the Hub asset; hub.txt and the
+  exe's version resource are unchanged; the owner releases). `tools/build-inno.ps1 -Servo <folder>`
+  and `mdmail.iss` (`ServoSource`) install `mdmail_servo.dll`, `libEGL.dll` and `libGLESv2.dll`
+  next to the exe; without `-Servo` nothing changes. `.github/workflows/release.yml`'s Windows job
+  now enables `core.longpaths`, builds and tests `engines/servo` with `CARGO_TARGET_DIR=D:\target`,
+  `AWS_LC_SYS_PREBUILT_NASM=1` and `BINDGEN_EXTRA_CLANG_ARGS`, collects the three DLLs into
+  `$RUNNER_TEMP\mdmail-servo`, tests and builds mdmail with `--features servo-reader` and
+  `MDMAIL_SERVO_LIBRARY`, passes `-Servo` to `build-inno.ps1`, and copies the DLLs into the
+  portable zip. `tools/test-release-tools.ps1` now also compiles `mdmail.iss` with `-Servo`
+  (stand-in DLLs) and verifies missing DLLs fail; verified in both PowerShell 7 and Windows
+  PowerShell 5.1. `.github/workflows/servo-engine.yml` also copies `mdmail.exe` into its artifact
+  and runs on `main` as well.
+- Done (step 6): `engines/servo/tests/cards.rs` opens 20 HTML conversation cards at once on the
+  shared Servo instance, waits for all 20 to load and paint, reads all 20 frames and drops them.
+  Measured on Windows 11 x64 release: 600 ms total (30.0 ms/card), 18.3 MiB frame buffers,
+  working set 10.2 -> 15.5 (Servo started) -> 213.2 (20 cards live) -> 135.1 MiB (dropped).
+- Done: removed `.github/workflows/servo-spike.yml`; merged `origin/main`; added
+  `tools/servo-desktop-check.py` (and `layers servo-crash` automation command) to verify Servo
+  and a WebView2 baseline on a real Windows desktop (`mockups-html` demo).
+- Next: run `tools/servo-desktop-check.py` on a real Windows desktop (and check Settings > Reading
+  > Message engine, plus S1–S10 seams); step 8 corpus render diff / memory soak CI job if desired;
+  mark PR #73 ready once desktop verification passes.
