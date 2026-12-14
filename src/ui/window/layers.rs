@@ -233,7 +233,16 @@ impl Shell {
                 self.layers_check(cx);
                 "ok".into()
             }
-            _ => "usage: layers state|rebuild|give-up".into(),
+            // the Servo crash fallback in the middle of a session: every Servo page goes and is
+            // made again with WebView2
+            #[cfg(feature = "servo-reader")]
+            "servo-crash" => {
+                if webview::servo::stopped("asked for (automation)") {
+                    self.servo_check(cx);
+                }
+                "ok".into()
+            }
+            _ => "usage: layers state|rebuild|give-up|servo-crash".into(),
         }
     }
 
