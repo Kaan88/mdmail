@@ -45,6 +45,8 @@ pub enum TAct {
     Unused,
     /// Save the task edits and let the window continue Tab navigation.
     PatchAndTab(String, Map<String, Value>),
+    /// Return to the task list in compact mode (keep the row marked and blink it once).
+    Back,
     Close,
     /// Ask to delete the task (its id).
     Delete(String),
@@ -59,7 +61,7 @@ pub enum TAct {
 enum PFoc { None, Title, Due, DueTime, Step, Notes, RetryNotes }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, AddSubtask, Parent, StepField, Notes, RetryNotes }
+enum PHit { Back, Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, AddSubtask, Parent, StepField, Notes, RetryNotes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DropKind { List, Repeat, Reminder, Status, Parent }
@@ -120,6 +122,7 @@ pub struct TaskPanel {
     content_h: f32,
     today: NaiveDate,
     first_weekday: u8,
+    compact: bool,
 }
 
 fn date_of(d: NaiveDate) -> Date { Date::new(d.year(), d.month() as u8, d.day() as u8).unwrap_or_else(|| Date::from_days(0)) }
@@ -154,9 +157,16 @@ impl TaskPanel {
             due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
             repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
-            scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
+            scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 }, compact: false,
         }
     }
+
+    /// The live title currently typed in the panel (for reflecting edits in the list row).
+    pub fn live_title(&self) -> &str { self.title.text() }
+    /// The live notes currently typed in the panel (for reflecting edits in the list row).
+    pub fn live_notes(&self) -> &str { self.notes.text() }
+    /// The live priority currently selected in the panel (1 = High, 2 = Normal, 3 = Low, 0 = None).
+    pub fn live_priority(&self) -> i32 { self.priority }
 
     /// Nothing typed or chosen is waiting to be written.
     pub fn is_clean(&self) -> bool { self.form() == self.base }
@@ -359,7 +369,7 @@ impl TaskPanel {
     fn hit_at(&self, x: f32, y: f32) -> Option<PHit> {
         let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         match h {
-            Some(PHit::Close | PHit::Delete) => h,
+            Some(PHit::Back | PHit::Close | PHit::Delete) => h,
             Some(_) if !self.body.contains(x, y) => None,
             h => h,
         }
@@ -394,7 +404,7 @@ impl TaskPanel {
             if o == Outcome::Changed { return self.flush_idle(); }
         }
         // leaving a text field writes what was typed
-        if was != new_focus && matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) && !matches!(h, Some(PHit::Close | PHit::Delete | PHit::RetryNotes)) {
+        if was != new_focus && matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) && !matches!(h, Some(PHit::Back | PHit::Close | PHit::Delete | PHit::RetryNotes)) {
             self.commit_step_text();
             if let TAct::Patch(i, p) = self.flush() { return TAct::Patch(i, p); }
         }
@@ -409,6 +419,7 @@ impl TaskPanel {
         let Some(p) = self.pressed.take() else { return TAct::Redraw };
         if self.hit_at(x, y).as_ref() != Some(&p) { return TAct::Redraw; }
         match p {
+            PHit::Back => { self.commit_step_text(); return TAct::Back; }
             PHit::Close => { self.commit_step_text(); return TAct::Close; }
             PHit::Delete => return TAct::Delete(self.id.clone()),
             PHit::RetryNotes => return self.retry_notes(),
@@ -659,7 +670,7 @@ impl TaskPanel {
                 KeyName::Escape => self.focus = PFoc::None,
                 _ => {}
             },
-            PFoc::None => { if *name == KeyName::Escape { return TAct::Close; } return TAct::Unused; }
+            PFoc::None => { if *name == KeyName::Escape { return if self.compact { TAct::Back } else { TAct::Close }; } return TAct::Unused; }
         }
         TAct::Redraw
     }
@@ -687,19 +698,25 @@ impl TaskPanel {
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics, focused: bool, today: NaiveDate, compact: bool) {
         self.today = today;
+        self.compact = compact;
         self.rect = r;
         self.hits.clear();
         let labels = self.labels();
         p.fill(r, pal.page);
-        p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
+        if !compact {
+            p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
+        }
         // the head stays; the rest scrolls
         let mut right = r.right() - 8.0;
         if compact {
-            let back = Rect::new(r.x + 12.0, r.y + 10.0, 76.0, 32.0);
-            let ix = super::kit::Ix::of(self.hover == Some(PHit::Close), self.pressed == Some(PHit::Close));
+            let back_w = (76.0 * m.text_scale.max(1.0)).max(p.measure(Face::Ui, m.text, "Back") + 40.0);
+            let back = Rect::new(r.x + 12.0, r.y + 10.0, back_w, 32.0);
+            let ix = super::kit::Ix::of(self.hover == Some(PHit::Back), self.pressed == Some(PHit::Back));
             super::kit::button(p, pal, super::kit::key("task-back"), back, Some(icons::BACK), "Back", super::kit::Role::Subtle, ix);
-            self.hits.push((PHit::Close, back));
-            p.text(Face::Semibold, m.text, back.right() + 14.0, back.cy(), "Task", pal.text, 120.0);
+            self.hits.push((PHit::Back, back));
+            let title_x = back.right() + 14.0;
+            let title_w = (right - 36.0 - title_x).max(0.0);
+            p.text(Face::Semibold, m.text, title_x, back.cy(), "Task", pal.text, title_w);
         } else {
             p.text(Face::Semibold, m.text, r.x + 16.0, r.y + 26.0, "Task", pal.text, 120.0);
             let close = Rect::new(right - 32.0, r.y + 10.0, 32.0, 32.0);
