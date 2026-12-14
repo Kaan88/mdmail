@@ -340,8 +340,8 @@ impl Shell {
         let mut lazy: Option<usize> = None;
         let items: Vec<MarkedItem<Pick>> = match &key {
             // tags: the tags part of the Folders page (there is no tag editor of its own yet)
+            Key::Account | Key::Section(Section::AcrossAccounts | Section::Favourites) => return,
             Key::Section(Section::Tags) | Key::TagGroup(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
-            Key::Section(Section::Favourites) => return,
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
             Key::Folder(id) | Key::Favourite(id) if id == PENDING || mail::is_virtual_folder(id) => return,
             Key::Folder(id) | Key::Favourite(id) => {
@@ -1574,7 +1574,7 @@ impl Shell {
                 match self.fm.reorder.release() {
                     Release::Click(id) if matches!(self.target(cx, x, y), Some(Target::TreeRow(i))
                         if self.tree.outline.visible().get(i).is_some_and(|r| r.id == Key::Folder(id.clone()))) => {
-                            self.open_folder(cx, &id);
+                            self.activate_tree_item(cx, Key::Folder(id));
                             self.finish_tree_press(cx);
                         }
                     Release::Drop { source, target } => self.reorder_folder(cx, source, target),
@@ -1675,12 +1675,12 @@ impl Shell {
         }
     }
 
-    fn drop_target_for(&self, key: &Key) -> Option<MailDrop> {
+    pub(super) fn drop_target_for(&self, key: &Key) -> Option<MailDrop> {
         let open = self.open.clone().unwrap_or_default();
         match key {
             Key::Folder(f) | Key::Favourite(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
-            Key::Section(_) | Key::TagGroup(_) => None,
+            Key::Account | Key::Section(_) | Key::TagGroup(_) => None,
         }
     }
 

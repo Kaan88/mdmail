@@ -301,6 +301,10 @@ pub enum Pick {
     SearchChip(crate::gsearch::ChipTerm),
     ClearSearchFilters,
     Acct(Acct),
+    /// Open a folder or tag from the folded list-title folder menu, or switch to the account menu.
+    NavFolder(String),
+    NavTag(String),
+    OpenAccountMenu(Rect),
     Do(Cmd),
     From(usize),
     ComposeFormat(crate::ui::composer_format::Format),
