@@ -2566,7 +2566,7 @@ impl Shell {
         // the message on screen goes at the click, its page too: the reader's own ground shows
         // until the next one is ready (then its skeleton, after `SHOW_AFTER`), never the one before
         if self.reader.guard.current() != Some(id) {
-            #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+            #[cfg(feature = "servo-reader")]
             self.upgrade_reader_to_servo_on_open(cx);
             self.page_away();
         }

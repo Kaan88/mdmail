@@ -1366,6 +1366,11 @@ impl Shell {
         self.rx.cards.webs.iter().any(|c| c.owner.is_some() && !c.web.layered())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn card_is_non_layered(&self, id: &str) -> bool {
+        self.rx.cards.webs.iter().any(|w| w.owner.as_deref() == Some(id) && !w.web.layered())
+    }
+
     pub(super) fn card_web_of(&self, tag: u32) -> Option<&MailWeb> {
         self.rx.cards.webs.iter().find(|w| w.tag == tag).map(|w| &w.web)
     }
@@ -1390,7 +1395,7 @@ impl Shell {
 
     /// Retires system-engine card pages when opening a new message/conversation after Servo
     /// has finished initializing (never called on a currently showing conversation).
-    #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+    #[cfg(feature = "servo-reader")]
     pub(super) fn release_non_servo_cards(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.rx.cards.webs.iter().any(|w| !w.web.is_servo()) { return false; }
         self.release_card_pages();

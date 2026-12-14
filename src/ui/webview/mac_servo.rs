@@ -14,6 +14,8 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::gfx::{Painter, Rect, Rgb};
@@ -99,8 +101,13 @@ pub struct ServoWeb {
     screen: Rc<Screen>,
     /// Current unguessable IPC token of the loaded shell; rotated on blocked -> allowed reload.
     shell_token: Rc<RefCell<String>>,
-    /// Per-view watchdog that trips if the shell fails to post `"shell"` in time.
-    _shell_watchdog: Rc<servo::ShellWatchdog>,
+    /// Generation of the active shell load (1 for initial load, incremented on each reload).
+    shell_gen: Arc<AtomicU64>,
+    /// Generation-specific watchdog that trips if the current shell load fails to post `"shell"`
+    /// in time; replaced (cancelling the previous timer) on rotated-token reloads (SM-10).
+    shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>>,
+    /// Cleared on Drop so queued crash/watchdog callbacks from a retired view are ignored (SL-16).
+    alive: Arc<AtomicBool>,
     /// The layer, until the page is let go of (`forget` removes it itself; `Drop` queues it
     /// for `servo::reap`).
     layer: Cell<Option<LayerId>>,
@@ -145,23 +152,19 @@ impl ServoWeb {
         });
         let heard = screen.clone();
         let ipc_token = shell_token.clone();
-        let watchdog = Rc::new(servo::ShellWatchdog::start(
-            servo::SHELL_START_TIMEOUT,
-            || {
-                crate::ui::post::hop(|sh, cx| {
-                    if servo::stopped("the Servo shell did not start in time") {
-                        sh.servo_check(cx);
-                    }
-                });
-            },
-        ));
-        let watchdog_cb = watchdog.clone();
+        let shell_gen = Arc::new(AtomicU64::new(1));
+        let shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>> = Rc::new(RefCell::new(None));
+        let alive = Arc::new(AtomicBool::new(true));
+        let watchdog_cb = shell_watchdog.clone();
+        let alive_ev = alive.clone();
         let view = View::new(FIRST_SIZE.0, FIRST_SIZE.1, scale, move |ev| match ev {
             Event::Message(m) => {
                 let tok = ipc_token.borrow().clone();
                 if let Some(b) = servo::shell_post(m, &tok) {
                     if b == "shell" {
-                        watchdog_cb.mark_ready();
+                        if let Some(w) = watchdog_cb.borrow().as_ref() {
+                            w.mark_ready();
+                        }
                         servo::mark_running();
                     }
                     ipc("", b);
@@ -187,6 +190,9 @@ impl ServoWeb {
             }
             Event::Loaded(_) | Event::Script(..) | Event::Console(_) => {}
             Event::Crashed(why) => {
+                if !alive_ev.load(Ordering::Acquire) {
+                    return;
+                }
                 eprintln!("mdmail: the Servo page stopped: {why}");
                 if servo::stopped(why) {
                     crate::ui::post::hop(|sh, cx| sh.servo_check(cx));
@@ -194,6 +200,7 @@ impl ServoWeb {
             }
         })?;
         screen.view.set(view.id());
+        arm_shell_watchdog(&shell_watchdog, 1, &shell_gen, &alive);
         view.set_remote(false);
         view.load(&crate::mailview::gtk_shell_html(&token));
         let layer = cx
@@ -203,7 +210,9 @@ impl ServoWeb {
             view,
             screen,
             shell_token,
-            _shell_watchdog: watchdog,
+            shell_gen,
+            shell_watchdog,
+            alive,
             layer: Cell::new(Some(layer)),
             size: Cell::new(FIRST_SIZE),
             scale: Cell::new(scale),
@@ -275,7 +284,12 @@ impl ServoWeb {
                 let Ok(new_token) = servo::token() else {
                     return false;
                 };
+                let next_gen = self
+                    .shell_gen
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1);
                 *self.shell_token.borrow_mut() = new_token.clone();
+                arm_shell_watchdog(&self.shell_watchdog, next_gen, &self.shell_gen, &self.alive);
                 self.remote_open.set(true);
                 self.view.set_remote(true);
                 self.view.load(&crate::mailview::gtk_shell_html(&new_token));
@@ -434,6 +448,8 @@ impl ServoWeb {
 
 impl Drop for ServoWeb {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        *self.shell_watchdog.borrow_mut() = None;
         self.screen.detach();
         if let Some(layer) = self.layer.take() {
             servo::retire(layer);
@@ -441,17 +457,47 @@ impl Drop for ServoWeb {
     }
 }
 
+/// Arms a fresh generation-specific shell watchdog on `slot`, cancelling any previous
+/// generation's watchdog and ignoring timeouts if this view was dropped or reloaded (SM-10).
+fn arm_shell_watchdog(
+    slot: &Rc<RefCell<Option<servo::ShellWatchdog>>>,
+    gen: u64,
+    current_gen: &Arc<AtomicU64>,
+    alive: &Arc<AtomicBool>,
+) {
+    // Drop any previous watchdog before arming the new generation.
+    *slot.borrow_mut() = None;
+    let alive_cb = alive.clone();
+    let gen_cb = current_gen.clone();
+    *slot.borrow_mut() = Some(servo::ShellWatchdog::start(
+        servo::SHELL_START_TIMEOUT,
+        move || {
+            let alive_ui = alive_cb.clone();
+            let gen_ui = gen_cb.clone();
+            crate::ui::post::hop(move |sh, cx| {
+                if !alive_ui.load(Ordering::Acquire) || gen_ui.load(Ordering::Acquire) != gen {
+                    return;
+                }
+                if servo::stopped("the Servo shell did not start in time") {
+                    sh.servo_check(cx);
+                }
+            });
+        },
+    ));
+}
+
 /// A message or conversation card page driven by Servo on macOS: holds the shell state, IPC
 /// queue, ground colour and input routing around [`ServoWeb`].
 pub struct ServoPage {
     view: ServoWeb,
     tag: u32,
+    reader_gen: u64,
     card_show: Rc<Cell<(u64, u64)>>,
     locked: Rc<Cell<bool>>,
     links_off: Rc<Cell<bool>>,
     link_check: bool,
     conv_on: bool,
-    at_y: Option<f32>,
+    at_y: Option<(f32, bool)>,
     pending: Vec<String>,
     seq: u64,
     ground: Rc<Cell<[u8; 3]>>,
@@ -460,6 +506,11 @@ pub struct ServoPage {
 
 impl ServoPage {
     pub fn create(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, servo::StartError> {
+        let reader_gen = if tag == 0 {
+            super::next_reader_gen()
+        } else {
+            0
+        };
         let locked = Rc::new(Cell::new(false));
         let links_off = Rc::new(Cell::new(false));
         let card_show = Rc::new(Cell::new((0u64, 0u64)));
@@ -484,7 +535,7 @@ impl ServoPage {
                     return;
                 }
             }
-            super::receive_page(tag, b, true, |n| {
+            super::receive_page_for(tag, reader_gen, b, true, |n| {
                 if ipc_show.get().0 == n {
                     ipc_show.set((n, n));
                 }
@@ -507,7 +558,7 @@ impl ServoPage {
             };
             let (allow, link) = super::navigation(&url, lock.get(), off);
             if let (0, Some(u)) = (tag, link) {
-                super::send_from(tag, WebEvent::Link(u));
+                super::send_from_for(tag, reader_gen, WebEvent::Link(u));
             }
             allow
         });
@@ -516,6 +567,7 @@ impl ServoPage {
         let mut page = Self {
             view,
             tag,
+            reader_gen,
             card_show,
             locked,
             links_off,
@@ -558,9 +610,13 @@ impl ServoPage {
         }
         self.run(format!("window.__bb.conv({on})"));
     }
-    pub fn at(&mut self, y: f32) {
-        self.at_y = Some(y);
-        self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
+        self.at_y = Some((y, keep_anchor));
+        self.run(format!(
+            "window.__bb.at({},{})",
+            y.max(0.0).round(),
+            if keep_anchor { 1 } else { 0 }
+        ));
     }
     pub fn set_links_off(&self, on: bool) {
         self.links_off.set(on);
@@ -586,9 +642,12 @@ impl ServoPage {
             if self.conv_on {
                 self.pending.push("window.__bb.conv(true)".into());
             }
-            if let Some(y) = self.at_y {
-                self.pending
-                    .push(format!("window.__bb.at({})", y.max(0.0).round()));
+            if let Some((y, keep_anchor)) = self.at_y {
+                self.pending.push(format!(
+                    "window.__bb.at({},{})",
+                    y.max(0.0).round(),
+                    if keep_anchor { 1 } else { 0 }
+                ));
             }
             if self.link_check {
                 self.pending.push("window.__bb.linkCheck(true)".into());
@@ -706,14 +765,19 @@ impl ServoPage {
         self.view.focus(into);
     }
 
+    pub fn reader_gen(&self) -> u64 {
+        self.reader_gen
+    }
+
     pub fn servo_key(&self, key: &KeyPress) -> bool {
         if !self.view.has_keyboard() {
             return false;
         }
         match servo::classify_key(key) {
             servo::ServoKeyAction::Accelerator { name, mods, repeat } => {
-                super::send_input(
+                super::send_input_for(
                     self.tag,
+                    self.reader_gen,
                     self.card_show.get().1,
                     WebEvent::Key { name, mods, repeat },
                 );

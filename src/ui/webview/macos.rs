@@ -1,8 +1,8 @@
 //! macOS HTML views: WKWebView inside AppKit child slots (default) and opt-in Servo AppKit
 //! composition layers (`servo-reader`, `mac_servo.rs`).
 use super::{
-    file_tag, frame_navigation_allowed, receive_page, send_from, send_input, FileFailure, Place,
-    WebEvent,
+    file_tag, frame_navigation_allowed, next_reader_gen, receive_page_for, send_from,
+    send_from_for, send_input_for, FileFailure, Place, WebEvent,
 };
 use crate::ui::{post, Msg};
 use mdshared_ui::child_window::{Id, Visibility};
@@ -79,6 +79,7 @@ fn resource(
 
 struct NativeKeys {
     tag: Rc<Cell<u32>>,
+    reader_gen: u64,
     show: Rc<Cell<(u64, u64)>>,
     file: bool,
     file_undo: Rc<Cell<bool>>,
@@ -110,8 +111,9 @@ extern "C" fn mdmail_wk_key(context: *const c_void, vk: u32, flags: u8, repeat: 
     let Some((name, mods)) = key else {
         return false;
     };
-    send_input(
+    send_input_for(
         keys.tag.get(),
+        keys.reader_gen,
         keys.show.get().1,
         WebEvent::Key { name, mods, repeat },
     );
@@ -144,6 +146,7 @@ struct WebKitView {
     pending: Vec<String>,
     seq: u64,
     previews: u64,
+    reader_gen: u64,
 }
 
 impl WebKitView {
@@ -156,6 +159,7 @@ impl WebKitView {
             ViewKind::Mail(tag) => (tag, false, false),
             ViewKind::File { pdf } => (0, true, pdf),
         };
+        let reader_gen = if tag == 0 && !is_file { next_reader_gen() } else { 0 };
         let file = is_file.then(|| Arc::new(Mutex::new(None::<FilePage>)));
         let resource_file = file.clone();
         let nav_file = file.clone();
@@ -164,6 +168,7 @@ impl WebKitView {
         let current_file = file.clone();
         let keys = Box::new(NativeKeys {
             tag: Rc::new(Cell::new(tag)),
+            reader_gen,
             show: Rc::new(Cell::new((0, 0))),
             file: is_file,
             file_undo: Rc::new(Cell::new(false)),
@@ -262,7 +267,7 @@ impl WebKitView {
                         return;
                     }
                 }
-                receive_page(tag, body, true, |n| {
+                receive_page_for(tag, reader_gen, body, true, |n| {
                     if n == show.get().0 {
                         show.set((n, n));
                     }
@@ -318,11 +323,12 @@ impl WebKitView {
             pending: Vec::new(),
             seq: 0,
             previews: 0,
+            reader_gen,
         })
     }
 
     pub fn reader_gen(&self) -> u64 {
-        0
+        self.reader_gen
     }
     pub fn set_file_undo(&self, enabled: bool) {
         self.keys.file_undo.set(enabled);
@@ -496,8 +502,8 @@ impl WebKitView {
             return Err("The file is still loading.".into());
         }
         self.previews += 1;
-        let (n, tag) = (self.previews, self.keys.tag.get());
-        let done: Snapshot = Box::new(move |result| send_from(tag, WebEvent::Preview(n, result)));
+        let (n, tag, reader_gen) = (self.previews, self.keys.tag.get(), self.reader_gen);
+        let done: Snapshot = Box::new(move |result| send_from_for(tag, reader_gen, WebEvent::Preview(n, result)));
         let handle = self.view.webview();
         // SAFETY: this live view is called on its UI thread. The callback takes
         // ownership exactly once, even when WebKit cannot render the snapshot.
@@ -561,12 +567,16 @@ impl MailWeb {
         #[cfg(feature = "servo-reader")]
         if let ViewKind::Mail(tag) = kind {
             if super::servo::wanted() {
-                match super::mac_servo::ServoPage::create(cx, tag) {
-                    Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
-                    Err(super::servo::StartError::Starting) => {}
-                    Err(super::servo::StartError::Failed(e)) => {
-                        eprintln!("mdmail: the Servo page could not be made ({e}); WKWebView shows it");
+                if super::servo::is_ready() {
+                    match super::mac_servo::ServoPage::create(cx, tag) {
+                        Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
+                        Err(super::servo::StartError::Starting) => {}
+                        Err(super::servo::StartError::Failed(e)) => {
+                            eprintln!("mdmail: the Servo page could not be made ({e}); WKWebView shows it");
+                        }
                     }
+                } else {
+                    super::servo::warm_up();
                 }
             }
         }
@@ -685,11 +695,11 @@ impl MailWeb {
         }
     }
 
-    pub fn at(&mut self, y: f32) {
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
         match &mut self.engine {
-            Engine::WebKit(w) => w.at(y),
+            Engine::WebKit(w) => w.at(y, keep_anchor),
             #[cfg(feature = "servo-reader")]
-            Engine::Servo(s) => s.at(y),
+            Engine::Servo(s) => s.at(y, keep_anchor),
         }
     }
 
@@ -738,6 +748,14 @@ impl MailWeb {
             Engine::WebKit(w) => w.scroll(key),
             #[cfg(feature = "servo-reader")]
             Engine::Servo(s) => s.scroll(key),
+        }
+    }
+
+    pub fn reader_gen(&self) -> u64 {
+        match &self.engine {
+            Engine::WebKit(w) => w.reader_gen(),
+            #[cfg(feature = "servo-reader")]
+            Engine::Servo(s) => s.reader_gen(),
         }
     }
 

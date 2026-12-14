@@ -837,7 +837,7 @@ impl Shell {
                 self.run_with_web_key_replay(|sh| {
                     sh.event(cx, Event::Key(press));
                 });
-                #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+                #[cfg(feature = "servo-reader")]
                 if self.focus.focused() != Some(Fid::Reader) || !self.reader_shown() || self.composer.is_some() {
                     self.blur_servo_pages();
                 }
@@ -1095,7 +1095,8 @@ impl Shell {
             self.rx.web_cover = cover;
             if open { self.rx.parked_shows = self.page_shows(); }
         }
-        let covered_cards = self.reader.card_slots.iter().filter(|card| self.rx.web_cover.covers(card.slot))
+        let covered_cards = self.reader.card_slots.iter()
+            .filter(|card| self.card_is_non_layered(&card.id) && self.rx.web_cover.covers(card.slot))
             .map(|card| card.id.clone()).collect::<Vec<_>>();
         changed |= self.reader.covered_cards != covered_cards;
         // the newly covered cards ask for their own pictures (WKWebView: no synchronous capture)
