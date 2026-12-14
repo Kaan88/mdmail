@@ -148,7 +148,7 @@ planned, or delete it:
   whole message white. `dark_mail::resolve_color_scheme_media` already pins the mail's
   `prefers-color-scheme` queries to the app theme, so the cause is elsewhere (the dark-mail pass running
   in light mode, another dark-mode selector, or a background the renderer reads wrongly); not traced yet.
-  Owner screenshots: `.claude/release-0.15-state/todo-light-mode-dark-body/` (local).
+  Reproduce with a Discourse notification email (owner's screenshots of 2026-12-14 were not kept).
 
 
 ## Owner todos (2026-12-11)
