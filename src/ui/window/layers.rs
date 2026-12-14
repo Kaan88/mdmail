@@ -115,7 +115,14 @@ impl Shell {
         self.rx.page_ptr.point = point;
         for o in out {
             match o {
-                li::PtrOut::Send { page, kind, data, at, held } => self.send_page(cx, page, kind, data, at, held),
+                li::PtrOut::Send { page, kind, data, at, held } => {
+                    if matches!(page, PageRef::Reader | PageRef::Card(_))
+                        && matches!(kind, MouseKind::Down(_) | MouseKind::Double(_) | MouseKind::Wheel | MouseKind::HWheel)
+                    {
+                        self.engage_reader();
+                    }
+                    self.send_page(cx, page, kind, data, at, held);
+                }
                 li::PtrOut::Cursor(page) => if let Some(w) = self.page_web(page) { w.show_page_cursor(cx); },
                 // into a page from the window: the window's hovers and tooltip go, as when the
                 // pointer went into a child window

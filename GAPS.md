@@ -284,6 +284,7 @@ planned, or delete it:
   per-address `GEO` coordinates and `TZ` time zones on `ADR` parameters (plus vCard 3.0 top-level fallback); and
   nickname `PREF`/contexts/labels and organization contexts/units/sortAs. Older than 0.15.0 (fixloop #68 round 6,
   R6-3/R6-4/R6-6).
+- Done in 0.16.0 (#76): **Keep reading when the window narrows** (`docs/mockups/fx-mail-narrow-reader.html`).
 - Done in 0.16.0 (#75): **Smallest window (520 × 480).** Attach from Files keeps file names, Search filters keep
   their footer in the window, People rows no longer overlap a long address, and the phishing warning shows in full.
 

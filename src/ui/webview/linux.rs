@@ -445,8 +445,8 @@ impl MailWeb {
     pub fn conv(&mut self, on: bool) {
         self.run(format!("window.__bb.conv({on})"));
     }
-    pub fn at(&mut self, y: f32) {
-        self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
+        self.run(format!("window.__bb.at({},{})", y.max(0.0).round(), if keep_anchor { 1 } else { 0 }));
     }
     pub fn set_links_off(&mut self, on: bool) {
         self.links_off = on;
