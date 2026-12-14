@@ -1443,6 +1443,13 @@ mod imp {
             }
         }
 
+        /// The page is Servo's.
+        pub fn is_servo(&self) -> bool {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(_) = &self.engine { return true; }
+            false
+        }
+
         /// A Servo page has the keyboard (the window passes it its keys).
         pub fn servo_has_keyboard(&self) -> bool {
             match &self.engine {

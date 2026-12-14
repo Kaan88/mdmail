@@ -161,6 +161,36 @@ impl Shell {
         }
     }
 
+    /// Servo stopped (a page crashed): every Servo page goes, and the pages are made again with
+    /// the system engine: the open message's at once (its text shows while WebView2 starts), the
+    /// cards' when they are next shown.
+    #[cfg(feature = "servo-reader")]
+    pub(crate) fn servo_check(&mut self, cx: &mut Cx<'_, Msg>) {
+        if webview::servo_pages() { return; }
+        let keyed = self.web.iter().chain(self.card_webs()).any(|w| w.is_servo() && w.servo_has_keyboard());
+        if keyed {
+            self.rx.web_focus = false;
+            self.rx.page_keys = Default::default();
+        }
+        let mut any = false;
+        if self.web.as_ref().is_some_and(MailWeb::is_servo) {
+            if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+            self.reader.html = false;
+            self.reader_resume_html(cx);
+            any = true;
+        }
+        if self.card_webs().any(MailWeb::is_servo) { any |= self.release_layered_cards(cx); }
+        if any {
+            self.rx.page_ptr = PagePointer::default();
+            self.status = status::Status::warning("The Servo message engine stopped, so messages use the system engine until mdmail restarts.");
+            cx.request_redraw_all();
+        }
+    }
+
     /// The shown Servo page that has the keyboard.
     #[cfg(feature = "servo-reader")]
     fn keyed_servo(&self) -> Option<&MailWeb> {

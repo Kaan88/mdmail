@@ -672,7 +672,7 @@ impl Shell {
     }
 
     #[cfg(windows)]
-    fn reader_resume_html(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn reader_resume_html(&mut self, cx: &mut Cx<'_, Msg>) {
         // Make the page for the message currently open, even if selection changed during startup.
         if self.reader.is_ready() && crate::current_state().is_some_and(|(html, ..)| html) && !self.reader.html {
             self.reader.html = self.web_ok(cx);

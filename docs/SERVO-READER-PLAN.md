@@ -257,7 +257,21 @@ Kept current on the branch, so a new session can pick up from it.
   The reader probe's `web.layers.servo` says the engine's state. Windows is type-checked here
   with `cargo check --target x86_64-pc-windows-msvc` (clang-cl for ring, with stub C headers);
   not yet run on Windows.
-- Next: run it on Windows (the CI artifact `mdmail-servo-windows`, with `MDMAIL_WEBVIEW=servo`);
-  then step 3 (what a page may load and where its links go, checked against WebView2's), step 5
-  (keys while the page has the keyboard: `accel_key` first, the rest to Servo; copy; the body
-  menu), and a crashed page falling back to the system engine (step 7).
+- Done (step 5, without the body menu): keys. The window passes its keys and typed text to the
+  shown Servo page that has the keyboard (`Shell::servo_keys`, `MailWeb::servo_key`): the window's
+  own shortcuts come back as from a WebView2 page (`accel_of` mirrors `accel_key`, tested over all
+  keys), Ctrl+C copies the page's selection (`SELECTION_JS`, the message's frame included), the
+  rest are pressed in the page (`dom_key`). A press outside the page takes its keyboard back; a
+  popup over the pages takes it as for WebView2 (`page_keys.rs`). Tested in Servo: a drag selects
+  the message's text, a click clears it, Ctrl+A in the page selects it.
+- Done (step 7): the setting, Settings > Reading > Message engine, "System (default)" or "Servo
+  (experimental)" (`desktop.messageEngine`, an index, this device only; Windows builds with the
+  feature), read once a run; `MDMAIL_WEBVIEW=servo` or `system` says before it. A page that
+  crashes stops Servo for the rest of the run (`servo::stopped`): the window lets go of every
+  Servo page and makes them again with WebView2 (`Shell::servo_check`), with a warning in the
+  status line. A screen reader turns the layers off and with them Servo (`layers_check` takes
+  the Servo pages too, as layers). Changed from the plan: a crash moves every page, not only the
+  crashed view's, because one Servo runs them all.
+- Next: run it on Windows (the CI artifact `mdmail-servo-windows`, with the setting or
+  `MDMAIL_WEBVIEW=servo`); then step 3 (what a page may load and where its links go, checked
+  against WebView2's), and the body menu.

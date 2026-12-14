@@ -83,6 +83,8 @@ enum State {
 thread_local! {
     static STATE: RefCell<State> = const { RefCell::new(State::Untried) };
     static HANDLERS: RefCell<HashMap<u64, Handler>> = RefCell::new(HashMap::new());
+    /// Why the Servo pages stopped for the rest of the run (a page crashed).
+    static STOPPED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// A wake asked for and not yet run: one hop for any number of wakes.
@@ -141,6 +143,7 @@ pub fn started() -> bool { STATE.with(|s| matches!(*s.borrow(), State::Ready(_))
 
 /// For the automation's `reader` probe: "servo", "servo untried" or "servo failed: why".
 pub fn status() -> String {
+    if let Some(why) = STOPPED.with(|s| s.borrow().clone()) { return format!("servo stopped: {why}"); }
     STATE.with(|s| match &*s.borrow() {
         State::Ready(_) => "servo".into(),
         State::Untried => "servo untried".into(),
@@ -180,12 +183,38 @@ pub fn spin() {
     if let Some(api) = api { unsafe { (api.spin)() } }
 }
 
-/// Whether the message pages are to be Servo's: asked for (`MDMAIL_WEBVIEW=servo`; the setting
-/// comes with the plan's step 7) and the engine has not failed to start.
+/// The setting of the engine the message pages use (Settings > Reading, Windows): its index,
+/// 0 the system's (WebView2, the default) and 1 Servo's. It applies from the next start.
+pub const ENGINE_KEY: &str = crate::settings::MESSAGE_ENGINE_KEY;
+
+/// Whether Servo is asked for: `MDMAIL_WEBVIEW` (`servo`, or `system` for the system's) over
+/// the setting's index.
+fn asked(env: Option<&str>, setting: i64) -> bool {
+    match env.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("servo") => true,
+        Some(v) if v.eq_ignore_ascii_case("system") || v.eq_ignore_ascii_case("webview2") => false,
+        _ => setting == 1,
+    }
+}
+
+/// Whether the message pages are to be Servo's: asked for (the setting, or `MDMAIL_WEBVIEW`, read
+/// once a run) and the engine has not failed to start.
 pub fn wanted() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("MDMAIL_WEBVIEW").is_ok_and(|v| v.eq_ignore_ascii_case("servo")))
+    *ASKED.get_or_init(|| asked(std::env::var("MDMAIL_WEBVIEW").ok().as_deref(), crate::settings::int_pref(ENGINE_KEY, 0)))
         && STATE.with(|s| !matches!(*s.borrow(), State::Failed(_)))
+        && STOPPED.with(|s| s.borrow().is_none())
+}
+
+/// A Servo page crashed: the message pages are the system engine's for the rest of the run
+/// (the plan's step 7). True the first time.
+pub fn stopped(why: &str) -> bool {
+    STOPPED.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.is_some() { return false; }
+        *s = Some(if why.is_empty() { "a page crashed".into() } else { why.to_string() });
+        true
+    })
 }
 
 /// The newest frame of view `id` (as [`View::frame`]), for a handler that has only the id.
@@ -576,6 +605,17 @@ mod tests {
         tall.mouse(mouse(MouseKind::HWheel, 120, 1.0), (100.0, 100.0), 0);
         spin_until(Duration::from_secs(5), || { at = scrolled(); at.0 > 0.0 });
         assert!(at.0 > 0.0, "a notch right scrolls right: {at:?}");
+    }
+
+    #[test]
+    fn the_environment_says_before_the_setting() {
+        assert!(!asked(None, 0));
+        assert!(asked(None, 1));
+        assert!(!asked(None, 7), "an unknown index is the system's");
+        assert!(asked(Some("Servo"), 0));
+        assert!(!asked(Some("system"), 1));
+        assert!(!asked(Some("WebView2"), 1));
+        assert!(asked(Some(""), 1), "an empty variable leaves the setting");
     }
 
     #[test]

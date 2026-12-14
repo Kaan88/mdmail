@@ -197,6 +197,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "sendDelaySeconds" => &["Undo", WARNINGS],
         "attachmentReminderEnabled" | "emptySubjectWarningEnabled" => &[WARNINGS],
         "emailAlwaysLightMode" => &["Light background for messages"],
+        crate::settings::MESSAGE_ENGINE_KEY => &["WebView2", "Servo", "Browser engine", "Rendering engine"],
         "calendarHoverPreview" => &["Event previews in the calendar"],
         "showPreview" => &["Conversations and preview lines", "Preview lines"],
         "markAsReadDelay" => &["Marking mail as read"],

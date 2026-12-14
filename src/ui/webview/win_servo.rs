@@ -167,7 +167,11 @@ impl ServoWeb {
             }
             // the shell routes link clicks itself (`link:`); a refused navigation says nothing more
             Event::Navigate(_) | Event::Loaded(_) | Event::Script(..) | Event::Console(_) => {}
-            Event::Crashed(why) => eprintln!("mdmail: the Servo page stopped: {why}"),
+            // the system's engine for the rest of the run: the window makes its pages again
+            Event::Crashed(why) => {
+                eprintln!("mdmail: the Servo page stopped: {why}");
+                if servo::stopped(&why) { crate::ui::post::hop(|sh, cx| sh.servo_check(cx)); }
+            }
         })?;
         screen.view.set(view.id());
         view.set_remote(false);
