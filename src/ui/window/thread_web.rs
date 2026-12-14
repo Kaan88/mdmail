@@ -942,6 +942,15 @@ impl Shell {
 
     /// Card `id`'s message landed: its body (if the card is still expanded), then what waited
     /// for it (an answer, a draft).
+    /// Whether HTML pages can be embedded in this window: either through native child windows
+    /// or through composition layers when Servo is selected (e.g. Linux native Wayland).
+    pub(super) fn page_embedding(&self, cx: &Cx<'_, Msg>) -> bool {
+        if cx.child_window_capabilities().embedding { return true; }
+        #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+        if webview::servo_pages() && cx.layer_capabilities().embedding { return true; }
+        false
+    }
+
     fn card_landed(&mut self, cx: &mut Cx<'_, Msg>, id: &str, res: Result<(Arc<Value>, crate::Prepared), String>, hide_inline: bool, client: Option<&jmap::Client>) {
         let me = self.me();
         match res {
@@ -953,7 +962,7 @@ impl Shell {
                     super::reading::fill_security(&mut b.head, id, &m, client, self.demo);
                 }
                 self.rx.cards.prepared.insert(id.to_string(), prep);
-                self.update_card_page_intents(cx.child_window_capabilities().embedding);
+                self.update_card_page_intents(self.page_embedding(cx));
                 if self.rx.cards.draft.as_deref() == Some(id) {
                     self.rx.cards.draft = None;
                     if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft(cx, &m); }
@@ -1098,7 +1107,7 @@ impl Shell {
         }
     }
 
-    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
     pub(super) fn retire_failed_card_views(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.rx.cards.webs.iter().any(|page| page.web.process_failed()) { return; }
         self.release_card_pages();
@@ -1108,7 +1117,7 @@ impl Shell {
     }
 
     fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
-        let embedding = cx.child_window_capabilities().embedding;
+        let embedding = self.page_embedding(cx);
         let want = self.planned_card_pages(&self.reader.other_open(), embedding);
         let bg = crate::mailview::reader_bg();
         let prefs = settings::snapshot();
@@ -1200,7 +1209,7 @@ impl Shell {
     fn spare_card_web(&mut self, cx: &mut Cx<'_, Msg>) {
         let c = &self.rx.cards;
         if c.moving || c.error.is_some() || c.webs.len() >= POOL_MAX || c.webs.iter().any(|w| w.owner.is_none()) { return; }
-        if !self.reader.is_ready() || !self.cards_web_ok(cx.child_window_capabilities().embedding) { return; }
+        if !self.reader.is_ready() || !self.cards_web_ok(self.page_embedding(cx)) { return; }
         // never while another page is still starting (making a WebView2 then blocked the window
         // for seconds, live): the reader's own page and every card page have their shell, and the
         // conversation has been open a moment
@@ -1244,9 +1253,11 @@ impl Shell {
                 (Some(s), Some(_)) => {
                     if (s.top - w.at).abs() >= 0.5 { w.web.at(s.top); w.at = s.top; }
                     #[cfg(not(target_os = "macos"))]
-                    let covered = self.reader.covered_cards.contains(&s.id) || self.rx.web_cover.covers(s.slot)
-                        // layers: a still shows only for a screenshot
-                        || (webview::layers_active() && self.reader.card_stills);
+                    let covered = if w.web.layered() {
+                        self.reader.card_stills
+                    } else {
+                        self.reader.covered_cards.contains(&s.id) || self.rx.web_cover.covers(s.slot)
+                    };
                     #[cfg(target_os = "macos")]
                     let covered = self.rx.web_cover.covers(s.slot);
                     // not on screen before its shell page loaded: nothing of it has drawn (R4)
@@ -1269,9 +1280,9 @@ impl Shell {
         }
     }
 
-    /// Layers (Windows): during the draw, after the content, each card page that shows in its
+    /// Layers: during the draw, after the content, each card page that shows in its
     /// card's slot (the same pages `place_card_webs` shows after the frame).
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
     pub(super) fn put_card_layers(&self, cx: &mut Cx<'_, Msg>, p: &mut mdshared_ui::gfx::Painter) {
         let on = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
         if !on || self.reader.card_stills { return; }
@@ -1283,7 +1294,7 @@ impl Shell {
     }
 
     /// Layers: the card pages shown in the last frame, by tag, with their slots.
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
     pub(super) fn card_pages_shown(&self) -> Vec<(u32, Rect)> {
         self.rx.cards.webs.iter().filter_map(|w| Some((w.tag, w.web.page_slot()?))).collect()
     }
@@ -1292,14 +1303,14 @@ impl Shell {
         self.rx.cards.webs.iter().find(|w| w.tag == tag).map(|w| &w.web)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
     pub(super) fn card_webs(&self) -> impl Iterator<Item = &MailWeb> { self.rx.cards.webs.iter().map(|w| &w.web) }
 
     #[cfg(feature = "servo-reader")]
     pub(super) fn tagged_card_webs(&self) -> impl Iterator<Item = (u32, &MailWeb)> { self.rx.cards.webs.iter().map(|w| (w.tag, &w.web)) }
 
     /// Layers were turned off: the layered card pages go (the cards make windowed ones).
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
     pub(super) fn release_layered_cards(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.rx.cards.webs.iter().any(|w| w.web.layered()) { return false; }
         self.release_card_pages();

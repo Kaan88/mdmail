@@ -13,7 +13,7 @@
 //! carries every frame's posts the same way, so the token tells the shell's own apart) and route
 //! link clicks themselves (`card=true`), since a new window is refused without its address.
 
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 
 #[path = "../../../engines/servo/src/abi.rs"]
 mod abi;
@@ -45,10 +45,26 @@ const FILE: &str = "libmdmail_servo.dylib";
 const FILE: &str = "libmdmail_servo.so";
 
 /// Where the library is: `MDMAIL_SERVO_LIBRARY` (a build or test that keeps it elsewhere), else
-/// next to the exe.
+/// next to the exe, or in the bundle's sibling library folder (`../lib` in a Linux AppImage,
+/// `../Frameworks` in a macOS `.app`).
 fn library_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MDMAIL_SERVO_LIBRARY") { return Some(PathBuf::from(p)); }
-    Some(std::env::current_exe().ok()?.parent()?.join(FILE))
+    let exe = std::env::current_exe().ok()?;
+    resolve_library_path(exe.parent()?)
+}
+
+fn resolve_library_path(exe_dir: &std::path::Path) -> Option<PathBuf> {
+    let beside = exe_dir.join(FILE);
+    if beside.is_file() { return Some(beside); }
+    #[cfg(target_os = "linux")]
+    if let Some(lib) = exe_dir.parent().map(|p| p.join("lib").join(FILE)).filter(|p| p.is_file()) {
+        return Some(lib);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(fw) = exe_dir.parent().map(|p| p.join("Frameworks").join(FILE)).filter(|p| p.is_file()) {
+        return Some(fw);
+    }
+    Some(beside)
 }
 
 /// What one view hears from the engine.
@@ -87,6 +103,40 @@ thread_local! {
     static SHELL_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why the Servo pages stopped for the rest of the run (a page crashed).
     static STOPPED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// On non-Windows platforms, composition layers are used exclusively for Servo pages.
+    #[cfg(not(windows))]
+    static LAYER_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Layers of Servo pages dropped without the window at hand (reaped at the next draw).
+    #[cfg(not(windows))]
+    static RETIRED: RefCell<Vec<mdshared_ui::host::LayerId>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `window.ipc.postMessage(body)` from a Servo page (the shell's token already stripped).
+#[cfg(not(windows))]
+pub type Ipc = Rc<dyn Fn(&str, &str)>;
+/// A top-level navigation to `url` refused by Servo: returns whether it would have been allowed.
+#[cfg(not(windows))]
+pub type Navigation = Rc<dyn Fn(String) -> bool>;
+
+/// Marks that a Servo composition layer is active (non-Windows).
+#[cfg(not(windows))]
+pub(super) fn layer_made() { LAYER_ON.with(|on| on.set(true)); }
+
+/// Whether Servo composition layers are active on this platform (non-Windows).
+#[cfg(not(windows))]
+pub fn layers_active() -> bool { LAYER_ON.with(std::cell::Cell::get) && wanted() }
+
+/// Schedules a dropped Servo page's layer to be removed from the host at the next draw.
+#[cfg(not(windows))]
+pub(super) fn retire(layer: mdshared_ui::host::LayerId) { RETIRED.with(|r| r.borrow_mut().push(layer)); }
+
+/// Removes layers of Servo pages that were dropped without the window at hand.
+#[cfg(not(windows))]
+pub fn reap(cx: &mut mdshared_ui::host::Cx<'_, crate::ui::Msg>) {
+    let gone = RETIRED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    if gone.is_empty() { return; }
+    for layer in gone { cx.remove_layer(layer); }
+    let _ = cx.commit_layers();
 }
 
 /// A wake asked for and not yet run: one hop for any number of wakes.
@@ -189,8 +239,9 @@ pub fn spin() {
     if let Some(api) = api { unsafe { (api.spin)() } }
 }
 
-/// The setting of the engine the message pages use (Settings > Reading, Windows): its index,
-/// 0 the system's (WebView2, the default) and 1 Servo's. It applies from the next start.
+/// The setting of the engine the message pages use (Settings > Reading): its index,
+/// 0 the system's (WebView2 / WebKitGTK / WKWebView, the default) and 1 Servo's.
+/// It applies from the next start.
 pub const ENGINE_KEY: &str = crate::settings::MESSAGE_ENGINE_KEY;
 
 /// Whether Servo is asked for: `MDMAIL_WEBVIEW` (`servo`, or `system` for the system's) over
@@ -198,7 +249,11 @@ pub const ENGINE_KEY: &str = crate::settings::MESSAGE_ENGINE_KEY;
 fn asked(env: Option<&str>, setting: i64) -> bool {
     match env.map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("servo") => true,
-        Some(v) if v.eq_ignore_ascii_case("system") || v.eq_ignore_ascii_case("webview2") => false,
+        Some(v) if v.eq_ignore_ascii_case("system")
+            || v.eq_ignore_ascii_case("webview2")
+            || v.eq_ignore_ascii_case("webkit")
+            || v.eq_ignore_ascii_case("webkitgtk")
+            || v.eq_ignore_ascii_case("wkwebview") => false,
         _ => setting == 1,
     }
 }
@@ -658,7 +713,15 @@ mod tests {
         assert!(asked(Some("Servo"), 0));
         assert!(!asked(Some("system"), 1));
         assert!(!asked(Some("WebView2"), 1));
+        assert!(!asked(Some("WebKitGTK"), 1));
+        assert!(!asked(Some("WKWebView"), 1));
         assert!(asked(Some(""), 1), "an empty variable leaves the setting");
+    }
+
+    #[test]
+    fn library_path_falls_back_to_beside_exe() {
+        let dir = std::env::temp_dir().join("mdmail-servo-path-nonexistent");
+        assert_eq!(resolve_library_path(&dir), Some(dir.join(FILE)));
     }
 
     #[test]

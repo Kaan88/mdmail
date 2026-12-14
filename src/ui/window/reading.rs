@@ -515,8 +515,8 @@ pub struct Rx {
     pub code: Option<crate::ui::code_dialog::CodeDialog>,
     /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
     pub cards: super::thread_web::Pool,
-    /// Layers (Windows): where the pointer is among the pages (`window/layers.rs`).
-    #[cfg(windows)]
+    /// Layers: where the pointer is among the pages (`window/layers.rs`).
+    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
     pub(super) page_ptr: super::layers::PagePointer,
 }
 
@@ -671,7 +671,7 @@ impl Shell {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
     pub(super) fn reader_resume_html(&mut self, cx: &mut Cx<'_, Msg>) {
         // Make the page for the message currently open, even if selection changed during startup.
         if self.reader.is_ready() && crate::current_state().is_some_and(|(html, ..)| html) && !self.reader.html {
@@ -876,9 +876,9 @@ impl Shell {
     /// What the open message's slot shows while its page is held (`held_ground`), for the draw.
     pub(super) fn reader_ground(&self) -> Option<[u8; 3]> {
         if !self.page_layered() { return None; }
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
         let last = self.rx.page_on.as_ref().and(self.web.as_ref()).map(MailWeb::ground);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
         let last = None;
         held_ground(&self.reader.shown, self.reader.web_waiting, self.reader.web_fresh, self.rx.page_asked, last)
     }
@@ -889,11 +889,11 @@ impl Shell {
         page_hold_woke(&mut self.timers, held, self.rx.page_since);
     }
 
-    /// The open message's page is a composition layer (Windows) that can be held.
+    /// The open message's page is a composition layer that can be held.
     fn page_layered(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
         { self.web.as_ref().is_some_and(MailWeb::can_hold) }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
         { false }
     }
 
@@ -930,7 +930,13 @@ impl Shell {
     /// Native children need only yield the slots an in-window popup actually paints over. Pages
     /// shown as layers (Windows) yield nothing: what is drawn over them shows over them.
     fn web_overlays(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
-        if webview::layers_active() { return WebCover::default(); }
+        // When every active view in the current pane is a composition layer, nothing needs
+        // parking under popups. Keep overlays computed for a non-layered Files preview child.
+        if webview::layers_active()
+            && (self.view != RailItem::Files || self.files_web().is_none_or(MailWeb::layered))
+        {
+            return WebCover::default();
+        }
         self.overlay_cover(p, w, h)
     }
 
@@ -1048,7 +1054,7 @@ impl Shell {
 
     /// Capture the last frame before parking a child under an overlay.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>, _p: &mut Painter, _w: f32, _h: f32) {
-        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
         if self.web.as_ref().is_some_and(MailWeb::process_failed) {
             if let Some(web) = self.web.take() { web.forget(cx); }
             self.rx.shell_ready = false;
@@ -1059,7 +1065,7 @@ impl Shell {
             self.rx.place = None;
             self.rx.preview = None;
         }
-        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
         self.retire_failed_card_views(cx);
         // the page is a native child: left in place it would hide a popup and take its pointer.
         // Only the pages a popup meets are parked (with their stills); the others stay live.
@@ -1113,11 +1119,11 @@ impl Shell {
         self.rx.covered = covered;
     }
 
-    /// The automation's view of the pages as layers (Windows; null elsewhere).
+    /// The automation's view of the pages as layers (null where layers are not built).
     fn layers_probe(&self) -> Value {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
         { self.layers_state() }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
         { Value::Null }
     }
 
@@ -1149,13 +1155,16 @@ impl Shell {
         self.apply_timers(cx);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
         if self.page_hold_now() { w.hold(cx); self.rx.place = Some(Place::Parked); return; }
         let slot = self.reader_page_slot(f);
         // layers: a still shows only for a screenshot (the page is not in the frame's pixels)
         #[cfg(not(target_os = "macos"))]
-        let covered = self.rx.covered || slot.is_some_and(|slot| self.rx.web_cover.covers(slot))
-            || (webview::layers_active() && self.reader.show_still);
+        let covered = if w.layered() {
+            self.reader.show_still
+        } else {
+            self.rx.covered || slot.is_some_and(|slot| self.rx.web_cover.covers(slot))
+        };
         #[cfg(target_os = "macos")]
         let covered = slot.is_some_and(|slot| self.rx.web_cover.covers(slot));
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), covered);

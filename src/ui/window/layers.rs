@@ -1,6 +1,6 @@
-//! The message pages as composition layers (Windows; `webview/win_layer.rs`): where they go in
-//! each frame, the pointer they get from the window, their cursor, and what happens when the
-//! host's layers are made again or turned off.
+//! The message pages as composition layers (Windows `win_layer.rs` / `win_servo.rs`, Linux
+//! `linux_servo.rs`): where they go in each frame, the pointer they get from the window, their
+//! cursor, and what happens when the host's layers are made again or turned off.
 //!
 //! **In the frame.** A page is put (`MailWeb::put`, `Cx::place_layer`) after the content is
 //! drawn and before anything that lies over it (toasts, the tooltip, dialogs, menus, scrims):
@@ -38,12 +38,15 @@ pub(super) struct PagePointer {
     leaving: bool,
     /// The host's layer work after each present (`Cx::last_layer_frame`), counted for the probe.
     frames: LayerFrames,
-    /// The screen reader's timer is armed.
+    /// The screen reader's timer is armed (Windows only).
+    #[cfg(windows)]
     reader_timer: bool,
 }
 
 /// How often the system's screen reader flag is read while the pages are layers (S9).
+#[cfg(windows)]
 const SCREEN_READER_TIMER: &str = "layers-screen-reader";
+#[cfg(windows)]
 const SCREEN_READER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default, Debug)]
@@ -204,8 +207,20 @@ impl Shell {
     /// their slots, where the pointer is among them, and what the last frame drew over them.
     pub(super) fn layers_state(&self) -> Value {
         let pages: Vec<Value> = self.shown_pages().into_iter().map(|(r, s)| json!({"page": format!("{r:?}"), "slot": [s.x, s.y, s.w, s.h]})).collect();
+        #[cfg(windows)]
+        let (mode, holds, keyboard_wait) = (
+            webview::win_layer::status(),
+            webview::win_layer::holds(),
+            webview::win_layer::keyboard_wait().map(|(ms, n)| json!({"ms": ms, "new_windows": n})),
+        );
+        #[cfg(not(windows))]
+        let (mode, holds, keyboard_wait) = (
+            if webview::layers_active() { "layers".to_string() } else { "windowed".to_string() },
+            (0u64, 0u64, 0u64),
+            Option::<Value>::None,
+        );
         json!({
-            "mode": webview::win_layer::status(),
+            "mode": mode,
             "servo": webview::servo_status(),
             "reader_layered": self.web.as_ref().is_some_and(MailWeb::layered),
             "pages": pages,
@@ -213,8 +228,8 @@ impl Shell {
             "held": self.rx.page_ptr.route.held().map(|r| format!("{r:?}")),
             "window_buttons": self.rx.page_ptr.route.win_buttons(),
             "frames": { "committed": self.rx.page_ptr.frames.committed, "whole": self.rx.page_ptr.frames.whole },
-            "holds": webview::win_layer::holds(),
-            "keyboard_wait": webview::win_layer::keyboard_wait().map(|(ms, n)| json!({"ms": ms, "new_windows": n})),
+            "holds": holds,
+            "keyboard_wait": keyboard_wait,
             "ground": self.web.as_ref().map(|w| { let g = w.ground(); format!("#{:02x}{:02x}{:02x}", g[0], g[1], g[2]) }),
         })
     }
@@ -231,13 +246,14 @@ impl Shell {
             },
             // the fallback in the middle of a session (a failed layer, a screen reader): every
             // page that is a layer goes and is made again windowed
+            #[cfg(windows)]
             "give-up" => {
                 webview::win_layer::give_up("asked for (automation)");
                 self.layers_check(cx);
                 "ok".into()
             }
             // the Servo crash fallback in the middle of a session: every Servo page goes and is
-            // made again with WebView2
+            // made again with the system engine
             #[cfg(feature = "servo-reader")]
             "servo-crash" => {
                 if webview::servo::stopped("asked for (automation)") {
@@ -275,9 +291,12 @@ impl Shell {
     /// paints a larger size: `win_layer::Sizer`), the pages take the sizes their slots got in it.
     pub(super) fn layers_presented(&mut self, cx: &mut Cx<'_, Msg>) {
         if !webview::layers_active() { return; }
-        webview::win_layer::presented(cx);
-        // a page is on screen: the screen reader's flag is read while it is (`layers_timer`)
-        self.arm_screen_reader_timer(cx);
+        #[cfg(windows)]
+        {
+            webview::win_layer::presented(cx);
+            // a page is on screen: the screen reader's flag is read while it is (`layers_timer`)
+            self.arm_screen_reader_timer(cx);
+        }
         // for the probe: how many frames had layer work, and how many carried the whole frame
         if let Some(f) = cx.last_layer_frame().filter(|f| Some(f.frame) != self.rx.page_ptr.frames.last) {
             let n = &mut self.rx.page_ptr.frames;
@@ -287,8 +306,8 @@ impl Shell {
         }
     }
 
-    /// The host made its layers again (a lost graphics device): every page takes its new target.
-    /// A page that cannot turns the layers off: the pages are made again as windowed ones.
+    /// The host made its layers again (a lost graphics device or rebuild): every page takes its
+    /// new target. A page that cannot turns the layers off and falls back to the system engine.
     pub(super) fn layers_rebuilt(&mut self, cx: &mut Cx<'_, Msg>) {
         let mut failed = None;
         let mut webs: Vec<&MailWeb> = self.web.iter().collect();
@@ -297,13 +316,23 @@ impl Shell {
         for w in webs {
             if let Err(e) = w.reattach(cx) { failed = Some(e); }
         }
-        if let Some(e) = failed { webview::win_layer::give_up(&format!("the layers could not be made again: {e}")); }
-        self.layers_check(cx);
+        #[cfg(windows)]
+        {
+            if let Some(e) = failed { webview::win_layer::give_up(&format!("the layers could not be made again: {e}")); }
+            self.layers_check(cx);
+        }
+        #[cfg(all(not(windows), feature = "servo-reader"))]
+        if let Some(e) = failed {
+            if webview::servo::stopped(&format!("the layers could not be made again: {e}")) {
+                self.servo_check(cx);
+            }
+        }
         cx.request_redraw_all();
     }
 
     /// Layers were turned off (a layer failed, or a screen reader started): every page that is
     /// still a layer goes, and is made again as a windowed page when it is next needed.
+    #[cfg(windows)]
     pub(crate) fn layers_check(&mut self, cx: &mut Cx<'_, Msg>) {
         if webview::win_layer::wanted() { return; }
         // the keyboard comes out of a reader or card page that goes (a screen reader started
@@ -339,6 +368,7 @@ impl Shell {
 
     /// A screen reader started while the pages are layers: their text is out of its reach
     /// (S9), so the pages become windowed ones.
+    #[cfg(windows)]
     pub(super) fn layers_screen_reader(&mut self, cx: &mut Cx<'_, Msg>) {
         if webview::layers_active() && !webview::win_layer::forced() && webview::win_layer::screen_reader() {
             webview::win_layer::give_up("a screen reader started");
@@ -349,6 +379,7 @@ impl Shell {
     /// The screen reader's timer: a reader started while the window has the keyboard sends the
     /// window nothing (the toolkit passes no `WM_SETTINGCHANGE` on), so while the pages are
     /// layers the system's flag is read every [`SCREEN_READER_EVERY`]. True when `name` is it.
+    #[cfg(windows)]
     pub(super) fn layers_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         if name == webview::win_layer::HOLD_TIMER { webview::win_layer::hold_timer(cx); return true; }
         if name != SCREEN_READER_TIMER { return false; }
@@ -361,6 +392,7 @@ impl Shell {
     /// Armed only while a page shows in a window that is on screen: with no page shown (another
     /// view, nothing open) or the window minimised or in the tray it stops, and the next frame
     /// that shows a page arms it again. (A focus coming back reads the flag at once: `event`.)
+    #[cfg(windows)]
     fn arm_screen_reader_timer(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.rx.page_ptr.reader_timer || !webview::layers_active() || webview::win_layer::forced() { return; }
         if !screen_reader_watch(!self.shown_pages().is_empty(), cx.hidden(), cx.window().is_minimized() == Some(true)) { return; }
@@ -371,6 +403,7 @@ impl Shell {
 
 /// Whether the screen reader's flag is read every [`SCREEN_READER_EVERY`]: while a page shows
 /// in a window on screen.
+#[cfg(any(windows, test))]
 fn screen_reader_watch(page_shown: bool, hidden: bool, minimised: bool) -> bool { page_shown && !hidden && !minimised }
 
 #[cfg(test)]

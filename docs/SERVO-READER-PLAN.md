@@ -301,7 +301,18 @@ Kept current on the branch, so a new session can pick up from it.
   working set 10.2 -> 15.5 (Servo started) -> 213.2 (20 cards live) -> 135.1 MiB (dropped).
 - Done: removed `.github/workflows/servo-spike.yml`; merged `origin/main`; added
   `tools/servo-desktop-check.py` (and `layers servo-crash` automation command) to verify Servo
-  and a WebView2 baseline on a real Windows desktop (`mockups-html` demo).
-- Next: run `tools/servo-desktop-check.py` on a real Windows desktop (and check Settings > Reading
-  > Message engine, plus S1–S10 seams); step 8 corpus render diff / memory soak CI job if desired;
-  mark PR #73 ready once desktop verification passes.
+  and a WebView2 baseline on a real Windows desktop (`mockups-html` demo); PR #73 merged.
+- Done (step 11, Linux): `src/ui/webview/linux_servo.rs` puts Servo's premultiplied BGRA frames
+  into the toolkit's pixel layer (`mdshared_ui::host::LayerPixels`, enabled via `mdshared-ui/layers`
+  under `servo-reader` and `Config::layers(servo::wanted())` in `src/ui/mod.rs`); `linux.rs`
+  supports `Engine::WebKit` (default) and `Engine::Servo` (opt-in, with fallback to WebKitGTK or
+  text reader when `libmdmail_servo.so` is missing, wrong ABI, fails, or crashes); `servo::library_path`
+  also checks `../lib/libmdmail_servo.so` for the AppImage layout; Settings > Reading > Message
+  engine shown on Linux builds with `servo-reader`; `packaging/linux/make-appimage.sh` accepts an
+  optional 3rd arg `<servo-lib>` to build with `servo-reader` and ship `usr/lib/libmdmail_servo.so`
+  (default 2-arg call unchanged); `Cargo.toml` adds `[package.metadata.deb.variants.servo]`;
+  `.github/workflows/servo-engine.yml` builds and tests mdmail with `--features servo-reader` on
+  Ubuntu against `libmdmail_servo.so`; `.github/workflows/release.yml` ships `libmdmail_servo.so`
+  in Linux `.deb` and AppImage.
+- Next (step 11, macOS): load `libmdmail_servo.dylib`, AppKit layer backend (`mac_servo.rs`),
+  bundle + codesign in `.app`, CI build on macOS.

@@ -172,7 +172,7 @@ pub fn link_action(url: &str, links_off: bool) -> LinkAct {
 }
 
 /// A `riskylink:` payload: `[url, text]`, both bounded.
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"), test))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")), test))]
 fn risky_link(json: &str) -> Option<WebEvent> {
     if json.len() > 64 * 1024 { return None; }
     let v: Vec<String> = serde_json::from_str(json).ok()?;
@@ -300,7 +300,7 @@ pub fn page_key(spec: &str) -> Option<WebEvent> {
 }
 
 /// The shell identifies the show that produced an input, before it is queued to the window.
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"), test))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")), test))]
 fn page_input(spec: &str) -> Option<(u64, &str)> {
     let (show, payload) = spec.split_once(':')?;
     Some((show.parse().ok()?, payload))
@@ -344,7 +344,7 @@ pub fn accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName
 
 /// [`accel_key`] for a key the window got itself, by its name: a Servo page has no window of its
 /// own, so the window passes it every key but these, the window's own shortcuts.
-#[cfg_attr(not(all(windows, feature = "servo-reader")), allow(dead_code))]
+#[cfg_attr(not(feature = "servo-reader"), allow(dead_code))]
 pub fn accel_of(name: &KeyName, mods: Mods) -> Option<(KeyName, Mods)> {
     let (ctrl, shift, alt) = (mods.ctrl, mods.shift, mods.alt);
     let out = Mods { ctrl, shift, alt, ..Mods::default() };
@@ -493,10 +493,10 @@ fn rgba_of(hex: &str) -> (u8, u8, u8, u8) { let [r, g, b] = rgb_of(hex); (r, g, 
 
 /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
 /// page has its own number (`window/thread_web.rs`).
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
 fn send_from(tag: u32, ev: WebEvent) { send_input(tag, 0, ev); }
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
 fn send_input(tag: u32, show: u64, ev: WebEvent) {
     match tag {
         0 => crate::ui::post::hop(move |sh, cx| sh.web_event(cx, ev)),
@@ -506,7 +506,7 @@ fn send_input(tag: u32, show: u64, ev: WebEvent) {
 }
 
 
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
 fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
     let ev = if b == "shell" { Some(WebEvent::Shell) }
         // `ready:n:colour`: the page's own background comes with it (a layer's ground, `win_layer.rs`)
@@ -557,10 +557,14 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::MailWeb;
 
-#[cfg(all(target_os = "linux", feature = "linux-web"))]
+#[cfg(all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")))]
 mod linux;
-#[cfg(all(target_os = "linux", feature = "linux-web"))]
+#[cfg(all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")))]
 pub use linux::MailWeb;
+
+/// Linux: a page drawn by Servo as a pixel composition layer (`linux_servo.rs`).
+#[cfg(all(target_os = "linux", feature = "servo-reader"))]
+pub mod linux_servo;
 
 pub mod layer_input;
 
@@ -599,12 +603,14 @@ pub fn servo_status() -> Option<String> {
     { None }
 }
 
-/// Whether the pages are composition layers now (Windows; never elsewhere): menus and dialogs
-/// draw over them, nothing is parked, and the window gives them the pointer.
+/// Whether the pages are composition layers now: menus and dialogs draw over them, nothing is
+/// parked, and the window gives them the pointer.
 pub fn layers_active() -> bool {
     #[cfg(windows)]
     { win_layer::active() }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+    { servo::layers_active() }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
     { false }
 }
 
@@ -1909,10 +1915,10 @@ mod imp {
 }
 
 /// The text reader is used on platforms without a native browser backend.
-#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"))))]
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")))))]
 pub struct MailWeb;
 
-#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"))))]
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")))))]
 impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
