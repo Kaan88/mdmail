@@ -71,6 +71,12 @@ pub const COMBINED_VIEW_MARK: &str = "M9.6 12.1h4.9M9.6 14.5h4.9";
 pub const LAYERS: &str = "M2.5 5.5L8 2.5l5.5 3L8 8.5zM2.5 8.5L8 11.5l5.5-3M2.5 11l5.5 3 5.5-3";
 /// Envelope base for the combined Unread view (paired with a top-right dot).
 pub const UNREAD_ENVELOPE: &str = "M1.5 4.5h10.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4.5zM1.6 5.3l5.4 4 5.4-4";
+/// Pre-composed 16 px combined-view icons (base glyph at 74% upper-left + stacked lower-right mark),
+/// shared across the sidebar, folded strip, and grouped folder menu.
+pub const COMBINED_INBOX: &str = "M2.22 6.81l1.33-4.44a0.44 0.44 0 0 1 0.44-0.37h5.33a0.44 0.44 0 0 1 0.44 0.37L11.1 6.81V9.4a0.37 0.37 0 0 1-0.37 0.37h-8.14A0.37 0.37 0 0 1 2.22 9.4zM2.22 6.81h2.59l0.74 1.33h2.22l0.74-1.33H11.1M9.6 12.1h4.9M9.6 14.5h4.9";
+pub const COMBINED_UNREAD: &str = "M1.85 3.11h7.77a0.74 0.74 0 0 1 0.74 0.74v4.81a0.74 0.74 0 0 1-0.74 0.74H2.59a0.74 0.74 0 0 1-0.74-0.74V3.11zM1.92 3.7l4.18 2.96 4.18-2.96M11.3 2.3a0.8 0.8 0 1 0 1.6 0a0.8 0.8 0 1 0-1.6 0zM9.6 12.1h4.9M9.6 14.5h4.9";
+pub const COMBINED_STAR: &str = "M6.66 1.11l1.41 2.89 3.18 0.44-2.29 2.22 0.52 3.18L6.66 8.36l-2.81 1.48 0.52-3.18-2.29-2.22 3.18-0.44zM9.6 12.1h4.9M9.6 14.5h4.9";
+pub const COMBINED_ALL_MAIL: &str = "M2.59 3.85L6.66 1.63l4.07 2.22L6.66 6.07zM2.59 6.07L6.66 8.29l4.07-2.22M2.59 7.92l4.07 2.22 4.07-2.22M9.6 12.1h4.9M9.6 14.5h4.9";
 /// invented
 pub const STAR: &str = "M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z";
 /// invented

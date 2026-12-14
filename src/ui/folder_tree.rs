@@ -50,6 +50,8 @@ pub struct FolderTree {
     favourites: Vec<String>,
     /// The active account's (name, email) for the account row above its folders.
     account: Option<(String, String)>,
+    /// Whether the combined-views group spans multiple accounts (`unifiedCrossAccount`).
+    combined_cross_account: bool,
     tags: HashMap<String, Tag>,
     /// The tag rows are a tree (nestedTags and a tag under another, or a group): every tag row
     /// then takes the folder rows' chevron gutter.
@@ -84,7 +86,20 @@ impl FolderTree {
         self.account.as_ref().map(|(n, e)| (n.as_str(), e.as_str()))
     }
 
-    /// Whether the sidebar currently has an "Across accounts" combined-views group.
+    /// Whether the combined-views group spans multiple accounts (`unifiedCrossAccount`).
+    pub fn set_combined_cross_account(&mut self, cross: bool) { self.combined_cross_account = cross; }
+
+    /// The scope-aware label for a section heading: "Across accounts" only when
+    /// `unifiedCrossAccount` is on, otherwise "Combined views".
+    pub fn section_label(&self, sec: Section) -> &'static str {
+        match sec {
+            Section::AcrossAccounts if self.combined_cross_account => "Across accounts",
+            Section::AcrossAccounts => "Combined views",
+            other => other.label(),
+        }
+    }
+
+    /// Whether the sidebar currently has a combined-views group.
     pub fn has_combined(&self) -> bool {
         self.outline.contains(&Key::Section(Section::AcrossAccounts))
     }
@@ -191,6 +206,8 @@ impl FolderTree {
         for k in all {
             if self.outline.has_children(&k) && self.seen.insert(k.clone()) { self.outline.expand(&k); }
         }
+        // Forget nodes removed from the tree so re-enabling a group (e.g. Unified inbox) reopens it.
+        self.seen.retain(|k| self.outline.contains(k));
         // a folder being named keeps its row through a reload
         if let Some(p) = self.pending.clone() { self.place_pending(&p); }
         // a selection that went away (the folder was deleted) leaves nothing selected
@@ -251,6 +268,7 @@ impl FolderTree {
     pub fn clear(&mut self) {
         self.pending = None;
         self.account = None;
+        self.combined_cross_account = false;
         self.outline.clear();
         self.folders.clear();
         self.tags.clear();
@@ -377,7 +395,7 @@ impl FolderTree {
             Key::Account => self.account.as_ref().map(|(_, email)| email.clone()).unwrap_or_default(),
             Key::Folder(id) | Key::Favourite(id) => self.folders.get(id).map(|f| f.name.clone()).unwrap_or_default(),
             Key::Tag(id) | Key::TagGroup(id) => self.tags.get(id).map(|t| t.name.clone()).unwrap_or_default(),
-            Key::Section(s) => s.label().to_string(),
+            Key::Section(s) => self.section_label(*s).to_string(),
         }
     }
 
@@ -682,5 +700,35 @@ mod tests {
         assert_eq!(strip[0], (0, Key::Folder("inbox".into())));
         let proj = strip.iter().find(|(_, k)| *k == Key::Folder("projects".into())).unwrap();
         assert_eq!(proj.0, 1);
+    }
+
+    #[test]
+    fn combined_heading_follows_cross_account_scope_and_re_enabling_reopens_group() {
+        let mut t = FolderTree::new();
+        let combined_rows = || {
+            let mut r = vec![Folder { id: crate::unified::FOLDER_ID.into(), name: "All inboxes".into(), ..Default::default() }];
+            r.extend(rows());
+            r
+        };
+        let sys = |x: &Folder| x.id.starts_with("__") || ["inbox", "sent", "trash"].contains(&x.id.as_str());
+
+        // Account-local default: "Combined views".
+        t.set_combined_cross_account(false);
+        t.sync(&combined_rows(), &[], sys);
+        assert_eq!(t.section_label(Section::AcrossAccounts), "Combined views");
+        assert_eq!(t.label(&Key::Section(Section::AcrossAccounts)), "Combined views");
+        assert!(t.combined_expanded());
+
+        // Cross-account on: "Across accounts".
+        t.set_combined_cross_account(true);
+        assert_eq!(t.section_label(Section::AcrossAccounts), "Across accounts");
+        assert_eq!(t.label(&Key::Section(Section::AcrossAccounts)), "Across accounts");
+
+        // Disabling and re-enabling Unified inbox reopens the combined group expanded (SG-7).
+        t.sync(&rows(), &[], sys);
+        assert!(!t.has_combined());
+        t.sync(&combined_rows(), &[], sys);
+        assert!(t.has_combined());
+        assert!(t.combined_expanded(), "re-enabling Unified inbox must reopen the combined group");
     }
 }
