@@ -341,6 +341,11 @@ planned, or delete it:
 - Done in 0.16.0 (#75): **Smallest window (520 × 480).** Attach from Files keeps file names, Search filters keep
   their footer in the window, People rows no longer overlap a long address, and the phishing warning shows in full.
 
+## Later (0.16.0 reviews, 2026-12-14)
+
+- **Servo reader (#73 review r2):** the 15 s start-up timeout can switch Servo off for the session if a slow shell becomes ready just after it fires (`src/ui/webview/win_servo.rs:221`); the status probe can still say "starting" after the view failed (`src/ui/webview/servo.rs:154`); the teardown test may drop the view before its first load (`engines/servo/tests/engine.rs:187`); the bench times the first message after `open` returns, leaving out Servo's start-up, and labels runs by the requested engine (`tools/servo-desktop-check.py:843`, `:845`). Drag-select copy fails in the desktop check on both engines.
+- **Narrow reader (#76 review r4):** reopening a kept conversation can apply a stale read mark to a card from another folder (`src/ui/window.rs:2748`); the reopen test stops before timer scheduling and receipt dispatch.
+
 ## Later (0.15.0 fixloop, deferred as unlikely, 2026-12-14)
 
 Findings from the round 1 fixloop reviews of #64–#70 that the owner deferred: unlikely Highs and Mediums, and
