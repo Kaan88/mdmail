@@ -1,0 +1,189 @@
+# Servo as an opt-in reader engine: plan
+
+Status: plan, 2026-12-14. Follows the spike in `spikes/servo-reader` (pull request 72, GAPS.md
+"Servo reader experiment"). Nothing here is built yet.
+
+## Goal and limits
+
+Add Servo (crates.io `servo`, pinned) as a second engine for the reader's message pages and the
+conversation cards, chosen by a setting. The system engines stay the default everywhere:
+WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux. Windows comes first; macOS and Linux
+are later steps. The Files preview (PDF, pictures, Office documents) stays on the system engine:
+Servo has no PDF viewer.
+
+Accepted costs: a bigger Windows build (about 100 MB more for the exe), a 20 to 25 minute
+Windows CI build, and some breakage when the pinned Servo is updated.
+
+## What the spike settled
+
+- `servo = "=0.9.0"` builds as a plain dependency with features `aws-lc-rs`, `bundled`,
+  `harfrust`, `js_jit` and `no-wgl` (ANGLE). `js_jit` must stay on: it is what makes mozjs come
+  as a prebuilt library; without it SpiderMonkey builds from source and needs MozTools on
+  Windows. On GitHub's Windows runner the build needs `AWS_LC_SYS_PREBUILT_NASM=1` and
+  `BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` (the runner's libclang is
+  older than the VS 2026 STL wants), and a target folder named `target`.
+- The reader's page (`page()` in `src/main.rs`) renders as is: 31 mails, light and dark, no
+  crash or console error; the dark script ran in every recoloured mail. About 40 ms a mail on
+  Linux, about 50 ms light and 60 ms dark on the Windows runner.
+- Two things need handling, both done in the spike:
+  1. `<td align=center>` does not centre a nested table. The rule
+     `td[align="center" i],th[align="center" i]{text-align:-webkit-center}` in the page fixes it.
+  2. Remote content past the CSP: see "Remote content" below.
+- Memory is not a leak. Over 2480 different mails in one view, Servo's own memory report stays at
+  126 MiB (JS 123, layout 2) and the live heap at 201 to 210 MiB. Resident memory rises from 432
+  to 475 MiB, more slowly the longer it runs (4960 mails: 481 MiB), because the allocator keeps
+  freed memory. A new view per mail and dark mode look the same
+  (`spikes/servo-reader/results/memory-long.txt`).
+- Size: the spike's Windows viewer exe is 112 MB (Servo, winit, mail-parser), plus ANGLE's
+  `libEGL.dll` (52 KB) and `libGLESv2.dll` (6.9 MB). mdmail.exe is 53 MB today.
+
+## How the reader's pieces map over
+
+Today each engine shows the shell page (`mailview::shell_page`), and each message goes into a
+sandboxed `srcdoc` frame. The shell script measures, reveals, forwards keys and the wheel, and
+reports links and copy-code clicks through `window.ipc` (`WebEvent` in `src/ui/webview.rs`).
+Servo has no `window.ipc`, but the embedder owns more of the view: it feeds Servo every input
+event, approves every load and can run script in the page whatever its CSP. So the Servo path
+drops the shell and the frame and does that work from Rust.
+
+| Reader piece | System engines today | Servo path |
+|---|---|---|
+| Page document | `page()` in a `srcdoc` frame of the shell | The same `page()`, loaded as the top document from `http://mdmail.invalid/show/<seq>`, served from memory by `load_web_resource` (nothing written to disk) |
+| Sandbox | Frame `sandbox`, scripts only by CSP hash | No frame. The CSP hash still admits only our dark and accessibility scripts; navigation is refused except to our own pages |
+| Dark mode | `email_dark.js` by CSP hash | Unchanged, checked in the spike |
+| Accessibility colours | `a11y` `mail_script` by CSP hash | Unchanged (same mechanism; not tried in the spike) |
+| `cid:` pictures | Inlined as `data:` URIs (`inline_cid_images`) | Unchanged |
+| Remote pictures off | `blocked_images` placeholders, CSP `img-src data:` | The same, plus `quiet_remote` and the embedder hook (below) |
+| "Show images" | Re-show with the images CSP | The same, and the hook lets http(s) through for that show only |
+| Height, `ready:`, `revealed:` | Shell script posts | `evaluate_javascript` after `LoadStatus::Complete`, again after the dark pass and when a new frame follows a layout change (debounced) |
+| Links | Shell click handler, `link:`, `riskylink:` | `request_navigation` and the request for a new window are refused and their address goes to `link_action`; the link's text for `link_warning` is read with `evaluate_javascript` at the click point |
+| Keys | Page script posts `key:`; accelerators from WebView2 | The key event is ours before Servo sees it: `accel_key` and `page_key` run on it, and only keys the page needs are forwarded |
+| Wheel and scroll | Page posts `wheel:` | Ours: the reader scrolls and tells Servo its offset (`at(y)`); the page's inner scrolling areas get the wheel first through Servo's own input |
+| Context menu (`body_menu`) | Shell posts the hit | Right-click is ours; `evaluate_javascript` with `elementFromPoint` gives the link, picture or selection |
+| Copy | WebView2's own | Ctrl+C reads `getSelection().toString()` and the toolkit puts it on the clipboard (Servo's `clipboard` feature stays off) |
+| Copy-code buttons | Shell script, `code:` | An injected script queues clicks in `window.__mdmail_out`; the embedder drains it after each input event |
+| Conversation cards | One view per card (`create_card`) | One Servo `WebView` per card on the same `Servo` instance |
+| Files preview | `create_file` | Stays on the system engine |
+| Screen readers (seam S9) | WebView2's tree | Not reachable in Servo 0.9 that we know of: the reader uses the system engine while a screen reader runs, as the layers do today |
+| Printing | System engine | Stays on the system engine |
+
+## Remote content
+
+Servo 0.9's speculative parser (`script/dom/servoparser/prefetch.rs`) starts after the first
+`</script>`. It fetches `<img src>`, `<link href>` and `<script src>` with a copy of the
+document's policy container taken when the parser was created, before the CSP from a `<meta>` or a
+response header is in it. So those requests are never checked against the CSP. A page with any
+script before the mail content is affected: ours in dark mode, or a mail's own `<script>` (the CSP
+stops it from running, but its end tag still starts the prefetcher). Serving the CSP as a response
+header does not help (tried).
+
+The Servo path blocks remote content in two layers:
+
+1. **Markup:** `quiet_remote` (in the spike's `page.rs`, to move next to `blocked_images` in
+   `src/mailview.rs`). With remote content off, an `<img>` whose `src` is not a `data:` URI keeps
+   it as `data-blocked-src` and gets the placeholder, and every `<link href>` and `<script src>`
+   is moved aside. It finds tags the way the HTML tokenizer does, and it works by allowlist (only
+   `data:` pictures stay), so an entity-encoded address goes aside too.
+2. **Embedder:** `load_web_resource` refuses every http(s) request while the show's remote content
+   is off. The hook sees even requests that the CSP already blocked, so it is a complete second
+   layer.
+
+The CSP stays as a third check for everything else, such as CSS backgrounds and fonts, which go
+through the normal loader and are checked.
+
+`spikes/servo-reader/results/csp-check.sh` shows the gap and the fix with a local server and the
+hook switched off for it. Without `quiet_remote`, 3 to 5 requests reach the server; with it, none,
+in light mode, in dark mode and inside a sandboxed frame. The upstream bug can be reported with
+`spikes/servo-reader/results/repro/csp-prefetch-after-script.html`. That would be a public post, so
+it waits for your word. If an update fixes the prefetcher, `quiet_remote` can stay anyway as a
+cheap first layer.
+
+## Steps
+
+Sizes are rough working hours for one person, including the checks.
+
+1. **Build switch (S, 3 h).** A cargo feature `servo-reader` with a Windows-only optional
+   dependency `servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs",
+   "bundled", "harfrust", "js_jit", "no-wgl"] }`. The feature also brings `servo-base` and
+   `rustls` at the same pins. At start, install the aws-lc-rs crypto provider (Servo expects the
+   embedder to do it). A build script, or the release step, copies `libEGL.dll` and
+   `libGLESv2.dll` next to the exe. Default builds do not get the feature, so local and CI builds
+   on other systems are unchanged.
+2. **Engine core (L, 10 to 14 h).** `src/ui/webview/servo.rs` with one `Servo` per process and a
+   `ServoWeb` that has the methods the window calls on `MailWeb` (`create`, `create_card`, `show`,
+   `reshow`, `show_under`, `reveal`, `blank`, `set_background`, `place`, `put`, `focus`, `script`,
+   `capture`, `forget` and the rest), so `window.rs` and `files_preview.rs` keep calling one type.
+   Servo's event-loop waker posts to the UI thread (`post::hop`) to call `spin_event_loop`.
+   Preferences: no disk cache (`network_http_disk_cache` empty), no proxy unless mdmail uses one,
+   `js_disable_jit` on, since only our two small scripts run, which narrows what a hostile mail can
+   reach. Rendering, first version: an offscreen GL context through ANGLE, read back on each new
+   frame into a bitmap that the reader draws in the page's slot, as stills are drawn today
+   (`prime_show`). The page's viewport is the visible part of the slot, so a read-back stays the
+   size of what is on screen.
+3. **Page delivery and navigation (M, 4 to 6 h).** Serve each show from memory at
+   `http://mdmail.invalid/show/<seq>` with the CSP as both header and `<meta>`. Refuse every other
+   main-frame navigation and pass its address to `link_action`. Refuse new-window requests the same
+   way. Add the centring rule to `page()` on this path.
+4. **Remote content (S, 3 h).** Move `quiet_remote` into `src/mailview.rs` with its tests. Run it
+   on the Servo path when remote content is off, and add the hook's per-show flag. Port
+   `csp-check.sh` to a test that runs the Servo build against a local server in CI.
+5. **Events (M, 8 to 10 h).** Height, ready and revealed, links and risky links, keys, wheel and
+   scroll chaining, context menu hits, copy, and copy-code, as in the table. Each one maps onto an
+   existing `WebEvent`, so the window's handling stays as it is.
+6. **Cards (S to M, 4 h).** One `WebView` per card on the shared `Servo`. Measure the cost of a
+   view with 20 cards open; the spike measured only one view at a time.
+7. **Setting and fallback (S, 3 h).** Settings, Reader: "Message engine: System (default) / Servo
+   (experimental)". `MDMAIL_WEBVIEW=servo` for testing. Fall back to the system engine for the rest
+   of the run when Servo cannot start (no GL through ANGLE), and for the view when a page crashes
+   (`notify_crashed`). The system engine is also used while a screen reader runs.
+8. **Checks (M, 6 h).** The seams in `docs/webview-seams.md` (S1 to S10) on Windows with the
+   Servo setting. A corpus render job in CI: the spike's harness over the corpus, light and dark,
+   compared with stored renders by pixel difference, so a Servo update shows what moved. A memory
+   soak (`--unique --repeat 80 --report 310`) that fails if Servo's own count grows.
+9. **Release (S, 3 h).** In `.github/workflows/release.yml`'s Windows job: `--features
+   servo-reader`, the two environment variables, the target folder name, and the two ANGLE DLLs in
+   the Inno installer and the portable zip (`tools/build-inno.ps1`). Read Hub's COMPLIANCE.md
+   first, because the installer and the zip change. Expected size: the exe from 53 MB to about
+   150 MB, and the zip from 21 MB to about 60 MB (estimates from the spike's exe). The build
+   downloads mozjs's prebuilt library from GitHub; set `MOZJS_ARCHIVE` to a cached copy so a
+   release does not depend on that download.
+10. **Composition (L, later, 10 h or more).** Replace the read-back with a shared D3D texture
+    from ANGLE into the page's composition layer (`win_layer.rs`), like WebView2's. Only worth it
+    if step 8 shows the read-back costs frames on large or high-DPI windows.
+11. **macOS and Linux (later).** Servo supports both. On Linux, Servo could replace WebKitGTK as
+    the engine the AppImage carries, which is its own decision.
+
+Total for Windows (steps 1 to 9): about 45 to 55 hours.
+
+## Updating the pinned Servo
+
+Pin with `=` and keep the spike crate as the test bench. For each update:
+
+1. Bump the pin in mdmail and in `spikes/servo-reader`, then run `cargo update -p servo`.
+2. Fix the embedding API. Servo's API still changes between 0.x releases (delegate methods,
+   rendering contexts, preferences), so expect compile errors in `servo.rs` and the harness.
+3. Run the corpus renders and compare them with the stored ones; look at every changed picture.
+4. Run `csp-check.sh`. If the rows without `quiet_remote` show nothing fetched, upstream fixed the
+   prefetcher; keep `quiet_remote` anyway.
+5. Run the memory soak.
+6. Build on the Windows runner: check that mozjs still comes prebuilt for the `js_jit` set, and
+   whether the bindgen STL workaround is still needed.
+
+Budget about a day per update. Update when a release fixes something we need or a security
+problem, not on every release.
+
+## Risks
+
+- **Security.** The reader shows hostile content. Servo runs in one process here (multiprocess
+  is off), so a memory-safety bug in SpiderMonkey, the image decoders or the font code reached by a
+  mail would run in mdmail's process. Our mitigations: no mail script runs (CSP hash), JIT off
+  at runtime, no network while remote content is off. WebView2 runs pages in a separate,
+  sandboxed process. This is the main reason Servo stays opt-in.
+- **Accessibility.** No screen-reader access to the page on the Servo path, so the system engine
+  is used while a screen reader runs.
+- **Rendering differences.** Servo still differs from Blink and WebKit on some mail layouts; the
+  spike found the `align=center` case. The corpus job will catch regressions, not every difference.
+- **Read-back cost.** Not measured on large or high-DPI windows; step 10 is the answer if it
+  matters.
+- **Build.** The Windows build depends on the prebuilt mozjs download and two workarounds for the
+  runner's toolchain.

@@ -128,7 +128,13 @@ planned, or delete it:
     in 25 minutes (with ANGLE; bindgen needs `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` for the
     VS 2026 STL), the exe is 112 MB unstripped (87 MB zipped with the viewer), the same 31 mails
     render offscreen at a median of 51 ms light and 60 ms dark, and the viewer window opens. Not
-    measured: Windows memory, a real GPU, a side-by-side with WebView2. Recommendation: go for the Windows-only reader experiment behind
+    measured: Windows memory, a real GPU, a side-by-side with WebView2. Later the same day: the
+    remote-content gap is Servo's speculative parser copying the policy before any CSP (meta or
+    header) applies; `quiet_remote` moves remote `src`/`href` aside and the hook refuses http(s),
+    and nothing gets out in light, dark or the sandboxed frame. Memory is not a leak: over 2480
+    different mails Servo's own count stays at 126 MiB and the live heap near 205 MiB; resident
+    memory creeps to about 480 MiB as the allocator keeps freed memory. Next:
+    [docs/SERVO-READER-PLAN.md](docs/SERVO-READER-PLAN.md), Servo as an opt-in engine. Recommendation: go for the Windows-only reader experiment behind
     a feature, if about 100 MB more per build is acceptable; handle the two problems first.
 - **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as
   sanitised HTML source.
