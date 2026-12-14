@@ -1332,6 +1332,12 @@ impl Reader {
         super::kit::scroll::Extent { area, content: self.scroll.content().1, view: self.scroll.view().1, offset: self.scroll.offset().1 }
     }
 
+    /// Whether the pointer at (`x`, `y`) is on the reader's scrollbar (its track, thumb included),
+    /// or the bar is held: the bar's arrow, never the body's text cursor.
+    pub(super) fn over_bar(&self, x: f32, y: f32) -> bool {
+        self.bar.holding() || self.scroll_extent().bar().is_some_and(|(track, _)| track.contains(x, y))
+    }
+
     pub(super) fn scroll_to(&mut self, offset: f64) {
         self.checks_scroll = None;
         self.open_scroll = false;
@@ -3282,6 +3288,25 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_scrollbar_is_not_part_of_the_text_body() {
+        use super::*;
+        let mut reader = Reader::new();
+        reader.shown = Shown::Ready;
+        reader.geo.view = Rect::new(200.0, 20.0, 360.0, 400.0);
+        reader.scroll.set_view((360.0, 400.0));
+        reader.scroll.set_content((360.0, 2400.0));
+        let (track, thumb) = reader.scroll_extent().bar().expect("a long message has a bar");
+        // on the track, on the thumb: the bar; in the text beside it: not
+        assert!(reader.over_bar(track.x + track.w / 2.0, track.y + track.h - 2.0));
+        assert!(reader.over_bar(thumb.x + thumb.w / 2.0, thumb.y + thumb.h / 2.0));
+        assert!(!reader.over_bar(track.x - 4.0, thumb.y + thumb.h / 2.0));
+        assert!(!reader.over_bar(reader.geo.view.x + 40.0, 200.0));
+        // a short message has no bar: its right edge is text
+        reader.scroll.set_content((360.0, 300.0));
+        assert!(!reader.over_bar(track.x + track.w / 2.0, track.y + track.h / 2.0));
+    }
+
+    #[test]
     fn reader_overflow_preserves_reply_and_orders_the_remaining_actions() {
         use super::*;
         let (shown, hidden) = toolbar_split(320.0, 0.0);
@@ -4082,5 +4107,61 @@ mod tests {
         assert_eq!(AttKind::of("x.zip", "application/zip"), AttKind::Archive);
         assert_eq!(ToolbarAt::from_setting("below-subject"), ToolbarAt::BelowSubject);
         assert_eq!(ToolbarAt::from_setting("anything"), ToolbarAt::Top);
+    }
+
+    #[test]
+    fn phishing_warning_wraps_fully_at_smallest_and_normal_widths() {
+        let msg = json!({
+            "id": "phish-wrap-test",
+            "from": [{"name": "Security Alert", "email": "alert@example.test"}],
+            "to": [{"name": "Robin", "email": "robin@example.com"}],
+            "subject": "Verify your account",
+            "keywords": {"$phishing": true},
+            "preview": "Body text",
+        });
+        crate::reader::loaded_offline(&msg, "phish-wrap-test", None);
+        let banners = crate::reader::current_banners();
+        let phish = banners.iter().find(|b| b.id == "phish").expect("phishing banner");
+        let (severity, title, message, actions) = crate::ui::actions::bar_of(phish);
+        assert_eq!(title, "Phishing warning");
+        assert!(message.contains("Its links are turned off."), "message={message:?}");
+        let bar = InfoBar::new(severity, title.clone(), message.clone()).closable(false);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let cols = Colours::new(false);
+        let m = Metrics::DEFAULT;
+        // Single-line reference height at wide width (1280x800 reader pane ~740px -> bw ~640px).
+        let mut wide_bmp = mdshared_text::Bitmap::new(740, 480);
+        let mut wide_p = Painter::new(&mut wide_bmp, &mut gfx, 1.0);
+        let wide_bw = 640.0;
+        let wide_h = bar.height(&mut wide_p, wide_bw);
+        // Narrow 520x480 reader pane widths (list-only ~416px -> bw ~316px; tighter ~260px -> bw ~180px).
+        for (pane_w, bw) in [(416_u32, 316.0_f32), (260_u32, 180.0_f32)] {
+            let mut bmp = mdshared_text::Bitmap::new(pane_w, 480);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let title_w = p.measure(Face::Semibold, 13.0, &title);
+            let text_w = (bw - 48.0).max(0.0);
+            assert!(title_w <= text_w, "pane_w={pane_w}: title {title_w}px overflows {text_w}px");
+            let narrow_h = bar.height(&mut p, bw);
+            assert!(narrow_h > wide_h, "pane_w={pane_w}: expected wrapped height {narrow_h} > single-line {wide_h}");
+            // Verify full reader_pane::draw renders the banner without panicking and paints ink on the lower wrapped line.
+            let mut rd = Reader::default();
+            rd.head = Some(head_of(&msg, &["robin@example.com".into()]));
+            rd.shown = Shown::Ready;
+            rd.banners = vec![BannerView { key: phish.id.clone(), severity, title: title.clone(), message: message.clone(), actions: actions.clone(), closable: false }];
+            let look = Look {
+                toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: false, pointer_in: false,
+                high_contrast: false, labels: false, quick_reply: false, blocked_tools: Vec::new(),
+                selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank,
+            };
+            let sender_look = crate::ui::senders::Look {
+                access: crate::avatars::Access::read(),
+                client: None, scope: String::new(), pictures: false, junk_folder: false,
+                contacts_loading: false, high_contrast: false,
+            };
+            draw(&mut p, &cols, &m, Rect::new(0.0, 0.0, pane_w as f32, 480.0), &mut rd, &look, &sender_look);
+            let bg = [cols.pal.page[0], cols.pal.page[1], cols.pal.page[2]];
+            let drawn = bmp.pixels.chunks_exact(4).any(|px| px[..3] != bg);
+            assert!(drawn, "pane_w={pane_w}: reader_pane drew nothing");
+        }
     }
 }

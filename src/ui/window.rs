@@ -6291,7 +6291,7 @@ impl App for Shell {
                 if over_clear != self.over_clear { self.over_clear = over_clear; cx.request_redraw_all(); }
                 let grip = self.side.dragging() || self.list.dragging() || matches!(t, Some(Target::SideGrip | Target::ListGrip));
                 let in_text = self.signed_out() && matches!(t, Some(Target::Sign(signin::Part::Field(_))));
-                let in_body = self.reader_shown() && self.reader.shown == rp::Shown::Ready && self.reader.view().contains(x, y) && t.is_none();
+                let in_body = self.reader_shown() && self.reader.shown == rp::Shown::Ready && self.reader.view().contains(x, y) && t.is_none() && !self.reader.over_bar(x, y);
                 let text = t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() || in_text || in_body || self.reader.selecting || self.text_cursor_at(x, y);
                 // an event's edge in the calendar's time grid: a drag there resizes it
                 let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));

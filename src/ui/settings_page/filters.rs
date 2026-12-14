@@ -13,6 +13,7 @@ use mdshared_ui::{
 };
 use std::{borrow::Cow, sync::Arc};
 
+pub(super) const COLUMN: f32 = 760.0;
 pub(super) const CODE: &str = "server.sieve.text";
 pub(super) const NEW: &str = "server.rule.new";
 const DETAILS: &str = "server.rule.details";

@@ -256,7 +256,7 @@ fn parse_params(s: &str) -> Map<String, Value> {
         } else {
             let up = part.to_uppercase();
             if up == "QUOTED-PRINTABLE" || up == "BASE64" { p.insert("ENCODING".into(), json!(up)); }
-            else if ["WORK", "HOME", "CELL", "FAX", "VOICE", "PREF", "PAGER", "VIDEO", "TEXT", "TEXTPHONE", "INTERNET"].contains(&up.as_str()) {
+            else if ["WORK", "HOME", "CELL", "FAX", "VOICE", "PREF", "PAGER", "VIDEO", "TEXT", "TEXTPHONE", "INTERNET", "PGP", "X509"].contains(&up.as_str()) {
                 add_type(up, &mut types);
             }
         }
@@ -384,12 +384,32 @@ fn next_key(m: &Map<String, Value>, prefix: &str) -> String {
 }
 
 fn push(card: &mut Map<String, Value>, map: &str, prefix: &str, v: Value) {
+    let _ = push_key(card, map, prefix, v);
+}
+
+fn push_key(card: &mut Map<String, Value>, map: &str, prefix: &str, v: Value) -> Option<String> {
     let m = card.entry(map.to_string()).or_insert_with(|| json!({}));
     if let Some(o) = m.as_object_mut() {
-        if o.len() >= MAX_ENTRIES { return; }
+        if o.len() >= MAX_ENTRIES { return None; }
         let k = next_key(o, prefix);
-        o.insert(k, v);
+        o.insert(k.clone(), v);
+        return Some(k);
     }
+    None
+}
+
+fn normalize_geo(g: &str) -> String {
+    let g = g.trim();
+    if g.len() >= 4 && g[..4].eq_ignore_ascii_case("geo:") {
+        g.to_string()
+    } else {
+        format!("geo:{}", g.replace(';', ","))
+    }
+}
+
+fn safe_token(s: &str) -> Option<&str> {
+    let s = s.trim();
+    (!s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(s)
 }
 
 /// Set `map[key]`, unless the map already has `MAX_ENTRIES` entries and the key is new.
@@ -455,6 +475,11 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
     card.insert("version".into(), json!("1.0"));
     let (mut birth_place, mut death_place, mut maiden): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut name: Option<Map<String, Value>> = None;
+    let mut org_groups: std::collections::HashMap<String, String> = Default::default();
+    let mut title_groups: Vec<(String, String)> = vec![];
+    let mut addr_groups: Vec<(String, String)> = vec![];
+    let mut top_geo: Vec<(String, Option<Value>, String)> = vec![];
+    let mut top_tz: Vec<(String, Option<Value>, String)> = vec![];
     for (g, key, raw_val) in props {
         let mut segs = split_quoted(&key, ';');
         let prop = segs.remove(0).to_uppercase();
@@ -499,12 +524,22 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
             "TEL" => push(&mut card, "phones", "p", clean(json!({"@type": "Phone", "number": strip_scheme(&val, "tel"), "contexts": ctx, "features": phone_features(ty.as_deref()), "label": label, "pref": pf}))),
             "ORG" => {
                 // the organisation name and at most MAX_ENTRIES units
-                let parts: Vec<&str> = val.split(';').filter(|x| !x.is_empty()).take(MAX_ENTRIES + 1).collect();
-                if let Some(first) = parts.first() {
-                    let units: Vec<Value> = parts[1..].iter().map(|u| json!({"@type": "OrgUnit", "name": u})).collect();
-                    let mut o = json!({"@type": "Organization", "name": first});
-                    if !units.is_empty() { o["units"] = json!(units); }
-                    push(&mut card, "organizations", "o", o);
+                let mut raw_parts = split_escaped(&decoded, ';');
+                let org_name = raw_parts.next().map(decode_value).unwrap_or_default();
+                let units: Vec<Value> = raw_parts.map(decode_value).filter(|u| !u.is_empty()).take(MAX_ENTRIES)
+                    .map(|u| json!({"@type": "OrgUnit", "name": u})).collect();
+                if !org_name.is_empty() || !units.is_empty() {
+                    let mut o = Map::new();
+                    o.insert("@type".into(), json!("Organization"));
+                    if !org_name.is_empty() { o.insert("name".into(), json!(org_name)); }
+                    if !units.is_empty() { o.insert("units".into(), json!(units)); }
+                    if let Some(c) = ctx { o.insert("contexts".into(), c); }
+                    if let Some(p) = pf { o.insert("pref".into(), json!(p)); }
+                    if let Some(lab) = label { o.insert("label".into(), json!(lab)); }
+                    if let Some(sa) = pstr(&params, "SORT-AS") { o.insert("sortAs".into(), json!(sa)); }
+                    if let Some(k) = push_key(&mut card, "organizations", "o", Value::Object(o)) {
+                        if !g.is_empty() { org_groups.entry(g.clone()).or_insert(k); }
+                    }
                 }
             }
             "ADR" => {
@@ -515,11 +550,17 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
                     }
                 }
                 let a = clean(json!({"@type": "Address", "components": comps, "countryCode": pstr(&params, "CC"), "full": pstr(&params, "LABEL"),
-                    "coordinates": pstr(&params, "GEO").map(|g| strip_scheme(g, "geo")), "timeZone": pstr(&params, "TZ"), "contexts": ctx, "label": label, "pref": pf}));
-                push(&mut card, "addresses", "a", a);
+                    "coordinates": pstr(&params, "GEO").map(normalize_geo), "timeZone": pstr(&params, "TZ"), "contexts": ctx, "label": label, "pref": pf}));
+                if let Some(k) = push_key(&mut card, "addresses", "a", a) {
+                    if !g.is_empty() { addr_groups.push((k, g.clone())); }
+                }
             }
+            "GEO" => if !val.trim().is_empty() { top_geo.push((g.clone(), ctx, normalize_geo(&val))); },
+            "TZ" => if !val.trim().is_empty() { top_tz.push((g.clone(), ctx, val.trim().to_string())); },
             "NOTE" => push(&mut card, "notes", "n", json!({"@type": "Note", "note": val})),
-            "NICKNAME" => for nick in val.split(',').map(str::trim).filter(|x| !x.is_empty()) { push(&mut card, "nicknames", "k", json!({"@type": "Nickname", "name": nick})) },
+            "NICKNAME" => for nick in split_escaped(&decoded, ',').map(decode_value).map(|s| s.trim().to_string()).filter(|x| !x.is_empty()) {
+                push(&mut card, "nicknames", "k", clean(json!({"@type": "Nickname", "name": nick, "contexts": ctx.clone(), "pref": pf, "label": label.clone()})));
+            },
             "UID" => { card.insert("uid".into(), json!(val)); }
             "KIND" | "X-ADDRESSBOOKSERVER-KIND" => {
                 let k = val.to_lowercase();
@@ -554,8 +595,61 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
                     push(&mut card, "media", "m", clean(json!({"@type": "Media", "kind": kind, "uri": val, "mediaType": if mt.contains('/') { safe_mime(&mt).map(String::from) } else { None }})));
                 }
             }
-            "TITLE" => push(&mut card, "titles", "t", json!({"@type": "Title", "name": val, "kind": "title"})),
-            "ROLE" => push(&mut card, "titles", "t", json!({"@type": "Title", "name": val, "kind": "role"})),
+            "TITLE" | "ROLE" => {
+                let kind = if prop == "ROLE" { "role" } else { "title" };
+                if let Some(k) = push_key(&mut card, "titles", "t", json!({"@type": "Title", "name": val, "kind": kind})) {
+                    if !g.is_empty() { title_groups.push((k, g.clone())); }
+                }
+            }
+            "CALURI" | "FBURL" => {
+                let kind = if prop == "FBURL" { "freeBusy" } else { "calendar" };
+                let mt = pstr(&params, "MEDIATYPE").and_then(safe_mime).map(String::from);
+                push(&mut card, "calendars", "c", clean(json!({"@type": "Calendar", "kind": kind, "uri": val, "contexts": ctx, "pref": pf, "label": label, "mediaType": mt})));
+            }
+            "CALADRURI" => {
+                push(&mut card, "schedulingAddresses", "sa", clean(json!({"@type": "SchedulingAddress", "uri": val, "contexts": ctx, "pref": pf, "label": label})));
+            }
+            "KEY" => {
+                let enc = pstr(&params, "ENCODING").map(str::to_uppercase);
+                let t = pstr(&params, "TYPE").unwrap_or("");
+                let mt_param = pstr(&params, "MEDIATYPE").and_then(safe_mime).map(String::from);
+                if enc.as_deref() == Some("B") || enc.as_deref() == Some("BASE64") {
+                    let data: String = raw_val.chars().filter(|c| !c.is_whitespace()).collect();
+                    if base64_ok(&data) {
+                        let mime = mt_param.clone().or_else(|| {
+                            let up = t.to_uppercase();
+                            if up.split(',').any(|x| x.trim() == "PGP") { Some("application/pgp-keys".into()) }
+                            else if up.split(',').any(|x| x.trim() == "X509") { Some("application/x-x509-user-cert".into()) }
+                            else if t.contains('/') { safe_mime(t).map(String::from) }
+                            else { None }
+                        });
+                        let uri = format!("data:{};base64,{data}", mime.as_deref().unwrap_or(""));
+                        push(&mut card, "cryptoKeys", "ck", clean(json!({"@type": "CryptoKey", "uri": uri, "mediaType": mime, "contexts": ctx, "pref": pf, "label": label})));
+                    }
+                } else if val.starts_with("data:") {
+                    let ok = match parse_data_uri(&val) {
+                        Some((_, data)) => base64_ok(&data),
+                        None => true,
+                    };
+                    if ok {
+                        push(&mut card, "cryptoKeys", "ck", clean(json!({"@type": "CryptoKey", "uri": val, "mediaType": mt_param, "contexts": ctx, "pref": pf, "label": label})));
+                    }
+                } else if !val.is_empty() {
+                    push(&mut card, "cryptoKeys", "ck", clean(json!({"@type": "CryptoKey", "uri": val, "mediaType": mt_param, "contexts": ctx, "pref": pf, "label": label})));
+                }
+            }
+            "ORG-DIRECTORY" | "SOURCE" => {
+                let kind = if prop == "SOURCE" { "entry" } else { "directory" };
+                let idx = pstr(&params, "INDEX").and_then(|v| v.trim().parse::<i64>().ok());
+                let mt = pstr(&params, "MEDIATYPE").and_then(safe_mime).map(String::from);
+                push(&mut card, "directories", "d", clean(json!({"@type": "Directory", "kind": kind, "uri": val, "contexts": ctx, "pref": pf, "label": label, "listAs": idx, "mediaType": mt})));
+            }
+            "HOBBY" | "INTEREST" | "EXPERTISE" => {
+                let kind = prop.to_lowercase();
+                let level = pstr(&params, "LEVEL").map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty());
+                let idx = pstr(&params, "INDEX").and_then(|v| v.trim().parse::<i64>().ok());
+                push(&mut card, "personalInfo", "pi", clean(json!({"@type": "PersonalInfo", "kind": kind, "value": val, "level": level, "listAs": idx, "contexts": ctx, "pref": pf, "label": label})));
+            }
             "URL" => {
                 let tl = ty.as_deref().map(str::to_lowercase);
                 let lab = label.clone().or_else(|| ty.clone().filter(|_| !matches!(tl.as_deref(), Some("home" | "work"))));
@@ -629,10 +723,48 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
             None => { let k = next_key(o, "a"); o.insert(k, json!({"@type": "Anniversary", "kind": kind, "place": {"@type": "Address", "full": place}})); }
         }
     }
+    for (title_key, g) in title_groups {
+        if let Some(org_key) = org_groups.get(&g) {
+            if let Some(t) = card.get_mut("titles").and_then(|m| m.get_mut(&title_key)).and_then(|v| v.as_object_mut()) {
+                t.insert("organizationId".into(), json!(org_key));
+            }
+        }
+    }
+    let attach_addr_prop = |card: &mut Map<String, Value>, field: &str, items: Vec<(String, Option<Value>, String)>| {
+        for (g, ctx, val) in items {
+            let target_key = card.get("addresses").and_then(|m| m.as_object()).and_then(|addrs| {
+                if !g.is_empty() {
+                    if let Some((ak, _)) = addr_groups.iter().find(|(ak, ag)| ag == &g && addrs.get(ak).is_some_and(|a| a.get(field).is_none())) {
+                        return Some(ak.clone());
+                    }
+                }
+                if let Some(ref c) = ctx {
+                    if let Some((ak, _)) = addrs.iter().find(|(_, a)| a.get(field).is_none() && a.get("contexts") == Some(c)) {
+                        return Some(ak.clone());
+                    }
+                }
+                addrs.iter().find(|(_, a)| a.get(field).is_none()).map(|(ak, _)| ak.clone())
+            });
+            if let Some(ak) = target_key {
+                if let Some(a) = card.get_mut("addresses").and_then(|m| m.get_mut(&ak)).and_then(|v| v.as_object_mut()) {
+                    a.insert(field.into(), json!(val));
+                }
+            } else {
+                let mut a = Map::new();
+                a.insert("@type".into(), json!("Address"));
+                a.insert(field.into(), json!(val));
+                if let Some(c) = ctx { a.insert("contexts".into(), c); }
+                push(card, "addresses", "a", Value::Object(a));
+            }
+        }
+    };
+    attach_addr_prop(&mut card, "coordinates", top_geo);
+    attach_addr_prop(&mut card, "timeZone", top_tz);
     let card = Value::Object(card);
     let has_name = card["name"]["components"].as_array().is_some_and(|c| !c.is_empty()) || card["name"]["full"].as_str().is_some_and(|f| !f.is_empty());
     let has_email = card["emails"].as_object().is_some_and(|e| !e.is_empty());
-    let has_org = card["organizations"].as_object().and_then(|o| o.values().next()).and_then(|o| o["name"].as_str()).is_some_and(|n| !n.is_empty());
+    let has_org = card["organizations"].as_object().and_then(|o| o.values().next())
+        .is_some_and(|o| o["name"].as_str().is_some_and(|n| !n.is_empty()) || o["units"].as_array().is_some_and(|u| !u.is_empty()));
     if !has_name && !has_email && !has_org && card["kind"] != "group" { return None; }
     Some(card)
 }
@@ -721,7 +853,14 @@ fn one(c: &Value) -> String {
     }
     let s2 = find(&["surname2"]);
     if !s2.is_empty() { l.push(format!("X-MAIDENNAME:{}", encode_value(&s2))); }
-    for n in vals(c, "nicknames") { if let Some(x) = n["name"].as_str() { l.push(format!("NICKNAME:{}", encode_value(x))); } }
+    for n in vals(c, "nicknames") {
+        let Some(x) = n["name"].as_str() else { continue };
+        let mut p = vec![];
+        let t = context_type(&n["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
+        if let Some(pf) = n["pref"].as_i64() { p.push(format!("PREF={pf}")); }
+        if let Some(lab) = n["label"].as_str().filter(|s| !s.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
+        l.push(format!("NICKNAME{}:{}", params_str(&p), encode_value(x)));
+    }
     for e in vals(c, "emails") {
         let mut p = vec![];
         let t = context_type(&e["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
@@ -739,19 +878,40 @@ fn one(c: &Value) -> String {
         if let Some(lab) = ph["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
         l.push(format!("TEL{}:{}", params_str(&p), ph["number"].as_str().unwrap_or("")));
     }
-    for o in vals(c, "organizations") {
-        let mut parts = vec![o["name"].as_str().unwrap_or("").to_string()];
-        parts.extend(o["units"].as_array().map(|u| u.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
-        l.push(format!("ORG:{}", parts.iter().map(|x| encode_value(x)).collect::<Vec<_>>().join(";")));
+    let referenced_orgs: std::collections::HashSet<&str> = c["titles"].as_object().into_iter().flatten()
+        .filter_map(|(_, t)| t["organizationId"].as_str().filter(|s| !s.is_empty())).collect();
+    let mut org_group: std::collections::HashMap<&str, String> = Default::default();
+    let mut next_org_group = 0usize;
+    if let Some(orgs) = c["organizations"].as_object() {
+        for (org_key, o) in orgs {
+            let mut p = vec![];
+            let t = context_type(&o["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
+            if let Some(pf) = o["pref"].as_i64() { p.push(format!("PREF={pf}")); }
+            if let Some(lab) = o["label"].as_str().filter(|s| !s.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
+            if let Some(sa) = o["sortAs"].as_str().filter(|s| !s.is_empty()) { p.push(format!("SORT-AS=\"{}\"", encode_param(sa))); }
+            let prefix = if referenced_orgs.contains(org_key.as_str()) {
+                let g = format!("org{next_org_group}");
+                next_org_group += 1;
+                org_group.insert(org_key.as_str(), g.clone());
+                format!("{g}.")
+            } else { String::new() };
+            let mut parts = vec![o["name"].as_str().unwrap_or("").to_string()];
+            parts.extend(o["units"].as_array().map(|u| u.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
+            l.push(format!("{prefix}ORG{}:{}", params_str(&p), parts.iter().map(|x| encode_value(x)).collect::<Vec<_>>().join(";")));
+        }
     }
     for t in vals(c, "titles") {
         let n = encode_value(t["name"].as_str().unwrap_or(""));
-        l.push(if t["kind"] == "role" { format!("ROLE:{n}") } else { format!("TITLE:{n}") });
+        let prop = if t["kind"] == "role" { "ROLE" } else { "TITLE" };
+        let prefix = t["organizationId"].as_str().and_then(|id| org_group.get(id)).map(|g| format!("{g}.")).unwrap_or_default();
+        l.push(format!("{prefix}{prop}:{n}"));
     }
     for a in vals(c, "addresses") {
         let mut p = vec![];
         let t = context_type(&a["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(cc) = a["countryCode"].as_str() { p.push(format!("CC={cc}")); }
+        if let Some(g) = a["coordinates"].as_str().filter(|s| !s.is_empty()) { p.push(format!("GEO=\"{}\"", encode_param(&normalize_geo(g)))); }
+        if let Some(tz) = a["timeZone"].as_str().filter(|s| !s.is_empty()) { p.push(format!("TZ=\"{}\"", encode_param(tz))); }
         if let Some(n) = a["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(lab) = a["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
         let flat = ["postOfficeBox", "extendedAddress", "street", "locality", "region", "postcode", "country"];
@@ -846,9 +1006,62 @@ fn one(c: &Value) -> String {
             l.push(format!("{prop};VALUE=URI{mt}:{uri}"));
         }
     }
-    for a in vals(c, "addresses") {
-        if let Some(g) = a["coordinates"].as_str() { l.push(format!("GEO:{}", if g.to_lowercase().starts_with("geo:") { g.to_string() } else { format!("geo:{}", g.replace(';', ",")) })); }
-        if let Some(tz) = a["timeZone"].as_str() { l.push(format!("TZ:{tz}")); }
+    for cal in vals(c, "calendars") {
+        let Some(uri) = cal["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let prop = if cal["kind"] == "freeBusy" { "FBURL" } else { "CALURI" };
+        let mut p = vec![];
+        let t = context_type(&cal["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
+        if let Some(n) = cal["pref"].as_i64() { p.push(format!("PREF={n}")); }
+        if let Some(mt) = cal["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
+        if let Some(lab) = cal["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
+        l.push(format!("{prop}{}:{uri}", params_str(&p)));
+    }
+    for sa in vals(c, "schedulingAddresses") {
+        let Some(uri) = sa["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let mut p = vec![];
+        let t = context_type(&sa["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
+        if let Some(n) = sa["pref"].as_i64() { p.push(format!("PREF={n}")); }
+        if let Some(lab) = sa["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
+        l.push(format!("CALADRURI{}:{uri}", params_str(&p)));
+    }
+    for ck in vals(c, "cryptoKeys") {
+        let Some(uri) = ck["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
+        if let Some((_, data)) = parse_data_uri(uri) {
+            if !base64_ok(&data) { continue; }
+        }
+        let mut p = vec![];
+        let t = context_type(&ck["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
+        if let Some(n) = ck["pref"].as_i64() { p.push(format!("PREF={n}")); }
+        if let Some(mt) = ck["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
+        if let Some(lab) = ck["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
+        l.push(format!("KEY{}:{uri}", params_str(&p)));
+    }
+    for dir in vals(c, "directories") {
+        let Some(uri) = dir["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let prop = if dir["kind"] == "entry" { "SOURCE" } else { "ORG-DIRECTORY" };
+        let mut p = vec![];
+        let t = context_type(&dir["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
+        if let Some(n) = dir["pref"].as_i64() { p.push(format!("PREF={n}")); }
+        if let Some(idx) = dir["listAs"].as_i64() { p.push(format!("INDEX={idx}")); }
+        if let Some(mt) = dir["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
+        if let Some(lab) = dir["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
+        l.push(format!("{prop}{}:{uri}", params_str(&p)));
+    }
+    for pi in vals(c, "personalInfo") {
+        let Some(val) = pi["value"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let prop = match pi["kind"].as_str() {
+            Some("hobby") => "HOBBY",
+            Some("interest") => "INTEREST",
+            Some("expertise") => "EXPERTISE",
+            _ => continue,
+        };
+        let mut p = vec![];
+        if let Some(lv) = pi["level"].as_str().and_then(safe_token) { p.push(format!("LEVEL={lv}")); }
+        if let Some(idx) = pi["listAs"].as_i64() { p.push(format!("INDEX={idx}")); }
+        let t = context_type(&pi["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
+        if let Some(n) = pi["pref"].as_i64() { p.push(format!("PREF={n}")); }
+        if let Some(lab) = pi["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
+        l.push(format!("{prop}{}:{}", params_str(&p), encode_value(val)));
     }
     if let Some(cr) = c["created"].as_str() { l.push(format!("CREATED:{}", vcard_ts(cr))); }
     l.push("END:VCARD".into());
@@ -1253,5 +1466,312 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         assert_eq!(detect_duplicates(&existing, &incoming), vec![0, 2]);
         assert_eq!(parse_data_uri("data:;base64,AAA"), Some(("".into(), "AAA".into())));
         assert_eq!(parse_data_uri("data:image/png;base64,AAA"), Some(("image/png".into(), "AAA".into())));
+    }
+
+    #[test]
+    fn title_org_link_round_trip() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Ada Lovelace", "components": [{"kind": "given", "value": "Ada"}, {"kind": "surname", "value": "Lovelace"}], "isOrdered": true},
+            "organizations": {
+                "o0": {"@type": "Organization", "name": "Analytical Engine Co", "units": [{"@type": "OrgUnit", "name": "R&D"}], "contexts": {"work": true}},
+                "o1": {"@type": "Organization", "name": "Royal Society", "contexts": {"private": true}}
+            },
+            "titles": {
+                "t0": {"@type": "Title", "name": "Chief Programmer", "kind": "title", "organizationId": "o0"},
+                "t1": {"@type": "Title", "name": "Fellow", "kind": "role", "organizationId": "o1"},
+                "t2": {"@type": "Title", "name": "Mathematician", "kind": "title"}
+            }
+        });
+        let vcf = generate(&[card.clone()]);
+        assert!(vcf.contains("org0.ORG;TYPE=WORK:Analytical Engine Co;R&D\r\n"), "{vcf}");
+        assert!(vcf.contains("org1.ORG;TYPE=HOME:Royal Society\r\n"), "{vcf}");
+        assert!(vcf.contains("org0.TITLE:Chief Programmer\r\n"), "{vcf}");
+        assert!(vcf.contains("org1.ROLE:Fellow\r\n"), "{vcf}");
+        assert!(vcf.contains("\r\nTITLE:Mathematician\r\n"), "{vcf}");
+        let back = parse(&vcf);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["organizations"], card["organizations"]);
+        assert_eq!(back[0]["titles"], card["titles"]);
+
+        // Grouped TITLE appearing before ORG also links cleanly.
+        let reversed = one_card("FN:Ada Lovelace\r\ng1.TITLE:Director\r\ng1.ORG:Babbage Labs");
+        let parsed = parse(&reversed);
+        assert_eq!(parsed[0]["titles"]["t0"]["organizationId"], "o0");
+        assert_eq!(parsed[0]["organizations"]["o0"]["name"], "Babbage Labs");
+    }
+
+    #[test]
+    fn calendars_and_scheduling_addresses_round_trip() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Cal User", "components": [{"kind": "given", "value": "Cal"}, {"kind": "surname", "value": "User"}], "isOrdered": true},
+            "calendars": {
+                "c0": {"@type": "Calendar", "kind": "calendar", "uri": "https://cal.example.com/work.ics", "contexts": {"work": true}, "pref": 1, "mediaType": "text/calendar", "label": "Work Cal"},
+                "c1": {"@type": "Calendar", "kind": "freeBusy", "uri": "https://cal.example.com/freebusy.ifb", "contexts": {"private": true}}
+            },
+            "schedulingAddresses": {
+                "sa0": {"@type": "SchedulingAddress", "uri": "mailto:cal@work.example", "contexts": {"work": true}, "pref": 1, "label": "Invites"}
+            }
+        });
+        let vcf = generate(&[card.clone()]);
+        let unfolded = vcf.replace("\r\n ", "");
+        assert!(unfolded.contains("CALURI;TYPE=WORK;PREF=1;MEDIATYPE=text/calendar;X-ABLABEL=\"Work Cal\":https://cal.example.com/work.ics"), "{unfolded}");
+        assert!(unfolded.contains("FBURL;TYPE=HOME:https://cal.example.com/freebusy.ifb"), "{unfolded}");
+        assert!(unfolded.contains("CALADRURI;TYPE=WORK;PREF=1;X-ABLABEL=\"Invites\":mailto:cal@work.example"), "{unfolded}");
+        let back = parse(&vcf);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["calendars"], card["calendars"]);
+        assert_eq!(back[0]["schedulingAddresses"], card["schedulingAddresses"]);
+    }
+
+    #[test]
+    fn crypto_keys_round_trip() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Key User", "components": [{"kind": "given", "value": "Key"}, {"kind": "surname", "value": "User"}], "isOrdered": true},
+            "cryptoKeys": {
+                "ck0": {"@type": "CryptoKey", "uri": "https://keys.example.com/alice.asc", "mediaType": "application/pgp-keys", "contexts": {"work": true}, "pref": 1, "label": "PGP"},
+                "ck1": {"@type": "CryptoKey", "uri": "openpgp4fpr:0123456789ABCDEF0123456789ABCDEF01234567", "contexts": {"private": true}},
+                "ck2": {"@type": "CryptoKey", "uri": "data:application/pgp-keys;base64,mQENBF==", "mediaType": "application/pgp-keys"}
+            }
+        });
+        let vcf = generate(&[card.clone()]);
+        let unfolded = vcf.replace("\r\n ", "");
+        assert!(unfolded.contains("KEY;TYPE=WORK;PREF=1;MEDIATYPE=application/pgp-keys;X-ABLABEL=\"PGP\":https://keys.example.com/alice.asc"), "{unfolded}");
+        assert!(unfolded.contains("KEY;TYPE=HOME:openpgp4fpr:0123456789ABCDEF0123456789ABCDEF01234567"), "{unfolded}");
+        assert!(unfolded.contains("KEY;MEDIATYPE=application/pgp-keys:data:application/pgp-keys;base64,mQENBF=="), "{unfolded}");
+        let back = parse(&vcf);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["cryptoKeys"], card["cryptoKeys"]);
+    }
+
+    #[test]
+    fn directories_round_trip() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Dir User", "components": [{"kind": "given", "value": "Dir"}, {"kind": "surname", "value": "User"}], "isOrdered": true},
+            "directories": {
+                "d0": {"@type": "Directory", "kind": "directory", "uri": "ldap://ldap.example.com/o=Acme,c=US", "contexts": {"work": true}, "pref": 1, "listAs": 1, "label": "Corporate LDAP"},
+                "d1": {"@type": "Directory", "kind": "entry", "uri": "https://dir.example.com/users/dir.vcf", "mediaType": "text/vcard", "pref": 2}
+            }
+        });
+        let vcf = generate(&[card.clone()]);
+        let unfolded = vcf.replace("\r\n ", "");
+        assert!(unfolded.contains("ORG-DIRECTORY;TYPE=WORK;PREF=1;INDEX=1;X-ABLABEL=\"Corporate LDAP\":ldap://ldap.example.com/o=Acme,c=US"), "{unfolded}");
+        assert!(unfolded.contains("SOURCE;PREF=2;MEDIATYPE=text/vcard:https://dir.example.com/users/dir.vcf"), "{unfolded}");
+        let back = parse(&vcf);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["directories"], card["directories"]);
+    }
+
+    #[test]
+    fn personal_info_hobbies_interests_expertise_round_trip() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Hobby User", "components": [{"kind": "given", "value": "Hobby"}, {"kind": "surname", "value": "User"}], "isOrdered": true},
+            "personalInfo": {
+                "pi0": {"@type": "PersonalInfo", "kind": "hobby", "value": "Woodworking", "level": "high", "listAs": 1, "contexts": {"private": true}, "pref": 1},
+                "pi1": {"@type": "PersonalInfo", "kind": "interest", "value": "R&B music", "level": "medium", "listAs": 2},
+                "pi2": {"@type": "PersonalInfo", "kind": "expertise", "value": "Rust, compilers", "level": "expert", "contexts": {"work": true}, "label": "Primary"}
+            }
+        });
+        let vcf = generate(&[card.clone()]);
+        assert!(vcf.contains("HOBBY;LEVEL=high;INDEX=1;TYPE=HOME;PREF=1:Woodworking\r\n"), "{vcf}");
+        assert!(vcf.contains("INTEREST;LEVEL=medium;INDEX=2:R&B music\r\n"), "{vcf}");
+        assert!(vcf.contains("EXPERTISE;LEVEL=expert;TYPE=WORK;X-ABLABEL=\"Primary\":Rust\\, compilers\r\n"), "{vcf}");
+        let back = parse(&vcf);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["personalInfo"], card["personalInfo"]);
+    }
+
+    #[test]
+    fn per_address_geo_and_tz_round_trip() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Geo User", "components": [{"kind": "given", "value": "Geo"}, {"kind": "surname", "value": "User"}], "isOrdered": true},
+            "addresses": {
+                "a0": {
+                    "@type": "Address",
+                    "components": [{"kind": "name", "value": "1 Infinite Loop"}, {"kind": "locality", "value": "Cupertino"}, {"kind": "region", "value": "CA"}],
+                    "contexts": {"work": true},
+                    "coordinates": "geo:37.33182,-122.03118;u=10",
+                    "timeZone": "America/Los_Angeles"
+                },
+                "a1": {
+                    "@type": "Address",
+                    "components": [{"kind": "name", "value": "10 Downing St"}, {"kind": "locality", "value": "London"}],
+                    "contexts": {"private": true},
+                    "coordinates": "geo:51.503363,-0.127625",
+                    "timeZone": "Europe/London"
+                }
+            }
+        });
+        let vcf = generate(&[card.clone()]);
+        assert!(vcf.contains("GEO=\"geo:37.33182,-122.03118;u=10\""), "{vcf}");
+        assert!(vcf.contains("TZ=\"America/Los_Angeles\""), "{vcf}");
+        assert!(vcf.contains("GEO=\"geo:51.503363,-0.127625\""), "{vcf}");
+        assert!(vcf.contains("TZ=\"Europe/London\""), "{vcf}");
+        // Coordinates and time zones live on ADR parameters, not orphaned top-level GEO/TZ lines.
+        assert!(!vcf.contains("\r\nGEO:"), "{vcf}");
+        assert!(!vcf.contains("\r\nTZ:"), "{vcf}");
+        let back = parse(&vcf);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["addresses"], card["addresses"]);
+    }
+
+    #[test]
+    fn nickname_pref_contexts_and_org_contexts_units_round_trip() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Nick Org", "components": [{"kind": "given", "value": "Nick"}, {"kind": "surname", "value": "Org"}], "isOrdered": true},
+            "nicknames": {
+                "k0": {"@type": "Nickname", "name": "Ace", "contexts": {"work": true}, "pref": 1, "label": "Office"},
+                "k1": {"@type": "Nickname", "name": "Nicky, Jr.", "contexts": {"private": true}, "pref": 2}
+            },
+            "organizations": {
+                "o0": {"@type": "Organization", "name": "Acme; Ltd", "units": [{"@type": "OrgUnit", "name": "Engineering"}, {"@type": "OrgUnit", "name": "Core; Platform"}], "contexts": {"work": true}, "pref": 1, "label": "Day Job", "sortAs": "Acme"},
+                "o1": {"@type": "Organization", "units": [{"@type": "OrgUnit", "name": "Advisory Board"}], "contexts": {"private": true}}
+            }
+        });
+        let vcf = generate(&[card.clone()]);
+        let unfolded = vcf.replace("\r\n ", "");
+        assert!(unfolded.contains("NICKNAME;TYPE=WORK;PREF=1;X-ABLABEL=\"Office\":Ace\r\n"), "{unfolded}");
+        assert!(unfolded.contains("NICKNAME;TYPE=HOME;PREF=2:Nicky\\, Jr.\r\n"), "{unfolded}");
+        assert!(unfolded.contains("ORG;TYPE=WORK;PREF=1;X-ABLABEL=\"Day Job\";SORT-AS=\"Acme\":Acme\\; Ltd;Engineering;Core\\; Platform"), "{unfolded}");
+        assert!(unfolded.contains("ORG;TYPE=HOME:;Advisory Board\r\n"), "{unfolded}");
+        let back = parse(&vcf);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["nicknames"], card["nicknames"]);
+        assert_eq!(back[0]["organizations"], card["organizations"]);
+    }
+
+    #[test]
+    fn imports_realistic_apple_and_thunderbird_vcard4() {
+        let vcf = concat!(
+            "BEGIN:VCARD\r\n",
+            "VERSION:4.0\r\n",
+            "PRODID:-//Apple Inc.//macOS 15.2//EN\r\n",
+            "UID:urn:uuid:9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d\r\n",
+            "N:Kaya;Deniz;;Dr.;\r\n",
+            "FN:Dr. Deniz Kaya\r\n",
+            "NICKNAME;TYPE=WORK;PREF=1:DK\r\n",
+            "NICKNAME;TYPE=HOME;PREF=2:Den\r\n",
+            "item1.ORG;TYPE=WORK:Northwind Systems;Cloud;Storage\r\n",
+            "item1.TITLE:Principal Architect\r\n",
+            "item1.ROLE:Tech Lead\r\n",
+            "item1.X-ABLabel:_$!<Employer>!$_\r\n",
+            "item2.ORG;TYPE=HOME:Open Source Collective\r\n",
+            "item2.ROLE:Maintainer\r\n",
+            "EMAIL;TYPE=WORK;PREF=1:deniz@northwind.example\r\n",
+            "ADR;TYPE=WORK;GEO=\"geo:47.6062,-122.3321\";TZ=\"America/Los_Angeles\":;;400 Pine St;Seattle;WA;98101;USA\r\n",
+            "ADR;TYPE=HOME;GEO=\"geo:41.0082,28.9784\";TZ=\"Europe/Istanbul\":;;Bagdat Cd 10;Istanbul;;34728;TR\r\n",
+            "CALURI;TYPE=WORK;PREF=1:https://cal.northwind.example/deniz.ics\r\n",
+            "CALADRURI;TYPE=WORK;PREF=1:mailto:deniz@northwind.example\r\n",
+            "FBURL;TYPE=WORK:https://cal.northwind.example/deniz.ifb\r\n",
+            "KEY;TYPE=WORK;MEDIATYPE=application/pgp-keys:https://keys.northwind.example/deniz.asc\r\n",
+            "ORG-DIRECTORY;TYPE=WORK;INDEX=1:ldap://ldap.northwind.example/o=Northwind\r\n",
+            "SOURCE:https://dir.northwind.example/people/deniz.vcf\r\n",
+            "HOBBY;LEVEL=high:Sailing\r\n",
+            "INTEREST;LEVEL=medium:Typography\r\n",
+            "EXPERTISE;LEVEL=expert;TYPE=WORK:Distributed Systems\r\n",
+            "END:VCARD\r\n"
+        );
+        let cards = parse(vcf);
+        assert_eq!(cards.len(), 1);
+        let c = &cards[0];
+        assert_eq!(c["nicknames"]["k0"]["name"], "DK");
+        assert_eq!(c["nicknames"]["k0"]["pref"], 1);
+        assert_eq!(c["nicknames"]["k0"]["contexts"]["work"], true);
+        assert_eq!(c["nicknames"]["k1"]["name"], "Den");
+        assert_eq!(c["nicknames"]["k1"]["pref"], 2);
+        assert_eq!(c["nicknames"]["k1"]["contexts"]["private"], true);
+
+        assert_eq!(c["organizations"]["o0"]["name"], "Northwind Systems");
+        assert_eq!(c["organizations"]["o0"]["label"], "Employer");
+        assert_eq!(c["organizations"]["o0"]["contexts"]["work"], true);
+        assert_eq!(c["organizations"]["o0"]["units"][0]["name"], "Cloud");
+        assert_eq!(c["organizations"]["o0"]["units"][1]["name"], "Storage");
+        assert_eq!(c["organizations"]["o1"]["name"], "Open Source Collective");
+        assert_eq!(c["organizations"]["o1"]["contexts"]["private"], true);
+
+        assert_eq!(c["titles"]["t0"]["name"], "Principal Architect");
+        assert_eq!(c["titles"]["t0"]["kind"], "title");
+        assert_eq!(c["titles"]["t0"]["organizationId"], "o0");
+        assert_eq!(c["titles"]["t1"]["name"], "Tech Lead");
+        assert_eq!(c["titles"]["t1"]["kind"], "role");
+        assert_eq!(c["titles"]["t1"]["organizationId"], "o0");
+        assert_eq!(c["titles"]["t2"]["name"], "Maintainer");
+        assert_eq!(c["titles"]["t2"]["kind"], "role");
+        assert_eq!(c["titles"]["t2"]["organizationId"], "o1");
+
+        assert_eq!(c["addresses"]["a0"]["coordinates"], "geo:47.6062,-122.3321");
+        assert_eq!(c["addresses"]["a0"]["timeZone"], "America/Los_Angeles");
+        assert_eq!(c["addresses"]["a1"]["coordinates"], "geo:41.0082,28.9784");
+        assert_eq!(c["addresses"]["a1"]["timeZone"], "Europe/Istanbul");
+
+        assert_eq!(c["calendars"]["c0"]["kind"], "calendar");
+        assert_eq!(c["calendars"]["c0"]["uri"], "https://cal.northwind.example/deniz.ics");
+        assert_eq!(c["calendars"]["c1"]["kind"], "freeBusy");
+        assert_eq!(c["schedulingAddresses"]["sa0"]["uri"], "mailto:deniz@northwind.example");
+        assert_eq!(c["cryptoKeys"]["ck0"]["uri"], "https://keys.northwind.example/deniz.asc");
+        assert_eq!(c["cryptoKeys"]["ck0"]["mediaType"], "application/pgp-keys");
+        assert_eq!(c["directories"]["d0"]["kind"], "directory");
+        assert_eq!(c["directories"]["d0"]["listAs"], 1);
+        assert_eq!(c["directories"]["d1"]["kind"], "entry");
+        assert_eq!(c["personalInfo"]["pi0"]["kind"], "hobby");
+        assert_eq!(c["personalInfo"]["pi0"]["level"], "high");
+        assert_eq!(c["personalInfo"]["pi1"]["kind"], "interest");
+        assert_eq!(c["personalInfo"]["pi2"]["kind"], "expertise");
+        assert_eq!(c["personalInfo"]["pi2"]["level"], "expert");
+
+        // Full round-trip of the imported Apple/Thunderbird card preserves every single field.
+        let exported = generate(&cards);
+        let reimported = parse(&exported);
+        assert_eq!(reimported[0], cards[0]);
+    }
+
+    #[test]
+    fn vcard3_extended_properties_import_without_regression() {
+        let v3 = concat!(
+            "BEGIN:VCARD\r\n",
+            "VERSION:3.0\r\n",
+            "N:Smith;Sam;;;\r\n",
+            "FN:Sam Smith\r\n",
+            "NICKNAME;TYPE=WORK,PREF:Sammy\r\n",
+            "ORG;TYPE=WORK:Legacy Corp;Ops\r\n",
+            "TITLE:Operator\r\n",
+            "ADR;TYPE=WORK:;;99 Oak Ave;Austin;TX;73301;USA\r\n",
+            "GEO:30.2672;-97.7431\r\n",
+            "TZ:-06:00\r\n",
+            "KEY;ENCODING=b;TYPE=PGP:mQENBF==\r\n",
+            "CALURI:https://cal.legacy.example/sam.ics\r\n",
+            "CALADRURI:mailto:sam@legacy.example\r\n",
+            "END:VCARD\r\n"
+        );
+        let cards = parse(v3);
+        assert_eq!(cards.len(), 1);
+        let c = &cards[0];
+        assert_eq!(c["nicknames"]["k0"]["name"], "Sammy");
+        assert_eq!(c["nicknames"]["k0"]["pref"], 1);
+        assert_eq!(c["nicknames"]["k0"]["contexts"]["work"], true);
+        assert_eq!(c["organizations"]["o0"]["name"], "Legacy Corp");
+        assert_eq!(c["organizations"]["o0"]["units"][0]["name"], "Ops");
+        assert_eq!(c["organizations"]["o0"]["contexts"]["work"], true);
+        assert_eq!(c["titles"]["t0"]["name"], "Operator");
+        assert!(c["titles"]["t0"].get("organizationId").is_none());
+        assert_eq!(c["addresses"]["a0"]["coordinates"], "geo:30.2672,-97.7431");
+        assert_eq!(c["addresses"]["a0"]["timeZone"], "-06:00");
+        assert_eq!(c["cryptoKeys"]["ck0"]["uri"], "data:application/pgp-keys;base64,mQENBF==");
+        assert_eq!(c["cryptoKeys"]["ck0"]["mediaType"], "application/pgp-keys");
+        assert_eq!(c["calendars"]["c0"]["uri"], "https://cal.legacy.example/sam.ics");
+        assert_eq!(c["schedulingAddresses"]["sa0"]["uri"], "mailto:sam@legacy.example");
     }
 }
