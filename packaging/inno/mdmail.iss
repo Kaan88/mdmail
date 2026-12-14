@@ -39,6 +39,12 @@
 #ifndef ExeSource
   #define ExeSource "..\..\target\release\mdmail.exe"
 #endif
+; The Servo message engine (docs/SERVO-READER-PLAN.md): a folder holding mdmail_servo.dll and the
+; two ANGLE DLLs, installed next to the exe. Without it (a local build) the installer has none, and
+; mdmail's pages are the system's (WebView2) whatever the setting says.
+#ifndef ServoSource
+  #define ServoSource ""
+#endif
 #define AppName "mdmail"
 #define AppExe "mdmail.exe"
 #define ToastId "mdmail.Mail"
@@ -99,6 +105,11 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "{#ExeSource}"; DestDir: "{app}"; Flags: ignoreversion
 ; the updater reads this to know which installer owns the files (src/updater.rs detect_kind)
 Source: "install-kind"; DestDir: "{app}"; Flags: ignoreversion
+#if ServoSource != ""
+Source: "{#ServoSource}\mdmail_servo.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ServoSource}\libEGL.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ServoSource}\libGLESv2.dll"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 #if LicenseSource != ""
 Source: "{#LicenseSource}"; DestDir: "{app}"; Flags: ignoreversion
 #endif

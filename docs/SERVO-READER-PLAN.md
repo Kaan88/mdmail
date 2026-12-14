@@ -283,5 +283,18 @@ Kept current on the branch, so a new session can pick up from it.
   its `ctx:` hit as from WebView2 and the window's own menu opens (tested in Servo: a right-click
   on selected text reports it). Shift+F10 and the Menu key come back to the window as a WebView2
   page's accelerator does, and the window asks the page (`__bb.menuKey()`).
-- Next: run it on Windows (the CI artifact `mdmail-servo-windows`, with the setting or
-  `MDMAIL_WEBVIEW=servo`); step 6 (cards' cost with 20 open); step 9 (release); step 8.
+- Half done (step 9, WIP, not run): Hub's COMPLIANCE.md read (the installer stays the Hub asset;
+  hub.txt and the exe's version resource are unchanged; the owner releases). `tools/build-inno.ps1
+  -Servo <folder>` and `mdmail.iss` (`ServoSource`) install `mdmail_servo.dll`, `libEGL.dll` and
+  `libGLESv2.dll` next to the exe; without `-Servo` nothing changes. Not done: `release.yml`'s
+  Windows job (git `core.longpaths`, the env vars `AWS_LC_SYS_PREBUILT_NASM=1` and
+  `BINDGEN_EXTRA_CLANG_ARGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`, build `engines/servo`
+  with a short `CARGO_TARGET_DIR` such as `D:\servo-target`, collect the three DLLs as
+  servo-engine.yml's package step does, build and test mdmail `--features servo-reader` with
+  `MDMAIL_SERVO_LIBRARY`, pass `-Servo` to build-inno.ps1, copy the DLLs into the portable zip);
+  check `tools/test-release-tools.ps1` still passes. The zip's own updater only notifies, so no
+  half-updated engine. The servo-engine.yml artifact holds the DLLs only: add mdmail.exe to it
+  (copy `D:\mdmail-target\release\mdmail.exe` after the build step) for a test on a PC.
+- Next: finish step 9's release.yml; run it on Windows (the artifact, Settings > Reading > Message
+  engine = Servo, or `MDMAIL_WEBVIEW=servo`); step 6 (cards' cost with 20 open); step 8; drop
+  servo-spike.yml before main.
