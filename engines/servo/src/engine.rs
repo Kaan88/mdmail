@@ -52,6 +52,14 @@ pub fn with_ipc(html: &str) -> String {
     out
 }
 
+/// `MDMAIL_SERVO_LOG=1`: what each view loads, where it navigates and what it logs, on stderr.
+fn log(what: std::fmt::Arguments<'_>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("MDMAIL_SERVO_LOG").is_some_and(|v| v == "1")) {
+        eprintln!("mdmail-servo: {what}");
+    }
+}
+
 struct Event {
     view: u64,
     kind: u32,
@@ -106,6 +114,7 @@ impl WebViewDelegate for Page {
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        log(format_args!("view {} load {status:?} at {:?}", self.id, webview.url().map(|u| u.to_string())));
         // only the page this view serves now: not the blank page before it, not an older load
         if matches!(status, LoadStatus::Complete) && webview.url().is_some_and(|u| u.as_str() == self.url()) {
             self.push(abi::EV_LOADED, self.serial.get() as i64, String::new());
@@ -121,6 +130,7 @@ impl WebViewDelegate for Page {
     }
 
     fn show_console_message(&self, _: WebView, level: ConsoleLogLevel, message: String) {
+        log(format_args!("view {} console {level:?} {message:?}", self.id));
         if let Some(m) = message.strip_prefix(MARK) {
             if matches!(level, ConsoleLogLevel::Debug) {
                 self.push(abi::EV_MESSAGE, 0, m.to_owned());
@@ -134,6 +144,7 @@ impl WebViewDelegate for Page {
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
         let url = request.url.clone();
+        log(format_args!("view {} navigation to {url}", self.id));
         // the page itself, and the frames the shell writes its messages into
         if url.as_str() == self.url() || matches!(url.as_str(), "about:srcdoc" | "about:blank") {
             request.allow();
@@ -148,6 +159,7 @@ impl WebViewDelegate for Page {
 
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
         let url = load.request().url.clone().into_url();
+        log(format_args!("view {} resource {url}", self.id));
         if url.host_str() == Some(HOST) {
             let mut headers = http::HeaderMap::new();
             if url.as_str() == self.url() {

@@ -1,0 +1,84 @@
+# The opt-in Servo message engine (engines/servo, docs/SERVO-READER-PLAN.md): builds the engine
+# library and runs its offscreen tests on Windows and Linux, and builds mdmail with the
+# `servo-reader` feature on Windows. The library is its own workspace, so ci.yml never builds it.
+name: Servo engine
+on:
+  push:
+    branches: ["claude/servo-reader-pn17ii"]
+    paths: ["engines/servo/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/servo-engine.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      # short paths: Servo's build trees are deep (mozjs wants the folder named target)
+      CARGO_TARGET_DIR: D:\target
+      # aws-lc-sys without NASM on the runner
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      # mozangle runs bindgen on ANGLE's headers with the runner's libclang, which is older than
+      # the Clang the Visual Studio STL asks for
+      BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/servo -> D:\target
+      - name: Build the engine library
+        working-directory: engines/servo
+        run: cargo build --release --locked -j 4
+      - name: Test the engine offscreen
+        working-directory: engines/servo
+        run: cargo test --release --locked -j 4
+      - name: Package the engine (library and ANGLE)
+        run: |
+          $d = 'D:\dist\mdmail-servo'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item D:\target\release\mdmail_servo.dll $d\
+          Get-ChildItem -Recurse D:\target\release\build -Include libEGL.dll,libGLESv2.dll | Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName $d\ -Force }
+          Get-ChildItem $d | Format-Table Name, Length
+      - name: Build mdmail with the servo-reader feature
+        env:
+          # mdmail's own build, apart from the engine's
+          CARGO_TARGET_DIR: D:\mdmail-target
+        run: cargo build --release --locked --features servo-reader -j 4
+      - name: Test mdmail with the servo-reader feature
+        env:
+          CARGO_TARGET_DIR: D:\mdmail-target
+          MDMAIL_SERVO_LIBRARY: D:\dist\mdmail-servo\mdmail_servo.dll
+        run: cargo test --release --locked --features servo-reader -j 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdmail-servo-windows
+          path: D:\dist\mdmail-servo
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build dependencies (Servo's software context opens EGL)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake pkg-config libfontconfig1-dev libfreetype-dev libegl1 libegl-mesa0 libgl1-mesa-dri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engines/servo
+      - name: Test the engine offscreen
+        working-directory: engines/servo
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          cargo test --release --locked -j 4

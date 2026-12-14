@@ -234,6 +234,19 @@ Kept current on the branch, so a new session can pick up from it.
   Learned: Servo drops a `load` on a WebView that has not shown a page yet, so a view's WebView is
   made at its first `load`; `window.open` is refused by not answering `request_create_new` (it
   carries no URL), so the shell must route link clicks itself (`card=true`, as on WebKitGTK).
-- Next: the loader in mdmail (feature `servo-reader`, `libloading`, version check, fallback), the
-  shell with the WebKitGTK token (`gtk_shell_html`), then the Windows layer and `Engine::Servo` in
-  `webview.rs`.
+- Done: the loader in mdmail, `src/ui/webview/servo.rs` (feature `servo-reader`): finds
+  `mdmail_servo` next to the exe or at `MDMAIL_SERVO_LIBRARY`, checks the interface version,
+  starts Servo on the UI thread, wakes by `post::hop` and hands each view its events; `View` wraps
+  one page; `page()` moves remote sources aside when the page's policy blocks them. The reader's
+  own shell (`gtk_shell_html`, with its token) runs in Servo: it starts, shows a message in its
+  sandboxed frame, measures it, reveals it and draws the text (`the_shell_runs_in_servo`, run with
+  `MDMAIL_SERVO_LIBRARY=$PWD/engines/servo/target/release/libmdmail_servo.so`). The engine logs
+  its loads, navigations and console lines with `MDMAIL_SERVO_LOG=1`.
+  CI: `.github/workflows/servo-engine.yml` (Windows: engine build, its tests, mdmail with the
+  feature and the engine's test of the shell; Linux: the engine's tests).
+  Note: `cargo test --release` in engines/servo does not relink the `.so`/`.dll`; run
+  `cargo build --release` after a change before mdmail's test uses the library.
+- Next: Windows, `Engine::Servo` in `webview.rs`: a layer whose content is a composition swap
+  chain on the host's D3D11 device, filled from `View::frame` on each `Event::Frame`; the hooks
+  (ipc, navigation, new window) as the WebView2 page has them; pointer and wheel from
+  `page_mouse`; the shell's pending scripts until `Shell`.

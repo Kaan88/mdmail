@@ -511,6 +511,10 @@ mod linux;
 pub use linux::MailWeb;
 
 pub mod layer_input;
+
+/// Servo as the pages' engine, opt in (docs/SERVO-READER-PLAN.md).
+#[cfg(feature = "servo-reader")]
+pub mod servo;
 pub use layer_input::parse_ready;
 
 /// Windows: the pages as composition layers (`win_layer.rs`).

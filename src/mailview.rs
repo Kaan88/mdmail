@@ -363,10 +363,10 @@ pub fn shell_html() -> String {
 }
 
 /// How the shell's scripts post to the app; [`gtk_shell_html`] stamps it in each of them.
-#[cfg(any(test, all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(test, all(target_os = "linux", feature = "linux-web"), feature = "servo-reader"))]
 const PLAIN_POST: &str = "function post(m){try{window.ipc.postMessage(m)}catch(e){}}";
 
-#[cfg(all(target_os = "linux", feature = "linux-web"))]
+#[cfg(any(all(target_os = "linux", feature = "linux-web"), feature = "servo-reader"))]
 pub(crate) fn gtk_shell_html(nonce: &str) -> String {
     let js = SHELL_JS.replacen("card=false", "card=true", 1);
     shell_page(&stamp_post(&js, nonce), &stamp_post(crate::ui::body_menu::JS, nonce))
@@ -377,7 +377,7 @@ pub(crate) fn gtk_shell_html(nonce: &str) -> String {
 /// private closure; the script removes its source before any untrusted srcdoc exists. Both
 /// scripts post: the shell's and the body menu's (`ctx:`, the right-click menu). Without the
 /// token in the menu's, every right-click in a message was dropped (L1).
-#[cfg(any(test, all(target_os = "linux", feature = "linux-web")))]
+#[cfg(any(test, all(target_os = "linux", feature = "linux-web"), feature = "servo-reader"))]
 fn stamp_post(js: &str, nonce: &str) -> String {
     js.replacen(
         PLAIN_POST,
