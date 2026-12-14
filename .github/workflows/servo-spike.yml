@@ -17,6 +17,9 @@ env:
   CARGO_TARGET_DIR: D:\target
   # aws-lc-sys without NASM on the runner
   AWS_LC_SYS_PREBUILT_NASM: "1"
+  # mozangle runs bindgen on ANGLE's headers with the runner's libclang, which is older than the
+  # Clang 22 the Visual Studio 2026 STL asks for
+  BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
 
 jobs:
   windows:
