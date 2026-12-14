@@ -5,6 +5,10 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+- Contacts: vCard export and import keep every field: the link between a job title and its company, calendar and free/busy addresses, public keys, directory links, hobbies, interests and expertise, coordinates and time zones on each address, and nickname and organisation details. Cards from Apple Contacts and Thunderbird come through whole.
+
 ## 0.15.0 — 2026-12-14
 
 Redesigned settings pages, safer mail row buttons, a Mark all as read that acts only on what you see and asks first, sending that matches what you see, contact merges that keep every detail, and many fixes across Calendar, Tasks, Files and Settings.
