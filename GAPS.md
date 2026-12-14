@@ -142,6 +142,12 @@ planned, or delete it:
 
 ## Owner todos (2026-12-14)
 
+- **Preview PDFs and other attachments from the reader.** Files already previews PDFs, images,
+  HTML, .eml, Markdown and text in the app, and hands audio, video and SVG to another app
+  (`src/files_view.rs`: `preview_kind`, `preview_start`, `load_preview`). The reader's attachments
+  (`src/attachments.rs`) only get image thumbnails, so a PDF attachment has to be saved and opened
+  elsewhere. Reuse the Files preview for mail attachments: opening an attachment shows the same
+  preview, with the same size caps and the same kinds left to another app.
 - **Light mode shows part of an HTML mail dark.** A Discourse notification (the Stalwart forum reply of
   2026-12-13) renders in light mode with a black frame around the message and its middle section on a
   near-black background with light text, while the header and footer stay white. Bulwark shows the
