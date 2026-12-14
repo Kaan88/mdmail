@@ -1,0 +1,34 @@
+[package]
+name = "mdmail-servo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "mdmail's opt-in message engine: Servo behind a small C interface (docs/SERVO-READER-PLAN.md)"
+
+# Its own workspace and lockfile: Servo pins ICU versions that cannot share one lockfile with
+# mdmail's toolkit, so mdmail loads this library at run time instead of linking it.
+[workspace]
+
+[lib]
+name = "mdmail_servo"
+# cdylib: what mdmail loads; rlib: what this crate's own tests link
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# pinned: Servo's API moves between releases, so an update is a deliberate change
+servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "bundled", "harfrust", "js_jit"] }
+dpi = "0.1"
+euclid = "0.22"
+url = "2.5"
+http = "1.4"
+# servo's https needs a crypto provider installed by the embedder
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+# draw through ANGLE (Direct3D) instead of WGL; ships libEGL.dll and libGLESv2.dll
+servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
+
+[profile.release]
+debug = false
+lto = "thin"
+strip = true

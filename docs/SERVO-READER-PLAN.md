@@ -224,6 +224,16 @@ Kept current on the branch, so a new session can pick up from it.
 
 - Done: `mailview::quiet_remote` (step 4's markup layer) and `page_allows_remote`, with tests;
   the feature `servo-reader`.
-- Next: the engine library `engines/servo` (step 2's core, the C interface, `window.ipc`, the
-  shell served from memory, the resource hook), with tests that render offscreen on Linux; then
-  the Windows layer and `Engine::Servo` in `webview.rs`.
+- Done: the engine library `engines/servo` (`mdmail_servo`): one Servo per process, views on
+  their own software contexts, pages served from memory at `http://mdmail.invalid/<view>/<load>`,
+  `window.ipc` as the page's first script (Servo runs user scripts too late for the shell),
+  carried to the app as a marked `console.debug` line, navigation refused and reported, remote
+  content refused unless the view allows it, frames read back as BGRA, input passed through. The
+  C table is in `engines/servo/src/abi.rs` (version 1). Tested offscreen on Linux:
+  `cd engines/servo && XDG_RUNTIME_DIR=/tmp/xdg cargo test --release` (about 8 minutes cold).
+  Learned: Servo drops a `load` on a WebView that has not shown a page yet, so a view's WebView is
+  made at its first `load`; `window.open` is refused by not answering `request_create_new` (it
+  carries no URL), so the shell must route link clicks itself (`card=true`, as on WebKitGTK).
+- Next: the loader in mdmail (feature `servo-reader`, `libloading`, version check, fallback), the
+  shell with the WebKitGTK token (`gtk_shell_html`), then the Windows layer and `Engine::Servo` in
+  `webview.rs`.
