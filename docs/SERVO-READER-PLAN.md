@@ -279,5 +279,9 @@ Kept current on the branch, so a new session can pick up from it.
   answers Servo's request, which carries no address, and the shell routes link clicks itself, so
   nothing is lost. The CSP stays the shell's `<meta>` (no header): with `quiet_remote` and the
   engine's refusal of every outside request it is the third check, as on WebKitGTK.
+- Done: the body menu. Servo sends the page its `contextmenu`, so the body menu's script posts
+  its `ctx:` hit as from WebView2 and the window's own menu opens (tested in Servo: a right-click
+  on selected text reports it). Shift+F10 and the Menu key come back to the window as a WebView2
+  page's accelerator does, and the window asks the page (`__bb.menuKey()`).
 - Next: run it on Windows (the CI artifact `mdmail-servo-windows`, with the setting or
-  `MDMAIL_WEBVIEW=servo`); the body menu (right-click); step 6 (cards' cost with 20 open).
+  `MDMAIL_WEBVIEW=servo`); step 6 (cards' cost with 20 open); step 9 (release); step 8.

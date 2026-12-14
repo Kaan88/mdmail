@@ -586,6 +586,14 @@ mod tests {
         got.clear();
         spin_until(Duration::from_secs(10), || { token += 1; got = selected(token); got.contains("Servo") });
         assert!(got.contains("Hello from Servo"), "Ctrl+A selects the message: {got:?}");
+
+        // a right-click in the message: the body menu's script reports what is under it, for the
+        // window's own menu, as from WebView2
+        view.pointer(abi::POINTER_MOVE, (left as f32 + 20.0, mid), abi::BUTTON_RIGHT, 0);
+        view.pointer(abi::POINTER_DOWN, (left as f32 + 20.0, mid), abi::BUTTON_RIGHT, 0);
+        view.pointer(abi::POINTER_UP, (left as f32 + 20.0, mid), abi::BUTTON_RIGHT, 0);
+        assert!(spin_until(Duration::from_secs(10), || heard.borrow().iter().any(|m| m.starts_with("ctx:"))),
+            "a right-click reports the menu's hit: {:?} {:?}", heard.borrow(), other.borrow());
         drop(view);
 
         // the window's wheel scrolls a page the way it scrolls the window's own lists: a notch
