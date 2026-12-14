@@ -112,6 +112,20 @@ planned, or delete it:
   plain cargo dependency and render 10–20 real mails to images, measuring binary size and memory. Then
   decide on a Windows-only reader experiment (about 20–40 agent hours; all systems with cards and file
   previews about 60–100). Linux gains most, since it would drop WebKitGTK.
+  - *Spike, 2026-12-14 (`spikes/servo-reader`, its own workspace; Linux, 4 cores).* `servo` 0.9.0
+    builds as a plain dependency in about 9 minutes (18 with thin LTO); mozjs comes prebuilt, no
+    `mach`. 31 mails (repo fixtures, Cerberus, Postmark, Mailchimp, two made) wrapped in a copy of the
+    reader's page all rendered offscreen, light and dark, with no crash or console error; the dark
+    script ran in every recoloured mail. About 40 ms a mail after a 40 ms start (cold start 2.4 s);
+    memory about 110 MiB with no page, about 420 MiB after 310 mails, flat. Size: 105–117 MB
+    stripped, 40–44 MB gzipped (mdmail.exe is 53 MB today). Two problems: a `<td align=center>`
+    does not centre a nested table (Mailchimp-style layouts sit left; the CSS rule
+    `td[align=center i]{text-align:-webkit-center}` fixes it), and remote pictures after an inline
+    script are fetched while the parser waits, past the meta CSP (so in dark mode, also in a
+    sandboxed srcdoc frame); the embedder's `load_web_resource` still sees and can refuse them, so a
+    Servo reader must block remote content there, not by CSP. Not measured: Windows (GPU context),
+    a side-by-side with WebView2. Recommendation: go for the Windows-only reader experiment behind
+    a feature, if about 100 MB more per build is acceptable; handle the two problems first.
 - **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as
   sanitised HTML source.
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret
