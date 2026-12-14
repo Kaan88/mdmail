@@ -301,10 +301,11 @@ planned, or delete it:
 
 ## Next release (0.16.0, owner decisions 2026-12-14)
 
-- **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
-  the window narrows, combined mailboxes in their own group, a meeting card built around the next action, a Tasks
-  workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
-  compose window, AI approval in a narrow window, and where settings are stored.
+- **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"):
+  - Done (`docs/mockups/fx-mail-narrow-reader.html`, #76): keep reading when the window narrows.
+  - Remaining: combined mailboxes in their own group, a meeting card built around the next action, a Tasks
+    workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
+    compose window, AI approval in a narrow window, and where settings are stored.
 - **Left-aligned Settings (owner 2026-12-14).** The owner prefers the left-aligned layout of the older
   Settings pages. Move the seven redesigned pages (Account, Password & sign-in, Folders & tags, Out of
   office, Calendar, Contacts, Filters) to the same left inset, keeping their narrower column and content,
