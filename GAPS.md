@@ -305,7 +305,7 @@ planned, or delete it:
   the window narrows, combined mailboxes in their own group, a meeting card built around the next action, a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
   compose window, AI approval in a narrow window, and where settings are stored.
-  - Done in 0.16.0: **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
+  - Done in 0.16.0 (#80): **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
     when the list keeps 324 px beside the 340 px detail, otherwise a single detail view with Back; in lists narrower
     than 440 px (scaled with text size) the due date chip and High-priority flag move to a second line under the title;
     the open task keeps its selected fill, accent bar and bold title while open and after Back (with a one-shot flash
