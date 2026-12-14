@@ -123,6 +123,11 @@ pub struct TaskPanel {
     today: NaiveDate,
     first_weekday: u8,
     compact: bool,
+    /// Values the panel opened with (master form), so unopened/untouched fields never mask
+    /// recurring occurrence overrides in the list preview.
+    opened_title: String,
+    opened_notes: String,
+    opened_priority: i32,
 }
 
 fn date_of(d: NaiveDate) -> Date { Date::new(d.year(), d.month() as u8, d.day() as u8).unwrap_or_else(|| Date::from_days(0)) }
@@ -158,6 +163,7 @@ impl TaskPanel {
             repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 }, compact: false,
+            opened_title: f.title.clone(), opened_notes: f.notes.clone(), opened_priority: f.priority,
         }
     }
 
@@ -167,6 +173,45 @@ impl TaskPanel {
     pub fn live_notes(&self) -> &str { self.notes.text() }
     /// The live priority currently selected in the panel (1 = High, 2 = Normal, 3 = Low, 0 = None).
     pub fn live_priority(&self) -> i32 { self.priority }
+    /// Whether each field has been edited away from what the panel opened with.
+    pub fn title_edited(&self) -> bool { self.title.text() != self.opened_title }
+    pub fn notes_edited(&self) -> bool { self.notes.text() != self.opened_notes }
+    pub fn priority_edited(&self) -> bool { self.priority != self.opened_priority }
+
+    /// Apply still-in-flight writes when reopening a panel before server acknowledgement,
+    /// advancing its comparison baseline so further edits do not lose the pending change.
+    pub(super) fn apply_pending(&mut self, title: Option<&str>, notes: Option<&str>, priority: Option<i32>) {
+        if let Some(t) = title {
+            self.title.field_mut().set_text(t);
+            self.base.title = t.to_string();
+            self.opened_title = t.to_string();
+        }
+        if let Some(n) = notes {
+            self.notes.set_text(n);
+            self.base.notes = n.to_string();
+            self.opened_notes = n.to_string();
+        }
+        if let Some(p) = priority {
+            self.priority = p.clamp(0, 3);
+            self.base.priority = self.priority;
+            self.opened_priority = self.priority;
+        }
+    }
+
+    /// Revert unacknowledged non-note fields after a failed server write so the panel matches
+    /// the acknowledged `item` (leaving any currently focused field untouched).
+    pub(super) fn revert_failed(&mut self, item: &TaskItem) {
+        if self.focus != PFoc::Title {
+            self.title.field_mut().set_text(&item.form.title);
+            self.base.title = item.form.title.clone();
+            self.opened_title = item.form.title.clone();
+        } else {
+            self.base.title = item.form.title.clone();
+        }
+        self.priority = item.form.priority;
+        self.base.priority = item.form.priority;
+        self.opened_priority = item.form.priority;
+    }
 
     /// Nothing typed or chosen is waiting to be written.
     pub fn is_clean(&self) -> bool { self.form() == self.base }

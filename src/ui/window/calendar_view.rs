@@ -1637,6 +1637,10 @@ impl Shell {
             }),
             _ => None,
         };
+        let pending_patch = match (&op, self.cal.page.as_mut()) {
+            (Op::TaskPatch(id, patch), Some(page)) => Some((id.clone(), patch.clone(), page.task_patch_submitted(id, patch))),
+            _ => None,
+        };
         // Only a save or a matching editor deletion can close the editor after its write.
         let save = matches!(op, Op::Save(..));
         let delete_id = match &op { Op::Delete { id, .. } => Some(id.clone()), _ => None };
@@ -1660,6 +1664,7 @@ impl Shell {
                     post::hop(move |sh, cx| {
                         if let Some(note) = note { sh.cal_note_finished(&c.state_key(), note, &res); }
                         if sh.is_live(&c) {
+                            if let Some(pp) = pending_patch { sh.cal_task_patch_finished(pp, &res); }
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                             let saved = res.is_ok();
                             sh.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
@@ -1675,6 +1680,7 @@ impl Shell {
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
                 let res = res.map(|_| ());
                 if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
+                if let Some(pp) = pending_patch { self.cal_task_patch_finished(pp, &res); }
                 self.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
             }
         }
@@ -1699,6 +1705,20 @@ impl Shell {
             }
         } else if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
             event["description"] = json!(text);
+        }
+    }
+
+    fn cal_task_patch_finished(&mut self, (id, patch, ticket): (String, TaskPatch, u64), res: &Result<(), String>) {
+        if res.is_ok() {
+            if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
+                for key in ["title", "description", "priority"] {
+                    if let Some(val) = patch.get(key) { event[key] = val.clone(); }
+                }
+            }
+            self.cal_sync();
+        }
+        if let Some(page) = self.cal.page.as_mut() {
+            page.task_patch_finished(&id, ticket, res.is_ok());
         }
     }
 
