@@ -104,7 +104,9 @@ pub struct TaskPanel {
     step_in: FieldInput,
     pub notes: TextArea,
     pub notes_rect: Rect,
-    notes_failed: bool,
+    /// Trimmed rejected notes text waiting for explicit Retry (excluded from automatic flush
+    /// until the user clicks Retry or edits the notes text).
+    notes_failed: Option<String>,
     alert: i32,
     progress: i32,
     focus: PFoc,
@@ -160,7 +162,7 @@ impl TaskPanel {
         TaskPanel {
             id: t.id.clone(), tick_target: t.tick_target.clone(), base: f.clone(), title, done: f.progress == 2, pending_completion: false, saving_completion: false,
             due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: None, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 }, compact: false,
             opened_title: f.title.clone(), opened_notes: f.notes.clone(), opened_priority: f.priority,
@@ -174,20 +176,22 @@ impl TaskPanel {
     /// The live priority currently selected in the panel (1 = High, 2 = Normal, 3 = Low, 0 = None).
     pub fn live_priority(&self) -> i32 { self.priority }
     /// Whether each field has been edited away from what the panel opened with.
-    pub fn title_edited(&self) -> bool { self.title.text() != self.opened_title }
-    pub fn notes_edited(&self) -> bool { self.notes.text() != self.opened_notes }
+    pub fn title_edited(&self) -> bool { self.title.text().trim() != self.opened_title.trim() }
+    pub fn notes_edited(&self) -> bool { self.notes.text().trim() != self.opened_notes.trim() }
     pub fn priority_edited(&self) -> bool { self.priority != self.opened_priority }
 
     /// Advance the panel's baseline and opened_* reference for fields that have been dispatched
     /// or acknowledged, leaving any newer unsaved edits in the fields untouched.
     pub(super) fn advance_baseline(&mut self, title: Option<&str>, notes: Option<&str>, priority: Option<i32>) {
         if let Some(t) = title {
-            self.base.title = t.to_string();
-            self.opened_title = t.to_string();
+            let t = t.trim().to_string();
+            self.base.title = t.clone();
+            self.opened_title = t;
         }
         if let Some(n) = notes {
-            self.base.notes = n.to_string();
-            self.opened_notes = n.to_string();
+            let n = n.trim().to_string();
+            self.base.notes = n.clone();
+            self.opened_notes = n;
         }
         if let Some(p) = priority {
             let p = p.clamp(0, 3);
@@ -199,19 +203,19 @@ impl TaskPanel {
     /// Revert a single field after its write failed, touching the visible control ONLY if it
     /// still holds `sent` (the user has not changed it since that write was sent).
     pub(super) fn revert_field_title(&mut self, sent: &str, previous: &str) {
-        if self.title.text() == sent {
+        if self.title.text().trim() == sent.trim() {
             self.title.field_mut().set_text(previous);
         }
-        self.base.title = previous.to_string();
-        self.opened_title = previous.to_string();
+        self.base.title = previous.trim().to_string();
+        self.opened_title = previous.trim().to_string();
     }
 
     pub(super) fn revert_field_notes(&mut self, sent: &str, previous: &str) {
-        if !self.notes_failed && self.notes.text() == sent {
+        if self.notes_failed.is_none() && self.notes.text().trim() == sent.trim() {
             self.notes.set_text(previous);
         }
-        self.base.notes = previous.to_string();
-        self.opened_notes = previous.to_string();
+        self.base.notes = previous.trim().to_string();
+        self.opened_notes = previous.trim().to_string();
     }
 
     pub(super) fn revert_field_priority(&mut self, sent: i32, previous: i32) {
@@ -223,8 +227,18 @@ impl TaskPanel {
         self.opened_priority = prev;
     }
 
-    /// Nothing typed or chosen is waiting to be written.
-    pub fn is_clean(&self) -> bool { self.form() == self.base }
+    /// Nothing typed or chosen is waiting to be written (trailing whitespace on title/notes is
+    /// normalised to match what JMAP writes).
+    pub fn is_clean(&self) -> bool {
+        if self.notes_failed.is_some() { return false; }
+        let mut cur = self.form();
+        let mut base = self.base.clone();
+        cur.title = cur.title.trim().to_string();
+        cur.notes = cur.notes.trim().to_string();
+        base.title = base.title.trim().to_string();
+        base.notes = base.notes.trim().to_string();
+        cur == base
+    }
     /// The state last written.
     pub fn written(&self) -> &TaskForm { &self.base }
     pub(super) fn sync_progress(&mut self, item: &TaskItem) {
@@ -314,7 +328,7 @@ impl TaskPanel {
     pub fn summary(&self) -> Value {
         let f = self.form();
         serde_json::json!({"id": self.id, "title": f.title, "done": self.status() == 2, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
-            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": self.status(), "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
+            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": self.status(), "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed.is_some(), "focus": format!("{:?}", self.focus)})
     }
 
     // ---- the automation channel and tests set the fields as hands would ----
@@ -375,27 +389,39 @@ impl TaskPanel {
 
     pub(super) fn notes_failed(&mut self, acknowledged: &str) {
         self.set_notes_base(acknowledged);
-        self.notes_failed = true;
+        self.notes_failed = Some(self.notes.text().trim().to_owned());
     }
 
-    pub(super) fn notes_submitted(&mut self) { self.notes_failed = false; }
+    pub(super) fn notes_submitted(&mut self) { self.notes_failed = None; }
 
     pub(super) fn retry_notes(&mut self) -> TAct {
-        if self.locked || !self.notes_failed { return TAct::Redraw; }
+        if self.locked || self.notes_failed.is_none() { return TAct::Redraw; }
         let text = self.notes.text().trim().to_owned();
         self.set_notes_base(&text);
-        self.notes_failed = false;
+        self.notes_failed = None;
         self.focus = PFoc::None;
         TAct::Patch(self.id.clone(), serde_json::Map::from_iter([("description".into(), serde_json::json!(text))]))
     }
 
-    /// The changes since the last submission.
+    /// The changes since the last submission. A failed, unchanged note stays out of automatic
+    /// flushes until the user clicks Retry or edits the note text.
     pub fn flush(&mut self) -> TAct {
         if self.locked { return TAct::None; }
-        let cur = self.form();
+        let mut cur = self.form();
+        let skip_failed_notes = self.notes_failed.as_deref().is_some_and(|rejected| cur.notes.trim() == rejected);
+        if skip_failed_notes {
+            cur.notes = self.base.notes.clone();
+        }
         let patch = cal_extra::task_patch(&self.base, &cur, &crate::platform::local_tz());
         if patch.is_empty() { return TAct::None; }
-        self.base = TaskForm { title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.clone() }, ..cur };
+        if patch.contains_key("description") {
+            self.notes_failed = None;
+        }
+        self.base = TaskForm {
+            title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.trim().to_string() },
+            notes: cur.notes.trim().to_string(),
+            ..cur
+        };
         // what the server now holds, so a start keeps following the due date
         if let Some(s) = patch.get("start") { self.base.start = s.as_str().unwrap_or("").into(); }
         if let Some(d) = patch.get("due") { self.base.due_raw = d.as_str().unwrap_or("").into(); }
@@ -662,7 +688,7 @@ impl TaskPanel {
         if self.shows_parent() { order.push((Dropdown(DropKind::Parent), PHit::Parent)); }
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
-        if self.notes_failed && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
+        if self.notes_failed.is_some() && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
         let current = from.map_or(Field(self.focus), Dropdown);
         let at = order.iter().position(|(stop, _)| *stop == current);
         let next = match (at, back) {
@@ -901,7 +927,7 @@ impl TaskPanel {
         }
         y += 8.0;
         // notes
-        if self.notes_failed {
+        if self.notes_failed.is_some() {
             let retry = Rect::new(x0 + iw - 64.0, y, 64.0, 26.0);
             p.text(Face::Ui, m.text_small, x0, retry.cy(), "Notes could not be saved.", pal.danger, (iw - 72.0).max(0.0));
             if !self.locked {

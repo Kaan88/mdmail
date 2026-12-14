@@ -42,7 +42,6 @@ pub(super) struct CalUi {
     task_results: Option<std::sync::mpsc::Sender<TaskBatchCompletion>>,
     task_batch_events: Option<Arc<Vec<Value>>>,
     task_batch_tokens: HashMap<u64, Vec<(String, cp::TaskWriteToken)>>,
-    task_batch_notes: HashMap<u64, (Option<String>, Vec<BatchNote>)>,
     task_write_revision: u64,
     /// The subscription calendars' ids.
     subs: Vec<String>,
@@ -275,6 +274,8 @@ struct TaskBatchCompletion {
     batch: u64,
     result: TaskBatchResult,
     completing: Vec<String>,
+    notes_login: Option<String>,
+    notes: Vec<BatchNote>,
 }
 
 enum SplitDecision { Keep, Finish(cal_editor::FinishSplit), DemoFinish }
@@ -1425,9 +1426,6 @@ impl Shell {
                 }
             }
         }
-        if !batch_notes.is_empty() {
-            self.cal.task_batch_notes.insert(batch, (notes_login, batch_notes));
-        }
         let mut batch_tokens = Vec::new();
         for change in &changes {
             if let TaskChange::Complete { id, edits, .. } = change {
@@ -1466,7 +1464,7 @@ impl Shell {
                 let outcome = res.clone();
                 let mut result = std::mem::take(&mut *output.lock().unwrap());
                 result.error = result.error.or_else(|| res.err());
-                let completion = TaskBatchCompletion { client, batch, result, completing };
+                let completion = TaskBatchCompletion { client, batch, result, completing, notes_login, notes: batch_notes };
                 #[cfg(test)]
                 let completion = match test_results {
                     Some(sink) => {
@@ -1485,27 +1483,31 @@ impl Shell {
             writeq::global().push(&key, writeq::Write::new(run, done));
         } else {
             let result = Self::cal_run_task_batch(None, &events, &cals, &subs, changes);
+            self.cal_finish_batch_notes(notes_login, batch_notes, &result);
             self.cal_finish_task_batch(batch, result, &completing);
         }
     }
 
+    fn cal_finish_batch_notes(&mut self, notes_login: Option<String>, notes: Vec<BatchNote>, result: &TaskBatchResult) {
+        let Some(note_login) = notes_login else { return };
+        for note in notes {
+            let res = if result.written.contains(&note.occurrence) {
+                Ok(())
+            } else {
+                Err(result.error.clone().unwrap_or_else(|| "That task changed before the update could be saved.".into()))
+            };
+            self.cal_note_finished(&note_login, (note.id, note.text, note.ticket), &res);
+        }
+    }
+
     fn cal_task_batch_landed(&mut self, completion: TaskBatchCompletion) -> bool {
-        let TaskBatchCompletion { client, batch, result, completing } = completion;
+        let TaskBatchCompletion { client, batch, result, completing, notes_login, notes } = completion;
         let login = client.login_key();
         let tracked = self.cal_task_receipts.get_mut(login).is_some_and(|batches| batches.remove(&batch).is_some());
         if self.cal_task_receipts.get(login).is_some_and(HashMap::is_empty) { self.cal_task_receipts.remove(login); }
+        self.cal_finish_batch_notes(notes_login, notes, &result);
         if !self.is_live(&client) || !tracked {
             self.cal.task_batch_tokens.remove(&batch);
-            if let Some((Some(note_login), notes)) = self.cal.task_batch_notes.remove(&batch) {
-                for note in notes {
-                    let res = if result.written.contains(&note.occurrence) {
-                        Ok(())
-                    } else {
-                        Err(result.error.clone().unwrap_or_else(|| "That task changed before the update could be saved.".into()))
-                    };
-                    self.cal_note_finished(&note_login, (note.id, note.text, note.ticket), &res);
-                }
-            }
             if let Some(error) = result.error {
                 self.status = format!("Could not save task changes for {}: {error}", client.username).as_warning();
             }
@@ -1597,16 +1599,6 @@ impl Shell {
                 if let Some(task) = events.iter_mut().find(|task| task["id"] == id && **task == previous) {
                     *task = current;
                 } else { reload = true; }
-            }
-        }
-        if let Some((Some(note_login), notes)) = self.cal.task_batch_notes.remove(&batch) {
-            for note in notes {
-                let res = if result.written.contains(&note.occurrence) {
-                    Ok(())
-                } else {
-                    Err(result.error.clone().unwrap_or_else(|| "That task changed before the update could be saved.".into()))
-                };
-                self.cal_note_finished(&note_login, (note.id, note.text, note.ticket), &res);
             }
         }
         if let Some(tokens) = self.cal.task_batch_tokens.remove(&batch) {
@@ -4428,14 +4420,103 @@ mod tests {
         assert!(!t.page().has_in_flight_task("b"), "in-flight state cleared");
         assert_eq!(t.shell.cal.events.iter().find(|e| e["id"] == "b").unwrap()["description"].as_str().unwrap_or(""), orig_note);
 
-        // Closing and reopening preserves the failed Retry draft, and retry_note emits the exact patch.
-        t.page().close_task_panel();
+        let calls_after_fail = t.calls.lock().unwrap().len();
+        // Back, switching tasks, and Close must NOT silently re-flush the failed, unchanged note.
+        let back_act = t.page().back_from_task_panel();
+        assert!(matches!(back_act, Act::Redraw), "Back must not emit a notes TaskPatch, got {back_act:?}");
+        t.dispatch(back_act);
+
+        let reopen = t.page().select_task(Some("b".into()));
+        assert!(matches!(reopen, Act::Redraw));
+        t.dispatch(reopen);
+        assert_eq!(t.page().panel_summary().unwrap()["notes_retry"], true);
+
+        let switch_act = t.page().select_task(Some("a".into()));
+        assert!(matches!(switch_act, Act::Redraw), "switching tasks must not emit a notes TaskPatch, got {switch_act:?}");
+        t.dispatch(switch_act);
+
+        let reopen2 = t.page().select_task(Some("b".into()));
+        t.dispatch(reopen2);
+        let close_act = t.page().close_task_panel();
+        assert!(matches!(close_act, Act::Redraw), "Close must not emit a notes TaskPatch, got {close_act:?}");
+        t.dispatch(close_act);
+        assert_eq!(t.calls.lock().unwrap().len(), calls_after_fail, "Back/switch/Close sent zero server writes");
+
+        // Reopening still preserves the Retry draft, and explicit Retry emits the patch.
         t.page().select_task(Some("b".into()));
         assert_eq!(t.page().panel_summary().unwrap()["notes_retry"], true);
         assert_eq!(t.page().panel_summary().unwrap()["notes"], "Keep these notes on failure");
         let Act::TaskPatch(id, retry_patch) = t.page().retry_note() else { panic!("expected retry TaskPatch") };
         assert_eq!(id, "b");
         assert_eq!(retry_patch["description"], "Keep these notes on failure");
+
+        // Editing the failed note to new text DOES flush on Close.
+        t.page().task_panel.as_mut().unwrap().notes_failed(&orig_note);
+        t.page().task_panel.as_mut().unwrap().set_notes("Edited after failure");
+        let edited_close = t.page().close_task_panel();
+        assert!(matches!(edited_close, Act::TaskPatch(ref id, ref p) if id == "b" && p["description"] == "Edited after failure"),
+            "editing the failed note re-enables flush on close, got {edited_close:?}");
+    }
+
+    #[test]
+    fn fx_tasks_r4_account_switch_before_batch_completion_preserves_note_retry() {
+        let mut t = TaskServer::new("r4-account-switch-batch-notes", Some("b"));
+        t.page().select_task(Some("b".into()));
+        let target = t.page().tasks.iter().find(|item| item.id == "b").unwrap().tick_target.clone();
+        t.page().task_panel.as_mut().unwrap().set_notes("Draft before switch");
+
+        let patch = TaskPatch::from_iter([
+            ("progress".into(), json!("completed")),
+            ("description".into(), json!("Draft before switch")),
+        ]);
+        t.dispatch(Act::CompleteTask { id: "b".into(), target, patch, tab: false });
+
+        // Switch accounts BEFORE the batch callback arrives (cal_reset drops CalUi fields except notes_by_login).
+        let saved_events = t.shell.cal.events.clone();
+        let saved_cals = t.shell.cal.cals.clone();
+        t.shell.cal_reset();
+        t.shell.session = Session::Demo { account: 1 };
+
+        let completion = t.results.recv_timeout(Duration::from_secs(2)).expect("batch completion");
+        assert!(completion.result.error.is_some());
+        t.shell.cal_task_batch_landed(completion);
+
+        // Switch back to the original live account: the failed note draft was NOT stranded and offers Retry.
+        t.shell.session = Session::Live { client: t.client.clone() };
+        t.shell.cal_reset();
+        t.shell.cal.cals = saved_cals;
+        t.shell.cal.events = saved_events;
+        t.shell.cal.loaded = true;
+        t.page().set_view(View::Tasks);
+        t.shell.cal_sync();
+        t.page().select_task(Some("b".into()));
+        let summary = t.page().panel_summary().expect("reopened panel");
+        assert_eq!(summary["notes_retry"], true, "failed batch note survives account switch and offers Retry");
+        assert_eq!(summary["notes"], "Draft before switch");
+    }
+
+    #[test]
+    fn fx_tasks_r4_trailing_whitespace_is_clean_after_ack() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Edit title and notes with trailing whitespace / newline, flush, and dispatch.
+        {
+            let panel = shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap();
+            panel.set_title("Trimmed title  ");
+            panel.set_notes("Trimmed notes\n");
+        }
+        let act = shell.cal.page.as_mut().unwrap().panel_do(|_| {}).unwrap();
+        shell.cal_task_act(act, Instant::now());
+
+        let panel = shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap();
+        assert!(panel.is_clean(), "acked panel with trailing whitespace/newline is clean");
+        assert!(!panel.title_edited(), "trailing space on acked title is not treated as edited");
+        assert!(!panel.notes_edited(), "trailing newline on acked notes is not treated as edited");
     }
 }
 
