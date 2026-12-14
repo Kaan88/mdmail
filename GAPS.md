@@ -310,9 +310,12 @@ planned, or delete it:
   office, Calendar, Contacts, Filters) to the same left inset, keeping their narrower column and content,
   together with the remaining redesigns; those are also left-aligned (the mockups' centred column is
   superseded). The centring is the `pad` match in `src/ui/settings_page.rs` near `column_limit`.
-- **vCard fidelity.** Export and import lose: the link between a job title and its company; calendar addresses
-  (CALURI/CALADRURI), keys, directory URLs and hobbies; per-address coordinates and time zones; nickname rank and
-  organisation contexts. Older than 0.15.0 (fixloop #68 round 6, R6-3/R6-4/R6-6).
+- Done in 0.16.0: **vCard fidelity.** Export and import now preserve the link between job titles/roles and
+  organizations via vCard property groups; calendar addresses (`CALURI`/`FBURL`/`CALADRURI`), public keys (`KEY`),
+  directory URLs (`ORG-DIRECTORY`/`SOURCE`) and personal info (`HOBBY`/`INTEREST`/`EXPERTISE` per RFC 6715);
+  per-address `GEO` coordinates and `TZ` time zones on `ADR` parameters (plus vCard 3.0 top-level fallback); and
+  nickname `PREF`/contexts/labels and organization contexts/units/sortAs. Older than 0.15.0 (fixloop #68 round 6,
+  R6-3/R6-4/R6-6).
 - **Smallest window (520 × 480).** Compose > Attach from Files hides every file name (`src/ui/files_page.rs:1038`,
   `:1094`). Search filters put Save as, Save search, Cancel and Search outside the window
   (`src/ui/window/searching.rs:83`, `:915-926`). Mail search People rows overlap the name and a long address
