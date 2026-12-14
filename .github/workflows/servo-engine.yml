@@ -4,7 +4,7 @@
 name: Servo engine
 on:
   push:
-    branches: ["claude/servo-reader-pn17ii"]
+    branches: ["main", "claude/servo-reader-pn17ii"]
     paths: ["engines/servo/**", "src/**", "Cargo.toml", "Cargo.lock", ".github/workflows/servo-engine.yml"]
   workflow_dispatch:
 
@@ -59,7 +59,10 @@ jobs:
         env:
           # mdmail's own build, apart from the engine's
           CARGO_TARGET_DIR: D:\mdmail-target
-        run: cargo build --release --locked --features servo-reader -j 4
+        run: |
+          cargo build --release --locked --features servo-reader -j 4
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item D:\mdmail-target\release\mdmail.exe D:\dist\mdmail-servo\
       - name: Test mdmail with the servo-reader feature
         env:
           CARGO_TARGET_DIR: D:\mdmail-target
