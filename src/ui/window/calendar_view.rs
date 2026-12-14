@@ -1773,7 +1773,7 @@ impl Shell {
         if self.cal_notes_login().as_deref() != Some(login) { return; }
         if let Err(error) = res {
             if let Some(acknowledged) = failed_baseline {
-                if let Some(page) = self.cal.page.as_mut() { page.show_note_failure(&id, &acknowledged); }
+                if let Some(page) = self.cal.page.as_mut() { page.show_note_failure(&id, &acknowledged, &text); }
                 if !self.status.answers_newer(&key, ticket) {
                     self.status = Status::error(format!("Could not save task notes: {error}")).tied(key, ticket);
                 }
@@ -4442,20 +4442,125 @@ mod tests {
         t.dispatch(close_act);
         assert_eq!(t.calls.lock().unwrap().len(), calls_after_fail, "Back/switch/Close sent zero server writes");
 
-        // Reopening still preserves the Retry draft, and explicit Retry emits the patch.
+        // Reopening still preserves the Retry draft, and dispatching explicit Retry writes through the shell.
         t.page().select_task(Some("b".into()));
         assert_eq!(t.page().panel_summary().unwrap()["notes_retry"], true);
         assert_eq!(t.page().panel_summary().unwrap()["notes"], "Keep these notes on failure");
-        let Act::TaskPatch(id, retry_patch) = t.page().retry_note() else { panic!("expected retry TaskPatch") };
-        assert_eq!(id, "b");
-        assert_eq!(retry_patch["description"], "Keep these notes on failure");
+        let retry_act = t.page().retry_note();
+        assert!(matches!(retry_act, Act::TaskPatch(ref id, ref p) if id == "b" && p["description"] == "Keep these notes on failure"));
+        t.dispatch(retry_act);
+        assert_eq!(t.page().panel_summary().unwrap()["notes_retry"], false, "dispatching Retry clears retry flag while writing");
+        assert_eq!(t.shell.cal.events.iter().find(|e| e["id"] == "b").unwrap()["description"], "Keep these notes on failure",
+            "Retry updates cache optimistically");
 
-        // Editing the failed note to new text DOES flush on Close.
-        t.page().task_panel.as_mut().unwrap().notes_failed(&orig_note);
-        t.page().task_panel.as_mut().unwrap().set_notes("Edited after failure");
-        let edited_close = t.page().close_task_panel();
-        assert!(matches!(edited_close, Act::TaskPatch(ref id, ref p) if id == "b" && p["description"] == "Edited after failure"),
+        // On a writable demo shell, dispatching both Retry and an edited Close clears the failed draft and saves to cache.
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("Acked");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal_bind_notes();
+        let login = shell.cal_notes_login().unwrap();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Failed once");
+        let fail_ticket = shell.cal.page.as_mut().unwrap().note_submitted("a", "Failed once", "Acked");
+        shell.cal_note_finished(&login, ("a".into(), "Failed once".into(), fail_ticket), &Err("offline".into()));
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], true);
+
+        let retry_act = shell.cal.page.as_mut().unwrap().retry_note();
+        shell.cal_task_act(retry_act, Instant::now());
+        assert_eq!(shell.cal.events[0]["description"], "Failed once", "dispatched Retry persists to cache");
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], false);
+
+        // Fail another note, edit it to new text, and dispatch Close through the shell.
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Failed twice");
+        let fail_ticket2 = shell.cal.page.as_mut().unwrap().note_submitted("a", "Failed twice", "Failed once");
+        shell.cal_note_finished(&login, ("a".into(), "Failed twice".into(), fail_ticket2), &Err("offline".into()));
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Edited after failure");
+        let edited_close = shell.cal.page.as_mut().unwrap().close_task_panel();
+        assert!(matches!(edited_close, Act::TaskPatch(ref id, ref p) if id == "a" && p["description"] == "Edited after failure"),
             "editing the failed note re-enables flush on close, got {edited_close:?}");
+        shell.cal_task_act(edited_close, Instant::now());
+        assert_eq!(shell.cal.events[0]["description"], "Edited after failure", "dispatched edited Close persists to cache");
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], false, "draft cleared after edited Close succeeds");
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes"], "Edited after failure");
+    }
+
+    #[test]
+    fn fx_tasks_r5_delayed_note_failure_preserves_newer_typing_on_back_and_close() {
+        for use_back in [true, false] {
+            let mut shell = task_tick_shell();
+            Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("A");
+            shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+            shell.cal_sync();
+            shell.cal_bind_notes();
+            let login = shell.cal_notes_login().unwrap();
+            shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+            // Submit note B, then keep typing C BEFORE the server rejects B.
+            shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("B");
+            let ticket_b = shell.cal.page.as_mut().unwrap().note_submitted("a", "B", "A");
+            let patch_b = TaskPatch::from_iter([("description".into(), json!("B"))]);
+            let tok_b = shell.cal_begin_task_write("a", &patch_b).expect("note B token");
+
+            shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("C");
+
+            // Delayed failure for B arrives while editor holds C.
+            shell.cal_note_finished(&login, ("a".into(), "B".into(), ticket_b), &Err("offline".into()));
+            shell.cal_finish_task_write(tok_b, false);
+            assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_notes(), "C",
+                "delayed failure of B must not erase newer typing C");
+
+            // Back or Close must flush C (NOT suppress C as if it were the rejected B).
+            let act = if use_back {
+                shell.cal.page.as_mut().unwrap().back_from_task_panel()
+            } else {
+                shell.cal.page.as_mut().unwrap().close_task_panel()
+            };
+            assert!(matches!(act, Act::TaskPatch(ref id, ref p) if id == "a" && p["description"] == "C"),
+                "use_back={use_back}: leaving panel must flush newer text C, got {act:?}");
+            shell.cal_task_act(act, Instant::now());
+            assert_eq!(shell.cal.events[0]["description"], "C", "cache saves C");
+
+            // Reopening restores C (NOT old failed draft B) with no Retry banner.
+            shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+            let summary = shell.cal.page.as_ref().unwrap().panel_summary().unwrap();
+            assert_eq!(summary["notes"], "C");
+            assert_eq!(summary["notes_retry"], false);
+        }
+    }
+
+    #[test]
+    fn fx_tasks_r5_reverting_failed_note_to_acked_value_clears_retry_without_write() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("Acked A");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal_bind_notes();
+        let login = shell.cal_notes_login().unwrap();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Submit B and fail it -> failed draft B + Retry shown.
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Rejected B");
+        let ticket_b = shell.cal.page.as_mut().unwrap().note_submitted("a", "Rejected B", "Acked A");
+        let patch_b = TaskPatch::from_iter([("description".into(), json!("Rejected B"))]);
+        let tok_b = shell.cal_begin_task_write("a", &patch_b).expect("note B token");
+        shell.cal_note_finished(&login, ("a".into(), "Rejected B".into(), ticket_b), &Err("offline".into()));
+        shell.cal_finish_task_write(tok_b, false);
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], true);
+
+        // User edits the note BACK to the acked value "Acked A" and closes.
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Acked A");
+        let close_act = shell.cal.page.as_mut().unwrap().close_task_panel();
+        assert!(matches!(close_act, Act::Redraw), "reverting to acked value emits no server write, got {close_act:?}");
+        shell.cal_task_act(close_act, Instant::now());
+
+        // Reopening shows "Acked A" with Retry and failed draft B completely cleared.
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        let summary = shell.cal.page.as_ref().unwrap().panel_summary().unwrap();
+        assert_eq!(summary["notes"], "Acked A");
+        assert_eq!(summary["notes_retry"], false, "failed draft B and Retry cleared on revert to acked A");
+        assert_eq!(shell.cal.events[0]["description"], "Acked A");
     }
 
     #[test]

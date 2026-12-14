@@ -107,6 +107,9 @@ pub struct TaskPanel {
     /// Trimmed rejected notes text waiting for explicit Retry (excluded from automatic flush
     /// until the user clicks Retry or edits the notes text).
     notes_failed: Option<String>,
+    /// Set when the user edits a failed note back to the acknowledged text, so the page can clear
+    /// its stored failed draft without issuing a server write.
+    cleared_failed_notes: bool,
     alert: i32,
     progress: i32,
     focus: PFoc,
@@ -162,7 +165,7 @@ impl TaskPanel {
         TaskPanel {
             id: t.id.clone(), tick_target: t.tick_target.clone(), base: f.clone(), title, done: f.progress == 2, pending_completion: false, saving_completion: false,
             due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: None, alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: None, cleared_failed_notes: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 }, compact: false,
             opened_title: f.title.clone(), opened_notes: f.notes.clone(), opened_priority: f.priority,
@@ -287,7 +290,12 @@ impl TaskPanel {
         self.pressed = None;
         let was = self.focus;
         self.focus = PFoc::None;
-        if matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) { self.commit_step_text(); return self.flush(); }
+        if matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) {
+            self.commit_step_text();
+            let act = self.flush();
+            if matches!(act, TAct::None) && self.cleared_failed_notes { return TAct::Redraw; }
+            return act;
+        }
         TAct::None
     }
 
@@ -387,35 +395,48 @@ impl TaskPanel {
     /// their text until acknowledgement and restores this baseline if the write fails.
     pub(super) fn set_notes_base(&mut self, notes: &str) { self.base.notes = notes.into(); }
 
-    pub(super) fn notes_failed(&mut self, acknowledged: &str) {
+    pub(super) fn notes_failed(&mut self, acknowledged: &str, rejected: &str) {
         self.set_notes_base(acknowledged);
-        self.notes_failed = Some(self.notes.text().trim().to_owned());
+        self.notes_failed = Some(rejected.trim().to_owned());
+        self.cleared_failed_notes = false;
     }
 
-    pub(super) fn notes_submitted(&mut self) { self.notes_failed = None; }
+    pub(super) fn notes_submitted(&mut self) {
+        self.notes_failed = None;
+        self.cleared_failed_notes = false;
+    }
+
+    pub(super) fn take_cleared_failed_notes(&mut self) -> bool {
+        std::mem::take(&mut self.cleared_failed_notes)
+    }
 
     pub(super) fn retry_notes(&mut self) -> TAct {
         if self.locked || self.notes_failed.is_none() { return TAct::Redraw; }
         let text = self.notes.text().trim().to_owned();
         self.set_notes_base(&text);
         self.notes_failed = None;
+        self.cleared_failed_notes = false;
         self.focus = PFoc::None;
         TAct::Patch(self.id.clone(), serde_json::Map::from_iter([("description".into(), serde_json::json!(text))]))
     }
 
     /// The changes since the last submission. A failed, unchanged note stays out of automatic
-    /// flushes until the user clicks Retry or edits the note text.
+    /// flushes until the user clicks Retry or edits the note text; reverting it back to the
+    /// acknowledged value clears the failed state without a server write.
     pub fn flush(&mut self) -> TAct {
         if self.locked { return TAct::None; }
         let mut cur = self.form();
-        let skip_failed_notes = self.notes_failed.as_deref().is_some_and(|rejected| cur.notes.trim() == rejected);
-        if skip_failed_notes {
+        if self.notes_failed.is_some() && cur.notes.trim() == self.base.notes.trim() {
+            self.notes_failed = None;
+            self.cleared_failed_notes = true;
+        } else if self.notes_failed.as_deref().is_some_and(|rejected| cur.notes.trim() == rejected) {
             cur.notes = self.base.notes.clone();
         }
         let patch = cal_extra::task_patch(&self.base, &cur, &crate::platform::local_tz());
         if patch.is_empty() { return TAct::None; }
         if patch.contains_key("description") {
             self.notes_failed = None;
+            self.cleared_failed_notes = false;
         }
         self.base = TaskForm {
             title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.trim().to_string() },

@@ -1126,6 +1126,17 @@ impl Page {
         self.task_ticks.contains(&task.tick_target.occurrence_id(&task.id))
     }
 
+    fn clear_reverted_note_draft(&mut self) {
+        if let Some(panel) = self.task_panel.as_mut() {
+            if panel.take_cleared_failed_notes() {
+                let mut notes = self.task_notes.borrow_mut();
+                if notes.drafts.get(&panel.id).is_some_and(|d| d.failed) {
+                    notes.drafts.remove(&panel.id);
+                }
+            }
+        }
+    }
+
     /// Opens (or closes, `None`) a task's panel; what the panel held that was not written yet goes first.
     pub fn select_task(&mut self, id: Option<String>) -> Act {
         let out = if let Some(panel) = self.task_panel.as_mut().filter(|p| id.as_deref() != Some(p.id.as_str())) {
@@ -1134,6 +1145,7 @@ impl Page {
             self.new_subtasks.extend(panel.take_subtask());
             self.panel_act(act)
         } else { Act::None };
+        self.clear_reverted_note_draft();
         if self.task_sel != id { self.task_panel = None; }
         self.task_sel = id;
         self.task_compact_list = false;
@@ -1151,6 +1163,7 @@ impl Page {
             self.new_subtasks.extend(panel.take_subtask());
             self.panel_act(act)
         } else { Act::None };
+        self.clear_reverted_note_draft();
         self.task_panel = None;
         self.task_compact_list = self.task_sel.is_some();
         self.task_flash = self.task_sel.clone().map(|id| (id, std::time::Instant::now()));
@@ -1178,7 +1191,7 @@ impl Page {
             tp.set_locked(locked);
             if let Some(draft) = self.task_notes.borrow().drafts.get(&id) {
                 tp.set_notes(&draft.text);
-                if draft.failed { tp.notes_failed(&draft.acknowledged.1); }
+                if draft.failed { tp.notes_failed(&draft.acknowledged.1, &draft.text); }
                 else { tp.set_notes_base(&draft.text); }
             }
             self.task_panel = Some(tp);
@@ -1218,8 +1231,8 @@ impl Page {
         ticket
     }
 
-    pub(super) fn show_note_failure(&mut self, id: &str, acknowledged: &str) {
-        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_failed(acknowledged); }
+    pub(super) fn show_note_failure(&mut self, id: &str, acknowledged: &str, rejected: &str) {
+        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_failed(acknowledged, rejected); }
     }
 
     pub(super) fn retry_note(&mut self) -> Act {
@@ -1406,6 +1419,7 @@ impl Page {
     fn panel_act(&mut self, a: TAct) -> Act {
         // a subtask title left in the field is made, also when the panel goes
         if let Some(t) = self.task_panel.as_mut().and_then(TaskPanel::take_subtask) { self.new_subtasks.push(t); }
+        self.clear_reverted_note_draft();
         match a {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
