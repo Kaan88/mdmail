@@ -496,9 +496,18 @@ pub fn first_calendar(e: &Value) -> String {
     e["calendarIds"].as_object().and_then(|o| o.iter().find(|(_, v)| **v == true).map(|(k, _)| k.clone()).or_else(|| o.keys().next().cloned())).unwrap_or_default()
 }
 
+/// The physical room/address of `e` (`locations`), never falling back to `virtualLocations`.
+pub fn physical_location_of(e: &Value) -> String {
+    e["locations"].as_object()
+        .and_then(|o| o.values().find_map(|l| l["name"].as_str().filter(|n| !n.trim().is_empty())))
+        .unwrap_or("")
+        .to_string()
+}
+
 pub fn location_of(e: &Value) -> String {
-    e["locations"].as_object().and_then(|o| o.values().find_map(|l| l["name"].as_str().filter(|n| !n.is_empty())))
-        .or_else(|| e["virtualLocations"].as_object().and_then(|o| o.values().find_map(|l| l["uri"].as_str())))
+    let room = physical_location_of(e);
+    if !room.is_empty() { return room; }
+    e["virtualLocations"].as_object().and_then(|o| o.values().find_map(|l| l["uri"].as_str()))
         .unwrap_or("").to_string()
 }
 
@@ -617,13 +626,21 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
             rows += span;
             series_rows += span;
             let p = o.patch.as_ref();
+            let occ_location = match p.and_then(Value::as_object) {
+                Some(map) if map.keys().any(|k| k == "locations" || k.starts_with("locations/") || k == "virtualLocations" || k.starts_with("virtualLocations/")) => {
+                    let mut loc_ev = json!({"locations": e["locations"], "virtualLocations": e["virtualLocations"]});
+                    apply_event_patch(&mut loc_ev, map);
+                    display_text(&location_of(&loc_ev))
+                }
+                _ => location.clone(),
+            };
             occ.push(Occ {
                 id: match &o.rid { Some(r) => format!("{id}|{r}"), None => id.clone() },
                 base: id.clone(), rid: o.rid.clone(),
                 title: p.and_then(|p| p["title"].as_str()).filter(|x| !x.is_empty()).map(display_text).unwrap_or_else(|| title.clone()),
                 start: s, end: en, all_day: o.all_day,
                 calendar: calendar.clone(),
-                location: p.filter(|p| p.get("locations").is_some()).map(|p| display_text(&location_of(p))).unwrap_or_else(|| location.clone()),
+                location: occ_location,
                 kind: 0, done: false,
             });
         }
@@ -1265,7 +1282,9 @@ pub fn my_rsvp(e: &Value, mine: &[String]) -> Option<(String, String, String)> {
 }
 
 /// Build the JMAP `CalendarEvent/set` update patch for an RSVP on `master`.
-/// - `scope == 0` with `Some(rid)`: patches only that occurrence via `recurrenceOverrides`.
+/// - `scope == 0` with `Some(rid)`: patches only that occurrence via `recurrenceOverrides`,
+///   avoiding RFC 8984 §1.4.9 prefix-conflicting paths when the participant object itself lives
+///   in the override (`participants` or `participants/<pid>`).
 /// - `scope == 2` (or `None`): patches the master event (whole series / plain event).
 pub fn rsvp_patch_for(
     master: &Value,
@@ -1277,12 +1296,15 @@ pub fn rsvp_patch_for(
 ) -> serde_json::Map<String, Value> {
     if scope == 0 {
         if let Some(rid) = rid {
+            let esc = pid.replace('~', "~0").replace('/', "~1");
+            let part_key = format!("participants/{esc}");
+            let status_key = format!("participants/{esc}/participationStatus");
+            let comment_key = format!("participants/{esc}/participationComment");
             let mut ov = crate::recurrence::override_entry(master, rid)
                 .and_then(|(_, v)| v.as_object())
                 .cloned()
                 .unwrap_or_default();
-            if ov.get("participants").is_some_and(Value::is_object) {
-                let p = &mut ov["participants"][pid];
+            let set_on_obj = |p: &mut Value| {
                 if !p.is_object() { *p = json!({}); }
                 p["participationStatus"] = json!(status);
                 match comment.map(str::trim) {
@@ -1290,12 +1312,23 @@ pub fn rsvp_patch_for(
                     Some(c) => p["participationComment"] = json!(c),
                     None => {}
                 }
+            };
+            if ov.get("participants").is_some_and(Value::is_object) {
+                // Whole participants map lives in the override: patch inside it and strip pointer siblings
+                ov.remove(&part_key);
+                ov.remove(&status_key);
+                ov.remove(&comment_key);
+                set_on_obj(&mut ov["participants"][pid]);
+            } else if ov.get(&part_key).is_some_and(Value::is_object) {
+                // Occurrence-only participant object lives at `participants/<esc>`: patch inside it (no prefix conflict)
+                ov.remove(&status_key);
+                ov.remove(&comment_key);
+                set_on_obj(ov.get_mut(&part_key).unwrap());
             } else {
-                let esc = pid.replace('~', "~0").replace('/', "~1");
-                ov.insert(format!("participants/{esc}/participationStatus"), json!(status));
+                ov.insert(status_key, json!(status));
                 if let Some(c) = comment.map(str::trim) {
                     ov.insert(
-                        format!("participants/{esc}/participationComment"),
+                        comment_key,
                         if c.is_empty() { Value::Null } else { json!(c) },
                     );
                 }
@@ -1306,24 +1339,63 @@ pub fn rsvp_patch_for(
     rsvp_update(pid, status, comment).as_object().cloned().unwrap_or_default()
 }
 
-/// Build the JMAP `CalendarEvent/set` update patch that undoes an RSVP made with `scope`.
-/// For an occurrence reply (`scope == 0`), restores the exact previous `recurrenceOverrides` entry
-/// (or removes the override with `null` when none existed before).
-pub fn rsvp_undo_patch(
+/// Validate and build the JMAP update patch that undoes an RSVP as a NEW scheduling reply with
+/// `prev_status` for the same `(scope, rid, pid)`. Never deletes an override and never restores
+/// a raw saved override blob (preserving concurrent room changes, reschedules, or cancellations).
+pub fn plan_rsvp_undo(
     master: &Value,
     rid: Option<&str>,
     scope: i32,
     pid: &str,
     prev_status: &str,
     prev_note: Option<&str>,
-    prev_override: Option<Value>,
-) -> serde_json::Map<String, Value> {
+) -> Result<serde_json::Map<String, Value>, String> {
+    if master["status"].as_str() == Some("cancelled") {
+        return Err("This event was cancelled; reply could not be undone.".into());
+    }
     if scope == 0 {
         if let Some(rid) = rid {
-            return crate::cal_editor::override_patch(master, rid, prev_override.unwrap_or(Value::Null));
+            if crate::recurrence::override_entry(master, rid).is_some_and(|(_, v)| v["excluded"] == true) {
+                return Err("This occurrence was removed; reply could not be undone.".into());
+            }
+            let merged = crate::cal_editor::occurrence_event(master, rid);
+            if merged["status"].as_str() == Some("cancelled") {
+                return Err("This occurrence was cancelled; reply could not be undone.".into());
+            }
+            let Some(p) = merged["participants"].as_object().and_then(|ps| ps.get(pid)).filter(|p| p.is_object()) else {
+                return Err("You are no longer a guest of this occurrence; reply could not be undone.".into());
+            };
+            if p["roles"]["owner"] == true {
+                return Err("You organise this occurrence; reply could not be undone.".into());
+            }
+            return Ok(rsvp_patch_for(master, Some(rid), 0, pid, prev_status, prev_note));
         }
     }
-    rsvp_patch_for(master, None, 2, pid, prev_status, prev_note)
+    let Some(p) = master["participants"].as_object().and_then(|ps| ps.get(pid)).filter(|p| p.is_object()) else {
+        return Err("You are no longer a guest of this event; reply could not be undone.".into());
+    };
+    if p["roles"]["owner"] == true {
+        return Err("You organise this event; reply could not be undone.".into());
+    }
+    Ok(rsvp_patch_for(master, None, 2, pid, prev_status, prev_note))
+}
+
+/// Live JMAP Undo for an RSVP: re-read the event and its state, verify the occurrence/participant
+/// still exists, build a fresh reply patch against the current server state, and send with `ifInState`.
+pub fn rsvp_undo_live(
+    c: &Client,
+    id: &str,
+    rid: Option<&str>,
+    scope: i32,
+    pid: &str,
+    prev_status: &str,
+    prev_note: Option<&str>,
+) -> Result<(), String> {
+    let base = base_id(id);
+    let (fresh, state) = crate::cal_editor::read_event_with_state(c, base)?;
+    let fresh = fresh.ok_or_else(|| "This event is no longer on the server; reply could not be undone.".to_string())?;
+    let patch = plan_rsvp_undo(&fresh, rid, scope, pid, prev_status, prev_note)?;
+    crate::cal_editor::update_with_state(c, base, patch, true, &state)
 }
 
 /// Answer an invitation using a prebuilt JMAP update patch and let the server send the iTIP REPLY.
@@ -1672,7 +1744,6 @@ mod glance_tests {
         let mine = vec!["me@x.org".to_string()];
 
         // Scope 0: updates only the occurrence override, leaving master intact and preserving other override fields
-        let prev_ov = crate::recurrence::override_entry(&master, rid).map(|(_, v)| v.clone());
         let p0 = rsvp_patch_for(&master, Some(rid), 0, "m", "declined", None);
         assert!(p0.contains_key(&format!("recurrenceOverrides/{rid}")), "occurrence patch targets recurrenceOverrides: {p0:?}");
         assert!(!p0.contains_key("participants/m/participationStatus"), "occurrence patch must not touch master");
@@ -1683,22 +1754,65 @@ mod glance_tests {
         assert_eq!(merged["title"], "Special session", "existing override field preserved");
         assert_eq!(my_rsvp(&merged, &mine).unwrap().1, "declined");
 
-        // Undo of scope 0 restores the exact previous override state
-        let u0 = rsvp_undo_patch(&ev, Some(rid), 0, "m", "tentative", Some(""), prev_ov);
+        // Concurrent server edit (room change + reschedule) before Undo: Undo sends a NEW RSVP with previous status
+        // and preserves the concurrent changes without overwriting or deleting the override.
+        ev["recurrenceOverrides"][rid]["locations/l1/name"] = json!("Room 9");
+        ev["recurrenceOverrides"][rid]["start"] = json!("2026-11-26T11:00:00");
+        let u0 = plan_rsvp_undo(&ev, Some(rid), 0, "m", "tentative", None).unwrap();
+        assert!(!u0.values().any(Value::is_null), "Undo must never delete an override: {u0:?}");
         apply_event_patch(&mut ev, &u0);
         let restored = crate::cal_editor::occurrence_event(&ev, rid);
         assert_eq!(restored["title"], "Special session");
+        assert_eq!(physical_location_of(&restored), "Room 9", "concurrent room change preserved");
+        assert_eq!(restored["start"], "2026-11-26T11:00:00", "concurrent reschedule preserved");
         assert_eq!(my_rsvp(&restored, &mine).unwrap().1, "tentative");
 
-        // Scope 0 on an occurrence with no prior override: Undo removes the override cleanly
+        // Scope 0 on an occurrence with NO prior override: Undo sends a NEW RSVP ("needs-action"), NEVER deleting the override
         let rid2 = "2026-12-03T09:30:00";
         let p_new = rsvp_patch_for(&ev, Some(rid2), 0, "m", "accepted", None);
         apply_event_patch(&mut ev, &p_new);
         assert_eq!(my_rsvp(&crate::cal_editor::occurrence_event(&ev, rid2), &mine).unwrap().1, "accepted");
-        let u_new = rsvp_undo_patch(&ev, Some(rid2), 0, "m", "needs-action", Some(""), None);
+        let u_new = plan_rsvp_undo(&ev, Some(rid2), 0, "m", "needs-action", None).unwrap();
+        assert!(!u_new[&format!("recurrenceOverrides/{rid2}")].is_null(), "Undo must not delete override (would look like Decline)");
         apply_event_patch(&mut ev, &u_new);
-        assert!(ev["recurrenceOverrides"].get(rid2).is_none(), "newly created override removed on Undo");
+        assert!(ev["recurrenceOverrides"].get(rid2).is_some_and(Value::is_object));
         assert_eq!(my_rsvp(&crate::cal_editor::occurrence_event(&ev, rid2), &mine).unwrap().1, "needs-action");
+
+        // Occurrence-only attendee (`participants/extra` object in override): no prefix-conflicting keys (RFC 8984 §1.4.9)
+        let rid3 = "2026-12-10T09:30:00";
+        let extra_master = json!({
+            "id": "s2",
+            "start": "2026-11-19T09:30:00",
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "participants": {
+                "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}}
+            },
+            "recurrenceOverrides": {
+                (rid3): {"participants/extra": {"email": "once@example.test", "roles": {"attendee": true}}}
+            }
+        });
+        let p_extra = rsvp_patch_for(&extra_master, Some(rid3), 0, "extra", "accepted", Some("In person"));
+        let ov_obj = p_extra[&format!("recurrenceOverrides/{rid3}")].as_object().unwrap();
+        // Verify no key is a path prefix of another key in the override patch
+        for a in ov_obj.keys() {
+            for b in ov_obj.keys() {
+                assert!(!b.starts_with(&format!("{a}/")), "conflicting RFC 8984 patch paths: {a} and {b} in {ov_obj:?}");
+            }
+        }
+        assert_eq!(ov_obj["participants/extra"]["participationStatus"], "accepted");
+        assert_eq!(ov_obj["participants/extra"]["participationComment"], "In person");
+        let mut ev_extra = extra_master.clone();
+        apply_event_patch(&mut ev_extra, &p_extra);
+        assert_eq!(my_rsvp(&crate::cal_editor::occurrence_event(&ev_extra, rid3), &["once@example.test".into()]),
+            Some(("extra".into(), "accepted".into(), "In person".into())));
+
+        // Refusals: excluded occurrence or removed participant refuses Undo
+        let mut excluded = ev.clone();
+        excluded["recurrenceOverrides"][rid]["excluded"] = json!(true);
+        assert!(plan_rsvp_undo(&excluded, Some(rid), 0, "m", "tentative", None).is_err());
+        let mut removed = extra_master.clone();
+        removed["recurrenceOverrides"][rid3] = json!({});
+        assert!(plan_rsvp_undo(&removed, Some(rid3), 0, "extra", "needs-action", None).is_err());
 
         // Scope 2: updates master directly and Undo restores master
         let p2 = rsvp_patch_for(&master, Some(rid), 2, "m", "accepted", Some("See you"));
@@ -1706,8 +1820,112 @@ mod glance_tests {
         let mut ev2 = master.clone();
         apply_event_patch(&mut ev2, &p2);
         assert_eq!(my_rsvp(&ev2, &mine), Some(("m".into(), "accepted".into(), "See you".into())));
-        let u2 = rsvp_undo_patch(&ev2, Some(rid), 2, "m", "needs-action", Some(""), None);
+        let u2 = plan_rsvp_undo(&ev2, None, 2, "m", "needs-action", Some("")).unwrap();
         apply_event_patch(&mut ev2, &u2);
         assert_eq!(my_rsvp(&ev2, &mine), Some(("m".into(), "needs-action".into(), String::new())));
+    }
+
+    #[test]
+    fn rsvp_undo_live_sends_if_in_state_and_refuses_stale_or_excluded() {
+        use std::sync::{Arc, Mutex};
+        let rid = "2026-11-26T09:30:00";
+        let server_event = json!({
+            "id": "s1",
+            "start": "2026-11-19T09:30:00",
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "participants": {
+                "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}},
+                "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}
+            },
+            "recurrenceOverrides": {
+                (rid): {"locations/l1/name": "Room 9", "participants/m/participationStatus": "accepted"}
+            }
+        });
+
+        // 1. Success path: re-reads state "st-7", sends ifInState="st-7", sendSchedulingMessages=true, keeps Room 9
+        let state = Arc::new(Mutex::new((server_event.clone(), "st-7".to_string(), false)));
+        let s1 = state.clone();
+        let c1 = Client::fake("https://example.test", "alice", &[CAL], move |calls| {
+            let mut st = s1.lock().unwrap();
+            let call = &calls[0];
+            let args = &call[1];
+            let body = match call[0].as_str().unwrap() {
+                "CalendarEvent/get" => json!({"state": st.1, "list": [st.0]}),
+                "CalendarEvent/set" => {
+                    assert_eq!(args["ifInState"], "st-7");
+                    assert_eq!(args["sendSchedulingMessages"], true);
+                    let patch = args["update"]["s1"].as_object().unwrap();
+                    let ov = &patch[&format!("recurrenceOverrides/{rid}")];
+                    assert!(!ov.is_null(), "never delete override");
+                    assert_eq!(ov["locations/l1/name"], "Room 9", "preserves concurrent room change");
+                    assert_eq!(ov["participants/m/participationStatus"], "needs-action");
+                    apply_event_patch(&mut st.0, patch);
+                    st.2 = true;
+                    json!({"updated": {"s1": null}})
+                }
+                m => panic!("unexpected {m}"),
+            };
+            Ok(vec![json!([call[0], body, call[2]])])
+        });
+        rsvp_undo_live(&c1, "s1", Some(rid), 0, "m", "needs-action", None).unwrap();
+        assert!(state.lock().unwrap().2);
+
+        // 2. stateMismatch refusal from server
+        let ev2 = server_event.clone();
+        let c2 = Client::fake("https://example.test", "alice", &[CAL], move |calls| {
+            let call = &calls[0];
+            let body = match call[0].as_str().unwrap() {
+                "CalendarEvent/get" => json!({"state": "st-8", "list": [ev2]}),
+                "CalendarEvent/set" => {
+                    assert_eq!(call[1]["ifInState"], "st-8");
+                    json!({"notUpdated": {"s1": {"type": "stateMismatch"}}})
+                }
+                m => panic!("unexpected {m}"),
+            };
+            Ok(vec![json!([call[0], body, call[2]])])
+        });
+        assert!(rsvp_undo_live(&c2, "s1", Some(rid), 0, "m", "needs-action", None).is_err());
+
+        // 3. Excluded occurrence on server refuses before CalendarEvent/set is ever called
+        let mut ev3 = server_event.clone();
+        ev3["recurrenceOverrides"][rid]["excluded"] = json!(true);
+        let c3 = Client::fake("https://example.test", "alice", &[CAL], move |calls| {
+            let call = &calls[0];
+            match call[0].as_str().unwrap() {
+                "CalendarEvent/get" => Ok(vec![json!(["CalendarEvent/get", {"state": "st-9", "list": [ev3]}, call[2]])]),
+                m => panic!("CalendarEvent/set must not be called for excluded occurrence: {m}"),
+            }
+        });
+        let err = rsvp_undo_live(&c3, "s1", Some(rid), 0, "m", "needs-action", None).unwrap_err();
+        assert!(err.contains("removed"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn override_physical_location_and_online_only_event() {
+        let day = NaiveDate::from_ymd_opt(2040, 5, 4).unwrap();
+        let rid = "2040-05-11T09:00:00";
+        let series = json!({
+            "@type": "Event", "id": "s1", "title": "Sync", "start": "2040-05-04T09:00:00",
+            "duration": "PT1H", "calendarIds": {"c": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "locations": {"l1": {"@type": "Location", "name": "Room 2"}},
+            "recurrenceOverrides": {
+                (rid): {"locations/l1/name": "Room 9"}
+            }
+        });
+        let online_only = json!({
+            "@type": "Event", "id": "o1", "title": "Remote", "start": "2040-05-05T10:00:00",
+            "duration": "PT1H", "calendarIds": {"c": true},
+            "virtualLocations": {"v1": {"@type": "VirtualLocation", "uri": "https://meet.example.com/only"}}
+        });
+        assert_eq!(physical_location_of(&series), "Room 2");
+        assert_eq!(physical_location_of(&crate::cal_editor::occurrence_event(&series, rid)), "Room 9");
+        assert_eq!(physical_location_of(&online_only), "", "virtualLocations must never be treated as a physical room");
+
+        let (occs, _) = expand_in_budget(&[series], &[], &cal_prefs(), day, day + Duration::days(14), &HashSet::new(), 100, std::time::Duration::from_secs(5));
+        let first = occs.iter().find(|o| o.rid.as_deref() == Some("2040-05-04T09:00:00")).unwrap();
+        let second = occs.iter().find(|o| o.rid.as_deref() == Some(rid)).unwrap();
+        assert_eq!(first.location.as_ref(), "Room 2");
+        assert_eq!(second.location.as_ref(), "Room 9", "pointer override locations/l1/name applied during expansion");
     }
 }

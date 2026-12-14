@@ -102,16 +102,18 @@ pub struct CalInfo {
     pub tasks: bool,
 }
 
-/// Compact meeting-card metadata for each event (keyed by master event id): used by both the hover
-/// card and the click card before/alongside `Details`.
+/// Compact meeting-card metadata for each occurrence (keyed by occurrence id): used by both the
+/// hover card and the click card before/alongside `Details`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardMeta {
+    /// Physical room/address from `locations` only (never `virtualLocations`).
+    pub location: String,
     pub meeting_link: Option<String>,
     /// Organiser `(display_name, is_me)`.
     pub organiser: Option<(String, bool)>,
     /// Other guests' display names (for the overlapping avatar stack).
     pub other_guests: Vec<String>,
-    /// Summary line, e.g. `"5 guests: 3 accepted, 1 maybe, 1 waiting"`.
+    /// Summary line, e.g. `"4 guests: 2 accepted, 1 maybe, 1 waiting"`.
     pub guests_line: String,
 }
 
@@ -124,6 +126,8 @@ pub struct Details {
     pub duration: Option<Duration>,
     pub repeat: String,
     pub location: String,
+    /// Authoritative physical room/address from `locations` only (Some("") means no physical room).
+    pub physical_location: Option<String>,
     pub meeting_link: Option<String>,
     pub calendar: String,
     pub color: Rgb,
@@ -565,9 +569,11 @@ pub struct Page {
     pub frozen: bool,
     /// How dates and times are written (General > Date format region, the time format).
     pub fmt: DateFmt,
-    /// The user's answer to each invitation they are a guest of (event id: participationStatus).
+    /// The user's answer to each invitation they are a guest of (occurrence id: participationStatus).
     pub rsvp_of: HashMap<String, String>,
-    /// Meeting-card metadata for each event (event id: meeting link, organiser, guest summary).
+    /// Whether the user may answer the master event (series) for each base event id.
+    pub rsvp_master_ok: HashMap<String, bool>,
+    /// Meeting-card metadata for each occurrence (occurrence id: physical room, meeting link, organiser, guest summary).
     pub card_meta: HashMap<String, CardMeta>,
     /// Events with a colour of their own (event id: colour).
     pub ev_colors: HashMap<String, Rgb>,
@@ -775,7 +781,7 @@ impl Page {
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
-            fmt: DateFmt::default(), rsvp_of: HashMap::new(), card_meta: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
+            fmt: DateFmt::default(), rsvp_of: HashMap::new(), rsvp_master_ok: HashMap::new(), card_meta: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_extending: false, agenda_row_scale: 1.0,
@@ -1355,6 +1361,16 @@ impl Page {
     #[cfg(test)]
     pub(super) fn task_menu_done_rect_for_test(&self) -> Rect {
         self.ctx.as_ref().unwrap().row_rect(1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_rect_for_test(&self) -> Option<Rect> {
+        self.preview.as_ref().map(|p| p.rect)
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_scroll_for_test(&self) -> Option<f32> {
+        self.preview.as_ref().map(|p| p.scroll)
     }
 
     /// The tooltip of the icon-only button at `x, y` (`ui::tips`): a key naming it, its text and
@@ -2115,6 +2131,9 @@ impl Page {
         match (&self.ask, n) {
             (Some(Ask::SaveScope | Ask::Scope(ScopeFor::Move(..) | ScopeFor::Resize(..))), 0) => self.single_refusal,
             (Some(Ask::Scope(ScopeFor::Color(..) | ScopeFor::Rsvp(..))), 1) => Some(crate::cal_editor::COLOR_SCOPE_REFUSAL),
+            (Some(Ask::Scope(ScopeFor::Rsvp(id, ..))), 2)
+                if self.rsvp_master_ok.get(crate::calendar::base_id(id)) == Some(&false) =>
+                Some("You can only reply to this occurrence."),
             (Some(Ask::Scope(_) | Ask::SaveScope), 1) => self.following_refusal,
             _ => None,
         }
@@ -2183,7 +2202,7 @@ impl Page {
         if let Some(preview) = self.preview.as_mut().filter(|pv| pv.rect.contains(self.ptr.0, self.ptr.1)) {
             let max = (preview.body_height - preview.body_area.h).max(0.0);
             if max > 0.0 {
-                preview.scroll = (preview.scroll - dy).clamp(0.0, max);
+                preview.scroll = (preview.scroll + dy).clamp(0.0, max);
             }
             return Act::Redraw;
         }
@@ -2710,6 +2729,17 @@ impl Page {
         self.card_meta.get(&o.id)
     }
 
+    fn room_for(&self, id: &str) -> String {
+        if let Some(d) = self.details.as_ref().filter(|d| d.id == id) {
+            if let Some(loc) = d.physical_location.as_deref() { return loc.to_string(); }
+            if !d.location.is_empty() { return d.location.clone(); }
+            if let Some(m) = self.card_meta.get(id) { return m.location.clone(); }
+            return self.occ(id).map(|o| o.location.to_string()).unwrap_or_default();
+        }
+        if let Some(m) = self.card_meta.get(id) { return m.location.clone(); }
+        self.occ(id).map(|o| o.location.to_string()).unwrap_or_default()
+    }
+
     fn meeting_link_for(&self, id: &str) -> Option<String> {
         if let Some(d) = self.details.as_ref().filter(|d| d.id == id) {
             return d.meeting_link.clone();
@@ -2738,11 +2768,11 @@ impl Page {
                 return self.meeting_link_for(&id).map_or(Act::Redraw, |text| Act::CopyText { text, said: "Meeting link copied".into() });
             }
             PreviewAction::OpenMap => {
-                let room = self.occ(&id).map(|o| o.location.to_string()).unwrap_or_default();
+                let room = self.room_for(&id);
                 return if room.trim().is_empty() { Act::Redraw } else { Act::OpenMap(room) };
             }
             PreviewAction::CopyRoom => {
-                let room = self.occ(&id).map(|o| o.location.to_string()).unwrap_or_default();
+                let room = self.room_for(&id);
                 return if room.trim().is_empty() { Act::Redraw } else { Act::CopyText { text: room, said: "Address copied".into() } };
             }
             PreviewAction::Rsvp(i) => {
@@ -2769,11 +2799,11 @@ impl Page {
             PeekAction::Join => self.meeting_link_for(&id).map_or(Act::Redraw, Act::OpenMeeting),
             PeekAction::CopyLink => self.meeting_link_for(&id).map_or(Act::Redraw, |text| Act::CopyText { text, said: "Meeting link copied".into() }),
             PeekAction::OpenMap => {
-                let room = self.occ(&id).map(|o| o.location.to_string()).unwrap_or_default();
+                let room = self.room_for(&id);
                 if room.trim().is_empty() { Act::Redraw } else { Act::OpenMap(room) }
             }
             PeekAction::CopyRoom => {
-                let room = self.occ(&id).map(|o| o.location.to_string()).unwrap_or_default();
+                let room = self.room_for(&id);
                 if room.trim().is_empty() { Act::Redraw } else { Act::CopyText { text: room, said: "Address copied".into() } }
             }
         }
@@ -2813,7 +2843,7 @@ impl Page {
         let color = details.map_or_else(|| self.color_of_occ(&o), |d| d.color);
         let duration = details.and_then(|d| d.duration).unwrap_or(o.end - o.start);
         let when = format!("{} \u{00b7} {}", self.fmt.when(&o), crate::cal_fmt::event_duration(duration, o.all_day));
-        let location = o.location.to_string();
+        let location = self.room_for(&o.id);
         let has_room = !location.trim().is_empty();
         // Merged Details for this occurrence are authoritative (including an absent link).
         let has_meeting = if let Some(d) = details {
@@ -3152,7 +3182,7 @@ impl Page {
             .or_else(|| self.cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.clone())).unwrap_or_default();
         let duration = details.and_then(|d| d.duration).unwrap_or(o.end - o.start);
         let when = format!("{} \u{00b7} {}", self.fmt.when(&o), crate::cal_fmt::event_duration(duration, o.all_day));
-        let location = o.location.to_string();
+        let location = self.room_for(&o.id);
         let has_room = !location.trim().is_empty();
         let has_meeting = if let Some(d) = details {
             d.meeting_link.is_some()
@@ -3438,7 +3468,13 @@ impl Page {
             Ask::Scope(ScopeFor::Move(..)) => ("Move a repeating event", "Which events do you want to move?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Resize(..)) => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Color(..)) => ("Recolour a repeating event", "Which events do you want to recolour?", vec![("This event", 0), ("All events", 2)]),
-            Ask::Scope(ScopeFor::Rsvp(..)) => ("Reply to a repeating event", "Which events do you want to reply to?", vec![("This event", 0), ("All events", 2)]),
+            Ask::Scope(ScopeFor::Rsvp(id, ..)) => {
+                let mut opts = vec![("This event", 0)];
+                if self.rsvp_master_ok.get(crate::calendar::base_id(id)) != Some(&false) {
+                    opts.push(("All events", 2));
+                }
+                ("Reply to a repeating event", "Which events do you want to reply to?", opts)
+            }
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
             Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
@@ -6852,10 +6888,11 @@ mod tests {
         p.occs[0].end = p.occs[0].start + Duration::hours(1);
         p.occs[0].location = "North Building, Level 3, Conference Room 14".into();
         p.card_meta.insert("e".into(), CardMeta {
+            location: "North Building, Level 3, Conference Room 14".into(),
             meeting_link: Some("https://meet.example.com/design-call".into()),
             organiser: Some(("Robin Ashgrove".into(), true)),
             other_guests: vec!["Ada Fernwood".into(), "Basil Quarry".into()],
-            guests_line: "3 guests: 2 accepted, 1 waiting".into(),
+            guests_line: "2 guests: 1 accepted, 1 waiting".into(),
         });
         drawn(&mut p);
         p.click_event("e", 1);
@@ -6909,6 +6946,7 @@ mod tests {
         p.occs[0].end = p.occs[0].start + Duration::hours(1);
         p.occs[0].location = "Room 2, third floor".into();
         p.card_meta.insert("e".into(), CardMeta {
+            location: "Room 2, third floor".into(),
             meeting_link: Some("https://meet.example.com/standup".into()),
             organiser: Some(("Ada Fernwood".into(), false)),
             other_guests: vec!["Basil Quarry".into()],
@@ -6954,11 +6992,95 @@ mod tests {
         assert!(p.has_ask(), "recurring occurrence RSVP asks This event vs All events");
         assert!(p.scope_refusal(1).is_some(), "following scope is refused for RSVP");
         assert!(matches!(p.answer_scope(0), Act::Rsvp(id, st, None, 0) if id == "e|2026-11-25T10:00:00" && st == "declined"));
-        // All events scope
+        // All events scope when master allows RSVP
         p.click_event("e|2026-11-25T10:00:00", 1);
         drawn(&mut p);
         assert!(matches!(p.preview_action(PreviewAction::Rsvp(0)), Act::Redraw));
         assert!(matches!(p.answer_scope(2), Act::Rsvp(id, st, None, 2) if id == "e|2026-11-25T10:00:00" && st == "accepted"));
+
+        // When user cannot answer the master (occurrence-only attendee), "All events" is hidden and refused
+        p.rsvp_master_ok.insert("e".into(), false);
+        p.click_event("e|2026-11-25T10:00:00", 1);
+        drawn(&mut p);
+        assert!(matches!(p.preview_action(PreviewAction::Rsvp(2)), Act::Redraw));
+        drawn(&mut p);
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::ScopeOpt(0)), "This event option shown");
+        assert!(!p.hits.iter().any(|(h, _)| *h == Hit::ScopeOpt(2)), "All events hidden when master cannot be answered");
+        assert!(p.scope_refusal(2).is_some(), "All events refused");
+    }
+
+    #[test]
+    fn meeting_card_online_only_has_no_room_row_and_override_room_updates_both_cards() {
+        let mut p = with_event(None);
+        p.sel = None;
+        p.details = None;
+        p.set_view(View::Week);
+        p.apply_prefs(&CalPrefs { hover_delay: 0, ..prefs() }, false);
+        let d0 = p.today;
+        let d1 = d0 + Duration::days(1);
+        // Online-only event whose Occ.location fell back to virtual URI: cards must NOT show a room/map row
+        let mut online = ev("o1", d0, 10, 0, 60);
+        online.location = "https://meet.example.com/only".into();
+        // Rescheduled occurrence with overridden physical room "Room 9" (Occ.location still stale "Room 2")
+        let mut occ = ev("s|occ1", d1, 10, 0, 60);
+        occ.base = "s".into();
+        occ.rid = Some("occ1".into());
+        occ.location = "Room 2".into();
+        p.occs = vec![online, occ];
+        p.card_meta.insert("o1".into(), CardMeta {
+            location: String::new(),
+            meeting_link: Some("https://meet.example.com/only".into()),
+            ..Default::default()
+        });
+        p.card_meta.insert("s|occ1".into(), CardMeta {
+            location: "Room 9".into(),
+            ..Default::default()
+        });
+        drawn(&mut p);
+
+        // Online-only hover card: Join + CopyLink, NO room / map / copy-address
+        let r_on = p.hits.iter().find(|(h, _)| *h == Hit::Event("o1".into())).unwrap().1;
+        p.pointer_move(r_on.cx(), r_on.cy());
+        drawn(&mut p);
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::Peek(Some(PeekAction::Join))));
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::Peek(Some(PeekAction::OpenMap | PeekAction::CopyRoom)))));
+
+        // Online-only click card: authoritative physical_location = Some("") suppresses room row
+        p.unpeek();
+        p.details = Some(Details {
+            id: "o1".into(), title: "Remote".into(),
+            physical_location: Some(String::new()),
+            meeting_link: Some("https://meet.example.com/only".into()),
+            editable: true,
+            ..Details::default()
+        });
+        p.click_event("o1", 1);
+        drawn(&mut p);
+        assert!(p.preview.as_ref().unwrap().location_area.is_none(), "online-only meeting has no room text area");
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::Preview(Some(PreviewAction::OpenMap | PreviewAction::CopyRoom)))));
+
+        // Override room "Room 9": hover and click cards both copy & map "Room 9"
+        p.close_preview();
+        p.details = None;
+        drawn(&mut p);
+        let r_occ = p.hits.iter().find(|(h, _)| *h == Hit::Event("s|occ1".into())).unwrap().1;
+        p.pointer_move(r_occ.cx(), r_occ.cy());
+        drawn(&mut p);
+        assert!(matches!(p.peek_action(PeekAction::CopyRoom), Act::CopyText { text, .. } if text == "Room 9"));
+        assert!(matches!(p.peek_action(PeekAction::OpenMap), Act::OpenMap(r) if r == "Room 9"));
+
+        p.unpeek();
+        p.details = Some(Details {
+            id: "s|occ1".into(), title: "Sync".into(),
+            location: "Room 9".into(), physical_location: Some("Room 9".into()),
+            editable: true,
+            ..Details::default()
+        });
+        p.click_event("s|occ1", 1);
+        drawn(&mut p);
+        assert_eq!(p.preview.as_ref().unwrap().location.text(), "Room 9");
+        assert!(matches!(p.preview_action(PreviewAction::CopyRoom), Act::CopyText { text, .. } if text == "Room 9"));
+        assert!(matches!(p.preview_action(PreviewAction::OpenMap), Act::OpenMap(r) if r == "Room 9"));
     }
 
     #[test]
@@ -7026,6 +7148,7 @@ mod tests {
                     ..Details::default()
                 });
                 p.card_meta.insert("e".into(), CardMeta {
+                    location: "North Building, Level 3, Conference Room 14, West Wing".into(),
                     meeting_link: Some("https://meet.example.com/design-call".into()),
                     organiser: Some(("Ada Fernwood".into(), false)),
                     other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into(), "Lena Sorrel".into()],
@@ -7074,7 +7197,7 @@ mod tests {
                 if w == 520 && h == 480 && scale > 1.2 {
                     assert!(body_height > body_area.h, "dark={dark}: expected tall card body ({body_height}) > view ({})", body_area.h);
                     p.pointer_move(card.cx(), body_area.cy());
-                    assert!(matches!(p.wheel(0.0, -60.0), Act::Redraw));
+                    assert!(matches!(p.wheel(0.0, 60.0), Act::Redraw));
                     assert!(p.preview.is_some(), "wheel over scrollable preview must scroll, not close");
                     assert!(p.preview.as_ref().unwrap().scroll > 0.0, "preview body scrolled down");
                     // Tab to a body button scrolled out of view brings it back into view

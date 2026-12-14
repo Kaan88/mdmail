@@ -912,6 +912,10 @@ pub fn update(c: &Client, id: &str, patch: Map<String, Value>, send: bool) -> Re
     update_event(c, id, patch, send, None)
 }
 
+pub fn update_with_state(c: &Client, id: &str, patch: Map<String, Value>, send: bool, state: &str) -> Result<(), String> {
+    update_event(c, id, patch, send, Some(state))
+}
+
 fn update_event(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool, state: Option<&str>) -> Result<(), String> {
     let (acc, sid) = server_ref(c, id);
     if let Some(ci) = patch.get("calendarIds").cloned() { patch.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }

@@ -43,7 +43,7 @@ pub(super) enum StatusAction {
 pub(super) enum UndoOp {
     /// An event dragged to a new time: move occurrence `id` back to its old start.
     CalendarMove { id: String, to: chrono::NaiveDateTime, all_day: bool, scope: i32 },
-    /// An invitation reply changed: restore the previous answer (and occurrence override state for scope 0).
+    /// An invitation reply changed: send a new RSVP restoring the previous answer for the same scope.
     CalendarRsvp {
         id: String,
         rid: Option<String>,
@@ -51,7 +51,6 @@ pub(super) enum UndoOp {
         pid: String,
         status: String,
         note: Option<String>,
-        prev_override: Option<serde_json::Value>,
     },
     /// An occurrence of a repeating task ticked off: open occurrence `rid` of task `id` again.
     TaskReopen { id: String, rid: String },

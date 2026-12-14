@@ -288,6 +288,9 @@ enum Op {
     TaskPatch(String, serde_json::Map<String, Value>),
     /// An answer to an invitation: the master event id and the scoped JMAP update patch.
     Rsvp { id: String, patch: serde_json::Map<String, Value> },
+    /// Undo of an invitation reply: re-read the event on the server, validate occurrence/participant,
+    /// build a fresh reply patch for `status` on `(scope, rid, pid)`, and send with `ifInState`.
+    RsvpUndo { id: String, rid: Option<String>, scope: i32, pid: String, status: String, note: Option<String> },
     /// Changes to an event as a whole (another calendar, a colour of its own), no messages sent.
     EventPatch(String, serde_json::Map<String, Value>),
     EventColor(String, Option<String>, i32),
@@ -338,7 +341,8 @@ fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
     } else {
         String::new()
     };
-    cp::CardMeta { meeting_link, organiser, other_guests, guests_line }
+    let location = calendar::physical_location_of(event);
+    cp::CardMeta { location, meeting_link, organiser, other_guests, guests_line }
 }
 
 use crate::calendar::apply_event_patch as apply_patch;
@@ -802,6 +806,7 @@ impl Shell {
             page.recurrence_limited = false;
             page.occs.clear();
             page.rsvp_of.clear();
+            page.rsvp_master_ok.clear();
             page.card_meta.clear();
             page.month_days = None;
             page.agenda.clear();
@@ -872,10 +877,13 @@ impl Shell {
         // Per-occurrence RSVP status and meeting-card metadata (resolved from each merged occurrence
         // so rescheduled links, removed links, and occurrence-specific replies never leak master state).
         page.rsvp_of.clear();
+        page.rsvp_master_ok.clear();
         page.card_meta.clear();
         for o in &page.occs {
             if o.kind != 0 { continue; }
             let Some(master) = self.cal.events.iter().find(|e| e["id"] == o.base.as_str()) else { continue };
+            page.rsvp_master_ok.entry(o.base.clone())
+                .or_insert_with(|| calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me).is_some());
             let merged = Self::cal_merged(master, o.rid.as_deref());
             if let Some((_, st, _)) = calendar::rsvp_in(&merged, &self.cal.cals, &self.cal.subs, &me) {
                 page.rsvp_of.insert(o.id.clone(), st);
@@ -925,7 +933,17 @@ impl Shell {
     }
 
     fn cal_me(&self) -> Vec<String> {
-        match &self.session { Session::Live { client, .. } => cal_editor::me(client), _ => self.me() }
+        match &self.session {
+            Session::Live { client, .. } => cal_editor::me(client),
+            Session::Demo { account } => {
+                let mut addrs = self.me();
+                if let Some(a) = demo::accounts().get(*account) {
+                    if !addrs.iter().any(|x| x.eq_ignore_ascii_case(&a.email)) { addrs.push(a.email.clone()); }
+                }
+                addrs
+            }
+            _ => self.me(),
+        }
     }
 
     /// A drag or resize of this event sends its guests the new time: the user organizes it and
@@ -1053,8 +1071,10 @@ impl Shell {
         };
         let color = calendar::event_color(&event).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_else(|| page.color_for(&o.calendar));
         let meeting_link = meta.meeting_link;
+        let physical = calendar::physical_location_of(&event);
         Some(Details {
-            id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat, location: o.location.to_string(),
+            id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat,
+            location: physical.clone(), physical_location: Some(physical),
             meeting_link, calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color, duration,
             organiser: meta.organiser, other_guests: meta.other_guests,
             guests, guests_line: line, guests_note, notes: cal_editor::description_text(&event), editable: o.kind == 0 && page.writable(&o.calendar),
@@ -1187,31 +1207,7 @@ impl Shell {
                 if let Some(pending) = self.cal.page.as_mut().map(Page::begin_task) { self.cal_act(cx, pending); }
                 self.cal_expand();
             }
-            Act::Rsvp(id, status, note, scope) => {
-                let me = self.cal_me();
-                let base = calendar::base_id(&id).to_string();
-                let rid = calendar::rid_of(&id).map(String::from);
-                let resolved = self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|master| {
-                    let merged = Self::cal_merged(master, rid.as_deref());
-                    let (pid, prev_status, prev_note) = calendar::rsvp_in(&merged, &self.cal.cals, &self.cal.subs, &me)?;
-                    let prev_override = rid.as_deref().and_then(|r| recurrence::override_entry(master, r).map(|(_, v)| v.clone()));
-                    let patch = calendar::rsvp_patch_for(master, rid.as_deref(), scope, &pid, &status, note.as_deref());
-                    Some((pid, prev_status, prev_note, prev_override, patch))
-                });
-                match resolved {
-                    Some((pid, prev_status, prev_note, prev_override, patch)) => {
-                        if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
-                            apply_patch(ev, &patch);
-                        }
-                        self.cal_expand();
-                        let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
-                        let undo = (prev_status != status || note.as_deref().is_some_and(|n| n != prev_note))
-                            .then(|| UndoOp::CalendarRsvp { id: base.clone(), rid, scope, pid, status: prev_status, note: Some(prev_note), prev_override });
-                        self.cal_write_with(Op::Rsvp { id: base, patch }, format!("{said} The organiser is told."), undo);
-                    }
-                    None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
-                }
-            }
+            Act::Rsvp(id, status, note, scope) => self.cal_apply_rsvp(id, status, note, scope),
             Act::Duplicate(id) => {
                 let dirty = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).is_some_and(Editor::has_unsaved_changes);
                 if !dirty || self.guard_editor_change(cx, super::dock::AccountChange::DuplicateEvent(id.clone(), None)) {
@@ -1693,16 +1689,67 @@ impl Shell {
         self.cal_write_with(Op::Move { id, to, all_day, scope }, "Move undone.".into(), None);
     }
 
-    /// Undo of an invitation reply: restore the previous answer (and occurrence override state for scope 0).
-    pub(super) fn cal_undo_rsvp(&mut self, id: String, rid: Option<String>, scope: i32, pid: String, status: String, note: Option<String>, prev_override: Option<Value>) {
+    /// Applies a scoped RSVP (0 = this occurrence, 2 = whole series / plain event) and prepares Undo.
+    fn cal_apply_rsvp(&mut self, id: String, status: String, note: Option<String>, scope: i32) {
+        let me = self.cal_me();
         let base = calendar::base_id(&id).to_string();
-        let Some(patch) = self.cal.events.iter().find(|e| e["id"] == base.as_str())
-            .map(|master| calendar::rsvp_undo_patch(master, rid.as_deref(), scope, &pid, &status, note.as_deref(), prev_override)) else { return };
+        let rid = calendar::rid_of(&id).map(String::from);
+        let occ_scope = scope == 0 && rid.is_some();
+        let resolved = self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|master| {
+            // Scope 0 resolves against the merged occurrence; scope 2 ("All events") resolves against MASTER.
+            let target = if occ_scope { Self::cal_merged(master, rid.as_deref()) } else { master.clone() };
+            let (pid, prev_status, prev_note) = calendar::rsvp_in(&target, &self.cal.cals, &self.cal.subs, &me)?;
+            let eff_scope = if occ_scope { 0 } else { 2 };
+            let patch = calendar::rsvp_patch_for(master, rid.as_deref(), eff_scope, &pid, &status, note.as_deref());
+            Some((pid, prev_status, prev_note, eff_scope, patch))
+        });
+        match resolved {
+            Some((pid, prev_status, prev_note, eff_scope, patch)) => {
+                if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
+                    apply_patch(ev, &patch);
+                }
+                self.cal_expand();
+                let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
+                let note_changed = note.as_deref().is_some_and(|n| n.trim() != prev_note.trim());
+                let undo = (prev_status != status || note_changed)
+                    .then(|| UndoOp::CalendarRsvp {
+                        id: base.clone(),
+                        rid: if eff_scope == 0 { rid } else { None },
+                        scope: eff_scope,
+                        pid,
+                        status: prev_status,
+                        note: note_changed.then_some(prev_note),
+                    });
+                self.cal_write_with(Op::Rsvp { id: base, patch }, format!("{said} The organiser is told."), undo);
+            }
+            None => self.status = if occ_scope {
+                "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into()
+            } else {
+                "You cannot answer this series here (you are not a guest of the series, or the calendar does not let you answer).".into()
+            },
+        }
+    }
+
+    /// Undo of an invitation reply: send a new RSVP restoring the previous answer for the same
+    /// scope (re-reading the event and guarding with `ifInState` on live JMAP; never deleting overrides).
+    pub(super) fn cal_undo_rsvp(&mut self, id: String, rid: Option<String>, scope: i32, pid: String, status: String, note: Option<String>) {
+        let base = calendar::base_id(&id).to_string();
+        let Some(master) = self.cal.events.iter().find(|e| e["id"] == base.as_str()) else {
+            self.status = "This event is no longer loaded; reply could not be undone.".as_warning();
+            return;
+        };
+        let patch = match calendar::plan_rsvp_undo(master, rid.as_deref(), scope, &pid, &status, note.as_deref()) {
+            Ok(p) => p,
+            Err(why) => {
+                self.status = why.as_warning();
+                return;
+            }
+        };
         if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
             apply_patch(ev, &patch);
         }
         self.cal_expand();
-        self.cal_write_with(Op::Rsvp { id: base, patch }, "Reply undone.".into(), None);
+        self.cal_write_with(Op::RsvpUndo { id: base, rid, scope, pid, status, note }, "Reply undone.".into(), None);
     }
 
     fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
@@ -1730,7 +1777,7 @@ impl Shell {
         // Only a save or a matching editor deletion can close the editor after its write.
         let save = matches!(op, Op::Save(..));
         let delete_id = match &op { Op::Delete { id, .. } => Some(id.clone()), _ => None };
-        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::EventPatch(..) | Op::EventColor(..) = op {
+        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::RsvpUndo { .. } | Op::EventPatch(..) | Op::EventColor(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
         let me = self.cal_me();
@@ -1878,6 +1925,8 @@ impl Shell {
                 calendar::create_in(c, &list, t)
             }
             Op::Rsvp { id, patch } => calendar::rsvp_with_patch(c, &id, &patch),
+            Op::RsvpUndo { id, rid, scope, pid, status, note } =>
+                calendar::rsvp_undo_live(c, &id, rid.as_deref(), scope, &pid, &status, note.as_deref()),
             Op::EventColor(id, color, scope) => cal_editor::recolor(c, &id, &json!(color), scope),
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
         }.map(|_| 0)
@@ -2316,6 +2365,12 @@ impl Shell {
                 }
                 Ok(0)
             }
+            Op::RsvpUndo { id, rid, scope, pid, status, note } => {
+                let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
+                let patch = calendar::plan_rsvp_undo(&self.cal.events[at], rid.as_deref(), scope, &pid, &status, note.as_deref())?;
+                apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
+                Ok(0)
+            }
             Op::EventColor(id, color, scope) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
                 let patch = cal_editor::color_patch(&self.cal.events[at], calendar::rid_of(&id), &json!(color), scope)?;
@@ -2347,6 +2402,11 @@ impl Shell {
     }
 
     // ---------------- events ----------------
+
+    /// Translates winit's wheel sign (positive = content down) to the Calendar page's sign.
+    fn cal_wheel_page(page: &mut Page, dx: f32, dy: f32) -> Act {
+        page.wheel(-dx, -dy)
+    }
 
     /// The Calendar screen's events; false for what is not its.
     pub(super) fn calendar_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
@@ -2473,7 +2533,7 @@ impl Shell {
             // winit's sign: positive moves the content down or right; the page takes later dates
             // and lower hours as positive
             // (over the views only: the sidebar's mini month and lists do not move the month)
-            Event::Wheel { dx, dy, .. } if f.content.contains(self.pointer.0, self.pointer.1) => match page.wheel(-dx, -dy) {
+            Event::Wheel { dx, dy, .. } if f.content.contains(self.pointer.0, self.pointer.1) => match Self::cal_wheel_page(page, dx, dy) {
                 Act::None => return true,
                 a => a,
             },
@@ -4142,5 +4202,182 @@ mod undo_tests {
         assert_eq!(ms.organiser, Some(("Robin Ashgrove".into(), true)));
         assert!(ms.other_guests.is_empty());
         assert!(ms.guests_line.is_empty());
+    }
+
+    #[test]
+    fn mc1a_all_events_rsvp_resolves_against_master_and_refuses_occurrence_only_attendee() {
+        use super::*;
+        use crate::ui::window::status::{StatusAction, UndoOp};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let me = shell.cal_me();
+        let me_addr = me[0].clone();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let rid = "2026-11-26T09:30:00";
+
+        let series = json!({
+            "@type": "Event", "id": "s1", "title": "Weekly sync", "start": "2026-11-19T09:30:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "participants": {
+                "o": {"name": "Ada", "calendarAddress": "mailto:ada@example.com", "roles": {"owner": true}},
+                "m": {"name": "Me", "calendarAddress": format!("mailto:{me_addr}"), "roles": {"attendee": true}, "participationStatus": "accepted"}
+            },
+            "recurrenceOverrides": {
+                (rid): {"participants/m/participationStatus": "tentative"}
+            }
+        });
+        let occ_only = json!({
+            "@type": "Event", "id": "s2", "title": "Guest once", "start": "2026-11-19T11:00:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "participants": {
+                "o": {"name": "Ada", "calendarAddress": "mailto:ada@example.com", "roles": {"owner": true}}
+            },
+            "recurrenceOverrides": {
+                (rid): {"participants/extra": {"name": "Me", "calendarAddress": format!("mailto:{me_addr}"), "roles": {"attendee": true}, "participationStatus": "needs-action"}}
+            }
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true, "mayRSVP": true}})];
+        shell.cal.events = Arc::new(vec![series, occ_only]);
+        shell.cal.loaded = true;
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Week);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        shell.cal.page = Some(page);
+        shell.cal_expand();
+
+        // Master permission map: s1 allows All events, s2 (occurrence-only attendee) does NOT
+        let p = shell.cal.page.as_ref().unwrap();
+        assert_eq!(p.rsvp_master_ok.get("s1"), Some(&true));
+        assert_eq!(p.rsvp_master_ok.get("s2"), Some(&false));
+
+        // Decline All events on s1 (master was "accepted", occurrence was "tentative"):
+        // master becomes "declined", Undo captures master's "accepted" (NOT occurrence's "tentative")!
+        shell.cal_apply_rsvp(format!("s1|{rid}"), "declined".into(), None, 2);
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "declined");
+        let undo_op = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        assert!(matches!(&undo_op, UndoOp::CalendarRsvp { id, rid: None, scope: 2, pid, status, note: None }
+            if id == "s1" && pid == "m" && status == "accepted"), "unexpected undo: {undo_op:?}");
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note } = undo_op {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note);
+        }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted", "Undo restored master's accepted, not occurrence's tentative");
+
+        // Scope 2 ("All events") on s2 (occurrence-only attendee) is refused and does not touch master
+        let before = shell.cal.events[1].clone();
+        shell.cal_apply_rsvp(format!("s2|{rid}"), "declined".into(), None, 2);
+        assert_eq!(shell.cal.events[1], before, "occurrence-only attendee must not write invalid master update");
+        assert!(shell.status.text().contains("cannot answer this series"));
+    }
+
+    #[test]
+    fn mc2a_card_meta_and_details_use_physical_location_not_virtual_and_honour_overrides() {
+        use super::*;
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let rid = "2026-11-26T09:30:00";
+
+        let series = json!({
+            "@type": "Event", "id": "s1", "title": "Sync", "start": "2026-11-19T09:30:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "locations": {"l1": {"@type": "Location", "name": "Room 2"}},
+            "recurrenceOverrides": {(rid): {"locations/l1/name": "Room 9"}}
+        });
+        let online_only = json!({
+            "@type": "Event", "id": "o1", "title": "Remote", "start": "2026-11-26T14:00:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "virtualLocations": {"v1": {"@type": "VirtualLocation", "uri": "https://meet.example.com/only"}}
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true}})];
+        shell.cal.events = Arc::new(vec![series, online_only]);
+        shell.cal.loaded = true;
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Week);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        shell.cal.page = Some(page);
+        shell.cal_expand();
+
+        let p = shell.cal.page.as_ref().unwrap();
+        assert_eq!(p.card_meta[&format!("s1|{rid}")].location, "Room 9");
+        assert_eq!(p.card_meta["o1"].location, "", "online-only card_meta must have no physical room");
+        assert_eq!(p.card_meta["o1"].meeting_link.as_deref(), Some("https://meet.example.com/only"));
+
+        let d_occ = shell.cal_details(&format!("s1|{rid}")).unwrap();
+        assert_eq!(d_occ.physical_location.as_deref(), Some("Room 9"));
+        let d_online = shell.cal_details("o1").unwrap();
+        assert_eq!(d_online.physical_location.as_deref(), Some(""), "online-only Details must have empty physical_location");
+        assert_eq!(d_online.meeting_link.as_deref(), Some("https://meet.example.com/only"));
+    }
+
+    #[test]
+    fn mc3a_window_wheel_scrolls_preview_in_same_direction_as_grid() {
+        use super::*;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Week);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        page.occs = vec![calendar::Occ {
+            id: "e".into(), base: "e".into(), rid: None, title: "Design call".into(),
+            start: day.and_hms_opt(10, 0, 0).unwrap(), end: day.and_hms_opt(11, 0, 0).unwrap(),
+            all_day: false, calendar: "c1".into(), location: "North Building, Level 3, Conference Room 14".into(),
+            kind: 0, done: false,
+        }];
+        page.details = Some(Details {
+            id: "e".into(), title: "Design call".into(), calendar: "Work".into(),
+            physical_location: Some("North Building, Level 3, Conference Room 14".into()),
+            meeting_link: Some("https://meet.example.com/design-call".into()),
+            rsvp: Some("needs-action".into()),
+            organiser: Some(("Ada Fernwood".into(), false)),
+            other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into()],
+            guests_line: "2 guests: 1 accepted, 1 waiting".into(),
+            notes: "Dry run of the new onboarding flow, then the open questions and follow-up actions.".into(),
+            editable: true,
+            ..Details::default()
+        });
+        let draw_narrow = |p: &mut Page| {
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+            let mut m = crate::ui::metrics::Metrics::DEFAULT;
+            m.text_scale = 1.5; m.text *= 1.5; m.text_small *= 1.5; m.text_caption *= 1.5; m.text_title *= 1.5;
+            p.draw(&mut painter, &crate::ui::metrics::Colours::new(false), Rect::new(0.0, 40.0, 0.0, 440.0),
+                Rect::new(0.0, 40.0, 520.0, 440.0), Rect::new(0.0, 0.0, 520.0, 480.0), &m, false);
+        };
+        draw_narrow(&mut page);
+
+        // 1. Winit scroll-down (dy = -48.0) on the calendar grid increases grid scroll
+        let grid_before = page.scroll_extent().offset;
+        Shell::cal_wheel_page(&mut page, 0.0, -48.0);
+        assert!(page.scroll_extent().offset > grid_before, "winit dy=-48 scrolls grid down");
+
+        // 2. Same winit scroll-down (dy = -48.0) over the open preview card increases preview scroll (same direction!)
+        page.click_event("e", 1);
+        draw_narrow(&mut page);
+        let (px, py) = {
+            let r = page.preview_rect_for_test().unwrap();
+            (r.cx(), r.cy())
+        };
+        page.pointer_move(px, py);
+        let pv_before = page.preview_scroll_for_test().unwrap();
+        Shell::cal_wheel_page(&mut page, 0.0, -48.0);
+        let pv_after_down = page.preview_scroll_for_test().unwrap();
+        assert!(pv_after_down > pv_before, "winit dy=-48 must scroll preview card DOWN ({pv_before} -> {pv_after_down})");
+
+        // 3. Winit scroll-up (dy = +48.0) scrolls preview card back UP
+        Shell::cal_wheel_page(&mut page, 0.0, 48.0);
+        let pv_after_up = page.preview_scroll_for_test().unwrap();
+        assert!(pv_after_up < pv_after_down, "winit dy=+48 must scroll preview card UP ({pv_after_down} -> {pv_after_up})");
     }
 }
