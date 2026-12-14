@@ -37,6 +37,9 @@ default = ["full"]
 full = ["servo/default"]
 # only what an offscreen mail reader needs: bundled resources and fonts, the TLS provider net needs
 lean = ["servo/aws-lc-rs", "servo/bundled", "servo/harfrust"]
+# SpiderMonkey's JIT; also what lets mozjs use its prebuilt library (without it mozjs builds from
+# source, which on Windows needs MozTools)
+jit = ["servo/js_jit"]
 # Windows: draw through ANGLE (Direct3D) instead of WGL; ships libEGL.dll and libGLESv2.dll
 angle = ["servo/no-wgl"]
 

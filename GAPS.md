@@ -113,8 +113,9 @@ planned, or delete it:
   decide on a Windows-only reader experiment (about 20–40 agent hours; all systems with cards and file
   previews about 60–100). Linux gains most, since it would drop WebKitGTK.
   - *Spike, 2026-12-14 (`spikes/servo-reader`, its own workspace; Linux, 4 cores).* `servo` 0.9.0
-    builds as a plain dependency in about 9 minutes (18 with thin LTO); mozjs comes prebuilt, no
-    `mach`. 31 mails (repo fixtures, Cerberus, Postmark, Mailchimp, two made) wrapped in a copy of the
+    builds as a plain dependency in about 9 minutes; mozjs comes prebuilt, no `mach` (only with
+    Servo's `js_jit` on: without it SpiderMonkey builds from source, about 18 minutes, and on
+    Windows needs MozTools). 31 mails (repo fixtures, Cerberus, Postmark, Mailchimp, two made) wrapped in a copy of the
     reader's page all rendered offscreen, light and dark, with no crash or console error; the dark
     script ran in every recoloured mail. About 40 ms a mail after a 40 ms start (cold start 2.4 s);
     memory about 110 MiB with no page, about 420 MiB after 310 mails, flat. Size: 105–117 MB

@@ -50,5 +50,5 @@ few renders.
 `.eml` files and `.html` bodies, reads an `.eml` the way the reader does (HTML body, else text as
 `<pre>`, `cid:` pictures as `data:` URIs), and shows each in the reader's page. Keys are in
 `windows-readme.txt`. `.github/workflows/servo-spike.yml` builds it on Windows (features
-`lean,angle`: ANGLE instead of WGL), runs the offscreen measurement there too, and uploads a zip.
+`lean,jit,angle`: the prebuilt SpiderMonkey, ANGLE instead of WGL), runs the offscreen measurement there too, and uploads a zip.
 That workflow runs only on this spike's branch and should be dropped before anything reaches main.

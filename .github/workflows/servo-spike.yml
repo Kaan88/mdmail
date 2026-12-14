@@ -13,8 +13,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # short paths: Servo's build trees are deep
-  CARGO_TARGET_DIR: D:\t
+  # short paths: Servo's build trees are deep (mozjs wants the folder named target)
+  CARGO_TARGET_DIR: D:\target
   # aws-lc-sys without NASM on the runner
   AWS_LC_SYS_PREBUILT_NASM: "1"
 
@@ -31,10 +31,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: spikes/servo-reader -> D:\t
-      - name: Build (servo without devtools, JIT, clipboard, multiprocess; ANGLE)
+          workspaces: spikes/servo-reader -> D:\target
+      - name: Build (servo without devtools, clipboard, multiprocess; prebuilt SpiderMonkey with JIT; ANGLE)
         working-directory: spikes/servo-reader
-        run: cargo build --release --locked --no-default-features --features lean,angle -j 4
+        run: cargo build --release --locked --no-default-features --features lean,jit,angle -j 4
       - name: Mails
         run: |
           python -I spikes/servo-reader/corpus/prepare.py . D:\corpus D:\corpus-cache
@@ -44,9 +44,9 @@ jobs:
       - name: Package
         run: |
           $d = 'D:\dist\servo-mail-viewer'
-          Copy-Item D:\t\release\servo-mail-viewer.exe $d\
-          Copy-Item D:\t\release\servo-reader-spike.exe $d\
-          Get-ChildItem -Recurse D:\t\release\build -Include libEGL.dll,libGLESv2.dll | Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName $d\ -Force }
+          Copy-Item D:\target\release\servo-mail-viewer.exe $d\
+          Copy-Item D:\target\release\servo-reader-spike.exe $d\
+          Get-ChildItem -Recurse D:\target\release\build -Include libEGL.dll,libGLESv2.dll | Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName $d\ -Force }
           Copy-Item spikes/servo-reader/windows-readme.txt $d\README.txt
           Get-ChildItem $d | Format-Table Name, Length
           Compress-Archive -Path $d -DestinationPath D:\dist\servo-mail-viewer-windows.zip
