@@ -183,7 +183,11 @@ fn encode_param(s: &str) -> String { s.replace('^', "^^").replace('"', "^'").rep
 
 fn strip_scheme(v: &str, scheme: &str) -> String {
     let p = format!("{scheme}:");
-    if v.len() >= p.len() && v[..p.len()].eq_ignore_ascii_case(&p) { v[p.len()..].to_string() } else { v.to_string() }
+    if v.get(..p.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(&p)) {
+        v[p.len()..].to_string()
+    } else {
+        v.to_string()
+    }
 }
 
 /// Text value escapes (one pass; `\:` is not standard but Google writes it).
@@ -400,10 +404,93 @@ fn push_key(card: &mut Map<String, Value>, map: &str, prefix: &str, v: Value) ->
 
 fn normalize_geo(g: &str) -> String {
     let g = g.trim();
-    if g.len() >= 4 && g[..4].eq_ignore_ascii_case("geo:") {
+    if g.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("geo:")) {
         g.to_string()
     } else {
         format!("geo:{}", g.replace(';', ","))
+    }
+}
+
+fn expertise_level_from_vcard(level: &str) -> String {
+    match level {
+        "beginner" => "low".into(),
+        "average" => "medium".into(),
+        "expert" => "high".into(),
+        other => other.into(),
+    }
+}
+
+fn expertise_level_to_vcard(level: &str) -> &str {
+    match level {
+        "low" => "beginner",
+        "medium" => "average",
+        "high" => "expert",
+        other => other,
+    }
+}
+
+enum ParsedTz {
+    Iana(String),
+    RawOffset(String),
+}
+
+/// RFC 9555 §2.8.2: convert representable whole-hour UTC offsets (-12..=+14) to IANA
+/// `Etc/UTC` / `Etc/GMT±H` names (with inverted sign), and keep unrepresentable offsets
+/// separate from `Address.timeZone` (RFC 9553 §2.5.1).
+fn parse_tz(raw: &str) -> Option<ParsedTz> {
+    let s = raw.trim();
+    if s.is_empty() { return None; }
+    if s.eq_ignore_ascii_case("Z") {
+        return Some(ParsedTz::Iana("Etc/UTC".into()));
+    }
+    if let Some(rest) = s.strip_prefix(['+', '-']) {
+        let sign = if s.starts_with('-') { -1 } else { 1 };
+        let parsed = if let Some((h, m)) = rest.split_once(':') {
+            if h.len() == 2 && m.len() == 2 && h.bytes().all(|b| b.is_ascii_digit()) && m.bytes().all(|b| b.is_ascii_digit()) {
+                h.parse::<i32>().ok().zip(m.parse::<i32>().ok())
+            } else {
+                None
+            }
+        } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            rest[..2].parse::<i32>().ok().zip(rest[2..].parse::<i32>().ok())
+        } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            rest.parse::<i32>().ok().map(|h| (h, 0))
+        } else {
+            None
+        };
+        if let Some((hours, minutes)) = parsed {
+            let signed = sign * hours;
+            if minutes == 0 && (-12..=14).contains(&signed) {
+                let iana = if signed == 0 {
+                    "Etc/UTC".to_string()
+                } else if signed > 0 {
+                    format!("Etc/GMT-{signed}")
+                } else {
+                    format!("Etc/GMT+{}", -signed)
+                };
+                return Some(ParsedTz::Iana(iana));
+            }
+        }
+        return Some(ParsedTz::RawOffset(s.to_string()));
+    }
+    Some(ParsedTz::Iana(s.to_string()))
+}
+
+fn push_labeled(l: &mut Vec<String>, next_item: &mut usize, prop_line: String, label: Option<&str>, existing_group: Option<&str>) {
+    let label = label.filter(|s| !s.is_empty());
+    match (existing_group, label) {
+        (Some(g), Some(lab)) => {
+            l.push(format!("{g}.{prop_line}"));
+            l.push(format!("{g}.X-ABLabel:{}", encode_value(lab)));
+        }
+        (Some(g), None) => l.push(format!("{g}.{prop_line}")),
+        (None, Some(lab)) => {
+            let g = format!("item{next_item}");
+            *next_item += 1;
+            l.push(format!("{g}.{prop_line}"));
+            l.push(format!("{g}.X-ABLabel:{}", encode_value(lab)));
+        }
+        (None, None) => l.push(prop_line),
     }
 }
 
@@ -475,7 +562,7 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
     card.insert("version".into(), json!("1.0"));
     let (mut birth_place, mut death_place, mut maiden): (Option<String>, Option<String>, Option<String>) = (None, None, None);
     let mut name: Option<Map<String, Value>> = None;
-    let mut org_groups: std::collections::HashMap<String, String> = Default::default();
+    let mut org_groups: std::collections::HashMap<String, Option<String>> = Default::default();
     let mut title_groups: Vec<(String, String)> = vec![];
     let mut addr_groups: Vec<(String, String)> = vec![];
     let mut top_geo: Vec<(String, Option<Value>, String)> = vec![];
@@ -538,7 +625,9 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
                     if let Some(lab) = label { o.insert("label".into(), json!(lab)); }
                     if let Some(sa) = pstr(&params, "SORT-AS") { o.insert("sortAs".into(), json!(sa)); }
                     if let Some(k) = push_key(&mut card, "organizations", "o", Value::Object(o)) {
-                        if !g.is_empty() { org_groups.entry(g.clone()).or_insert(k); }
+                        if !g.is_empty() {
+                            org_groups.entry(g.clone()).and_modify(|slot| *slot = None).or_insert(Some(k));
+                        }
                     }
                 }
             }
@@ -549,14 +638,38 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
                         comps.push(json!({"kind": kind, "value": value}));
                     }
                 }
+                let (tz_iana, tz_raw) = match pstr(&params, "TZ").and_then(parse_tz) {
+                    Some(ParsedTz::Iana(z)) => (Some(z), None),
+                    Some(ParsedTz::RawOffset(r)) => (None, Some(r)),
+                    None => (None, None),
+                };
+                let vcard_params = tz_raw.map(|r| json!({"tz": r}));
                 let a = clean(json!({"@type": "Address", "components": comps, "countryCode": pstr(&params, "CC"), "full": pstr(&params, "LABEL"),
-                    "coordinates": pstr(&params, "GEO").map(normalize_geo), "timeZone": pstr(&params, "TZ"), "contexts": ctx, "label": label, "pref": pf}));
+                    "coordinates": pstr(&params, "GEO").map(normalize_geo), "timeZone": tz_iana, "vCardParams": vcard_params,
+                    "contexts": ctx, "label": label, "pref": pf}));
                 if let Some(k) = push_key(&mut card, "addresses", "a", a) {
                     if !g.is_empty() { addr_groups.push((k, g.clone())); }
                 }
             }
             "GEO" => if !val.trim().is_empty() { top_geo.push((g.clone(), ctx, normalize_geo(&val))); },
-            "TZ" => if !val.trim().is_empty() { top_tz.push((g.clone(), ctx, val.trim().to_string())); },
+            "TZ" => match parse_tz(&val) {
+                Some(ParsedTz::Iana(z)) => top_tz.push((g.clone(), ctx, z)),
+                Some(ParsedTz::RawOffset(r)) => {
+                    let mut vp = Map::new();
+                    if let Some(t) = &ty {
+                        let low = t.to_lowercase();
+                        if !low.is_empty() { vp.insert("type".into(), json!(low)); }
+                    }
+                    if !g.is_empty() { vp.insert("group".into(), json!(g)); }
+                    let arr = card.entry("vCardProps".to_string()).or_insert_with(|| json!([]));
+                    if let Some(a) = arr.as_array_mut() {
+                        if a.len() < MAX_ENTRIES {
+                            a.push(json!(["tz", Value::Object(vp), "utc-offset", r]));
+                        }
+                    }
+                }
+                None => {}
+            },
             "NOTE" => push(&mut card, "notes", "n", json!({"@type": "Note", "note": val})),
             "NICKNAME" => for nick in split_escaped(&decoded, ',').map(decode_value).map(|s| s.trim().to_string()).filter(|x| !x.is_empty()) {
                 push(&mut card, "nicknames", "k", clean(json!({"@type": "Nickname", "name": nick, "contexts": ctx.clone(), "pref": pf, "label": label.clone()})));
@@ -646,7 +759,10 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
             }
             "HOBBY" | "INTEREST" | "EXPERTISE" => {
                 let kind = prop.to_lowercase();
-                let level = pstr(&params, "LEVEL").map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty());
+                let level = pstr(&params, "LEVEL")
+                    .map(|l| l.trim().to_lowercase())
+                    .filter(|l| !l.is_empty())
+                    .map(|l| if prop == "EXPERTISE" { expertise_level_from_vcard(&l) } else { l });
                 let idx = pstr(&params, "INDEX").and_then(|v| v.trim().parse::<i64>().ok());
                 push(&mut card, "personalInfo", "pi", clean(json!({"@type": "PersonalInfo", "kind": kind, "value": val, "level": level, "listAs": idx, "contexts": ctx, "pref": pf, "label": label})));
             }
@@ -724,26 +840,30 @@ fn build(props: Vec<(String, String, String)>, rep: &mut ParseReport) -> Option<
         }
     }
     for (title_key, g) in title_groups {
-        if let Some(org_key) = org_groups.get(&g) {
+        if let Some(Some(org_key)) = org_groups.get(&g) {
             if let Some(t) = card.get_mut("titles").and_then(|m| m.get_mut(&title_key)).and_then(|v| v.as_object_mut()) {
                 t.insert("organizationId".into(), json!(org_key));
             }
         }
     }
     let attach_addr_prop = |card: &mut Map<String, Value>, field: &str, items: Vec<(String, Option<Value>, String)>| {
+        let missing_field = |a: &Value| {
+            a.get(field).is_none()
+                && (field != "timeZone" || a.get("vCardParams").and_then(|vp| vp.get("tz")).is_none())
+        };
         for (g, ctx, val) in items {
             let target_key = card.get("addresses").and_then(|m| m.as_object()).and_then(|addrs| {
                 if !g.is_empty() {
-                    if let Some((ak, _)) = addr_groups.iter().find(|(ak, ag)| ag == &g && addrs.get(ak).is_some_and(|a| a.get(field).is_none())) {
+                    if let Some((ak, _)) = addr_groups.iter().find(|(ak, ag)| ag == &g && addrs.get(ak).is_some_and(missing_field)) {
                         return Some(ak.clone());
                     }
                 }
                 if let Some(ref c) = ctx {
-                    if let Some((ak, _)) = addrs.iter().find(|(_, a)| a.get(field).is_none() && a.get("contexts") == Some(c)) {
+                    if let Some((ak, _)) = addrs.iter().find(|(_, a)| missing_field(a) && a.get("contexts") == Some(c)) {
                         return Some(ak.clone());
                     }
                 }
-                addrs.iter().find(|(_, a)| a.get(field).is_none()).map(|(ak, _)| ak.clone())
+                addrs.iter().find(|(_, a)| missing_field(a)).map(|(ak, _)| ak.clone())
             });
             if let Some(ak) = target_key {
                 if let Some(a) = card.get_mut("addresses").and_then(|m| m.get_mut(&ak)).and_then(|v| v.as_object_mut()) {
@@ -838,6 +958,7 @@ fn address_parts_for(a: &Value, show_all_street_parts: bool) -> (String, String,
 
 fn one(c: &Value) -> String {
     let mut l: Vec<String> = vec!["BEGIN:VCARD".into(), "VERSION:4.0".into(), "PRODID:-//mdmail//mdmail Mail//EN".into()];
+    let mut next_item_group = 1usize;
     if let Some(u) = c["uid"].as_str() { l.push(if has_scheme(u) { format!("UID:{u}") } else { format!("UID;VALUE=text:{u}") }); }
     if let Some(k) = c["kind"].as_str() { l.push(format!("KIND:{k}")); }
     if let Some(u) = c["updated"].as_str() { l.push(format!("REV:{}", vcard_ts(u))); }
@@ -858,15 +979,13 @@ fn one(c: &Value) -> String {
         let mut p = vec![];
         let t = context_type(&n["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(pf) = n["pref"].as_i64() { p.push(format!("PREF={pf}")); }
-        if let Some(lab) = n["label"].as_str().filter(|s| !s.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("NICKNAME{}:{}", params_str(&p), encode_value(x)));
+        push_labeled(&mut l, &mut next_item_group, format!("NICKNAME{}:{}", params_str(&p), encode_value(x)), n["label"].as_str(), None);
     }
     for e in vals(c, "emails") {
         let mut p = vec![];
         let t = context_type(&e["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = e["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        if let Some(lab) = e["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("EMAIL{}:{}", params_str(&p), e["address"].as_str().unwrap_or("")));
+        push_labeled(&mut l, &mut next_item_group, format!("EMAIL{}:{}", params_str(&p), e["address"].as_str().unwrap_or("")), e["label"].as_str(), None);
     }
     for ph in vals(c, "phones") {
         let mut types: Vec<String> = vec![];
@@ -875,8 +994,7 @@ fn one(c: &Value) -> String {
         let mut p = vec![];
         if !types.is_empty() { p.push(format!("TYPE={}", types.join(","))); }
         if let Some(n) = ph["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        if let Some(lab) = ph["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("TEL{}:{}", params_str(&p), ph["number"].as_str().unwrap_or("")));
+        push_labeled(&mut l, &mut next_item_group, format!("TEL{}:{}", params_str(&p), ph["number"].as_str().unwrap_or("")), ph["label"].as_str(), None);
     }
     let referenced_orgs: std::collections::HashSet<&str> = c["titles"].as_object().into_iter().flatten()
         .filter_map(|(_, t)| t["organizationId"].as_str().filter(|s| !s.is_empty())).collect();
@@ -887,17 +1005,17 @@ fn one(c: &Value) -> String {
             let mut p = vec![];
             let t = context_type(&o["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
             if let Some(pf) = o["pref"].as_i64() { p.push(format!("PREF={pf}")); }
-            if let Some(lab) = o["label"].as_str().filter(|s| !s.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
             if let Some(sa) = o["sortAs"].as_str().filter(|s| !s.is_empty()) { p.push(format!("SORT-AS=\"{}\"", encode_param(sa))); }
-            let prefix = if referenced_orgs.contains(org_key.as_str()) {
+            let existing = if referenced_orgs.contains(org_key.as_str()) {
                 let g = format!("org{next_org_group}");
                 next_org_group += 1;
                 org_group.insert(org_key.as_str(), g.clone());
-                format!("{g}.")
-            } else { String::new() };
+                Some(g)
+            } else { None };
             let mut parts = vec![o["name"].as_str().unwrap_or("").to_string()];
             parts.extend(o["units"].as_array().map(|u| u.iter().filter_map(|x| x["name"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default());
-            l.push(format!("{prefix}ORG{}:{}", params_str(&p), parts.iter().map(|x| encode_value(x)).collect::<Vec<_>>().join(";")));
+            let prop_line = format!("ORG{}:{}", params_str(&p), parts.iter().map(|x| encode_value(x)).collect::<Vec<_>>().join(";"));
+            push_labeled(&mut l, &mut next_item_group, prop_line, o["label"].as_str(), existing.as_deref());
         }
     }
     for t in vals(c, "titles") {
@@ -911,9 +1029,12 @@ fn one(c: &Value) -> String {
         let t = context_type(&a["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(cc) = a["countryCode"].as_str() { p.push(format!("CC={cc}")); }
         if let Some(g) = a["coordinates"].as_str().filter(|s| !s.is_empty()) { p.push(format!("GEO=\"{}\"", encode_param(&normalize_geo(g)))); }
-        if let Some(tz) = a["timeZone"].as_str().filter(|s| !s.is_empty()) { p.push(format!("TZ=\"{}\"", encode_param(tz))); }
+        if let Some(tz) = a["timeZone"].as_str().filter(|s| !s.is_empty()) {
+            p.push(format!("TZ=\"{}\"", encode_param(tz)));
+        } else if let Some(raw_tz) = a["vCardParams"]["tz"].as_str().filter(|s| !s.is_empty()) {
+            p.push(format!("TZ=\"{}\"", encode_param(raw_tz)));
+        }
         if let Some(n) = a["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        if let Some(lab) = a["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
         let flat = ["postOfficeBox", "extendedAddress", "street", "locality", "region", "postcode", "country"];
         let mut parts: Vec<_> = ADR_KINDS.iter().zip(flat).map(|(&kind, flat)| {
             if let Some(value) = a[flat].as_str().filter(|s| !s.is_empty()) { return encode_value(value); }
@@ -934,7 +1055,7 @@ fn one(c: &Value) -> String {
         if parts[2].is_empty() {
             parts[2] = encode_value(formatted_address(&a).unwrap_or(""));
         }
-        l.push(format!("ADR{}:{}", params_str(&p), parts.join(";")));
+        push_labeled(&mut l, &mut next_item_group, format!("ADR{}:{}", params_str(&p), parts.join(";")), a["label"].as_str(), None);
     }
     for an in vals(c, "anniversaries") {
         let d = date_to_vcard(&an["date"]);
@@ -951,21 +1072,18 @@ fn one(c: &Value) -> String {
         if let Some(sv) = s["service"].as_str() { p.push(format!("X-SERVICE-TYPE={sv}")); }
         let t = context_type(&s["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = s["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        if let Some(label) = s["label"].as_str().filter(|label| !label.is_empty()) {
-            p.push(format!("X-ABLABEL=\"{}\"", encode_param(label)));
-        }
         if let Some(user) = s["user"].as_str().filter(|user| !user.is_empty()) {
             p.push(format!("X-USER=\"{}\"", encode_param(user)));
         }
         let uri = s["uri"].as_str().or(s["user"].as_str()).unwrap_or("");
-        l.push(format!("IMPP{}:{uri}", params_str(&p)));
+        push_labeled(&mut l, &mut next_item_group, format!("IMPP{}:{uri}", params_str(&p)), s["label"].as_str(), None);
     }
     for k in vals(c, "links") {
         let mut p = vec![];
         let t = context_type(&k["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = k["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        if let Some(lab) = k["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("{}{}:{}", if k["kind"] == "contact" { "CONTACT-URI" } else { "URL" }, params_str(&p), k["uri"].as_str().unwrap_or("")));
+        let prop_line = format!("{}{}:{}", if k["kind"] == "contact" { "CONTACT-URI" } else { "URL" }, params_str(&p), k["uri"].as_str().unwrap_or(""));
+        push_labeled(&mut l, &mut next_item_group, prop_line, k["label"].as_str(), None);
     }
     if let Some(kw) = c["keywords"].as_object() {
         let cats: Vec<String> = kw.iter().filter(|(_, v)| **v == true).map(|(k, _)| encode_value(k)).collect();
@@ -1013,16 +1131,14 @@ fn one(c: &Value) -> String {
         let t = context_type(&cal["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = cal["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(mt) = cal["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
-        if let Some(lab) = cal["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("{prop}{}:{uri}", params_str(&p)));
+        push_labeled(&mut l, &mut next_item_group, format!("{prop}{}:{uri}", params_str(&p)), cal["label"].as_str(), None);
     }
     for sa in vals(c, "schedulingAddresses") {
         let Some(uri) = sa["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
         let mut p = vec![];
         let t = context_type(&sa["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = sa["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        if let Some(lab) = sa["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("CALADRURI{}:{uri}", params_str(&p)));
+        push_labeled(&mut l, &mut next_item_group, format!("CALADRURI{}:{uri}", params_str(&p)), sa["label"].as_str(), None);
     }
     for ck in vals(c, "cryptoKeys") {
         let Some(uri) = ck["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
@@ -1033,8 +1149,7 @@ fn one(c: &Value) -> String {
         let t = context_type(&ck["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = ck["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(mt) = ck["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
-        if let Some(lab) = ck["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("KEY{}:{uri}", params_str(&p)));
+        push_labeled(&mut l, &mut next_item_group, format!("KEY{}:{uri}", params_str(&p)), ck["label"].as_str(), None);
     }
     for dir in vals(c, "directories") {
         let Some(uri) = dir["uri"].as_str().filter(|s| !s.is_empty()) else { continue };
@@ -1044,8 +1159,7 @@ fn one(c: &Value) -> String {
         if let Some(n) = dir["pref"].as_i64() { p.push(format!("PREF={n}")); }
         if let Some(idx) = dir["listAs"].as_i64() { p.push(format!("INDEX={idx}")); }
         if let Some(mt) = dir["mediaType"].as_str().and_then(safe_mime) { p.push(format!("MEDIATYPE={mt}")); }
-        if let Some(lab) = dir["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("{prop}{}:{uri}", params_str(&p)));
+        push_labeled(&mut l, &mut next_item_group, format!("{prop}{}:{uri}", params_str(&p)), dir["label"].as_str(), None);
     }
     for pi in vals(c, "personalInfo") {
         let Some(val) = pi["value"].as_str().filter(|s| !s.is_empty()) else { continue };
@@ -1056,12 +1170,35 @@ fn one(c: &Value) -> String {
             _ => continue,
         };
         let mut p = vec![];
-        if let Some(lv) = pi["level"].as_str().and_then(safe_token) { p.push(format!("LEVEL={lv}")); }
+        if let Some(lv) = pi["level"].as_str().and_then(safe_token) {
+            let lv = if prop == "EXPERTISE" { expertise_level_to_vcard(lv) } else { lv };
+            p.push(format!("LEVEL={lv}"));
+        }
         if let Some(idx) = pi["listAs"].as_i64() { p.push(format!("INDEX={idx}")); }
         let t = context_type(&pi["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = pi["pref"].as_i64() { p.push(format!("PREF={n}")); }
-        if let Some(lab) = pi["label"].as_str().filter(|x| !x.is_empty()) { p.push(format!("X-ABLABEL=\"{}\"", encode_param(lab))); }
-        l.push(format!("{prop}{}:{}", params_str(&p), encode_value(val)));
+        push_labeled(&mut l, &mut next_item_group, format!("{prop}{}:{}", params_str(&p), encode_value(val)), pi["label"].as_str(), None);
+    }
+    if let Some(vprops) = c["vCardProps"].as_array() {
+        for vp in vprops {
+            let Some(arr) = vp.as_array() else { continue };
+            if arr.len() < 4 { continue; }
+            let Some(name) = arr[0].as_str() else { continue };
+            if !name.eq_ignore_ascii_case("tz") { continue; }
+            let Some(val) = arr[3].as_str().filter(|s| !s.is_empty()) else { continue };
+            let params_obj = arr[1].as_object();
+            let mut p = vec![];
+            if let Some(ty) = params_obj.and_then(|o| o.get("type")).and_then(|v| v.as_str()) {
+                let types: Vec<String> = ty.split(',').filter_map(safe_token).map(str::to_uppercase).collect();
+                if !types.is_empty() { p.push(format!("TYPE={}", types.join(","))); }
+            }
+            if arr[2].as_str().is_some_and(|vt| vt.eq_ignore_ascii_case("utc-offset")) {
+                p.push("VALUE=utc-offset".to_string());
+            }
+            let prefix = params_obj.and_then(|o| o.get("group")).and_then(|v| v.as_str())
+                .and_then(safe_token).map(|g| format!("{g}.")).unwrap_or_default();
+            l.push(format!("{prefix}TZ{}:{val}", params_str(&p)));
+        }
     }
     if let Some(cr) = c["created"].as_str() { l.push(format!("CREATED:{}", vcard_ts(cr))); }
     l.push("END:VCARD".into());
@@ -1518,9 +1655,10 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         });
         let vcf = generate(&[card.clone()]);
         let unfolded = vcf.replace("\r\n ", "");
-        assert!(unfolded.contains("CALURI;TYPE=WORK;PREF=1;MEDIATYPE=text/calendar;X-ABLABEL=\"Work Cal\":https://cal.example.com/work.ics"), "{unfolded}");
-        assert!(unfolded.contains("FBURL;TYPE=HOME:https://cal.example.com/freebusy.ifb"), "{unfolded}");
-        assert!(unfolded.contains("CALADRURI;TYPE=WORK;PREF=1;X-ABLABEL=\"Invites\":mailto:cal@work.example"), "{unfolded}");
+        assert!(!unfolded.contains("X-ABLABEL="), "{unfolded}");
+        assert!(unfolded.contains("item1.CALURI;TYPE=WORK;PREF=1;MEDIATYPE=text/calendar:https://cal.example.com/work.ics\r\nitem1.X-ABLabel:Work Cal\r\n"), "{unfolded}");
+        assert!(unfolded.contains("FBURL;TYPE=HOME:https://cal.example.com/freebusy.ifb\r\n"), "{unfolded}");
+        assert!(unfolded.contains("item2.CALADRURI;TYPE=WORK;PREF=1:mailto:cal@work.example\r\nitem2.X-ABLabel:Invites\r\n"), "{unfolded}");
         let back = parse(&vcf);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0]["calendars"], card["calendars"]);
@@ -1541,7 +1679,8 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         });
         let vcf = generate(&[card.clone()]);
         let unfolded = vcf.replace("\r\n ", "");
-        assert!(unfolded.contains("KEY;TYPE=WORK;PREF=1;MEDIATYPE=application/pgp-keys;X-ABLABEL=\"PGP\":https://keys.example.com/alice.asc"), "{unfolded}");
+        assert!(!unfolded.contains("X-ABLABEL="), "{unfolded}");
+        assert!(unfolded.contains("item1.KEY;TYPE=WORK;PREF=1;MEDIATYPE=application/pgp-keys:https://keys.example.com/alice.asc\r\nitem1.X-ABLabel:PGP\r\n"), "{unfolded}");
         assert!(unfolded.contains("KEY;TYPE=HOME:openpgp4fpr:0123456789ABCDEF0123456789ABCDEF01234567"), "{unfolded}");
         assert!(unfolded.contains("KEY;MEDIATYPE=application/pgp-keys:data:application/pgp-keys;base64,mQENBF=="), "{unfolded}");
         let back = parse(&vcf);
@@ -1562,7 +1701,8 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         });
         let vcf = generate(&[card.clone()]);
         let unfolded = vcf.replace("\r\n ", "");
-        assert!(unfolded.contains("ORG-DIRECTORY;TYPE=WORK;PREF=1;INDEX=1;X-ABLABEL=\"Corporate LDAP\":ldap://ldap.example.com/o=Acme,c=US"), "{unfolded}");
+        assert!(!unfolded.contains("X-ABLABEL="), "{unfolded}");
+        assert!(unfolded.contains("item1.ORG-DIRECTORY;TYPE=WORK;PREF=1;INDEX=1:ldap://ldap.example.com/o=Acme,c=US\r\nitem1.X-ABLabel:Corporate LDAP\r\n"), "{unfolded}");
         assert!(unfolded.contains("SOURCE;PREF=2;MEDIATYPE=text/vcard:https://dir.example.com/users/dir.vcf"), "{unfolded}");
         let back = parse(&vcf);
         assert_eq!(back.len(), 1);
@@ -1578,13 +1718,19 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
             "personalInfo": {
                 "pi0": {"@type": "PersonalInfo", "kind": "hobby", "value": "Woodworking", "level": "high", "listAs": 1, "contexts": {"private": true}, "pref": 1},
                 "pi1": {"@type": "PersonalInfo", "kind": "interest", "value": "R&B music", "level": "medium", "listAs": 2},
-                "pi2": {"@type": "PersonalInfo", "kind": "expertise", "value": "Rust, compilers", "level": "expert", "contexts": {"work": true}, "label": "Primary"}
+                "pi2": {"@type": "PersonalInfo", "kind": "expertise", "value": "Rust, compilers", "level": "high", "contexts": {"work": true}, "label": "Primary"},
+                "pi3": {"@type": "PersonalInfo", "kind": "expertise", "value": "SQL", "level": "medium"},
+                "pi4": {"@type": "PersonalInfo", "kind": "expertise", "value": "Haskell", "level": "low"}
             }
         });
         let vcf = generate(&[card.clone()]);
-        assert!(vcf.contains("HOBBY;LEVEL=high;INDEX=1;TYPE=HOME;PREF=1:Woodworking\r\n"), "{vcf}");
-        assert!(vcf.contains("INTEREST;LEVEL=medium;INDEX=2:R&B music\r\n"), "{vcf}");
-        assert!(vcf.contains("EXPERTISE;LEVEL=expert;TYPE=WORK;X-ABLABEL=\"Primary\":Rust\\, compilers\r\n"), "{vcf}");
+        let unfolded = vcf.replace("\r\n ", "");
+        assert!(!unfolded.contains("X-ABLABEL="), "{unfolded}");
+        assert!(unfolded.contains("HOBBY;LEVEL=high;INDEX=1;TYPE=HOME;PREF=1:Woodworking\r\n"), "{unfolded}");
+        assert!(unfolded.contains("INTEREST;LEVEL=medium;INDEX=2:R&B music\r\n"), "{unfolded}");
+        assert!(unfolded.contains("item1.EXPERTISE;LEVEL=expert;TYPE=WORK:Rust\\, compilers\r\nitem1.X-ABLabel:Primary\r\n"), "{unfolded}");
+        assert!(unfolded.contains("EXPERTISE;LEVEL=average:SQL\r\n"), "{unfolded}");
+        assert!(unfolded.contains("EXPERTISE;LEVEL=beginner:Haskell\r\n"), "{unfolded}");
         let back = parse(&vcf);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0]["personalInfo"], card["personalInfo"]);
@@ -1643,9 +1789,10 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         });
         let vcf = generate(&[card.clone()]);
         let unfolded = vcf.replace("\r\n ", "");
-        assert!(unfolded.contains("NICKNAME;TYPE=WORK;PREF=1;X-ABLABEL=\"Office\":Ace\r\n"), "{unfolded}");
+        assert!(!unfolded.contains("X-ABLABEL="), "{unfolded}");
+        assert!(unfolded.contains("item1.NICKNAME;TYPE=WORK;PREF=1:Ace\r\nitem1.X-ABLabel:Office\r\n"), "{unfolded}");
         assert!(unfolded.contains("NICKNAME;TYPE=HOME;PREF=2:Nicky\\, Jr.\r\n"), "{unfolded}");
-        assert!(unfolded.contains("ORG;TYPE=WORK;PREF=1;X-ABLABEL=\"Day Job\";SORT-AS=\"Acme\":Acme\\; Ltd;Engineering;Core\\; Platform"), "{unfolded}");
+        assert!(unfolded.contains("item2.ORG;TYPE=WORK;PREF=1;SORT-AS=\"Acme\":Acme\\; Ltd;Engineering;Core\\; Platform\r\nitem2.X-ABLabel:Day Job\r\n"), "{unfolded}");
         assert!(unfolded.contains("ORG;TYPE=HOME:;Advisory Board\r\n"), "{unfolded}");
         let back = parse(&vcf);
         assert_eq!(back.len(), 1);
@@ -1730,10 +1877,13 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         assert_eq!(c["personalInfo"]["pi0"]["level"], "high");
         assert_eq!(c["personalInfo"]["pi1"]["kind"], "interest");
         assert_eq!(c["personalInfo"]["pi2"]["kind"], "expertise");
-        assert_eq!(c["personalInfo"]["pi2"]["level"], "expert");
+        assert_eq!(c["personalInfo"]["pi2"]["level"], "high");
 
         // Full round-trip of the imported Apple/Thunderbird card preserves every single field.
         let exported = generate(&cards);
+        let unfolded = exported.replace("\r\n ", "");
+        assert!(unfolded.contains("EXPERTISE;LEVEL=expert;TYPE=WORK:Distributed Systems\r\n"), "{unfolded}");
+        assert!(unfolded.contains("org0.X-ABLabel:Employer\r\n"), "{unfolded}");
         let reimported = parse(&exported);
         assert_eq!(reimported[0], cards[0]);
     }
@@ -1768,10 +1918,186 @@ PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n SkZJRg==\r\nEND:VCARD\r\n";
         assert_eq!(c["titles"]["t0"]["name"], "Operator");
         assert!(c["titles"]["t0"].get("organizationId").is_none());
         assert_eq!(c["addresses"]["a0"]["coordinates"], "geo:30.2672,-97.7431");
-        assert_eq!(c["addresses"]["a0"]["timeZone"], "-06:00");
+        assert_eq!(c["addresses"]["a0"]["timeZone"], "Etc/GMT+6");
         assert_eq!(c["cryptoKeys"]["ck0"]["uri"], "data:application/pgp-keys;base64,mQENBF==");
         assert_eq!(c["cryptoKeys"]["ck0"]["mediaType"], "application/pgp-keys");
         assert_eq!(c["calendars"]["c0"]["uri"], "https://cal.legacy.example/sam.ics");
         assert_eq!(c["schedulingAddresses"]["sa0"]["uri"], "mailto:sam@legacy.example");
+    }
+
+    #[test]
+    fn a1_expertise_levels_map_rfc9555_round_trip() {
+        let vcf = one_card(concat!(
+            "FN:Level Check\r\n",
+            "EXPERTISE;LEVEL=beginner:Go\r\n",
+            "EXPERTISE;LEVEL=average:Python\r\n",
+            "EXPERTISE;LEVEL=expert:Rust\r\n",
+            "HOBBY;LEVEL=low:Chess\r\n",
+            "INTEREST;LEVEL=high:Music"
+        ));
+        let cards = parse(&vcf);
+        assert_eq!(cards[0]["personalInfo"]["pi0"]["level"], "low");
+        assert_eq!(cards[0]["personalInfo"]["pi1"]["level"], "medium");
+        assert_eq!(cards[0]["personalInfo"]["pi2"]["level"], "high");
+        assert_eq!(cards[0]["personalInfo"]["pi3"]["level"], "low");
+        assert_eq!(cards[0]["personalInfo"]["pi4"]["level"], "high");
+
+        let exported = generate(&cards);
+        assert!(exported.contains("EXPERTISE;LEVEL=beginner:Go\r\n"), "{exported}");
+        assert!(exported.contains("EXPERTISE;LEVEL=average:Python\r\n"), "{exported}");
+        assert!(exported.contains("EXPERTISE;LEVEL=expert:Rust\r\n"), "{exported}");
+        assert!(exported.contains("HOBBY;LEVEL=low:Chess\r\n"), "{exported}");
+        assert!(exported.contains("INTEREST;LEVEL=high:Music\r\n"), "{exported}");
+        assert_eq!(parse(&exported), cards);
+    }
+
+    #[test]
+    fn a2_utc_offset_timezones_convert_and_preserve_unrepresentable() {
+        let vcf = one_card(concat!(
+            "FN:Zone User\r\n",
+            "ADR;TZ=\"-06:00\":;;1 West St;Austin;TX;;USA\r\n",
+            "ADR;TZ=\"+03:00\":;;2 East St;Istanbul;;;TR\r\n",
+            "ADR;TZ=\"+1400\":;;3 Line Islands;;;;KI\r\n",
+            "ADR;TZ=\"-1200\":;;4 Baker Island;;;;US\r\n",
+            "ADR;TZ=\"+00:00\":;;5 Prime Meridian;London;;;UK\r\n",
+            "ADR;TZ=\"Z\":;;6 Greenwich;London;;;UK\r\n",
+            "ADR;TZ=\"+05:30\":;;7 MG Road;Bengaluru;;;IN\r\n",
+            "ADR;TZ=\"+15:00\":;;8 Out of Range;;;;XX\r\n",
+            "TZ;TYPE=WORK:+05:30\r\n",
+            "TZ:-13:00"
+        ));
+        let cards = parse(&vcf);
+        let addrs = &cards[0]["addresses"];
+        assert_eq!(addrs["a0"]["timeZone"], "Etc/GMT+6");
+        assert_eq!(addrs["a1"]["timeZone"], "Etc/GMT-3");
+        assert_eq!(addrs["a2"]["timeZone"], "Etc/GMT-14");
+        assert_eq!(addrs["a3"]["timeZone"], "Etc/GMT+12");
+        assert_eq!(addrs["a4"]["timeZone"], "Etc/UTC");
+        assert_eq!(addrs["a5"]["timeZone"], "Etc/UTC");
+        // Unrepresentable offsets on ADR stay out of Address.timeZone and live in vCardParams.
+        assert!(addrs["a6"].get("timeZone").is_none());
+        assert_eq!(addrs["a6"]["vCardParams"]["tz"], "+05:30");
+        assert!(addrs["a7"].get("timeZone").is_none());
+        assert_eq!(addrs["a7"]["vCardParams"]["tz"], "+15:00");
+        // Unrepresentable top-level TZ offsets stay out of Address.timeZone and live in vCardProps.
+        assert_eq!(cards[0]["vCardProps"], json!([
+            ["tz", {"type": "work"}, "utc-offset", "+05:30"],
+            ["tz", {}, "utc-offset", "-13:00"]
+        ]));
+
+        let exported = generate(&cards);
+        let unfolded = exported.replace("\r\n ", "");
+        assert!(unfolded.contains("TZ=\"Etc/GMT+6\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"Etc/GMT-3\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"Etc/GMT-14\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"Etc/GMT+12\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"Etc/UTC\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"+05:30\""), "{unfolded}");
+        assert!(unfolded.contains("TZ=\"+15:00\""), "{unfolded}");
+        assert!(unfolded.contains("TZ;TYPE=WORK;VALUE=utc-offset:+05:30\r\n"), "{unfolded}");
+        assert!(unfolded.contains("TZ;VALUE=utc-offset:-13:00\r\n"), "{unfolded}");
+        assert_eq!(parse(&exported), cards);
+    }
+
+    #[test]
+    fn a3_custom_labels_export_as_grouped_x_ablabel_and_import_both_forms() {
+        let card = json!({
+            "@type": "Card",
+            "version": "1.0",
+            "name": {"@type": "Name", "full": "Label User", "components": [{"kind": "given", "value": "Label"}, {"kind": "surname", "value": "User"}], "isOrdered": true},
+            "nicknames": {"k0": {"@type": "Nickname", "name": "Lab", "label": "Team Nick"}},
+            "emails": {"e0": {"@type": "EmailAddress", "address": "lab@example.test", "label": "Billing"}},
+            "phones": {"p0": {"@type": "Phone", "number": "+1 555 0100", "label": "Cabin"}},
+            "organizations": {
+                "o0": {"@type": "Organization", "name": "Linked Org", "label": "Employer"},
+                "o1": {"@type": "Organization", "name": "Side Org", "label": "Board"}
+            },
+            "titles": {"t0": {"@type": "Title", "name": "CTO", "kind": "title", "organizationId": "o0"}},
+            "addresses": {"a0": {"@type": "Address", "components": [{"kind": "name", "value": "1 Pine St"}], "label": "HQ"}},
+            "onlineServices": {"s0": {"@type": "OnlineService", "uri": "xmpp:lab@chat.example", "label": "Ops Chat"}},
+            "links": {"l0": {"@type": "Link", "uri": "https://lab.example/", "label": "Portfolio"}},
+            "calendars": {"c0": {"@type": "Calendar", "kind": "calendar", "uri": "https://cal.example/lab.ics", "label": "Team Cal"}},
+            "schedulingAddresses": {"sa0": {"@type": "SchedulingAddress", "uri": "mailto:sched@example.test", "label": "Booking"}},
+            "cryptoKeys": {"ck0": {"@type": "CryptoKey", "uri": "https://keys.example/lab.asc", "label": "Signing"}},
+            "directories": {"d0": {"@type": "Directory", "kind": "directory", "uri": "ldap://dir.example/o=Lab", "label": "LDAP"}},
+            "personalInfo": {"pi0": {"@type": "PersonalInfo", "kind": "hobby", "value": "Rowing", "label": "Weekend"}}
+        });
+        let exported = generate(std::slice::from_ref(&card));
+        let unfolded = exported.replace("\r\n ", "");
+        assert!(!unfolded.contains("X-ABLABEL="), "{unfolded}");
+        assert!(unfolded.contains("org0.ORG:Linked Org\r\norg0.X-ABLabel:Employer\r\n"), "{unfolded}");
+        assert!(unfolded.contains("org0.TITLE:CTO\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Team Nick\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Billing\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Cabin\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Board\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:HQ\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Ops Chat\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Portfolio\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Team Cal\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Booking\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Signing\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:LDAP\r\n"), "{unfolded}");
+        assert!(unfolded.contains(".X-ABLabel:Weekend\r\n"), "{unfolded}");
+        assert_eq!(parse(&exported)[0], card);
+
+        // Parameter form X-ABLABEL="..." still imports cleanly.
+        let legacy = one_card(concat!(
+            "FN:Legacy Label\r\n",
+            "EMAIL;X-ABLABEL=\"Legacy Mail\":old@example.test\r\n",
+            "NICKNAME;X-ABLABEL=\"Old Nick\":Oldie\r\n",
+            "CALURI;X-ABLABEL=\"Old Cal\":https://cal.example/old.ics"
+        ));
+        let parsed = parse(&legacy);
+        assert_eq!(parsed[0]["emails"]["e0"]["label"], "Legacy Mail");
+        assert_eq!(parsed[0]["nicknames"]["k0"]["label"], "Old Nick");
+        assert_eq!(parsed[0]["calendars"]["c0"]["label"], "Old Cal");
+    }
+
+    #[test]
+    fn a4_normalize_geo_does_not_panic_on_non_ascii_utf8_boundary() {
+        let malformed = one_card(concat!(
+            "FN:Malformed Geo\r\n",
+            "ADR;GEO=\"12,é\":;;1 Main St;;;;\r\n",
+            "ADR:;;2 Oak St;;;;\r\n",
+            "GEO:12,é\r\n",
+            "EMAIL:a@é.test"
+        ));
+        let cards = parse(&malformed);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["addresses"]["a0"]["coordinates"], "geo:12,é");
+        assert_eq!(cards[0]["addresses"]["a1"]["coordinates"], "geo:12,é");
+        let exported = generate(&cards);
+        assert_eq!(parse(&exported), cards);
+    }
+
+    #[test]
+    fn a7_ambiguous_multi_org_group_does_not_link_title() {
+        let vcf = one_card(concat!(
+            "FN:Multi Org\r\n",
+            "g1.ORG:Acme\r\n",
+            "g1.ORG:Globex\r\n",
+            "g1.TITLE:VP\r\n",
+            "g1.ROLE:Executive\r\n",
+            "g2.ORG:Solo Inc\r\n",
+            "g2.TITLE:CEO\r\n",
+            "g2.ROLE:Founder"
+        ));
+        let cards = parse(&vcf);
+        assert_eq!(cards.len(), 1);
+        let c = &cards[0];
+        assert!(c["titles"]["t0"].get("organizationId").is_none());
+        assert_eq!(c["titles"]["t0"]["name"], "VP");
+        assert!(c["titles"]["t1"].get("organizationId").is_none());
+        assert_eq!(c["titles"]["t1"]["name"], "Executive");
+        assert_eq!(c["titles"]["t1"]["kind"], "role");
+        assert_eq!(c["titles"]["t2"]["name"], "CEO");
+        assert_eq!(c["titles"]["t2"]["organizationId"], "o2");
+        assert_eq!(c["titles"]["t3"]["name"], "Founder");
+        assert_eq!(c["titles"]["t3"]["kind"], "role");
+        assert_eq!(c["titles"]["t3"]["organizationId"], "o2");
+        assert_eq!(c["organizations"]["o2"]["name"], "Solo Inc");
+        let exported = generate(&cards);
+        assert_eq!(parse(&exported), cards);
     }
 }
