@@ -43,6 +43,8 @@ pub(super) enum StatusAction {
 pub(super) enum UndoOp {
     /// An event dragged to a new time: move occurrence `id` back to its old start.
     CalendarMove { id: String, to: chrono::NaiveDateTime, all_day: bool, scope: i32 },
+    /// An invitation reply changed: put participant `pid` of event `id` back to its previous answer.
+    CalendarRsvp { id: String, pid: String, status: String, note: Option<String> },
     /// An occurrence of a repeating task ticked off: open occurrence `rid` of task `id` again.
     TaskReopen { id: String, rid: String },
     /// The tasks that were completed together from the Tasks list.

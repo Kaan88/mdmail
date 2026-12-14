@@ -293,6 +293,52 @@ enum Op {
     EventColor(String, Option<String>, i32),
 }
 
+/// Compact meeting-card metadata extracted from a JMAP CalendarEvent: valid http(s) meeting link,
+/// organiser `(name, is_me)`, other guests' names for the avatar stack, and guest status summary.
+fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
+    let meeting_link = reqwest::Url::parse(cal_editor::meeting_link_of(event).trim()).ok()
+        .filter(|url| matches!(url.scheme(), "https" | "http") && url.has_host()).map(String::from);
+    let org_addr = event["organizerCalendarAddress"].as_str().unwrap_or("")
+        .trim().strip_prefix("mailto:").unwrap_or_else(|| event["organizerCalendarAddress"].as_str().unwrap_or("").trim());
+    let mut organiser: Option<(String, bool)> = None;
+    let mut other_guests: Vec<String> = Vec::new();
+    let mut counts = [0usize; 4]; // accepted, tentative, declined, waiting
+    let mut total = 0usize;
+    if let Some(ps) = event["participants"].as_object() {
+        for p in ps.values() {
+            let email = calendar::participant_email(p);
+            let name = p["name"].as_str().filter(|n| !n.trim().is_empty()).map(|s| s.trim().to_string()).unwrap_or_else(|| email.clone());
+            let owner = p["roles"]["owner"] == true || (!org_addr.is_empty() && email.eq_ignore_ascii_case(org_addr));
+            let is_me = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
+            match p["participationStatus"].as_str().unwrap_or("needs-action") {
+                "accepted" => counts[0] += 1,
+                "tentative" => counts[1] += 1,
+                "declined" => counts[2] += 1,
+                _ => counts[3] += 1,
+            }
+            total += 1;
+            if owner && organiser.is_none() {
+                organiser = Some((name, is_me));
+            } else if !name.is_empty() {
+                other_guests.push(name);
+            }
+        }
+    }
+    if organiser.is_none() && !org_addr.is_empty() {
+        let is_me = me.iter().any(|m| m.eq_ignore_ascii_case(org_addr));
+        organiser = Some((org_addr.to_string(), is_me));
+    }
+    let guests_line = if total > 0 {
+        let parts: Vec<String> = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "declined"), (counts[3], "waiting")].iter()
+            .filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
+        let word = if total == 1 { "guest" } else { "guests" };
+        if parts.is_empty() { format!("{total} {word}") } else { format!("{total} {word}: {}", parts.join(", ")) }
+    } else {
+        String::new()
+    };
+    cp::CardMeta { meeting_link, organiser, other_guests, guests_line }
+}
+
 use crate::calendar::apply_event_patch as apply_patch;
 
 /// What a scoped save of an occurrence does, as steps on the events the demo holds (the same
@@ -747,8 +793,9 @@ impl Shell {
         let me = self.cal_me();
         let has_events = self.cal.has_events();
         let Some(page) = self.cal.page.as_mut() else { return };
-        // the user's answers to invitations and the events' own colours (the menu and the views)
+        // the user's answers to invitations and compact meeting-card metadata (hover and click cards)
         page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
+        page.card_meta = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), cal_card_meta(e, &me)))).collect();
         if !has_events {
             self.cal.expansion = None;
             self.cal.next_expansion = None;
@@ -964,23 +1011,34 @@ impl Shell {
         let o = page.occs.iter().find(|o| o.id == id)?;
         let master = self.cal.events.iter().find(|e| e["id"] == o.base.as_str())?;
         let cal = self.cal.cals.iter().find(|c| c["id"] == o.calendar.as_str());
-        let mut counts = [0usize; 3];
+        let mut counts = [0usize; 4];
         let mut guests = vec![];
         let me = self.cal_me();
+        let meta = cal_card_meta(&Self::cal_merged(master, o.rid.as_deref()), &me);
         if let Some(ps) = master["participants"].as_object() {
             for p in ps.values() {
                 let email = calendar::participant_email(p);
                 let name = p["name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or(email.clone());
                 let (label, tone) = calendar::guest_status(p);
                 let owner = p["roles"]["owner"] == true;
-                match p["participationStatus"].as_str().unwrap_or("needs-action") { "accepted" => counts[0] += 1, "tentative" => counts[1] += 1, "declined" => {}, _ => counts[2] += 1 }
+                match p["participationStatus"].as_str().unwrap_or("needs-action") {
+                    "accepted" => counts[0] += 1,
+                    "tentative" => counts[1] += 1,
+                    "declined" => counts[2] += 1,
+                    _ => counts[3] += 1,
+                }
                 let you = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
                 guests.push((if owner { format!("{name} (organiser)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
             }
         }
         // an organiser does not answer their own event
         let waiting_me = calendar::participation_in(master, &me).is_some_and(|(_, st)| st == "needs-action");
-        let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
+        let line = if !meta.guests_line.is_empty() {
+            meta.guests_line.clone()
+        } else {
+            [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "declined"), (counts[3], "waiting")].iter()
+                .filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ")
+        };
         let repeat = recurrence::rules(&master).first().map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
         let mine = if o.kind == 0 { calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me) } else { None };
         // the Accept, Maybe and Decline buttons answer; without them (a calendar that does not let
@@ -993,11 +1051,11 @@ impl Shell {
                 .or_else(|| event["duration"].as_str().and_then(recurrence::duration_secs).and_then(chrono::Duration::try_seconds))
         };
         let color = calendar::event_color(&event).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_else(|| page.color_for(&o.calendar));
-        let meeting_link = reqwest::Url::parse(cal_editor::meeting_link_of(&event).trim()).ok()
-            .filter(|url| matches!(url.scheme(), "https" | "http") && url.has_host()).map(String::from);
+        let meeting_link = meta.meeting_link;
         Some(Details {
             id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat, location: o.location.to_string(),
             meeting_link, calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color, duration,
+            organiser: meta.organiser, other_guests: meta.other_guests,
             guests, guests_line: line, guests_note, notes: cal_editor::description_text(&event), editable: o.kind == 0 && page.writable(&o.calendar),
             rsvp_note: mine.as_ref().map(|m| m.2.clone()).unwrap_or_default(), rsvp: mine.map(|m| m.1),
         })
@@ -1132,12 +1190,14 @@ impl Shell {
                 let me = self.cal_me();
                 let base = calendar::base_id(&id).to_string();
                 match self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|e| calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)) {
-                    Some((pid, _, _)) => {
+                    Some((pid, prev_status, prev_note)) => {
                         // the answer shows at once; the server sends the reply to the organizer
                         calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &base, &pid, &status, note.as_deref());
                         self.cal_expand();
                         let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
-                        self.cal_write(Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."));
+                        let undo = (prev_status != status || note.as_deref().is_some_and(|n| n != prev_note))
+                            .then(|| UndoOp::CalendarRsvp { id: base.clone(), pid: pid.clone(), status: prev_status, note: Some(prev_note) });
+                        self.cal_write_with(Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."), undo);
                     }
                     None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
                 }
@@ -1149,6 +1209,14 @@ impl Shell {
                 }
             }
             Act::OpenAttachment(url) | Act::OpenMeeting(url) => crate::platform::open_url(&url),
+            Act::OpenMap(room) => {
+                if crate::platform::open_map(&room) {
+                    self.status = Status::info(format!("Searching for \u{201c}{room}\u{201d} in Maps"));
+                }
+            }
+            Act::CopyText { text, said } => {
+                self.status = if crate::platform::copy_text(&text) { Status::success(said) } else { Status::error("Could not copy to the clipboard.") };
+            }
             Act::ExportIcs(id) => self.cal_export_ics(&id),
             Act::SetCalendar(id, cal) => {
                 let id = calendar::base_id(&id);
@@ -1613,6 +1681,13 @@ impl Shell {
     /// Undo of a drag: the occurrence goes back to its old start (this write offers no Undo itself).
     pub(super) fn cal_undo_move(&mut self, id: String, to: NaiveDateTime, all_day: bool, scope: i32) {
         self.cal_write_with(Op::Move { id, to, all_day, scope }, "Move undone.".into(), None);
+    }
+
+    /// Undo of an invitation reply: restore the previous participationStatus immediately.
+    pub(super) fn cal_undo_rsvp(&mut self, id: String, pid: String, status: String, note: Option<String>) {
+        calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &id, &pid, &status, note.as_deref());
+        self.cal_expand();
+        self.cal_write_with(Op::Rsvp { id, pid, status, note }, "Reply undone.".into(), None);
     }
 
     fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
