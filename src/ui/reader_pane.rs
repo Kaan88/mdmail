@@ -1332,6 +1332,12 @@ impl Reader {
         super::kit::scroll::Extent { area, content: self.scroll.content().1, view: self.scroll.view().1, offset: self.scroll.offset().1 }
     }
 
+    /// Whether the pointer at (`x`, `y`) is on the reader's scrollbar (its track, thumb included),
+    /// or the bar is held: the bar's arrow, never the body's text cursor.
+    pub(super) fn over_bar(&self, x: f32, y: f32) -> bool {
+        self.bar.holding() || self.scroll_extent().bar().is_some_and(|(track, _)| track.contains(x, y))
+    }
+
     pub(super) fn scroll_to(&mut self, offset: f64) {
         self.checks_scroll = None;
         self.open_scroll = false;
@@ -3279,6 +3285,25 @@ mod tests {
         assert_eq!(reader.scroll.offset().1, 2000.0);
         assert!(reader.anchor.is_none() && reader.scroll_goal.is_none());
         assert!(reader.reveal_new.is_none());
+    }
+
+    #[test]
+    fn the_reader_scrollbar_is_not_part_of_the_text_body() {
+        use super::*;
+        let mut reader = Reader::new();
+        reader.shown = Shown::Ready;
+        reader.geo.view = Rect::new(200.0, 20.0, 360.0, 400.0);
+        reader.scroll.set_view((360.0, 400.0));
+        reader.scroll.set_content((360.0, 2400.0));
+        let (track, thumb) = reader.scroll_extent().bar().expect("a long message has a bar");
+        // on the track, on the thumb: the bar; in the text beside it: not
+        assert!(reader.over_bar(track.x + track.w / 2.0, track.y + track.h - 2.0));
+        assert!(reader.over_bar(thumb.x + thumb.w / 2.0, thumb.y + thumb.h / 2.0));
+        assert!(!reader.over_bar(track.x - 4.0, thumb.y + thumb.h / 2.0));
+        assert!(!reader.over_bar(reader.geo.view.x + 40.0, 200.0));
+        // a short message has no bar: its right edge is text
+        reader.scroll.set_content((360.0, 300.0));
+        assert!(!reader.over_bar(track.x + track.w / 2.0, track.y + track.h / 2.0));
     }
 
     #[test]
