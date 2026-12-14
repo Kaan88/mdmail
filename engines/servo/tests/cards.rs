@@ -1,0 +1,138 @@
+//! Step 6 (docs/SERVO-READER-PLAN.md): measure 20 conversation cards open at once on the shared
+//! Servo instance. Separate test binary so it runs in its own process (one Servo per process).
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use mdmail_servo::abi;
+
+const CARDS: usize = 20;
+
+#[derive(Debug, Clone)]
+struct Ev {
+    view: u64,
+    kind: u32,
+}
+
+thread_local! {
+    static EVENTS: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "C" fn wake(_: *mut c_void) {}
+unsafe extern "C" fn event(_: *mut c_void, view: u64, kind: u32, _value: i64, _text: *const u8, _len: usize) {
+    EVENTS.with(|e| e.borrow_mut().push(Ev { view, kind }));
+}
+
+#[cfg(windows)]
+fn rss_mib() -> Option<f64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut Counters, cb: u32) -> i32;
+    }
+    let mut c = Counters { cb: std::mem::size_of::<Counters>() as u32, ..Default::default() };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (ok != 0).then_some(c.working_set_size as f64 / (1024.0 * 1024.0))
+}
+
+#[cfg(target_os = "linux")]
+fn rss_mib() -> Option<f64> {
+    let s = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: usize = s.split_whitespace().nth(1)?.parse().ok()?;
+    Some((pages * 4096) as f64 / (1024.0 * 1024.0))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn rss_mib() -> Option<f64> {
+    None
+}
+
+#[test]
+fn twenty_cards_open_on_one_servo() {
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", std::env::temp_dir()) };
+    }
+    let api = unsafe { &*mdmail_servo::mdmail_servo_api() };
+    assert_eq!(api.version, abi::ABI_VERSION);
+    let host = abi::Host { ctx: std::ptr::null_mut(), wake, event };
+    let rss0 = rss_mib();
+    assert!(unsafe { (api.start)(&host) }, "servo starts");
+    let rss_after_start = rss_mib();
+
+    let t0 = Instant::now();
+    let mut views = Vec::with_capacity(CARDS);
+    for i in 0..CARDS {
+        let v = unsafe { (api.view_new)(800, 300, 1.0) };
+        assert_ne!(v, 0, "card {i} created");
+        let r = 40 + (i * 9) % 200;
+        let g = 80 + (i * 13) % 150;
+        let html = format!(
+            "<!doctype html><html><head><meta charset=utf-8><style>body{{margin:0;background:rgb({r},{g},180);font-family:sans-serif}}</style></head>\
+<body><h3>Card {i}</h3><p>Conversation message {i} rendered on the shared Servo instance.</p><table><tr><td>A</td><td>{i}</td></tr></table></body></html>"
+        );
+        let serial = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
+        assert_eq!(serial, 1);
+        views.push(v);
+    }
+
+    let mut loaded = HashSet::new();
+    let mut framed = HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while (loaded.len() < CARDS || framed.len() < CARDS) && Instant::now() < deadline {
+        unsafe { (api.spin)() };
+        let batch = EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()));
+        for ev in batch {
+            if ev.kind == abi::EV_LOADED {
+                loaded.insert(ev.view);
+            } else if ev.kind == abi::EV_FRAME {
+                framed.insert(ev.view);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let elapsed = t0.elapsed();
+    assert_eq!(loaded.len(), CARDS, "all {CARDS} cards loaded (got {})", loaded.len());
+    assert_eq!(framed.len(), CARDS, "all {CARDS} cards painted (got {})", framed.len());
+
+    let mut total_frame_bytes = 0usize;
+    for &v in &views {
+        let mut frame = abi::Frame::EMPTY;
+        assert!(unsafe { (api.frame)(v, &mut frame) }, "card {v} has a frame");
+        assert_eq!((frame.width, frame.height), (800, 300));
+        total_frame_bytes += (frame.stride * frame.height) as usize;
+    }
+    let rss_20 = rss_mib();
+
+    for v in views {
+        unsafe { (api.view_drop)(v) };
+    }
+    unsafe { (api.spin)() };
+    let rss_after_drop = rss_mib();
+
+    eprintln!(
+        "20 cards: elapsed={}ms ({:.1}ms/card), frame_bufs={:.1} MiB, rss_mib: start={:?} -> servo={:?} -> 20_cards={:?} -> dropped={:?}",
+        elapsed.as_millis(),
+        elapsed.as_secs_f64() * 1000.0 / CARDS as f64,
+        total_frame_bytes as f64 / (1024.0 * 1024.0),
+        rss0.map(|v| (v * 10.0).round() / 10.0),
+        rss_after_start.map(|v| (v * 10.0).round() / 10.0),
+        rss_20.map(|v| (v * 10.0).round() / 10.0),
+        rss_after_drop.map(|v| (v * 10.0).round() / 10.0),
+    );
+}
