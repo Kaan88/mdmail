@@ -1,0 +1,8 @@
+light  QUIET=off SPIKE_NO_QUIET=1         a.png b.css c.js 
+light  QUIET=off SPIKE_NO_QUIET=1 SPIKE_FRAME=1 a.png b.css c.js 
+light  QUIET=on                           nothing
+light  QUIET=on SPIKE_FRAME=1             nothing
+--dark QUIET=off SPIKE_NO_QUIET=1         a.png a.png b.css b.css c.js 
+--dark QUIET=off SPIKE_NO_QUIET=1 SPIKE_FRAME=1 a.png a.png b.css b.css c.js 
+--dark QUIET=on                           nothing
+--dark QUIET=on SPIKE_FRAME=1             nothing

@@ -117,6 +117,30 @@ planned, or delete it:
   plain cargo dependency and render 10–20 real mails to images, measuring binary size and memory. Then
   decide on a Windows-only reader experiment (about 20–40 agent hours; all systems with cards and file
   previews about 60–100). Linux gains most, since it would drop WebKitGTK.
+  - *Spike, 2026-12-14 (`spikes/servo-reader`, its own workspace; Linux, 4 cores).* `servo` 0.9.0
+    builds as a plain dependency in about 9 minutes; mozjs comes prebuilt, no `mach` (only with
+    Servo's `js_jit` on: without it SpiderMonkey builds from source, about 18 minutes, and on
+    Windows needs MozTools). 31 mails (repo fixtures, Cerberus, Postmark, Mailchimp, two made) wrapped in a copy of the
+    reader's page all rendered offscreen, light and dark, with no crash or console error; the dark
+    script ran in every recoloured mail. About 40 ms a mail after a 40 ms start (cold start 2.4 s);
+    memory about 110 MiB with no page, about 420 MiB after 310 mails, flat. Size: 105–117 MB
+    stripped, 40–44 MB gzipped (mdmail.exe is 53 MB today). Two problems: a `<td align=center>`
+    does not centre a nested table (Mailchimp-style layouts sit left; the CSS rule
+    `td[align=center i]{text-align:-webkit-center}` fixes it), and remote pictures after an inline
+    script are fetched while the parser waits, past the meta CSP (so in dark mode, also in a
+    sandboxed srcdoc frame); the embedder's `load_web_resource` still sees and can refuse them, so a
+    Servo reader must block remote content there, not by CSP. On GitHub's Windows runner it builds
+    in 25 minutes (with ANGLE; bindgen needs `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` for the
+    VS 2026 STL), the exe is 112 MB unstripped (87 MB zipped with the viewer), the same 31 mails
+    render offscreen at a median of 51 ms light and 60 ms dark, and the viewer window opens. Not
+    measured: Windows memory, a real GPU, a side-by-side with WebView2. Later the same day: the
+    remote-content gap is Servo's speculative parser copying the policy before any CSP (meta or
+    header) applies; `quiet_remote` moves remote `src`/`href` aside and the hook refuses http(s),
+    and nothing gets out in light, dark or the sandboxed frame. Memory is not a leak: over 2480
+    different mails Servo's own count stays at 126 MiB and the live heap near 205 MiB; resident
+    memory creeps to about 480 MiB as the allocator keeps freed memory. Next:
+    [docs/SERVO-READER-PLAN.md](docs/SERVO-READER-PLAN.md), Servo as an opt-in engine. Recommendation: go for the Windows-only reader experiment behind
+    a feature, if about 100 MB more per build is acceptable; handle the two problems first.
 - **Visual signature editor (S) [G-024].** Add visual editing for signatures, currently edited as
   sanitised HTML source.
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret

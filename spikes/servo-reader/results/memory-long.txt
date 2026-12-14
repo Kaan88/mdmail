@@ -1,0 +1,41 @@
+# Memory over many different mails (Linux, software rendering, viewport capture, --unique so no two documents are the same)
+# 1) one WebView reused, Servo's own memory report every 310 mails: --viewport --unique --repeat 80 --report 310
+# mails rss_MiB system_heap_live_MiB system_heap_reserved_MiB servo_explicit_MiB(js+layout)
+310 432 201 285 126
+620 447 204 310 126
+930 462 205 331 126
+1240 463 204 335 126
+1550 467 206 341 126
+1860 470 204 343 126
+2170 468 208 340 126
+2480 475 210 349 126
+
+# 2) one WebView reused, 4960 mails: --viewport --unique --repeat 160 (mails rss peak)
+620 438 455
+1240 454 472
+1860 467 479
+2480 473 488
+3100 471 489
+3720 475 491
+4340 468 492
+4960 481 495
+
+# 3) a new WebView per mail, the old one dropped: --viewport --unique --fresh --repeat 80
+310 394 461
+620 388 468
+930 412 510
+1240 421 510
+1550 423 510
+1860 424 510
+2170 426 510
+2480 431 511
+
+# 4) dark, one WebView: --viewport --unique --dark --repeat 80
+310 457 492
+620 485 515
+930 490 516
+1240 498 520
+1550 488 527
+1860 497 528
+2170 507 528
+2480 505 535
