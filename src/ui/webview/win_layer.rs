@@ -1149,6 +1149,15 @@ thread_local! {
     static RETIRED: RefCell<Vec<(LayerId, Option<ChildId>)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// A page of another engine is a layer now (`win_servo.rs`): as [`LayerWeb::create`] says.
+#[cfg(feature = "servo-reader")]
+pub(super) fn layer_made() { MODE.with(|m| m.set(Mode::On)); }
+
+/// A page of another engine was dropped without the window at hand: its layer goes at the
+/// next draw ([`reap`]).
+#[cfg(feature = "servo-reader")]
+pub(super) fn retire(layer: LayerId) { RETIRED.with(|r| r.borrow_mut().push((layer, None))); }
+
 /// At a draw: the layers of pages that were dropped go out of the window.
 pub fn reap(cx: &mut Cx<'_, Msg>) {
     unshow_orphaned_cursor(cx);

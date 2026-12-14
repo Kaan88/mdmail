@@ -246,7 +246,18 @@ Kept current on the branch, so a new session can pick up from it.
   feature and the engine's test of the shell; Linux: the engine's tests).
   Note: `cargo test --release` in engines/servo does not relink the `.so`/`.dll`; run
   `cargo build --release` after a change before mdmail's test uses the library.
-- Next: Windows, `Engine::Servo` in `webview.rs`: a layer whose content is a composition swap
-  chain on the host's D3D11 device, filled from `View::frame` on each `Event::Frame`; the hooks
-  (ipc, navigation, new window) as the WebView2 page has them; pointer and wheel from
-  `page_mouse`; the shell's pending scripts until `Shell`.
+- Done: Windows, `Engine::Servo` (`src/ui/webview/win_servo.rs`), with `MDMAIL_WEBVIEW=servo`
+  (the setting is step 7): the reader's and the cards' pages are made at once as Servo pages
+  (no WebView2 startup; the Files view stays WebView2's); each frame Servo says is ready is
+  copied into a composition swap chain on the host's D3D11 device, the content of the page's
+  layer; put, park, hide, hold and a rebuild of the host's layers as a WebView2 layer has them;
+  the shell's posts with its token go to `receive_page` (links included); each show takes its
+  message's remote switch (`servo::page`); the window's pointer and wheel go through
+  `servo::mouse` (a notch down scrolls down: tested in Servo); the cursor Servo asks for shows.
+  The reader probe's `web.layers.servo` says the engine's state. Windows is type-checked here
+  with `cargo check --target x86_64-pc-windows-msvc` (clang-cl for ring, with stub C headers);
+  not yet run on Windows.
+- Next: run it on Windows (the CI artifact `mdmail-servo-windows`, with `MDMAIL_WEBVIEW=servo`);
+  then step 3 (what a page may load and where its links go, checked against WebView2's), step 5
+  (keys while the page has the keyboard: `accel_key` first, the rest to Servo; copy; the body
+  menu), and a crashed page falling back to the system engine (step 7).

@@ -139,6 +139,7 @@ impl Shell {
         let pages: Vec<Value> = self.shown_pages().into_iter().map(|(r, s)| json!({"page": format!("{r:?}"), "slot": [s.x, s.y, s.w, s.h]})).collect();
         json!({
             "mode": webview::win_layer::status(),
+            "servo": webview::servo_status(),
             "reader_layered": self.web.as_ref().is_some_and(MailWeb::layered),
             "pages": pages,
             "over": self.rx.page_ptr.route.over().map(|r| format!("{r:?}")),

@@ -180,6 +180,72 @@ pub fn spin() {
     if let Some(api) = api { unsafe { (api.spin)() } }
 }
 
+/// Whether the message pages are to be Servo's: asked for (`MDMAIL_WEBVIEW=servo`; the setting
+/// comes with the plan's step 7) and the engine has not failed to start.
+pub fn wanted() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("MDMAIL_WEBVIEW").is_ok_and(|v| v.eq_ignore_ascii_case("servo")))
+        && STATE.with(|s| !matches!(*s.borrow(), State::Failed(_)))
+}
+
+/// The newest frame of view `id` (as [`View::frame`]), for a handler that has only the id.
+pub fn frame_of(id: u64) -> Option<Frame> {
+    let api = STATE.with(|s| if let State::Ready(api) = *s.borrow() { Some(api) } else { None })?;
+    let mut f = Frame::EMPTY;
+    // SAFETY: the engine's own thread; `f` is written by the call.
+    unsafe { (api.frame)(id, &mut f) }.then_some(f).filter(|f| !f.pixels.is_null())
+}
+
+/// The longest post the shell's bridge takes (as WebKitGTK's, `linux.rs`).
+const POST_LIMIT: usize = 1024 * 1024;
+
+/// A post of the page as the shell's own: what follows the shell's token, or None (a message's
+/// own script cannot post as the shell; nor can anything past the size limit).
+pub fn shell_post<'a>(m: &'a str, token: &str) -> Option<&'a str> {
+    if token.is_empty() { return None; }
+    m.strip_prefix(token).filter(|b| b.len() <= POST_LIMIT)
+}
+
+/// One mouse event of the window's (`layer_input`) as Servo takes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mouse {
+    /// `POINTER_*` with its `BUTTON_*`.
+    Pointer { kind: u32, button: u32 },
+    /// Device px; positive `dy` shows what is above, positive `dx` what is to the left.
+    Wheel { dx: f64, dy: f64 },
+}
+
+/// The window's mouse event (`kind`, with `data` the wheel's in `WHEEL_DELTA` a notch, signed
+/// as WebView2 takes it) for a page at `scale`: a notch moves the page as far as the window's
+/// own lists move ([`mdshared_ui::host::WHEEL_LINE`] logical px).
+pub fn mouse(kind: super::layer_input::MouseKind, data: u32, scale: f32) -> Mouse {
+    use super::layer_input::{Btn, MouseKind};
+    let button = |b: Btn| match b {
+        Btn::Left => abi::BUTTON_LEFT,
+        Btn::Right => abi::BUTTON_RIGHT,
+        Btn::Middle => abi::BUTTON_MIDDLE,
+        Btn::X1 => abi::BUTTON_BACK,
+        Btn::X2 => abi::BUTTON_FORWARD,
+    };
+    let px = |d: u32| f64::from(d as i32) / 120.0 * f64::from(mdshared_ui::host::WHEEL_LINE) * f64::from(scale);
+    match kind {
+        MouseKind::Move => Mouse::Pointer { kind: abi::POINTER_MOVE, button: abi::BUTTON_LEFT },
+        MouseKind::Leave => Mouse::Pointer { kind: abi::POINTER_LEAVE, button: abi::BUTTON_LEFT },
+        // Servo counts a double click itself, from the presses' times and places
+        MouseKind::Down(b) | MouseKind::Double(b) => Mouse::Pointer { kind: abi::POINTER_DOWN, button: button(b) },
+        MouseKind::Up(b) => Mouse::Pointer { kind: abi::POINTER_UP, button: button(b) },
+        // WebView2's wheel: positive scrolls up; its horizontal wheel: positive scrolls right
+        MouseKind::Wheel => Mouse::Wheel { dx: 0.0, dy: px(data) },
+        MouseKind::HWheel => Mouse::Wheel { dx: -px(data), dy: 0.0 },
+    }
+}
+
+/// The keys held with a mouse event (`layer_input`'s `MK_` flags) as Servo's modifiers.
+pub fn mouse_mods(keys: u32) -> u32 {
+    use super::layer_input::{MK_CONTROL, MK_SHIFT};
+    (if keys & MK_SHIFT != 0 { abi::MOD_SHIFT } else { 0 }) | (if keys & MK_CONTROL != 0 { abi::MOD_CONTROL } else { 0 })
+}
+
 /// One page of the engine. Dropped, the page goes.
 pub struct View {
     id: u64,
@@ -223,10 +289,14 @@ impl View {
     }
 
     /// The newest frame: premultiplied BGRA, good until the next call or the view's drop.
-    pub fn frame(&self) -> Option<Frame> {
-        let mut f = Frame::EMPTY;
-        // SAFETY: as above; `f` is written by the call.
-        unsafe { (self.api.frame)(self.id, &mut f) }.then_some(f).filter(|f| !f.pixels.is_null())
+    pub fn frame(&self) -> Option<Frame> { frame_of(self.id) }
+
+    /// One of the window's mouse events ([`mouse`]) at device px from the page's corner.
+    pub fn mouse(&self, m: Mouse, at: (f32, f32), mods: u32) {
+        match m {
+            Mouse::Pointer { kind, button } => self.pointer(kind, at, button, mods),
+            Mouse::Wheel { dx, dy } => self.wheel((dx, dy), abi::WHEEL_PIXELS, at, mods),
+        }
     }
 
     /// A pointer event at device px from the page's corner.
@@ -302,7 +372,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Spins until `until` holds or the time runs out.
-    fn spin_until(limit: Duration, until: impl Fn() -> bool) -> bool {
+    fn spin_until(limit: Duration, mut until: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
         while !until() {
             if start.elapsed() > limit { return false; }
@@ -361,12 +431,73 @@ mod tests {
         assert!(heard.borrow().iter().any(|m| m.starts_with("height:1:")), "the shell measures it: {:?}", heard.borrow());
         assert!(other.borrow().iter().all(|m| !m.starts_with("crashed") && m.contains(' ')), "nothing posts without the token: {:?}", other.borrow());
 
-        // the frame shows the message: dark text on the white page
-        assert!(spin_until(Duration::from_secs(10), || view.frame().is_some()));
-        let f = view.frame().unwrap();
-        // SAFETY: the engine's frame, read before the next call
-        let px = unsafe { std::slice::from_raw_parts(f.pixels, (f.stride * f.height) as usize) };
-        let dark = px.chunks_exact(4).filter(|p| p[0] < 100 && p[1] < 100 && p[2] < 100).count();
+        // the frame shows the message: dark text on the white page (once Servo has painted the
+        // reveal, which a busy machine takes a while for)
+        let dark = || view.frame().map_or(0, |f| {
+            // SAFETY: the engine's frame, read before the next call
+            let px = unsafe { std::slice::from_raw_parts(f.pixels, (f.stride * f.height) as usize) };
+            px.chunks_exact(4).filter(|p| p[0] < 100 && p[1] < 100 && p[2] < 100).count()
+        });
+        spin_until(Duration::from_secs(20), || dark() > 200);
+        let dark = dark();
         assert!(dark > 200, "the text is drawn ({dark} dark pixels)");
+        drop(view);
+
+        // the window's wheel scrolls a page the way it scrolls the window's own lists: a notch
+        // down shows what is below
+        let results: Rc<RefCell<Vec<(u64, String)>>> = Rc::default();
+        let loaded: Rc<RefCell<Vec<u64>>> = Rc::default();
+        let (r, l) = (results.clone(), loaded.clone());
+        let tall = View::new(400, 300, 1.0, move |ev| match ev {
+            Event::Script(n, v) => r.borrow_mut().push((n, v.to_owned())),
+            Event::Loaded(n) => l.borrow_mut().push(n),
+            _ => {}
+        }).unwrap();
+        let n = tall.load("<!doctype html><body style=\"margin:0\"><div style=\"height:5000px;width:3000px\">tall</div></body>");
+        assert!(spin_until(Duration::from_secs(30), || loaded.borrow().contains(&n)), "the tall page loads");
+        assert!(spin_until(Duration::from_secs(10), || tall.frame().is_some()));
+        let tokens = std::cell::Cell::new(0u64);
+        let scrolled = || {
+            tokens.set(tokens.get() + 1);
+            let token = tokens.get();
+            tall.script("[window.scrollX, window.scrollY]", token);
+            assert!(spin_until(Duration::from_secs(10), || results.borrow().iter().any(|(n, _)| *n == token)));
+            let v = results.borrow().iter().find(|(n, _)| *n == token).unwrap().1.clone();
+            serde_json::from_str::<(f64, f64)>(&v).unwrap_or_else(|_| panic!("a position: {v}"))
+        };
+        use crate::ui::webview::layer_input::MouseKind;
+        tall.mouse(mouse(MouseKind::Move, 0, 1.0), (100.0, 100.0), 0);
+        // one notch down (WebView2's wheel: negative scrolls down)
+        tall.mouse(mouse(MouseKind::Wheel, (-120i32) as u32, 1.0), (100.0, 100.0), 0);
+        let mut at = (0.0, 0.0);
+        spin_until(Duration::from_secs(5), || { at = scrolled(); at.1 > 0.0 });
+        assert!(at.1 > 0.0 && at.0 == 0.0, "a notch down scrolls down: {at:?}");
+        // a notch of the horizontal wheel to the right shows what is to the right
+        tall.mouse(mouse(MouseKind::HWheel, 120, 1.0), (100.0, 100.0), 0);
+        spin_until(Duration::from_secs(5), || { at = scrolled(); at.0 > 0.0 });
+        assert!(at.0 > 0.0, "a notch right scrolls right: {at:?}");
+    }
+
+    #[test]
+    fn only_the_shells_own_posts_pass() {
+        assert_eq!(shell_post("abcready:1:#fff", "abc"), Some("ready:1:#fff"));
+        assert_eq!(shell_post("ready:1:#fff", "abc"), None);
+        assert_eq!(shell_post("abc", ""), None, "no token, no posts");
+        assert_eq!(shell_post(&format!("abc{}", "x".repeat(POST_LIMIT + 1)), "abc"), None);
+    }
+
+    #[test]
+    fn the_windows_mouse_as_servo_takes_it() {
+        use crate::ui::webview::layer_input::{Btn, MouseKind, MK_CONTROL, MK_LBUTTON, MK_SHIFT};
+        assert_eq!(mouse(MouseKind::Down(Btn::Left), 0, 1.0), Mouse::Pointer { kind: abi::POINTER_DOWN, button: abi::BUTTON_LEFT });
+        assert_eq!(mouse(MouseKind::Double(Btn::Right), 0, 1.0), Mouse::Pointer { kind: abi::POINTER_DOWN, button: abi::BUTTON_RIGHT });
+        assert_eq!(mouse(MouseKind::Up(Btn::X1), 0, 1.0), Mouse::Pointer { kind: abi::POINTER_UP, button: abi::BUTTON_BACK });
+        assert_eq!(mouse(MouseKind::Leave, 0, 1.0), Mouse::Pointer { kind: abi::POINTER_LEAVE, button: abi::BUTTON_LEFT });
+        let line = f64::from(mdshared_ui::host::WHEEL_LINE);
+        assert_eq!(mouse(MouseKind::Wheel, 120, 2.0), Mouse::Wheel { dx: 0.0, dy: line * 2.0 });
+        assert_eq!(mouse(MouseKind::Wheel, (-240i32) as u32, 1.0), Mouse::Wheel { dx: 0.0, dy: -2.0 * line });
+        assert_eq!(mouse(MouseKind::HWheel, 120, 1.0), Mouse::Wheel { dx: -line, dy: 0.0 });
+        assert_eq!(mouse_mods(MK_LBUTTON | MK_SHIFT | MK_CONTROL), abi::MOD_SHIFT | abi::MOD_CONTROL);
+        assert_eq!(mouse_mods(MK_LBUTTON), 0);
     }
 }

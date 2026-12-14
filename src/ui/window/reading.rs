@@ -622,6 +622,8 @@ impl Shell {
     pub(super) fn start_reader_layer(&mut self, cx: &mut Cx<'_, Msg>, tag: u32) -> bool {
         use webview::win_layer;
         if !win_layer::wanted() { return false; }
+        // a Servo page is made at once (`MailWeb::create`), with no startup to wait for
+        if webview::servo_pages() { return false; }
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system { return false; }
         if self.rx.web_start.is_some() { return true; }

@@ -521,9 +521,31 @@ pub use layer_input::parse_ready;
 #[cfg(windows)]
 pub mod win_layer;
 
+/// Windows: a page drawn by Servo as a composition layer (`win_servo.rs`).
+#[cfg(all(windows, feature = "servo-reader"))]
+pub mod win_servo;
+
 /// The Files preview's documents (Windows: wry's custom protocol, or the layer's own filter).
 #[cfg(windows)]
 const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
+
+/// Whether the message pages are to be drawn by Servo (feature `servo-reader`: asked for, and
+/// the engine has not failed). They are then made at once, with no WebView2 startup to wait for.
+pub fn servo_pages() -> bool {
+    #[cfg(feature = "servo-reader")]
+    { servo::wanted() }
+    #[cfg(not(feature = "servo-reader"))]
+    { false }
+}
+
+/// For the automation's `reader` probe: Servo's state ("servo", "servo untried", "servo failed:
+/// why"), or None when the build has no Servo.
+pub fn servo_status() -> Option<String> {
+    #[cfg(feature = "servo-reader")]
+    { Some(servo::status()) }
+    #[cfg(not(feature = "servo-reader"))]
+    { None }
+}
 
 /// Whether the pages are composition layers now (Windows; never elsewhere): menus and dialogs
 /// draw over them, nothing is parked, and the window gives them the pointer.
@@ -830,15 +852,32 @@ mod imp {
     enum Engine {
         Child { view: Rc<WebView>, adapter: Rc<WryBounds>, _ctx: WebContext, id: ChildId },
         Layer(LayerWeb),
+        /// A message page drawn by Servo (`win_servo.rs`): never the Files view's.
+        #[cfg(feature = "servo-reader")]
+        Servo(super::win_servo::ServoWeb),
     }
 
+    /// The Files view's calls need WebView2's own view.
+    const NOT_WEBVIEW2: &str = "The page is not WebView2's.";
+
     impl Engine {
-        fn core(&self) -> ICoreWebView2 {
-            match self { Engine::Child { view, .. } => view.webview(), Engine::Layer(l) => l.core().clone() }
+        /// WebView2's view (none for a Servo page).
+        fn core(&self) -> Option<ICoreWebView2> {
+            match self {
+                Engine::Child { view, .. } => Some(view.webview()),
+                Engine::Layer(l) => Some(l.core().clone()),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(_) => None,
+            }
         }
 
-        fn controller(&self) -> ICoreWebView2Controller {
-            match self { Engine::Child { view, .. } => view.controller(), Engine::Layer(l) => l.controller().clone() }
+        fn controller(&self) -> Option<ICoreWebView2Controller> {
+            match self {
+                Engine::Child { view, .. } => Some(view.controller()),
+                Engine::Layer(l) => Some(l.controller().clone()),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(_) => None,
+            }
         }
 
         fn eval(&self, js: &str) {
@@ -846,6 +885,8 @@ mod imp {
                 Engine::Child { view, .. } => { let _ = view.evaluate_script(js); }
                 // SAFETY: a COM call on the view's own thread; no completion handler.
                 Engine::Layer(l) => { let _ = unsafe { l.core().ExecuteScript(&HSTRING::from(js), None) }; }
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.eval(js),
             }
         }
 
@@ -854,6 +895,8 @@ mod imp {
                 Engine::Child { view, .. } => view.load_url(url).map_err(|e| e.to_string()),
                 // SAFETY: as above.
                 Engine::Layer(l) => unsafe { l.core().Navigate(&HSTRING::from(url)) }.map_err(|e| e.to_string()),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(_) => Err(NOT_WEBVIEW2.into()),
             }
         }
 
@@ -861,6 +904,9 @@ mod imp {
             match self {
                 Engine::Child { view, .. } => { let _ = view.set_background_color((bg[0], bg[1], bg[2], 255)); }
                 Engine::Layer(l) => l.set_background(bg),
+                // the layer's ground is drawn under the page (`MailWeb::put`)
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(_) => {}
             }
         }
     }
@@ -1072,6 +1118,9 @@ mod imp {
             let asked_bg = Rc::new(Cell::new((0u64, super::rgb_of(&initial_bg))));
             let ready_bg = Rc::new(Cell::new((0u64, [0u8; 3])));
             let (page_ground, page_asked) = (ground.clone(), asked_bg.clone());
+            // a Servo page's posts are the shell's own (its token checked), links included
+            let stamped = Rc::new(Cell::new(false));
+            let ipc_stamped = stamped.clone();
             // What the page says, the same for both kinds of view: `source` is the document that
             // posted (a Files document must be the one asked for).
             let ipc: win_layer::Ipc = Rc::new(move |source: &str, b: &str| {
@@ -1082,7 +1131,7 @@ mod imp {
                 } else { tag };
                 // the shown page's own background, for the layer's ground once it is revealed
                 if let Some((n, Some(rgb))) = b.strip_prefix("ready:").and_then(super::parse_ready) { ready_bg.set((n, rgb)); }
-                super::receive_page(tag, b, false, |n| {
+                super::receive_page(tag, b, ipc_stamped.get(), |n| {
                     if ipc_show.get().0 == n { ipc_show.set((n, n)); }
                     let (ready, asked) = (ready_bg.get(), page_asked.get());
                     if ready.0 == n { page_ground.set(ready.1); } else if asked.0 == n { page_ground.set(asked.1); }
@@ -1114,7 +1163,16 @@ mod imp {
             // a composition layer when the window has layers (drops on it reach the window's own
             // drop target, as `DropSource::Host`); a windowed view else, or when the layer failed
             let mut engine = None;
-            if win_layer::wanted() {
+            // Servo's page when it is asked for (a message page, never the Files view); the
+            // system's when Servo cannot start
+            #[cfg(feature = "servo-reader")]
+            if file.is_none() && win_layer::wanted() && super::servo::wanted() {
+                match super::win_servo::ServoWeb::create(cx, ipc.clone()) {
+                    Ok(s) => { stamped.set(true); engine = Some(Engine::Servo(s)); }
+                    Err(e) => eprintln!("mdmail: the Servo page could not be made ({e}); WebView2 shows it"),
+                }
+            }
+            if engine.is_none() && win_layer::wanted() {
                 let hooks = win_layer::Hooks {
                     html: file.is_none().then(crate::mailview::shell_html),
                     ipc: ipc.clone(),
@@ -1169,14 +1227,18 @@ mod imp {
             let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
             let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file: file.clone(), file_undo, link_check_monitor: false, ground, asked_bg };
             let locking = (|| {
+                // a Servo page is locked down by its engine (engines/servo: no navigation, no
+                // new window, no download, its own address only)
+                let (Some(controller), Some(core)) = (web.engine.controller(), web.engine.core()) else { return Ok(()) };
                 // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
-                unsafe { web.engine.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
-                let core = web.engine.core();
+                unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
                 lock_down(&core).map_err(refused)?;
                 if let Some(file) = &file {
                     let environment = match &web.engine {
                         Engine::Child { view, .. } => view.environment(),
                         Engine::Layer(l) => l.environment().clone(),
+                        #[cfg(feature = "servo-reader")]
+                        Engine::Servo(_) => return Err(NOT_WEBVIEW2.into()),
                     };
                     lock_file(&core, &environment, file, locked.clone()).map_err(refused)?;
                 }
@@ -1253,13 +1315,22 @@ mod imp {
         }
 
         /// Whether the page is a composition layer.
-        pub fn layered(&self) -> bool { matches!(self.engine, Engine::Layer(_)) }
+        pub fn layered(&self) -> bool {
+            match self.engine {
+                Engine::Layer(_) => true,
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(_) => true,
+                Engine::Child { .. } => false,
+            }
+        }
 
         /// Layers: during the draw, where the page lies in the frame, the page in `slot` over
         /// its own background. False when it is not shown (a windowed view, or the host refused).
         pub fn put(&self, cx: &mut Cx<'_, Msg>, p: &mut Painter, slot: Rect) -> bool {
             match &self.engine {
                 Engine::Layer(l) => l.put(cx, p, slot, self.ground.get()),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.put(cx, p, slot, self.ground.get()),
                 Engine::Child { .. } => false,
             }
         }
@@ -1267,7 +1338,12 @@ mod imp {
         /// Layers: during the draw, a page held out of view (`hold`) takes the size of the slot
         /// it will show in, so it lays out the next message as it will show.
         pub fn size_held(&self, p: &Painter, slot: Rect) {
-            if let Engine::Layer(l) = &self.engine { l.size_held(p, slot); }
+            match &self.engine {
+                Engine::Layer(l) => l.size_held(p, slot),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.size_held(p, slot),
+                Engine::Child { .. } => {}
+            }
         }
 
         /// The page's own background: what its slot shows where the page has drawn nothing.
@@ -1275,42 +1351,75 @@ mod imp {
 
         /// Layers: the slot the page shows in now (logical px).
         pub fn page_slot(&self) -> Option<Rect> {
-            match &self.engine { Engine::Layer(l) => l.slot(), Engine::Child { .. } => None }
+            match &self.engine {
+                Engine::Layer(l) => l.slot(),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.slot(),
+                Engine::Child { .. } => None,
+            }
         }
 
         /// Layers: one mouse event at the window's point `(x, y)` (logical px).
         pub fn page_mouse(&self, kind: super::layer_input::MouseKind, keys: u32, data: u32, (x, y): (f32, f32)) {
-            if let Engine::Layer(l) = &self.engine {
-                l.mouse(kind, keys, data, super::layer_input::view_point(x, y, l.origin(), l.scale()));
+            match &self.engine {
+                Engine::Layer(l) => l.mouse(kind, keys, data, super::layer_input::view_point(x, y, l.origin(), l.scale())),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.mouse(kind, keys, data, super::layer_input::view_point(x, y, s.origin(), s.scale())),
+                Engine::Child { .. } => {}
             }
         }
 
         /// Layers: one mouse event far outside the page (`layer_input::AWAY`): a lost press's
         /// button-up there completes no click.
         pub fn page_mouse_away(&self, kind: super::layer_input::MouseKind, keys: u32, data: u32) {
-            if let Engine::Layer(l) = &self.engine { l.mouse(kind, keys, data, super::layer_input::AWAY); }
+            match &self.engine {
+                Engine::Layer(l) => l.mouse(kind, keys, data, super::layer_input::AWAY),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.mouse(kind, keys, data, super::layer_input::AWAY),
+                Engine::Child { .. } => {}
+            }
         }
 
         /// Layers: shows the cursor the page asks for (its own picture by handle, or the
         /// toolkit's: `LayerWeb::show_cursor`).
         pub fn show_page_cursor(&self, cx: &mut Cx<'_, Msg>) {
-            match &self.engine { Engine::Layer(l) => l.show_cursor(cx), Engine::Child { .. } => cx.set_cursor(Cursor::Default) }
+            match &self.engine {
+                Engine::Layer(l) => l.show_cursor(cx),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.show_cursor(cx),
+                Engine::Child { .. } => cx.set_cursor(Cursor::Default),
+            }
         }
 
         /// Layers: the page's layer.
         pub fn layer_id(&self) -> Option<mdshared_ui::host::LayerId> {
-            match &self.engine { Engine::Layer(l) => Some(l.layer()), Engine::Child { .. } => None }
+            match &self.engine {
+                Engine::Layer(l) => Some(l.layer()),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.layer(),
+                Engine::Child { .. } => None,
+            }
         }
 
         /// Layers: the host made its layers again (`Event::LayersRebuilt`): the page takes the new target.
         pub fn reattach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
-            match &self.engine { Engine::Layer(l) => l.reattach(cx), Engine::Child { .. } => Ok(()) }
+            match &self.engine {
+                Engine::Layer(l) => l.reattach(cx),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.reattach(cx),
+                Engine::Child { .. } => Ok(()),
+            }
         }
 
         pub fn set_file_undo(&self, enabled: bool) { self.file_undo.set(enabled); }
 
         pub fn file_visible(&self) -> bool {
-            match &self.engine { Engine::Child { adapter, .. } => adapter.visible.get(), Engine::Layer(l) => l.visible() }
+            match &self.engine {
+                Engine::Child { adapter, .. } => adapter.visible.get(),
+                Engine::Layer(l) => l.visible(),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.visible(),
+            }
         }
 
         pub fn file_clear_ready(&self) -> bool {
@@ -1334,7 +1443,7 @@ mod imp {
             if !self.file_visible() || !self.file_clear_ready() { return Err("The Files view is not ready.".into()); }
             // SAFETY: COM calls stay on the UI thread that owns the WebView.
             unsafe {
-                let settings = self.engine.core().Settings().map_err(|e| e.to_string())?;
+                let settings = self.engine.core().ok_or(NOT_WEBVIEW2)?.Settings().map_err(|e| e.to_string())?;
                 settings.SetIsScriptEnabled(document).map_err(|e| e.to_string())?;
                 settings.SetIsWebMessageEnabled(document).map_err(|e| e.to_string())?;
             }
@@ -1369,7 +1478,7 @@ mod imp {
             *content(file) = FileContent { surface: FileSurface::Clearing(deadline), url: url.clone(), ..FileContent::default() };
             self.pending.clear();
             self.locked.set(false);
-            unsafe { let _ = self.engine.core().Stop(); }
+            if let Some(core) = self.engine.core() { unsafe { let _ = core.Stop(); } }
             if self.engine.navigate(&url).is_err() { content(file).abandon_clear(); }
             true
         }
@@ -1416,6 +1525,17 @@ mod imp {
 
         /// Loads a message page with `under` under it until it is laid out (see [`super::Under`]).
         pub fn show_under(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
+            // Servo's speculative parser fetches before a message's policy is read: a message
+            // that lets nothing remote in has its remote sources moved aside first
+            #[cfg(feature = "servo-reader")]
+            let html: &str = &match &self.engine {
+                Engine::Servo(s) => {
+                    let (page, remote) = super::servo::page(html);
+                    s.set_remote_next(remote);
+                    page
+                }
+                _ => std::borrow::Cow::Borrowed(html),
+            };
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.asked_bg.set((self.seq, super::rgb_of(bg)));
@@ -1468,17 +1588,29 @@ mod imp {
                     let _ = cx.place_child(*id, slot, vis);
                 }
                 Engine::Layer(l) => l.place(cx, slot, place),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.place(cx, slot, place),
             }
         }
 
         /// Layers: keeps the page out of view, still laying out at its place (`win_layer::hold`).
         pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
-            if let Engine::Layer(l) = &self.engine { l.hold(cx); }
+            match &self.engine {
+                Engine::Layer(l) => l.hold(cx),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.hold(cx),
+                Engine::Child { .. } => {}
+            }
         }
 
         /// A layer that was put in a slot before (a windowed page or a new layer cannot be held).
         pub fn can_hold(&self) -> bool {
-            matches!(&self.engine, Engine::Layer(l) if l.can_hold())
+            match &self.engine {
+                Engine::Layer(l) => l.can_hold(),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.can_hold(),
+                Engine::Child { .. } => false,
+            }
         }
 
         pub fn keep_order_this_frame(&self, cx: &mut Cx<'_, Msg>) {
@@ -1497,7 +1629,7 @@ mod imp {
 
         /// The windowed view's container window.
         fn child_hwnd(&self) -> Option<HWND> {
-            match &self.engine { Engine::Child { view, .. } => Some(HWND(view.hwnd().0 as _)), Engine::Layer(_) => None }
+            match &self.engine { Engine::Child { view, .. } => Some(HWND(view.hwnd().0 as _)), _ => None }
         }
 
         /// Writes `still` (RGBA, the view's size) into the window's own pixels under the view, just
@@ -1581,7 +1713,7 @@ mod imp {
         pub fn preview(&mut self) -> Result<u64, String> {
             self.previews += 1;
             let (n, tag) = (self.previews, self.file.as_ref().map_or(self.tag, |f| content(f).tag()));
-            let wv = self.engine.core();
+            let wv = self.engine.core().ok_or(NOT_WEBVIEW2)?;
             // SAFETY: COM calls on the thread that made the view; the stream frees its memory
             // when released, and WebView2 keeps the handler and stream until it answers.
             let stream: IStream = unsafe { CreateStreamOnHGlobal(Default::default(), true) }.map_err(|e| e.to_string())?;
@@ -1605,6 +1737,8 @@ mod imp {
                     unsafe { let current = GetFocus(); !current.is_invalid() && (current == hwnd || IsChild(hwnd, current).as_bool()) }
                 }
                 Engine::Layer(l) => l.has_keyboard(),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.has_keyboard(),
             }
         }
 
@@ -1636,6 +1770,9 @@ mod imp {
                     };
                     if into && front { l.focus(true); } else if !into && inside { l.focus(false); }
                 }
+                // the keyboard stays the window's: it passes the page its keys
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.focus(into),
             }
         }
 
@@ -1644,6 +1781,8 @@ mod imp {
             match self.engine {
                 Engine::Child { id, .. } => { cx.unregister_child(id); }
                 Engine::Layer(l) => l.forget(cx),
+                #[cfg(feature = "servo-reader")]
+                Engine::Servo(s) => s.forget(cx),
             }
             let source = self.drop_source;
             post::hop(move |sh, cx| sh.file_hover(cx, source, false));
