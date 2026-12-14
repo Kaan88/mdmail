@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Mail: the pointer over the message's scrollbar is the arrow again, not the text cursor.
 - Settings: the redesigned pages (Account, Password & sign-in, Folders & tags, Out of office, Calendar, Contacts and Filters) now sit at the same left edge as the other settings pages instead of in a centred column.
 - Smallest window: Attach from Files keeps the file names visible, the search filter buttons stay inside the window, long addresses in People search results no longer run into the name, and the phishing warning is shown in full.
 - Contacts: vCard export and import keep every field: the link between a job title and its company, calendar and free/busy addresses, public keys, directory links, hobbies, interests and expertise, coordinates and time zones on each address, and nickname and organisation details. Cards from Apple Contacts and Thunderbird come through whole.
