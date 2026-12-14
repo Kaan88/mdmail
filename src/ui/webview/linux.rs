@@ -454,8 +454,8 @@ impl WebKitView {
     pub fn conv(&mut self, on: bool) {
         self.run(format!("window.__bb.conv({on})"));
     }
-    pub fn at(&mut self, y: f32) {
-        self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
+        self.run(format!("window.__bb.at({},{})", y.max(0.0).round(), if keep_anchor { 1 } else { 0 }));
     }
     pub fn set_links_off(&mut self, on: bool) {
         self.links_off = on;
@@ -736,12 +736,12 @@ impl MailWeb {
         }
     }
 
-    pub fn at(&mut self, y: f32) {
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
         match &mut self.engine {
             #[cfg(feature = "linux-web")]
-            Engine::WebKit(w) => w.at(y),
+            Engine::WebKit(w) => w.at(y, keep_anchor),
             #[cfg(feature = "servo-reader")]
-            Engine::Servo(s) => s.at(y),
+            Engine::Servo(s) => s.at(y, keep_anchor),
         }
     }
 

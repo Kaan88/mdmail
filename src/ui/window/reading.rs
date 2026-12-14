@@ -718,6 +718,24 @@ impl Shell {
         if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         match ev {
             WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
+            WebEvent::Engaged(n) => {
+                if n == self.rx.seq && n == self.rx.revealed {
+                    self.engage_reader();
+                }
+            }
+            WebEvent::Anchor(n, y) => {
+                if n == self.rx.seq && n == self.rx.revealed {
+                    if let Some(main) = self.reader.conv.as_ref().map(|c| c.main) {
+                        if matches!(
+                            self.reader.conv_anchor,
+                            Some(rp::ConvAnchor::CardBodyFrac { card, .. } | rp::ConvAnchor::CardDomY { card, .. }) if card == main
+                        ) {
+                            self.reader.conv_anchor = Some(rp::ConvAnchor::CardDomY { card: main, y });
+                            cx.request_redraw_all();
+                        }
+                    }
+                }
+            }
             WebEvent::Shell => {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
@@ -762,16 +780,17 @@ impl Shell {
                     self.blur_servo_pages();
                 }
             }
-            WebEvent::Link(url) => self.follow_link(cx, &url),
-            WebEvent::RiskyLink(url, text) => self.follow_checked_link(cx, &url, &text, crate::mailview::links_off()),
-            WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
+            WebEvent::Link(url) => { self.engage_reader(); self.follow_link(cx, &url); }
+            WebEvent::RiskyLink(url, text) => { self.engage_reader(); self.follow_checked_link(cx, &url, &text, crate::mailview::links_off()); }
+            WebEvent::Body(hit) => { self.engage_reader(); self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit); }
             WebEvent::CopyCode(n, text, why) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
+                    self.engage_reader();
                     self.copy_code_block(cx, text, &why, None);
                 }
             }
             // a conversation's page passes the wheel on: the pane scrolls
-            WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
+            WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { self.engage_reader(); cx.request_redraw_all(); } }
             WebEvent::Height(..) => {}
             WebEvent::Preview(n, res) => {
                 let Some((want, purpose)) = self.rx.preview else { return };
@@ -1314,7 +1333,7 @@ impl Shell {
     }
 
     /// The background work a shown message starts (an invitation to read, an automatic receipt).
-    fn followup(&mut self, f: crate::reader::Followup) {
+    pub(super) fn followup(&mut self, f: crate::reader::Followup) {
         if let Some(job) = f.invite {
             std::thread::spawn(move || {
                 let r = crate::reader::load_invite(job);
@@ -2015,7 +2034,10 @@ impl Shell {
         if plan.close_reader {
             match plan.open_next.clone() {
                 Some(next) => { self.mlist.select_id(&next); self.open_message(cx, &next); }
-                None if self.reading => self.back_to_list(cx),
+                None if self.reading => {
+                    self.close_reader(cx);
+                    self.back_to_list(cx);
+                }
                 None => self.close_reader(cx),
             }
         } else {

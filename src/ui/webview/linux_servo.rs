@@ -409,7 +409,7 @@ pub struct ServoPage {
     links_off: Rc<Cell<bool>>,
     link_check: bool,
     conv_on: bool,
-    at_y: Option<f32>,
+    at_y: Option<(f32, bool)>,
     pending: Vec<String>,
     seq: u64,
     ground: Rc<Cell<[u8; 3]>>,
@@ -516,9 +516,13 @@ impl ServoPage {
         }
         self.run(format!("window.__bb.conv({on})"));
     }
-    pub fn at(&mut self, y: f32) {
-        self.at_y = Some(y);
-        self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
+        self.at_y = Some((y, keep_anchor));
+        self.run(format!(
+            "window.__bb.at({},{})",
+            y.max(0.0).round(),
+            if keep_anchor { 1 } else { 0 }
+        ));
     }
     pub fn set_links_off(&self, on: bool) {
         self.links_off.set(on);
@@ -544,9 +548,12 @@ impl ServoPage {
             if self.conv_on {
                 self.pending.push("window.__bb.conv(true)".into());
             }
-            if let Some(y) = self.at_y {
-                self.pending
-                    .push(format!("window.__bb.at({})", y.max(0.0).round()));
+            if let Some((y, keep_anchor)) = self.at_y {
+                self.pending.push(format!(
+                    "window.__bb.at({},{})",
+                    y.max(0.0).round(),
+                    if keep_anchor { 1 } else { 0 }
+                ));
             }
             if self.link_check {
                 self.pending.push("window.__bb.linkCheck(true)".into());

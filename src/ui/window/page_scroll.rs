@@ -94,7 +94,10 @@ impl Shell {
         } else if !obstructed || self.reader.bar.holding() {
             let extent = self.reader.scroll_extent();
             let out = input.handle(cx, &mut self.reader.bar, extent, extent.area);
-            if let Some(offset) = out.offset { self.reader.scroll_to(offset); }
+            if let Some(offset) = out.offset {
+                self.reader.scroll_to(offset);
+                self.engage_reader();
+            }
             if out.taken {
                 // the bar took the move or press: the window's cursor pass does not run, so the
                 // body's text cursor would stay; on the bar the pointer is the arrow

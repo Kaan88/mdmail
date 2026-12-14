@@ -421,8 +421,8 @@ impl MailWeb {
         }
     }
 
-    pub fn at(&mut self, y: f32) {
-        self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+    pub fn at(&mut self, y: f32, keep_anchor: bool) {
+        self.run(format!("window.__bb.at({},{})", y.max(0.0).round(), if keep_anchor { 1 } else { 0 }));
     }
     pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
         self.document(html, script, bg, super::Under::Ground)
