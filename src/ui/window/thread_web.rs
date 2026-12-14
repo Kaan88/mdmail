@@ -1004,6 +1004,11 @@ impl Shell {
         if !card_input_current(&ev, show, live_show) { return; }
         match ev {
             WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
+            WebEvent::Engaged(n) => {
+                if n == w.seq {
+                    self.engage_reader();
+                }
+            }
             WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); cx.request_redraw_all(); }
             // the page fades in over the card's skeleton, as the open message's does (v29-list)
             WebEvent::Ready(n) => { let fade = cx.anim().animates(); w.web.reveal(n, fade); }
@@ -1015,7 +1020,7 @@ impl Shell {
                 if n == w.seq { if let Some(b) = w.owner.clone().and_then(|o| self.reader.cards.get_mut(&o)) { b.page_h = Some(h); } }
                 cx.request_redraw_all();
             }
-            WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
+            WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { self.engage_reader(); cx.request_redraw_all(); } }
             WebEvent::Preview(n, res) => {
                 let Some(request) = self.rx.cards.shots.remove(&(tag, n)) else { return };
                 if request.matches(w.owner.as_deref(), w.seq) {
@@ -1027,14 +1032,20 @@ impl Shell {
                 if request.cover { cx.request_redraw_all(); } else { self.card_shots_flush(cx); }
             }
             // a card page's link follows that message's own state (reported as phishing: off)
-            WebEvent::Link(url) => { let off = w.web.links_off(); self.follow_link_with(cx, &url, off); }
-            WebEvent::RiskyLink(url, text) => { let off = w.web.links_off(); self.follow_checked_link(cx, &url, &text, off); }
+            WebEvent::Link(url) => { let off = w.web.links_off(); self.engage_reader(); self.follow_link_with(cx, &url, off); }
+            WebEvent::RiskyLink(url, text) => { let off = w.web.links_off(); self.engage_reader(); self.follow_checked_link(cx, &url, &text, off); }
             // a right-click in the card's page: the body's menu for that card's message
             WebEvent::Body(hit) => {
-                if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
+                let id = w.owner.clone();
+                self.engage_reader();
+                if let Some(id) = id { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }
             }
             WebEvent::CopyCode(n, text, why) => {
-                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) { let card = w.owner.clone(); self.copy_code_block(cx, text, &why, card); }
+                if n == w.seq && n == w.web.seq() && w.place == Some(Place::Shown) {
+                    let card = w.owner.clone();
+                    self.engage_reader();
+                    self.copy_code_block(cx, text, &why, card);
+                }
             }
             // a key from the card's page goes the way the reader's page's keys go (its repeat flag
             // too); Shift+F10 then opens the menu in this card's page

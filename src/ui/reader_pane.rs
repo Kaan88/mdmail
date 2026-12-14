@@ -770,6 +770,10 @@ pub struct Reader {
     /// A card held at its place in the view (index, px under the view's top) while heights above
     /// it change: the one clicked, or the one the conversation opened on. A scroll lets go.
     pub anchor: Option<(usize, f32)>,
+    /// A plain-text line held at its place in the view (byte offset in `body`, px under the
+    /// view's top) across width changes so text rewrapping keeps the same line at the top.
+    /// Cleared on any user scroll or message change.
+    pub line_anchor: Option<(usize, f32)>,
     /// The conversation just opened: the first layout goes to its newest (or first unread) card.
     pub open_scroll: bool,
     /// The keyboard walks the cards (its card shows a ring).
@@ -861,6 +865,7 @@ impl Reader {
             card_frac: HashMap::new(),
             row_frac: HashMap::new(),
             anchor: None,
+            line_anchor: None,
             open_scroll: false,
             kb_focus: false,
             quick_who: String::new(),
@@ -916,6 +921,7 @@ impl Reader {
         self.card_frac.clear();
         self.row_frac.clear();
         self.anchor = None;
+        self.line_anchor = None;
         self.open_scroll = false;
         self.kb_focus = false;
         self.quick_who.clear();
@@ -1010,6 +1016,7 @@ impl Reader {
             self.set_body_text(text);
         }
         self.geo.lines_for = None;
+        self.line_anchor = None;
         self.checks_scroll = None;
         self.scroll.set_offset((0.0, 0.0));
     }
@@ -1021,6 +1028,7 @@ impl Reader {
         let text = if self.quote_open { self.quote_full.clone() } else { self.quote_full[..at].trim_end().to_string() };
         self.body.set_text(&text);
         self.geo.lines_for = None;
+        self.line_anchor = None;
         self.fresh = true;
         true
     }
@@ -1259,6 +1267,7 @@ impl Reader {
         let Some((x, y)) = self.drag_at.filter(|_| step != 0.0) else { return false };
         let off = (self.scroll.offset().1 as f32 + step).clamp(0.0, self.scroll.max().1 as f32);
         self.anchor = None;
+        self.line_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -1321,6 +1330,7 @@ impl Reader {
         let off = tv::reveal(y, y + h, oy, self.geo.view.h, self.geo.content_h);
         self.checks_scroll = None;
         self.anchor = None;
+        self.line_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -1336,6 +1346,7 @@ impl Reader {
         self.checks_scroll = None;
         self.open_scroll = false;
         self.anchor = None;
+        self.line_anchor = None;
         self.reveal_new = None;
         self.scroll_goal = None;
         self.scroll_from = None;
@@ -1348,6 +1359,7 @@ impl Reader {
         // the keyboard's ring does not follow a wheel: the action keys go back to the open message
         self.kb_focus = false;
         self.anchor = None;
+        self.line_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -1358,6 +1370,7 @@ impl Reader {
     pub fn scroll_key(&mut self, name: mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
         self.checks_scroll = None;
         self.anchor = None;
+        self.line_anchor = None;
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
@@ -2103,6 +2116,32 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     } else if conv {
         rd.checks_scroll = None;
         settle_scroll(rd, view.h, content_h);
+    }
+    let old_body_y = rd.geo.body.y;
+    let old_lines_for = rd.geo.lines_for;
+    // Keep the top visible line in place across width or header-height changes on plain-text mail.
+    if !web && !conv && rd.shown == Shown::Ready && !rd.body.text().is_empty() {
+        let key = LayoutKey::new(p.scale, body_w, face, m.text_body, rd.body.text().len());
+        let width_or_head_changed = old_lines_for != Some(key) || (old_body_y - body_y).abs() > 0.5;
+        if width_or_head_changed && old_lines_for.is_some() && rd.line_anchor.is_none() && rd.checks_scroll.is_none() {
+            let oy = rd.scroll.offset().1 as f32;
+            rd.line_anchor = top_body_line(&rd.geo.lines, old_body_y, oy);
+        }
+        if rd.geo.lines_for != Some(key) {
+            rd.geo.lines = seltext::lines(p, &pal, body_w, face, m.text_body, &rd.body);
+            rd.body.set_lines(&rd.geo.lines);
+            rd.geo.lines_for = Some(key);
+        }
+        if let Some((byte_off, gap)) = rd.line_anchor.filter(|_| rd.checks_scroll.is_none()) {
+            let target = restored_body_scroll(&rd.geo.lines, body_y, byte_off, gap, view.h, content_h);
+            rd.scroll.set_offset((0.0, f64::from(target)));
+        }
+    } else if web && !conv && rd.shown == Shown::Ready && old_body_y > 0.0 && (body_y - old_body_y).abs() > 0.5 && rd.checks_scroll.is_none() {
+        let oy = rd.scroll.offset().1 as f32;
+        if oy >= old_body_y {
+            let target = (oy + (body_y - old_body_y)).clamp(0.0, (content_h - view.h).max(0.0));
+            rd.scroll.set_offset((0.0, f64::from(target)));
+        }
     }
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
     // in from there, so the slot starts that much to the left
@@ -3188,6 +3227,25 @@ fn draw_quote_lines(p: &mut Painter, pal: &mdshared_ui::theme::Palette, m: &Metr
     if let Some((a, b)) = top { p.fill(Rect::new(body_r.x, a + 3.0, 2.0, (b - a - 6.0).max(0.0)), pal.line); }
 }
 
+/// The first wrapped body line at or below the top of the scrolled viewport: its starting byte
+/// offset in the body text and its pixel gap from the viewport's top edge.
+fn top_body_line(lines: &[Line], body_y: f32, oy: f32) -> Option<(usize, f32)> {
+    if lines.is_empty() || oy <= 0.0 || oy + 1.0 < body_y { return None; }
+    let line = lines.iter().find(|l| body_y + l.y + l.height > oy + 1.0).or_else(|| lines.last())?;
+    Some((line.range.start, (body_y + line.y) - oy))
+}
+
+/// The scroll offset that places the line containing `byte_off` back at `gap` px below the
+/// viewport's top edge after the body rewraps or shifts vertically.
+fn restored_body_scroll(lines: &[Line], body_y: f32, byte_off: usize, gap: f32, view_h: f32, content_h: f32) -> f32 {
+    let line = lines.iter()
+        .find(|l| l.range.start <= byte_off && byte_off < l.range.end)
+        .or_else(|| lines.iter().find(|l| l.range.end > byte_off))
+        .or_else(|| lines.last());
+    let Some(line) = line else { return 0.0 };
+    (body_y + line.y - gap).clamp(0.0, (content_h - view_h).max(0.0))
+}
+
 /// A conversation's scroll for this frame: the first layout after it opened goes to its newest
 /// (or first unread) card; an anchored card stays where it was in the view.
 fn settle_scroll(rd: &mut Reader, view_h: f32, content_h: f32) {
@@ -4082,5 +4140,86 @@ mod tests {
         assert_eq!(AttKind::of("x.zip", "application/zip"), AttKind::Archive);
         assert_eq!(ToolbarAt::from_setting("below-subject"), ToolbarAt::BelowSubject);
         assert_eq!(ToolbarAt::from_setting("anything"), ToolbarAt::Top);
+    }
+
+    #[test]
+    fn narrowing_a_scrolled_plain_text_message_keeps_the_top_line_at_standard_and_large_text() {
+        let mut body = String::new();
+        for i in 1..=14 {
+            body.push_str(&format!(
+                "{i}. Tool number {i} solves one focused job cleanly and stays out of the way while you read through a long newsletter paragraph at any window width.\n\n"
+            ));
+        }
+        let msg = json!({
+            "id": "nl-plain",
+            "subject": "This week: twelve small tools worth a look",
+            "from": [{"name": "The Example Digest", "email": "digest@news.example.net"}],
+            "to": [{"name": "Robin", "email": "robin@example.net"}],
+            "textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": body}},
+        });
+        let cols = Colours::new(false);
+        let senders = super::super::senders::Look {
+            access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false,
+        };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+
+        for text_scale in [1.0_f32, 1.5_f32] {
+            let m = Metrics {
+                text_scale,
+                text: Metrics::DEFAULT.text * text_scale,
+                text_small: Metrics::DEFAULT.text_small * text_scale,
+                text_subject: Metrics::DEFAULT.text_subject * text_scale,
+                text_body: Metrics::DEFAULT.text_body * text_scale,
+                ..Metrics::DEFAULT
+            };
+            let mut rd = Reader::new();
+            let seq = rd.opening("nl-plain", Some(&msg), &["robin@example.net".into()]);
+            assert!(rd.landed(seq, "nl-plain", Ok(&msg), &["robin@example.net".into()], true));
+
+            let mut draw_at = |rd: &mut Reader, w: f32, h: f32, back: bool| {
+                let mut bmp = mdshared_text::Bitmap::new(w.ceil() as u32, h.ceil() as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let look = Look {
+                    toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
+                    pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
+                    blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+                };
+                draw(&mut p, &cols, &m, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
+            };
+
+            // 1. Lay out wide (like 1280 px window's reader pane) and scroll to tool 5.
+            draw_at(&mut rd, 640.0, 760.0, false);
+            let marker = rd.body.text().find("5. Tool number 5").unwrap();
+            let wide_line = rd.geo.lines.iter().find(|l| l.range.start <= marker && marker < l.range.end).unwrap();
+            let wide_y = rd.geo.body.y + wide_line.y;
+            rd.scroll_to(f64::from(wide_y));
+            draw_at(&mut rd, 640.0, 760.0, false);
+            assert!(rd.line_anchor.is_none());
+
+            // 2. Narrow through 800 px pane (320 px), 600 px full-width reader (495 px),
+            //    and smallest window 520 x 480 full-width reader (415 x 440 px).
+            for (w, h, back) in [(320.0, 760.0, false), (495.0, 760.0, true), (415.0, 440.0, true), (640.0, 760.0, false)] {
+                draw_at(&mut rd, w, h, back);
+                let (anchored_off, anchored_gap) = rd.line_anchor.expect("line anchor captured on resize");
+                assert!(rd.geo.lines.iter().any(|l| l.range.start <= anchored_off && anchored_off < l.range.end));
+                let cur_line = rd.geo.lines.iter().find(|l| l.range.start <= anchored_off && anchored_off < l.range.end).unwrap();
+                let oy = rd.scroll.offset().1 as f32;
+                let max_oy = (rd.geo.content_h - rd.geo.view.h).max(0.0);
+                if oy < max_oy - 1.0 {
+                    let screen_top = rd.geo.body.y + cur_line.y - oy;
+                    assert!((screen_top - anchored_gap).abs() <= 1.5,
+                        "scale={text_scale} w={w} h={h}: expected top {anchored_gap}, got {screen_top}");
+                }
+            }
+
+            // 3. A fresh user scroll clears the anchor so the next resize anchors the new line.
+            rd.scroll_to(0.0);
+            assert!(rd.line_anchor.is_none());
+            draw_at(&mut rd, 415.0, 440.0, true);
+            assert_eq!(rd.scroll.offset().1, 0.0);
+            assert!(rd.line_anchor.is_none());
+        }
     }
 }

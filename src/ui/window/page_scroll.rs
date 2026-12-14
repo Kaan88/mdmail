@@ -94,7 +94,10 @@ impl Shell {
         } else if !obstructed || self.reader.bar.holding() {
             let extent = self.reader.scroll_extent();
             let out = input.handle(cx, &mut self.reader.bar, extent, extent.area);
-            if let Some(offset) = out.offset { self.reader.scroll_to(offset); }
+            if let Some(offset) = out.offset {
+                self.reader.scroll_to(offset);
+                self.engage_reader();
+            }
             if out.taken {
                 if self.hover.take().is_some() { cx.request_redraw_all(); }
                 return true;

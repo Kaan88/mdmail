@@ -383,6 +383,9 @@ pub struct Shell {
     conn: crate::ui::conn::Conn,
     /// The pane is off and a message took the list's place.
     reading: bool,
+    /// The user has engaged with the open message since it opened (scrolled, clicked, selected, or
+    /// moved keyboard focus into the reader): narrowing below 760 px keeps the message full-width.
+    reader_engaged: bool,
     toolbar: ToolbarAt,
     /// The search the list shows (None: the folder's own list).
     searching: Option<ActiveSearch>,
@@ -762,6 +765,7 @@ impl Shell {
             retry_btns: Vec::new(),
             conn: Default::default(),
             reading: false,
+            reader_engaged: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
             open_tag: None,
@@ -967,6 +971,34 @@ impl Shell {
         if self.auto_sidebar() { !self.compact_side_open } else { self.side.collapsed() == Some(Side::A) }
     }
 
+    pub(super) fn engage_reader(&mut self) {
+        if self.reader_shown()
+            && self.reader.guard.current().is_some()
+            && !matches!(self.reader.shown, rp::Shown::Empty | rp::Shown::Many(_))
+        {
+            self.reader_engaged = true;
+        }
+    }
+
+    pub(super) fn clear_reader_engaged(&mut self) {
+        self.reader_engaged = false;
+    }
+
+    fn sync_reader_engagement_for_focus(&mut self) {
+        match self.focus.focused() {
+            Some(Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails) => self.engage_reader(),
+            Some(Fid::List | Fid::ListHead(_) | Fid::RowActions | Fid::EmptyAction) => self.clear_reader_engaged(),
+            _ => {}
+        }
+    }
+
+    fn should_keep_reader_on_narrow(&self) -> bool {
+        self.reader_engaged
+            && self.reader.guard.current().is_some()
+            && !matches!(self.reader.shown, rp::Shown::Empty | rp::Shown::Many(_))
+            && !self.mlist.checking()
+    }
+
     fn resize_layout(&mut self, cx: &mut Cx<'_, Msg>) {
         let responsive = self.responsive.resized(layout::client_size(cx).0);
         if responsive == self.responsive { return; }
@@ -990,9 +1022,13 @@ impl Shell {
                 self.head_menu = None;
             }
             if self.list_only() && !was_single && self.composer.is_none() {
-                self.dismiss_reader_overlays();
-                // The WebView parks with the hidden pane. Keep the opened message and the
-                // assistant's context until the user actually navigates.
+                if self.should_keep_reader_on_narrow() {
+                    self.reading = true;
+                } else {
+                    self.dismiss_reader_overlays();
+                }
+                // If staying in the list, the WebView parks with the hidden pane while keeping the
+                // opened message and the assistant's context until the user actually navigates.
             } else if !self.list_only() && was_single && !was_reading && self.composer.is_none() {
                 self.selection_changed_for(cx, OpenMode::LayoutPreview);
             }
@@ -2404,6 +2440,7 @@ impl Shell {
     }
 
     fn close_reader_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        self.clear_reader_engaged();
         if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
@@ -2518,7 +2555,10 @@ impl Shell {
     }
 
     fn open_message_in(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) {
-        if self.reader.guard.current() != Some(id) { self.reader_context_changed(cx, mode, Some(id)); }
+        if self.reader.guard.current() != Some(id) {
+            self.reader_engaged = self.reading;
+            self.reader_context_changed(cx, mode, Some(id));
+        }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
@@ -2681,6 +2721,7 @@ impl Shell {
 
     fn show_full_reader(&mut self, cx: &mut Cx<'_, Msg>) {
         self.reading = true;
+        self.reader_engaged = true;
         self.compact_side_open = false;
         self.move_layout_focus(Fid::Reader);
         cx.request_redraw_all();
@@ -3713,7 +3754,7 @@ impl Shell {
         let plain = k.mods == Mods::default();
         match name {
             KeyName::F(6) => self.focus_next_pane(cx, k.mods.shift),
-            KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); }
+            KeyName::Tab if !k.mods.ctrl => { self.focus.key_used(); self.focus.tab(k.mods.shift); self.sync_reader_engagement_for_focus(); }
             // Bulwark's "/" puts the keyboard in the search field
             // undo send while the status offers it (not in a text field: there it is the text's)
             // and the last mail actions (one stack, newest first)
@@ -3855,6 +3896,7 @@ impl Shell {
             KeyName::PageUp => Nav::PageUp,
             KeyName::PageDown => Nav::PageDown,
             KeyName::Char('a') | KeyName::Char('A') if mods.ctrl => {
+                self.clear_reader_engaged();
                 self.mlist.select_all();
                 return self.selection_changed(cx);
             }
@@ -3879,6 +3921,7 @@ impl Shell {
             _ => return,
         };
         // in check mode the arrows move the cursor and leave the checks (x / Space check its row)
+        self.clear_reader_engaged();
         if self.mlist.checks() && !mods.shift {
             if self.mlist.key_cursor(nav).is_some() { self.more_if_near_end(cx); }
             return;
@@ -3913,6 +3956,7 @@ impl Shell {
     /// `x` / Space in the list: the cursor's row checked or unchecked (check mode).
     fn toggle_check(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.mlist.toggle_check() {
+            self.clear_reader_engaged();
             self.check_selection_changed(cx);
         }
     }
@@ -3954,6 +3998,7 @@ impl Shell {
     /// A checked avatar released on its tick removes the check and leaves the reader in sync.
     fn finish_list_tick(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) -> bool {
         if !self.mlist.release_tick(self.list_body(&self.frame(cx)), x, y) { return false; }
+        self.clear_reader_engaged();
         self.check_selection_changed(cx);
         cx.request_redraw_all();
         true
@@ -3964,7 +4009,7 @@ impl Shell {
     pub(super) fn child_focus(&mut self, cx: &mut Cx<'_, Msg>, into: bool) {
         let into = into && self.reader_shown();
         self.rx.web_focus = into;
-        if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; }
+        if into { self.focus.focus(Fid::Reader); self.reader.kb_focus = false; self.engage_reader(); }
         cx.request_redraw_all();
     }
 
@@ -4000,9 +4045,12 @@ impl Shell {
             KeyName::Backspace if self.reading => self.back_to_list(cx),
             // the page scrolls itself (in a conversation the pane scrolls it)
             KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End if self.reader.html && self.reader.conv.is_none() => {
+                self.engage_reader();
                 if let Some(w) = &self.web { w.scroll(&format!("{name:?}")); }
             }
-            _ => { self.reader.scroll_key(name.clone(), mods); }
+            _ => {
+                if self.reader.scroll_key(name.clone(), mods) { self.engage_reader(); }
+            }
         }
     }
 
@@ -4787,6 +4835,7 @@ impl Shell {
             "listOnly": self.list_only(),
             "readerOverflow": if self.reader_shown() { self.reader.hidden_tools().iter().map(|tool| format!("{tool:?}")).collect::<Vec<_>>() } else { Vec::new() },
             "reading": self.reading,
+            "readerEngaged": self.reader_engaged,
             "toolbar": self.toolbar.setting(),
             "reader": match &self.reader.shown {
                 rp::Shown::Empty => "empty".to_string(), rp::Shown::Many(n) => format!("{n} selected"), rp::Shown::Loading => "loading".into(),
@@ -4831,6 +4880,7 @@ impl Shell {
         let was_assistant = self.focus.is_focused(Fid::Assistant);
         self.focus.key_used();
         self.focus.next_group(backwards);
+        self.sync_reader_engagement_for_focus();
         if self.focus.is_focused(Fid::Assistant) {
             self.ai_focus_pane(cx);
         } else {
@@ -5570,6 +5620,7 @@ fn reader_back_chord(key: &KeyPress) -> bool {
 fn responsive_focus(before: Option<Fid>, reader: bool, back: bool, folded: bool) -> Option<Fid> {
     match before {
         Some(Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails | Fid::AssistantDrawer) if !reader => Some(Fid::List),
+        Some(Fid::List | Fid::ListHead(_) | Fid::RowActions | Fid::EmptyAction) if back => Some(Fid::Reader),
         Some(Fid::ReaderTool(Tool::Back)) if !back => Some(Fid::Reader),
         Some(Fid::Head) if folded => Some(Fid::Tree),
         _ => before,
@@ -6256,6 +6307,7 @@ impl App for Shell {
                     Some(Target::Title) if self.background => {}
                     Some(Target::Title) => cx.drag_window(),
                     Some(Target::ListRow(r)) => {
+                        self.clear_reader_engaged();
                         self.focus.focus(Fid::List);
                         // A plain click waits for release so a possible drag never opens mail.
                         let row = self.mlist.row_rect(self.list_body(&f), r).unwrap_or_default();
@@ -6290,6 +6342,11 @@ impl App for Shell {
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
                         if let Target::Part(part) = t {
                             self.focus.focus(if part == rp::Part::Details { Fid::ReaderDetails } else { Fid::Reader });
+                            self.engage_reader();
+                        } else if matches!(t, Target::Tool(tool) if tool != Tool::Back) {
+                            self.engage_reader();
+                        } else if matches!(t, Target::RowControl(_, _)) {
+                            self.clear_reader_engaged();
                         }
                         // a pointer press takes the keyboard's ring away from the conversation's cards
                         self.reader.kb_focus = false;
@@ -6299,8 +6356,12 @@ impl App for Shell {
                         if self.reader_shown() && f.reader.contains(x, y) {
                             self.reader.kb_focus = false;
                             self.focus.focus(Fid::Reader);
+                            self.engage_reader();
                             self.reader.press(x, y, cx.mods(), clicks);
-                        } else if self.list_shown() && f.list.contains(x, y) { self.focus.focus(Fid::List); }
+                        } else if self.list_shown() && f.list.contains(x, y) {
+                            self.clear_reader_engaged();
+                            self.focus.focus(Fid::List);
+                        }
                     }
                 }
                 cx.request_redraw_all();
@@ -6315,6 +6376,7 @@ impl App for Shell {
                     // the row is targeted for the menu (alone, when it is not in the selection):
                     // the selection and the reader stay as they are
                     Some(Target::ListRow(r) | Target::RowControl(r, _)) => {
+                        self.clear_reader_engaged();
                         self.mlist.forget_tick();
                         self.mlist.context_press(r);
                         self.focus.focus(Fid::List);
@@ -6326,14 +6388,17 @@ impl App for Shell {
                     // an expanded conversation card's text: the body's menu for that card
                     _ if self.reader_shown() && self.reader.card_text_at(x, y).is_some() => {
                         self.focus.focus(Fid::Reader);
+                        self.engage_reader();
                         if let Some(id) = self.reader.card_text_at(x, y) { self.body_text_menu_of(cx, crate::ui::body_menu::BodyPage::Card(id), (x, y), false); }
                     }
                     _ if self.reader_shown() && self.reader.on_text(x, y) => {
                         self.focus.focus(Fid::Reader);
+                        self.engage_reader();
                         self.body_text_menu(cx, (x, y), false);
                     }
                     _ if self.reader_shown() && f.reader.contains(x, y) && self.reader.is_ready() => {
                         self.focus.focus(Fid::Reader);
+                        self.engage_reader();
                         self.context_menu(cx, (x, y), false);
                     }
                     _ => {}
@@ -6378,12 +6443,13 @@ impl App for Shell {
                 let tree = self.side_parts(f.side).tree;
                 if self.list_shown() && self.list_body(&f).contains(px, py) {
                     if self.mlist.scroll_by(dy) {
+                        self.clear_reader_engaged();
                         self.hover = self.target(cx, px, py);
                         cx.request_redraw(f.list);
                         self.more_if_near_end(cx);
                     }
                 } else if self.reader_shown() && f.reader.contains(px, py) {
-                    if self.reader.wheel(dx, dy) { cx.request_redraw(f.reader); }
+                    if self.reader.wheel(dx, dy) { self.engage_reader(); cx.request_redraw(f.reader); }
                 } else if self.has_folders() && self.folded() && !self.own_side_drawn() {
                     let strip = layout::strip_parts(f.side, &self.m).items;
                     if strip.contains(px, py) {
@@ -7356,10 +7422,52 @@ mod tests {
         use super::*;
         assert_eq!(responsive_focus(Some(Fid::Reader), false, false, true), Some(Fid::List));
         assert_eq!(responsive_focus(Some(Fid::ReaderTool(Tool::More)), false, false, true), Some(Fid::List));
+        assert_eq!(responsive_focus(Some(Fid::List), true, true, true), Some(Fid::Reader));
+        assert_eq!(responsive_focus(Some(Fid::RowActions), true, true, true), Some(Fid::Reader));
+        assert_eq!(responsive_focus(Some(Fid::EmptyAction), true, true, true), Some(Fid::Reader));
         assert_eq!(responsive_focus(Some(Fid::ReaderTool(Tool::Back)), true, false, false), Some(Fid::Reader));
         assert_eq!(responsive_focus(Some(Fid::Reader), true, false, false), Some(Fid::Reader));
         assert_eq!(responsive_focus(Some(Fid::Head), true, false, true), Some(Fid::Tree));
         assert_eq!(responsive_focus(Some(Fid::Search), false, false, true), Some(Fid::Search));
+    }
+
+    #[test]
+    fn narrowing_keeps_the_reader_open_only_when_the_user_was_reading() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.pane_off = false;
+        sh.responsive = layout::Responsive::at(1280.0);
+        let msg = json!({"id": "nl-1", "subject": "Twelve small tools", "keywords": {}});
+        sh.reader.opening("nl-1", Some(&msg), &[]);
+        sh.reader.shown = rp::Shown::Ready;
+        // Simply selecting a message from the list does not count as reading it.
+        assert!(!sh.reader_engaged);
+        assert!(!sh.should_keep_reader_on_narrow());
+
+        // Engaging the reader (scroll, click, selection, or keyboard focus) marks it for narrow.
+        sh.engage_reader();
+        assert!(sh.reader_engaged);
+        assert!(sh.should_keep_reader_on_narrow());
+
+        // Moving back to the list clears engagement.
+        sh.clear_reader_engaged();
+        assert!(!sh.should_keep_reader_on_narrow());
+
+        // Focus into the reader engages; focus into the list clears.
+        sh.focus.focus(Fid::Reader);
+        sh.sync_reader_engagement_for_focus();
+        assert!(sh.should_keep_reader_on_narrow());
+        sh.focus.focus(Fid::List);
+        sh.sync_reader_engagement_for_focus();
+        assert!(!sh.should_keep_reader_on_narrow());
+
+        // Empty or multi-selection summary never keeps the reader open on narrow.
+        sh.engage_reader();
+        sh.reader.shown = rp::Shown::Many(2);
+        assert!(!sh.should_keep_reader_on_narrow());
+        sh.reader.shown = rp::Shown::Empty;
+        assert!(!sh.should_keep_reader_on_narrow());
     }
     use super::{motion_policy, search_step, SearchStep, Timer, Timers};
     use std::time::{Duration, Instant};

@@ -101,6 +101,8 @@ pub enum WebEvent {
     Revealed(u64),
     /// Trusted input in the page which may not have a host action.
     Input,
+    /// The user scrolled, clicked, selected or focused inside show `n`.
+    Engaged(u64),
     /// A shortcut pressed in the page.
     Key { name: KeyName, mods: Mods, repeat: bool },
     /// A link was clicked (or a navigation was refused and wants the browser).
@@ -473,6 +475,7 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let Some(m) = b.strip_prefix("height:") { measured(m); None }
         else if let Some(m) = b.strip_prefix("resize:") { measured(m).map(WebEvent::Revealed) }
         else if b == "input" { Some(WebEvent::Input) }
+        else if let Some(n) = b.strip_prefix("engaged:") { n.parse().ok().map(WebEvent::Engaged) }
         else if let Some(k) = b.strip_prefix("key:") {
             if let Some((show, key)) = page_input(k) {
                 if let Some(event) = page_key(key) { send_input(tag, show, event); }
@@ -1819,5 +1822,11 @@ mod tests {
         assert_eq!(placement(slot, false, false), Place::Hidden);
         assert!(all_black(&[0, 0, 0, 255, 1, 2, 3, 255]));
         assert!(!all_black(&[200, 0, 0, 255]));
+    }
+
+    #[test]
+    fn engaged_ipc_message_parses_show_sequence() {
+        assert_eq!("engaged:42".strip_prefix("engaged:").and_then(|n| n.parse::<u64>().ok()).map(WebEvent::Engaged), Some(WebEvent::Engaged(42)));
+        assert_eq!("engaged:bad".strip_prefix("engaged:").and_then(|n| n.parse::<u64>().ok()).map(WebEvent::Engaged), None);
     }
 }

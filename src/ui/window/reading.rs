@@ -713,6 +713,11 @@ impl Shell {
         if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         match ev {
             WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
+            WebEvent::Engaged(n) => {
+                if n == self.rx.seq && n == self.rx.revealed {
+                    self.engage_reader();
+                }
+            }
             WebEvent::Shell => {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
@@ -751,16 +756,17 @@ impl Shell {
                 self.focus.focus(Fid::Reader);
                 self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
             }
-            WebEvent::Link(url) => self.follow_link(cx, &url),
-            WebEvent::RiskyLink(url, text) => self.follow_checked_link(cx, &url, &text, crate::mailview::links_off()),
-            WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
+            WebEvent::Link(url) => { self.engage_reader(); self.follow_link(cx, &url); }
+            WebEvent::RiskyLink(url, text) => { self.engage_reader(); self.follow_checked_link(cx, &url, &text, crate::mailview::links_off()); }
+            WebEvent::Body(hit) => { self.engage_reader(); self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit); }
             WebEvent::CopyCode(n, text, why) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
+                    self.engage_reader();
                     self.copy_code_block(cx, text, &why, None);
                 }
             }
             // a conversation's page passes the wheel on: the pane scrolls
-            WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { cx.request_redraw_all(); } }
+            WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { self.engage_reader(); cx.request_redraw_all(); } }
             WebEvent::Height(..) => {}
             WebEvent::Preview(n, res) => {
                 let Some((want, purpose)) = self.rx.preview else { return };
