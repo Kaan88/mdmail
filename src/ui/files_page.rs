@@ -1072,13 +1072,14 @@ impl Page {
         } else {
             // the column heads
             let cols = Rect::new(inner.x, y, inner.w, COLS_H);
-            let (size_w, date_w) = (90.0, 170.0);
-            let name_x = cols.x + if self.pick { 64.0 } else { 36.0 };
-            let date_x = cols.right() - date_w;
-            let size_x = date_x - size_w - 12.0;
-            p.text(Face::Semibold, small, name_x, cols.cy(), "Name", pal.muted, size_x - name_x);
-            p.text_right(Face::Semibold, small, size_x + size_w, cols.cy(), "Size", pal.muted);
-            p.text(Face::Semibold, small, date_x + 12.0, cols.cy(), "Modified", pal.muted, date_w);
+            let layout = pick_columns(cols, self.pick);
+            p.text(Face::Semibold, small, layout.name_x, cols.cy(), "Name", pal.muted, layout.name_w);
+            if let Some(size_x) = layout.size_x {
+                p.text_right(Face::Semibold, small, size_x + PICK_SIZE_W, cols.cy(), "Size", pal.muted);
+            }
+            if let Some(date_x) = layout.date_x {
+                p.text(Face::Semibold, small, date_x + 12.0, cols.cy(), "Modified", pal.muted, PICK_DATE_W);
+            }
             let area = Rect::new(inner.x, cols.bottom(), inner.w, (foot.y - cols.bottom()).max(0.0));
             self.list_area = area;
             if self.loading && self.rows.is_empty() {
@@ -1091,10 +1092,14 @@ impl Page {
                         let mut ix = rr.x + 10.0;
                         if self.pick { p.rbox(Rect::new(ix, rr.cy() - 8.0, 16.0, 16.0), tk::RADIUS_XS, c); ix += 28.0; }
                         p.rbox(Rect::new(ix, rr.cy() - 7.5, 16.0, 15.0), tk::RADIUS_SM, c);
-                        let nw = ((size_x - name_x - 8.0).max(0.0)) * [0.55, 0.4, 0.7, 0.35, 0.6][i % 5];
-                        skeleton::bar(p, c, name_x, rr.cy(), nw, 10.0);
-                        skeleton::bar(p, c, size_x + size_w - 36.0, rr.cy(), 36.0, 10.0);
-                        skeleton::bar(p, c, date_x + 12.0, rr.cy(), (date_w - 12.0) * 0.7, 10.0);
+                        let nw = layout.name_w * [0.55, 0.4, 0.7, 0.35, 0.6][i % 5];
+                        skeleton::bar(p, c, layout.name_x, rr.cy(), nw, 10.0);
+                        if let Some(size_x) = layout.size_x {
+                            skeleton::bar(p, c, size_x + PICK_SIZE_W - 36.0, rr.cy(), 36.0, 10.0);
+                        }
+                        if let Some(date_x) = layout.date_x {
+                            skeleton::bar(p, c, date_x + 12.0, rr.cy(), (PICK_DATE_W - 12.0) * 0.7, 10.0);
+                        }
                         i += 1;
                     }
                     p.restore(clip);
@@ -1128,9 +1133,13 @@ impl Page {
                 let (icon, tint) = if row.folder { (icons::FOLDER, pal.folder) } else { (file_icon(&row.name), pal.muted) };
                 p.icon(icon, 15.0, ix + 8.0, rr.cy(), tint);
                 let tc = if row.cut { pal.faint } else { pal.text };
-                p.text(Face::Ui, text, name_x, rr.cy(), &row.name, tc, size_x - name_x - 8.0);
-                p.text_right(Face::Ui, small, size_x + size_w, rr.cy(), &row.size, pal.muted);
-                p.text(Face::Ui, small, date_x + 12.0, rr.cy(), &row.modified, pal.muted, date_w - 12.0);
+                p.text(Face::Ui, text, layout.name_x, rr.cy(), &row.name, tc, layout.name_w);
+                if let Some(size_x) = layout.size_x {
+                    p.text_right(Face::Ui, small, size_x + PICK_SIZE_W, rr.cy(), &row.size, pal.muted);
+                }
+                if let Some(date_x) = layout.date_x {
+                    p.text(Face::Ui, small, date_x + 12.0, rr.cy(), &row.modified, pal.muted, PICK_DATE_W - 12.0);
+                }
                 if row.folder && self.pick { p.icon(icons::CHEV_RIGHT, 10.0, rr.right() - 14.0, rr.cy(), pal.faint); }
             }
             p.restore(clip);
@@ -2474,5 +2483,77 @@ mod confirm_tests {
         assert_eq!(p.selection(), ["x", "z"]);
         p.refresh();
         assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::DeleteMany(vec!["x".into(), "z".into()]));
+    }
+
+    #[test]
+    fn attach_from_files_keeps_file_names_visible_at_smallest_and_normal_widths() {
+        files::install(vec![
+            json!({"id": "f1", "parentId": null, "name": "Quarterly-budget-2026.pdf", "@type": "File", "blobId": "b1", "size": 24576, "modified": "2026-12-10T10:00:00Z"}),
+        ], "A");
+        // 520x480 picker width (~368px -> inner ~328px) drops Modified first so file names stay wide.
+        let narrow_cols = Rect::new(PAD, 0.0, 368.0 - 2.0 * PAD, COLS_H);
+        let narrow = pick_columns(narrow_cols, true);
+        assert!(narrow.name_w >= 140.0, "narrow name_w={}", narrow.name_w);
+        assert!(narrow.date_x.is_none());
+        // Very narrow picker drops Size too so file names never collapse.
+        let tiny_cols = Rect::new(PAD, 0.0, 260.0 - 2.0 * PAD, COLS_H);
+        let tiny = pick_columns(tiny_cols, true);
+        assert!(tiny.name_w >= 120.0, "tiny name_w={}", tiny.name_w);
+        assert!(tiny.size_x.is_none() && tiny.date_x.is_none());
+        // Normal 1280x800 picker width (760px) keeps Name, Size and Modified.
+        let wide_cols = Rect::new(PAD, 0.0, 760.0 - 2.0 * PAD, COLS_H);
+        let wide = pick_columns(wide_cols, true);
+        assert!(wide.name_w >= 250.0, "wide name_w={}", wide.name_w);
+        assert!(wide.size_x.is_some() && wide.date_x.is_some());
+
+        let mut page = Page::new(true);
+        page.refresh();
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (w, h) in [(368_u32, 432_u32), (760_u32, 560_u32)] {
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let r = Rect::new(0.0, 0.0, w as f32, h as f32);
+            page.draw_pick(&mut p, &pal, r, 13.5, 12.0, false);
+            let cols = pick_columns(Rect::new(PAD, 0.0, w as f32 - 2.0 * PAD, COLS_H), true);
+            let row_y = (HEAD_H + COLS_H + ROW_H * 0.5) as usize;
+            let x0 = cols.name_x.ceil() as usize;
+            let x1 = (cols.name_x + cols.name_w.min(100.0)).floor() as usize;
+            let bg = [pal.page[0], pal.page[1], pal.page[2]];
+            let has_ink = ((row_y - 6)..=(row_y + 6)).any(|y| {
+                (x0..x1).any(|x| {
+                    let o = (y * w as usize + x) * 4;
+                    bmp.pixels[o..o + 3] != bg
+                })
+            });
+            assert!(has_ink, "no file name ink drawn at {w}x{h}");
+        }
+    }
+}
+
+const PICK_SIZE_W: f32 = 90.0;
+const PICK_DATE_W: f32 = 170.0;
+const PICK_MIN_NAME_W: f32 = 140.0;
+
+#[derive(Clone, Copy, Debug)]
+struct PickCols {
+    name_x: f32,
+    name_w: f32,
+    size_x: Option<f32>,
+    date_x: Option<f32>,
+}
+
+fn pick_columns(cols: Rect, pick: bool) -> PickCols {
+    let name_x = cols.x + if pick { 64.0 } else { 36.0 };
+    let avail = (cols.right() - name_x).max(0.0);
+    if avail >= PICK_MIN_NAME_W + 8.0 + PICK_SIZE_W + 12.0 + PICK_DATE_W {
+        let date_x = cols.right() - PICK_DATE_W;
+        let size_x = date_x - PICK_SIZE_W - 12.0;
+        PickCols { name_x, name_w: (size_x - name_x - 8.0).max(0.0), size_x: Some(size_x), date_x: Some(date_x) }
+    } else if avail >= PICK_MIN_NAME_W + 8.0 + PICK_SIZE_W + if pick { 20.0 } else { 0.0 } {
+        let size_x = cols.right() - PICK_SIZE_W - if pick { 20.0 } else { 0.0 };
+        PickCols { name_x, name_w: (size_x - name_x - 8.0).max(0.0), size_x: Some(size_x), date_x: None }
+    } else {
+        PickCols { name_x, name_w: (avail - if pick { 20.0 } else { 8.0 }).max(0.0), size_x: None, date_x: None }
     }
 }

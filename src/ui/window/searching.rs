@@ -83,8 +83,8 @@ pub(super) struct PopGeo {
 const PANEL_W: f32 = 440.0;
 const PANEL_TOP: f32 = 1.0 + 16.0 + 20.0 + 12.0;
 const VALIDATION_H: f32 = 16.0;
-const PANEL_FIELDS: f32 = 5.0 * 60.0 + VALIDATION_H + 42.0 + 60.0;
-const PANEL_FOOT: f32 = 28.0 + 16.0 + 1.0;
+const PANEL_FIELDS: f32 = 5.0 * 60.0 + VALIDATION_H + 42.0 + 48.0;
+const PANEL_FOOT: f32 = 12.0 + 28.0 + 16.0 + 1.0;
 const PANEL_H: f32 = PANEL_TOP + PANEL_FIELDS + PANEL_FOOT;
 const EXTRA_ROW_H: f32 = 60.0 + VALIDATION_H;
 const DATE_RANGES: [(&str, Option<i64>); 4] = [
@@ -794,33 +794,42 @@ impl Shell {
                     let lead = Rect::new(r.x, r.y, LEAD, r.h);
                     let (mut tx, cy) = (r.x + LEAD, r.cy());
                     let mut hint = String::new();
+                    let mut hint_max: Option<f32> = None;
                     match row.item {
                         PopItem::Sugg(i) => match &self.sx.rows[i] {
                             Suggestion::Person { name, email } => {
                                 let shown = if name.trim().is_empty() { email.as_str() } else { name.as_str() };
                                 let letter = shown.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
                                 mlist::draw_tile(p, &self.col, Rect::new(lead.cx() - 10.0, lead.cy() - 10.0, 20.0, 20.0), shown, &letter);
-                                tx += p.text(Face::Ui, m.text, tx, cy, "Search mail from ", pal.text, 400.0);
-                                p.text(Face::Semibold, m.text, tx, cy, shown, pal.text, r.right() - tx - 140.0);
-                                if shown != email.as_str() { hint = email.clone(); }
+                                tx += p.text(Face::Ui, m.text, tx, cy, "Search mail from ", pal.text, (r.right() - 12.0 - tx).max(0.0));
+                                let avail = (r.right() - 12.0 - tx).max(0.0);
+                                let name_full = p.measure(Face::Semibold, m.text, shown);
+                                let email_full = if shown != email.as_str() { p.measure(Face::Ui, m.text_small, email) } else { 0.0 };
+                                let (name_w, email_w) = person_row_widths(avail, name_full, email_full);
+                                p.text(Face::Semibold, m.text, tx, cy, shown, pal.text, name_w);
+                                if shown != email.as_str() && email_w > 0.0 {
+                                    hint = email.clone();
+                                    hint_max = Some(email_w);
+                                }
                             }
                             Suggestion::Recent(q) => {
                                 p.icon(icons::RECENT, 16.0, lead.cx(), lead.cy(), pal.muted);
-                                p.text(Face::Ui, m.text, tx, cy, q, pal.text, r.right() - tx - 40.0);
+                                p.text(Face::Ui, m.text, tx, cy, q, pal.text, (r.right() - tx - 40.0).max(0.0));
                             }
                         },
                         PopItem::Saved(i) => {
                             let s = &self.sx.saved[i];
                             p.icon(icons::SEARCH, 16.0, lead.cx(), lead.cy(), pal.muted);
                             // the cross and the pencil sit at the right end
-                            let room = r.right() - tx - 36.0 - 32.0 - 12.0;
+                            let room = (r.right() - tx - 36.0 - 32.0 - 12.0).max(0.0);
                             let used = p.text(Face::Semibold, m.text, tx, cy, &s.name, pal.text, room * 0.6);
                             p.text(Face::Ui, m.text_small, tx + used + 8.0, cy, &s.query, pal.faint, (room - used - 8.0).max(0.0));
                         }
                         _ => {
                             p.icon(icons::SLIDERS, 16.0, lead.cx(), lead.cy(), pal.muted);
-                            p.text(Face::Ui, m.text, tx, cy, "Search filters\u{2026}", pal.text, 300.0);
                             hint = "Ctrl+Shift+F".into();
+                            let hw = p.measure(Face::Ui, m.text_small, &hint);
+                            p.text(Face::Ui, m.text, tx, cy, "Search filters\u{2026}", pal.text, (r.right() - 12.0 - hw - 8.0 - tx).max(0.0));
                         }
                     }
                     if let Some(xr) = row.x_r {
@@ -838,7 +847,14 @@ impl Shell {
                             _ => {}
                         }
                     }
-                    if !hint.is_empty() { p.text_right(Face::Ui, m.text_small, r.right() - 12.0, cy, &hint, pal.faint); }
+                    if !hint.is_empty() {
+                        if let Some(max_w) = hint_max {
+                            let w = p.measure(Face::Ui, m.text_small, &hint).min(max_w);
+                            p.text(Face::Ui, m.text_small, r.right() - 12.0 - w, cy, &hint, pal.faint, max_w);
+                        } else {
+                            p.text_right(Face::Ui, m.text_small, r.right() - 12.0, cy, &hint, pal.faint);
+                        }
+                    }
                     // (the cross goes first in `items` so it wins the hit test over its row)
                     items.push((row.item, r));
                 }
@@ -1274,7 +1290,10 @@ impl Shell {
         p.restore(clip);
         panel.scroll_bar.draw(p, &pal, panel.scroll_extent(), panel.fields_rect.contains(px, py));
         // Save search, Cancel and Search
-        cy = footer_y;
+        if panel.scroll_limit() > 0.0 {
+            p.fill(Rect::new(x + 1.0, footer_y, pw - 2.0, 1.0), pal.popup_line);
+        }
+        cy = footer_y + 12.0;
         let save_label = if panel.editing.is_some() { "Update saved search" } else { "Save search" };
         let vw = button::width(p, save_label, button::Kind::Secondary);
         let sw = button::width(p, "Search", button::Kind::Primary);
@@ -1462,9 +1481,96 @@ fn fit_filter_chips(widths: &[f32], available: f32, overflow: f32, pin_account: 
     (shown, hidden)
 }
 
+fn person_row_widths(avail: f32, name_full: f32, email_full: f32) -> (f32, f32) {
+    const GAP: f32 = 12.0;
+    const MIN_EMAIL: f32 = 24.0;
+    if avail <= 0.0 { return (0.0, 0.0); }
+    if email_full <= 0.0 { return (avail, 0.0); }
+    if name_full + GAP + email_full <= avail { return (name_full, email_full); }
+    let room = (avail - GAP).max(0.0);
+    if room < MIN_EMAIL { return (avail, 0.0); }
+    let (name_w, email_w) = if name_full <= room * 0.5 {
+        (name_full, room - name_full)
+    } else if email_full <= room * 0.5 {
+        (room - email_full, email_full)
+    } else {
+        let nw = (room * 0.45).floor();
+        (nw, room - nw)
+    };
+    if email_w < MIN_EMAIL { (avail, 0.0) } else { (name_w, email_w) }
+}
+
 #[test]
 fn filter_overflow_keeps_account_visible_and_reveals_every_hidden_chip() {
     let widths = [190.0, 100.0, 70.0, 75.0, 60.0];
     assert_eq!(fit_filter_chips(&widths, 215.0, 65.0, true), (vec![146.0], 4));
     assert_eq!(fit_filter_chips(&widths, 540.0, 65.0, true), (widths.to_vec(), 0));
+}
+
+#[test]
+fn search_filters_panel_pins_footer_and_scrolls_fields_at_smallest_and_normal_sizes() {
+    let btn = Rect::new(340.0, 44.0, 76.0, 28.0);
+    for (w, h, expects_scroll) in [(520.0, 480.0, true), (1280.0, 800.0, false)] {
+        let mut panel = Panel::new("");
+        let pw = PANEL_W.min(w - 16.0);
+        let (x, y) = filters_panel_origin(btn, (w, h), (pw, PANEL_H));
+        let rect = Rect::new(x, y, pw, PANEL_H.min(h - y - 8.0));
+        let footer_y = rect.bottom() - PANEL_FOOT;
+        let fields_y = y + PANEL_TOP;
+        panel.rect = rect;
+        panel.fields_rect = Rect::new(x + 1.0, fields_y, pw - 2.0, (footer_y - fields_y).max(0.0));
+        let limit = panel.scroll_limit();
+        assert_eq!(limit > 0.0, expects_scroll, "size {w}x{h}: limit={limit}");
+        // Footer buttons sit inside the window and below fields_rect.
+        let btn_y = footer_y + 12.0;
+        let save = Rect::new(x + 17.0, btn_y, 96.0, tk::BTN_H_SMALL);
+        let search = Rect::new(x + pw - 17.0 - 72.0, btn_y, 72.0, 28.0);
+        let cancel = Rect::new(search.x - 8.0 - 72.0, btn_y, 72.0, tk::BTN_H_SMALL);
+        for (hit, r) in [(PHit::Save, save), (PHit::Cancel, cancel), (PHit::Search, search)] {
+            assert!(r.y >= panel.fields_rect.bottom(), "{hit:?} overlaps fields at {w}x{h}");
+            assert!(r.bottom() <= h && r.x >= 0.0 && r.right() <= w, "{hit:?} outside {w}x{h}: {r:?}");
+        }
+        // Save as sits at the bottom of PANEL_FIELDS; scrolling to scroll_limit brings it into fields_rect.
+        let save_as_top = fields_y + (PANEL_FIELDS - 48.0) - limit;
+        let save_as_field = Rect::new(x + 17.0, save_as_top + 20.0, pw - 34.0, 28.0);
+        panel.scroll = limit;
+        panel.geo = vec![
+            (PHit::Field(F_NAME), save_as_field),
+            (PHit::Save, save),
+            (PHit::Cancel, cancel),
+            (PHit::Search, search),
+        ];
+        assert!(save_as_field.y >= panel.fields_rect.y && save_as_field.bottom() <= panel.fields_rect.bottom(),
+            "Save as clipped at {w}x{h}: {save_as_field:?} vs {:?}", panel.fields_rect);
+        assert_eq!(panel.at(save_as_field.cx(), save_as_field.cy()), Some(PHit::Field(F_NAME)));
+        assert_eq!(panel.at(save.cx(), save.cy()), Some(PHit::Save));
+        assert_eq!(panel.at(cancel.cx(), cancel.cy()), Some(PHit::Cancel));
+        assert_eq!(panel.at(search.cx(), search.cy()), Some(PHit::Search));
+    }
+}
+
+#[test]
+fn people_search_rows_never_overlap_name_and_long_address() {
+    let mut bmp = mdshared_text::Bitmap::new(600, 40);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let m = Metrics::DEFAULT;
+    let name = "Alexandra Montgomery-Whitaker";
+    let email = "alexandra.montgomery.whitaker@long-corporate-domain.example.org";
+    let prefix_w = p.measure(Face::Ui, m.text, "Search mail from ");
+    let name_full = p.measure(Face::Semibold, m.text, name);
+    let email_full = p.measure(Face::Ui, m.text_small, email);
+    // 520x480 dropdown width (~340px) and 1280x800 dropdown width (POP_W = 540px).
+    for row_w in [320.0_f32, 380.0, POP_W - 2.0 * PAD - 2.0] {
+        let tx = LEAD + prefix_w;
+        let avail = (row_w - 12.0 - tx).max(0.0);
+        let (name_w, email_w) = person_row_widths(avail, name_full, email_full);
+        assert!(name_w > 0.0, "row_w={row_w}: name hidden");
+        if email_w > 0.0 {
+            let name_end = tx + name_w;
+            let email_start = row_w - 12.0 - email_full.min(email_w);
+            assert!(email_start >= name_end + 12.0 - 0.5,
+                "row_w={row_w}: email starts at {email_start} before name ends at {name_end}");
+        }
+    }
 }
