@@ -603,6 +603,8 @@ pub struct Page {
     /// Per-field in-flight writes (by task id) to ignore stale pushes and revert only failed fields.
     in_flight_tasks: HashMap<String, InFlightTaskFields>,
     in_flight_seq: u64,
+    #[cfg(test)]
+    task_flags_drawn: Vec<(String, Rect)>,
     /// The panel of that task (its fields).
     pub task_panel: Option<TaskPanel>,
     pub(super) task_notes: std::rc::Rc<std::cell::RefCell<TaskNotes>>,
@@ -808,7 +810,7 @@ impl Page {
             scope_calendars: vec![], scope_me: vec![], pending_editor_delete: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_compact_list: false, task_flash: None, in_flight_tasks: HashMap::new(), in_flight_seq: 0, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_compact_list: false, task_flash: None, in_flight_tasks: HashMap::new(), in_flight_seq: 0, #[cfg(test)] task_flags_drawn: Vec::new(), task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
@@ -3906,6 +3908,8 @@ impl Page {
     }
 
     fn draw_tasks(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, focused: bool) {
+        #[cfg(test)]
+        self.task_flags_drawn.clear();
         let compact = compact_task_pane(body.w);
         if !compact {
             self.task_compact_list = false;
@@ -4070,6 +4074,8 @@ impl Page {
                         }
                         if high_prio && x + 14.0 <= right {
                             p.icon(icons::FLAG, 14.0, x + 7.0, y2, pal.accent);
+                            #[cfg(test)]
+                            self.task_flags_drawn.push((t.id.clone(), Rect::new(x, y2 - 7.0, 14.0, 14.0)));
                             x += 22.0;
                         }
                         if !row_notes.is_empty() && right - x >= 24.0 {
@@ -4080,6 +4086,8 @@ impl Page {
                     let mut right = row.right() - 12.0;
                     if high_prio && right - tx - TASK_TITLE_MIN_W >= 22.0 {
                         p.icon(icons::FLAG, 14.0, right - 7.0, row.cy(), pal.accent);
+                        #[cfg(test)]
+                        self.task_flags_drawn.push((t.id.clone(), Rect::new(right - 14.0, row.cy() - 7.0, 14.0, 14.0)));
                         right -= 22.0;
                     }
                     let cw = (p.measure(Face::Ui, m.text_small, &t.due) + 24.0).min(right - tx - TASK_TITLE_MIN_W - 8.0);
@@ -6753,6 +6761,10 @@ mod tests {
         }
     }
 
+    fn task_flag_rect(p: &Page, id: &str) -> Option<Rect> {
+        p.task_flags_drawn.iter().find(|(i, _)| i == id).map(|(_, r)| *r)
+    }
+
     #[test]
     fn fx_tasks_responsive_high_priority_flag_in_wide_and_stacked_rows() {
         let mut p = many_tasks();
@@ -6761,21 +6773,19 @@ mod tests {
         // Wide (1280 px, one line): High-priority t1 draws accent flag on the right; Normal-priority t3 does not.
         let wide = fixloop_draw(&mut p, 1280, 800, 284.0);
         let r1 = task_row(&p, "t1");
-        let r3 = task_row(&p, "t3");
-        let flag_wide_1 = Rect::new(r1.right() - 28.0, r1.y + 8.0, 20.0, r1.h - 16.0);
-        let flag_wide_3 = Rect::new(r3.right() - 28.0, r3.y + 8.0, 20.0, r3.h - 16.0);
-        assert!(has_color_in(&wide, flag_wide_1, pal.accent, 24), "wide High-priority row draws the flag");
-        assert!(!has_color_in(&wide, flag_wide_3, pal.accent, 24), "wide Normal-priority row has no flag");
+        let f1 = task_flag_rect(&p, "t1").expect("wide High-priority row lays out the flag");
+        assert!(f1.x > r1.cx() && (f1.cy() - r1.cy()).abs() <= 1.0, "wide flag sits centered on the right");
+        assert!(has_color_in(&wide, f1, pal.accent, 24), "wide High-priority flag paints in accent ink");
+        assert!(task_flag_rect(&p, "t3").is_none(), "wide Normal-priority row has no flag");
 
         // Stacked (800 px with t4 open so neither t1 nor t3 is selected): flag sits on the second line of t1.
         p.select_task(Some("t4".into()));
         let stacked = fixloop_draw(&mut p, 800, 600, 52.0);
         let s1 = task_row(&p, "t1");
-        let s3 = task_row(&p, "t3");
-        let bottom_1 = Rect::new(s1.x + 40.0, s1.cy(), s1.w - 52.0, s1.h / 2.0);
-        let bottom_3 = Rect::new(s3.x + 40.0, s3.cy(), s3.w - 52.0, s3.h / 2.0);
-        assert!(has_color_in(&stacked, bottom_1, pal.accent, 24), "stacked High-priority row draws the flag on line 2");
-        assert!(!has_color_in(&stacked, bottom_3, pal.accent, 24), "stacked Normal-priority row has no flag");
+        let sf1 = task_flag_rect(&p, "t1").expect("stacked High-priority row lays out the flag on line 2");
+        assert!(sf1.y >= s1.cy() - 2.0 && sf1.bottom() <= s1.bottom(), "stacked flag sits on the second line");
+        assert!(has_color_in(&stacked, sf1, pal.accent, 24), "stacked High-priority flag paints in accent ink");
+        assert!(task_flag_rect(&p, "t3").is_none(), "stacked Normal-priority row has no flag");
     }
 
     #[test]
@@ -6973,16 +6983,16 @@ mod tests {
         let bmp = fixloop_draw(&mut p, 800, 600, 52.0);
         let tp = p.task_panel.as_ref().unwrap();
         assert!(!tp.title_edited() && !tp.notes_edited() && !tp.priority_edited(), "opening does not mark fields edited");
-        let r3 = task_row(&p, "t3");
         let pal = crate::ui::metrics::Colours::new(false).pal;
-        let bottom = Rect::new(r3.x + 40.0, r3.cy(), r3.w - 52.0, r3.h / 2.0);
-        assert!(has_color_in(&bmp, bottom, pal.accent, 24), "occurrence High-priority flag is preserved on open");
+        let flag_box = task_flag_rect(&p, "t3").expect("occurrence High-priority flag is preserved on open");
+        assert!(has_color_in(&bmp, flag_box, pal.accent, 24), "occurrence High-priority flag paints in accent ink");
 
-        // Explicitly changing priority in the panel overrides the preview.
+        // Explicitly changing priority in the panel overrides the preview and removes the flag.
         p.task_panel.as_mut().unwrap().set_priority(3);
         assert!(p.task_panel.as_ref().unwrap().priority_edited());
         let after = fixloop_draw(&mut p, 800, 600, 52.0);
-        assert!(!has_color_in(&after, bottom, pal.accent, 24), "explicit priority edit updates the row preview");
+        assert!(task_flag_rect(&p, "t3").is_none(), "explicit priority edit removes the High-priority flag");
+        assert!(!has_color_in(&after, flag_box, pal.accent, 24), "explicit priority edit clears the flag pixels");
     }
 
     #[test]
@@ -7080,7 +7090,8 @@ mod tests {
             Rect::new(52.0, 40.0, 748.0, 560.0), Rect::new(0.0, 0.0, 800.0, 600.0), &Metrics::DEFAULT, false);
         let r1 = task_row(&p, "t1");
         assert!(has_color_in(&bmp, Rect::new(r1.x, r1.y + 10.0, 4.0, r1.h - 20.0), dark_cols.pal.accent, 18), "dark mode draws accent bar");
-        assert!(has_color_in(&bmp, Rect::new(r1.x + 40.0, r1.cy(), r1.w - 52.0, r1.h / 2.0), dark_cols.pal.accent, 24), "dark mode draws High-priority flag");
+        let dark_flag = task_flag_rect(&p, "t1").expect("dark mode lays out High-priority flag");
+        assert!(has_color_in(&bmp, dark_flag, dark_cols.pal.accent, 24), "dark mode draws High-priority flag");
 
         // Flash expiry: once elapsed >= 1.6 s, drawing clears task_flash.
         p.back_from_task_panel();
