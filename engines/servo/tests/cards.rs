@@ -83,7 +83,7 @@ fn twenty_cards_open_on_one_servo() {
         let r = 40 + (i * 9) % 200;
         let g = 80 + (i * 13) % 150;
         let html = format!(
-            "<!doctype html><html><head><meta charset=utf-8><style>body{{margin:0;background:rgb({r},{g},180);font-family:sans-serif}}</style></head>\
+            "<!doctype html><html><head><meta charset=utf-8><style>html,body{{margin:0;background:rgb({r},{g},180);font-family:sans-serif}}</style></head>\
 <body><h3>Card {i}</h3><p>Conversation message {i} rendered on the shared Servo instance.</p><table><tr><td>A</td><td>{i}</td></tr></table></body></html>"
         );
         let serial = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
@@ -100,7 +100,7 @@ fn twenty_cards_open_on_one_servo() {
         for ev in batch {
             if ev.kind == abi::EV_LOADED {
                 loaded.insert(ev.view);
-            } else if ev.kind == abi::EV_FRAME {
+            } else if ev.kind == abi::EV_FRAME && loaded.contains(&ev.view) {
                 framed.insert(ev.view);
             }
         }
@@ -108,7 +108,30 @@ fn twenty_cards_open_on_one_servo() {
     }
     let elapsed = t0.elapsed();
     assert_eq!(loaded.len(), CARDS, "all {CARDS} cards loaded (got {})", loaded.len());
-    assert_eq!(framed.len(), CARDS, "all {CARDS} cards painted (got {})", framed.len());
+    assert_eq!(framed.len(), CARDS, "all {CARDS} cards painted after load (got {})", framed.len());
+
+    // Wait briefly if any card's first post-load frame was still the blank white paint
+    let color_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut all_match = true;
+        for (i, &v) in views.iter().enumerate() {
+            let mut frame = abi::Frame::EMPTY;
+            assert!(unsafe { (api.frame)(v, &mut frame) }, "card {v} has a frame");
+            let px = unsafe { std::slice::from_raw_parts(frame.pixels, (frame.stride * frame.height) as usize) };
+            let at = &px[(280 * frame.stride + 700 * 4) as usize..][..4];
+            let r = (40 + (i * 9) % 200) as u8;
+            let g = (80 + (i * 13) % 150) as u8;
+            if at != [180, g, r, 255] {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match || Instant::now() >= color_deadline {
+            break;
+        }
+        unsafe { (api.spin)() };
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let mut total_frame_bytes = 0usize;
     for (i, &v) in views.iter().enumerate() {
