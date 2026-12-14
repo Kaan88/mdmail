@@ -208,3 +208,7 @@ pub const KEY: &str = "M2.5 10a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0zM6.8 8.2L13 2
 pub const WARN: &str = "M8 2.2l6.2 10.9a.6 .6 0 0 1-.5 .9H2.3a.6 .6 0 0 1-.5-.9zM8 6.4v3.4M7.825 11.7a.175 .175 0 1 0 .35 0a.175 .175 0 1 0-.35 0z";
 /// docs/mockups/icons.css
 pub const PLAY: &str = "M4.5 3l8.5 5-8.5 5z";
+/// docs/mockups/icons.css (`ic-external`): open draft in a window of its own.
+pub const EXTERNAL: &str = "M7 3H3.5a.5 .5 0 0 0-.5 .5v9a.5 .5 0 0 0 .5 .5h9a.5 .5 0 0 0 .5-.5V9M9.6 2.5h3.9v3.9M13.5 2.5l-6 6";
+/// docs/mockups/icons.css (`ic-back-to-window`): put draft back in the main window.
+pub const BACK_TO_WINDOW: &str = "M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5";

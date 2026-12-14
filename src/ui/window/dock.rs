@@ -78,14 +78,14 @@ impl Slot {
 
 /// What of the dock is under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DockHit { Chip(u64), Close(u64), Restore, Discard, Removed }
+pub(super) enum DockHit { Chip(u64), Close(u64), PopoutChip, PopoutClose, PopoutPutBack, Restore, Discard, Removed }
 
 #[derive(Default)]
 pub(super) struct Dock {
     pub slots: Vec<Slot>,
     pub(super) protected_drafts: Arc<jmap::ProtectedDrafts>,
     seq: u64,
-    hits: Vec<(DockHit, Rect)>,
+    pub(super) hits: Vec<(DockHit, Rect)>,
     hover: Option<DockHit>,
     pressed: Option<DockHit>,
     /// The autosave generation of each upload on its way (one entry per upload).
@@ -119,10 +119,10 @@ impl Dock {
 }
 
 impl Shell {
-    /// The dock shows: drafts are parked (or recovered drafts are offered) and the mail view is
-    /// on screen.
+    /// The dock shows: a draft is open in its own window, drafts are parked (or recovered drafts
+    /// are offered) and the mail view is on screen.
     pub(super) fn dock_shown(&self) -> bool {
-        (!self.dock.slots.is_empty() || !self.dock.recovered.is_empty() || self.dock.removed_recovery)
+        (self.composer_popped_out() || !self.dock.slots.is_empty() || !self.dock.recovered.is_empty() || self.dock.removed_recovery)
             && self.view == RailItem::Mail && self.has_folders() && !self.signed_out()
     }
 
@@ -183,6 +183,7 @@ impl Shell {
         out.operation_scope = Some(k.recovery.clone());
         let doc = crate::rte::doc();
         self.suspend_writing(cx);
+        self.close_popout_host();
         let Some(mut comp) = self.composer.take() else { return true };
         comp.cancel_body_ime(cx);
         self.dock.seq += 1;
@@ -1084,6 +1085,9 @@ impl Shell {
                     match p {
                         DockHit::Chip(id) => self.resume(cx, id),
                         DockHit::Close(id) => self.dock_close(cx, id),
+                        DockHit::PopoutChip => self.raise_popout_window(cx),
+                        DockHit::PopoutClose => self.compose_close(cx),
+                        DockHit::PopoutPutBack => self.put_back_composer(cx),
                         DockHit::Restore => self.recovery_restore(cx),
                         DockHit::Removed => self.manage_accounts(cx),
                         DockHit::Discard => self.ask_open(super::folder_menu::Ask::Recovered(
@@ -1110,6 +1114,12 @@ impl Shell {
                 (format!("dock:{id}"), what)
             }
             DockHit::Close(id) => (format!("dockx:{id}"), "Close (it stays in Drafts)".into()),
+            DockHit::PopoutChip => ("dock:popout".into(), "Bring the window with the draft to the front".into()),
+            DockHit::PopoutClose => ("dockx:popout".into(), "Close that window (the draft is kept)".into()),
+            DockHit::PopoutPutBack => {
+                let inline = self.composer.as_ref().is_some_and(|c| c.inline.is_some());
+                ("dock:putback".into(), compose_win::put_back_tip(inline, false))
+            }
             DockHit::Removed => ("dock-removed".into(), "Recover drafts from removed accounts".into()),
             DockHit::Restore => ("dock-restore".into(), "Put them back as drafts and save them".into()),
             DockHit::Discard => ("dock-discard".into(), "Drop them for good".into()),
@@ -1158,6 +1168,68 @@ impl Shell {
             self.dock.hits.push((DockHit::Removed, r));
             x = r.right() + 8.0;
         }
+        if self.composer_popped_out() {
+            if let Some(c) = self.composer.as_ref() {
+                let label = parked::chip_label(&c.text(composer::Fld::Subject), &c.title);
+                let (note_str, note_err) = compose_win::popout_chip_note(c, self.dock.uploading(c.gen));
+                let put_back_label = "Put back";
+                let pb_w = (p.measure(Face::Ui, m.text_small, put_back_label).ceil() + 20.0).max(60.0);
+                let hint = "Open in its own window";
+                let hint_w = p.measure(Face::Ui, m.text_small, hint).ceil();
+                let avail = (area.right() - 12.0 - x).max(0.0);
+                let lw = p.measure(Face::Ui, m.text, &label);
+                let nw = if note_str.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &note_str).min(120.0) + 8.0 };
+                let natural_chip_w = (12.0 + 16.0 + 8.0 + lw + nw + 4.0 + CHIP_X + 4.0).min(360.0);
+                let show_hint = avail >= natural_chip_w + 10.0 + hint_w + 10.0 + pb_w;
+                let reserved = 10.0 + pb_w + if show_hint { 10.0 + hint_w } else { 0.0 };
+                let chip_w = natural_chip_w.min((avail - reserved).max(100.0)).min((avail - pb_w - 8.0).max(0.0));
+                if chip_w >= 64.0 {
+                    let chip = Rect::new(x, cy - CHIP_H / 2.0, chip_w, CHIP_H);
+                    let hot = self.dock.hover == Some(DockHit::PopoutChip);
+                    let fill = if hot { pal.hover } else { mix(pal.page, pal.text, 0.05) };
+                    p.frame(chip, CHIP_H / 2.0, fill, pal.line);
+                    let glyph = composer::title_glyph(&c.title, &c.of);
+                    p.icon(glyph, 14.0, chip.x + 12.0 + 7.0, cy, pal.muted);
+                    let tx = chip.x + 12.0 + 16.0 + 8.0;
+                    let show_note = !note_str.is_empty() && chip.right() - CHIP_X - 8.0 - tx > nw + 44.0;
+                    let used_nw = if show_note { nw } else { 0.0 };
+                    let room = (chip.right() - CHIP_X - 8.0 - used_nw - tx).max(0.0);
+                    let drawn = p.text(Face::Ui, m.text, tx, cy, &label, pal.text, room);
+                    if show_note {
+                        let ink = if note_err { pal.danger } else { pal.muted };
+                        p.text(Face::Ui, m.text_small, tx + drawn + 8.0, cy, &note_str, ink, used_nw);
+                    }
+                    let xr = Rect::new(chip.right() - CHIP_X - 4.0, cy - CHIP_X / 2.0, CHIP_X, CHIP_X);
+                    if self.dock.hover == Some(DockHit::PopoutClose) { p.rbox(xr, CHIP_X / 2.0, mix(pal.hover, pal.text, 0.08)); }
+                    p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
+                    self.dock.hits.push((DockHit::PopoutChip, chip));
+                    self.dock.hits.push((DockHit::PopoutClose, xr));
+                    x = chip.right() + 10.0;
+                }
+                if show_hint {
+                    p.text(Face::Ui, m.text_small, x, cy, hint, pal.muted, hint_w + 2.0);
+                    x += hint_w + 10.0;
+                }
+                let pbr = Rect::new(x, cy - CHIP_H / 2.0, pb_w.min((area.right() - 12.0 - x).max(0.0)), CHIP_H);
+                if pbr.w >= 32.0 {
+                    let look = button::Look {
+                        hovered: self.dock.hover == Some(DockHit::PopoutPutBack),
+                        pressed: self.dock.pressed == Some(DockHit::PopoutPutBack) && self.dock.hover == Some(DockHit::PopoutPutBack),
+                        disabled: c.busy.is_some(),
+                        ..Default::default()
+                    };
+                    button::draw(p, &pal, pbr, "", button::Kind::Subtle, look);
+                    let ink = if c.busy.is_some() { pal.faint } else { pal.text };
+                    p.text_center(Face::Ui, m.text_small, pbr, put_back_label, ink);
+                    self.dock.hits.push((DockHit::PopoutPutBack, pbr));
+                    x = pbr.right() + 8.0;
+                }
+                if !self.dock.slots.is_empty() && x + 16.0 < area.right() - 12.0 {
+                    p.fill(Rect::new(x + 2.0, cy - 10.0, 1.0, 20.0), pal.line);
+                    x += 12.0;
+                }
+            }
+        }
         let n = self.dock.slots.len();
         for (i, s) in self.dock.slots.iter().enumerate() {
             let label = parked::chip_label(&s.comp.text(composer::Fld::Subject), &s.comp.title);
@@ -1204,15 +1276,16 @@ impl Shell {
         if self.signed_out() { return Rect::new(0.0, 0.0, w, h); }
         let mail = self.view == RailItem::Mail && self.has_folders();
         let pane = if !mail { f.content }
-            else if let Some(k) = self.composer.as_ref() { if k.inline.is_some() { f.reader } else { f.content } }
+            else if self.composer_in_main() { if self.composer.as_ref().is_some_and(|k| k.inline.is_some()) { f.reader } else { f.content } }
             else if self.reader_shown() && !self.list_only() { f.reader } else { f.content };
         let dock = self.dock_shown().then(|| self.dock_rect(f).y);
-        let footer = if mail { self.composer_footer_top() } else { None };
+        let footer = if mail && self.composer_in_main() { self.composer_footer_top() } else { None };
         Rect::new(pane.x, 0.0, pane.w, toast_bottom(h, dock, footer, f.content.y + 80.0))
     }
 
     /// The top of the open composer's footer row (Send and its neighbours), as last drawn.
     pub(super) fn composer_footer_top(&self) -> Option<f32> {
+        if !self.composer_in_main() { return None; }
         let k = self.composer.as_ref()?;
         [composer::Part::Send, composer::Part::Schedule, composer::Part::Attach, composer::Part::FromFiles, composer::Part::Priority, composer::Part::Options, composer::Part::Discard]
             .iter().filter_map(|p| k.rect(*p)).map(|r| r.y).reduce(f32::min)

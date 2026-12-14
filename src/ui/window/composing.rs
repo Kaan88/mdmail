@@ -667,9 +667,10 @@ impl Shell {
     /// leave it beside an unrelated list. With the full composer, the folders and the search do
     /// the same. True when the event was refused (the composer could not be parked now).
     pub(super) fn inline_guard(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if !self.composer_in_main() { return false; }
         let full = self.comp_full();
-        let inline = self.composer.is_some() && !full;
-        if !inline_guard_on(self.view == RailItem::Mail, self.composer.is_some(), self.files.picker.is_some()) { return false; }
+        let inline = self.composer_in_main() && !full;
+        if !inline_guard_on(self.view == RailItem::Mail, self.composer_in_main(), self.files.picker.is_some()) { return false; }
         let f = self.frame(cx);
         let focus = self.focus.focused();
         // the full composer covers the list: only the folders and the search are beside it
@@ -689,9 +690,10 @@ impl Shell {
         hit
     }
 
-    /// A composer that takes the list's place too (everything but an inline reply).
+    /// A composer that takes the list's place too (everything docked in the main window except an
+    /// inline reply). A popped-out draft lives in its own window and leaves the main window free.
     pub(super) fn comp_full(&self) -> bool {
-        self.composer.as_ref().is_some_and(|k| self.list_only() || k.inline.is_none())
+        self.composer_in_main() && self.composer.as_ref().is_some_and(|k| self.list_only() || k.inline.is_none())
     }
 
 
@@ -699,6 +701,14 @@ impl Shell {
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
     /// has, so it counts as saved until edited.
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
+        // already open in its own window: bring that window to the front (never open a second copy)
+        if self.composer_popped_out()
+            && m["id"].as_str().is_some_and(|id| compose::snapshot().draft_id() == Some(id))
+            && self.same_draft_account(compose::snapshot().draft_account(), m["__sharedAccount"].as_str())
+        {
+            self.raise_popout_window(cx);
+            return;
+        }
         // already parked: it comes back from its slot (one composer per draft)
         if let Some(id) = self.parked_rich_draft(m) { return self.resume(cx, id); }
         if let Err(e) = compose::require_complete_body(m) {
@@ -1155,7 +1165,9 @@ impl Shell {
 
     /// Closes the composer (nothing saved here: see `compose_close`).
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>, discard_recovery: bool) {
+        let was_popped_out = self.popout.is_some();
         self.suspend_writing(cx);
+        self.close_popout_host();
         if let Some(mut k) = self.composer.take() {
             k.cancel_body_ime(cx);
             if discard_recovery && !k.recovery.is_empty() {
@@ -1168,6 +1180,15 @@ impl Shell {
         self.timers.cancel(Timer::SendWait);
         crate::autosave::reset();
         self.focus.focus(if self.list_shown() { Fid::List } else { Fid::Reader });
+        if was_popped_out && self.main_closed_while_popout {
+            self.main_closed_while_popout = false;
+            if !self.comp.quitting {
+                let setting = self.desk.close_override.unwrap_or_else(|| crate::desktop::Prefs::load().close_to_tray);
+                if !crate::ui::desk::hides_on_close(setting, self.desk.available()) {
+                    return self.quit(cx);
+                }
+            }
+        }
         cx.request_redraw_all();
     }
 
@@ -1626,8 +1647,7 @@ impl Shell {
             CPart::Attach => self.compose_attach(cx),
             CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },
             CPart::PopOut => {
-                if let Some(k) = self.composer.as_mut() { k.pop_out(); }
-                self.focus.focus(Fid::Comp(CPart::Body));
+                self.pop_out_composer(cx);
             }
             CPart::Templates => self.composer_templates(cx),
             CPart::Ai => self.open_writing(cx, writing::Entry::Open, false),
@@ -2972,7 +2992,8 @@ impl Shell {
                 o.operation_scope = Some(k.recovery.clone());
                 k.saved_without_from = o.from.is_empty();
                 let gen = crate::autosave::begin_save(key);
-                if close { k.busy = Some("Saving\u{2026}"); }
+                if close { k.busy = Some("Saving\u{2026}"); } else { k.save_note = "Saving\u{2026}".into(); k.save_error = false; }
+                self.mark_popout_dirty();
                 let protected = self.dock.protected_drafts.clone();
                 match &self.session {
                     Session::Live { client, .. } => {
@@ -3023,10 +3044,11 @@ impl Shell {
             if close && k.busy == Some("Saving\u{2026}") { k.busy = None; }
             match &r {
                 Ok(_) if cleanup_failed => { k.save_note = crate::recovery::CLEANUP_FAILED.into(); k.save_error = true; }
-                Ok(_) => { k.save_note = "Draft saved".into(); k.save_error = false; }
+                Ok(_) => { k.save_note = format!("Draft saved {}", chrono::Local::now().format("%H:%M")); k.save_error = false; }
                 Err(e) => { k.save_note = format!("Draft not saved: {e}"); k.save_error = true; }
             }
         }
+        self.mark_popout_dirty();
         if close && ok {
             self.composer_gone(cx, false);
             self.status = if cleanup_failed { crate::recovery::CLEANUP_FAILED.as_warning() } else { "Draft saved.".into() };
@@ -3044,7 +3066,7 @@ impl Shell {
     }
 
     /// Close: an untouched composer goes; one with content is saved as a draft first.
-    fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
             self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
@@ -3147,6 +3169,7 @@ impl Shell {
     /// Quits. A send still held for undo goes out on the server all the same: its greeting and
     /// sign-off count now.
     fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>, wait_for_learning: bool) {
+        self.close_popout_host();
         crate::writeq::global().begin_shutdown();
         self.cal_flush_task_ticks_now();
         self.cancel_transfer();
@@ -3314,6 +3337,7 @@ impl Shell {
             // the Files picker over the composer has the keyboard
             caret_on: focused && self.files.picker.is_none(),
             high_contrast: hc,
+            popped_out: false,
         };
         let live = matches!(self.session, Session::Live { .. });
         let pending = self.comp.ids_pending.is_some();
@@ -3369,7 +3393,7 @@ impl Shell {
                 let delivery = serde_json::json!({
                     "read_receipt": k.read_receipt, "request_dsn": k.request_dsn, "file_in": k.file_in,
                 });
-                serde_json::json!({
+                let mut state = serde_json::json!({
                     "open": true, "title": k.title, "of": k.of,
                     "from": compose::from_list().get(k.from_index), "to": k.text(Fld::To), "cc": k.text(Fld::Cc), "bcc": k.text(Fld::Bcc),
                     "chips": ([Fld::To, Fld::Cc, Fld::Bcc]).map(|f| k.chips(f).iter().map(|c| format!("{}{}{}", c.label, if c.kind == 2 { " (invalid)" } else if k.external(c) { " (external)" } else { "" }, if c.selected { " *" } else { "" })).collect::<Vec<_>>()),
@@ -3402,7 +3426,9 @@ impl Shell {
                     "warn": k.warn.as_ref().map(|w| format!("{:?}", w.kind)),
                     "writing": k.writing.is_some(),
                     "writing_popover": self.comp.writing_pop.is_some(),
-                }).to_string()
+                });
+                state["popout"] = serde_json::json!(self.composer_popped_out());
+                state.to_string()
             }
             // the answered message's attachments could not be copied in (as `carry_answered` marks
             // it when a copy fails): `composer missing <why>`
@@ -3418,6 +3444,16 @@ impl Shell {
                 "ok".into()
             }
             // park the open composer (a chip at the foot of the mail view), resume chip `n` (0 first)
+            "popout" => {
+                if self.composer.is_none() { return "no composer".into(); }
+                self.pop_out_composer(cx);
+                "ok".into()
+            }
+            "putback" => {
+                if !self.composer_popped_out() { return "not popped out".into(); }
+                self.put_back_composer(cx);
+                "ok".into()
+            }
             "park" => if self.park(cx) { format!("ok parked {}", self.dock.slots.len()) } else { format!("not parked: {}", self.status) },
             "fixture-parked-upload" if self.demo => {
                 let Some(slot) = self.dock.slots.first() else { return "error no parked draft".into() };

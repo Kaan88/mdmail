@@ -97,6 +97,10 @@ pub enum Msg {
     Instance(crate::instance::Request),
     /// A batch of avatar worker answers is ready.
     SenderPictures,
+    /// Input or lifecycle events queued from the popped-out composer window.
+    PopoutEvents,
+    /// Repaint the popped-out composer window after a frame that marked it dirty.
+    PopoutDraw,
     /// End the program (the automation channel's `tray quit`).
     Quit,
 }

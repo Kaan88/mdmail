@@ -78,6 +78,8 @@ pub enum Timer {
     /// Time limit for the WebView2 callbacks that create a reader or conversation page.
     #[cfg(windows)]
     WebStart,
+    /// The popped-out composer window's caret blink, flash ring and tooltip wake-up.
+    PopoutTick,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +110,7 @@ fn task_ticks_wait_four_seconds_after_the_latest_tick() {
 }
 
 impl Timer {
-    pub const ALL: [Timer; 29 + cfg!(windows) as usize] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::ScheduledFiling, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge,
+    pub const ALL: [Timer; 30 + cfg!(windows) as usize] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::ScheduledFiling, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge, Timer::PopoutTick,
         #[cfg(windows)]
         Timer::WebStart,
     ];
@@ -146,6 +148,7 @@ impl Timer {
             Timer::TaskTicks => "mdmail.task-ticks",
             Timer::CalImportResult => "mdmail.cal-import-result",
             Timer::PageHold => "mdmail.page-hold",
+            Timer::PopoutTick => "mdmail.popout-tick",
             #[cfg(windows)]
             Timer::WebStart => "mdmail.web-start",
         }
@@ -190,6 +193,7 @@ impl Timer {
             Timer::CalImportResult => crate::ui::cal_dialogs::IMPORT_RESULT_GRACE,
             // the caller names the moment (the hold's start and `PAGE_HOLD_MAX`)
             Timer::PageHold => Duration::from_millis(2500),
+            Timer::PopoutTick => Duration::from_millis(500),
             #[cfg(windows)]
             Timer::WebStart => Duration::from_secs(15),
         }
@@ -203,7 +207,7 @@ impl Timer {
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Updates => Policy::Repeat,
             Timer::TaskTicks => Policy::Debounce,
-            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::ScheduledFiling | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold => Policy::Once,
+            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::ScheduledFiling | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold | Timer::PopoutTick => Policy::Once,
         }
     }
 }

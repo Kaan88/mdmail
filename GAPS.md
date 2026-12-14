@@ -273,7 +273,7 @@ planned, or delete it:
 
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
   the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), a meeting card built around the next action, a Tasks
-  workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
+  workspace that fits the window, ~~Compose in a window of its own~~ (done: `fx-compose-window`, #TBD), pictures and code in the body, the smallest
   compose window, AI approval in a narrow window, and where settings are stored.
 - Done in 0.16.0 (#75): **Left-aligned Settings.** The seven redesigned pages (Account, Password & sign-in,
   Folders & tags, Out of office, Calendar, Contacts, Filters) use the same left inset as the older pages and keep
@@ -287,6 +287,7 @@ planned, or delete it:
 - Done in 0.16.0 (#76): **Keep reading when the window narrows** (`docs/mockups/fx-mail-narrow-reader.html`).
 - Done in 0.16.0 (#75): **Smallest window (520 × 480).** Attach from Files keeps file names, Search filters keep
   their footer in the window, People rows no longer overlap a long address, and the phishing warning shows in full.
+- Done in 0.16.0 (#TBD): **Compose in a window of its own** (`docs/mockups/fx-compose-window.html`).
 
 ## Later (0.16.0 reviews, 2026-12-14)
 

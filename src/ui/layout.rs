@@ -12,6 +12,71 @@ use mdshared_ui::host::Cx;
 use mdshared_ui::splitter::{Axis, Hold, Side, Splitter};
 use serde_json::{json, Value};
 
+/// Default and smallest size of the popped-out composer window, logical px.
+pub const COMPOSE_DEFAULT: (f32, f32) = (640.0, 640.0);
+pub const COMPOSE_MIN: (f32, f32) = super::MIN_SIZE;
+
+/// Remembered position and size of the popped-out composer window (desktop logical px).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ComposeWindow {
+    pub x: i32,
+    pub y: i32,
+    pub w: f32,
+    pub h: f32,
+    pub maximized: bool,
+}
+
+impl ComposeWindow {
+    fn from_json(v: &Value) -> Option<Self> {
+        let x = v["x"].as_i64()? as i32;
+        let y = v["y"].as_i64()? as i32;
+        let w = v["w"].as_f64()? as f32;
+        let h = v["h"].as_f64()? as f32;
+        if !w.is_finite() || !h.is_finite() { return None; }
+        Some(Self {
+            x, y,
+            w: w.clamp(COMPOSE_MIN.0, 8192.0).round(),
+            h: h.clamp(COMPOSE_MIN.1, 8192.0).round(),
+            maximized: v["maximized"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn to_json(self) -> Value {
+        json!({ "x": self.x, "y": self.y, "w": self.w.round(), "h": self.h.round(), "maximized": self.maximized })
+    }
+}
+
+/// First-time placement of the popped-out composer window: beside `main` (right first, then left,
+/// else offset inside `work`), sized to [`COMPOSE_DEFAULT`] clamped to `work`.
+pub fn place_compose_beside(main: Rect, work: Rect) -> ComposeWindow {
+    let w = COMPOSE_DEFAULT.0.min(work.w.max(COMPOSE_MIN.0)).max(COMPOSE_MIN.0.min(work.w));
+    let h = COMPOSE_DEFAULT.1.min(work.h.max(COMPOSE_MIN.1)).max(COMPOSE_MIN.1.min(work.h));
+    let gap = 12.0;
+    let right_x = main.right() + gap;
+    let left_x = main.x - gap - w;
+    let x = if right_x + w <= work.right() {
+        right_x
+    } else if left_x >= work.x {
+        left_x
+    } else {
+        (main.right() - w + 24.0).clamp(work.x, (work.right() - w).max(work.x))
+    };
+    let y = main.y.clamp(work.y, (work.bottom() - h).max(work.y));
+    ComposeWindow { x: x.round() as i32, y: y.round() as i32, w: w.round(), h: h.round(), maximized: false }
+}
+
+/// Restores a remembered compose window placement, keeping at least [`COMPOSE_MIN`] and fitting
+/// the window inside `work`.
+pub fn clamp_compose_placement(saved: &ComposeWindow, work: Rect) -> ComposeWindow {
+    let min_w = COMPOSE_MIN.0.min(work.w);
+    let min_h = COMPOSE_MIN.1.min(work.h);
+    let w = saved.w.clamp(min_w, work.w.max(min_w)).round();
+    let h = saved.h.clamp(min_h, work.h.max(min_h)).round();
+    let x = (saved.x as f32).clamp(work.x, (work.right() - w).max(work.x)).round() as i32;
+    let y = (saved.y as f32).clamp(work.y, (work.bottom() - h).max(work.y)).round() as i32;
+    ComposeWindow { x, y, w, h, maximized: saved.maximized }
+}
+
 /// What `shell.json` holds. A field that is missing or unreadable is the default.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Saved {
@@ -19,6 +84,7 @@ pub struct Saved {
     pub sidebar: Option<String>,
     pub list: Option<String>,
     pub assistant_width: Option<f32>,
+    pub compose_window: Option<ComposeWindow>,
 }
 
 impl Saved {
@@ -29,6 +95,7 @@ impl Saved {
         Saved {
             window: line("window"), sidebar: line("sidebar"), list: line("list"),
             assistant_width: v["assistantWidth"].as_f64().map(|w| assistant_width(w as f32)),
+            compose_window: ComposeWindow::from_json(&v["composeWindow"]),
         }
     }
 
@@ -38,6 +105,7 @@ impl Saved {
             if let Some(x) = x { v[k] = json!(x); }
         }
         if let Some(w) = self.assistant_width { v["assistantWidth"] = json!(assistant_width(w)); }
+        if let Some(cw) = self.compose_window { v["composeWindow"] = cw.to_json(); }
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 }
@@ -628,7 +696,7 @@ mod tests {
 
     #[test]
     fn saved_sizes_round_trip_and_bad_ones_are_dropped() {
-        let s = Saved { window: Some("w".into()), sidebar: Some("a:240;a".into()), list: None, assistant_width: None };
+        let s = Saved { window: Some("w".into()), sidebar: Some("a:240;a".into()), list: None, assistant_width: None, compose_window: None };
         assert_eq!(Saved::parse(&s.to_json()), s);
         assert_eq!(Saved::parse("not json"), Saved::default());
         assert_eq!(Saved::parse(r#"{"sidebar": 5, "list": ""}"#), Saved::default());
