@@ -286,8 +286,8 @@ enum Op {
     NewSubtask(String, String),
     /// Changes to a task: its id and the update.
     TaskPatch(String, serde_json::Map<String, Value>),
-    /// An answer to an invitation: the event, the user's participant id, the status, the note.
-    Rsvp { id: String, pid: String, status: String, note: Option<String> },
+    /// An answer to an invitation: the master event id and the scoped JMAP update patch.
+    Rsvp { id: String, patch: serde_json::Map<String, Value> },
     /// Changes to an event as a whole (another calendar, a colour of its own), no messages sent.
     EventPatch(String, serde_json::Map<String, Value>),
     EventColor(String, Option<String>, i32),
@@ -310,6 +310,10 @@ fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
             let name = p["name"].as_str().filter(|n| !n.trim().is_empty()).map(|s| s.trim().to_string()).unwrap_or_else(|| email.clone());
             let owner = p["roles"]["owner"] == true || (!org_addr.is_empty() && email.eq_ignore_ascii_case(org_addr));
             let is_me = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
+            if owner && organiser.is_none() {
+                organiser = Some((name, is_me));
+                continue;
+            }
             match p["participationStatus"].as_str().unwrap_or("needs-action") {
                 "accepted" => counts[0] += 1,
                 "tentative" => counts[1] += 1,
@@ -317,9 +321,7 @@ fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
                 _ => counts[3] += 1,
             }
             total += 1;
-            if owner && organiser.is_none() {
-                organiser = Some((name, is_me));
-            } else if !name.is_empty() {
+            if !name.is_empty() {
                 other_guests.push(name);
             }
         }
@@ -790,12 +792,8 @@ impl Shell {
         let mut cpf = self.cal.prefs.clone().unwrap_or_else(calendar::cal_prefs);
         // the mockups' grid shows events only
         if demo::mockups() { cpf.tasks_on_calendar = false; }
-        let me = self.cal_me();
         let has_events = self.cal.has_events();
         let Some(page) = self.cal.page.as_mut() else { return };
-        // the user's answers to invitations and compact meeting-card metadata (hover and click cards)
-        page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
-        page.card_meta = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), cal_card_meta(e, &me)))).collect();
         if !has_events {
             self.cal.expansion = None;
             self.cal.next_expansion = None;
@@ -803,6 +801,8 @@ impl Shell {
             page.agenda_extending = false;
             page.recurrence_limited = false;
             page.occs.clear();
+            page.rsvp_of.clear();
+            page.card_meta.clear();
             page.month_days = None;
             page.agenda.clear();
             page.tasks.clear();
@@ -869,6 +869,19 @@ impl Shell {
             }
         }
         page.occs = result.occs;
+        // Per-occurrence RSVP status and meeting-card metadata (resolved from each merged occurrence
+        // so rescheduled links, removed links, and occurrence-specific replies never leak master state).
+        page.rsvp_of.clear();
+        page.card_meta.clear();
+        for o in &page.occs {
+            if o.kind != 0 { continue; }
+            let Some(master) = self.cal.events.iter().find(|e| e["id"] == o.base.as_str()) else { continue };
+            let merged = Self::cal_merged(master, o.rid.as_deref());
+            if let Some((_, st, _)) = calendar::rsvp_in(&merged, &self.cal.cals, &self.cal.subs, &me) {
+                page.rsvp_of.insert(o.id.clone(), st);
+            }
+            page.card_meta.insert(o.id.clone(), cal_card_meta(&merged, &me));
+        }
         page.recurrence_limited = result.limited;
         page.month_days = result.month_days;
         page.agenda = result.agenda;
@@ -1011,40 +1024,28 @@ impl Shell {
         let o = page.occs.iter().find(|o| o.id == id)?;
         let master = self.cal.events.iter().find(|e| e["id"] == o.base.as_str())?;
         let cal = self.cal.cals.iter().find(|c| c["id"] == o.calendar.as_str());
-        let mut counts = [0usize; 4];
-        let mut guests = vec![];
         let me = self.cal_me();
-        let meta = cal_card_meta(&Self::cal_merged(master, o.rid.as_deref()), &me);
-        if let Some(ps) = master["participants"].as_object() {
+        let event = Self::cal_merged(master, o.rid.as_deref());
+        let meta = cal_card_meta(&event, &me);
+        let mut guests = vec![];
+        if let Some(ps) = event["participants"].as_object() {
             for p in ps.values() {
                 let email = calendar::participant_email(p);
                 let name = p["name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or(email.clone());
                 let (label, tone) = calendar::guest_status(p);
                 let owner = p["roles"]["owner"] == true;
-                match p["participationStatus"].as_str().unwrap_or("needs-action") {
-                    "accepted" => counts[0] += 1,
-                    "tentative" => counts[1] += 1,
-                    "declined" => counts[2] += 1,
-                    _ => counts[3] += 1,
-                }
                 let you = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
                 guests.push((if owner { format!("{name} (organiser)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
             }
         }
         // an organiser does not answer their own event
-        let waiting_me = calendar::participation_in(master, &me).is_some_and(|(_, st)| st == "needs-action");
-        let line = if !meta.guests_line.is_empty() {
-            meta.guests_line.clone()
-        } else {
-            [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "declined"), (counts[3], "waiting")].iter()
-                .filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ")
-        };
+        let waiting_me = calendar::participation_in(&event, &me).is_some_and(|(_, st)| st == "needs-action");
+        let line = meta.guests_line.clone();
         let repeat = recurrence::rules(&master).first().map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
-        let mine = if o.kind == 0 { calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me) } else { None };
+        let mine = if o.kind == 0 { calendar::rsvp_in(&event, &self.cal.cals, &self.cal.subs, &me) } else { None };
         // the Accept, Maybe and Decline buttons answer; without them (a calendar that does not let
         // the user answer) the organiser is reached by email
         let guests_note = if waiting_me && mine.is_none() { "You have not answered this invitation. This calendar does not let you answer here: reply to the organiser by email.".to_string() } else { String::new() };
-        let event = Self::cal_merged(master, o.rid.as_deref());
         let duration = if o.all_day { None } else {
             recurrence::occurrence_at(master, o.rid.as_deref()).and_then(|o| o.utc_span)
                 .and_then(|(start, end)| chrono::Duration::try_milliseconds(end - start))
@@ -1186,18 +1187,27 @@ impl Shell {
                 if let Some(pending) = self.cal.page.as_mut().map(Page::begin_task) { self.cal_act(cx, pending); }
                 self.cal_expand();
             }
-            Act::Rsvp(id, status, note) => {
+            Act::Rsvp(id, status, note, scope) => {
                 let me = self.cal_me();
                 let base = calendar::base_id(&id).to_string();
-                match self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|e| calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)) {
-                    Some((pid, prev_status, prev_note)) => {
-                        // the answer shows at once; the server sends the reply to the organizer
-                        calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &base, &pid, &status, note.as_deref());
+                let rid = calendar::rid_of(&id).map(String::from);
+                let resolved = self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|master| {
+                    let merged = Self::cal_merged(master, rid.as_deref());
+                    let (pid, prev_status, prev_note) = calendar::rsvp_in(&merged, &self.cal.cals, &self.cal.subs, &me)?;
+                    let prev_override = rid.as_deref().and_then(|r| recurrence::override_entry(master, r).map(|(_, v)| v.clone()));
+                    let patch = calendar::rsvp_patch_for(master, rid.as_deref(), scope, &pid, &status, note.as_deref());
+                    Some((pid, prev_status, prev_note, prev_override, patch))
+                });
+                match resolved {
+                    Some((pid, prev_status, prev_note, prev_override, patch)) => {
+                        if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
+                            apply_patch(ev, &patch);
+                        }
                         self.cal_expand();
                         let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
                         let undo = (prev_status != status || note.as_deref().is_some_and(|n| n != prev_note))
-                            .then(|| UndoOp::CalendarRsvp { id: base.clone(), pid: pid.clone(), status: prev_status, note: Some(prev_note) });
-                        self.cal_write_with(Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."), undo);
+                            .then(|| UndoOp::CalendarRsvp { id: base.clone(), rid, scope, pid, status: prev_status, note: Some(prev_note), prev_override });
+                        self.cal_write_with(Op::Rsvp { id: base, patch }, format!("{said} The organiser is told."), undo);
                     }
                     None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
                 }
@@ -1683,11 +1693,16 @@ impl Shell {
         self.cal_write_with(Op::Move { id, to, all_day, scope }, "Move undone.".into(), None);
     }
 
-    /// Undo of an invitation reply: restore the previous participationStatus immediately.
-    pub(super) fn cal_undo_rsvp(&mut self, id: String, pid: String, status: String, note: Option<String>) {
-        calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &id, &pid, &status, note.as_deref());
+    /// Undo of an invitation reply: restore the previous answer (and occurrence override state for scope 0).
+    pub(super) fn cal_undo_rsvp(&mut self, id: String, rid: Option<String>, scope: i32, pid: String, status: String, note: Option<String>, prev_override: Option<Value>) {
+        let base = calendar::base_id(&id).to_string();
+        let Some(patch) = self.cal.events.iter().find(|e| e["id"] == base.as_str())
+            .map(|master| calendar::rsvp_undo_patch(master, rid.as_deref(), scope, &pid, &status, note.as_deref(), prev_override)) else { return };
+        if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
+            apply_patch(ev, &patch);
+        }
         self.cal_expand();
-        self.cal_write_with(Op::Rsvp { id, pid, status, note }, "Reply undone.".into(), None);
+        self.cal_write_with(Op::Rsvp { id: base, patch }, "Reply undone.".into(), None);
     }
 
     fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
@@ -1862,7 +1877,7 @@ impl Shell {
                 let (list, t) = cal_extra::new_subtask(&parent, &title)?;
                 calendar::create_in(c, &list, t)
             }
-            Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
+            Op::Rsvp { id, patch } => calendar::rsvp_with_patch(c, &id, &patch),
             Op::EventColor(id, color, scope) => cal_editor::recolor(c, &id, &json!(color), scope),
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
         }.map(|_| 0)
@@ -2295,7 +2310,12 @@ impl Shell {
                 Ok(0)
             }
             // the loaded copy has the answer already (Act::Rsvp)
-            Op::Rsvp { id, pid, status, note } => { calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &id, &pid, &status, note.as_deref()); Ok(0) }
+            Op::Rsvp { id, patch } => {
+                if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == id.as_str()) {
+                    apply_patch(ev, &patch);
+                }
+                Ok(0)
+            }
             Op::EventColor(id, color, scope) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
                 let patch = cal_editor::color_patch(&self.cal.events[at], calendar::rid_of(&id), &json!(color), scope)?;
@@ -2775,7 +2795,8 @@ impl Shell {
                     let st = word(1).to_string();
                     if !["accepted", "tentative", "declined"].contains(&st.as_str()) { return "usage: cal rsvp ID accepted|tentative|declined [note]".into(); }
                     let note = arg.splitn(3, ' ').nth(2).map(String::from);
-                    Act::Rsvp(id, st, note)
+                    let scope = if calendar::rid_of(&id).is_some() { 0 } else { 2 };
+                    Act::Rsvp(id, st, note, scope)
                 }
                 None => return "error no such event".into(),
             },
@@ -4081,5 +4102,45 @@ mod undo_tests {
         assert!(move_undoable("s|2040-02-07T09:00:00", 0), "one occurrence is an override with the same id");
         assert!(!move_undoable("s|2040-02-07T09:00:00", 2), "a whole series gets new occurrence ids");
         assert!(!move_undoable("s|2040-02-07T09:00:00", 1), "this and following splits the series");
+    }
+
+    #[test]
+    fn cal_card_meta_excludes_organiser_from_guest_counts_and_avatars() {
+        use serde_json::json;
+        let me = vec!["robin@example.com".to_string()];
+        let part = |name: &str, email: &str, status: &str, owner: bool| json!({
+            "name": name, "calendarAddress": format!("mailto:{email}"),
+            "roles": if owner { json!({"owner": true, "attendee": true}) } else { json!({"attendee": true}) },
+            "participationStatus": status
+        });
+        // Organiser + 4 attendees => 4 guests (not 5), matching the 4 attendee avatars
+        let ev = json!({
+            "id": "e1",
+            "organizerCalendarAddress": "mailto:ada@example.com",
+            "participants": {
+                "p1": part("Ada Fernwood", "ada@example.com", "accepted", true),
+                "p2": part("Basil Quarry", "basil@example.com", "accepted", false),
+                "p3": part("Delia Marsh", "delia@example.com", "tentative", false),
+                "p4": part("Lena Sorrel", "lena@example.com", "accepted", false),
+                "p5": part("Robin Ashgrove", "robin@example.com", "needs-action", false),
+            }
+        });
+        let m = super::cal_card_meta(&ev, &me);
+        assert_eq!(m.organiser, Some(("Ada Fernwood".into(), false)));
+        assert_eq!(m.other_guests.len(), 4);
+        assert_eq!(m.guests_line, "4 guests: 2 accepted, 1 maybe, 1 waiting");
+
+        // Organiser-only event => no guests, no "1 guest"
+        let solo = json!({
+            "id": "e2",
+            "organizerCalendarAddress": "mailto:robin@example.com",
+            "participants": {
+                "p1": part("Robin Ashgrove", "robin@example.com", "accepted", true)
+            }
+        });
+        let ms = super::cal_card_meta(&solo, &me);
+        assert_eq!(ms.organiser, Some(("Robin Ashgrove".into(), true)));
+        assert!(ms.other_guests.is_empty());
+        assert!(ms.guests_line.is_empty());
     }
 }

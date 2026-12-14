@@ -164,6 +164,30 @@ struct EventPreview {
     location: TextArea,
     location_area: Option<Area>,
     location_focused: bool,
+    scroll: f32,
+    scroll_bar: crate::ui::kit::scroll::Scroll,
+    body_area: Rect,
+    body_height: f32,
+    /// Unclipped vertical spans `(action, top, bottom)` relative to the scrollable body top.
+    focus_spans: Vec<(PreviewAction, f32, f32)>,
+}
+
+impl EventPreview {
+    fn extent(&self) -> super::kit::scroll::Extent {
+        super::kit::scroll::Extent::vertical(self.body_area, self.body_height, self.scroll)
+    }
+
+    fn scroll_into_view(&mut self, action: PreviewAction) {
+        let Some(&(_, top, bottom)) = self.focus_spans.iter().find(|(a, _, _)| *a == action) else { return };
+        let view_h = self.body_area.h;
+        if view_h <= 0.0 { return; }
+        let max = (self.body_height - view_h).max(0.0);
+        if top < self.scroll {
+            self.scroll = top.clamp(0.0, max);
+        } else if bottom > self.scroll + view_h {
+            self.scroll = (bottom - view_h).clamp(0.0, max);
+        }
+    }
 }
 
 /// The three answers to an invitation, as the details panel and the context menu offer them
@@ -237,9 +261,10 @@ pub enum Act {
     NewSubtask(String, String),
     /// A task's calendar list id was picked (Tasks view's New task).
     NewTaskButton,
-    /// Answer an invitation: the occurrence, the participationStatus, and the note to the
-    /// organizer (`Some("")` takes an old one away, `None` leaves it as it is).
-    Rsvp(String, String, Option<String>),
+    /// Answer an invitation: the occurrence, the participationStatus, the note to the
+    /// organizer (`Some("")` takes an old one away, `None` leaves it as it is), and scope
+    /// (`0` this occurrence only, `2` all events / plain event).
+    Rsvp(String, String, Option<String>, i32),
     /// Open the editor on a copy of an occurrence.
     Duplicate(String),
     OpenAttachment(String),
@@ -347,7 +372,7 @@ enum Ask {
 }
 
 #[derive(Clone, Debug)]
-enum ScopeFor { Delete(String), Move(String, NaiveDateTime, bool), Resize(String, NaiveDateTime, NaiveDateTime), Color(String, Option<String>) }
+enum ScopeFor { Delete(String), Move(String, NaiveDateTime, bool), Resize(String, NaiveDateTime, NaiveDateTime), Color(String, Option<String>), Rsvp(String, String, Option<String>) }
 
 /// A drag of a timed event's top or bottom edge in the Day or Week grid (G-102, Bulwark
 /// use-time-grid-interactions computeResize): the other edge stays, the length moves by the
@@ -1414,6 +1439,23 @@ impl Page {
             return std::mem::replace(&mut self.hover, hover.clone()) != hover;
         }
         if self.ask.is_none() { if let Some(g) = self.dlg.as_mut() { return g.pointer_move(x, y); } }
+        if self.ask.is_none() && self.dlg.is_none() && self.editor.is_none() && self.ctx.is_none() && !self.more_open() {
+            if let Some(preview) = self.preview.as_mut() {
+                let extent = preview.extent();
+                if preview.scroll_bar.holding() || extent.bar().is_some() {
+                    let mv = preview.scroll_bar.pointer_move(extent, x, y);
+                    if let Some(off) = mv.offset {
+                        preview.scroll = off as f32;
+                        self.ptr = (x, y);
+                        return true;
+                    }
+                    if mv.taken {
+                        self.ptr = (x, y);
+                        return true;
+                    }
+                }
+            }
+        }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { return ed.pointer_move(x, y); } }
         if let Some(m) = self.ctx.as_mut() { return m.route_pointer(x, y).changed; }
         if self.more_open() {
@@ -1747,7 +1789,15 @@ impl Page {
             }
         }
         if self.preview_contains(x, y) {
-            self.preview.as_mut().unwrap().focus = None;
+            let preview = self.preview.as_mut().unwrap();
+            let extent = preview.extent();
+            let res = preview.scroll_bar.press(extent, x, y, std::time::Instant::now());
+            if let Some(off) = res.offset { preview.scroll = off as f32; }
+            if res.taken {
+                self.pressed = None;
+                return Act::Redraw;
+            }
+            preview.focus = None;
             self.pressed = self.hit(x, y);
             return Act::Redraw;
         }
@@ -1851,6 +1901,12 @@ impl Page {
         }
         if self.ask.is_none() { if let Some(g) = self.dlg.as_mut() { let a = g.release(x, y); return self.dlg_act(a); } }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.release(x, y); return self.editor_act(a); } }
+        if let Some(preview) = self.preview.as_mut().filter(|pv| pv.scroll_bar.holding()) {
+            let extent = preview.extent();
+            let res = preview.scroll_bar.release(extent, x, y);
+            if let Some(off) = res.offset { preview.scroll = off as f32; }
+            return Act::Redraw;
+        }
         self.refresh_task_menu_permissions();
         if let Some(m) = self.ctx.as_mut() {
             if !m.contains(x, y) { return Act::None; }
@@ -1990,7 +2046,7 @@ impl Page {
 
     fn set_scope(&mut self, scope: ScopeFor) {
         use crate::{cal_editor as ce, calendar};
-        let id = match &scope { ScopeFor::Delete(id) | ScopeFor::Move(id, ..) | ScopeFor::Resize(id, ..) | ScopeFor::Color(id, ..) => id };
+        let id = match &scope { ScopeFor::Delete(id) | ScopeFor::Move(id, ..) | ScopeFor::Resize(id, ..) | ScopeFor::Color(id, ..) | ScopeFor::Rsvp(id, ..) => id };
         self.single_refusal = None;
         self.following_refusal = None;
         if let (Some(master), Some(rid)) = (self.split_masters.get(calendar::base_id(id)), calendar::rid_of(id)) {
@@ -2020,6 +2076,7 @@ impl Page {
             Some(Ask::Scope(ScopeFor::Move(id, to, all_day))) => Act::Move(id, to, all_day, n),
             Some(Ask::Scope(ScopeFor::Resize(id, s, e))) => Act::Resize(id, s, e, n),
             Some(Ask::Scope(ScopeFor::Color(id, color))) => Act::SetColor(id, color, n),
+            Some(Ask::Scope(ScopeFor::Rsvp(id, status, note))) => Act::Rsvp(id, status, note, n),
             Some(Ask::SaveScope) => match self.editor.as_mut().and_then(|e| e.take_pending().map(|o| (e, o))) {
                 Some((ed, out)) => { ed.busy = true; ed.error = None; Act::Save(Box::new(SaveReq { out, scope: n })) }
                 None => Act::Redraw,
@@ -2057,7 +2114,7 @@ impl Page {
     fn scope_refusal(&self, n: i32) -> Option<&'static str> {
         match (&self.ask, n) {
             (Some(Ask::SaveScope | Ask::Scope(ScopeFor::Move(..) | ScopeFor::Resize(..))), 0) => self.single_refusal,
-            (Some(Ask::Scope(ScopeFor::Color(..))), 1) => Some(crate::cal_editor::COLOR_SCOPE_REFUSAL),
+            (Some(Ask::Scope(ScopeFor::Color(..) | ScopeFor::Rsvp(..))), 1) => Some(crate::cal_editor::COLOR_SCOPE_REFUSAL),
             (Some(Ask::Scope(_) | Ask::SaveScope), 1) => self.following_refusal,
             _ => None,
         }
@@ -2123,6 +2180,13 @@ impl Page {
         // an open time list in the editor scrolls under the wheel (the pointer's place)
         if let Some(ed) = self.editor.as_mut().filter(|_| self.ask.is_none() && self.dlg.is_none()) { let (x, y) = ed.pointer(); return if ed.wheel(x, y, dy) { Act::Redraw } else { Act::None }; }
         if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.more_open() || self.ctx_open() { return Act::None; }
+        if let Some(preview) = self.preview.as_mut().filter(|pv| pv.rect.contains(self.ptr.0, self.ptr.1)) {
+            let max = (preview.body_height - preview.body_area.h).max(0.0);
+            if max > 0.0 {
+                preview.scroll = (preview.scroll - dy).clamp(0.0, max);
+            }
+            return Act::Redraw;
+        }
         let peeked = self.unpeek() | self.close_preview();
         if self.view == View::Tasks {
             if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return if tp.wheel(dy) { Act::Redraw } else { Act::None }; }
@@ -2376,24 +2440,29 @@ impl Page {
                 _ => Act::None,
             };
         }
-        if self.preview.is_some() {
+        if self.preview.is_some() && self.ask.is_none() {
             if *name == KeyName::Escape { self.close_preview(); return Act::Redraw; }
             if matches!(name, KeyName::Enter | KeyName::Space) && !mods.ctrl && !mods.alt {
                 if let Some(action) = self.preview.as_ref().and_then(|p| p.focus) { return self.preview_action(action); }
             }
             if super::calendar_dropdown::tab_key(name, mods) {
                 use super::calendar_dropdown::next_stop;
+                let body_actions = &self.preview.as_ref().unwrap().focus_spans;
                 let stops: Vec<_> = [
                     PreviewAction::More, PreviewAction::Close,
                     PreviewAction::Join, PreviewAction::CopyLink, PreviewAction::OpenMap, PreviewAction::CopyRoom,
                     PreviewAction::Rsvp(0), PreviewAction::Rsvp(1), PreviewAction::Rsvp(2),
                     PreviewAction::Edit, PreviewAction::Duplicate, PreviewAction::Delete,
                 ].into_iter()
-                    .filter(|action| self.hits.iter().any(|(hit, _)| *hit == Hit::Preview(Some(*action)))).map(Some).collect();
+                    .filter(|action| {
+                        self.hits.iter().any(|(hit, _)| *hit == Hit::Preview(Some(*action)))
+                            || body_actions.iter().any(|(a, _, _)| a == action)
+                    }).map(Some).collect();
                 if !stops.is_empty() {
                     let preview = self.preview.as_mut().unwrap();
                     preview.location_focused = false;
                     preview.focus = next_stop(&stops, preview.focus, mods.shift);
+                    if let Some(action) = preview.focus { preview.scroll_into_view(action); }
                 }
                 return Act::Redraw;
             }
@@ -2607,6 +2676,11 @@ impl Page {
                 id, clicked: (x, y), rect: Rect::default(), focus: None,
                 location: TextArea::new().read_only(true).timer_name("mdmail.area.cal-location").menu_look(super::elevation::menu_look()),
                 location_area: None, location_focused: false,
+                scroll: 0.0,
+                scroll_bar: crate::ui::kit::scroll::Scroll::new("calendar-preview-bar"),
+                body_area: Rect::default(),
+                body_height: 0.0,
+                focus_spans: Vec::new(),
             });
         }
         Act::Redraw
@@ -2628,9 +2702,29 @@ impl Page {
         outcome
     }
 
+    fn rsvp_for_occ(&self, o: &Occ) -> Option<&str> {
+        self.rsvp_of.get(&o.id).or_else(|| self.rsvp_of.get(&o.base)).map(String::as_str)
+    }
+
+    fn card_meta_for(&self, o: &Occ) -> Option<&CardMeta> {
+        self.card_meta.get(&o.id)
+    }
+
     fn meeting_link_for(&self, id: &str) -> Option<String> {
-        self.details.as_ref().filter(|d| d.id == id).and_then(|d| d.meeting_link.clone())
-            .or_else(|| self.occ(id).and_then(|o| self.card_meta.get(&o.base)).and_then(|m| m.meeting_link.clone()))
+        if let Some(d) = self.details.as_ref().filter(|d| d.id == id) {
+            return d.meeting_link.clone();
+        }
+        self.card_meta.get(id).and_then(|m| m.meeting_link.clone())
+    }
+
+    fn push_clipped_hit(&mut self, hit: Hit, rect: Rect, clip: Rect) {
+        let x0 = rect.x.max(clip.x);
+        let y0 = rect.y.max(clip.y);
+        let x1 = rect.right().min(clip.right());
+        let y1 = rect.bottom().min(clip.bottom());
+        if x1 > x0 && y1 > y0 {
+            self.hits.push((hit, Rect::new(x0, y0, x1 - x0, y1 - y0)));
+        }
     }
 
     fn preview_action(&mut self, action: PreviewAction) -> Act {
@@ -2653,7 +2747,7 @@ impl Page {
             }
             PreviewAction::Rsvp(i) => {
                 let Some((_, st)) = ANSWERS.get(i) else { return Act::None };
-                return Act::Rsvp(id, (*st).to_string(), None);
+                return self.begin_rsvp(id, (*st).to_string(), None);
             }
             PreviewAction::More => {
                 let anchor = self.hits.iter().find(|(h, _)| *h == Hit::Preview(Some(action))).map_or(preview.rect, |(_, r)| *r);
@@ -2715,19 +2809,38 @@ impl Page {
             });
         let Some(anchor) = anchor else { self.close_preview(); return };
         let details = self.details.as_ref().filter(|d| d.id == o.id);
-        let meta = self.card_meta.get(&o.base);
+        let meta = self.card_meta_for(&o);
         let color = details.map_or_else(|| self.color_of_occ(&o), |d| d.color);
         let duration = details.and_then(|d| d.duration).unwrap_or(o.end - o.start);
         let when = format!("{} \u{00b7} {}", self.fmt.when(&o), crate::cal_fmt::event_duration(duration, o.all_day));
         let location = o.location.to_string();
         let has_room = !location.trim().is_empty();
-        let has_meeting = details.and_then(|d| d.meeting_link.as_ref()).or_else(|| meta.and_then(|m| m.meeting_link.as_ref())).is_some();
-        let rsvp = details.and_then(|d| d.rsvp.clone()).or_else(|| self.rsvp_of.get(&o.base).cloned());
-        let organiser = details.and_then(|d| d.organiser.clone()).or_else(|| meta.and_then(|m| m.organiser.clone()));
-        let other_guests = details.filter(|d| !d.other_guests.is_empty()).map(|d| d.other_guests.clone())
-            .or_else(|| meta.map(|m| m.other_guests.clone())).unwrap_or_default();
-        let guests_line = details.filter(|d| !d.guests_line.is_empty()).map(|d| d.guests_line.clone())
-            .or_else(|| meta.map(|m| m.guests_line.clone())).unwrap_or_default();
+        // Merged Details for this occurrence are authoritative (including an absent link).
+        let has_meeting = if let Some(d) = details {
+            d.meeting_link.is_some()
+        } else {
+            meta.is_some_and(|m| m.meeting_link.is_some())
+        };
+        let rsvp = if let Some(d) = details {
+            d.rsvp.clone()
+        } else {
+            self.rsvp_for_occ(&o).map(String::from)
+        };
+        let organiser = if let Some(d) = details {
+            d.organiser.clone()
+        } else {
+            meta.and_then(|m| m.organiser.clone())
+        };
+        let other_guests = if let Some(d) = details {
+            d.other_guests.clone()
+        } else {
+            meta.map(|m| m.other_guests.clone()).unwrap_or_default()
+        };
+        let guests_line = if let Some(d) = details {
+            d.guests_line.clone()
+        } else {
+            meta.map(|m| m.guests_line.clone()).unwrap_or_default()
+        };
         let guests_note = details.map(|d| d.guests_note.clone()).unwrap_or_default();
         let title = if o.title.is_empty() { "Untitled event" } else { &o.title }.to_string();
         let calendar = details.map(|d| d.calendar.as_str()).filter(|n| !n.is_empty())
@@ -2744,49 +2857,73 @@ impl Page {
         let join_h = tk::BTN_H;
         let pad = 16.0;
         let line_x_off = 38.0;
-        let text_w = (w - line_x_off - pad).max(40.0);
         let head_h = btn_h.max(28.0);
-        let when_h = p.paragraph_height_wrapped(Face::Ui, m.text_small, text_w, &when, Wrap::Anywhere).max(16.0 * scale);
+        let foot_h = 12.0 + 8.0 + btn_h + 6.0;
+        let chrome_h = 10.0 + head_h + foot_h;
+        let max_body_view = (bounds.h - chrome_h).max(0.0);
 
-        // Next-action box sizing (room, link, or both)
-        let box_w = (w - 2.0 * pad).max(60.0);
-        let box_inner_w = (box_w - 12.0).max(40.0);
-        let link_row_h = if has_meeting { join_h } else { 0.0 };
-        let room_text_w = (box_inner_w - 22.0 - 2.0 * btn_h - 6.0).max(36.0);
-        let room_row_h = if has_room {
-            (p.paragraph_height(Face::Ui, m.text_small, (room_text_w - 8.0).max(20.0), &location) + 10.0)
-                .clamp(btn_h.max(32.0), (64.0 * scale).round())
-        } else { 0.0 };
-        let place_gap = if has_meeting && has_room { 6.0 } else { 0.0 };
-        let place_h = if has_meeting || has_room { 10.0 + 12.0 + link_row_h + place_gap + room_row_h } else { 0.0 };
-
-        // Your reply (invitations)
-        let rsvp_head_h = (18.0 * scale).round();
-        let rsvp_h = if rsvp.is_some() { 12.0 + rsvp_head_h + 6.0 + btn_h } else { 0.0 };
-
-        // Organiser & guests
-        let has_people = organiser.is_some() || !guests_line.is_empty();
-        let org_row_h = if organiser.is_some() { (30.0 * scale).round().max(28.0) } else { 0.0 };
-        let gline_x_off = if organiser.is_some() { 50.0 } else { pad };
-        let gline_w = (w - gline_x_off - pad).max(40.0);
-        let gline_h = if guests_line.is_empty() { 0.0 } else {
-            p.paragraph_height_wrapped(Face::Ui, m.text_small, gline_w, &guests_line, Wrap::Anywhere) + 4.0
+        let measure_body = |p: &mut Painter, right_pad: f32| -> (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+            let text_w = (w - line_x_off - right_pad).max(40.0);
+            let when_h = p.paragraph_height_wrapped(Face::Ui, m.text_small, text_w, &when, Wrap::Anywhere).max(16.0 * scale);
+            let box_w = (w - pad - right_pad).max(60.0);
+            let box_inner_w = (box_w - 12.0).max(40.0);
+            let link_row_h = if has_meeting { join_h } else { 0.0 };
+            let room_text_w = (box_inner_w - 22.0 - 2.0 * btn_h - 6.0).max(36.0);
+            let room_row_h = if has_room {
+                (p.paragraph_height(Face::Ui, m.text_small, (room_text_w - 8.0).max(20.0), &location) + 10.0)
+                    .clamp(btn_h.max(32.0), (64.0 * scale).round())
+            } else { 0.0 };
+            let place_gap = if has_meeting && has_room { 6.0 } else { 0.0 };
+            let place_h = if has_meeting || has_room { 10.0 + 12.0 + link_row_h + place_gap + room_row_h } else { 0.0 };
+            let rsvp_head_h = (18.0 * scale).round();
+            let rsvp_h = if rsvp.is_some() { 12.0 + rsvp_head_h + 6.0 + btn_h } else { 0.0 };
+            let has_people = organiser.is_some() || !guests_line.is_empty();
+            let org_row_h = if organiser.is_some() { (30.0 * scale).round().max(28.0) } else { 0.0 };
+            let gline_x_off = if organiser.is_some() { 50.0 } else { pad };
+            let gline_w = (w - gline_x_off - right_pad).max(40.0);
+            let gline_h = if guests_line.is_empty() { 0.0 } else {
+                p.paragraph_height_wrapped(Face::Ui, m.text_small, gline_w, &guests_line, Wrap::Anywhere) + 4.0
+            };
+            let gnote_h = if guests_note.is_empty() { 0.0 } else {
+                p.paragraph_height_wrapped(Face::Ui, m.text_small, gline_w, &guests_note, Wrap::Anywhere) + 4.0
+            };
+            let people_h = if has_people { 12.0 + org_row_h + gline_h + gnote_h } else { 0.0 };
+            let cal_h = 10.0 + (20.0 * scale).round();
+            let notes_h = if notes.is_empty() { 0.0 } else {
+                10.0 + p.paragraph_height_wrapped(Face::Ui, m.text, text_w, &notes, Wrap::Anywhere).min((88.0 * scale).round())
+            };
+            let body_h = 8.0 + when_h + place_h + rsvp_h + people_h + cal_h + notes_h + 8.0;
+            (body_h, text_w, when_h, box_w, link_row_h, room_row_h, place_gap, rsvp_head_h, org_row_h, gline_w, gline_h, notes_h)
         };
+
+        let first = measure_body(p, pad);
+        let scrollable = first.0 > max_body_view + 0.5;
+        let right_pad = if scrollable { pad + 10.0 } else { pad };
+        let (body_h, text_w, when_h, box_w, link_row_h, room_row_h, place_gap, rsvp_head_h, org_row_h, gline_w, gline_h, notes_h) =
+            if scrollable { measure_body(p, right_pad) } else { first };
+        let has_people = organiser.is_some() || !guests_line.is_empty();
+        let gline_x_off = if organiser.is_some() { 50.0 } else { pad };
         let gnote_h = if guests_note.is_empty() { 0.0 } else {
             p.paragraph_height_wrapped(Face::Ui, m.text_small, gline_w, &guests_note, Wrap::Anywhere) + 4.0
         };
-        let people_h = if has_people { 12.0 + org_row_h + gline_h + gnote_h } else { 0.0 };
 
-        let cal_h = 10.0 + (20.0 * scale).round();
-        let notes_h = if notes.is_empty() { 0.0 } else {
-            10.0 + p.paragraph_height_wrapped(Face::Ui, m.text, text_w, &notes, Wrap::Anywhere).min((88.0 * scale).round())
-        };
-        let foot_h = 12.0 + 8.0 + btn_h + 6.0;
-
-        let total_h = 10.0 + head_h + 8.0 + when_h + place_h + rsvp_h + people_h + cal_h + notes_h + foot_h;
+        let total_h = chrome_h + body_h;
         let h = total_h.min(bounds.h);
         let r = preview_rect(bounds, anchor, w, h);
-        self.preview.as_mut().unwrap().rect = r;
+
+        let head_y = r.y + 10.0;
+        let foot_top = (r.bottom() - foot_h + 12.0).max(head_y + head_h + 4.0);
+        let body_area = Rect::new(r.x, head_y + head_h, r.w, (foot_top - (head_y + head_h)).max(0.0));
+        let max_scroll = (body_h - body_area.h).max(0.0);
+        let scroll = {
+            let preview = self.preview.as_mut().unwrap();
+            preview.rect = r;
+            preview.body_area = body_area;
+            preview.body_height = body_h;
+            preview.scroll = preview.scroll.clamp(0.0, max_scroll);
+            preview.focus_spans.clear();
+            preview.scroll
+        };
 
         crate::ui::elevation::mid(p, r, tk::RADIUS_POPUP, pal.dark);
         p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
@@ -2794,7 +2931,6 @@ impl Page {
         self.hits.push((Hit::Preview(None), r));
 
         // 1. Header: colour dot + title + More + Close
-        let head_y = r.y + 10.0;
         let close_r = Rect::new(r.right() - 10.0 - btn_h, head_y, btn_h, btn_h);
         let more_r = Rect::new(close_r.x - 4.0 - btn_h, head_y, btn_h, btn_h);
         for (action, icon, br) in [(PreviewAction::Close, icons::CROSS, close_r), (PreviewAction::More, icons::MORE, more_r)] {
@@ -2807,12 +2943,12 @@ impl Page {
         let title_w = (more_r.x - 8.0 - title_x).max(20.0);
         p.text(Face::Semibold, m.text + 3.0, title_x, head_cy, &title, pal.text, title_w);
 
-        // Clip body above footer so narrow/short windows never overlap footer buttons
-        let foot_top = (r.bottom() - foot_h + 12.0).max(head_y + head_h + 4.0);
-        let body_clip = p.clip(Rect::new(r.x, head_y + head_h, r.w, (foot_top - (head_y + head_h)).max(0.0)));
+        // Clip scrollable body above footer so narrow/short windows never overlap footer buttons
+        let body_clip = p.clip(body_area);
+        let body_origin_y = body_area.y;
 
         // 2. Time and length
-        let mut y = head_y + head_h + 8.0;
+        let mut y = body_origin_y + 8.0 - scroll;
         let x = r.x + line_x_off;
         p.icon(icons::CLOCK, 14.0, r.x + pad + 7.0, y + 8.0 * scale, pal.muted);
         p.paragraph_wrapped(Face::Ui, m.text_small, x, y, text_w, &when, pal.text, Wrap::Anywhere);
@@ -2832,10 +2968,15 @@ impl Page {
                 let join_hit = Hit::Preview(Some(PreviewAction::Join));
                 kit::button(p, pal, control_key(&join_hit), join_r, Some(icons::VIDEO), "Join meeting", kit::Role::Primary, self.ix(&join_hit));
                 if focus == Some(PreviewAction::Join) { mdshared_ui::focus::draw_ring(p, pal, join_r, tk::RADIUS); }
-                self.hits.push((join_hit, join_r));
+                self.push_clipped_hit(join_hit, join_r, body_area);
+                let rel_top = join_r.y - body_origin_y + scroll;
+                self.preview.as_mut().unwrap().focus_spans.push((PreviewAction::Join, rel_top, rel_top + join_r.h));
                 let copy_hit = Hit::Preview(Some(PreviewAction::CopyLink));
-                self.icon_btn(p, pal, copy_r, icons::COPY, copy_hit, false);
+                kit::button(p, pal, control_key(&copy_hit), copy_r, Some(icons::COPY), "", kit::Role::Subtle, self.ix(&copy_hit));
                 if focus == Some(PreviewAction::CopyLink) { mdshared_ui::focus::draw_ring(p, pal, copy_r, tk::RADIUS); }
+                self.push_clipped_hit(copy_hit, copy_r, body_area);
+                let c_top = copy_r.y - body_origin_y + scroll;
+                self.preview.as_mut().unwrap().focus_spans.push((PreviewAction::CopyLink, c_top, c_top + copy_r.h));
                 by += link_row_h + place_gap;
             }
             if has_room {
@@ -2846,20 +2987,28 @@ impl Page {
                 let loc_w = (map_r.x - 4.0 - loc_x).max(20.0);
                 let text_h = p.paragraph_height(Face::Ui, m.text_small, (loc_w - 8.0).max(20.0), &location);
                 let loc_y = by + ((room_row_h - text_h) / 2.0 - 4.0).max(0.0);
-                let visible_h = (room_row_h - (loc_y - by)).min((foot_top - loc_y).max(0.0)).max(0.0);
-                let area = Area::new(Rect::new(loc_x, loc_y, loc_w, visible_h), Face::Ui, m.text_small, p.scale);
-                {
+                let loc_bottom = (by + room_row_h).min(body_area.bottom());
+                let vis_top = loc_y.max(body_area.y);
+                let vis_h = (loc_bottom - vis_top).max(0.0);
+                if vis_h > 4.0 {
+                    let area = Area::new(Rect::new(loc_x, loc_y, loc_w, (by + room_row_h - loc_y).max(0.0)), Face::Ui, m.text_small, p.scale);
                     let preview = self.preview.as_mut().unwrap();
                     if preview.location.text() != &*location { preview.location.set_text(&location); }
                     preview.location.draw(p, area, &AreaColors::from_palette(pal), preview.location_focused, false);
-                    preview.location_area = Some(area);
+                    preview.location_area = Some(Area::new(Rect::new(loc_x, vis_top, loc_w, vis_h), Face::Ui, m.text_small, p.scale));
                 }
                 let map_hit = Hit::Preview(Some(PreviewAction::OpenMap));
-                self.icon_btn(p, pal, map_r, icons::EXTERNAL, map_hit, false);
+                kit::button(p, pal, control_key(&map_hit), map_r, Some(icons::EXTERNAL), "", kit::Role::Subtle, self.ix(&map_hit));
                 if focus == Some(PreviewAction::OpenMap) { mdshared_ui::focus::draw_ring(p, pal, map_r, tk::RADIUS); }
+                self.push_clipped_hit(map_hit, map_r, body_area);
+                let m_top = map_r.y - body_origin_y + scroll;
+                self.preview.as_mut().unwrap().focus_spans.push((PreviewAction::OpenMap, m_top, m_top + map_r.h));
                 let copy_hit = Hit::Preview(Some(PreviewAction::CopyRoom));
-                self.icon_btn(p, pal, copy_r, icons::COPY, copy_hit, false);
+                kit::button(p, pal, control_key(&copy_hit), copy_r, Some(icons::COPY), "", kit::Role::Subtle, self.ix(&copy_hit));
                 if focus == Some(PreviewAction::CopyRoom) { mdshared_ui::focus::draw_ring(p, pal, copy_r, tk::RADIUS); }
+                self.push_clipped_hit(copy_hit, copy_r, body_area);
+                let c_top = copy_r.y - body_origin_y + scroll;
+                self.preview.as_mut().unwrap().focus_spans.push((PreviewAction::CopyRoom, c_top, c_top + copy_r.h));
             }
             y = box_rect.bottom();
         }
@@ -2871,7 +3020,7 @@ impl Page {
             let state_w = p.measure(Face::Semibold, m.text_small, state_label);
             let head_mid = y + rsvp_head_h / 2.0;
             p.text(Face::Ui, m.text_small, r.x + pad, head_mid, "Your reply", pal.muted, (box_w - state_w - 8.0).max(20.0));
-            p.text(Face::Semibold, m.text_small, r.right() - pad - state_w, head_mid, state_label, rsvp_card_ink(st, pal), state_w + 2.0);
+            p.text(Face::Semibold, m.text_small, r.x + pad + box_w - state_w, head_mid, state_label, rsvp_card_ink(st, pal), state_w + 2.0);
             y += rsvp_head_h + 6.0;
             let gap = 6.0;
             let bw = ((box_w - 2.0 * gap) / 3.0).floor().max(24.0);
@@ -2881,7 +3030,9 @@ impl Page {
                 let role = if st == *status { kit::Role::Primary } else { kit::Role::Secondary };
                 kit::button(p, pal, control_key(&hit), br, None, label, role, self.ix(&hit));
                 if focus == Some(PreviewAction::Rsvp(i)) { mdshared_ui::focus::draw_ring(p, pal, br, tk::RADIUS); }
-                self.hits.push((hit, br));
+                self.push_clipped_hit(hit, br, body_area);
+                let b_top = br.y - body_origin_y + scroll;
+                self.preview.as_mut().unwrap().focus_spans.push((PreviewAction::Rsvp(i), b_top, b_top + br.h));
             }
             y += btn_h;
         }
@@ -2895,7 +3046,7 @@ impl Page {
                 // Right-aligned overlapping avatar stack of other guests
                 let stack_n = if other_guests.len() > 4 { 4 } else { other_guests.len() };
                 let stack_w = if stack_n == 0 { 0.0 } else { 24.0 + (stack_n - 1) as f32 * 19.0 };
-                let stack_x = r.right() - pad - stack_w;
+                let stack_x = r.x + pad + box_w - stack_w;
                 if stack_n > 0 && stack_x > av.right() + 60.0 {
                     let show_names = if other_guests.len() > 4 { 3 } else { other_guests.len() };
                     for (idx, gname) in other_guests.iter().take(show_names).enumerate() {
@@ -2914,7 +3065,7 @@ impl Page {
                     }
                 }
                 let who_x = av.right() + 10.0;
-                let who_w = (if stack_n > 0 && stack_x > av.right() + 60.0 { stack_x - 8.0 } else { r.right() - pad } - who_x).max(24.0);
+                let who_w = (if stack_n > 0 && stack_x > av.right() + 60.0 { stack_x - 8.0 } else { r.x + pad + box_w } - who_x).max(24.0);
                 let display_org = if *is_me { "You" } else { org_name.as_str() };
                 let sub = if *is_me { "organise this" } else { "invited you" };
                 p.text(Face::Semibold, m.text_small, who_x, y + org_row_h * 0.28, display_org, pal.text, who_w);
@@ -2943,15 +3094,19 @@ impl Page {
         // 7. Notes
         if notes_h > 0.0 {
             y += 10.0;
-            let avail_notes = (notes_h - 10.0).min((foot_top - y).max(0.0));
-            if avail_notes > 8.0 {
-                p.icon(icons::NOTE, 14.0, r.x + pad + 7.0, y + 9.0 * scale, pal.muted);
-                let nclip = p.clip(Rect::new(x, y, text_w, avail_notes));
-                p.paragraph_wrapped(Face::Ui, m.text, x, y, text_w, &notes, pal.text, Wrap::Anywhere);
-                p.restore(nclip);
-            }
+            let notes_box_h = notes_h - 10.0;
+            p.icon(icons::NOTE, 14.0, r.x + pad + 7.0, y + 9.0 * scale, pal.muted);
+            let nclip = p.clip(Rect::new(x, y, text_w, notes_box_h));
+            p.paragraph_wrapped(Face::Ui, m.text, x, y, text_w, &notes, pal.text, Wrap::Anywhere);
+            p.restore(nclip);
         }
         p.restore(body_clip);
+
+        // Scrollbar for the body when content exceeds available height
+        if let Some(preview) = self.preview.as_mut() {
+            let extent = preview.extent();
+            preview.scroll_bar.draw(p, pal, extent, false);
+        }
 
         // 8. Quiet footer row: Edit, Duplicate, Delete (events you cannot change offer Duplicate only)
         p.fill(Rect::new(r.x + 8.0, foot_top, r.w - 16.0, 1.0), pal.popup_line);
@@ -2992,18 +3147,33 @@ impl Page {
         let at = self.peek_anchor;
         let (Some(o), Some(at)) = (self.occ(&id).cloned(), at) else { self.unpeek(); return };
         let details = self.details.as_ref().filter(|d| d.id == o.id);
-        let meta = self.card_meta.get(&o.base);
+        let meta = self.card_meta_for(&o);
         let cal = details.map(|d| d.calendar.clone()).filter(|n| !n.is_empty())
             .or_else(|| self.cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.clone())).unwrap_or_default();
         let duration = details.and_then(|d| d.duration).unwrap_or(o.end - o.start);
         let when = format!("{} \u{00b7} {}", self.fmt.when(&o), crate::cal_fmt::event_duration(duration, o.all_day));
         let location = o.location.to_string();
         let has_room = !location.trim().is_empty();
-        let has_meeting = details.and_then(|d| d.meeting_link.as_ref()).or_else(|| meta.and_then(|m| m.meeting_link.as_ref())).is_some();
-        let rsvp = details.and_then(|d| d.rsvp.clone()).or_else(|| self.rsvp_of.get(&o.base).cloned());
-        let organiser = details.and_then(|d| d.organiser.clone()).or_else(|| meta.and_then(|m| m.organiser.clone()));
-        let guests_line = details.filter(|d| !d.guests_line.is_empty()).map(|d| d.guests_line.clone())
-            .or_else(|| meta.map(|m| m.guests_line.clone())).unwrap_or_default();
+        let has_meeting = if let Some(d) = details {
+            d.meeting_link.is_some()
+        } else {
+            meta.is_some_and(|m| m.meeting_link.is_some())
+        };
+        let rsvp = if let Some(d) = details {
+            d.rsvp.clone()
+        } else {
+            self.rsvp_for_occ(&o).map(String::from)
+        };
+        let organiser = if let Some(d) = details {
+            d.organiser.clone()
+        } else {
+            meta.and_then(|m| m.organiser.clone())
+        };
+        let guests_line = if let Some(d) = details {
+            d.guests_line.clone()
+        } else {
+            meta.map(|m| m.guests_line.clone()).unwrap_or_default()
+        };
 
         let area = self.content;
         let w = (area.w - 16.0).clamp(160.0, 280.0);
@@ -3268,6 +3438,7 @@ impl Page {
             Ask::Scope(ScopeFor::Move(..)) => ("Move a repeating event", "Which events do you want to move?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Resize(..)) => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Color(..)) => ("Recolour a repeating event", "Which events do you want to recolour?", vec![("This event", 0), ("All events", 2)]),
+            Ask::Scope(ScopeFor::Rsvp(..)) => ("Reply to a repeating event", "Which events do you want to reply to?", vec![("This event", 0), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
             Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
@@ -4199,7 +4370,16 @@ impl Page {
         let note = (typed != d.rsvp_note.trim()).then_some(typed);
         if note.is_none() && d.rsvp.as_deref() == Some(*st) { return Act::Say("That is your answer already.".into()); }
         self.rsvp_focus = false;
-        Act::Rsvp(d.id.clone(), st.to_string(), note)
+        self.begin_rsvp(d.id.clone(), (*st).to_string(), note)
+    }
+
+    fn begin_rsvp(&mut self, id: String, status: String, note: Option<String>) -> Act {
+        if self.occ(&id).is_some_and(|o| o.rid.is_some()) {
+            self.set_scope(ScopeFor::Rsvp(id, status, note));
+            Act::Redraw
+        } else {
+            Act::Rsvp(id, status, note, 2)
+        }
     }
 
     // ---------------- the right-click menu ----------------
@@ -4276,11 +4456,11 @@ impl Page {
         if mine { v.push(Item::new(CtxAct::Edit(id.clone()), "&Edit\u{2026}").icon(icons::EDIT).hint("Enter").into()); }
         v.push(Item::new(CtxAct::Duplicate(id.clone()), "D&uplicate\u{2026}").icon(icons::DUPLICATE_LINE).into());
         v.push(Item::new(CtxAct::ExportIcs(id.clone()), "E&xport as .ics").icon(icons::DOWNLOAD).into());
-        if let Some(st) = self.rsvp_of.get(&o.base) {
+        if let Some(st) = self.rsvp_for_occ(o) {
             for (k, (label, status)) in ANSWERS.iter().enumerate() {
                 let mut it = Item::new(CtxAct::Rsvp(id.clone(), status), *label);
                 if k == 0 { it = it.sep(); }
-                v.push(it.radio(st == status));
+                v.push(it.radio(st == *status));
             }
         }
         if mine {
@@ -4347,7 +4527,7 @@ impl Page {
             CtxAct::Duplicate(id) => Act::Duplicate(id),
             CtxAct::ExportIcs(id) => Act::ExportIcs(id),
             CtxAct::Delete(id) => self.ask_delete(id),
-            CtxAct::Rsvp(id, st) => Act::Rsvp(id, st.to_string(), None),
+            CtxAct::Rsvp(id, st) => self.begin_rsvp(id, st.to_string(), None),
             CtxAct::MoveTo(id, cal) => Act::SetCalendar(id, cal),
             CtxAct::Color(id, color) => {
                 if self.occ(&id).is_some_and(|o| o.rid.is_some()) {
@@ -5112,20 +5292,20 @@ mod tests {
     #[test]
     fn an_answer_sends_its_status_and_a_changed_note_only() {
         let mut p = with_event(Some("needs-action"));
-        assert!(matches!(p.rsvp_answer(0), Act::Rsvp(id, st, None) if id == "e" && st == "accepted"));
+        assert!(matches!(p.rsvp_answer(0), Act::Rsvp(id, st, None, 2) if id == "e" && st == "accepted"));
         // a note typed goes with the answer; the same answer with the same note sends nothing
         p.details.as_mut().unwrap().rsvp = Some("accepted".into());
         assert!(matches!(p.rsvp_answer(0), Act::Say(_)));
         p.rsvp_note.field_mut().set_text("Late by ten minutes");
-        assert!(matches!(p.rsvp_answer(0), Act::Rsvp(_, st, Some(n)) if st == "accepted" && n == "Late by ten minutes"));
+        assert!(matches!(p.rsvp_answer(0), Act::Rsvp(_, st, Some(n), 2) if st == "accepted" && n == "Late by ten minutes"));
         // a note taken away is sent as empty (the server drops it)
         p.details.as_mut().unwrap().rsvp_note = "Late by ten minutes".into();
         p.rsvp_note.field_mut().set_text("");
-        assert!(matches!(p.rsvp_answer(2), Act::Rsvp(_, st, Some(n)) if st == "declined" && n.is_empty()));
+        assert!(matches!(p.rsvp_answer(2), Act::Rsvp(_, st, Some(n), 2) if st == "declined" && n.is_empty()));
         // Enter in the note field sends it with the answer given
         p.rsvp_focus = true;
         p.rsvp_note.field_mut().set_text("Sorry");
-        assert!(matches!(p.key(&KeyName::Enter, Mods::default(), None), Act::Rsvp(_, st, Some(n)) if st == "accepted" && n == "Sorry"));
+        assert!(matches!(p.key(&KeyName::Enter, Mods::default(), None), Act::Rsvp(_, st, Some(n), 2) if st == "accepted" && n == "Sorry"));
         assert_eq!(rsvp_said("tentative"), "You might go");
         assert_eq!(rsvp_said("needs-action"), "Are you going?");
     }
@@ -5202,7 +5382,7 @@ mod tests {
     fn menu_rows_turn_into_acts() {
         let mut p = with_event(Some("needs-action"));
         p.view = View::Week;
-        assert!(matches!(p.ctx_chose(CtxAct::Rsvp("e".into(), "declined")), Act::Rsvp(_, st, None) if st == "declined"));
+        assert!(matches!(p.ctx_chose(CtxAct::Rsvp("e".into(), "declined")), Act::Rsvp(_, st, None, 2) if st == "declined"));
         assert!(matches!(p.ctx_chose(CtxAct::Duplicate("e".into())), Act::Duplicate(_)));
         assert!(matches!(p.ctx_chose(CtxAct::Color("e".into(), None)), Act::SetColor(_, None, 2)));
         assert!(matches!(p.ctx_chose(CtxAct::MoveMenu("e".into())), Act::Redraw));
@@ -6596,7 +6776,7 @@ mod tests {
         }
     }
 
-    fn drawn_at(p: &mut Page, w: u32, h: u32, text_scale: f32) {
+    fn drawn_at(p: &mut Page, w: u32, h: u32, text_scale: f32, dark: bool) {
         let mut bitmap = mdshared_text::Bitmap::new(w, h);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
@@ -6608,7 +6788,7 @@ mod tests {
         m.text_title *= text_scale;
         let side_w = if w <= 640 { 0.0 } else { 260.0 };
         let content = Rect::new(side_w, 40.0, w as f32 - side_w, h as f32 - 40.0);
-        p.draw(&mut painter, &crate::ui::metrics::Colours::new(false), Rect::new(0.0, 40.0, side_w, h as f32 - 40.0),
+        p.draw(&mut painter, &crate::ui::metrics::Colours::new(dark), Rect::new(0.0, 40.0, side_w, h as f32 - 40.0),
             content, Rect::new(0.0, 0.0, w as f32, h as f32), &m, false);
     }
 
@@ -6654,7 +6834,7 @@ mod tests {
             assert!(p.hits.iter().any(|(h, _)| *h == Hit::Preview(Some(action))), "missing {action:?}");
         }
         assert!(matches!(p.preview_action(PreviewAction::CopyLink), Act::CopyText { text, said } if text == "https://meet.example.com/portfolio-review" && said == "Meeting link copied"));
-        assert!(matches!(p.preview_action(PreviewAction::Rsvp(2)), Act::Rsvp(id, st, None) if id == "e" && st == "declined"));
+        assert!(matches!(p.preview_action(PreviewAction::Rsvp(2)), Act::Rsvp(id, st, None, 2) if id == "e" && st == "declined"));
         assert!(p.preview.is_some(), "answering keeps the card open so the new status shows");
         // After declining, Join stays available
         p.details.as_mut().unwrap().rsvp = Some("declined".into());
@@ -6666,6 +6846,7 @@ mod tests {
     #[test]
     fn meeting_card_hybrid_puts_join_above_room_and_plain_event_has_no_box() {
         let mut p = with_event(None);
+        p.details = None;
         p.set_view(View::Week);
         p.occs[0].start = p.today.and_hms_opt(10, 0, 0).unwrap();
         p.occs[0].end = p.occs[0].start + Duration::hours(1);
@@ -6756,58 +6937,158 @@ mod tests {
     }
 
     #[test]
+    fn meeting_card_rsvp_asks_scope_for_recurring_occurrence() {
+        let mut p = with_event(Some("needs-action"));
+        p.set_view(View::Week);
+        p.occs[0].id = "e|2026-11-25T10:00:00".into();
+        p.occs[0].base = "e".into();
+        p.occs[0].rid = Some("2026-11-25T10:00:00".into());
+        p.occs[0].start = p.today.and_hms_opt(10, 0, 0).unwrap();
+        p.occs[0].end = p.occs[0].start + Duration::hours(1);
+        p.rsvp_of.insert("e|2026-11-25T10:00:00".into(), "needs-action".into());
+        p.details = None;
+        drawn(&mut p);
+        p.click_event("e|2026-11-25T10:00:00", 1);
+        drawn(&mut p);
+        assert!(matches!(p.preview_action(PreviewAction::Rsvp(2)), Act::Redraw));
+        assert!(p.has_ask(), "recurring occurrence RSVP asks This event vs All events");
+        assert!(p.scope_refusal(1).is_some(), "following scope is refused for RSVP");
+        assert!(matches!(p.answer_scope(0), Act::Rsvp(id, st, None, 0) if id == "e|2026-11-25T10:00:00" && st == "declined"));
+        // All events scope
+        p.click_event("e|2026-11-25T10:00:00", 1);
+        drawn(&mut p);
+        assert!(matches!(p.preview_action(PreviewAction::Rsvp(0)), Act::Redraw));
+        assert!(matches!(p.answer_scope(2), Act::Rsvp(id, st, None, 2) if id == "e|2026-11-25T10:00:00" && st == "accepted"));
+    }
+
+    #[test]
+    fn meeting_card_per_occurrence_links_replaced_and_removed_on_both_cards() {
+        let mut p = with_event(None);
+        p.sel = None;
+        p.details = None;
+        p.set_view(View::Week);
+        p.apply_prefs(&CalPrefs { hover_delay: 0, ..prefs() }, false);
+        let d0 = p.today;
+        let d1 = d0 + Duration::days(1);
+        let d2 = d0 + Duration::days(2);
+        let mut o1 = ev("s|occ1", d0, 10, 0, 60); o1.base = "s".into(); o1.rid = Some("occ1".into());
+        let mut o2 = ev("s|occ2", d1, 10, 0, 60); o2.base = "s".into(); o2.rid = Some("occ2".into());
+        let mut o3 = ev("s|occ3", d2, 10, 0, 60); o3.base = "s".into(); o3.rid = Some("occ3".into());
+        p.occs = vec![o1, o2, o3];
+        p.card_meta.insert("s".into(), CardMeta { meeting_link: Some("https://meet.example.com/master".into()), ..Default::default() });
+        p.card_meta.insert("s|occ1".into(), CardMeta { meeting_link: Some("https://meet.example.com/orig".into()), ..Default::default() });
+        p.card_meta.insert("s|occ2".into(), CardMeta { meeting_link: Some("https://meet.example.com/rescheduled".into()), ..Default::default() });
+        p.card_meta.insert("s|occ3".into(), CardMeta { meeting_link: None, ..Default::default() });
+
+        drawn(&mut p);
+        // Hover on occ2 uses its replaced link, not master or occ1
+        let r2 = p.hits.iter().find(|(h, _)| *h == Hit::Event("s|occ2".into())).unwrap().1;
+        p.pointer_move(r2.cx(), r2.cy());
+        drawn(&mut p);
+        assert!(matches!(p.peek_action(PeekAction::Join), Act::OpenMeeting(u) if u == "https://meet.example.com/rescheduled"));
+        assert!(matches!(p.peek_action(PeekAction::CopyLink), Act::CopyText { text, .. } if text == "https://meet.example.com/rescheduled"));
+
+        // Hover on occ3 (removed link) shows NO Join or CopyLink button
+        p.unpeek();
+        let r3 = p.hits.iter().find(|(h, _)| *h == Hit::Event("s|occ3".into())).unwrap().1;
+        p.pointer_move(r3.cx(), r3.cy());
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::Peek(Some(PeekAction::Join | PeekAction::CopyLink)))));
+
+        // Click card on occ3 with merged Details { meeting_link: None } is authoritative (no fallback to master)
+        p.unpeek();
+        p.details = Some(Details { id: "s|occ3".into(), title: "Standup".into(), meeting_link: None, editable: true, ..Details::default() });
+        p.click_event("s|occ3", 1);
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::Preview(Some(PreviewAction::Join | PreviewAction::CopyLink)))));
+        assert!(matches!(p.preview_action(PreviewAction::Join), Act::Redraw));
+    }
+
+    #[test]
     fn meeting_card_fits_smallest_window_and_150_percent_text() {
-        for (w, h, scale) in [(520, 480, 1.0), (520, 480, 1.5), (1200, 800, 1.5)] {
-            let mut p = with_event(Some("needs-action"));
-            p.set_view(View::Week);
-            p.apply_prefs(&CalPrefs { hover_delay: 0, ..prefs() }, false);
-            p.occs[0].start = p.today.and_hms_opt(10, 0, 0).unwrap();
-            p.occs[0].end = p.occs[0].start + Duration::hours(1);
-            p.occs[0].location = "North Building, Level 3, Conference Room 14".into();
-            p.details = Some(Details {
-                id: "e".into(), title: "Design call with a long title".into(), calendar: "Work".into(),
-                meeting_link: Some("https://meet.example.com/design-call".into()),
-                rsvp: Some("needs-action".into()),
-                organiser: Some(("Ada Fernwood".into(), false)),
-                other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into(), "Lena Sorrel".into()],
-                guests_line: "4 guests: 2 accepted, 1 maybe, 1 waiting".into(),
-                notes: "Dry run of the new onboarding flow, then the open questions.".into(),
-                editable: true,
-                ..Details::default()
-            });
-            p.card_meta.insert("e".into(), CardMeta {
-                meeting_link: Some("https://meet.example.com/design-call".into()),
-                organiser: Some(("Ada Fernwood".into(), false)),
-                other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into()],
-                guests_line: "4 guests: 2 accepted, 1 maybe, 1 waiting".into(),
-            });
+        for dark in [false, true] {
+            for (w, h, scale) in [(520, 480, 1.0), (520, 480, 1.5), (1200, 800, 1.5)] {
+                let mut p = with_event(Some("needs-action"));
+                p.set_view(View::Week);
+                p.apply_prefs(&CalPrefs { hover_delay: 0, ..prefs() }, false);
+                p.occs[0].start = p.today.and_hms_opt(10, 0, 0).unwrap();
+                p.occs[0].end = p.occs[0].start + Duration::hours(1);
+                p.occs[0].location = "North Building, Level 3, Conference Room 14, West Wing".into();
+                p.details = Some(Details {
+                    id: "e".into(), title: "Design call with a long title".into(), calendar: "Work".into(),
+                    meeting_link: Some("https://meet.example.com/design-call".into()),
+                    rsvp: Some("needs-action".into()),
+                    organiser: Some(("Ada Fernwood".into(), false)),
+                    other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into(), "Lena Sorrel".into()],
+                    guests_line: "3 guests: 1 accepted, 1 maybe, 1 waiting".into(),
+                    notes: "Dry run of the new onboarding flow, then the open questions and follow-up actions.".into(),
+                    editable: true,
+                    ..Details::default()
+                });
+                p.card_meta.insert("e".into(), CardMeta {
+                    meeting_link: Some("https://meet.example.com/design-call".into()),
+                    organiser: Some(("Ada Fernwood".into(), false)),
+                    other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into(), "Lena Sorrel".into()],
+                    guests_line: "3 guests: 1 accepted, 1 maybe, 1 waiting".into(),
+                });
 
-            // Hover card stays in bounds
-            p.sel = None;
-            let saved_details = p.details.take();
-            drawn_at(&mut p, w, h, scale);
-            let ev_r = p.hits.iter().find(|(h, _)| *h == Hit::Event("e".into())).unwrap().1;
-            p.pointer_move(ev_r.cx(), ev_r.cy());
-            drawn_at(&mut p, w, h, scale);
-            let peek = p.peek_rect.expect("hover card");
-            assert!(peek.x >= p.content.x && peek.right() <= p.content.right() + 0.5, "{w}x{h} @{scale}: peek {peek:?} outside {:?}", p.content);
-            assert!(peek.y >= p.content.y && peek.bottom() <= p.content.bottom() + 0.5, "{w}x{h} @{scale}: peek {peek:?} outside {:?}", p.content);
+                // Hover card stays in bounds
+                p.sel = None;
+                let saved_details = p.details.take();
+                drawn_at(&mut p, w, h, scale, dark);
+                let ev_r = p.hits.iter().find(|(h, _)| *h == Hit::Event("e".into())).unwrap().1;
+                p.pointer_move(ev_r.cx(), ev_r.cy());
+                drawn_at(&mut p, w, h, scale, dark);
+                let peek = p.peek_rect.expect("hover card");
+                assert!(peek.x >= p.content.x && peek.right() <= p.content.right() + 0.5, "dark={dark} {w}x{h} @{scale}: peek {peek:?} outside {:?}", p.content);
+                assert!(peek.y >= p.content.y && peek.bottom() <= p.content.bottom() + 0.5, "dark={dark} {w}x{h} @{scale}: peek {peek:?} outside {:?}", p.content);
 
-            // Click card stays in bounds and footer buttons fit without overlapping
-            p.unpeek();
-            p.details = saved_details;
-            p.click_event("e", 1);
-            drawn_at(&mut p, w, h, scale);
-            let card = p.preview.as_ref().unwrap().rect;
-            let bounds = p.content.inset(8.0);
-            assert!(card.x >= bounds.x - 0.5 && card.right() <= bounds.right() + 0.5, "{w}x{h} @{scale}: card {card:?} outside {bounds:?}");
-            assert!(card.y >= bounds.y - 0.5 && card.bottom() <= bounds.bottom() + 0.5, "{w}x{h} @{scale}: card {card:?} outside {bounds:?}");
-            let foot: Vec<Rect> = [PreviewAction::Edit, PreviewAction::Duplicate, PreviewAction::Delete].into_iter()
-                .map(|a| p.hits.iter().find(|(hit, _)| *hit == Hit::Preview(Some(a))).unwrap().1).collect();
-            for r in &foot {
-                assert!(r.x >= card.x && r.right() <= card.right() + 0.5 && r.bottom() <= card.bottom() + 0.5, "{w}x{h} @{scale}: foot btn {r:?} outside {card:?}");
+                // Click card stays in bounds and footer buttons fit without overlapping
+                p.unpeek();
+                p.details = saved_details;
+                p.click_event("e", 1);
+                drawn_at(&mut p, w, h, scale, dark);
+                let (card, body_area, body_height) = {
+                    let pv = p.preview.as_ref().unwrap();
+                    (pv.rect, pv.body_area, pv.body_height)
+                };
+                let bounds = p.content.inset(8.0);
+                assert!(card.x >= bounds.x - 0.5 && card.right() <= bounds.right() + 0.5, "dark={dark} {w}x{h} @{scale}: card {card:?} outside {bounds:?}");
+                assert!(card.y >= bounds.y - 0.5 && card.bottom() <= bounds.bottom() + 0.5, "dark={dark} {w}x{h} @{scale}: card {card:?} outside {bounds:?}");
+                let foot: Vec<Rect> = [PreviewAction::Edit, PreviewAction::Duplicate, PreviewAction::Delete].into_iter()
+                    .map(|a| p.hits.iter().find(|(hit, _)| *hit == Hit::Preview(Some(a))).unwrap().1).collect();
+                for r in &foot {
+                    assert!(r.x >= card.x && r.right() <= card.right() + 0.5 && r.bottom() <= card.bottom() + 0.5, "dark={dark} {w}x{h} @{scale}: foot btn {r:?} outside {card:?}");
+                }
+                assert!(foot[0].right() <= foot[1].x + 0.5 && foot[1].right() <= foot[2].x + 0.5, "dark={dark} {w}x{h} @{scale}: foot buttons overlap: {foot:?}");
+
+                // Every body hit rectangle is constrained strictly inside the visible body_area
+                for (hit, r) in &p.hits {
+                    if matches!(hit, Hit::Preview(Some(PreviewAction::Join | PreviewAction::CopyLink | PreviewAction::OpenMap | PreviewAction::CopyRoom | PreviewAction::Rsvp(_)))) {
+                        assert!(r.y >= body_area.y - 0.5 && r.bottom() <= body_area.bottom() + 0.5,
+                            "dark={dark} {w}x{h} @{scale}: body hit {hit:?} {r:?} escapes {body_area:?}");
+                    }
+                }
+
+                // At 520x480 @ 150%, body overflows -> wheel scrolls instead of closing preview, and Tab keeps focus visible
+                if w == 520 && h == 480 && scale > 1.2 {
+                    assert!(body_height > body_area.h, "dark={dark}: expected tall card body ({body_height}) > view ({})", body_area.h);
+                    p.pointer_move(card.cx(), body_area.cy());
+                    assert!(matches!(p.wheel(0.0, -60.0), Act::Redraw));
+                    assert!(p.preview.is_some(), "wheel over scrollable preview must scroll, not close");
+                    assert!(p.preview.as_ref().unwrap().scroll > 0.0, "preview body scrolled down");
+                    // Tab to a body button scrolled out of view brings it back into view
+                    p.preview.as_mut().unwrap().scroll = body_height;
+                    drawn_at(&mut p, w, h, scale, dark);
+                    let scrolled_bottom = p.preview.as_ref().unwrap().scroll;
+                    let join_top = p.preview.as_ref().unwrap().focus_spans.iter().find(|(a, _, _)| *a == PreviewAction::Join).unwrap().1;
+                    p.preview.as_mut().unwrap().focus = Some(PreviewAction::Close);
+                    p.key(&KeyName::Tab, Mods::default(), None);
+                    assert_eq!(p.preview.as_ref().unwrap().focus, Some(PreviewAction::Join));
+                    assert!(p.preview.as_ref().unwrap().scroll < scrolled_bottom && p.preview.as_ref().unwrap().scroll <= join_top + 0.5,
+                        "Tab scrolled focused Join control back into view (scroll={}, join_top={join_top})", p.preview.as_ref().unwrap().scroll);
+                }
             }
-            assert!(foot[0].right() <= foot[1].x + 0.5 && foot[1].right() <= foot[2].x + 0.5, "{w}x{h} @{scale}: foot buttons overlap: {foot:?}");
         }
     }
 }

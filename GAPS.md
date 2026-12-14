@@ -303,7 +303,7 @@ planned, or delete it:
 
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
   the window narrows, combined mailboxes in their own group, ~~a meeting card built around the next action~~
-  (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`), a Tasks
+  (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`, #79), a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
   compose window, AI approval in a narrow window, and where settings are stored.
 - **Left-aligned Settings (owner 2026-12-14).** The owner prefers the left-aligned layout of the older
@@ -319,6 +319,10 @@ planned, or delete it:
   (`src/ui/window/searching.rs:83`, `:915-926`). Mail search People rows overlap the name and a long address
   (`searching.rs:607`, `:645`). The phishing warning is cut off before "Its links are turned off."
   (`src/reader.rs:598`, `src/ui/reader_pane.rs:1923`).
+
+## Later (0.16.0 review, 2026-12-14)
+
+- **Meeting card accessibility (#79, MC-5):** Expose AccessKit screen-reader nodes (name, role, activation) for the meeting card's new action, RSVP, and footer controls.
 
 ## Later (0.15.0 fixloop, deferred as unlikely, 2026-12-14)
 

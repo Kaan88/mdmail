@@ -1264,6 +1264,74 @@ pub fn my_rsvp(e: &Value, mine: &[String]) -> Option<(String, String, String)> {
     Some((pid, st, note))
 }
 
+/// Build the JMAP `CalendarEvent/set` update patch for an RSVP on `master`.
+/// - `scope == 0` with `Some(rid)`: patches only that occurrence via `recurrenceOverrides`.
+/// - `scope == 2` (or `None`): patches the master event (whole series / plain event).
+pub fn rsvp_patch_for(
+    master: &Value,
+    rid: Option<&str>,
+    scope: i32,
+    pid: &str,
+    status: &str,
+    comment: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    if scope == 0 {
+        if let Some(rid) = rid {
+            let mut ov = crate::recurrence::override_entry(master, rid)
+                .and_then(|(_, v)| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            if ov.get("participants").is_some_and(Value::is_object) {
+                let p = &mut ov["participants"][pid];
+                if !p.is_object() { *p = json!({}); }
+                p["participationStatus"] = json!(status);
+                match comment.map(str::trim) {
+                    Some("") => { if let Some(obj) = p.as_object_mut() { obj.remove("participationComment"); } }
+                    Some(c) => p["participationComment"] = json!(c),
+                    None => {}
+                }
+            } else {
+                let esc = pid.replace('~', "~0").replace('/', "~1");
+                ov.insert(format!("participants/{esc}/participationStatus"), json!(status));
+                if let Some(c) = comment.map(str::trim) {
+                    ov.insert(
+                        format!("participants/{esc}/participationComment"),
+                        if c.is_empty() { Value::Null } else { json!(c) },
+                    );
+                }
+            }
+            return crate::cal_editor::override_patch(master, rid, Value::Object(ov));
+        }
+    }
+    rsvp_update(pid, status, comment).as_object().cloned().unwrap_or_default()
+}
+
+/// Build the JMAP `CalendarEvent/set` update patch that undoes an RSVP made with `scope`.
+/// For an occurrence reply (`scope == 0`), restores the exact previous `recurrenceOverrides` entry
+/// (or removes the override with `null` when none existed before).
+pub fn rsvp_undo_patch(
+    master: &Value,
+    rid: Option<&str>,
+    scope: i32,
+    pid: &str,
+    prev_status: &str,
+    prev_note: Option<&str>,
+    prev_override: Option<Value>,
+) -> serde_json::Map<String, Value> {
+    if scope == 0 {
+        if let Some(rid) = rid {
+            return crate::cal_editor::override_patch(master, rid, prev_override.unwrap_or(Value::Null));
+        }
+    }
+    rsvp_patch_for(master, None, 2, pid, prev_status, prev_note)
+}
+
+/// Answer an invitation using a prebuilt JMAP update patch and let the server send the iTIP REPLY.
+pub fn rsvp_with_patch(c: &Client, id: &str, patch: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let id = base_id(id).to_string();
+    set_call(c, "CalendarEvent/set", json!({"update": {id: patch}, "sendSchedulingMessages": true}))
+}
+
 /// Answer an invitation: patch the participant's participationStatus and let the server send the
 /// iTIP REPLY (blocking). The loaded copy is patched first with [`rsvp_local`].
 pub fn rsvp(c: &Client, id: &str, pid: &str, status: &str, comment: Option<&str>) -> Result<(), String> {
@@ -1584,5 +1652,62 @@ mod glance_tests {
         assert!(rsvp_in(&ev("B~ro"), &cals, &subs, &mine).is_none(), "read-only");
         assert!(rsvp_in(&ev("sub"), &cals, &subs, &mine).is_none(), "a webcal subscription");
         assert!(rsvp_in(&ev("gone"), &cals, &subs, &mine).is_none(), "an unknown calendar");
+    }
+
+    #[test]
+    fn rsvp_patch_for_occurrence_vs_series_and_undo_preserves_override() {
+        let rid = "2026-11-26T09:30:00";
+        let master = json!({
+            "id": "s1",
+            "start": "2026-11-19T09:30:00",
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "participants": {
+                "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}},
+                "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}
+            },
+            "recurrenceOverrides": {
+                "2026-11-26T09:30:00": {"title": "Special session", "participants/m/participationStatus": "tentative"}
+            }
+        });
+        let mine = vec!["me@x.org".to_string()];
+
+        // Scope 0: updates only the occurrence override, leaving master intact and preserving other override fields
+        let prev_ov = crate::recurrence::override_entry(&master, rid).map(|(_, v)| v.clone());
+        let p0 = rsvp_patch_for(&master, Some(rid), 0, "m", "declined", None);
+        assert!(p0.contains_key(&format!("recurrenceOverrides/{rid}")), "occurrence patch targets recurrenceOverrides: {p0:?}");
+        assert!(!p0.contains_key("participants/m/participationStatus"), "occurrence patch must not touch master");
+        let mut ev = master.clone();
+        apply_event_patch(&mut ev, &p0);
+        assert_eq!(ev["participants"]["m"]["participationStatus"], "needs-action", "master status untouched");
+        let merged = crate::cal_editor::occurrence_event(&ev, rid);
+        assert_eq!(merged["title"], "Special session", "existing override field preserved");
+        assert_eq!(my_rsvp(&merged, &mine).unwrap().1, "declined");
+
+        // Undo of scope 0 restores the exact previous override state
+        let u0 = rsvp_undo_patch(&ev, Some(rid), 0, "m", "tentative", Some(""), prev_ov);
+        apply_event_patch(&mut ev, &u0);
+        let restored = crate::cal_editor::occurrence_event(&ev, rid);
+        assert_eq!(restored["title"], "Special session");
+        assert_eq!(my_rsvp(&restored, &mine).unwrap().1, "tentative");
+
+        // Scope 0 on an occurrence with no prior override: Undo removes the override cleanly
+        let rid2 = "2026-12-03T09:30:00";
+        let p_new = rsvp_patch_for(&ev, Some(rid2), 0, "m", "accepted", None);
+        apply_event_patch(&mut ev, &p_new);
+        assert_eq!(my_rsvp(&crate::cal_editor::occurrence_event(&ev, rid2), &mine).unwrap().1, "accepted");
+        let u_new = rsvp_undo_patch(&ev, Some(rid2), 0, "m", "needs-action", Some(""), None);
+        apply_event_patch(&mut ev, &u_new);
+        assert!(ev["recurrenceOverrides"].get(rid2).is_none(), "newly created override removed on Undo");
+        assert_eq!(my_rsvp(&crate::cal_editor::occurrence_event(&ev, rid2), &mine).unwrap().1, "needs-action");
+
+        // Scope 2: updates master directly and Undo restores master
+        let p2 = rsvp_patch_for(&master, Some(rid), 2, "m", "accepted", Some("See you"));
+        assert_eq!(p2.get("participants/m/participationStatus"), Some(&json!("accepted")));
+        let mut ev2 = master.clone();
+        apply_event_patch(&mut ev2, &p2);
+        assert_eq!(my_rsvp(&ev2, &mine), Some(("m".into(), "accepted".into(), "See you".into())));
+        let u2 = rsvp_undo_patch(&ev2, Some(rid), 2, "m", "needs-action", Some(""), None);
+        apply_event_patch(&mut ev2, &u2);
+        assert_eq!(my_rsvp(&ev2, &mine), Some(("m".into(), "needs-action".into(), String::new())));
     }
 }
