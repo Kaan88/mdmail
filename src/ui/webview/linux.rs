@@ -615,7 +615,11 @@ impl MailWeb {
         if file_kind.is_none() && super::servo::wanted() {
             match super::linux_servo::ServoPage::create(cx, tag) {
                 Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
-                Err(e) => {
+                Err(super::servo::StartError::Starting) => {
+                    #[cfg(not(feature = "linux-web"))]
+                    return Err("Servo engine is initializing".into());
+                }
+                Err(super::servo::StartError::Failed(e)) => {
                     eprintln!("mdmail: the Servo page could not be made ({e}); falling back to the system engine");
                     #[cfg(not(feature = "linux-web"))]
                     return Err(e);

@@ -518,6 +518,9 @@ pub struct Rx {
     /// Layers: where the pointer is among the pages (`window/layers.rs`).
     #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) page_ptr: super::layers::PagePointer,
+    /// True while replaying a `WebEvent::Key` into `Shell::event` so `servo_keys` does not
+    /// re-intercept a page-originated accelerator or single-key shortcut into an infinite loop.
+    pub(super) web_key_replay: bool,
 }
 
 /// The longest a page laying out another message is kept out of view (`Shell::page_held`): one
@@ -751,7 +754,13 @@ impl Shell {
             WebEvent::Key { name, mods, repeat } => {
                 let text = match &name { KeyName::Char(c) if !mods.ctrl => Some(c.to_string()), _ => None };
                 self.focus.focus(Fid::Reader);
-                self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
+                self.run_with_web_key_replay(|sh| {
+                    sh.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
+                });
+                #[cfg(feature = "servo-reader")]
+                if self.focus.focused() != Some(Fid::Reader) || !self.reader_shown() || self.composer.is_some() {
+                    self.blur_servo_pages();
+                }
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
             WebEvent::RiskyLink(url, text) => self.follow_checked_link(cx, &url, &text, crate::mailview::links_off()),
@@ -783,6 +792,16 @@ impl Shell {
                 cx.request_redraw_all();
             }
         }
+    }
+
+    /// Runs `f` with `rx.web_key_replay` set so `Shell::servo_keys` lets a replayed
+    /// `WebEvent::Key` flow straight to the window's shortcut handling instead of bouncing
+    /// back into the Servo page.
+    pub(super) fn run_with_web_key_replay<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.rx.web_key_replay, true);
+        let out = f(self);
+        self.rx.web_key_replay = prev;
+        out
     }
 
     /// The click-time link policy: the browser, the composer, or nothing (links off).

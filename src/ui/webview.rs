@@ -989,6 +989,8 @@ mod imp {
         file: Option<Arc<FileView>>,
         file_undo: Rc<Cell<bool>>,
         link_check_monitor: bool,
+        conv_on: bool,
+        at_y: Option<f32>,
         /// The page's own background (layers: the slot's ground): the show's colour the shell
         /// posted with `ready:` once it is revealed, else the colour asked for.
         ground: Rc<Cell<[u8; 3]>>,
@@ -1231,7 +1233,8 @@ mod imp {
             if file.is_none() && win_layer::wanted() && super::servo::wanted() {
                 match super::win_servo::ServoWeb::create(cx, ipc.clone(), navigation.clone()) {
                     Ok(s) => { stamped.set(true); engine = Some(Engine::Servo(s)); }
-                    Err(e) => eprintln!("mdmail: the Servo page could not be made ({e}); WebView2 shows it"),
+                    Err(super::servo::StartError::Starting) => {}
+                    Err(super::servo::StartError::Failed(e)) => eprintln!("mdmail: the Servo page could not be made ({e}); WebView2 shows it"),
                 }
             }
             if engine.is_none() && win_layer::wanted() {
@@ -1287,7 +1290,7 @@ mod imp {
             let mut token = 0i64;
             // the view is only used locked down: any step that fails refuses it (the text shows)
             let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
-            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file: file.clone(), file_undo, link_check_monitor: false, ground, asked_bg };
+            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file: file.clone(), file_undo, link_check_monitor: false, conv_on: false, at_y: None, ground, asked_bg };
             let locking = (|| {
                 // a Servo page is locked down by its engine (engines/servo: no navigation, no
                 // new window, no download, its own address only)
@@ -1477,14 +1480,13 @@ mod imp {
             #[cfg(feature = "servo-reader")]
             if let Engine::Servo(s) = &self.engine {
                 if !s.has_keyboard() { return false; }
-                if let Some((name, mods)) = key.name.as_ref().and_then(|n| super::accel_of(n, key.mods)) {
-                    send_input(self.tag, self.card_show.get().1, WebEvent::Key { name, mods, repeat: key.repeat });
-                    return true;
+                match super::servo::classify_key(key) {
+                    super::servo::ServoKeyAction::Accelerator { name, mods, repeat } => {
+                        send_input(self.tag, self.card_show.get().1, WebEvent::Key { name, mods, repeat });
+                    }
+                    super::servo::ServoKeyAction::Copy => s.copy(),
+                    super::servo::ServoKeyAction::Page => s.key(key),
                 }
-                // a page is read-only, so a cut copies too
-                let m = key.mods;
-                let copy = m.ctrl && !m.shift && !m.alt && matches!(key.name, Some(mdshared_ui::keys::KeyName::Char('c' | 'x')));
-                if copy { s.copy(); } else { s.key(key); }
                 return true;
             }
             let _ = key;
@@ -1611,7 +1613,11 @@ mod imp {
 
         /// In a conversation (v29-thread) the page is as tall as itself: it passes the wheel on and
         /// shows no scrollbar of its own; the reader scrolls it with [`Self::at`].
-        pub fn conv(&mut self, on: bool) { self.run(format!("window.__bb.conv({on})")); }
+        pub fn conv(&mut self, on: bool) {
+            self.conv_on = on;
+            if !on { self.at_y = None; }
+            self.run(format!("window.__bb.conv({on})"));
+        }
 
         pub fn monitor_link_check(&mut self, on: bool) {
             if self.link_check_monitor == on { return; }
@@ -1626,7 +1632,10 @@ mod imp {
         pub fn links_off(&self) -> bool { self.links_off.get() }
 
         /// Scrolls the page to `y` CSS px (the part of a conversation's page the view shows).
-        pub fn at(&mut self, y: f32) { self.run(format!("window.__bb.at({})", y.max(0.0).round())); }
+        pub fn at(&mut self, y: f32) {
+            self.at_y = Some(y);
+            self.run(format!("window.__bb.at({})", y.max(0.0).round()));
+        }
 
         /// Loads a message page (hidden until laid out; the message before goes from view at
         /// once). Answers its show number.
@@ -1638,16 +1647,29 @@ mod imp {
         /// Loads a message page with `under` under it until it is laid out (see [`super::Under`]).
         pub fn show_under(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
             // Servo's speculative parser fetches before a message's policy is read: a message
-            // that lets nothing remote in has its remote sources moved aside first
+            // that lets nothing remote in has its remote sources moved aside first, and opening
+            // remote content reloads into a fresh Servo WebView so a blocked iframe cannot ride
+            // on the newly opened gate (SL-03/SM-03).
             #[cfg(feature = "servo-reader")]
-            let html: &str = &match &self.engine {
+            let (html_owned, reloaded) = match &self.engine {
                 Engine::Servo(s) => {
                     let (page, remote) = super::servo::page(html);
-                    s.set_remote_next(remote);
-                    page
+                    let reloaded = s.prepare_remote(remote);
+                    (Some(page.into_owned()), reloaded)
                 }
-                _ => std::borrow::Cow::Borrowed(html),
+                _ => (None, false),
             };
+            #[cfg(feature = "servo-reader")]
+            if reloaded {
+                self.locked.set(false);
+                self.pending.clear();
+                if self.tag != 0 { self.pending.push("window.__bb.card()".into()); }
+                if self.conv_on { self.pending.push("window.__bb.conv(true)".into()); }
+                if let Some(y) = self.at_y { self.pending.push(format!("window.__bb.at({})", y.max(0.0).round())); }
+                if self.link_check_monitor { self.pending.push("window.__bb.linkCheck(true)".into()); }
+            }
+            #[cfg(feature = "servo-reader")]
+            let html: &str = html_owned.as_deref().unwrap_or(html);
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.asked_bg.set((self.seq, super::rgb_of(bg)));
@@ -1672,6 +1694,8 @@ mod imp {
 
         /// The view shows nothing.
         pub fn blank(&mut self, bg: &str) {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine { s.prepare_remote(false); }
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.ground.set(super::rgb_of(bg));

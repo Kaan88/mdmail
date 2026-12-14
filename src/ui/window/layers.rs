@@ -137,6 +137,33 @@ impl Shell {
         taken
     }
 
+    /// Whether a key/text event should be routed to the focused Servo page rather than
+    /// handled directly by the window (false while replaying a `WebEvent::Key` or while a
+    /// popup/modal covers the window).
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn servo_key_intercepts(&self, over: bool) -> bool {
+        !self.rx.web_key_replay && !over
+    }
+
+    /// Releases keyboard focus from every Servo page (reader and conversation cards).
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn blur_servo_pages(&mut self) {
+        let mut blurred = false;
+        if let Some(w) = self.web.as_ref().filter(|w| w.servo_has_keyboard()) {
+            w.focus(false);
+            blurred = true;
+        }
+        for (_, w) in self.tagged_card_webs() {
+            if w.servo_has_keyboard() {
+                w.focus(false);
+                blurred = true;
+            }
+        }
+        if blurred {
+            self.rx.web_focus = false;
+        }
+    }
+
     /// The keyboard of a Servo page (`MDMAIL_WEBVIEW=servo`): such a page has no window of its
     /// own, so the window's keys and typed text go to the shown page that has the keyboard, the
     /// window's own shortcuts coming back as they do from a WebView2 page (`MailWeb::servo_key`).
@@ -145,11 +172,11 @@ impl Shell {
     /// True when the event was a page's.
     #[cfg(feature = "servo-reader")]
     pub(super) fn servo_keys(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if !webview::servo_pages() { return false; }
+        if self.rx.web_key_replay || !webview::servo_pages() { return false; }
         let over = self.popups().any() || self.modal_open();
         match event {
-            Event::Key(k) if !over => self.keyed_servo().is_some_and(|w| w.servo_key(k)),
-            Event::Text(t) if !over => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
+            Event::Key(k) if self.servo_key_intercepts(over) => self.keyed_servo().is_some_and(|w| w.servo_key(k)),
+            Event::Text(t) if self.servo_key_intercepts(over) => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
             Event::Press { .. } => {
                 let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
                 let at = if webview::layers_active() { self.page_at(cx, point.0, point.1) } else { None };
@@ -165,6 +192,32 @@ impl Shell {
                 false
             }
             _ => false,
+        }
+    }
+
+    /// Servo finished bounded off-UI-thread initialization (`servo::warm_up` / `begin_engine_init`):
+    /// if the open reader fell back to the system engine (or plain text) while Servo was starting
+    /// and does not hold keyboard focus, upgrade it to Servo now; otherwise future opens use Servo.
+    #[cfg(feature = "servo-reader")]
+    pub(crate) fn servo_ready(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !webview::servo::is_ready() || !webview::servo_pages() { return; }
+        let mut swapped = false;
+        if self.web.as_ref().is_some_and(|w| !w.is_servo()) && !self.rx.web_focus {
+            if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+            self.reader.html = false;
+            self.reader_resume_html(cx);
+            swapped = true;
+        } else if self.web.is_none() && self.reader.is_ready() && !self.reader.html {
+            self.reader_resume_html(cx);
+            swapped = true;
+        }
+        if swapped {
+            self.rx.page_ptr = PagePointer::default();
+            cx.request_redraw_all();
         }
     }
 
@@ -415,5 +468,121 @@ mod tests {
         assert!(!super::screen_reader_watch(false, false, false), "no page shown");
         assert!(!super::screen_reader_watch(true, true, false), "in the tray");
         assert!(!super::screen_reader_watch(true, false, true), "minimised");
+    }
+
+    /// SL-01/SM-01 regression: a shortcut pressed while a Servo page has keyboard focus
+    /// (accelerator such as Ctrl+F / Ctrl+K / Escape, or a single-key shortcut bounced back
+    /// from the shell as `WebEvent::Key`) must bypass `servo_keys` when replayed into
+    /// `Shell::event` and fire the app command exactly once rather than looping forever.
+    #[cfg(feature = "servo-reader")]
+    #[test]
+    fn servo_shortcuts_dispatch_once_without_looping() {
+        use std::collections::VecDeque;
+        use mdshared_ui::host::KeyPress;
+        use mdshared_ui::keys::{KeyName, Mods};
+        use crate::ui::webview::{self, servo::{self, ServoKeyAction}, WebEvent};
+        use crate::ui::window::Shell;
+
+        let mut shell = Shell::new(true);
+
+        // Drives the exact Shell::event -> Shell::servo_keys -> WebEvent::Key ->
+        // Shell::web_event(run_with_web_key_replay) -> Shell::event round-trip while a
+        // Servo page continuously holds keyboard focus.
+        let run_press = |shell: &mut Shell, initial: KeyPress, page_ipc: Option<&str>| -> Vec<KeyPress> {
+            let mut web_events: VecDeque<WebEvent> = VecDeque::new();
+            let mut app_commands: Vec<KeyPress> = Vec::new();
+            let mut pending_shell_events: VecDeque<(KeyPress, bool)> = VecDeque::from([(initial, false)]);
+            let mut steps = 0usize;
+
+            while let Some((press, is_replay)) = pending_shell_events.pop_front() {
+                steps += 1;
+                assert!(steps <= 8, "shortcut looped back into Servo instead of executing once");
+                let mut dispatch_event = |sh: &mut Shell, k: KeyPress| {
+                    if sh.servo_key_intercepts(false) {
+                        match servo::classify_key(&k) {
+                            ServoKeyAction::Accelerator { name, mods, repeat } => {
+                                web_events.push_back(WebEvent::Key { name, mods, repeat });
+                            }
+                            ServoKeyAction::Copy => {}
+                            ServoKeyAction::Page => {
+                                // Page shell JS intercepts single-key shortcuts and posts `key:` via IPC.
+                                if let Some(spec) = page_ipc {
+                                    let ev = webview::page_key(spec).expect("valid shell page_key");
+                                    web_events.push_back(ev);
+                                }
+                            }
+                        }
+                    } else {
+                        // Bypassed Servo routing: reaches app shortcut handling.
+                        app_commands.push(k);
+                    }
+                };
+
+                if is_replay {
+                    shell.run_with_web_key_replay(|sh| dispatch_event(sh, press));
+                } else {
+                    dispatch_event(shell, press);
+                }
+
+                // Drain queued WebEvent::Key deliveries (as post::hop -> Shell::web_event does).
+                while let Some(ev) = web_events.pop_front() {
+                    if let WebEvent::Key { name, mods, repeat } = ev {
+                        let text = match &name {
+                            KeyName::Char(c) if !mods.ctrl => Some(c.to_string()),
+                            _ => None,
+                        };
+                        pending_shell_events.push_back((
+                            KeyPress { name: Some(name), mods, text, repeat },
+                            true,
+                        ));
+                    }
+                }
+            }
+            assert!(!shell.rx.web_key_replay, "replay flag must reset after dispatch");
+            app_commands
+        };
+
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+
+        // 1. Ctrl+F (accelerator -> FocusSearch)
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Char('f')), mods: ctrl, text: None, repeat: false },
+            None,
+        );
+        assert_eq!(cmds.len(), 1, "Ctrl+F must dispatch exactly one command");
+        assert_eq!(cmds[0].name, Some(KeyName::Char('f')));
+        assert_eq!(cmds[0].mods, ctrl);
+
+        // 2. Ctrl+K (accelerator -> Palette)
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Char('k')), mods: ctrl, text: None, repeat: false },
+            None,
+        );
+        assert_eq!(cmds.len(), 1, "Ctrl+K must dispatch exactly one command");
+        assert_eq!(cmds[0].name, Some(KeyName::Char('k')));
+        assert_eq!(cmds[0].mods, ctrl);
+
+        // 3. Escape (accelerator -> close/deselect)
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Escape), mods: Mods::default(), text: None, repeat: false },
+            None,
+        );
+        assert_eq!(cmds.len(), 1, "Escape must dispatch exactly one command");
+        assert_eq!(cmds[0].name, Some(KeyName::Escape));
+        assert_eq!(cmds[0].mods, Mods::default());
+
+        // 4. Single-key shortcut (`j`, forwarded to Servo page -> shell posts `|j` -> WebEvent::Key)
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Char('j')), mods: Mods::default(), text: Some("j".into()), repeat: false },
+            Some("|j"),
+        );
+        assert_eq!(cmds.len(), 1, "single-key shortcut must dispatch exactly one command");
+        assert_eq!(cmds[0].name, Some(KeyName::Char('j')));
+        assert_eq!(cmds[0].mods, Mods::default());
+        assert_eq!(cmds[0].text.as_deref(), Some("j"));
     }
 }
