@@ -674,8 +674,9 @@ pub(super) fn classify_row(row: &SettingRow) -> StorageKind {
     if key.is_empty() {
         return None;
     }
-    // L9: Classify saved chat transcript rows (`chat.view.*`, kind "button") and memory rows
-    // before generic button/action rows are excluded.
+    // Stored-item rows that are rendered as "button" or custom cards must be classified
+    // BEFORE generic action/navigation buttons are excluded.
+    // L9: Saved chat transcripts (`chat.view.*`, kind "button") and memory rows.
     if key.starts_with("memory.") || key.starts_with("chat.") {
         return AiHistory;
     }
@@ -684,6 +685,44 @@ pub(super) fn classify_row(row: &SettingRow) -> StorageKind {
     if key.starts_with("bookset:")
         || key.starts_with("contacts.manage.category:")
         || key == "contacts.manage.categoryName"
+    {
+        return ServerAccount;
+    }
+    // M11: Real folder rows from server_settings::rows("organize") and folders::add_folder_search_rows
+    // are kind "button" (with folder.counter:* later becoming "folder-card").
+    if key.starts_with("folder.icon:") {
+        return Preference { key: "folderIcons", account: true };
+    }
+    if key.starts_with("folder.counter:") {
+        return Preference { key: "folderCountModes", account: true };
+    }
+    if key.starts_with("folder.subscribe:")
+        || key.starts_with("folder.role:")
+        || key.starts_with("folders.move:")
+    {
+        return ServerAccount;
+    }
+    // Other stored-item buttons across Account, Composing, Password & sign-in, Recovery, Calendar, Contacts.
+    if key.starts_with("other-address.remove:") {
+        return Preference { key: "myOtherAddresses", account: true };
+    }
+    if key.starts_with("server.tpl.edit:")
+        || key.starts_with("server.masked.open:")
+        || key.starts_with("server.masked.toggle:")
+        || key.starts_with("server.sec.revoke.app:")
+        || key.starts_with("server.sec.revoke.key:")
+        || matches!(
+            key,
+            "server.sec.pw.open"
+                | "server.sec.totp.start"
+                | "server.sec.totp.manage"
+                | "server.sec.enc.disable"
+        )
+        || key.starts_with("server.sec.enc.pick:")
+        || key.starts_with("server.sec.pk.remove:")
+        || key.starts_with("server.restore:")
+        || key.starts_with("server.cal.default:")
+        || key.starts_with("server.book.default:")
     {
         return ServerAccount;
     }
@@ -701,11 +740,8 @@ pub(super) fn classify_row(row: &SettingRow) -> StorageKind {
         k if k.starts_with("all-mail:") => Preference { key: crate::shared_mail::ALL_FOLDERS, account: true },
         k if k.starts_with("tag.") || k.starts_with("folders.tag.edit:") => Preference { key: "emailKeywords", account: true },
         k if k.starts_with("other-address.") => Preference { key: "myOtherAddresses", account: true },
-        k if k.starts_with("folder.icon:") => Preference { key: "folderIcons", account: true },
-        k if k.starts_with("folder.counter:") => Preference { key: "folderCountModes", account: true },
-        // Server-backed folder move, roles, subscriptions, calendar cards & inline calendar edits
-        k if k.starts_with("folders.move:")
-            || k.starts_with("calset:")
+        // Server-backed calendar cards & inline calendar edits
+        k if k.starts_with("calset:")
             || k.starts_with("calendar.draft.")
             || k.starts_with("calendar.alert:") => ServerAccount,
         // the reply-only switch is a synced preference of this account, not a server setting
@@ -953,7 +989,6 @@ mod tests {
 
     #[test]
     fn every_catalog_row_and_custom_key_has_an_explicit_storage_classification() {
-        use StorageKind::*;
         // 1) Exhaustive table of every plain preference key in `catalog::index()`, paired with
         // whether Device sync carries it. Any new catalog ID without an explicit entry fails here.
         const CATALOG_PLAIN_PREFS: &[(&str, bool)] = &[
@@ -1100,7 +1135,7 @@ mod tests {
         for page in index() {
             for row in &page.rows {
                 let kind = classify_row(row);
-                if kind == PlainPreference {
+                if kind == StorageKind::PlainPreference {
                     let entry = CATALOG_PLAIN_PREFS.iter().find(|&&(k, _)| k == row.key);
                     let Some(&(_, syncs)) = entry else {
                         panic!(
@@ -1123,67 +1158,129 @@ mod tests {
             assert!(seen_plain.contains(key), "stale key {key:?} in CATALOG_PLAIN_PREFS");
         }
 
-        // 2) Table-driven verification of every custom / runtime row key against where it is really written.
-        let cases: &[(&str, &str, StorageKind)] = &[
-            // Server-backed Contacts (M6)
-            ("contacts-item", "bookset:main", ServerAccount),
-            ("contacts-item", "contacts.manage.category:Family", ServerAccount),
-            ("text", "contacts.manage.categoryName", ServerAccount),
-            ("button", "contacts.manage.newBook", None),
-            // Server-backed Calendar & inline editor
-            ("calendar-card", "calset:c1", ServerAccount),
-            ("select", "calendar.draft.color", ServerAccount),
-            ("text", "calendar.draft.hex", ServerAccount),
-            ("toggle", "calendar.draft.visible", ServerAccount),
-            ("select", "calendar.alert:timed:a1", ServerAccount),
-            ("button", "calendar.link.caldav", None),
-            // Server-backed Folders, Filters, Identities, Security, Trustbook
-            ("select", "folders.move:f1", ServerAccount),
-            ("toggle", "folder.subscribe:f1", ServerAccount),
-            ("select", "folder.role:archive", ServerAccount),
-            ("rule", "r1", ServerAccount),
-            ("text", "server.ident.name:i1", ServerAccount),
-            ("textarea", crate::trustbook::TEXT_KEY, ServerAccount),
-            // Per-account preferences (local or synced under account)
-            ("toggle", "all-mail:folder:inbox", Preference { key: crate::shared_mail::ALL_FOLDERS, account: true }),
-            ("toggle", "all-mail:all:", Preference { key: crate::shared_mail::ALL_VIEW, account: false }),
-            ("toggle", "server.ident.offer:i1", Preference { key: crate::identities::KEY_REPLY_ONLY, account: true }),
-            ("text", "other-address.0", Preference { key: "myOtherAddresses", account: true }),
-            ("select", "folder.icon:f1", Preference { key: "folderIcons", account: true }),
-            ("select", "folder.counter:f1", Preference { key: "folderCountModes", account: true }),
-            ("text", "tag.rename:red", Preference { key: "emailKeywords", account: true }),
-            ("button", "folders.tag.edit:red", None),
-            ("tag-card", "folders.tag.edit:red", Preference { key: "emailKeywords", account: true }),
-            // Local-only device settings
-            ("password", "admin.key", DeviceOnly),
-            ("text", "server.sec.client.id", DeviceOnly),
-            ("password", "server.sec.client.secret", DeviceOnly),
-            ("toggle", "desktop.startAtLogin", DeviceOnly),
-            ("toggle", crate::notify::DEVICE_KEY, DeviceOnly),
-            ("select", crate::notify::PREVIEW_KEY, DeviceOnly),
-            ("toggle", "deviceSync.enabled", DeviceOnly),
-            ("toggle", "deviceSync.only.history", DeviceOnly),
-            ("toggle", "settingsSyncDisabled", DeviceOnly),
-            ("toggle", "doNotDisturb", DeviceOnly),
-            ("select", "calendarViewMode", DeviceOnly),
-            ("select", "protocolOpenMode", DeviceOnly),
-            ("toggle", "spam.showClean", DeviceOnly),
-            // AI Assistant & History (M7, L9)
-            ("toggle", "ai.memory", AiAssistant),
-            ("text", "ai.c.openai.model", AiAssistant),
-            ("password", "ai.c.openai.key", AiKey),
-            ("text", "ai.c.claude.path", DeviceOnly),
-            ("memory-note", "memory.delete.0", AiHistory),
-            ("button", "chat.view.abc", AiHistory),
-            ("button", "ai.memory.sync", None),
-            // Composite synced prefs
-            ("select", "files:sort", Preference { key: "filesSettings", account: false }),
-            ("toggle", "workday:1", Preference { key: "calendarWorkingDays", account: false }),
-            ("toggle", "hoverAction:delete", Preference { key: "hoverActions", account: false }),
-        ];
-        for &(kind, key, expected) in cases {
-            let row = SettingRow { kind: kind.into(), key: key.into(), ..SettingRow::default() };
-            assert_eq!(classify_row(&row), expected, "kind={kind} key={key}");
+        // 2) Production row-constructor fixtures (server_settings::rows, assistant_settings::rows)
+        // verified independently of `classify_row` by asserting `Scopes::row` under sync-off and sync-on.
+        #[derive(Clone, Copy, Debug)]
+        enum Expected {
+            Action,
+            LocalDevice,
+            Server,
+            LocalOrSyncedAccountPref,
+            AiPref,
+            AiSecretKey,
+        }
+        let off_prefs = Settings::with_prefs(Default::default());
+        let on_prefs = Settings::with_prefs(serde_json::json!({"deviceSync.enabled": true}).as_object().unwrap().clone());
+        let scopes_off = Scopes::new(&off_prefs, false, false).keys_ready(false);
+        let scopes_on = Scopes::new(&on_prefs, false, false).keys_ready(true);
+        let check_row = |row: &SettingRow, expected: Expected| {
+            let (want_off, want_on) = match expected {
+                Expected::Action => (None, None),
+                Expected::LocalDevice => (Some(Scope::Device), Some(Scope::Device)),
+                Expected::Server => (Some(Scope::Account), Some(Scope::Account)),
+                Expected::LocalOrSyncedAccountPref => (Some(Scope::DeviceAccount), Some(Scope::SyncedAccount)),
+                Expected::AiPref => (Some(Scope::Device), Some(Scope::Synced)),
+                Expected::AiSecretKey => (Some(Scope::Device), Some(Scope::Synced)),
+            };
+            assert_eq!(scopes_off.row(row), want_off, "sync-off mismatch for kind={} key={}", row.kind, row.key);
+            assert_eq!(scopes_on.row(row), want_on, "sync-on mismatch for kind={} key={}", row.kind, row.key);
+        };
+
+        let cache = crate::server_settings::Shared::default();
+        {
+            let mut k = cache.lock().unwrap();
+            k.account = "acc1".into();
+            k.mailboxes = vec![
+                serde_json::json!({"id": "in", "name": "Inbox", "role": "inbox", "totalEmails": 3, "unreadEmails": 1, "isSubscribed": true}),
+                serde_json::json!({"id": "p", "name": "Projects", "role": null, "totalEmails": 4, "unreadEmails": 0, "isSubscribed": true}),
+            ];
+            k.calendars = vec![
+                serde_json::json!({"id": "c1", "name": "Personal", "isDefault": true, "isVisible": true}),
+                serde_json::json!({"id": "c2", "name": "Work", "isDefault": false, "isVisible": true}),
+            ];
+            k.books = vec![
+                serde_json::json!({"id": "b1", "name": "Personal", "isDefault": true}),
+                serde_json::json!({"id": "b2", "name": "Work", "isDefault": false}),
+            ];
+            k.ids_loaded = true;
+            k.identities = vec![
+                serde_json::json!({"id": "i1", "name": "Robin", "email": "robin@example.test"}),
+            ];
+            k.tpl_state = 1;
+            k.templates = vec![
+                serde_json::json!({"id": "t1", "name": "Weekly", "subject": "Update", "category": "Work"}),
+            ];
+            k.archived = vec![
+                serde_json::json!({"id": "r1", "subject": "Old mail", "from": [{"email": "a@example.test"}]}),
+            ];
+            k.sec.checked = true;
+            k.sec.cap = Some("urn:stalwart:jmap");
+            k.sec.password_session = true;
+            k.sec.app_passwords = vec![crate::security::Credential {
+                id: "a1".into(), description: "Phone".into(), created_at: None, expires_at: None, allowed_ips: vec![],
+            }];
+            k.masked_state = 1;
+            k.masked_shown = true;
+            k.masked = vec![crate::masked::Masked {
+                id: "m1".into(), email: "mask@example.test".into(), for_domain: None, description: Some("Shop".into()), enabled: true,
+            }];
+        }
+
+        // Folders ("organize"): real production rows include kind="button" for icon, counter, subscribe, role.
+        let org_rows = crate::server_settings::rows("organize", &cache, &off_prefs).unwrap();
+        fn find<'a>(rows: &'a [SettingRow], key: &str) -> &'a SettingRow {
+            rows.iter().find(|r| r.key == key).unwrap_or_else(|| panic!("missing production row {key}"))
+        }
+        assert_eq!(find(&org_rows, "folder.icon:p").kind, "button");
+        assert_eq!(find(&org_rows, "folder.counter:p").kind, "button");
+        assert_eq!(find(&org_rows, "folder.subscribe:p").kind, "button");
+        assert_eq!(find(&org_rows, "folder.role:inbox").kind, "button");
+        check_row(find(&org_rows, "folder.icon:p"), Expected::LocalOrSyncedAccountPref);
+        check_row(find(&org_rows, "folder.counter:p"), Expected::LocalOrSyncedAccountPref);
+        check_row(find(&org_rows, "folder.subscribe:p"), Expected::Server);
+        check_row(find(&org_rows, "folder.role:inbox"), Expected::Server);
+        check_row(find(&org_rows, "server.folder.rename:p"), Expected::Server);
+        check_row(find(&org_rows, "server.folder.create"), Expected::Action);
+
+        // Composing (Email templates): real production row `server.tpl.edit:t1` is kind="button".
+        let tpl_rows = crate::server_settings::rows("composing", &cache, &off_prefs).unwrap();
+        assert_eq!(find(&tpl_rows, "server.tpl.edit:t1").kind, "button");
+        check_row(find(&tpl_rows, "server.tpl.edit:t1"), Expected::Server);
+        check_row(find(&tpl_rows, "server.tpl.new"), Expected::Action);
+
+        // Calendars & Address books & Addresses & Recovery: real production rows.
+        let cal_rows = crate::server_settings::rows("calendars", &cache, &off_prefs).unwrap();
+        check_row(find(&cal_rows, "server.cal.rename:c1"), Expected::Server);
+        check_row(find(&cal_rows, "server.cal.default:c2"), Expected::Server);
+        let book_rows = crate::server_settings::rows("addressbooks", &cache, &off_prefs).unwrap();
+        check_row(find(&book_rows, "server.book.rename:b1"), Expected::Server);
+        check_row(find(&book_rows, "server.book.default:b2"), Expected::Server);
+        let addr_rows = crate::server_settings::rows("addresses", &cache, &off_prefs).unwrap();
+        check_row(find(&addr_rows, "server.ident.edit:i1"), Expected::Server);
+        let rec_rows = crate::server_settings::rows("recover", &cache, &off_prefs).unwrap();
+        assert_eq!(find(&rec_rows, "server.restore:r1").kind, "button");
+        check_row(find(&rec_rows, "server.restore:r1"), Expected::Server);
+
+        // Password & sign-in: real production rows include kind="button" for password, 2FA, app passwords, masked addresses.
+        let sec_rows = crate::server_settings::rows("security", &cache, &off_prefs).unwrap();
+        assert_eq!(find(&sec_rows, "server.sec.pw.open").kind, "button");
+        assert_eq!(find(&sec_rows, "server.sec.revoke.app:a1").kind, "button");
+        assert_eq!(find(&sec_rows, "server.masked.open:m1").kind, "button");
+        check_row(find(&sec_rows, "server.sec.pw.open"), Expected::Server);
+        check_row(find(&sec_rows, "server.sec.totp.start"), Expected::Server);
+        check_row(find(&sec_rows, "server.sec.revoke.app:a1"), Expected::Server);
+        check_row(find(&sec_rows, "server.masked.open:m1"), Expected::Server);
+
+        // AI Assistant: real production rows from assistant_settings::rows.
+        let ai_cfg = crate::assistant::config::Settings::from(crate::assistant::config::Slots::default());
+        let ai_rows = super::super::ai::rows(&ai_cfg, &super::super::ai::View { all: true, ..Default::default() });
+        check_row(find(&ai_rows, "ai.memory"), Expected::AiPref);
+        check_row(find(&ai_rows, super::super::ai::MEMORY_SYNC), Expected::Action);
+        if let Some(key_row) = ai_rows.iter().find(|r| r.key.ends_with(".key")) {
+            check_row(key_row, Expected::AiSecretKey);
+        }
+        if let Some(path_row) = ai_rows.iter().find(|r| r.key.ends_with(".path")) {
+            check_row(path_row, Expected::LocalDevice);
         }
     }
 

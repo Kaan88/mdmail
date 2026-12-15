@@ -5356,6 +5356,140 @@ mod tests {
     }
 
     #[test]
+    fn folders_buttons_cards_and_real_writes_match_their_storage_scope() {
+        let _scope = settings::CacheScope::new();
+        let cache = crate::server_settings::Shared::default();
+        {
+            let mut k = cache.lock().unwrap();
+            k.account = "robin".into();
+            k.mailboxes = vec![
+                json!({"id":"in", "name":"Inbox", "role":"inbox", "totalEmails":10, "unreadEmails":2, "isSubscribed":true}),
+                json!({"id":"p", "name":"Projects", "role":null, "totalEmails":4, "unreadEmails":0, "isSubscribed":true}),
+                json!({"id":"a", "name":"Archive", "role":"archive", "totalEmails":8, "unreadEmails":0, "isSubscribed":true}),
+            ];
+            k.tpl_state = 1;
+            k.templates = vec![json!({"id":"t1", "name":"Weekly", "subject":"Status", "category":"Work"})];
+            k.calendars = vec![json!({"id":"c1", "name":"Personal", "isVisible":true, "isDefault":true})];
+            k.sec.checked = true;
+            k.sec.cap = Some("urn:stalwart:jmap");
+            k.sec.password_session = true;
+            k.sec.app_passwords = vec![crate::security::Credential {
+                id: "a1".into(), description: "Phone".into(), created_at: None, expires_at: None, allowed_ips: vec![],
+            }];
+        }
+
+        // M11: Folders & tags with default tags (7 local per-account tags) + 3 mailboxes and sync off
+        // has more local per-account rows than server rows, so the page says Kept on this computer for this account
+        // and Standard folder roles carries Saved with your account.
+        let mut page = Page::new(false, settings::Account { email: "robin@example.test".into(), ..Default::default() });
+        page.login = Some("robin".into());
+        page.srv = Some(cache.clone());
+        assert!(page.open_id(settings::page::FOLDERS));
+        page.server_ready = true;
+        page.load();
+        assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()),
+            Some("Kept on this computer for this account."));
+        assert!(page.section_desc(&row_of("section", String::new(), "Standard folder roles", "", ""))
+            .starts_with("Saved with your account."));
+
+        // When server rows outnumber local rows (e.g. fewer tags), Folders states Saved with your account
+        // and keeps local exceptions on rendered folder-cards.
+        crate::tags::save_for("robin", &[]);
+        page.load();
+        assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()),
+            Some("Saved with your account."));
+        let card = page.rows.iter().find(|r| r.kind == "folder-card" && r.key == "folder.counter:p")
+            .expect("rendered folder-card for Projects");
+        assert_eq!(
+            page.scope_help(&card.key, &card.desc).as_deref(),
+            Some("Only on this computer for this account. 4 messages"),
+        );
+
+        // Searching "move folder" produces the real production `folders.move:p` button row and classifies it as server Account.
+        let mut search_rows = page.rows_of(&Settings::load(), settings::page::FOLDERS, &crate::ai::Config::load_local());
+        page.add_folder_search_rows(&mut search_rows);
+        let move_row = search_rows.iter().find(|r| r.key == "folders.move:p").expect("real folders.move:p row");
+        assert_eq!(move_row.kind, "button");
+        let loaded = Settings::load();
+        let scopes = catalog::Scopes::new(&loaded, false, false);
+        assert_eq!(scopes.row(move_row), Some(catalog::Scope::Account));
+
+        // Turning Device sync on switches folder-card exceptions to SyncedAccount.
+        Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
+        page.load();
+        assert_eq!(
+            page.scope_help("folder.counter:p", "4 messages").as_deref(),
+            Some("Synced for this account. 4 messages"),
+        );
+        Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
+
+        // Composing with a real template button marks "Email templates" as server-saved while Composing is local.
+        assert!(page.open_id(settings::page::COMPOSING));
+        page.server_ready = true;
+        page.load();
+        assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()), Some("Kept on this computer."));
+        assert!(page.section_desc(&row_of("section", String::new(), "Email templates", "", ""))
+            .starts_with("Saved with your account."));
+
+        // Password & sign-in with real security buttons states server storage.
+        assert!(page.open_id(settings::page::SECURITY));
+        page.server_ready = true;
+        page.load();
+        assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
+            Some((crate::ui::icons::CLOUD, "Saved with your account.")));
+
+        // L12: Perform real production writes and verify they land in local prefs vs captured JMAP server requests.
+        crate::mail::install_mailboxes("robin", "robin", vec![
+            json!({"id":"p", "name":"Projects", "unreadEmails":0, "totalEmails":4}),
+        ]);
+        crate::ctxmenu::set_icon("p", "Star");
+        crate::ctxmenu::set_count_mode("p", "all");
+        crate::other_addresses::edit("robin", "me@other.test", true).unwrap();
+        let saved = Settings::load();
+        assert_eq!(crate::folders::appearance_map(saved.prefs.get(crate::folders::KEY_ICONS), "robin").and_then(|v| v["p"].as_str()), Some("Star"));
+        assert_eq!(crate::folders::appearance_map(saved.prefs.get(crate::folders::KEY_COUNT_MODES), "robin").and_then(|v| v["p"].as_str()), Some("all"));
+        assert_eq!(crate::other_addresses::from_prefs(&saved.prefs, "robin"), vec!["me@other.test"]);
+
+        // Real production `other-address.remove:me@other.test` button row on Account is classified as DeviceAccount (not None).
+        let other_rows = page.other_address_rows(&saved, "robin");
+        let remove_row = other_rows.iter().find(|r| r.key == "other-address.remove:me@other.test").expect("saved other address button");
+        assert_eq!(remove_row.kind, "button");
+        assert_eq!(scopes.row(remove_row), Some(catalog::Scope::DeviceAccount));
+
+        // Server writes: capture JMAP requests from real folder & server_settings writes.
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sent_ref = sent.clone();
+        let client = crate::jmap::Client::fake(
+            "https://storage-audit.example.test",
+            "robin",
+            &[crate::calendar::CAL],
+            move |calls| {
+                sent_ref.lock().unwrap().push(calls.clone());
+                let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+                let updated: serde_json::Map<String, serde_json::Value> = args["update"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, _)| (k.clone(), serde_json::Value::Null))
+                    .collect();
+                Ok(vec![json!([method, {"updated": updated}, tag])])
+            },
+        );
+        client.set_mailbox_subscribed("p", false).unwrap();
+        client.move_mailbox("p", Some("in")).unwrap();
+        let cal_job = crate::server_settings::edit("server.cal.visible:c1", &json!(false), &cache).expect("calendar visible job");
+        cal_job(&client).unwrap();
+        let calls = sent.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0][0][0], "Mailbox/set");
+        assert_eq!(calls[0][0][1]["update"]["p"]["isSubscribed"], json!(false));
+        assert_eq!(calls[1][0][0], "Mailbox/set");
+        assert_eq!(calls[1][0][1]["update"]["p"]["parentId"], json!("in"));
+        assert_eq!(calls[2][0][0], "Calendar/set");
+        assert_eq!(calls[2][0][1]["update"]["c1"]["isVisible"], json!(false));
+    }
+
+    #[test]
     fn storage_statement_and_calendar_description_paint_within_bounds_across_sizes_and_themes() {
         let _scope = settings::CacheScope::new();
         let mut gfx = mdshared_ui::gfx::Gfx::new();
