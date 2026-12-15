@@ -132,7 +132,7 @@ automation-writes = []
 # Servo as an opt-in engine for the message pages (Settings, Reader; docs/SERVO-READER-PLAN.md).
 # Servo itself is the engine library in `engines/servo` (its own workspace and lockfile), loaded
 # at run time when the setting is on. Not in the default build.
-servo-reader = ["dep:libloading", "windows/Win32_Graphics_Direct3D", "windows/Win32_Graphics_Direct3D11", "windows/Win32_Graphics_Dxgi", "windows/Win32_Graphics_Dxgi_Common", "windows/Win32_Graphics_DirectComposition"]
+servo-reader = ["dep:libloading", "mdshared-ui/layers", "windows/Win32_Graphics_Direct3D", "windows/Win32_Graphics_Direct3D11", "windows/Win32_Graphics_Dxgi", "windows/Win32_Graphics_Dxgi_Common", "windows/Win32_Graphics_DirectComposition"]
 
 # The optional AppImage engine runs inside the normal mdmail executable.
 [[example]]
@@ -164,6 +164,22 @@ assets = [
     ["packaging/icons/mdmail.svg", "usr/share/icons/hicolor/scalable/apps/mdmail.svg", "644"],
 ]
 maintainer-scripts = "packaging/linux/debian"
+
+# Release .deb with the opt-in Servo engine library (`cargo deb --no-build --variant servo`).
+# Kept as a variant so default `cargo deb` builds without `engines/servo` remain unchanged.
+[package.metadata.deb.variants.servo]
+assets = [
+    ["target/release/mdmail", "usr/lib/mdmail/mdmail", "755"],
+    ["engines/servo/target/release/libmdmail_servo.so", "usr/lib/mdmail/libmdmail_servo.so", "644"],
+    ["packaging/linux/install-kind", "usr/lib/mdmail/install-kind", "644"],
+    ["packaging/linux/mdmail.desktop", "usr/share/applications/mdmail.desktop", "644"],
+    ["packaging/icons/mdmail-256.png", "usr/share/icons/hicolor/256x256/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-128.png", "usr/share/icons/hicolor/128x128/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-64.png", "usr/share/icons/hicolor/64x64/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-48.png", "usr/share/icons/hicolor/48x48/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail-32.png", "usr/share/icons/hicolor/32x32/apps/mdmail.png", "644"],
+    ["packaging/icons/mdmail.svg", "usr/share/icons/hicolor/scalable/apps/mdmail.svg", "644"],
+]
 
 [package.metadata.wix]
 # per-user MSI from wix/main.wxs

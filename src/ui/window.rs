@@ -44,8 +44,8 @@ mod copy_account;
 mod textboxes;
 mod thread_web;
 mod page_keys;
-// the message pages as composition layers (Windows)
-#[cfg(windows)]
+// the message pages as composition layers (Windows, and Linux with Servo)
+#[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
 mod layers;
 mod winmenu;
 #[cfg(test)]
@@ -1505,7 +1505,7 @@ impl Shell {
         self.mlist.replace(Vec::new());
         self.reader_closed();
         self.reader.clear_recipients();
-        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
         {
             // The reader's website store belongs to this account session.
             self.web = None;
@@ -2599,7 +2599,11 @@ impl Shell {
         let me = self.me();
         // the message on screen goes at the click, its page too: the reader's own ground shows
         // until the next one is ready (then its skeleton, after `SHOW_AFTER`), never the one before
-        if self.reader.guard.current() != Some(id) { self.page_away(); }
+        if self.reader.guard.current() != Some(id) {
+            #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+            self.upgrade_reader_to_servo_on_open(cx);
+            self.page_away();
+        }
         let seq = self.reader.opening(id, listed.as_ref(), &me);
         // the messages next to it are warmed now, alongside its own load
         self.prefetch_bodies(id, &[]);
@@ -4588,8 +4592,8 @@ impl Shell {
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
-        // the pages as composition layers (Windows): their state, and a rebuild of the host's side
-        #[cfg(windows)]
+        // the pages as composition layers: their state, and a rebuild of the host's side
+        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
         if cmd == "layers" { return Some(self.layers_command(cx, rest)); }
         if cmd == "cal" { return Some(self.cal_command(cx, rest)); }
         if cmd == "contacts" { return Some(self.contacts_command(cx, rest)); }
@@ -5943,7 +5947,7 @@ impl App for Shell {
         }
         self.ai_frame_presented(cx, report);
         // layers: the pages are sized after the frame that moved their slots is on screen
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
         self.layers_presented(cx);
         let Some(dialog) = self.rx.code.as_mut() else { return };
         let pointer = if self.background { Some(self.pointer) }
@@ -6068,8 +6072,8 @@ impl App for Shell {
             Event::FileHovered(_) => { self.file_hover(cx, file_drop::DropSource::Host, true); return; }
             Event::FileHoverCancelled => { self.file_hover(cx, file_drop::DropSource::Host, false); return; }
             Event::FileDropped(_) => return,
-            // the host made its layers again (a lost graphics device): the pages attach again
-            #[cfg(windows)]
+            // the host made its layers again (a lost graphics device or rebuild): the pages attach again
+            #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
             Event::LayersRebuilt => { self.layers_rebuilt(cx); return; }
             // a screen reader started while the pages are layers: they become windowed (S9)
             #[cfg(windows)]
@@ -6221,10 +6225,10 @@ impl App for Shell {
             cx.cancel_timer(super::cal_dialogs::IMPORT_BAR_TIMER);
             cx.request_redraw_all();
         }
-        // a page shown as a layer (Windows) has no window of its own: the pointer over it is its
-        #[cfg(all(windows, feature = "servo-reader"))]
+        // a page shown as a layer has no window of its own: the pointer and keys over it are its
+        #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
         if self.servo_keys(cx, &event) { return; }
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
         if self.page_pointer(cx, &event) { return; }
         // a key, typed text or a press: the caret is solid from here and blinks again later
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
@@ -6906,9 +6910,11 @@ impl App for Shell {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let _selection = super::selection::frame(cx.high_contrast());
-        // layers (Windows): pages dropped whole (a session's card pool) take their layers along
+        // layers: pages dropped whole (a session's card pool) take their layers along
         #[cfg(windows)]
         super::webview::win_layer::reap(cx);
+        #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+        super::webview::servo::reap(cx);
         // a switch draws the old view as it was (input is blocked); only a sign-out shows its card
         if self.signing_out && !self.switching {
             // nothing of the window's menu outlives the sign-out card
@@ -6922,7 +6928,7 @@ impl App for Shell {
         // a view left without an event (a worker's switch): its text boxes let go before the frame
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
-        self.update_card_page_intents(cx.child_window_capabilities().embedding);
+        self.update_card_page_intents(self.page_embedding(cx));
         let (w, h) = layout::client_size(cx);
         // the menu's rectangle before the pages are placed: only those it meets are parked
         if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
@@ -6999,9 +7005,9 @@ impl App for Shell {
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
-            // the pages shown as layers (Windows): here in the frame, over the content and under
+            // the pages shown as layers: here in the frame, over the content and under
             // everything drawn from here on (a toast, the tooltip, a dialog, a menu, its scrim)
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
             self.put_page_layers(cx, p, &f);
             if let Some(surface) = self.ai_surface(&f) {
                 if meets(damage, surface) {

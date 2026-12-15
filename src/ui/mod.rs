@@ -151,6 +151,13 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         webview::win_layer::configure(layers);
         config.layers(layers)
     };
+    // Linux with Servo opt-in: enable pixel composition layers only when Servo is selected.
+    #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+    let config = config.layers(webview::servo::wanted());
+    // Start Servo initialization off the UI thread with a bounded timeout so the window stays
+    // responsive and uses the system reader until Servo is ready (SL-02/SM-02).
+    #[cfg(feature = "servo-reader")]
+    webview::servo::warm_up();
     #[cfg(all(target_os = "linux", feature = "linux-web"))]
     let res = linux_host::run(config, shell);
     #[cfg(not(all(target_os = "linux", feature = "linux-web")))]
