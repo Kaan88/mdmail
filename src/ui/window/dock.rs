@@ -1086,7 +1086,7 @@ impl Shell {
                         DockHit::Chip(id) => self.resume(cx, id),
                         DockHit::Close(id) => self.dock_close(cx, id),
                         DockHit::PopoutChip => self.raise_popout_window(cx),
-                        DockHit::PopoutClose => self.compose_close(cx),
+                        DockHit::PopoutClose => self.composer_act(cx, crate::ui::composer::Part::Close),
                         DockHit::PopoutPutBack => self.put_back_composer(cx),
                         DockHit::Restore => self.recovery_restore(cx),
                         DockHit::Removed => self.manage_accounts(cx),

@@ -625,3 +625,192 @@ fn sg9_sg10_compact_sidebar_user_folder_click_and_keyboard_traversal() {
     test.send("key Enter");
     assert_eq!(test.state("shell")["folded"], true, "Enter explicitly activates and folds compact sidebar");
 }
+
+fn composer_state(io: &mut BufReader<TcpStream>) -> Value {
+    let raw = command(io, "composer state");
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("composer state not json ({e}): {raw}"))
+}
+
+#[test]
+fn popout_detached_send_button_works_outside_main_reader_rect() {
+    let mut test = PointerDemo::start();
+    // Shrink the main window so its reader rect does NOT cover the 640x640 detached window's Send button.
+    test.send("resize 520 480");
+    test.repaint();
+    test.send("composer new");
+    test.send("composer set to ada@example.com");
+    test.send("composer set subject Detached send test");
+    test.send("composer set body Hello from detached window");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    let st = composer_state(&mut test.io);
+    assert_eq!(st["popout"], true);
+    let send = st["send_rect"].as_object().expect("detached Send button laid out");
+    let sx = send["x"].as_f64().unwrap() + send["w"].as_f64().unwrap() * 0.5;
+    let sy = send["y"].as_f64().unwrap() + send["h"].as_f64().unwrap() * 0.5;
+    assert!(sy > 480.0, "detached Send button ({sy}) must sit outside main window height (480)");
+
+    assert_eq!(command(&mut test.io, &format!("composer popout-click {sx:.1} {sy:.1}")), "ok");
+    // Sending closes the composer (demo mode completes send immediately).
+    let after = composer_state(&mut test.io);
+    assert_eq!(after["open"], false, "detached Send button must send and close composer: {after}");
+    assert_eq!(after["status"], "Demo: Message sent.");
+}
+
+#[test]
+fn popout_close_refused_during_queued_send_and_scheduled_send_behind_autosave() {
+    for scheduled in [false, true] {
+        let mut test = PointerDemo::start();
+        test.send("composer new");
+        test.send("composer set to ada@example.com");
+        test.send("composer set subject Queued send guard");
+        test.send("composer set body Important message");
+        assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+        // Hold an in-flight autosave, then trigger Send (Ctrl+Enter) or Schedule behind it.
+        assert_eq!(command(&mut test.io, "composer autosave-hold"), "ok");
+        if scheduled {
+            assert_eq!(command(&mut test.io, "composer queue-schedule"), "ok");
+        } else {
+            assert_eq!(command(&mut test.io, "composer popout-key Ctrl+Enter"), "ok");
+        }
+        let st = composer_state(&mut test.io);
+        assert!(st["busy"].is_string(), "queued send/schedule sets busy state: {st}");
+
+        // Attempt to close the detached window while send/schedule is queued behind autosave:
+        // must be refused so Queued::Send / Queued::Schedule is not overwritten by Queued::Save(true).
+        assert_eq!(command(&mut test.io, "composer popout-close"), "ok");
+        let after_close = composer_state(&mut test.io);
+        assert_eq!(after_close["popout"], true, "close during queued send must not close popout");
+        assert!(after_close["busy"].is_string(), "queued send busy state preserved");
+
+        // Now finish the held autosave: the queued Send / Schedule must run and complete (closing composer).
+        assert_eq!(command(&mut test.io, "composer autosave-finish"), "ok");
+        let done = composer_state(&mut test.io);
+        assert_eq!(
+            done["open"],
+            false,
+            "queued send (scheduled={scheduled}) must still execute after autosave finishes: {done}"
+        );
+    }
+}
+
+#[test]
+fn popout_and_putback_preserve_focus_selection_undo_and_restore_origin_folder() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    test.send("tool reply");
+    test.send("composer focus-part body");
+    test.send("composer set body Hi Hana, twenty minutes works.");
+    test.send("composer insert-body  Let us confirm.");
+    let body_now = composer_state(&mut test.io)["body"].as_str().unwrap().to_string();
+    let start = body_now.find("twenty minutes").expect("target text in body");
+    let end = start + "twenty minutes".len();
+    test.send(&format!("composer select-body {start} {end}"));
+    assert_eq!(composer_state(&mut test.io)["selected_text"], "twenty minutes");
+
+    // Simulate clicking the docked Pop out button (which leaves main-window focus on CPart::PopOut).
+    test.send("composer focus-part popout");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    let st = composer_state(&mut test.io);
+    assert_eq!(st["popout"], true);
+    assert_eq!(st["popout_focus"], "Shell(Comp(Body))", "Pop out must restore last editable focus, not CPart::PopOut");
+    assert_eq!(st["selected_text"], "twenty minutes", "selection survives real pop_out_composer");
+
+    // Browse to another folder in the main window while the reply is popped out.
+    test.send("folder a0-projects");
+    assert_eq!(test.state("shell")["folder"], "a0-projects");
+
+    // Real put_back_composer must restore originating folder + answered message, focus, selection, and undo.
+    assert_eq!(command(&mut test.io, "composer putback"), "ok");
+    let after = composer_state(&mut test.io);
+    assert_eq!(after["popout"], false);
+    assert_eq!(after["focus"], "Comp(Body)", "Put back restores editable focus");
+    assert_eq!(after["selected_text"], "twenty minutes", "selection survives real put_back_composer");
+    assert_eq!(test.state("shell")["reader_id"], HANA, "Put back restores answered message context");
+
+    // Ctrl+Z still reverts the pre-move edit after both transitions.
+    test.send("key Ctrl+z");
+    let body_after_undo = composer_state(&mut test.io)["body"].as_str().unwrap_or("").to_string();
+    assert!(!body_after_undo.contains("Let us confirm."), "undo reverted pre-move edit: {body_after_undo:?}");
+}
+
+#[test]
+fn popout_autosave_runs_while_main_window_is_hidden() {
+    let mut test = PointerDemo::start();
+    test.send("composer new");
+    test.send("composer set subject Hidden main autosave");
+    test.send("composer set body Draft body while main is closed");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    // Close the main window while the detached compose window stays open.
+    test.send("close-window");
+    let st = composer_state(&mut test.io);
+    assert_eq!(st["popout"], true);
+    assert_eq!(st["main_closed"], true, "main window closed while draft stays open");
+
+    // Trigger autosave while the main window is hidden.
+    assert_eq!(command(&mut test.io, "composer autosave-now"), "ok");
+    let saved = composer_state(&mut test.io);
+    assert!(
+        saved["save_note"].as_str().unwrap_or("").starts_with("Draft saved"),
+        "autosave must succeed while main window is hidden: {saved}"
+    );
+}
+
+#[test]
+fn popout_failed_native_creation_keeps_composer_docked() {
+    let (_demo, mut io) = start_demo_with_options(None, "mockups", &[
+        ("MDMAIL_TEST_FAIL_POPOUT_NATIVE", "1"),
+    ]);
+    assert!(command(&mut io, "composer new").starts_with("ok"));
+    let reply = command(&mut io, "composer popout");
+    assert!(reply.starts_with("error "), "failed native creation must report error: {reply}");
+    let st = composer_state(&mut io);
+    assert_eq!(st["popout"], false, "composer must stay docked when native creation fails");
+}
+
+#[test]
+fn popout_tab_accepts_recipient_suggestion_and_drop_routing_isolates_windows() {
+    let mut test = PointerDemo::start();
+    test.send("composer new");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    // M5: typing a prefix in To opens suggestions; Down highlights the first match and Tab in the
+    // detached window must accept it into a chip instead of jumping focus away.
+    test.send("composer focus-part to");
+    test.send("composer type to ha");
+    assert_eq!(command(&mut test.io, "composer popout-key Down"), "ok");
+    let before_tab = composer_state(&mut test.io);
+    assert_eq!(before_tab["sugg_open"], true, "recipient suggestion popup open: {before_tab}");
+    assert_eq!(before_tab["highlight"], 1, "Down advances highlight to second suggestion: {before_tab}");
+    assert_eq!(before_tab["to_chips"], 0);
+
+    assert_eq!(command(&mut test.io, "composer popout-key Tab"), "ok");
+    let after_tab = composer_state(&mut test.io);
+    assert_eq!(after_tab["to_chips"], 1, "Tab must accept the recipient suggestion in detached window: {after_tab}");
+    assert_eq!(after_tab["popout_focus"], "Shell(Comp(Field(To)))", "focus stays in To after accepting suggestion");
+
+    // With no suggestion open, Tab advances focus to the next stop.
+    assert_eq!(command(&mut test.io, "composer popout-key Tab"), "ok");
+    let after_next_tab = composer_state(&mut test.io);
+    assert_ne!(after_next_tab["popout_focus"], "Shell(Comp(Field(To)))", "Tab traverses focus when no suggestion is open");
+
+    // M7: detached drop refuses wrong generation, accepts valid generation, and main window reader
+    // drop does NOT attach to the detached draft.
+    let gen = after_next_tab["gen"].as_u64().unwrap();
+    let sample = "docs/mockups/assets/team-offsite.ics";
+    let wrong_gen = command(&mut test.io, &format!("composer popout-drop-gen {} {sample}", gen + 99));
+    assert!(wrong_gen.starts_with("refused:"), "mismatched draft generation must be refused: {wrong_gen}");
+    assert_eq!(composer_state(&mut test.io)["att_count"], 0);
+
+    let ok_drop = command(&mut test.io, &format!("composer popout-drop {sample}"));
+    assert_eq!(ok_drop, "ok");
+    assert_eq!(composer_state(&mut test.io)["att_count"], 1, "valid detached drop attaches file");
+
+    // Dropping onto the main window's reader while the draft is popped out must NOT attach to the
+    // detached draft (att_count stays 1, does not become 2).
+    assert_eq!(command(&mut test.io, &format!("drop-reader {sample}")), "ok");
+    assert_eq!(composer_state(&mut test.io)["att_count"], 1, "main-window reader drop must not attach to detached draft");
+}

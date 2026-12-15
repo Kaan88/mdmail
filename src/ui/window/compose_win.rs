@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::ui::composer::{self, Fld, Part as CPart};
-use crate::ui::layout::{self, ComposeWindow};
+use crate::ui::layout::{self, ComposeWindow, MonitorWork, ResolvedCompose};
 use mdshared_ui::chrome::{self, WinButton, TITLE_H};
 use mdshared_ui::controls::button;
 use mdshared_ui::gfx::{mix, Face, Painter, Rect};
@@ -148,6 +148,32 @@ pub(super) enum PopoutFocus {
     Shell(Fid),
 }
 
+/// Originating mail context captured when a draft pops out, so Put back can restore the account,
+/// folder and answered message even if the user browsed elsewhere or narrowed the list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PopoutOrigin {
+    pub account_login: Option<String>,
+    pub folder: Option<String>,
+    pub message_id: String,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TestPopoutNative {
+    Headless,
+    Fail,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POPOUT_NATIVE: std::cell::Cell<TestPopoutNative> = const { std::cell::Cell::new(TestPopoutNative::Headless) };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_popout_native(mode: TestPopoutNative) {
+    TEST_POPOUT_NATIVE.with(|m| m.set(mode));
+}
+
 /// State of the popped-out composer window (when active, `Shell::composer` is rendered here rather
 /// than in the main window).
 pub(super) struct PopoutState {
@@ -168,6 +194,8 @@ pub(super) struct PopoutState {
     pub tooltip: Tooltip<String>,
     pub dirty: bool,
     pub placement: ComposeWindow,
+    pub origin: PopoutOrigin,
+    pub draft_gen: u64,
     pub os_title: String,
     pub dark_applied: bool,
     pub caret: Option<Rect>,
@@ -176,7 +204,11 @@ pub(super) struct PopoutState {
 }
 
 impl PopoutState {
-    pub(super) fn new(placement: ComposeWindow, scale: f32, dark: bool, focus: Fid, now: Instant, animate: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        placement: ComposeWindow, scale: f32, dark: bool, focus: Fid,
+        origin: PopoutOrigin, draft_gen: u64, now: Instant, animate: bool,
+    ) -> Self {
         Self {
             size: (placement.w, placement.h),
             scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
@@ -195,6 +227,8 @@ impl PopoutState {
             tooltip: Tooltip::new().with_delay(crate::ui::tips::DELAY),
             dirty: true,
             placement,
+            origin,
+            draft_gen,
             os_title: String::new(),
             dark_applied: dark,
             caret: None,
@@ -261,28 +295,70 @@ impl Shell {
     /// Keeps the exact same `Composer` (selection, undo stack, autosave, `inline` head for Put back).
     pub(super) fn pop_out_composer(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.composer.is_none() { return; }
+        if !composer::popout_supported() {
+            self.status = "Pop-out compose windows are not supported on this platform.".as_warning();
+            cx.request_redraw_all();
+            return;
+        }
         if self.composer_popped_out() {
             return self.raise_popout_window(cx);
         }
         // Clear any transient menu before changing windows so it does not linger in the main window.
         if self.menu.is_some() { self.menu = None; self.menu_popout = false; }
+        // Clicking Pop out moves main-window focus onto `CPart::PopOut`, which does not exist in
+        // the detached window; restore the last editable focus (field or body) instead.
+        let fallback_focus = self.composer.as_ref()
+            .and_then(|c| c.last_editable_focus)
+            .map(Fid::Comp)
+            .unwrap_or(Fid::Comp(CPart::Body));
         let current_focus = match self.focus.focused() {
+            Some(Fid::Comp(CPart::PopOut | CPart::Close)) | None => fallback_focus,
             Some(f @ (Fid::Comp(_) | Fid::Files | Fid::Writing(_) | Fid::WritingCard)) => f,
-            _ => Fid::Comp(CPart::Body),
+            _ => fallback_focus,
         };
-        let scale = cx.scale();
-        let placement = self.compute_popout_placement(cx);
+        let resolved = self.compute_popout_placement(cx);
         let animate = !self.reduced_motion(cx);
-        let mut state = PopoutState::new(placement, scale, self.dark(), current_focus, cx.now(), animate);
-        if let Some(c) = self.composer.as_ref() {
-            state.os_title = window_title(&c.title, &c.text(Fld::Subject));
-        }
-        #[cfg(windows)]
+        let (os_title, draft_gen, answered_id) = match self.composer.as_ref() {
+            Some(c) => (window_title(&c.title, &c.text(Fld::Subject)), c.gen, c.of.clone()),
+            None => return,
+        };
+        let login = self.rec_account();
+        let origin = PopoutOrigin {
+            account_login: (!login.is_empty()).then_some(login),
+            folder: self.open.clone(),
+            message_id: answered_id,
+        };
+        let mut state = PopoutState::new(
+            resolved.logical.clone(), resolved.scale, self.dark(), current_focus,
+            origin, draft_gen, cx.now(), animate,
+        );
+        state.os_title = os_title;
+        #[cfg(test)]
         {
+            if TEST_POPOUT_NATIVE.with(|m| m.get()) == TestPopoutNative::Fail {
+                self.status = "Could not open a separate compose window.".as_warning();
+                cx.request_redraw_all();
+                return;
+            }
+        }
+        #[cfg(all(windows, not(test)))]
+        {
+            if crate::automation::enabled() && std::env::var_os("MDMAIL_TEST_FAIL_POPOUT_NATIVE").is_some() {
+                self.status = "Could not open a separate compose window.".as_warning();
+                cx.request_redraw_all();
+                return;
+            }
             let corners = mdshared_ui::corners::Corners::from_setting(
                 settings::Settings::load().int("windowCorners", 8) as u8,
             );
-            state.native = win32::NativeWin::create(&state.os_title, placement, scale, self.dark(), corners, self.background);
+            let Some(native) = win32::NativeWin::create(
+                &state.os_title, &resolved, draft_gen, self.dark(), corners, self.background,
+            ) else {
+                self.status = "Could not open a separate compose window.".as_warning();
+                cx.request_redraw_all();
+                return;
+            };
+            state.native = Some(native);
         }
         self.popout = Some(state);
         // Main window is free for mail again: move main-window focus off the composer cleanly.
@@ -292,9 +368,9 @@ impl Shell {
             self.selection_changed(cx);
         }
         self.paint_popout_now(cx);
-        #[cfg(windows)]
+        #[cfg(all(windows, not(test)))]
         if let Some(native) = self.popout.as_mut().and_then(|p| p.native.as_mut()) {
-            native.show(self.background, placement.maximized);
+            native.show(self.background, resolved.logical.maximized);
         }
         self.arm_popout_tick(cx);
         cx.request_redraw_all();
@@ -304,10 +380,16 @@ impl Shell {
     /// the main content area for a new message/draft). Reopens the main window if it was closed.
     pub(super) fn put_back_composer(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(popout) = self.popout.as_ref() else { return };
+        let fallback_focus = self.composer.as_ref()
+            .and_then(|c| c.last_editable_focus)
+            .map(Fid::Comp)
+            .unwrap_or(Fid::Comp(CPart::Body));
         let restored_focus = match popout.focus {
+            PopoutFocus::Shell(Fid::Comp(CPart::PopOut | CPart::Close)) => fallback_focus,
             PopoutFocus::Shell(fid) => fid,
-            PopoutFocus::PutBack | PopoutFocus::Ai => Fid::Comp(CPart::Body),
+            PopoutFocus::PutBack | PopoutFocus::Ai => fallback_focus,
         };
+        let origin = popout.origin.clone();
         self.close_popout_host();
         self.menu_popout = false;
         if self.main_closed_while_popout || self.desk.hidden || cx.hidden() {
@@ -315,10 +397,10 @@ impl Shell {
             self.show_main(cx);
         }
         self.view = RailItem::Mail;
-        // Decision 3: if replying/forwarding a message and the user browsed elsewhere, go back to
-        // the message being answered so the reply docks under it again.
-        if let Some(of) = self.composer.as_ref().filter(|c| c.inline.is_some()).map(|c| c.of.clone()).filter(|s| !s.is_empty()) {
-            self.navigate_to_answered_message(cx, &of);
+        // Decision 3: if replying/forwarding a message and the user browsed elsewhere, restore the
+        // originating mail context and locate the message so the reply docks under it again.
+        if self.composer.as_ref().is_some_and(|c| c.inline.is_some()) && !origin.message_id.is_empty() {
+            self.restore_answered_context(cx, &origin);
             if self.list_only() { self.reading = true; }
         }
         self.focus.focus(restored_focus);
@@ -326,13 +408,69 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Selects the answered message `id` in the main window list if present, so Put back shows
-    /// the reply under the message it answers.
-    fn navigate_to_answered_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+    /// Restores the originating folder and answered message when putting back a reply/forward.
+    /// Handles a different account, switched folder, active search/tab filter, or a moved/deleted
+    /// original gracefully without losing the docked draft.
+    fn restore_answered_context(&mut self, cx: &mut Cx<'_, Msg>, origin: &PopoutOrigin) {
+        let id = origin.message_id.as_str();
+        if id.is_empty() { return; }
+        let current_login = self.rec_account();
+        if let Some(orig_login) = origin.account_login.as_deref() {
+            if !current_login.is_empty() && current_login != orig_login {
+                self.status = "Draft docked here (the original message belongs to another account).".as_info();
+                return;
+            }
+        }
         if self.reader.guard.current() == Some(id) { return; }
         if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
             self.mlist.sel.select_only(row);
             self.selection_changed(cx);
+            return;
+        }
+        // Not in the currently loaded rows: locate its current mailbox (cache/demo) or fall back
+        // to the folder it was opened from, clearing any search or tab narrowing first.
+        let in_boxes = |m: &serde_json::Value| -> Option<Vec<String>> {
+            m["mailboxIds"].as_object().map(|o| {
+                o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()
+            })
+        };
+        let known_boxes = mail::email(id).as_ref().and_then(in_boxes).or_else(|| {
+            matches!(self.session, Session::Demo { .. })
+                .then(|| crate::ui::demo::body(id, self.demo_now).as_ref().and_then(in_boxes))
+                .flatten()
+        });
+        let target_folder = match known_boxes {
+            Some(ref boxes) if boxes.is_empty() => {
+                self.status = "The original message is no longer available. Draft docked here.".as_info();
+                return;
+            }
+            Some(ref boxes) => origin.folder.as_ref()
+                .filter(|f| boxes.iter().any(|b| b == *f))
+                .cloned()
+                .or_else(|| boxes.first().cloned()),
+            None => {
+                if matches!(self.session, Session::Demo { .. }) {
+                    self.status = "The original message is no longer available. Draft docked here.".as_info();
+                    return;
+                }
+                origin.folder.clone()
+            }
+        };
+        if let Some(folder) = target_folder {
+            self.searching = None;
+            self.search.field_mut().set_text("");
+            self.tab = Tab::All;
+            self.open_folder(cx, &folder);
+            if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
+                self.mlist.sel.select_only(row);
+                self.selection_changed(cx);
+            } else if mail::list_loading() {
+                self.desk.open_when_listed = Some(id.to_string());
+            } else {
+                self.status = "The original message could not be found. Draft docked here.".as_info();
+            }
+        } else {
+            self.status = "The original message could not be found. Draft docked here.".as_info();
         }
     }
 
@@ -367,23 +505,28 @@ impl Shell {
         self.timers.cancel(Timer::PopoutTick);
     }
 
-    /// Computes initial or remembered placement for the popped-out compose window.
-    fn compute_popout_placement(&self, cx: &Cx<'_, Msg>) -> ComposeWindow {
-        let (main_rect, work_rect) = self.desktop_rects_for_popout(cx);
-        if let Some(saved) = self.saved.compose_window {
-            layout::clamp_compose_placement(&saved, work_rect)
-        } else {
-            layout::place_compose_beside(main_rect, work_rect)
-        }
+    /// Computes initial or remembered placement for the popped-out compose window across monitors
+    /// and DPI scales.
+    fn compute_popout_placement(&self, cx: &Cx<'_, Msg>) -> ResolvedCompose {
+        let (main_phys, main_mon, monitors) = self.desktop_monitors_for_popout(cx);
+        layout::resolve_compose_placement(
+            self.saved.compose_window.as_ref(),
+            main_phys,
+            main_mon.as_deref(),
+            &monitors,
+        )
     }
 
-    fn desktop_rects_for_popout(&self, cx: &Cx<'_, Msg>) -> (Rect, Rect) {
-        #[cfg(windows)]
-        if let Some(rects) = win32::main_and_work_rects(cx.window(), cx.scale()) {
-            return rects;
+    fn desktop_monitors_for_popout(&self, cx: &Cx<'_, Msg>) -> (Rect, Option<String>, Vec<MonitorWork>) {
+        #[cfg(all(windows, not(test)))]
+        if let Some(info) = win32::desktop_monitors_and_main(cx.window(), cx.scale()) {
+            return info;
         }
+        let scale = if cx.scale().is_finite() && cx.scale() > 0.0 { cx.scale() } else { 1.0 };
         let (mw, mh) = cx.size();
-        (Rect::new(40.0, 40.0, mw, mh), Rect::new(0.0, 0.0, (mw + 700.0).max(1920.0), (mh + 200.0).max(1080.0)))
+        let main_phys = Rect::new(40.0 * scale, 40.0 * scale, mw * scale, mh * scale);
+        let work_phys = Rect::new(0.0, 0.0, ((mw + 700.0).max(1920.0)) * scale, ((mh + 200.0).max(1080.0)) * scale);
+        (main_phys, Some("primary".into()), vec![MonitorWork { id: "primary".into(), work_phys, scale }])
     }
 
     fn reduced_motion(&self, cx: &mut Cx<'_, Msg>) -> bool {
@@ -751,7 +894,7 @@ impl Shell {
         // Lifecycle / geometry events handled directly before swapping shell focus/pointer state.
         match &event {
             Event::CloseRequested => {
-                self.compose_close(cx);
+                self.composer_act(cx, CPart::Close);
                 self.paint_popout_now(cx);
                 return;
             }
@@ -889,7 +1032,7 @@ impl Shell {
                                     return;
                                 }
                                 PopoutHit::Caption(WinButton::Close) => {
-                                    self.compose_close(cx);
+                                    self.composer_act(cx, CPart::Close);
                                     self.paint_popout_now(cx);
                                     return;
                                 }
@@ -912,20 +1055,10 @@ impl Shell {
             }
         }
 
-        // Tab / Shift+Tab focus cycling and Enter/Space on popout titlebar controls
+        // Enter/Space on popout titlebar controls (Tab runs after composer editors/autocomplete
+        // so recipient suggestion accept and ghost-text accept see Tab first).
         if !blocked_by_overlay {
             if let Event::Key(ref k) = event {
-                let in_body_list = matches!(self.popout.as_ref().map(|p| p.focus), Some(PopoutFocus::Shell(Fid::Comp(CPart::Body))))
-                    && self.composer.as_ref().and_then(|c| c.format_editor()).is_some_and(|e| {
-                        e.doc.blocks.get(*e.block_range().start()).is_some_and(|b| b.kind.is_list())
-                    });
-                if k.name == Some(KeyName::Tab) && !k.mods.ctrl && !k.mods.alt && !in_body_list
-                    && !self.composer.as_ref().is_some_and(|c| c.ghost_shown().is_some() && !k.mods.shift)
-                {
-                    self.popout_step_focus(k.mods.shift);
-                    self.paint_popout_now(cx);
-                    return;
-                }
                 if !k.repeat && matches!(k.name, Some(KeyName::Enter | KeyName::Space)) {
                     match self.popout.as_ref().map(|p| p.focus) {
                         Some(PopoutFocus::PutBack) => { self.put_back_composer(cx); return; }
@@ -941,43 +1074,55 @@ impl Shell {
         }
 
         // Route composer overlays, menus, shortcuts, fields, and body inside the popout context.
-        let cursor = self.run_in_popout_context(cx, |sh, cx| {
+        let tab_key = match &event {
+            Event::Key(k) if !blocked_by_overlay && k.name == Some(KeyName::Tab) && !k.mods.ctrl && !k.mods.alt => Some(k.mods.shift),
+            _ => None,
+        };
+        let (cursor, handled) = self.run_in_popout_context(cx, |sh, cx| {
             let event = menu_key_as_shift_f10(event);
             if let Some(c) = sh.composer.as_mut() {
                 match &event {
                     Event::Key(key) if !key.repeat => c.body_menu_choice_key = None,
-                    Event::Key(key) if c.body_menu_choice_key.as_ref().is_some_and(|name| key.name.as_ref() == Some(name)) => return Cursor::Default,
+                    Event::Key(key) if c.body_menu_choice_key.as_ref().is_some_and(|name| key.name.as_ref() == Some(name)) => return (Cursor::Default, true),
                     _ => {}
                 }
             }
             if sh.menu_in_popout() {
                 if sh.folder_picker_event(cx, &event) || sh.menu_event(cx, &event) {
-                    return Cursor::Default;
+                    return (Cursor::Default, true);
                 }
                 if let Event::Key(ref k) = event {
                     sh.menu_key(cx, k);
-                    return Cursor::Default;
+                    return (Cursor::Default, true);
                 }
             }
-            if sh.writing_event(cx, &event) { return Cursor::Default; }
-            if sh.ask_in_popout() && sh.folder_ui_event(cx, &event) { return Cursor::Default; }
-            if sh.picker_in_popout() {
-                let body = sh.popout.as_ref().map(|p| p.title_layout.body).unwrap_or_default();
-                if sh.files_picker_event_in(cx, body, &event) { return Cursor::Default; }
+            if sh.writing_event(cx, &event) { return (Cursor::Default, true); }
+            if sh.ask_in_popout() && sh.folder_ui_event(cx, &event) { return (Cursor::Default, true); }
+            let (body, scale) = sh.popout.as_ref()
+                .map(|p| (p.title_layout.body, p.scale))
+                .unwrap_or_else(|| (Rect::default(), cx.scale()));
+            if sh.picker_in_popout() && sh.files_picker_event_in(cx, body, &event) {
+                return (Cursor::Default, true);
             }
             let composer_modal = sh.composer_modal();
-            if composer_modal && sh.warn_event(cx, &event) { return Cursor::Default; }
-            if !composer_modal && sh.composer_body_menu_event(cx, &event) { return Cursor::Default; }
+            if composer_modal && sh.warn_event(cx, &event) { return (Cursor::Default, true); }
+            if !composer_modal && sh.composer_body_menu_event_in(cx, scale, &event) { return (Cursor::Default, true); }
             if let Event::Key(ref k) = event {
-                if sh.composer_format_key(cx, k) { return Cursor::Default; }
+                if sh.composer_format_key(cx, k) { return (Cursor::Default, true); }
             }
-            let _ = sh.composer_event(cx, &event);
+            let taken = sh.composer_event_in(cx, body, scale, &event);
             // Pick cursor for the popout window from the hovered composer part
-            match sh.hover {
+            let cursor = match sh.hover {
                 Some(Target::Comp(CPart::Body | CPart::Field(_) | CPart::Find | CPart::OverName | CPart::OverAddr)) => Cursor::Text,
                 _ => Cursor::Default,
-            }
+            };
+            (cursor, taken)
         });
+        if !handled {
+            if let Some(shift) = tab_key {
+                self.popout_step_focus(shift);
+            }
+        }
 
         self.set_popout_cursor(cursor);
         self.mark_popout_dirty();
@@ -1082,17 +1227,15 @@ impl Shell {
             for ev in win32::drain_events() {
                 match ev {
                     win32::WinMsg::Event(e) => self.popout_event(cx, e),
-                    win32::WinMsg::FilesDropped(paths) => {
-                        self.compose_attach_paths(cx, None, paths);
-                        self.mark_popout_dirty();
-                        self.paint_popout_now(cx);
+                    win32::WinMsg::FilesDropped { gen, paths } => {
+                        self.popout_files_dropped(cx, Some(gen), paths);
                     }
                     win32::WinMsg::State { maximized, minimized, placement } => {
                         if let Some(p) = self.popout.as_mut() {
                             p.maximized = maximized;
                             p.minimized = minimized;
                             if let Some(pl) = placement {
-                                p.placement = pl;
+                                p.placement = pl.clone();
                                 self.saved.compose_window = Some(pl);
                                 self.timers.arm(Timer::SaveLayout, cx.now());
                             }
@@ -1114,7 +1257,9 @@ impl Shell {
 
 #[cfg(windows)]
 pub(super) mod win32 {
-    use super::ComposeWindow;
+    use super::{ComposeWindow, MonitorWork};
+    #[cfg(not(test))]
+    use super::ResolvedCompose;
     use crate::ui::{layout, post, Msg};
     use mdshared_text::Bitmap;
     use mdshared_ui::cursor::Cursor;
@@ -1127,13 +1272,18 @@ pub(super) mod win32 {
     use std::sync::atomic::{AtomicBool, Ordering};
     use winit::window::ResizeDirection;
 
+    #[cfg(not(test))]
+    use windows::core::BOOL;
     use windows::core::{PCWSTR, w};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    #[cfg(not(test))]
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, GetDeviceCaps, GetMonitorInfoW, MonitorFromWindow, ScreenToClient,
-        SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, LOGPIXELSX,
-        MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+        BeginPaint, EndPaint, GetDeviceCaps, GetMonitorInfoW,
+        MonitorFromPoint, MonitorFromWindow, ScreenToClient, SetDIBitsToDevice, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HMONITOR, LOGPIXELSX, MONITORINFO,
+        MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -1141,10 +1291,13 @@ pub(super) mod win32 {
         VK_F12, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
         VK_SPACE, VK_TAB, VK_UP,
     };
-    use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+    #[cfg(not(test))]
+    use windows::Win32::UI::Shell::DragAcceptFiles;
+    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
+    const MDT_EFFECTIVE_DPI: i32 = 0;
 
     #[repr(C)]
     struct DwmMargins { left: i32, right: i32, top: i32, bottom: i32 }
@@ -1154,16 +1307,22 @@ pub(super) mod win32 {
         fn DwmExtendFrameIntoClientArea(hwnd: isize, margins: *const DwmMargins) -> i32;
     }
 
+    #[link(name = "shcore")]
+    extern "system" {
+        fn GetDpiForMonitor(hmonitor: isize, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
+    }
+
     const CLASS_NAME: PCWSTR = w!("mdmail.ComposeWindow");
 
     pub(super) enum WinMsg {
         Event(Event),
-        FilesDropped(Vec<PathBuf>),
+        FilesDropped { gen: u64, paths: Vec<PathBuf> },
         State { maximized: bool, minimized: bool, placement: Option<ComposeWindow> },
     }
 
     struct SharedWin {
         hwnd: isize,
+        draft_gen: u64,
         bitmap: Option<Bitmap>,
         scale: f32,
         size: (f32, f32),
@@ -1195,26 +1354,77 @@ pub(super) mod win32 {
         EVENTS.with(|q| q.borrow_mut().drain(..).collect())
     }
 
-    /// Reads the main window's desktop rect and its monitor's work area in logical px.
-    pub(super) fn main_and_work_rects(window: &winit::window::Window, scale: f32) -> Option<(Rect, Rect)> {
+    fn monitor_info(mon: HMONITOR, fallback_scale: f32) -> Option<MonitorWork> {
+        unsafe {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(mon, &mut mi as *mut MONITORINFOEXW as *mut _).as_bool() {
+                return None;
+            }
+            let len = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+            let id = String::from_utf16_lossy(&mi.szDevice[..len]);
+            let mut dx = 96u32;
+            let mut dy = 96u32;
+            let scale = if GetDpiForMonitor(mon.0 as isize, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+                (dx as f32 / 96.0).max(0.5)
+            } else if fallback_scale.is_finite() && fallback_scale > 0.0 {
+                fallback_scale
+            } else {
+                1.0
+            };
+            let r = mi.monitorInfo.rcWork;
+            Some(MonitorWork {
+                id,
+                work_phys: Rect::new(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32),
+                scale,
+            })
+        }
+    }
+
+    #[cfg(not(test))]
+    unsafe extern "system" fn enum_monitor_cb(mon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
+        let out = &mut *(data.0 as *mut Vec<MonitorWork>);
+        if let Some(info) = monitor_info(mon, 1.0) {
+            out.push(info);
+        }
+        BOOL(1)
+    }
+
+    /// Reads the main window's physical desktop rect, its monitor identity, and all active
+    /// monitors' physical work areas + per-monitor DPI scales.
+    #[cfg(not(test))]
+    pub(super) fn desktop_monitors_and_main(
+        window: &winit::window::Window,
+        fallback_scale: f32,
+    ) -> Option<(Rect, Option<String>, Vec<MonitorWork>)> {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let Ok(handle) = window.window_handle() else { return None };
         let RawWindowHandle::Win32(h) = handle.as_raw() else { return None };
         let hwnd = HWND(h.hwnd.get() as *mut _);
         unsafe {
             let mut wr = RECT::default();
             GetWindowRect(hwnd, &mut wr).ok()?;
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if !GetMonitorInfoW(mon, &mut mi).as_bool() { return None; }
-            let to_rect = |r: RECT| Rect::new(
-                r.left as f32 / scale,
-                r.top as f32 / scale,
-                (r.right - r.left) as f32 / scale,
-                (r.bottom - r.top) as f32 / scale,
+            let main_phys = Rect::new(
+                wr.left as f32,
+                wr.top as f32,
+                (wr.right - wr.left) as f32,
+                (wr.bottom - wr.top) as f32,
             );
-            Some((to_rect(wr), to_rect(mi.rcWork)))
+            let main_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let main_id = monitor_info(main_mon, fallback_scale).map(|m| m.id);
+            let mut monitors = Vec::<MonitorWork>::new();
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_monitor_cb),
+                LPARAM(&mut monitors as *mut Vec<MonitorWork> as isize),
+            );
+            if monitors.is_empty() {
+                if let Some(info) = monitor_info(main_mon, fallback_scale) {
+                    monitors.push(info);
+                }
+            }
+            Some((main_phys, main_id, monitors))
         }
     }
 
@@ -1223,26 +1433,23 @@ pub(super) mod win32 {
     }
 
     impl NativeWin {
+        #[cfg(not(test))]
         pub(super) fn create(
-            title: &str, placement: ComposeWindow, scale: f32, dark: bool,
+            title: &str, resolved: &ResolvedCompose, draft_gen: u64, dark: bool,
             corners: mdshared_ui::corners::Corners, background: bool,
         ) -> Option<Self> {
-            let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            let scale = if resolved.scale.is_finite() && resolved.scale > 0.0 { resolved.scale } else { 1.0 };
             unsafe {
                 ensure_class()?;
                 let ex_style = WS_EX_APPWINDOW | if background { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) };
                 let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
-                let px = (placement.x as f32 * scale).round() as i32;
-                let py = (placement.y as f32 * scale).round() as i32;
-                let pw = (placement.w * scale).round().max(1.0) as i32;
-                let ph = (placement.h * scale).round().max(1.0) as i32;
                 let wide_title = wide(title);
                 let hwnd = CreateWindowExW(
                     ex_style,
                     CLASS_NAME,
                     PCWSTR(wide_title.as_ptr()),
                     style,
-                    px, py, pw, ph,
+                    resolved.phys_x, resolved.phys_y, resolved.phys_w, resolved.phys_h,
                     None, None, None, None,
                 ).ok()?;
 
@@ -1257,10 +1464,11 @@ pub(super) mod win32 {
                 ACTIVE.with(|slot| {
                     *slot.borrow_mut() = Some(SharedWin {
                         hwnd: hwnd.0 as isize,
+                        draft_gen,
                         bitmap: None,
                         scale,
-                        size: (placement.w, placement.h),
-                        maximized: placement.maximized,
+                        size: (resolved.logical.w, resolved.logical.h),
+                        maximized: resolved.logical.maximized,
                         max_btn_dev: None,
                         cursor: Cursor::Default,
                         tracking_leave: false,
@@ -1486,22 +1694,48 @@ pub(super) mod win32 {
     }
 
     fn capture_hwnd_placement(hwnd: HWND) -> Option<ComposeWindow> {
-        let scale = ACTIVE.with(|slot| slot.borrow().as_ref().map(|s| s.scale)).unwrap_or(1.0).max(0.5);
+        let fallback_scale = ACTIVE.with(|slot| slot.borrow().as_ref().map(|s| s.scale)).unwrap_or(1.0).max(0.5);
         unsafe {
             let maximized = IsZoomed(hwnd).as_bool();
-            let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-            let r = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-                wp.rcNormalPosition
-            } else {
+            let minimized = IsIconic(hwnd).as_bool();
+            // `GetWindowRect` gives true physical screen coordinates when normal; when maximized or
+            // minimized, `GetWindowPlacement`'s `rcNormalPosition` is offset by the primary
+            // monitor's work-area origin.
+            let r = if !maximized && !minimized {
                 let mut r = RECT::default();
                 GetWindowRect(hwnd, &mut r).ok()?;
                 r
+            } else {
+                let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                    let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                    let (ox, oy) = monitor_info(primary, fallback_scale)
+                        .map(|m| (m.work_phys.x as i32, m.work_phys.y as i32))
+                        .unwrap_or((0, 0));
+                    RECT {
+                        left: wp.rcNormalPosition.left + ox,
+                        top: wp.rcNormalPosition.top + oy,
+                        right: wp.rcNormalPosition.right + ox,
+                        bottom: wp.rcNormalPosition.bottom + oy,
+                    }
+                } else {
+                    let mut r = RECT::default();
+                    GetWindowRect(hwnd, &mut r).ok()?;
+                    r
+                }
+            };
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let info = monitor_info(mon, fallback_scale);
+            let (monitor, origin_x, origin_y, scale) = match info {
+                Some(m) => (Some(m.id), m.work_phys.x, m.work_phys.y, m.scale),
+                None => (None, 0.0, 0.0, fallback_scale),
             };
             let w = ((r.right - r.left) as f32 / scale).max(layout::COMPOSE_MIN.0).round();
             let h = ((r.bottom - r.top) as f32 / scale).max(layout::COMPOSE_MIN.1).round();
             Some(ComposeWindow {
-                x: (r.left as f32 / scale).round() as i32,
-                y: (r.top as f32 / scale).round() as i32,
+                monitor,
+                x: ((r.left as f32 - origin_x) / scale).round() as i32,
+                y: ((r.top as f32 - origin_y) / scale).round() as i32,
                 w, h, maximized,
             })
         }
@@ -1829,7 +2063,8 @@ pub(super) mod win32 {
                 }
                 DragFinish(hdrop);
                 if !paths.is_empty() {
-                    push_msg(WinMsg::FilesDropped(paths));
+                    let gen = ACTIVE.with(|slot| slot.borrow().as_ref().map(|s| s.draft_gen).unwrap_or(0));
+                    push_msg(WinMsg::FilesDropped { gen, paths });
                 }
                 return LRESULT(0);
             }
@@ -1921,7 +2156,7 @@ mod tests {
 
         // Persistence round-trip via shell.json (`Saved`)
         let saved = Saved {
-            compose_window: Some(ComposeWindow { x: 240, y: 120, w: 720.0, h: 680.0, maximized: true }),
+            compose_window: Some(ComposeWindow { monitor: Some("\\\\.\\DISPLAY2".into()), x: 240, y: 120, w: 720.0, h: 680.0, maximized: true }),
             ..Saved::default()
         };
         let parsed = Saved::parse(&saved.to_json());
@@ -1929,7 +2164,7 @@ mod tests {
 
         // Clamping remembered placement when monitor shrinks or window was saved below min size
         let clamped = clamp_compose_placement(
-            &ComposeWindow { x: 3000, y: -50, w: 300.0, h: 200.0, maximized: false },
+            &ComposeWindow { monitor: None, x: 3000, y: -50, w: 300.0, h: 200.0, maximized: false },
             Rect::new(0.0, 0.0, 800.0, 600.0),
         );
         assert_eq!((clamped.w, clamped.h), COMPOSE_MIN);
@@ -1954,8 +2189,8 @@ mod tests {
             comp.writing_enabled = has_ai;
             comp.save_note = "Draft saved 10:47".into();
             sh.composer = Some(comp);
-            let pl = ComposeWindow { x: 0, y: 0, w, h, maximized: false };
-            sh.popout = Some(PopoutState::new(pl, 1.0, dark, Fid::Comp(CPart::Body), Instant::now(), true));
+            let pl = ComposeWindow { monitor: None, x: 0, y: 0, w, h, maximized: false };
+            sh.popout = Some(PopoutState::new(pl, 1.0, dark, Fid::Comp(CPart::Body), PopoutOrigin::default(), 0, Instant::now(), true));
 
             let mut bmp = Bitmap::new(w as u32, h as u32);
             let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
@@ -2040,8 +2275,8 @@ mod tests {
             c.busy = None;
             assert_eq!(popout_chip_note(&c, 1), ("Uploading\u{2026}".into(), false));
             sh.composer = Some(c);
-            let pl = ComposeWindow { x: 0, y: 0, w: 640.0, h: 640.0, maximized: false };
-            sh.popout = Some(PopoutState::new(pl, 1.0, false, Fid::Comp(CPart::Body), Instant::now(), false));
+            let pl = ComposeWindow { monitor: None, x: 0, y: 0, w: 640.0, h: 640.0, maximized: false };
+            sh.popout = Some(PopoutState::new(pl, 1.0, false, Fid::Comp(CPart::Body), PopoutOrigin::default(), 0, Instant::now(), false));
 
             let area = Rect::new(0.0, 0.0, content_w, dock::DOCK_H);
             let mut bmp = Bitmap::new(content_w as u32, dock::DOCK_H as u32);
@@ -2080,8 +2315,8 @@ mod tests {
             assert!(!sh.composer_popped_out());
 
             // Detach into its own window state (simulating pop_out_composer without live OS window).
-            let pl = ComposeWindow { x: 100, y: 100, w: 640.0, h: 640.0, maximized: false };
-            sh.popout = Some(PopoutState::new(pl, 1.0, false, Fid::Comp(CPart::Body), Instant::now(), false));
+            let pl = ComposeWindow { monitor: None, x: 100, y: 100, w: 640.0, h: 640.0, maximized: false };
+            sh.popout = Some(PopoutState::new(pl, 1.0, false, Fid::Comp(CPart::Body), PopoutOrigin::default(), 0, Instant::now(), false));
 
             // While popped out: main window is free again, dock shows, nothing copied to dock.slots!
             assert!(sh.composer_popped_out());
@@ -2111,5 +2346,117 @@ mod tests {
             assert!(comp.undo_body(), "Ctrl+Z still undoes edits made before pop out / put back (plain={plain})");
             assert!(!comp.body.text().contains("Let's confirm."), "undo reverted pre-move edit (plain={plain})");
         }
+    }
+
+    #[test]
+    fn mixed_dpi_and_missing_monitor_placement_restore() {
+        use crate::ui::layout::{resolve_compose_placement, MonitorWork};
+        let mon_primary = MonitorWork {
+            id: "\\\\.\\DISPLAY1".into(),
+            work_phys: Rect::new(0.0, 0.0, 1920.0, 1040.0),
+            scale: 1.0,
+        };
+        let mon_hidpi = MonitorWork {
+            id: "\\\\.\\DISPLAY2".into(),
+            work_phys: Rect::new(1920.0, 0.0, 2880.0, 1620.0), // 1920x1080 logical @ 1.5x
+            scale: 1.5,
+        };
+        let main_phys = Rect::new(40.0, 40.0, 1100.0, 800.0);
+
+        // Saved on secondary 1.5x monitor while main window is on primary 1.0x monitor:
+        // must restore on DISPLAY2 using DISPLAY2's 1.5x scale and work origin (not main's 1.0x).
+        let saved = ComposeWindow {
+            monitor: Some("\\\\.\\DISPLAY2".into()),
+            x: 200,
+            y: 100,
+            w: 700.0,
+            h: 640.0,
+            maximized: false,
+        };
+        let resolved = resolve_compose_placement(
+            Some(&saved),
+            main_phys,
+            Some("\\\\.\\DISPLAY1"),
+            &[mon_primary.clone(), mon_hidpi.clone()],
+        );
+        assert_eq!(resolved.scale, 1.5);
+        assert_eq!(resolved.logical.monitor.as_deref(), Some("\\\\.\\DISPLAY2"));
+        assert_eq!(resolved.phys_x, 1920 + (200.0 * 1.5) as i32);
+        assert_eq!(resolved.phys_y, (100.0 * 1.5) as i32);
+        assert_eq!(resolved.phys_w, (700.0 * 1.5) as i32);
+        assert_eq!(resolved.phys_h, (640.0 * 1.5) as i32);
+
+        // Unplug DISPLAY2: must fall back to the active primary monitor, clamped on-screen.
+        let saved_offscreen = ComposeWindow {
+            monitor: Some("\\\\.\\DISPLAY2".into()),
+            x: 1700,
+            y: 900,
+            w: 700.0,
+            h: 640.0,
+            maximized: false,
+        };
+        let fallback = resolve_compose_placement(
+            Some(&saved_offscreen),
+            main_phys,
+            Some("\\\\.\\DISPLAY1"),
+            std::slice::from_ref(&mon_primary),
+        );
+        assert_eq!(fallback.scale, 1.0);
+        assert_eq!(fallback.logical.monitor.as_deref(), Some("\\\\.\\DISPLAY1"));
+        assert!(fallback.phys_x >= 0 && fallback.phys_x + fallback.phys_w <= 1920);
+        assert!(fallback.phys_y >= 0 && fallback.phys_y + fallback.phys_h <= 1040);
+
+        // Legacy saved JSON (monitor: None) picks nearest monitor and clamps.
+        let legacy = ComposeWindow {
+            monitor: None,
+            x: 2100,
+            y: 80,
+            w: 640.0,
+            h: 640.0,
+            maximized: false,
+        };
+        let legacy_res = resolve_compose_placement(
+            Some(&legacy),
+            main_phys,
+            Some("\\\\.\\DISPLAY1"),
+            &[mon_primary, mon_hidpi],
+        );
+        assert_eq!(legacy_res.logical.monitor.as_deref(), Some("\\\\.\\DISPLAY2"));
+        assert_eq!(legacy_res.scale, 1.5);
+    }
+
+    #[test]
+    fn detached_composer_frees_main_key_place_and_validates_popout_drops() {
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.view = RailItem::Mail;
+        let mut c = sample_reply();
+        c.gen = 42;
+        sh.composer = Some(c);
+
+        // Docked: key_place is Composer, stops include PopOut iff supported.
+        assert_eq!(sh.key_place(), crate::shortcuts::Place::Composer);
+        assert_eq!(
+            sh.composer.as_ref().unwrap().stops_for(false).contains(&CPart::PopOut),
+            composer::popout_supported()
+        );
+
+        // Detached: main window key_place returns Mail so main-window shortcuts work (L3).
+        let pl = ComposeWindow { monitor: None, x: 0, y: 0, w: 640.0, h: 640.0, maximized: false };
+        sh.popout = Some(PopoutState::new(pl, 1.0, false, Fid::Comp(CPart::Body), PopoutOrigin::default(), 42, Instant::now(), false));
+        assert_eq!(sh.key_place(), crate::shortcuts::Place::Mail);
+
+        // Drop refusal checks (M7): detached composer's busy state refuses detached drops,
+        // NOT main-window drops; generation mismatch also refuses detached drops.
+        assert_eq!(sh.popout_drop_refusal(Some(42)), None);
+        assert!(sh.popout_drop_refusal(Some(99)).unwrap().contains("changed"));
+
+        sh.composer.as_mut().unwrap().busy = Some("Sending\u{2026}");
+        assert!(sh.popout_drop_refusal(Some(42)).unwrap().contains("Wait until the composer is ready"));
+        assert_eq!(sh.file_drop_refusal(), None, "main window drops are not blocked by detached composer busy state");
+
+        sh.composer.as_mut().unwrap().busy = None;
+        sh.comp.quitting = true;
+        assert!(sh.popout_drop_refusal(Some(42)).unwrap().contains("mdmail is closing"));
     }
 }

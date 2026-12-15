@@ -3483,7 +3483,11 @@ impl Shell {
     /// under it sees it.
     fn menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.menu_filter_event(cx, event) { return true; }
-        let owned = self.popups().owns(event);
+        let owned = if self.menu_in_popout() {
+            Popups { modal: false, field_menu: false, menu: self.menu.as_ref().map(|m| m.bounds()) }.owns(event)
+        } else {
+            self.popups().owns(event)
+        };
         let Some(m) = self.menu.as_mut() else { return false };
         match *event {
             Event::PointerMove { x, y } => {
@@ -4806,6 +4810,15 @@ impl Shell {
             },
             "folder" if self.tree.folder(rest).is_some() => { self.open_folder(cx, rest); "ok".into() }
             "folder" => format!("no folder {rest}"),
+            "close-window" if self.demo && crate::automation::enabled() => { self.close_window(cx); "ok".into() }
+            "drop-reader" if self.demo && crate::automation::enabled() => {
+                let fr = self.frame(cx);
+                let at = Some((fr.reader.cx(), fr.reader.cy()));
+                match self.files_dropped(cx, file_drop::DropSource::Host, at, vec![std::path::PathBuf::from(rest.trim())]) {
+                    None => "ok".into(),
+                    Some(note) => format!("refused: {note}"),
+                }
+            }
             "account" if rest == "manage" => { self.menu_chose(cx, Pick::Acct(Acct::Manage)); "ok".into() }
             "account" => match rest.parse::<usize>() {
                 Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); "ok".into() }
@@ -6783,7 +6796,8 @@ impl App for Shell {
                 let (field, input) = &mut k.fields[fld as usize];
                 if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
             }
-            let area = k.body_area(&self.m, cx.scale());
+            let scale = self.popout.as_ref().map(|p| p.scale).unwrap_or_else(|| cx.scale());
+            let area = k.body_area(&self.m, scale);
             if k.body.on_timer(cx, area, name).taken() { return self.after(cx); }
         }
         // the pages' text boxes, the palette's query, the notes (`window/textboxes.rs`)

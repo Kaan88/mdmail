@@ -1185,7 +1185,7 @@ impl Shell {
             if !self.comp.quitting {
                 let setting = self.desk.close_override.unwrap_or_else(|| crate::desktop::Prefs::load().close_to_tray);
                 if !crate::ui::desk::hides_on_close(setting, self.desk.available()) {
-                    return self.quit(cx);
+                    return self.quit_asking(cx);
                 }
             }
         }
@@ -1230,6 +1230,11 @@ impl Shell {
         if self.composer.is_none() { return false; }
         let fr = self.frame(cx);
         let content = self.comp_area(&fr);
+        self.composer_event_in(cx, content, cx.scale(), event)
+    }
+
+    pub(super) fn composer_event_in(&mut self, cx: &mut Cx<'_, Msg>, content: Rect, scale: f32, event: &Event) -> bool {
+        if self.composer.is_none() { return false; }
         {
             let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
             let k = self.composer.as_mut().unwrap();
@@ -1240,8 +1245,10 @@ impl Shell {
             };
             if !on_bin && k.disarm() { cx.request_redraw_all(); }
         }
-        let scale = cx.scale();
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
+        if let (Some(p), Some(k)) = (focused, self.composer.as_mut()) {
+            k.remember_editable_focus(p);
+        }
         let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
         if self.composer.as_ref().is_some_and(composer::modal_open) { return self.warn_event(cx, event); }
         if let Event::Wheel { dy, .. } = *event {
@@ -1290,7 +1297,13 @@ impl Shell {
                 let (field, input) = &mut k.fields[fld as usize];
                 let out = field.on_event_pass(cx, input, r, focused == Some(CPart::Field(fld)), event);
                 match out {
-                    FieldOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Field(fld))); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
+                    FieldOutcome::Focus => {
+                        k.remember_editable_focus(CPart::Field(fld));
+                        self.focus.focus(Fid::Comp(CPart::Field(fld)));
+                        self.focus.pointer_used();
+                        cx.request_redraw_all();
+                        return true;
+                    }
                     FieldOutcome::Edited => {
                         k.recip_edited(fld, src.as_deref());
                         k.note.clear();
@@ -1374,7 +1387,13 @@ impl Shell {
                 k.body_event(cx, area, on_body, event, false)
             };
             match body_edit {
-                AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
+                AreaOutcome::Focus => {
+                    k.remember_editable_focus(CPart::Body);
+                    self.focus.focus(Fid::Comp(CPart::Body));
+                    self.focus.pointer_used();
+                    cx.request_redraw_all();
+                    return true;
+                }
                 AreaOutcome::Edited => {
                     k.retain_draft();
                     k.body_dirty = true;
@@ -1597,6 +1616,9 @@ impl Shell {
     fn composer_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = k.name.clone() else { return false };
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
+        if let (Some(p), Some(k)) = (focused, self.composer.as_mut()) {
+            k.remember_editable_focus(p);
+        }
         match name {
             KeyName::Enter if k.mods.ctrl && k.mods.shift && !k.mods.alt => { if !k.repeat { self.composer_act(cx, CPart::Schedule); } true }
             KeyName::Char('s' | 'S') if k.mods.ctrl && !k.mods.shift && !k.mods.alt => {
@@ -1647,7 +1669,7 @@ impl Shell {
             CPart::Attach => self.compose_attach(cx),
             CPart::Quote => if let Some(k) = self.composer.as_mut() { k.toggle_quote(); },
             CPart::PopOut => {
-                self.pop_out_composer(cx);
+                if composer::popout_supported() { self.pop_out_composer(cx); }
             }
             CPart::Templates => self.composer_templates(cx),
             CPart::Ai => self.open_writing(cx, writing::Entry::Open, false),
@@ -2013,9 +2035,13 @@ impl Shell {
     }
 
     pub(super) fn composer_body_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        self.composer_body_menu_event_in(cx, cx.scale(), event)
+    }
+
+    pub(super) fn composer_body_menu_event_in(&mut self, cx: &mut Cx<'_, Msg>, scale: f32, event: &Event) -> bool {
         let Some(c) = self.composer.as_mut() else { return false };
         if !c.body.menu_open() { return false; }
-        let area = c.body_area(&self.m, cx.scale());
+        let area = c.body_area(&self.m, scale);
         let focused = self.focus.is_focused(Fid::Comp(CPart::Body));
         let outcome = c.body_event(cx, area, focused, event, false);
         // The toolkit can distinguish a right press in the existing popup from one that
@@ -2099,9 +2125,11 @@ impl Shell {
         if settings.hidden { return; }
         let mut popup = writing::Popup::new(c.writing_target(), settings, fixture);
         if let Some(job) = popup.open_job(entry) { popup.start(job); }
-        let (w, h) = cx.size();
+        let (w, h) = self.popout.as_ref().map(|p| p.size).unwrap_or_else(|| cx.size());
         let size = popup.content_size(Rect::new(0.0, 0.0, w, h));
-        let anchor = c.parts_rect(CPart::Ai);
+        let anchor = self.popout.as_ref()
+            .and_then(|p| p.title_layout.ai)
+            .unwrap_or_else(|| c.parts_rect(CPart::Ai));
         self.comp.writing_pop = Some(Popover::new(Flyout::new(anchor, size).align(RootAlign::Right).gap(5.0).padding(13.0)));
         if self.focus.scope() != Some(Fid::WritingCard) {
             flyout::open_scope_returning(&mut self.focus, Fid::WritingCard, Fid::Comp(CPart::Ai), Some(Fid::Writing(popup.focus())));
@@ -3067,6 +3095,13 @@ impl Shell {
 
     /// Close: an untouched composer goes; one with content is saved as a draft first.
     pub(super) fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Refuse while a modal dialog is open or a send/discard is running or queued behind an
+        // in-flight autosave (replacing the single-slot autosave queue with Save(true) would
+        // silently drop a queued Send/Schedule).
+        if let Some(k) = self.composer.as_ref() {
+            if composer::modal_open(k) { return; }
+            if k.sending.is_some() || k.busy.is_some_and(|b| b != "Saving\u{2026}") { return; }
+        }
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
             self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
@@ -3428,6 +3463,15 @@ impl Shell {
                     "writing_popover": self.comp.writing_pop.is_some(),
                 });
                 state["popout"] = serde_json::json!(self.composer_popped_out());
+                state["popout_focus"] = serde_json::json!(self.popout.as_ref().map(|p| format!("{:?}", p.focus)));
+                state["focus"] = serde_json::json!(self.focus.focused().map(|f| format!("{f:?}")));
+                state["selected_text"] = serde_json::json!(k.body.selected_text());
+                state["att_count"] = serde_json::json!(compose::attachment_rows().len());
+                state["to_chips"] = serde_json::json!(crate::recipients::split_recipients(&k.recip[Fld::To as usize], ",").len());
+                state["sugg_open"] = serde_json::json!(k.sugg.is_some());
+                state["main_closed"] = serde_json::json!(self.main_closed_while_popout);
+                state["send_rect"] = serde_json::json!(k.rect(CPart::Send).map(|r| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})));
+                state["popout_rect"] = serde_json::json!(k.rect(CPart::PopOut).map(|r| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})));
                 state.to_string()
             }
             // the answered message's attachments could not be copied in (as `carry_answered` marks
@@ -3446,12 +3490,121 @@ impl Shell {
             // park the open composer (a chip at the foot of the mail view), resume chip `n` (0 first)
             "popout" => {
                 if self.composer.is_none() { return "no composer".into(); }
+                if !composer::popout_supported() { return "popout not supported".into(); }
                 self.pop_out_composer(cx);
-                "ok".into()
+                if self.composer_popped_out() { "ok".into() } else { format!("error {}", self.status) }
             }
             "putback" => {
                 if !self.composer_popped_out() { return "not popped out".into(); }
                 self.put_back_composer(cx);
+                "ok".into()
+            }
+            "popout-click" if self.demo && crate::automation::enabled() => {
+                let mut parts = arg.split_whitespace();
+                let (Some(x), Some(y)) = (parts.next().and_then(|s| s.parse::<f32>().ok()), parts.next().and_then(|s| s.parse::<f32>().ok())) else {
+                    return "usage: composer popout-click <x> <y>".into();
+                };
+                self.popout_event(cx, Event::PointerMove { x, y });
+                self.popout_event(cx, Event::Press { x, y, button: Button::Left, clicks: 1 });
+                self.popout_event(cx, Event::Release { x, y, button: Button::Left });
+                "ok".into()
+            }
+            "popout-key" if self.demo && crate::automation::enabled() => {
+                let mut mods = Mods::default();
+                let mut key_str = arg.trim();
+                while let Some((m, rest)) = key_str.split_once('+') {
+                    match m.to_ascii_lowercase().as_str() {
+                        "ctrl" => mods.ctrl = true,
+                        "shift" => mods.shift = true,
+                        "alt" => mods.alt = true,
+                        _ => break,
+                    }
+                    key_str = rest;
+                }
+                let name = match key_str {
+                    "Tab" => Some(KeyName::Tab),
+                    "Enter" => Some(KeyName::Enter),
+                    "Escape" => Some(KeyName::Escape),
+                    "Space" => Some(KeyName::Space),
+                    "Down" => Some(KeyName::Down),
+                    "Up" => Some(KeyName::Up),
+                    s if s.chars().count() == 1 => Some(KeyName::Char(s.chars().next().unwrap())),
+                    _ => None,
+                };
+                let text = match key_str {
+                    s if s.chars().count() == 1 && !mods.ctrl && !mods.alt => Some(s.to_string()),
+                    _ => None,
+                };
+                self.popout_event(cx, Event::Key(KeyPress { name, mods, text, repeat: false }));
+                "ok".into()
+            }
+            "popout-close" if self.demo && crate::automation::enabled() => {
+                self.popout_event(cx, Event::CloseRequested);
+                "ok".into()
+            }
+            "popout-drop" if self.demo && crate::automation::enabled() => {
+                let gen = self.composer.as_ref().map(|k| k.gen);
+                match self.popout_files_dropped(cx, gen, vec![PathBuf::from(arg.trim())]) {
+                    None => "ok".into(),
+                    Some(note) => format!("refused: {note}"),
+                }
+            }
+            "popout-drop-gen" if self.demo && crate::automation::enabled() => {
+                let Some((g, p)) = arg.split_once(' ') else { return "usage: composer popout-drop-gen <gen> <path>".into() };
+                let Ok(gen) = g.parse::<u64>() else { return "bad gen".into() };
+                match self.popout_files_dropped(cx, Some(gen), vec![PathBuf::from(p.trim())]) {
+                    None => "ok".into(),
+                    Some(note) => format!("refused: {note}"),
+                }
+            }
+            "select-body" if self.demo && crate::automation::enabled() => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                let Some((a, b)) = arg.split_once(' ') else { return "usage: composer select-body <start> <end>".into() };
+                let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) else { return "bad range".into() };
+                k.body.select_range(s..e);
+                "ok".into()
+            }
+            "insert-body" if self.demo && crate::automation::enabled() => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                k.insert_body_text(arg);
+                k.body_dirty = true;
+                cx.request_redraw_all();
+                "ok".into()
+            }
+            "focus-part" if self.demo && crate::automation::enabled() => {
+                let part = match arg.trim() {
+                    "body" => CPart::Body,
+                    "to" => CPart::Field(Fld::To),
+                    "subject" => CPart::Field(Fld::Subject),
+                    "popout" => CPart::PopOut,
+                    _ => return format!("unknown part {arg}"),
+                };
+                if let Some(k) = self.composer.as_mut() { k.remember_editable_focus(part); }
+                if let Some(p) = self.popout.as_mut() {
+                    p.focus = super::compose_win::PopoutFocus::Shell(Fid::Comp(part));
+                } else {
+                    self.focus.focus(Fid::Comp(part));
+                }
+                "ok".into()
+            }
+            "autosave-hold" if self.demo && crate::automation::enabled() => {
+                if self.composer.is_none() { return "no composer".into(); }
+                let _ = crate::autosave::begin();
+                "ok".into()
+            }
+            "autosave-finish" if self.demo && crate::automation::enabled() => {
+                let Some(k) = self.composer.as_ref() else { return "no composer".into() };
+                let gen = k.gen;
+                let key = compose::content_key(&k.saved_form());
+                self.saved(cx, gen, key, Ok("demo-draft-held".into()), false);
+                "ok".into()
+            }
+            "queue-schedule" if self.demo && crate::automation::enabled() => {
+                self.compose_send(cx, Some(chrono::Utc::now().timestamp() + 3600));
+                "ok".into()
+            }
+            "autosave-now" if self.demo && crate::automation::enabled() => {
+                self.compose_save(cx, false);
                 "ok".into()
             }
             "park" => if self.park(cx) { format!("ok parked {}", self.dock.slots.len()) } else { format!("not parked: {}", self.status) },

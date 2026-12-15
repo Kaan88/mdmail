@@ -364,6 +364,11 @@ fn unique_template_chips(chips: &str) -> Vec<crate::recipients::Recipient> {
 }
 
 /// The composer's state on screen.
+/// Whether composing in a separate OS window is supported on this platform.
+pub const fn popout_supported() -> bool {
+    cfg!(windows)
+}
+
 pub struct Composer {
     /// The answered message's attachments could not be carried into the account that sends
     /// (a reply or forward of another account's message), and why: Send asks "Send without the
@@ -460,6 +465,9 @@ pub struct Composer {
     /// The last save of it went out before the identities were read (no From): the server put
     /// its own pick on that copy, so settling the identity later is a change still to be saved.
     pub saved_without_from: bool,
+    /// The last editable part focused in this composer (Field, Body, Find, or From override),
+    /// restored across Pop out / Put back so clicking Pop out doesn't strand keyboard focus.
+    pub last_editable_focus: Option<Part>,
     /// The autosave generation it opened in (late answers for another composer are dropped).
     pub gen: u64,
     /// The committed recipients of To, Cc and Bcc (a comma list, groups in RFC 5322 group
@@ -635,6 +643,7 @@ impl Composer {
             from_id: String::new(),
             from_note: None,
             saved_without_from: false,
+            last_editable_focus: None,
             gen: 0,
             recip: [crate::chips::commit("", &o.to), crate::chips::commit("", &o.cc), crate::chips::commit("", &o.bcc)],
             armed: None,
@@ -2743,15 +2752,23 @@ impl Composer {
         Fld::ALL.into_iter().filter(|f| self.show_cc || !matches!(f, Fld::Cc | Fld::Bcc)).collect()
     }
 
-    /// The focus stops, in tab order.
+        /// The focus stops, in tab order.
     pub fn stops(&self) -> Vec<Part> { self.stops_for(false) }
+
+    /// Records `part` as the last editable focus target if it accepts text input.
+    pub fn remember_editable_focus(&mut self, part: Part) {
+        if matches!(part, Part::Field(_) | Part::Body | Part::Find | Part::OverName | Part::OverAddr) {
+            self.last_editable_focus = Some(part);
+        }
+    }
 
     /// The focus stops, in tab order (`popped_out`: the draft is in its own window, whose title
     /// row owns Close, Put back and AI).
     pub fn stops_for(&self, popped_out: bool) -> Vec<Part> {
         let mut v = Vec::new();
         if !popped_out {
-            v.extend([Part::Close, Part::PopOut]);
+            v.push(Part::Close);
+            if popout_supported() { v.push(Part::PopOut); }
             if self.writing_enabled { v.push(Part::Ai); }
         }
         if self.over.is_some() {
@@ -3947,24 +3964,28 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         c.parts.push((Part::Close, cr));
         // Pop out: subtle small labeled button (icon + "Pop out"), falling back to icon-only on
         // very tight widths so the title and AI button never collide at 520 px / 150% text.
-        let pop_label = "Pop out";
-        let pop_tw = p.measure(Face::Ui, m.text_small, pop_label).ceil();
-        let pop_full_w = 8.0 + 14.0 + 6.0 + pop_tw + 10.0;
-        let ai_w = if c.writing_enabled { 44.0 + 4.0 } else { 0.0 };
+        // Only shown on platforms that support a separate compose window.
         let title_x = x + 16.0 + 16.0 + 8.0;
-        let show_pop_label = cr.x - 4.0 - pop_full_w - ai_w - title_x >= 80.0;
-        let pop_w = if show_pop_label { pop_full_w } else { ICON_BTN };
-        let pr = Rect::new(cr.x - 4.0 - pop_w, cr.y, pop_w, ICON_BTN);
-        let pop_ink = if busy { pal.faint } else { pal.text };
-        button::draw(p, pal, pr, "", button::Kind::Subtle, lk(Part::PopOut));
-        if show_pop_label {
-            p.icon(icons::EXTERNAL, 14.0, pr.x + 8.0 + 7.0, pr.cy(), pop_ink);
-            p.text(Face::Ui, m.text_small, pr.x + 8.0 + 14.0 + 6.0, pr.cy(), pop_label, pop_ink, pop_tw + 1.0);
-        } else {
-            p.icon(icons::EXTERNAL, 15.0, pr.cx(), pr.cy(), pop_ink);
+        let mut right_edge = cr.x - 4.0;
+        if popout_supported() {
+            let pop_label = "Pop out";
+            let pop_tw = p.measure(Face::Ui, m.text_small, pop_label).ceil();
+            let pop_full_w = 8.0 + 14.0 + 6.0 + pop_tw + 10.0;
+            let ai_w = if c.writing_enabled { 44.0 + 4.0 } else { 0.0 };
+            let show_pop_label = cr.x - 4.0 - pop_full_w - ai_w - title_x >= 80.0;
+            let pop_w = if show_pop_label { pop_full_w } else { ICON_BTN };
+            let pr = Rect::new(cr.x - 4.0 - pop_w, cr.y, pop_w, ICON_BTN);
+            let pop_ink = if busy { pal.faint } else { pal.text };
+            button::draw(p, pal, pr, "", button::Kind::Subtle, lk(Part::PopOut));
+            if show_pop_label {
+                p.icon(icons::EXTERNAL, 14.0, pr.x + 8.0 + 7.0, pr.cy(), pop_ink);
+                p.text(Face::Ui, m.text_small, pr.x + 8.0 + 14.0 + 6.0, pr.cy(), pop_label, pop_ink, pop_tw + 1.0);
+            } else {
+                p.icon(icons::EXTERNAL, 15.0, pr.cx(), pr.cy(), pop_ink);
+            }
+            c.parts.push((Part::PopOut, pr));
+            right_edge = pr.x - 4.0;
         }
-        c.parts.push((Part::PopOut, pr));
-        let mut right_edge = pr.x - 4.0;
         if c.writing_enabled {
             let rect = Rect::new(right_edge - 44.0, cr.y, 44.0, cr.h);
             button::draw(p, pal, rect, "AI", button::Kind::Subtle, lk(Part::Ai));
