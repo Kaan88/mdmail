@@ -19,7 +19,7 @@ use mdshared_ui::controls::button;
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::settings::{ControlPress, FieldSuffix, Form, LayoutPreview, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue, INLINE_COLUMN_W};
+use mdshared_ui::settings::{ControlPress, FieldSuffix, Form, LayoutPreview, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, Toggle};
 use mdshared_ui::menu::{Item, MarkedItem};
@@ -75,7 +75,8 @@ struct WrappedSetting {
 
 fn quantity_setting(key: &str) -> bool {
     settings::is_retention_key(key) || key.starts_with("calendar.alert:") || matches!(key,
-        "timeFormat" | "fontSize" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
+        "dateFormat" | "dateLocale" | "timeFormat" | "firstDayOfWeek"
+        | "fontSize" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
         | "mvUnreadSectionSize" | "emailsPerPage" | "markAsReadDelay" | "sendDelaySeconds"
         | "defaultEventLength" | "calendarDayStartHour" | "calendarDayEndHour" | "calendarHoverPreview")
 }
@@ -239,8 +240,9 @@ pub struct Lines {
     /// The server script this buffer was opened from, even if the page has reloaded since.
     pub script_before: Option<String>,
     pub saving: Option<std::sync::Arc<()>>,
-    /// Where the text (inside its frame) and the buttons were drawn.
+    /// Where the text (inside its frame), its outer frame and the buttons were drawn.
     pub rect: Rect,
+    pub(super) frame: Rect,
     pub save: Rect,
     pub cancel: Rect,
     pub hover: Option<bool>,
@@ -438,7 +440,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
         "section" if security::has_heading_action(r) => Row::header(" "),
-        "folder-swatches" | "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" => Row::header(" "),
+        "folder-swatches" | "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "wrapped-filter-toolbar" => Row::header(" "),
         "section" | "empty" | "filter-space" => Row::header(r.label.clone()),
         "filter-code" => return None,
         "toggle" | "account-folder" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
@@ -1391,6 +1393,17 @@ impl Page {
         }
     }
 
+    /// The left edge and width of this page's inline form column (clear of the scrollbar lane).
+    fn form_column_span(&self, page: Rect, pad: f32) -> (f32, f32) {
+        let account = self.tab_id() == settings::page::ACCOUNT;
+        let security = self.tab_id() == settings::page::SECURITY;
+        let right_inset = if account { 14.0 } else { 8.0 };
+        let body_x = page.x + pad - 2.0;
+        let body_w = (page.right() - right_inset - body_x).max(0.0);
+        let lane = SCROLLBAR_LANE + if security { 6.0 } else { 0.0 };
+        (body_x, (body_w - lane).clamp(1.0, self.column_limit()))
+    }
+
     fn scope_help(&self, key: &str, description: &str) -> Option<String> {
         let note = self.scope_notes.get(key)?.note();
         Some(if description.is_empty() { format!("{note}.") }
@@ -1442,10 +1455,22 @@ impl Page {
                 }
             }
         }
+        if tab == settings::page::FILTERS && self.query.is_empty()
+            && !rows.iter().any(|r| r.key == "server.rule.heading")
+            && self.filters.toolbar_extra_rows > 0
+        {
+            let toolbar = rows.iter().position(|r| r.key == filters::NEW)
+                .or_else(|| rows.iter().position(|r| r.key == "server.rule.toolbar"));
+            if let Some(i) = toolbar {
+                let extra = (0..self.filters.toolbar_extra_rows)
+                    .map(|_| row_of("wrapped-filter-toolbar", String::new(), "", "", ""));
+                rows.splice(i + 1..i + 1, extra);
+            }
+        }
         let stable_fields = matches!(tab.as_str(), settings::page::SECURITY | settings::page::FOLDERS | settings::page::CALENDAR
             | settings::page::AI | settings::page::NOTIFICATIONS | settings::page::PRIVACY | settings::page::GENERAL
-            | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING)
-            || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
+            | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING
+            | settings::page::FILTERS);
         if !same_page { self.editor_ids.clear(); }
         if stable_fields {
             // A preview can arrive while another field still has local typing. When the
@@ -1472,9 +1497,9 @@ impl Page {
         for r in rows.iter_mut() {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
-        let focused_key = if !reflow && same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::CALENDAR | settings::page::VACATION) {
+        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::CALENDAR | settings::page::VACATION) {
             self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i))
-                .filter(|row| !row.key.is_empty() && (row.kind == "rule" || tab != settings::page::FILTERS)).map(|row| row.key.clone())
+                .filter(|row| !row.key.is_empty() && (reflow || row.kind == "rule" || tab != settings::page::FILTERS)).map(|row| row.key.clone())
         } else { None };
         // The toolkit remembers text history by row id. Our ids are positions in this page,
         // so a server refresh can also move a different setting into an existing id.
@@ -1482,7 +1507,10 @@ impl Page {
             old.key != new.key || old.kind != new.kind
                 || (old.key.is_empty() && old.label != new.label)
         });
-        if !same_page { self.filters.dismiss_delete(); }
+        if !same_page {
+            self.filters.dismiss_delete();
+            self.filters.toolbar_extra_rows = 0;
+        }
         if !same_page || ids_changed || self.rows.len() != rows.len() {
             let keep_landing = same_page && tab == settings::page::FILTERS && self.query.is_empty()
                 && rows.iter().any(|r| r.kind == "rule");
@@ -1792,7 +1820,7 @@ impl Page {
         let area = crate::ui::caret::style(TextArea::with_text(&transcript)).read_only(true).tab_key(TabKey::MoveFocus)
             .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.archive-chat");
         self.lines = Some(Lines { key: format!("chat.view.{id}"), tab: settings::page::AI.into(), label: "Chat transcript".into(), desc: String::new(),
-            area, saving: None, script_before: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None,
+            area, saving: None, script_before: None, rect: Rect::default(), frame: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None,
             original: String::new(), editable: false, login: self.login.clone(), ready: false });
         Ok(())
     }
@@ -2383,7 +2411,7 @@ impl Page {
                         } else {
                             area.set_caret(r.text.len());
                         }
-                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None,
+                        self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), frame: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None,
                             original: r.text.clone(), editable: r.kind != "details", login: self.login.clone(), ready: false });
                         Act::Redraw
                     }
@@ -3072,9 +3100,8 @@ impl Page {
     /// Size the controls before laying out the heading. When space is tight, shrink the
     /// scrollable text box first and scroll the heading area independently if needed.
     fn layout_lines(&mut self, p: &mut Painter, page: Rect, pad: f32, top: f32, text: f32) -> Option<LinesLayout> {
+        let (x, w) = self.form_column_span(page, pad);
         let l = self.lines.as_mut()?;
-        let x = page.x + pad;
-        let w = (page.w - 2.0 * pad).clamp(1.0, INLINE_COLUMN_W - 24.0);
         let right = x + w;
         let chat = l.key.starts_with("chat.view.");
         let save = if chat { Some("Delete transcript") } else if !l.editable { None }
@@ -3117,6 +3144,7 @@ impl Page {
     fn draw_lines(&mut self, p: &mut Painter, pal: &Palette, layout: LinesLayout, text: f32, caret_on: bool) {
         let Some(l) = self.lines.as_mut() else { return };
         let frame = layout.frame;
+        l.frame = frame;
         p.frame(frame, 6.0, pal.pane, pal.accent);
         l.rect = Rect::new(frame.x + 10.0, frame.y + 6.0, (frame.w - 14.0).max(1.0), (frame.h - 8.0).max(1.0));
         if l.key == crate::security::QR_KEY {
@@ -3353,6 +3381,8 @@ impl Page {
         let calendar = self.tab_id() == settings::page::CALENDAR;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
         let pad = PAGE_PAD.min(page.w * 0.06).round();
+        let (column_x, column_w) = self.form_column_span(page, pad);
+        let column_right = column_x + column_w;
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
         let subtitle_extra = ((m.text - Metrics::DEFAULT.text) * 1.38).max(0.0);
@@ -3369,7 +3399,8 @@ impl Page {
             let editor_account = sieve_account.or_else(|| self.lines.as_ref().and_then(|_| self.editor_account_caption()));
             let address = editor_account.as_deref().unwrap_or(&self.account.email);
             let after_title = title_x + p.measure(Face::Semibold, m.text_display, &self.title) + 16.0;
-            let right = title_x + width;
+            let right = column_right;
+            let heading_w = (right - title_x).max(0.0);
             let address_width = p.measure(Face::Ui, m.text, address);
             let chooser_width = (address_width + 40.0).clamp(160.0, 260.0);
             if self.lines.is_none() && right - after_title >= chooser_width {
@@ -3378,13 +3409,13 @@ impl Page {
                 super::calendar_dropdown::draw_field(p, pal, r, address, None,
                     self.account_heading.hovered || self.press.is(&SetHit::PageAccount),
                     self.account_heading.focused && self.kb && caret_on && !self.find_focus);
-                title_width = r.x - title_x - 12.0;
+                title_width = (r.x - title_x - 12.0).max(0.0);
             } else if right - after_title >= address_width {
                 heading_address = Some((after_title, title_y, right - after_title, address.to_owned()));
-                title_width = after_title - title_x - 8.0;
+                title_width = (after_title - title_x - 8.0).max(0.0);
             } else {
                 account_line = m.text * 1.5;
-                heading_address = Some((title_x, page.y + 64.0 + title_extra, width, address.to_owned()));
+                heading_address = Some((title_x, page.y + 64.0 + title_extra, heading_w, address.to_owned()));
             }
         }
         if self.account_heading.chooser.w == 0.0 { self.account_heading.focused = false; }
@@ -3480,6 +3511,7 @@ impl Page {
         let fit_text_fields = form_width < 244.0;
         let quantity_dropdown = self.quantity_dropdown_width(p, form_width);
         self.wrap_form_help(p, form_width, fit_text_fields, quantity_dropdown);
+        self.fit_filter_toolbar(p, form_width, m.text);
         self.fit_ai_tabs(p, form_width);
         let field_width_changed = fit_text_fields != self.fit_text_fields;
         let restore = field_width_changed.then(|| (self.form.focus_id(), self.form.scroll()));
@@ -3992,7 +4024,7 @@ mod tests {
     fn the_editors_buttons_act_on_release_over_them() {
         let mut page = Page::new(false, settings::Account::default());
         page.lines = Some(Lines { key: "k".into(), tab: page.tab_id().to_string(), label: "L".into(), desc: String::new(),
-            area: TextArea::new(), script_before: None, saving: None, rect: Rect::default(),
+            area: TextArea::new(), script_before: None, saving: None, rect: Rect::default(), frame: Rect::default(),
             save: Rect::new(0.0, 0.0, 80.0, 30.0), cancel: Rect::new(100.0, 0.0, 80.0, 30.0), hover: None, header: Default::default(), text_viewport: None,
             original: String::new(), editable: true, login: None, ready: false });
         let plain = Mods::default();
@@ -4606,7 +4638,7 @@ mod tests {
     #[test]
     fn crlf_text_is_not_changed_by_opening_it() {
         let mut l = Lines { key: "k".into(), tab: "t".into(), label: String::new(), desc: String::new(),
-            area: TextArea::with_text("a\nb"), script_before: None, saving: None, rect: Rect::default(),
+            area: TextArea::with_text("a\nb"), script_before: None, saving: None, rect: Rect::default(), frame: Rect::default(),
             save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None, original: "a\r\nb".into(), editable: true, login: None, ready: false };
         assert!(!l.dirty());
         l.area = TextArea::with_text("a\nc");
@@ -5726,7 +5758,7 @@ mod tests {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut failures = Vec::new();
         for (tab, keys) in [
-            (GENERAL, &["timeFormat"][..]),
+            (GENERAL, &["dateFormat", "dateLocale", "timeFormat", "firstDayOfWeek"][..]),
             (ACCESSIBILITY, &["fontSize", "readingWidth", "mailTextScale", "mailMinFontSize", "toastDuration"][..]),
             (MESSAGE_LIST, &["mvUnreadSectionSize", "emailsPerPage"][..]),
             (READING, &["markAsReadDelay"][..]),
@@ -5794,6 +5826,169 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn general_date_controls_stack_and_stay_clear_of_labels_at_narrow_and_wide_widths() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let keys = ["dateFormat", "dateLocale", "timeFormat", "firstDayOfWeek"];
+        for dark in [false, true] {
+            let pal = super::super::metrics::Colours::new(dark).pal;
+            for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
+                let mut metrics = Metrics::DEFAULT;
+                metrics.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
+                for (win_w, win_h) in [(1280_u32, 800_u32), (520_u32, 480_u32)] {
+                    let mut bmp = mdshared_text::Bitmap::new(win_w, win_h);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    let mut page = Page::new(false, settings::Account::default());
+                    assert!(page.open_id(settings::page::GENERAL));
+                    page.single = win_w == 520;
+                    let area = Rect::new(104.0, 40.0, win_w as f32 - 104.0, win_h as f32 - 40.0);
+                    page.draw(&mut p, &pal, area, &metrics, false, &mut Animator::new());
+                    let column = page.form.column_rect();
+                    p.scale = metrics.text_scale;
+                    for key in keys {
+                        let row = page.row_by_key(settings::page::GENERAL, key).unwrap();
+                        let fi = page.form_index(row).unwrap();
+                        let control = page.form.control_rect(fi);
+                        let label = &page.rows[row].label;
+                        assert!(control.x >= column.x && control.right() <= column.right(),
+                            "{key} at {win_w}x{win_h} {scale_label} dark={dark}: control {control:?} outside column {column:?}");
+                        let side = control.x - column.x - 26.0;
+                        let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == *label)
+                            .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
+                        assert!(stacked || p.measure(Face::Ui, 13.5, label) <= side,
+                            "{key} at {win_w}x{win_h} {scale_label} dark={dark}: label {label:?} overlaps control {control:?} (side={side})");
+                        if !page.form.is_segmented(fi) {
+                            for option in &page.rows[row].options {
+                                assert!(p.measure(Face::Ui, 13.0, option) <= control.w - DROPDOWN_CHROME,
+                                    "{key} at {win_w}x{win_h} {scale_label} dark={dark}: option {option:?} clipped in dropdown w={}", control.w);
+                            }
+                        }
+                        if win_w == 520 && font_size == "xx-large" {
+                            assert!(stacked, "{key} at 520x480 150%: expected stacked label");
+                            let segments: f32 = page.rows[row].options.iter()
+                                .map(|opt| (p.measure(Face::Ui, 13.0, opt) + 26.0).ceil().max(54.0)).sum();
+                            if matches!(key, "dateFormat" | "dateLocale") || segments + 32.0 > column.w {
+                                assert!(!page.form.is_segmented(fi), "{key} at 520x480 150%: expected responsive dropdown");
+                            } else if page.form.is_segmented(fi) {
+                                assert!(segments + 32.0 <= column.w,
+                                    "{key} at 520x480 150%: segments ({segments}px) overflow column ({}px)", column.w);
+                            }
+                        }
+                        if win_w == 1280 && font_size == "normal" {
+                            assert!(!stacked, "{key} at 1280x800 100%: should remain inline");
+                            if matches!(key, "dateFormat" | "timeFormat" | "firstDayOfWeek") {
+                                assert!(page.form.is_segmented(fi), "{key} at 1280x800 100%: should remain segmented");
+                            } else {
+                                assert!(!page.form.is_segmented(fi), "{key} at 1280x800 100%: should remain dropdown");
+                            }
+                        }
+                    }
+                    p.scale = 1.0;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn account_chooser_aligns_with_narrow_column_right_edge() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let tabs = [
+            settings::page::FOLDERS,
+            settings::page::FILTERS,
+            settings::page::SECURITY,
+            settings::page::CALENDAR,
+            settings::page::CONTACTS,
+            settings::page::VACATION,
+            settings::page::RECOVERY,
+        ];
+        for dark in [false, true] {
+            let pal = super::super::metrics::Colours::new(dark).pal;
+            for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
+                let mut metrics = Metrics::DEFAULT;
+                metrics.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
+                for (win_w, win_h) in [(1280_u32, 800_u32), (520_u32, 480_u32)] {
+                    let mut bmp = mdshared_text::Bitmap::new(win_w, win_h);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    let area = Rect::new(104.0, 40.0, win_w as f32 - 104.0, win_h as f32 - 40.0);
+                    let mut page = Page::new(false, settings::Account { email: "robin@example.test".into(), ..Default::default() });
+                    page.managed_accounts = (0..2).map(|i| row_of("account-card", format!("accounts.remove.{i}"), "", "", "")).collect();
+                    page.single = win_w == 520;
+                    assert!(page.open_id(settings::page::GENERAL));
+                    page.draw(&mut p, &pal, area, &metrics, false, &mut Animator::new());
+                    let ref_x = page.window_rect(page.form.column_rect()).x;
+                    for tab in tabs {
+                        assert!(page.open_id(tab), "open {tab}");
+                        page.draw(&mut p, &pal, area, &metrics, false, &mut Animator::new());
+                        let col = page.form.column_rect();
+                        let col_win = page.window_rect(col);
+                        assert!((col_win.x - ref_x).abs() <= 1.0,
+                            "{tab} at {win_w}x{win_h} {scale_label} dark={dark}: column.x {} != {ref_x} (left-aligned)", col_win.x);
+                        if let Some(chooser) = page.header_account_anchor() {
+                            assert!((chooser.right() - col.right()).abs() <= 1.0,
+                                "{tab} at {win_w}x{win_h} {scale_label} dark={dark}: chooser right {} != form column right {}",
+                                chooser.right(), col.right());
+                            assert!(chooser.bottom() < page.form.body_rect().y,
+                                "{tab} at {win_w}x{win_h} {scale_label} dark={dark}: chooser overlaps body");
+                            if win_w == 1280 && font_size == "normal" && tab != settings::page::RECOVERY {
+                                let chooser_win = page.window_rect(chooser);
+                                assert!(chooser_win.right() < area.right() - PAGE_PAD - 20.0,
+                                    "{tab} at 1280x800 100%: chooser {} still anchored to full page right {}", chooser_win.right(), area.right());
+                            }
+                        } else if win_w == 1280 && font_size == "normal" {
+                            panic!("{tab} at 1280x800 100% dark={dark}: expected visible account chooser");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sieve_editor_shares_filters_column_geometry() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let shared = crate::server_settings::Shared::default();
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.demo = true;
+            cache.filters_loaded = true;
+            cache.rules = crate::rule_settings::demo_rules();
+            cache.script_text = "keep;\n".into();
+        }
+        for dark in [false, true] {
+            let pal = super::super::metrics::Colours::new(dark).pal;
+            for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
+                let mut metrics = Metrics::DEFAULT;
+                metrics.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
+                for (win_w, win_h) in [(1280_u32, 800_u32), (520_u32, 480_u32)] {
+                    let mut bmp = mdshared_text::Bitmap::new(win_w, win_h);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    let area = Rect::new(104.0, 40.0, win_w as f32 - 104.0, win_h as f32 - 40.0);
+                    let mut page = Page::new(false, settings::Account::default());
+                    page.srv = Some(shared.clone());
+                    page.server_ready = true;
+                    page.single = win_w == 520;
+                    assert!(page.open_id(settings::page::FILTERS));
+                    page.draw(&mut p, &pal, area, &metrics, false, &mut Animator::new());
+                    let filters_col = page.window_rect(page.form.column_rect());
+                    let code_row = page.rows.iter().position(|r| r.key == filters::CODE).expect("sieve row");
+                    assert_eq!(page.open_lines(code_row), Act::Redraw);
+                    page.draw(&mut p, &pal, area, &metrics, false, &mut Animator::new());
+                    let sieve_frame = page.window_rect(page.lines.as_ref().expect("sieve editor open").frame);
+                    assert!((sieve_frame.x - filters_col.x).abs() <= 0.5,
+                        "sieve at {win_w}x{win_h} {scale_label} dark={dark}: frame.x {} != filters column.x {}",
+                        sieve_frame.x, filters_col.x);
+                    assert!((sieve_frame.right() - filters_col.right()).abs() <= 0.5,
+                        "sieve at {win_w}x{win_h} {scale_label} dark={dark}: frame.right {} != filters column.right {}",
+                        sieve_frame.right(), filters_col.right());
+                    assert!(sieve_frame.w > 0.0 && sieve_frame.h > 0.0);
+                }
+            }
+        }
     }
 
     #[test]
