@@ -272,7 +272,8 @@ planned, or delete it:
 ## Next release (0.16.0, owner decisions 2026-12-14)
 
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
-  the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), a meeting card built around the next action, a Tasks
+  the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), ~~a meeting card built around the next action~~
+  (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`, #79), a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
   compose window, AI approval in a narrow window, and where settings are stored.
   - Done in 0.16.0 (#80): **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
@@ -297,6 +298,10 @@ planned, or delete it:
 
 - **Servo reader (#73 review r2):** the 15 s start-up timeout can switch Servo off for the session if a slow shell becomes ready just after it fires (`src/ui/webview/win_servo.rs:221`); the status probe can still say "starting" after the view failed (`src/ui/webview/servo.rs:154`); the teardown test may drop the view before its first load (`engines/servo/tests/engine.rs:187`); the bench times the first message after `open` returns, leaving out Servo's start-up, and labels runs by the requested engine (`tools/servo-desktop-check.py:843`, `:845`). Drag-select copy fails in the desktop check on both engines.
 - **Narrow reader (#76 review r4):** reopening a kept conversation can apply a stale read mark to a card from another folder (`src/ui/window.rs:2748`); the reopen test stops before timer scheduling and receipt dispatch.
+
+## Later (0.16.0 review, 2026-12-14)
+
+- **Meeting card accessibility (#79, MC-5):** Expose AccessKit screen-reader nodes (name, role, activation) for the meeting card's new action, RSVP, and footer controls.
 
 ## Later (0.15.0 fixloop, deferred as unlikely, 2026-12-14)
 
