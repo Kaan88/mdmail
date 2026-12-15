@@ -126,7 +126,7 @@ impl SelAct {
 
 /// A part of the list head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(usize), FilterOverflow, ClearAll, RetentionOn, Retry }
+pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(usize), FilterOverflow, ClearAll, RetentionOn, Retry, ApprovalReview }
 
 impl HeadPart {
     /// The tooltip of an icon button (`window/tips.rs` adds the key).
@@ -435,6 +435,7 @@ impl Shell {
             HeadPart::Tab(t) => if t != self.tab { self.tab = t; self.relist(cx); },
             HeadPart::Refresh => self.refresh_mail(cx),
             HeadPart::Retry => self.retry_now(cx),
+            HeadPart::ApprovalReview => self.ai_review_pending(cx),
             HeadPart::More => {
                 let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
                 let all = if mail::has_more() { "Select all loaded" } else { "Select all" };

@@ -17,6 +17,7 @@ pub(super) const COLUMN: f32 = 760.0;
 pub(super) const CODE: &str = "server.sieve.text";
 pub(super) const NEW: &str = "server.rule.new";
 const DETAILS: &str = "server.rule.details";
+const REORDER_HINT: &str = "Drag to change the order";
 const GRIP: &str = "M5 4h.1M5 8h.1M5 12h.1M10 4h.1M10 8h.1M10 12h.1";
 const REORDER: Motion = fluent::MOVE;
 
@@ -121,6 +122,36 @@ struct DeleteQuestion {
     state: String,
 }
 
+#[derive(Clone, Copy)]
+struct ToolbarMetrics {
+    new_w: f32,
+    code_w: f32,
+    extra_rows: usize,
+}
+
+impl ToolbarMetrics {
+    fn compute(p: &mut Painter, bar_w: f32, text: f32, title: &str, has_new: bool, has_code: bool) -> Self {
+        let title_w = p.measure(Face::Semibold, text + 1.0, title);
+        let max_btn = (bar_w - 6.0).max(0.0);
+        let new_w = if has_new { (p.measure(Face::Semibold, text, Action::New.title()) + 36.0).min(max_btn) } else { 0.0 };
+        let code_w = if has_code { (p.measure(Face::Ui, text, Action::Code.title()) + 24.0).min(max_btn) } else { 0.0 };
+        let buttons_w = match (has_new, has_code) {
+            (true, true) => new_w + 6.0 + code_w,
+            (true, false) => new_w,
+            (false, true) => code_w,
+            (false, false) => 0.0,
+        };
+        let extra_rows = if buttons_w == 0.0 || 3.0 + title_w + 12.0 + buttons_w + 4.0 <= bar_w {
+            0
+        } else if buttons_w <= max_btn {
+            1
+        } else {
+            2
+        };
+        Self { new_w, code_w, extra_rows }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FilterList {
     body: Rect,
@@ -135,6 +166,9 @@ pub(super) struct FilterList {
     seed: Vec<(Id, f32)>,
     delete: Option<DeleteQuestion>,
     summary_tips: Vec<(usize, &'static str, Rect, String)>,
+    pub(super) toolbar_extra_rows: usize,
+    toolbar_title: Option<Rect>,
+    reorder_hint: Option<Rect>,
 }
 
 impl FilterList {
@@ -331,7 +365,7 @@ impl Page {
         };
         if self.filter_drop_pending() && hit.action.reorders() { return Some(Act::Redraw); }
         self.kb = false;
-        self.form.focus_row(hit.row as u32);
+        self.form.focus_row(self.control_id(hit.row));
         self.filters.pointer = Some((x, y));
         if hit.action == Action::Grip {
             let card = self.filters.cards.iter().find(|c| c.row == hit.row)?;
@@ -471,11 +505,47 @@ impl Page {
         Some(Over { key: format!("{FILTER_SUMMARY_TIP}{row}-{label}"), text: text.clone(), anchor: *anchor })
     }
 
+    pub(super) fn fit_filter_toolbar(&mut self, p: &mut Painter, bar_w: f32, text: f32) {
+        let extra = if self.filter_card_list() && !self.filter_editor_open() {
+            let code = self.rows.iter().position(|r| r.key == CODE);
+            let new = self.rows.iter().position(|r| r.key == NEW);
+            let toolbar = new.or_else(|| self.rows.iter().position(|r| r.key == "server.rule.toolbar"));
+            if toolbar.is_some() {
+                let count = self.rows.iter().filter(|r| r.kind == "rule").count();
+                let title = self.filter_toolbar_title(new.is_some(), count);
+                ToolbarMetrics::compute(p, bar_w, text, &title, new.is_some(), code.is_some()).extra_rows
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if self.filters.toolbar_extra_rows != extra {
+            self.filters.toolbar_extra_rows = extra;
+            self.reflow_form();
+        }
+    }
+
+    fn filter_toolbar_title(&self, has_new: bool, count: usize) -> String {
+        if has_new { format!("Your filters  {count}") } else { "Your filters".into() }
+    }
+
+    fn draw_toolbar_button(&mut self, p: &mut Painter, pal: &Palette, row: usize, action: Action, rect: Rect) {
+        let hit = Hit { action, row };
+        let hovered = self.filters.pointer.is_some_and(|(x, y)| rect.contains(x, y));
+        let kind = if action == Action::New { button::Kind::Primary } else { button::Kind::Secondary };
+        button::draw(p, pal, rect, action.title(), kind, button::Look { hovered, pressed: self.filters.press.is(&hit), ..Default::default() });
+        if self.kb && self.form.focus_id() == Some(self.control_id(row)) { mdshared_ui::focus::draw_ring(p, pal, rect, 5.0); }
+        self.filters.hits.push((hit, rect));
+    }
+
     pub(super) fn draw_filters(&mut self, p: &mut Painter, pal: &Palette, text: f32, small: f32, anim: &mut Animator) {
         self.filters.cards.clear();
         self.filters.hits.clear();
         self.filters.summary_tips.clear();
         self.filters.lifted = None;
+        self.filters.toolbar_title = None;
+        self.filters.reorder_hint = None;
         if !self.filter_card_list() { return; }
         let body = self.form.body_rect();
         self.filters.body = body;
@@ -497,31 +567,60 @@ impl Page {
         let new = self.rows.iter().position(|r| r.key == NEW);
         let toolbar = new.or_else(|| self.rows.iter().position(|r| r.key == "server.rule.toolbar"));
         let count = self.rows.iter().filter(|r| r.kind == "rule").count();
-        if let Some(bar) = toolbar.and_then(|i| self.row_rect_of(i)) {
-            p.fill(bar, pal.page);
-            let new_w = if new.is_some() { (p.measure(Face::Semibold, text, "New filter") + 36.0).min(bar.w * 0.33) } else { 0.0 };
-            let code_w = if code.is_some() { (p.measure(Face::Ui, text, "Edit as code (Sieve)") + 24.0).min(bar.w * 0.48) } else { 0.0 };
-            let buttons = [(new, Action::New, new_w), (code, Action::Code, code_w)];
-            let mut right = bar.right() - 4.0;
-            for (row, action, width) in buttons {
-                let Some(row) = row else { continue };
-                let rect = Rect::new(right - width, bar.cy() - 14.0, width, 28.0);
-                let hit = Hit { action, row };
-                let hovered = self.filters.pointer.is_some_and(|(x, y)| rect.contains(x, y));
-                let kind = if action == Action::New { button::Kind::Primary } else { button::Kind::Secondary };
-                button::draw(p, pal, rect, action.title(), kind, button::Look { hovered, pressed: self.filters.press.is(&hit), ..Default::default() });
-                if self.kb && self.form.focus_id() == Some(row as u32) { mdshared_ui::focus::draw_ring(p, pal, rect, 5.0); }
-                self.filters.hits.push((hit, rect));
-                right = rect.x - 6.0;
+        if let Some(toolbar_i) = toolbar {
+            if let Some(head) = self.row_rect_of(toolbar_i) {
+                let col = self.form.column_rect();
+                let extra = self.filters.toolbar_extra_rows;
+                let tail = self.row_rect_of(toolbar_i + extra).unwrap_or(head);
+                let bar = Rect::new(col.x, head.y, col.w, tail.bottom() - head.y);
+                p.fill(bar, pal.page);
+                let title = self.filter_toolbar_title(new.is_some(), count);
+                let metrics = ToolbarMetrics::compute(p, bar.w, text, &title, new.is_some(), code.is_some());
+                let stacked = extra > 0 || metrics.extra_rows > 0;
+                if !stacked {
+                    let buttons = [(new, Action::New, metrics.new_w), (code, Action::Code, metrics.code_w)];
+                    let mut right = bar.right() - 4.0;
+                    for (row, action, width) in buttons {
+                        let Some(row) = row else { continue };
+                        let rect = Rect::new(right - width, head.cy() - 14.0, width, 28.0);
+                        self.draw_toolbar_button(p, pal, row, action, rect);
+                        right = rect.x - 6.0;
+                    }
+                    let max_w = (right - bar.x - 8.0).max(0.0);
+                    p.text(Face::Semibold, text + 1.0, bar.x + 3.0, head.cy(), &title, pal.text, max_w);
+                    self.filters.toolbar_title = Some(Rect::new(bar.x + 3.0, head.cy() - (text + 1.0) * 0.6, max_w, (text + 1.0) * 1.2));
+                } else {
+                    let title_cy = head.y + 15.0;
+                    let title_max_w = (bar.w - 6.0).max(0.0);
+                    p.text(Face::Semibold, text + 1.0, bar.x + 3.0, title_cy, &title, pal.text, title_max_w);
+                    self.filters.toolbar_title = Some(Rect::new(bar.x + 3.0, title_cy - (text + 1.0) * 0.6, title_max_w, (text + 1.0) * 1.2));
+                    let buttons = [(new, Action::New, metrics.new_w), (code, Action::Code, metrics.code_w)];
+                    let two_rows = extra >= 2 || metrics.extra_rows >= 2;
+                    let mut x = bar.x + 3.0;
+                    let mut y = head.y + 32.0;
+                    for (row, action, width) in buttons {
+                        let Some(row) = row else { continue };
+                        let rect = Rect::new(x, y, width, 28.0);
+                        self.draw_toolbar_button(p, pal, row, action, rect);
+                        if two_rows { y += 34.0; } else { x = rect.right() + 6.0; }
+                    }
+                }
             }
-            let title = if new.is_some() { format!("Your filters  {count}") } else { "Your filters".into() };
-            p.text(Face::Semibold, text + 1.0, bar.x + 3.0, bar.cy(), &title, pal.text, (right - bar.x - 8.0).max(0.0));
         }
         if let Some(row) = self.rows.iter().position(|r| r.key == DETAILS) {
             if let Some(rect) = self.row_rect_of(row) {
                 let toggle = self.form_index(row).map(|i| self.form.control_rect(i)).unwrap_or_default();
-                let x = rect.x + (rect.w * 0.59);
-                p.text(Face::Ui, small, x, rect.cy(), "Drag to change the order", pal.muted, (toggle.x - x - 8.0).max(0.0));
+                let label_w = p.measure(Face::Ui, 13.5, &self.rows[row].label);
+                let hint_w = p.measure(Face::Ui, small, REORDER_HINT);
+                let min_x = rect.x + 14.0 + label_w + 12.0;
+                let max_right = toggle.x - 10.0;
+                if min_x + hint_w <= max_right {
+                    let preferred_x = rect.x + rect.w * 0.59;
+                    let x = preferred_x.min(max_right - hint_w).max(min_x);
+                    let avail = (max_right - x).max(0.0);
+                    p.text(Face::Ui, small, x, rect.cy(), REORDER_HINT, pal.muted, avail);
+                    self.filters.reorder_hint = Some(Rect::new(x, rect.cy() - small * 0.6, hint_w, small * 1.2));
+                }
             }
         }
         for (i, rule) in self.rows.iter().enumerate().filter(|(_, r)| r.kind == "rule") {
@@ -587,7 +686,7 @@ impl Page {
         let body = self.filters.body;
         if rect.bottom() + 8.0 < body.y || rect.y - 8.0 > body.bottom() { return; }
         let hovered = self.filters.pointer.is_some_and(|(x, y)| body.contains(x, y) && rect.contains(x, y));
-        let focused = self.kb && !self.find_focus && self.form.focus_id() == Some(i as u32);
+        let focused = self.kb && !self.find_focus && self.form.focus_id() == Some(self.control_id(i));
         let dragging = self.filters.drag.is_some();
         let pending = self.filter_drop_pending();
         let line = if focused || lifted { pal.accent } else if hovered { pal.popup_line } else { pal.line };
@@ -905,7 +1004,7 @@ mod tests {
         assert!(page.filters.at(gutter, y).is_none());
         assert_eq!(page.press(gutter, y, Mods::default(), 1), Act::Redraw);
         assert_eq!(page.release(gutter, y), Act::Redraw);
-        assert!(matches!(page.form.value(i as u32), Some(FormValue::Bool(true))));
+        assert!(matches!(page.form.value(page.control_id(i)), Some(FormValue::Bool(true))));
         assert_eq!(page.key(&KeyName::Space, Mods::default(), None),
             Act::Server("server.rule.toggle:reviews".into(), json!(false)));
     }
@@ -941,7 +1040,7 @@ mod tests {
 
         draw(&mut page);
         let row = page.rows.iter().position(|r| r.key == "disk").unwrap();
-        assert!(page.form.focus_row(row as u32));
+        assert!(page.form.focus_row(page.control_id(row)));
         let action = page.key(&KeyName::Up, Mods { alt: true, ..Default::default() }, None);
         run(&mut page, &shared, action);
         assert_eq!(shared.lock().unwrap().rules[1]["id"], "disk");
@@ -1197,5 +1296,196 @@ mod tests {
         let right = page.filters.body.right().round() as usize;
         let row = y * bitmap.width as usize * 4;
         assert!(bitmap.pixels[row + lane * 4..row + right * 4].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn filters_toolbar_stacks_and_reorder_hint_never_overlaps_at_narrow_and_wide_widths() {
+        use crate::settings::{self, Settings};
+        use crate::ui::metrics::{Colours, Metrics};
+
+        let shared = demo();
+        shared.lock().unwrap().filters_loaded = true;
+        let mut gfx = Gfx::new();
+        for dark in [false, true] {
+            let pal = Colours::new(dark).pal;
+            for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
+                let mut metrics = Metrics::DEFAULT;
+                metrics.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
+                let base_text = metrics.text / metrics.text_scale;
+                let base_small = metrics.text_small / metrics.text_scale;
+                for (win_w, win_h) in [(1280_u32, 800_u32), (520_u32, 480_u32)] {
+                    let mut page = Page::new(false, settings::Account::default());
+                    page.srv = Some(shared.clone());
+                    page.server_ready = true;
+                    page.single = win_w == 520;
+                    assert!(page.open_id(settings::page::FILTERS));
+                    let mut bmp = mdshared_text::Bitmap::new(win_w, win_h);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    let area = Rect::new(104.0, 40.0, win_w as f32 - 104.0, win_h as f32 - 40.0);
+                    page.draw(&mut p, &pal, area, &metrics, false, &mut Animator::new());
+
+                    let col = page.form.column_rect();
+                    let count = page.rows.iter().filter(|r| r.kind == "rule").count();
+                    let title_text = format!("Your filters  {count}");
+                    let title = page.filters.toolbar_title.expect("toolbar title rect");
+                    let new_btn = hit_rect(&page, NEW, Action::New);
+                    let code_btn = hit_rect(&page, CODE, Action::Code);
+                    let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details toggle");
+                    let details_rect = page.row_rect_of(details_i).expect("details row rect");
+                    let toggle_rect = page.form.control_rect(page.form_index(details_i).unwrap());
+
+                    p.scale = metrics.text_scale;
+                    let title_w = p.measure(Face::Semibold, base_text + 1.0, &title_text);
+                    let new_text_w = p.measure(Face::Semibold, base_text, Action::New.title());
+                    let code_text_w = p.measure(Face::Ui, base_text, Action::Code.title());
+                    let details_label_w = p.measure(Face::Ui, 13.5, &page.rows[details_i].label);
+                    let hint_w = p.measure(Face::Ui, base_small, REORDER_HINT);
+                    p.scale = 1.0;
+
+                    // B2: Heading is never squeezed and buttons stay within the column without overlapping.
+                    assert!(title.w >= title_w,
+                        "{win_w}x{win_h} {scale_label} dark={dark}: heading {title_text:?} squeezed ({} < {title_w})", title.w);
+                    for (name, btn, text_w) in [("New", new_btn, new_text_w), ("Code", code_btn, code_text_w)] {
+                        assert!(btn.x >= col.x && btn.right() <= col.right(),
+                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: {btn:?} outside column {col:?}");
+                        assert!(btn.w >= text_w + 16.0,
+                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: button width {} squeezes text {text_w}", btn.w);
+                        assert!(btn.bottom() <= details_rect.y + 1.0,
+                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: {btn:?} overlaps details row {details_rect:?}");
+                        let overlaps_title = !(btn.right() <= title.x || btn.x >= title.right()
+                            || btn.bottom() <= title.y || btn.y >= title.bottom());
+                        assert!(!overlaps_title,
+                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: {btn:?} overlaps heading {title:?}");
+                    }
+                    let buttons_overlap = !(new_btn.right() <= code_btn.x || new_btn.x >= code_btn.right()
+                        || new_btn.bottom() <= code_btn.y || new_btn.y >= code_btn.bottom());
+                    assert!(!buttons_overlap,
+                        "{win_w}x{win_h} {scale_label} dark={dark}: buttons overlap: new={new_btn:?}, code={code_btn:?}");
+
+                    if win_w == 520 && font_size == "xx-large" {
+                        assert!(page.filters.toolbar_extra_rows > 0,
+                            "520x480 150% dark={dark}: expected stacked toolbar actions");
+                    } else if win_w == 1280 {
+                        assert_eq!(page.filters.toolbar_extra_rows, 0,
+                            "1280x800 {scale_label} dark={dark}: toolbar should stay inline");
+                    }
+                    if page.filters.toolbar_extra_rows > 0 {
+                        assert!(new_btn.y >= title.bottom() && code_btn.y >= title.bottom(),
+                            "{win_w}x{win_h} {scale_label} dark={dark}: actions should stack beneath heading {title:?}: new={new_btn:?} code={code_btn:?}");
+                    } else {
+                        assert!(title.right() <= code_btn.x && code_btn.right() <= new_btn.x,
+                            "{win_w}x{win_h} {scale_label} dark={dark}: inline toolbar ordering broken: title={title:?} code={code_btn:?} new={new_btn:?}");
+                    }
+                    // Toolbar actions remain clickable through the window-to-form coordinate round-trip.
+                    let new_win = page.window_rect(new_btn);
+                    let (nx, ny) = page.form_point(new_win.cx(), new_win.cy());
+                    assert_eq!(page.press(nx, ny, Mods::default(), 1), Act::Redraw);
+                    assert_eq!(page.release(nx, ny), Act::Button(NEW.into()));
+                    let code_win = page.window_rect(code_btn);
+                    let (cx, cy) = page.form_point(code_win.cx(), code_win.cy());
+                    assert_eq!(page.press(cx, cy, Mods::default(), 1), Act::Redraw);
+                    assert_eq!(page.release(cx, cy), Act::Redraw);
+                    assert!(page.lines.is_some(), "{win_w}x{win_h} {scale_label} dark={dark}: Code button did not open Sieve editor");
+
+                    // B1: Reorder hint is measured against the conditions toggle label and hidden when it does not fit.
+                    let label_end = details_rect.x + 14.0 + details_label_w;
+                    if let Some(hint) = page.filters.reorder_hint {
+                        assert!(hint.x >= label_end + 8.0,
+                            "{win_w}x{win_h} {scale_label} dark={dark}: hint {hint:?} overlaps details label ending at {label_end}");
+                        assert!(hint.right() <= toggle_rect.x - 8.0,
+                            "{win_w}x{win_h} {scale_label} dark={dark}: hint {hint:?} overlaps toggle {toggle_rect:?}");
+                        assert!(hint.w >= hint_w - 0.5,
+                            "{win_w}x{win_h} {scale_label} dark={dark}: hint width {} < {hint_w}", hint.w);
+                    }
+                    if win_w == 1280 {
+                        assert!(page.filters.reorder_hint.is_some(),
+                            "1280x800 {scale_label} dark={dark}: expected reorder hint when space allows");
+                    } else {
+                        assert!(page.filters.reorder_hint.is_none(),
+                            "520x480 {scale_label} dark={dark}: expected reorder hint hidden when it would overlap label");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filters_toolbar_reflow_preserves_toggle_values_and_focus_by_stable_key() {
+        use crate::settings::{self, Settings};
+        use crate::ui::metrics::{Colours, Metrics};
+
+        let shared = demo();
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.filters_loaded = true;
+            cache.rules_compact = false;
+            // Mixed enabled/disabled rules with the first rule disabled.
+            for (i, rule) in cache.rules.iter_mut().enumerate() {
+                rule["enabled"] = json!(i % 2 == 1);
+            }
+        }
+        let expected_rules: Vec<(String, bool)> = shared.lock().unwrap().rules.iter()
+            .map(|r| (r["id"].as_str().unwrap().to_string(), r["enabled"] == true))
+            .collect();
+        assert!(!expected_rules[0].1, "first rule must be disabled for this regression test");
+
+        let pal = Colours::new(false).pal;
+        let mut gfx = Gfx::new();
+        let normal = Metrics::DEFAULT;
+        let mut scaled = Metrics::DEFAULT;
+        scaled.apply_readability(&Settings::with_prefs(json!({"fontSize": "xx-large"}).as_object().unwrap().clone()));
+
+        let assert_values = |page: &Page, stage: &str| {
+            let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details row");
+            assert_eq!(page.form.value(page.control_id(details_i)), Some(FormValue::Bool(true)),
+                "{stage}: details toggle value corrupted across reflow");
+            for (id, enabled) in &expected_rules {
+                let i = page.rows.iter().position(|r| r.key == *id).expect("rule row");
+                assert_eq!(page.form.value(page.control_id(i)), Some(FormValue::Bool(*enabled)),
+                    "{stage}: rule {id:?} toggle value corrupted across reflow");
+            }
+        };
+
+        // 1. Opening directly at 520x480 / 150% triggers toolbar stacking on first draw.
+        let mut narrow_page = Page::new(false, settings::Account::default());
+        narrow_page.srv = Some(shared.clone());
+        narrow_page.server_ready = true;
+        narrow_page.single = true;
+        assert!(narrow_page.open_id(settings::page::FILTERS));
+        let mut bmp_narrow = mdshared_text::Bitmap::new(520, 480);
+        narrow_page.draw(&mut Painter::new(&mut bmp_narrow, &mut gfx, 1.0), &pal,
+            Rect::new(104.0, 40.0, 520.0 - 104.0, 480.0 - 40.0), &scaled, false, &mut Animator::new());
+        assert!(narrow_page.filters.toolbar_extra_rows > 0, "expected stacked toolbar at 520x480 / 150%");
+        assert_values(&narrow_page, "open narrow 150%");
+
+        // 2. Resizing wide -> narrow (150%) -> wide keeps focus on the same rule and preserves all toggle values.
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(shared.clone());
+        page.server_ready = true;
+        assert!(page.open_id(settings::page::FILTERS));
+        let mut bmp_wide = mdshared_text::Bitmap::new(1280, 800);
+        let wide_area = Rect::new(104.0, 40.0, 1280.0 - 104.0, 800.0 - 40.0);
+        let narrow_area = Rect::new(104.0, 40.0, 520.0 - 104.0, 480.0 - 40.0);
+        page.draw(&mut Painter::new(&mut bmp_wide, &mut gfx, 1.0), &pal, wide_area, &normal, false, &mut Animator::new());
+        assert_eq!(page.filters.toolbar_extra_rows, 0);
+        assert_values(&page, "initial wide");
+
+        let focus_target = expected_rules[1].0.clone();
+        let target_row = page.rows.iter().position(|r| r.key == focus_target).unwrap();
+        assert!(page.form.focus_row(page.control_id(target_row)));
+
+        page.single = true;
+        page.draw(&mut Painter::new(&mut bmp_narrow, &mut gfx, 1.0), &pal, narrow_area, &scaled, false, &mut Animator::new());
+        assert!(page.filters.toolbar_extra_rows > 0);
+        assert_values(&page, "after resize to narrow 150%");
+        let focused_narrow = page.form.focus_id().and_then(|id| page.form_row_index(id)).map(|i| page.rows[i].key.as_str());
+        assert_eq!(focused_narrow, Some(focus_target.as_str()), "focus moved to another row when stacking toolbar");
+
+        page.single = false;
+        page.draw(&mut Painter::new(&mut bmp_wide, &mut gfx, 1.0), &pal, wide_area, &normal, false, &mut Animator::new());
+        assert_eq!(page.filters.toolbar_extra_rows, 0);
+        assert_values(&page, "after resize back to wide 100%");
+        let focused_wide = page.form.focus_id().and_then(|id| page.form_row_index(id)).map(|i| page.rows[i].key.as_str());
+        assert_eq!(focused_wide, Some(focus_target.as_str()), "focus moved to another row when unstacking toolbar");
     }
 }

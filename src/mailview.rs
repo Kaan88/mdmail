@@ -26,7 +26,7 @@ const SHELL_JS: &str = r#"(function(){
 var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
-function kd(e,f){try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
+function kd(e,f){tipKey=true;try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
 var k=e.key,c=e.ctrlKey||e.metaKey,a=e.altKey,back=k==='ArrowLeft'&&a&&!c&&!e.shiftKey&&!arrows;
 if(!back&&t&&(t.isContentEditable||n==='INPUT'||n==='TEXTAREA'||n==='SELECT'))return;
 var fw=back;
@@ -42,6 +42,7 @@ function input(e){if(linkCheck&&e.isTrusted)post('input')}
 var INPUT=['pointerdown','keydown','compositionstart'];
 INPUT.forEach(function(n){document.addEventListener(n,input,{passive:true,capture:true})});
 document.addEventListener('keydown',kd,true);
+document.addEventListener('pointerdown',function(){tipKey=false},{passive:true,capture:true});
 // in a conversation the reader scrolls: a vertical wheel over the page goes to it
 var SK=['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' '];
 // an element of the message that scrolls (overflow auto or scroll) and can still move by `dy`:
@@ -86,13 +87,13 @@ addL.call(d,'error',function(e){var t=e.target;try{if(gTN.call(t)==='IMG'&&faile
 addL.call(d,'keydown',function(e){kd(e,f)},true);
 // a link's real destination: shown while hovered or focused, and a click that could deceive goes
 // to the app to be asked about (Z31/F39; registered before cardLink, which then sees it taken)
-addL.call(d,'mouseover',function(e){tipFor(e.target)},true);addL.call(d,'focusin',function(e){tipFor(e.target);noteEng(f)},true);
-addL.call(d,'mouseout',function(e){if(!e.relatedTarget)tipHide()},true);addL.call(d,'focusout',function(){tipHide()},true);
-addL.call(d,'pointerdown',function(){noteEng(f)},true);
+addL.call(d,'mouseover',function(e){tipFor(e.target,0)},true);addL.call(d,'focusin',function(e){if(tipKey)tipFor(e.target,1);noteEng(f)},true);
+addL.call(d,'mouseout',function(e){if(!e.relatedTarget||linkEl(e.relatedTarget)!==tipA)tipHide()},true);addL.call(d,'focusout',function(){tipHide()},true);
+addL.call(d,'pointerdown',function(){tipKey=false;noteEng(f)},true);addL.call(d,'mousedown',function(){tipKey=false},true);
 addL.call(d,'click',function(e){riskLink(e,f,0)},true);addL.call(d,'auxclick',function(e){riskLink(e,f,1)},true);
 if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'auxclick',function(e){cardLink(e,f,1)},true)}
 addL.call(d,'wheel',wh,{passive:false,capture:true});
-addL.call(d,'scroll',function(){p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
+addL.call(d,'scroll',function(){tipHide();p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
 addL.call(d,'load',p,true);
 addL.call(d,'selectionchange',function(){p();try{var s=gSel.call(gView.call(d));if(s&&!gCol.call(s))noteEng(f)}catch(x){}});
 addL.call(gView.call(d),'resize',function(){p();checkW(f)});
@@ -110,7 +111,8 @@ var tag=gTN.call(a),url=tag==='AREA'?hrefArea.call(a):tag==='A'?hrefA.call(a):at
 if(!url)return;e.preventDefault();if(cur===f)post('link:'+f._s+':'+url)}catch(x){}}
 // the web link under `t` and its visible text, or null
 var gDoc=Object.getOwnPropertyDescriptor(Node.prototype,'ownerDocument').get,gTC=Object.getOwnPropertyDescriptor(Node.prototype,'textContent').get,SL2=['co','com','net','org','gov','ac','edu','or','ne','go','gob','nic'];
-function webLink(t){try{if(t&&gNT.call(t)!==1)t=gPE.call(t);if(!t)return null;var a=near.call(t,'a,area');if(!a)return null;
+function linkEl(t){try{if(t&&gNT.call(t)!==1)t=gPE.call(t);return t?near.call(t,'a,area'):null}catch(x){return null}}
+function webLink(t){try{var a=linkEl(t);if(!a)return null;
 var tn=gTN.call(a),url=tn==='AREA'?hrefArea.call(a):tn==='A'?hrefA.call(a):new URL(attr.call(a,'href')||attr.call(a,'xlink:href')||'',gURL.call(gDoc.call(a))).href;if(!/^https?:\/\//i.test(url||''))return null;
 return [url,(gTC.call(a)||'').replace(/\s+/g,' ').trim().slice(0,300)]}catch(x){return null}}
 // worth asking the app about (it decides: webview::link_warning): a user name or `xn--` in the
@@ -119,18 +121,59 @@ function suspect(l){var m=/^https?:\/\/([^\/?#]*)/i.exec(l[0]),au=m?m[1]:'';
 return au.indexOf('@')>=0||/(^|\.)xn--/i.test(au)||(l[1].indexOf('.')>=0&&!/\s/.test(l[1]))}
 function riskLink(e,f,button){try{if(!e.isTrusted||e.defaultPrevented||e.button!==button)return;var l=webLink(e.target);if(!l||!suspect(l))return;
 e.preventDefault();e.stopImmediatePropagation();if(cur===f)post('riskylink:'+f._s+':'+JSON.stringify(l))}catch(x){}}
-// the status bubble in the shell's own corner (outside the message): the host, its registered
-// name in bold (body_menu::registrable_labels), then the path
-var tip=null;
-function tipHide(){if(tip)tip.style.display='none'}
-function tipFor(t){try{var l=webLink(t);if(!l){tipHide();return}var u=new URL(l[0]),h=u.hostname,lab=h.split('.'),n=lab.length,
-k=/^[\d.]+$|:/.test(h)?n:(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
-if(!tip){tip=document.createElement('div');tip.style.cssText='position:fixed;left:4px;bottom:4px;max-width:calc(100% - 8px);box-sizing:border-box;padding:2px 8px;font:12px/18px system-ui,sans-serif;background:#2b2b2b;color:#e8e8e8;border:1px solid #555;border-radius:4px;z-index:2147483647;pointer-events:none;white-space:nowrap;overflow:hidden;display:none;direction:ltr';document.body.appendChild(tip)}
-tip.textContent='';var pre=(u.username?u.username+'@':'')+lab.slice(0,n-k).join('.')+(n>k?'.':''),b=document.createElement('b');b.textContent=lab.slice(n-k).join('.');
-// the prefix gives way on the left (an ellipsis), the registered name always shows whole, the path last
-var pv=document.createElement('span');pv.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap';
+// the status bubble in the shell's own corner (outside the message): quiet translucent pill
+// after a hover pause (immediate on keyboard focus); domain only unless the link looks deceptive
+// (same rules as webview::link_warning), in which case full address with warning style
+var tip=null,tipT=0,tipA=null,tipKey=true,TLD=['com','net','org','edu','gov','mil','int','info','biz','io','app','dev','online','site','shop','store','xyz','top','club','bank','link','live','cloud','tech','email'];
+function regParts(h){h=(h||'').replace(/\.+$/,'').toLowerCase();
+if(/^[\d.]+$|:/.test(h))return ['',h];
+var lab=h.split('.'),n=lab.length,k=(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
+return [n>k?lab.slice(0,n-k).join('.')+'.':'',lab.slice(n-k).join('.')]}
+function regHost(h){return regParts(h)[1]}
+function isIp(h){var q=h.split('.');return q.length===4&&!q.some(function(x){return !/^(0|[1-9]\d*)$/.test(x)||+x>255})}
+function addrLike(h,puny){var q=h.split('.'),e=q[q.length-1];
+return h.indexOf('www.')===0||isIp(h)||(q.length>=2&&(/^[a-z]{2}$/.test(e)||TLD.indexOf(e)>=0||(puny&&e.indexOf('xn--')===0)))}
+// returns null if text does not look like an address, '' if it looks like one but cannot be parsed
+// confidently (fail-safe: warn), or the normalized hostname when parsed confidently
+function shownHost(s){var t=(s||'').trim().replace(/^<+/,'').replace(/[>.,)]+$/,'').toLowerCase();
+if(!t||/\s/.test(t))return null;
+var sch=/^https?:\/\//.test(t),rest=sch?t.replace(/^https?:\/\//,''):t,au=rest.split(/[\/?#]/)[0];
+if(!au||au.indexOf('@')>=0)return null;
+var ci=au.lastIndexOf(':'),raw=(ci>=0&&/^\d*$/.test(au.slice(ci+1)))?au.slice(0,ci):au;
+raw=raw.replace(/\.+$/,'');if(!raw)return null;
+var num=/^[\d.]+$/.test(raw),bad=/[\\/:%]/.test(raw)||(num&&!isIp(raw)),h='';
+if(!bad)try{h=new URL('http://'+raw).hostname.replace(/\.+$/,'')}catch(e){}
+// the normalized host counts too: it drops invisible characters (zero-width space, soft hyphen);
+// words of another script with a dot in them normalize to an xn-- ending, which alone proves nothing
+if(!sch&&!addrLike(raw,true)&&!addrLike(h,false))return null;
+var lab=h.split('.');if(lab.length<2||lab.some(function(x){return !x}))return '';
+return h}
+function tipWarn(l,u){if(!suspect(l))return false;
+if(u.username||u.password||/(^|\.)xn--/i.test(u.hostname))return true;
+var sh=shownHost(l[1]);return sh!==null&&(!sh||regHost(sh)!==regHost(u.hostname))}
+function parseRgb(c){var m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(c||'');
+if(m)return [parseInt(m[1],16),parseInt(m[2],16),parseInt(m[3],16)];
+m=/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(c||'');
+return m?[+m[1],+m[2],+m[3]]:null}
+function tipStyle(warn){var rgb=parseRgb(cur?pageBg(cur):''),dark=rgb?(rgb[0]*299+rgb[1]*587+rgb[2]*114)/1000<128:darkBg(cur&&cur._bg);
+if(warn)return dark?'background:rgba(58,34,14,.94);color:#ffd8a8;border:1px solid rgba(245,166,35,.65)':'background:rgba(255,244,224,.95);color:#7a3e00;border:1px solid rgba(204,112,0,.55)';
+var bg=rgb?'rgba('+rgb[0]+','+rgb[1]+','+rgb[2]+',.88)':(dark?'rgba(34,34,34,.88)':'rgba(250,250,250,.88)');
+return 'background:'+bg+';color:'+(dark?'#eae6e1':'#2b2520')+';border:1px solid '+(dark?'rgba(255,255,255,.16)':'rgba(0,0,0,.14)')}
+function tipHide(){if(tipT){clearTimeout(tipT);tipT=0}tipA=null;if(tip)tip.style.display='none'}
+function tipShow(l){try{var u=new URL(l[0]),hp=regParts(u.hostname),warn=tipWarn(l,u);
+if(!tip){tip=document.createElement('div');document.body.appendChild(tip)}
+tip.style.cssText='position:fixed;left:6px;bottom:6px;max-width:calc(100% - 12px);box-sizing:border-box;padding:1px 8px;font:11px/16px system-ui,sans-serif;border-radius:999px;backdrop-filter:blur(4px);z-index:2147483647;pointer-events:none;white-space:nowrap;overflow:hidden;display:block;direction:ltr;'+tipStyle(warn);
+tip.textContent='';var b=document.createElement('b');b.textContent=hp[1];
+if(warn){var pre=(u.username?u.username+'@':'')+hp[0],
+pv=document.createElement('span');pv.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap';
 pv.appendChild(document.createTextNode('\u2066'+u.protocol+'//'+pre+'\u2069'));tip.appendChild(pv);tip.appendChild(b);
-var rest=document.createElement('span');rest.style.opacity='0.7';rest.textContent=(u.port?':'+u.port:'')+u.pathname+u.search;tip.appendChild(rest);tip.style.display='block'}catch(x){tipHide()}}
+var rest=document.createElement('span');rest.style.opacity='0.8';rest.textContent=(u.port?':'+u.port:'')+u.pathname+u.search+u.hash;tip.appendChild(rest)}
+else{if(hp[0]){var sub=document.createElement('span');sub.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap;opacity:0.75';
+sub.appendChild(document.createTextNode('\u2066'+hp[0]+'\u2069'));tip.appendChild(sub)}tip.appendChild(b)}}catch(x){tipHide()}}
+function tipFor(t,now){try{var a=linkEl(t),l=a?webLink(a):null;if(!l){tipHide();return}
+if(!now&&a===tipA&&(tipT||(tip&&tip.style.display!=='none')))return;
+if(tipT){clearTimeout(tipT);tipT=0}if(tip)tip.style.display='none';tipA=a;
+if(now){tipShow(l)}else{tipT=setTimeout(function(){tipT=0;tipShow(l)},600)}}catch(x){tipHide()}}
 function readerTools(d,f){
  // Mail cannot run its own script. Only the shell's own Copy code buttons post code text (for the app's preview).
  var style=mkEl.call(d,'style');
@@ -312,7 +355,7 @@ else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
-at:function(y,keep){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
+at:function(y,keep){tipHide();atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
 var f=cur;if(keep){f._keepAnch=1;f._af=0}else{f._keepAnch=0;if(y<=1){f._anch=null}else{if(!f._anch)f._anch=capAnch(f.contentDocument);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)})}}}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
 // the same message shown again (images allowed, new colours, a conversation's fill): the frame on
@@ -330,11 +373,11 @@ v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;codeClear();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
+blank:function(bg){seq++;codeClear();tipHide();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes
-park:function(){codeClear();if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
+park:function(){codeClear();tipHide();if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
 unpark:function(s,bg){seq=s;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}
 if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.documentElement.style.background=bg;codeBuild();
 requestAnimationFrame(function(){post('revealed:'+s)})}
@@ -968,6 +1011,236 @@ pub(crate) mod tests {
         assert!(js.contains("if(linkCheck&&e.isTrusted)post('input')"));
         assert!(js.contains("linkCheck:function(on){linkCheck=on}"));
         assert!(js.contains("['pointerdown','keydown','compositionstart']"));
+    }
+
+    /// Shared parity fixtures between Rust (`webview::link_warning`) and `SHELL_JS` (`tipWarn`):
+    /// (label, destination URL, visible text, expected warning).
+    const LINK_TIP_PARITY_CASES: &[(&str, &str, &str, bool)] = &[
+        // invalid / out-of-range / empty ports (M1)
+        ("out-of-range port", "https://github.com.evil.com/login", "github.com:99999", true),
+        ("empty port", "https://github.com.evil.com/login", "github.com:", true),
+        ("non-numeric port", "https://github.com.evil.com/login", "github.com:abc", false),
+        ("valid port match", "https://github.com/login", "github.com:443", false),
+        // fail-safe schemed authorities & trailing-dot IPv4 (M1 round 3)
+        ("percent-encoded scheme host", "https://evil.com/login", "https://%67ithub.com/login", true),
+        ("percent-encoded dot with scheme", "https://evil.com/login", "https://www%2egithub.com/login", true),
+        ("backslash in schemed authority", "https://evil.com/login", r"https://github.com\login.php", true),
+        ("ipv4 trailing dot mismatch", "https://evil.com/login", "https://192.168.1.1./admin", true),
+        ("ipv4 trailing dot match", "https://192.168.1.1/admin", "https://192.168.1.1./admin", false),
+        // invisible characters, which IDNA drops
+        ("zero-width space after domain", "https://evil.com/login", "github.com\u{200b}", true),
+        ("soft hyphen in domain", "https://evil.com/login", "github.c\u{ad}om", true),
+        ("zero-width space, same site", "https://github.com/login", "github.com\u{200b}", false),
+        // Unicode / IDN domains
+        ("unicode idn mismatch", "https://evil.example/x", "bücher.de", true),
+        ("unicode idn tld with scheme", "https://evil.example/x", "https://münchen.рф/a", true),
+        ("bare idn tld without scheme", "https://evil.example/x", "münchen.рф", false),
+        ("punycode destination", "https://xn--pypal-4ve.com/", "PayPal", true),
+        // trailing punctuation
+        ("angle brackets and dot", "https://evil.example/login", "<https://paypal.com/login>.", true),
+        ("paren and comma", "https://evil.example/login", "paypal.com),", true),
+        // malformed bare authorities & IP edge cases
+        ("backslash in bare authority", "https://evil.example/x", r"github.com\evil", false),
+        ("percent-encoded dot bare", "https://evil.example/x", "github%2ecom", false),
+        ("shorthand ipv4", "https://evil.example/x", "1.2", false),
+        ("ipv4 with out-of-range port", "https://evil.example/x", "1.2.3.4:99999", true),
+        // userinfo / email
+        ("email text", "https://evil.example/x", "help@paypal.com", false),
+        ("userinfo in destination", "https://paypal.com@evil.example/x", "Sign in", true),
+        // subdomain tricks & trailing DNS dots
+        ("subdomain spoof", "https://paypal.com.evil.ru/", "www.paypal.com", true),
+        ("same registrable subdomain", "https://click.mail.paypal.com/x?y", "www.paypal.com", false),
+        ("same registrable trailing dot", "https://github.com./x", "github.com", false),
+        ("trailing dot mismatch", "https://github.com.evil.com./login", "paypal.com", true),
+        // ordinary neutral text & filenames
+        ("filename", "https://evil.example/report.pdf", "report.pdf", false),
+        ("filename in sentence", "https://evil.example/a", "open report.pdf now", false),
+        ("plain text", "https://evil.example/a", "Click here", false),
+        ("read more", "https://evil.example/a", "Read more", false),
+        ("version notes", "https://evil.example/a", "v1.2 notes", false),
+        ("abbreviation in sentence", "https://evil.example/a", "e.g. this", false),
+    ];
+
+    #[test]
+    fn link_tip_delays_hover_and_cancels_timer_on_hide_paths() {
+        let js = super::SHELL_JS;
+        // hover waits ~600 ms; keyboard focus shows immediately only when modality is keyboard (L4)
+        assert!(js.contains("addL.call(d,'mouseover',function(e){tipFor(e.target,0)},true)"));
+        assert!(js.contains("addL.call(d,'focusin',function(e){if(tipKey)tipFor(e.target,1);noteEng(f)},true)"));
+        assert!(js.contains("function kd(e,f){tipKey=true;"));
+        assert!(js.contains("addL.call(d,'pointerdown',function(){tipKey=false;noteEng(f)},true);addL.call(d,'mousedown',function(){tipKey=false},true);"));
+        assert!(js.contains("if(now){tipShow(l)}else{tipT=setTimeout(function(){tipT=0;tipShow(l)},600)}"));
+        // tipHide cancels any pending timer and clears tracked anchor element (L3)
+        assert!(js.contains("function tipHide(){if(tipT){clearTimeout(tipT);tipT=0}tipA=null;if(tip)tip.style.display='none'}"));
+        // tracks the actual anchor element so adjacent identical anchors reset the timer (L3)
+        assert!(js.contains("var a=linkEl(t),l=a?webLink(a):null;if(!l){tipHide();return}"));
+        assert!(js.contains("if(!now&&a===tipA&&(tipT||(tip&&tip.style.display!=='none')))return;"));
+        assert!(js.contains("if(tipT){clearTimeout(tipT);tipT=0}if(tip)tip.style.display='none';tipA=a;"));
+        // every hide path cancels the pending timer via tipHide()
+        for path in [
+            "addL.call(d,'mouseout',function(e){if(!e.relatedTarget||linkEl(e.relatedTarget)!==tipA)tipHide()},true)",
+            "addL.call(d,'focusout',function(){tipHide()},true)",
+            "addL.call(d,'scroll',function(){tipHide();",
+            "function away(bg){codeClear();tipHide();",
+            "tipHide();var old=cur;",
+            "blank:function(bg){seq++;codeClear();tipHide();",
+            "park:function(){codeClear();tipHide();",
+            "at:function(y,keep){tipHide();",
+        ] {
+            assert!(js.contains(path), "missing hide path: {path}");
+        }
+    }
+
+    #[test]
+    fn link_tip_uses_translucent_pill_and_only_expands_on_warning() {
+        let js = super::SHELL_JS;
+        // translucent pill derived from page background (no old dark opaque #2b2b2b box)
+        assert!(!js.contains("background:#2b2b2b"), "old dark opaque bubble should be replaced");
+        assert!(js.contains("border-radius:999px"));
+        assert!(js.contains("font:11px/16px system-ui,sans-serif"));
+        assert!(js.contains("parseRgb(cur?pageBg(cur):'')"));
+        assert!(js.contains("',.88)'"));
+        assert!(js.contains("tipStyle(warn)"));
+        // M2: shared regParts strips trailing dots before computing bold registered domain
+        assert!(js.contains("function regParts(h){h=(h||'').replace(/\\.+$/,'').toLowerCase();"));
+        assert!(js.contains("function regHost(h){return regParts(h)[1]}"));
+        assert!(js.contains("var u=new URL(l[0]),hp=regParts(u.hostname),warn=tipWarn(l,u);"));
+        assert!(js.contains("var b=document.createElement('b');b.textContent=hp[1];"));
+        // M1: fail-safe address parsing strips numeric ports and trailing dots, warns when an address-like host cannot be parsed confidently
+        assert!(js.contains("var ci=au.lastIndexOf(':'),raw=(ci>=0&&/^\\d*$/.test(au.slice(ci+1)))?au.slice(0,ci):au;"));
+        assert!(js.contains("raw=raw.replace(/\\.+$/,'');if(!raw)return null;"));
+        assert!(js.contains("if(!sch&&!addrLike(raw,true)&&!addrLike(h,false))return null;"));
+        // decision logic reuses suspect(l) and fails safe when shownHost returns ''
+        assert!(js.contains("function tipWarn(l,u){if(!suspect(l))return false;"));
+        assert!(js.contains("if(u.username||u.password||/(^|\\.)xn--/i.test(u.hostname))return true;"));
+        assert!(js.contains("var sh=shownHost(l[1]);return sh!==null&&(!sh||regHost(sh)!==regHost(u.hostname))}"));
+        // L5: warning branch renders full address including fragment; normal branch omits protocol/path/query/hash
+        let show = &js[js.find("function tipShow(l)").unwrap()..js.find("function tipFor(t,now)").unwrap()];
+        let (warn_branch, normal_branch) = show.split_once("else{").expect("tipShow has warn and normal branches");
+        assert!(warn_branch.contains("u.protocol") && warn_branch.contains("u.pathname+u.search+u.hash"), "warn branch shows full URL + hash: {warn_branch}");
+        assert!(!normal_branch.contains("u.protocol") && !normal_branch.contains("u.pathname") && !normal_branch.contains("u.search") && !normal_branch.contains("u.hash"), "normal branch shows domain only: {normal_branch}");
+        // deceptive-link click question stays untouched
+        assert!(js.contains("function suspect(l){var m=/^https?:\\/\\/([^\\/?#]*)/i.exec(l[0]),au=m?m[1]:'';\nreturn au.indexOf('@')>=0||/(^|\\.)xn--/i.test(au)||(l[1].indexOf('.')>=0&&!/\\s/.test(l[1]))}"));
+        assert!(js.contains("function riskLink(e,f,button){try{if(!e.isTrusted||e.defaultPrevented||e.button!==button)return;var l=webLink(e.target);if(!l||!suspect(l))return;\ne.preventDefault();e.stopImmediatePropagation();if(cur===f)post('riskylink:'+f._s+':'+JSON.stringify(l))}catch(x){}}"));
+        // Rust side of parity table matches expected decisions
+        for &(label, url, text, want) in LINK_TIP_PARITY_CASES {
+            assert_eq!(crate::ui::webview::link_warning(url, text).is_some(), want, "Rust link_warning mismatch on {label} ({url}, {text:?})");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn link_tip_behavior_in_a_real_browser() {
+        let mut links = String::from(concat!(
+            "<html><body style='background:#ffffff;color:#111'>",
+            "<a id='plain' href='https://github.com/org/repo/issues/1?tab=1'>view it on GitHub</a> ",
+            "<a id='same' href='https://click.mail.paypal.com/x?y=1'>www.paypal.com</a> ",
+            "<a id='spoof' href='https://evil.example.ru/login?a=1#frag'>paypal.com</a> ",
+            "<a id='dot' href='https://github.com.evil.com./login'>paypal.com</a> ",
+            "<a id='dup1' href='https://github.com/x'><span id='dup1s'>same</span></a>",
+            "<a id='dup2' href='https://github.com/x'>same</a> ",
+        ));
+        for (i, &(_, url, text, _)) in LINK_TIP_PARITY_CASES.iter().enumerate() {
+            let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\'', "&#39;");
+            links.push_str(&format!("<a id='p{i}' href='{}'>{}</a> ", esc(url), esc(text)));
+        }
+        links.push_str("</body></html>");
+        let n_cases = LINK_TIP_PARITY_CASES.len();
+        let script = format!(r#"
+var fr=__bb.cur(),d=fr.contentDocument;
+function tipEl(){{var ds=document.body.querySelectorAll('div');return ds.length?ds[ds.length-1]:null}}
+function kbFocus(el){{d.dispatchEvent(new KeyboardEvent('keydown',{{key:'Tab',bubbles:true}}));el.dispatchEvent(new FocusEvent('focusin',{{bubbles:true}}))}}
+function snap(id){{
+  kbFocus(d.getElementById(id));
+  var el=tipEl();
+  return {{text:el?el.textContent:'',bold:el&&el.querySelector('b')?el.querySelector('b').textContent:'',bg:el?el.style.background:'',shown:el?el.style.display!=='none':false}};
+}}
+var res={{
+  plain:snap('plain'),
+  same:snap('same'),
+  spoof:snap('spoof'),
+  dot:snap('dot'),
+  parity:[]
+}};
+for(var i=0;i<{n_cases};i++)res.parity.push(snap('p'+i));
+d.getElementById('plain').dispatchEvent(new FocusEvent('focusout',{{bubbles:true}}));
+res.afterFocusout=tipEl()?tipEl().style.display:'none';
+// L4: pointer press before focusin must NOT show bubble immediately
+var pl=d.getElementById('plain');
+pl.dispatchEvent(new PointerEvent('pointerdown',{{bubbles:true}}));
+pl.dispatchEvent(new FocusEvent('focusin',{{bubbles:true}}));
+res.mouseFocusImmediate=tipEl()?tipEl().style.display!=='none':false;
+// keyboard keydown restores immediate focusin
+kbFocus(pl);
+res.keyFocusImmediate=tipEl()?tipEl().style.display!=='none':false;
+pl.dispatchEvent(new FocusEvent('focusout',{{bubbles:true}}));
+// hover delay + mouseout cancel + L3 adjacent identical anchors reset timer
+var d1=d.getElementById('dup1'),d1s=d.getElementById('dup1s'),d2=d.getElementById('dup2');
+d1.dispatchEvent(new MouseEvent('mouseover',{{bubbles:true}}));
+res.hoverImmediate=tipEl()?tipEl().style.display!=='none':false;
+d1.dispatchEvent(new MouseEvent('mouseout',{{bubbles:true,relatedTarget:d.body}}));
+setTimeout(function(){{
+  res.afterCancel=tipEl()?tipEl().style.display!=='none':false;
+  // L3a: moving to a child inside the same anchor keeps the timer running
+  d1.dispatchEvent(new MouseEvent('mouseover',{{bubbles:true}}));
+  setTimeout(function(){{
+    d1.dispatchEvent(new MouseEvent('mouseout',{{bubbles:true,relatedTarget:d1s}}));
+    d1s.dispatchEvent(new MouseEvent('mouseover',{{bubbles:true}}));
+    setTimeout(function(){{
+      res.sameAnchorChildShown=tipEl()?tipEl().style.display!=='none':false;
+      d1s.dispatchEvent(new MouseEvent('mouseout',{{bubbles:true,relatedTarget:d.body}}));
+      // L3b: moving to an adjacent anchor with identical URL & text resets the timer
+      d1.dispatchEvent(new MouseEvent('mouseover',{{bubbles:true}}));
+      setTimeout(function(){{
+        d1.dispatchEvent(new MouseEvent('mouseout',{{bubbles:true,relatedTarget:d2}}));
+        d2.dispatchEvent(new MouseEvent('mouseover',{{bubbles:true}}));
+        setTimeout(function(){{
+          res.adjTooEarly=tipEl()?tipEl().style.display!=='none':false;
+          setTimeout(function(){{
+            res.adjAfterFullDelay=tipEl()?tipEl().style.display!=='none':false;
+            console.log('RESULT'+JSON.stringify(res)+'END');
+          }},350);
+        }},350);
+      }},350);
+    }},350);
+  }},350);
+}},700);
+"#);
+        let v = edge_run(&links, &script);
+        let normal_bg = v["plain"]["bg"].as_str().unwrap();
+        let warn_bg = v["spoof"]["bg"].as_str().unwrap();
+        assert_ne!(warn_bg, normal_bg, "warning pill has distinct style: {v}");
+        assert_eq!(v["plain"]["text"], "github.com", "{v}");
+        assert_eq!(v["plain"]["bold"], "github.com", "{v}");
+        assert_eq!(v["same"]["text"], "\u{2066}click.mail.\u{2069}paypal.com", "{v}");
+        assert_eq!(v["same"]["bold"], "paypal.com", "{v}");
+        // L5: warning address includes fragment (#frag)
+        assert_eq!(v["spoof"]["text"], "\u{2066}https://evil.\u{2069}example.ru/login?a=1#frag", "{v}");
+        assert_eq!(v["spoof"]["bold"], "example.ru", "{v}");
+        // M2: trailing DNS dot stripped before bolding registered domain
+        assert_eq!(v["dot"]["bold"], "evil.com", "trailing DNS dot must not become 'com.': {v}");
+        // M1: fail-safe invariant (whenever Rust asks, bubble MUST warn) + neutral/parity checks
+        let parity = v["parity"].as_array().unwrap();
+        assert_eq!(parity.len(), LINK_TIP_PARITY_CASES.len());
+        for (i, &(label, url, text, want)) in LINK_TIP_PARITY_CASES.iter().enumerate() {
+            let rust_warn = crate::ui::webview::link_warning(url, text).is_some();
+            let js_warn = parity[i]["bg"].as_str().unwrap() == warn_bg;
+            assert_eq!(rust_warn, want, "Rust mismatch on {label}");
+            if rust_warn {
+                assert!(js_warn, "fail-safe violation: Rust warns but bubble stayed neutral on {label} ({url}, {text:?}): {}", parity[i]);
+            }
+            assert_eq!(js_warn, want, "JS/Rust parity mismatch on {label} ({url}, {text:?}): {}", parity[i]);
+        }
+        // L4: pointer focus does not show immediately; keyboard focus does
+        assert_eq!(v["afterFocusout"], "none", "{v}");
+        assert_eq!(v["mouseFocusImmediate"], false, "mouse press focus must not show immediately: {v}");
+        assert_eq!(v["keyFocusImmediate"], true, "keyboard focus must show immediately: {v}");
+        // Hover delay + cancel + L3 adjacent identical anchors
+        assert_eq!(v["hoverImmediate"], false, "{v}");
+        assert_eq!(v["afterCancel"], false, "{v}");
+        assert_eq!(v["sameAnchorChildShown"], true, "moving inside same anchor keeps timer: {v}");
+        assert_eq!(v["adjTooEarly"], false, "adjacent identical anchor must reset timer: {v}");
+        assert_eq!(v["adjAfterFullDelay"], true, "adjacent identical anchor shows after full delay: {v}");
     }
 
     #[test]
