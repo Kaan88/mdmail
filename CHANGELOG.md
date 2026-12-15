@@ -18,6 +18,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Smallest window: Attach from Files keeps the file names visible, the search filter buttons stay inside the window, long addresses in People search results no longer run into the name, and the phishing warning is shown in full.
 - Settings in a narrow window or at large text: the Filters heading and its buttons, the date and first-day choices on General, and the Filters reorder hint no longer overlap or get squeezed.
 - Assistant: in a narrow window, an action waiting for your approval opens where the message would, with the account, the full details and its own buttons, instead of being cut off. Back returns to your mail and keeps it waiting.
+- Mail: the bubble that shows where a link goes waits a moment before it appears, is smaller and lighter, and shows only the site's name. When the link's text names a different site, or an address that can't be read for certain, it shows the full address in a warning colour.
 - Contacts: vCard export and import keep every field: the link between a job title and its company, calendar and free/busy addresses, public keys, directory links, hobbies, interests and expertise, coordinates and time zones on each address, and nickname and organisation details. Cards from Apple Contacts and Thunderbird come through whole.
 
 ## 0.15.0 — 2026-12-14
