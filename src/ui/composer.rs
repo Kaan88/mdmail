@@ -8924,10 +8924,17 @@ mod tests {
         assert!(o.html.is_none(), "plainTextMode sends text only, inline too");
         assert!(o.text.contains("Thanks") && o.text.contains("> older"));
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
-        // both an inline reply and a full composer offer Pop out right after Close in tab order;
-        // once popped out into its own window, the window title row owns Close and Pop out / Put back.
-        assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
-        assert_eq!(opened_reply(&reply_msg()).stops()[..2], [Part::Close, Part::PopOut]);
+        // Both an inline reply and a full composer offer Pop out right after Close in tab order
+        // where separate compose windows are supported (Windows); elsewhere Pop out is omitted.
+        // Once popped out into its own window, the window title row owns Close and Pop out / Put back.
+        if popout_supported() {
+            assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
+            assert_eq!(opened_reply(&reply_msg()).stops()[..2], [Part::Close, Part::PopOut]);
+        } else {
+            assert_eq!(c.stops()[0], Part::Close);
+            assert!(!c.stops().contains(&Part::PopOut));
+            assert!(!opened_reply(&reply_msg()).stops().contains(&Part::PopOut));
+        }
         assert!(!c.stops_for(true).contains(&Part::PopOut));
         assert!(!c.stops_for(true).contains(&Part::Close));
     }

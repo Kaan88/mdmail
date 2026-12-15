@@ -2125,6 +2125,7 @@ impl Shell {
         crate::search_ui::highlight_query(self.search_text().unwrap_or_default());
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
+        self.comp.restore_answered = None;
         self.checks_return = None;
         self.mlist.replace(Vec::new());
         if self.reader.guard.current().is_none() { self.ai_context_changed(cx); }
@@ -2145,6 +2146,7 @@ impl Shell {
         self.want_search_snippets();
         self.sched_list_read();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
+        self.try_finish_composer_answered_restore(cx);
         if self.fm.mark_read_after_search.take() == Some(mail::list_generation()) && !self.search_pending() {
             self.mark_all_read(cx);
         }
@@ -2158,9 +2160,14 @@ impl Shell {
         self.mlist.rebuild(mail::list_rows());
         self.want_search_snippets();
         self.sched_list_read();
+        self.try_finish_composer_answered_restore(cx);
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
-            if mail::email(&id).is_none() && !self.reading { self.close_reader(cx); }
+            if mail::email(&id).is_none() && !self.reading
+                && self.comp.restore_answered.as_ref().is_none_or(|(_, rid)| rid != &id)
+            {
+                self.close_reader(cx);
+            }
         }
         cx.request_redraw_all();
     }
@@ -2198,6 +2205,7 @@ impl Shell {
                 // the rows are taken, not copied; the ones there keep their places
                 if !self.mlist.append_with(|rows| mail::append_rows(rows, start)) { self.mlist.rebuild(mail::list_rows()); }
                 self.want_search_snippets();
+                self.try_finish_composer_answered_restore(cx);
                 cx.request_redraw_all();
             }
             mail::MoreLanded::Rebuild => self.list_changed(cx),

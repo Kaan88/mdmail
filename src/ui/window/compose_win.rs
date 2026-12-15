@@ -361,6 +361,7 @@ impl Shell {
             state.native = Some(native);
         }
         self.popout = Some(state);
+        self.comp.restore_answered = None;
         // Main window is free for mail again: move main-window focus off the composer cleanly.
         self.focus.focus(if self.list_shown() { Fid::List } else { Fid::Reader });
         if self.view == RailItem::Mail && self.composer.is_some() {
@@ -390,6 +391,7 @@ impl Shell {
             PopoutFocus::PutBack | PopoutFocus::Ai => fallback_focus,
         };
         let origin = popout.origin.clone();
+        let draft_gen = popout.draft_gen;
         self.close_popout_host();
         self.menu_popout = false;
         if self.main_closed_while_popout || self.desk.hidden || cx.hidden() {
@@ -397,10 +399,11 @@ impl Shell {
             self.show_main(cx);
         }
         self.view = RailItem::Mail;
+        self.focus.focus(restored_focus);
         // Decision 3: if replying/forwarding a message and the user browsed elsewhere, restore the
         // originating mail context and locate the message so the reply docks under it again.
         if self.composer.as_ref().is_some_and(|c| c.inline.is_some()) && !origin.message_id.is_empty() {
-            self.restore_answered_context(cx, &origin);
+            self.restore_answered_context(cx, draft_gen, &origin);
             if self.list_only() { self.reading = true; }
         }
         self.focus.focus(restored_focus);
@@ -409,9 +412,10 @@ impl Shell {
     }
 
     /// Restores the originating folder and answered message when putting back a reply/forward.
-    /// Handles a different account, switched folder, active search/tab filter, or a moved/deleted
-    /// original gracefully without losing the docked draft.
-    fn restore_answered_context(&mut self, cx: &mut Cx<'_, Msg>, origin: &PopoutOrigin) {
+    /// Finds the message by id independently of first-page membership, preserves editor focus,
+    /// checks the draft generation across async fetches, and handles another account or a
+    /// moved/deleted original gracefully.
+    fn restore_answered_context(&mut self, cx: &mut Cx<'_, Msg>, draft_gen: u64, origin: &PopoutOrigin) {
         let id = origin.message_id.as_str();
         if id.is_empty() { return; }
         let current_login = self.rec_account();
@@ -421,56 +425,174 @@ impl Shell {
                 return;
             }
         }
-        if self.reader.guard.current() == Some(id) { return; }
-        if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
-            self.mlist.sel.select_only(row);
-            self.selection_changed(cx);
+        if self.reader.guard.current() == Some(id) {
+            if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
+                self.mlist.sel.select_only(row);
+                self.comp.restore_answered = None;
+            } else if mail::has_more() || mail::list_loading() {
+                self.comp.restore_answered = Some((draft_gen, id.to_string()));
+            }
             return;
         }
-        // Not in the currently loaded rows: locate its current mailbox (cache/demo) or fall back
-        // to the folder it was opened from, clearing any search or tab narrowing first.
+        if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
+            self.restore_answered_row_keeping_focus(cx, draft_gen, id, Some(row));
+            return;
+        }
+        // Not in the currently loaded rows: locate its current mailbox (cache/demo) or ask the
+        // server asynchronously so messages beyond page 1 or moved to another folder are still
+        // found without declaring them missing.
         let in_boxes = |m: &serde_json::Value| -> Option<Vec<String>> {
             m["mailboxIds"].as_object().map(|o| {
                 o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()
             })
         };
-        let known_boxes = mail::email(id).as_ref().and_then(in_boxes).or_else(|| {
-            matches!(self.session, Session::Demo { .. })
-                .then(|| crate::ui::demo::body(id, self.demo_now).as_ref().and_then(in_boxes))
-                .flatten()
-        });
-        let target_folder = match known_boxes {
-            Some(ref boxes) if boxes.is_empty() => {
-                self.status = "The original message is no longer available. Draft docked here.".as_info();
-                return;
-            }
-            Some(ref boxes) => origin.folder.as_ref()
-                .filter(|f| boxes.iter().any(|b| b == *f))
-                .cloned()
-                .or_else(|| boxes.first().cloned()),
-            None => {
-                if matches!(self.session, Session::Demo { .. }) {
-                    self.status = "The original message is no longer available. Draft docked here.".as_info();
-                    return;
-                }
-                origin.folder.clone()
-            }
-        };
-        if let Some(folder) = target_folder {
-            self.searching = None;
-            self.search.field_mut().set_text("");
-            self.tab = Tab::All;
-            self.open_folder(cx, &folder);
-            if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
-                self.mlist.sel.select_only(row);
-                self.selection_changed(cx);
-            } else if mail::list_loading() {
-                self.desk.open_when_listed = Some(id.to_string());
+        let known_boxes = if matches!(self.session, Session::Demo { .. }) {
+            if self.demo_out.gone.contains(id) {
+                Some(Vec::new())
             } else {
-                self.status = "The original message could not be found. Draft docked here.".as_info();
+                crate::ui::demo::body(id, self.demo_now).as_ref().and_then(in_boxes)
             }
         } else {
-            self.status = "The original message could not be found. Draft docked here.".as_info();
+            mail::email(id).as_ref().and_then(in_boxes)
+        };
+        match known_boxes {
+            Some(ref boxes) if boxes.is_empty() => {
+                self.status = "The original message is no longer available. Draft docked here.".as_info();
+            }
+            Some(ref boxes) => {
+                let folder = origin.folder.as_ref()
+                    .filter(|f| boxes.iter().any(|b| b == *f))
+                    .cloned()
+                    .or_else(|| boxes.first().cloned());
+                self.finish_answered_restore_in_folder(cx, draft_gen, id, folder.as_deref());
+            }
+            None if matches!(self.session, Session::Demo { .. }) => {
+                self.status = "The original message is no longer available. Draft docked here.".as_info();
+            }
+            None => {
+                if let Session::Live { client, .. } = &self.session {
+                    let c = client.clone();
+                    let r = crate::notify::MailRef {
+                        id: id.to_string(),
+                        mailbox: origin.folder.clone(),
+                        account: (!current_login.is_empty()).then_some(current_login),
+                    };
+                    let origin_folder = origin.folder.clone();
+                    let id_owned = id.to_string();
+                    std::thread::spawn(move || {
+                        let at = crate::desktop::location(&c, &r, true);
+                        post::hop(move |sh, cx| {
+                            if !sh.is_live(&c) || !sh.composer_in_main()
+                                || sh.composer.as_ref().is_none_or(|k| k.gen != draft_gen)
+                            {
+                                return;
+                            }
+                            match at {
+                                crate::notify::Location::Gone => {
+                                    sh.status = "The original message is no longer available. Draft docked here.".as_info();
+                                    cx.request_redraw_all();
+                                }
+                                crate::notify::Location::In(boxes) => {
+                                    let folder = origin_folder.as_ref()
+                                        .filter(|f| boxes.iter().any(|b| b == *f))
+                                        .cloned()
+                                        .or_else(|| boxes.first().cloned());
+                                    sh.finish_answered_restore_in_folder(cx, draft_gen, &id_owned, folder.as_deref());
+                                }
+                                crate::notify::Location::Unknown => {
+                                    sh.finish_answered_restore_in_folder(cx, draft_gen, &id_owned, origin_folder.as_deref());
+                                }
+                            }
+                        });
+                    });
+                } else {
+                    self.finish_answered_restore_in_folder(cx, draft_gen, id, origin.folder.as_deref());
+                }
+            }
+        }
+    }
+
+    /// Switches to `folder` (if provided and not already open unfiltered) and opens/tracks the
+    /// answered message by id without stealing focus from the docked draft.
+    fn finish_answered_restore_in_folder(&mut self, cx: &mut Cx<'_, Msg>, draft_gen: u64, id: &str, folder: Option<&str>) {
+        if !self.composer_in_main() || self.composer.as_ref().is_none_or(|k| k.gen != draft_gen) {
+            return;
+        }
+        let saved_focus = self.focus.focused();
+        let saved_ring = saved_focus.is_some_and(|f| self.focus.ring_visible(f));
+        if let Some(folder) = folder {
+            let need_switch = self.open.as_deref() != Some(folder) || self.searching.is_some() || self.tab != Tab::All;
+            if need_switch {
+                self.searching = None;
+                self.search.field_mut().set_text("");
+                self.tab = Tab::All;
+                self.open_folder(cx, folder);
+            }
+        }
+        let row = self.mlist.rows.iter().position(|r| r.id == id);
+        self.restore_answered_row_keeping_focus(cx, draft_gen, id, row);
+        if let Some(f) = saved_focus {
+            self.focus.focus(f);
+            if saved_ring { self.focus.key_used(); } else { self.focus.pointer_used(); }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Opens the answered message `id` in the reader (independent of first-page list membership),
+    /// selects `row` when loaded, or records `comp.restore_answered` so its row is selected when
+    /// the folder fetch or a later page arrives — always keeping the composer's keyboard focus.
+    fn restore_answered_row_keeping_focus(&mut self, cx: &mut Cx<'_, Msg>, draft_gen: u64, id: &str, row: Option<usize>) {
+        if !self.composer_in_main() || self.composer.as_ref().is_none_or(|k| k.gen != draft_gen) {
+            return;
+        }
+        let saved_focus = self.focus.focused();
+        let saved_ring = saved_focus.is_some_and(|f| self.focus.ring_visible(f));
+        if let Some(row) = row {
+            self.mlist.sel.select_only(row);
+            self.comp.restore_answered = None;
+            if self.reader.guard.current() != Some(id) {
+                self.open_message_with_policy(cx, id, false, false);
+            }
+        } else {
+            // Message is either waiting for the folder fetch or lives beyond the first loaded page:
+            // track `(draft_gen, id)` for row selection once it arrives, and open it by id right now
+            // when the folder list is not mid-fetch (or immediately on cached page 1).
+            self.comp.restore_answered = Some((draft_gen, id.to_string()));
+            if !mail::list_loading() && self.reader.guard.current() != Some(id) {
+                self.open_message_with_policy(cx, id, false, false);
+            }
+        }
+        if let Some(f) = saved_focus {
+            self.focus.focus(f);
+            if saved_ring { self.focus.key_used(); } else { self.focus.pointer_used(); }
+        }
+    }
+
+    /// Called when a folder's first page, delta sync, or next page lands in `self.mlist`:
+    /// completes a pending Put-back answered-message restore only for the matching docked draft
+    /// generation and without stealing keyboard focus from the editor.
+    pub(super) fn try_finish_composer_answered_restore(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some((draft_gen, id)) = self.comp.restore_answered.clone() else { return };
+        if !self.composer_in_main() || self.composer.as_ref().is_none_or(|k| k.gen != draft_gen) {
+            self.comp.restore_answered = None;
+            return;
+        }
+        let saved_focus = self.focus.focused();
+        let saved_ring = saved_focus.is_some_and(|f| self.focus.ring_visible(f));
+        if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
+            self.mlist.sel.select_only(row);
+            if self.reader.guard.current() != Some(id.as_str()) {
+                self.open_message_with_policy(cx, &id, false, false);
+            }
+            self.comp.restore_answered = None;
+        } else if !mail::list_loading() && self.reader.guard.current() != Some(id.as_str()) {
+            // Folder fetch completed with page 1, but the answered message is on a later page:
+            // open it by id in the reader now while keeping `restore_answered` armed for its row.
+            self.open_message_with_policy(cx, &id, false, false);
+        }
+        if let Some(f) = saved_focus {
+            self.focus.focus(f);
+            if saved_ring { self.focus.key_used(); } else { self.focus.pointer_used(); }
         }
     }
 
@@ -2250,13 +2372,22 @@ mod tests {
             let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
             composer::draw(&mut p, &cols, &m, Rect::new(0.0, 0.0, w, 480.0), &mut c, &composer::Look::default());
 
-            let pop = c.rect(CPart::PopOut).expect("Pop out button must exist for both replies and new messages");
             let close = c.rect(CPart::Close).expect("Close button");
-            assert!(pop.x >= 0.0 && close.right() <= w + 0.5);
-            assert!(rects_disjoint(pop, close), "Pop out vs Close overlap at w={w} scale={text_scale}");
-            if has_ai {
-                let ai = c.rect(CPart::Ai).expect("AI button");
-                assert!(ai.x >= 0.0 && rects_disjoint(ai, pop), "AI vs Pop out overlap at w={w} scale={text_scale}");
+            assert!(close.x >= 0.0 && close.right() <= w + 0.5);
+            if composer::popout_supported() {
+                let pop = c.rect(CPart::PopOut).expect("Pop out button must exist for both replies and new messages");
+                assert!(pop.x >= 0.0 && pop.right() <= w + 0.5);
+                assert!(rects_disjoint(pop, close), "Pop out vs Close overlap at w={w} scale={text_scale}");
+                if has_ai {
+                    let ai = c.rect(CPart::Ai).expect("AI button");
+                    assert!(ai.x >= 0.0 && rects_disjoint(ai, pop), "AI vs Pop out overlap at w={w} scale={text_scale}");
+                }
+            } else {
+                assert!(c.rect(CPart::PopOut).is_none(), "Pop out button must be absent where unsupported");
+                if has_ai {
+                    let ai = c.rect(CPart::Ai).expect("AI button");
+                    assert!(ai.x >= 0.0 && rects_disjoint(ai, close), "AI vs Close overlap at w={w} scale={text_scale}");
+                }
             }
         }
     }

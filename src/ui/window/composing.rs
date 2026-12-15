@@ -182,11 +182,72 @@ pub struct Sent {
 /// the send succeeded and can no longer be undone, never for a failed or undone one. What is to
 /// happen to the answered message then (`AfterSend`) runs now too.
 pub(super) fn learn_style(s: &Sent) {
+    enqueue_style_learning(s);
+    if let Some(after) = &s.after { after.run(); }
+}
+
+/// Shutdown counterpart of [`learn_style`]: counts writing habits and ensures pending
+/// File-in-folder / Archive-after-reply work survives exit. Held undo-delayed submissions are
+/// persisted via `schedule::remember_filing` so `reconcile_filing` applies them once the server
+/// releases the message; submissions without a held id fall back to a tracked `AfterSend::run()`
+/// awaited by [`drain_filing`].
+pub(super) fn learn_style_on_exit(s: &Sent) {
+    enqueue_style_learning(s);
+    let Some(after) = &s.after else { return };
+    if let (Some(c), Some(sent)) = (&after.client, after.sent.as_deref()) {
+        if !s.submission.is_empty() {
+            let remaining = s.until.saturating_duration_since(Instant::now()).as_secs() as i64;
+            let release_at = chrono::Utc::now().timestamp() + remaining;
+            if crate::schedule::remember_filing(c, &s.submission, sent, release_at, after.filing.clone()).is_ok() {
+                return;
+            }
+        }
+    }
+    after.run();
+}
+
+fn enqueue_style_learning(s: &Sent) {
     if s.style.is_some() || !s.names.is_empty() {
         let (login, style, names) = (s.style_login.clone(), s.style.clone(), s.names.clone());
         crate::smart_compose::enqueue_learning(move || crate::smart_compose::learn(&login, style.as_ref(), &names));
     }
-    if let Some(after) = &s.after { after.run(); }
+}
+
+static FILING_IN_FLIGHT: std::sync::LazyLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+
+struct FilingGuard;
+
+impl FilingGuard {
+    fn enter() -> Self {
+        let (lock, _) = &*FILING_IN_FLIGHT;
+        if let Ok(mut n) = lock.lock() { *n += 1; }
+        Self
+    }
+}
+
+impl Drop for FilingGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*FILING_IN_FLIGHT;
+        if let Ok(mut n) = lock.lock() {
+            *n = n.saturating_sub(1);
+            if *n == 0 { cv.notify_all(); }
+        }
+    }
+}
+
+/// Waits up to `limit` for any in-flight `AfterSend` filing/archiving workers before process exit.
+pub(super) fn drain_filing(limit: Duration) {
+    let (lock, cv) = &*FILING_IN_FLIGHT;
+    let deadline = Instant::now() + limit;
+    let Ok(mut n) = lock.lock() else { return };
+    while *n > 0 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() { break; }
+        let Ok((guard, res)) = cv.wait_timeout(n, rem) else { return };
+        n = guard;
+        if res.timed_out() { break; }
+    }
 }
 
 fn learning_signatures(ids: &[(String, String)]) -> Vec<crate::smart_compose::IdentitySignature> {
@@ -226,7 +287,9 @@ impl AfterSend {
     fn run(&self) {
         let Some(c) = self.client.clone() else { return };
         let me = self.clone();
+        let guard = FilingGuard::enter();
         std::thread::spawn(move || {
+            let _guard = guard;
             let result = me.filing.apply(&c, me.sent.as_deref());
             let filing = me.filing.file_in.is_some();
             post::hop(move |sh, cx| {
@@ -261,6 +324,7 @@ pub struct DemoOut {
     fail_send_recovery: bool,
     pub(super) fail_forward: bool,
     unconfirmed_send: bool,
+    send_warning: Option<String>,
 }
 
 struct PendingSend {
@@ -312,6 +376,11 @@ pub struct CompState {
     /// The composer (its generation) whose answered message's attachments are being carried in
     /// from another account (`Shell::carry_answered`): it neither sends nor parks meanwhile.
     pub carrying: Option<u64>,
+    /// Pending answered-message context restore after Put back: `(draft_gen, message_id)`.
+    /// Kept separate from `desk.open_when_listed` so async folder loads or subsequent pages
+    /// restore the original message's selection/reader only for the same docked draft and never
+    /// steal keyboard focus from the editor.
+    pub(super) restore_answered: Option<(u64, String)>,
 }
 
 /// Why the composer waits (`Shell::carry_answered`).
@@ -875,6 +944,7 @@ impl Shell {
         self.leave_settings();
         self.set_view(cx, RailItem::Mail);
         self.comp_caret = None;
+        self.comp.restore_answered = None;
         self.composer = Some(c);
         self.refresh_protected_drafts();
         self.style_scan();
@@ -1165,7 +1235,15 @@ impl Shell {
 
     /// Closes the composer (nothing saved here: see `compose_close`).
     fn composer_gone(&mut self, cx: &mut Cx<'_, Msg>, discard_recovery: bool) {
+        self.composer_gone_with_exit(cx, discard_recovery, true);
+    }
+
+    /// Closes the composer. When `may_auto_quit` is false, the caller takes responsibility for
+    /// calling [`maybe_quit_after_popout_closed`] once post-send state (undo, filing, and any
+    /// partial-delivery warning) has been handled.
+    fn composer_gone_with_exit(&mut self, cx: &mut Cx<'_, Msg>, discard_recovery: bool, may_auto_quit: bool) -> bool {
         let was_popped_out = self.popout.is_some();
+        self.comp.restore_answered = None;
         self.suspend_writing(cx);
         self.close_popout_host();
         if let Some(mut k) = self.composer.take() {
@@ -1180,13 +1258,22 @@ impl Shell {
         self.timers.cancel(Timer::SendWait);
         crate::autosave::reset();
         self.focus.focus(if self.list_shown() { Fid::List } else { Fid::Reader });
-        if was_popped_out && self.main_closed_while_popout {
-            self.main_closed_while_popout = false;
-            if !self.comp.quitting {
-                let setting = self.desk.close_override.unwrap_or_else(|| crate::desktop::Prefs::load().close_to_tray);
-                if !crate::ui::desk::hides_on_close(setting, self.desk.available()) {
-                    return self.quit_asking(cx);
-                }
+        let auto_quit = was_popped_out && self.main_closed_while_popout;
+        if auto_quit && may_auto_quit {
+            self.maybe_quit_after_popout_closed(cx);
+            return true;
+        }
+        cx.request_redraw_all();
+        auto_quit
+    }
+
+    fn maybe_quit_after_popout_closed(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.main_closed_while_popout { return; }
+        self.main_closed_while_popout = false;
+        if !self.comp.quitting {
+            let setting = self.desk.close_override.unwrap_or_else(|| crate::desktop::Prefs::load().close_to_tray);
+            if !crate::ui::desk::hides_on_close(setting, self.desk.available()) {
+                return self.quit_asking(cx);
             }
         }
         cx.request_redraw_all();
@@ -2591,6 +2678,7 @@ impl Shell {
         self.demo_out.sent.push(line);
         self.demo_out.accepted.push(serde_json::json!({
             "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject, "text": o.text, "html": o.html,
+            "send_at": o.send_at,
             "attachments": o.attachments.iter().chain(o.inline.iter().map(|(_, part)| part))
                 .map(|part| &part.name).collect::<Vec<_>>()
         }));
@@ -2608,7 +2696,8 @@ impl Shell {
         self.conv_demo_sent(&o);
         self.demo_out.joined.push(self.demo_out.thread.len() > before);
         let sub = (delay > 0 && at.is_none()).then(|| "demo-submission".to_string());
-        self.sent(cx, gen, seq, Ok(sub), delay, at, snap);
+        let warning = self.demo_out.send_warning.take();
+        self.sent(cx, gen, seq, Ok(sub), delay, at, snap, warning);
     }
 
     fn run_live_send(&mut self, cx: &mut Cx<'_, Msg>, c: Arc<jmap::Client>, mut pending: PendingSend) {
@@ -2654,13 +2743,7 @@ impl Shell {
                 let acknowledge = result.is_ok();
                 let result = if pending.resending { result.map_err(resend_error) } else { result };
                 let scope = pending.outgoing.operation_scope;
-                sh.sent(cx, pending.gen, pending.seq, result, pending.delay, pending.at, pending.snap);
-                if let Some(warning) = warning.filter(|_| acknowledge) {
-                    // some recipients were refused: say whom, keeping the sent line (undo reads it)
-                    let line = if sh.status.ends_with(SENT_LINE) { format!("{warning} {SENT_LINE}") } else { format!("{warning} {}", sh.status) };
-                    sh.status = line.as_warning();
-                    cx.request_redraw_all();
-                }
+                sh.sent(cx, pending.gen, pending.seq, result, pending.delay, pending.at, pending.snap, warning.filter(|_| acknowledge));
                 if let Some(scope) = scope.filter(|scope| acknowledge && crate::recovery::remove_checked(scope).is_ok()) {
                     writing.acknowledge_mail_operation("send", &scope);
                 }
@@ -2700,19 +2783,23 @@ impl Shell {
             }
         }
         self.sent(cx, pending.gen, pending.seq, Err(crate::mail_operations::SEND_UNCONFIRMED.into()),
-            pending.delay, pending.at, pending.snap);
+            pending.delay, pending.at, pending.snap, None);
     }
 
-    fn sent(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, seq: u64, r: Result<Option<String>, String>, delay: u64, at: Option<i64>, mut snap: Sent) {
+    #[allow(clippy::too_many_arguments)]
+    fn sent(&mut self, cx: &mut Cx<'_, Msg>, gen: u64, seq: u64, r: Result<Option<String>, String>, delay: u64, at: Option<i64>, mut snap: Sent, warning: Option<String>) {
         // the composer still waits for this very send (not given back after the wait ran out)
         let ours = crate::autosave::gen() == gen && self.composer.as_ref().is_some_and(|k| k.sending == Some(seq));
         let late = !ours && crate::autosave::gen() == gen && self.composer.is_some();
         if ours { self.timers.cancel(Timer::SendWait); }
         if ours || !late { crate::autosave::finish(gen, None); }
+        let mut deferred_auto_quit = false;
         match r {
             Ok(sub) => {
                 for pref in std::mem::take(&mut snap.disable_warnings) { settings::set_pref(pref, false.into()); }
-                if ours { self.composer_gone(cx, true); }
+                // Defer automatic shutdown (when the main window closed while popped out) until
+                // undo, filing and any partial-delivery warning are registered below.
+                if ours { deferred_auto_quit = self.composer_gone_with_exit(cx, true, false); }
                 if late {
                     // the composer was given back: it stays, and says the message went
                     // and no longer saves drafts of a message that went out
@@ -2736,8 +2823,22 @@ impl Shell {
                     _ => { learn_style(&snap); self.status = SENT_LINE.into() }
                 }
                 if self.demo { self.status = Status::new(self.status.kind(), format!("Demo: {}", self.status)); }
+                if let Some(warning) = warning {
+                    // Some recipients were refused: keep the sent line (undo reads it) and surface
+                    // the warning in a visible window rather than exiting silently.
+                    let line = if self.status.ends_with(SENT_LINE) { format!("{warning} {SENT_LINE}") } else { format!("{warning} {}", self.status) };
+                    self.status = line.as_warning();
+                    if deferred_auto_quit || self.main_closed_while_popout || self.desk.hidden {
+                        deferred_auto_quit = false;
+                        self.main_closed_while_popout = false;
+                        self.show_main(cx);
+                    }
+                }
                 // the open conversation shows the reply in place
                 self.conv_after_send(cx);
+                if deferred_auto_quit {
+                    self.maybe_quit_after_popout_closed(cx);
+                }
             }
             Err(e) => {
                 let note = send_error_note(e);
@@ -3208,7 +3309,8 @@ impl Shell {
         crate::writeq::global().begin_shutdown();
         self.cal_flush_task_ticks_now();
         self.cancel_transfer();
-        if let Some(u) = self.undo.take() { learn_style(&u); }
+        if let Some(u) = self.undo.take() { learn_style_on_exit(&u); }
+        drain_filing(Duration::from_secs(5));
         if wait_for_learning { crate::smart_compose::drain_learning(Duration::from_secs(2)); }
         crate::device_sync::flush(std::time::Duration::from_secs(2));
         cx.exit();
@@ -3600,11 +3702,16 @@ impl Shell {
                 "ok".into()
             }
             "queue-schedule" if self.demo && crate::automation::enabled() => {
-                self.compose_send(cx, Some(chrono::Utc::now().timestamp() + 3600));
+                let at = arg.trim().parse::<i64>().unwrap_or_else(|_| chrono::Utc::now().timestamp_millis() + 3_600_000);
+                self.compose_send(cx, Some(at));
+                format!("ok {at}")
+            }
+            "popout-text" if self.demo && crate::automation::enabled() => {
+                self.popout_event(cx, Event::Text(arg.to_string()));
                 "ok".into()
             }
-            "autosave-now" if self.demo && crate::automation::enabled() => {
-                self.compose_save(cx, false);
+            "send-warning" if self.demo && crate::automation::enabled() => {
+                self.demo_out.send_warning = (!arg.is_empty()).then(|| arg.to_string());
                 "ok".into()
             }
             "park" => if self.park(cx) { format!("ok parked {}", self.dock.slots.len()) } else { format!("not parked: {}", self.status) },
@@ -4088,5 +4195,101 @@ mod after_send_tests {
         assert_eq!(offered, ["in", "w"]);
         let _prefs = crate::settings::CacheScope::new();
         assert!(!crate::settings::default_bool(ARCHIVE_AFTER_REPLY), "Bulwark's default is off");
+    }
+
+    /// S1: when exiting while an undo-delayed reply with File in folder is still pending,
+    /// `learn_style_on_exit` persists the filing via `schedule::remember_filing` so it survives
+    /// exit and `reconcile_filing` applies it once the submission is final; an immediate
+    /// `AfterSend::run()` is waited on by `drain_filing` before exit.
+    #[test]
+    fn exit_filing_persists_held_submission_and_drains_immediate_filing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let filed_by_reconcile = Arc::new(AtomicBool::new(false));
+        let flag = filed_by_reconcile.clone();
+        let client = Arc::new(jmap::Client::fake(
+            "https://s1-exit-filing.test",
+            "acc-s1",
+            &["urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
+            move |calls| {
+                let name = calls[0][0].as_str().unwrap_or("");
+                match name {
+                    "EmailSubmission/get" => Ok(vec![json!(["EmailSubmission/get", {
+                        "list": [{
+                            "id": "sub-s1",
+                            "emailId": "sent-s1",
+                            "undoStatus": "final",
+                            "deliveryStatus": {"a@example.com": {"delivered": "yes"}}
+                        }]
+                    }, "g"])]),
+                    "Email/set" => {
+                        flag.store(true, Ordering::SeqCst);
+                        let updated = calls[0][1]["update"].as_object().unwrap().keys()
+                            .map(|k| (k.clone(), json!(null))).collect::<serde_json::Map<_, _>>();
+                        Ok(vec![json!(["Email/set", {"updated": updated, "notUpdated": {}}, "u"])])
+                    }
+                    other => panic!("unexpected JMAP call: {other}"),
+                }
+            },
+        ));
+        let mut after = AfterSend::plan(Some("orig-s1".into()), Some("folder-s1".into()), false).unwrap();
+        after.client = Some(client.clone());
+        after.sent = Some("sent-s1".into());
+        let body = Composer::new("Reply", "orig-s1", &compose::Opening::default()).undo_send_body();
+        let sent = Sent {
+            submission: "sub-s1".into(),
+            retry_key: 1,
+            until: Instant::now() + Duration::from_secs(10),
+            title: "Reply".into(),
+            of: "orig-s1".into(),
+            fields: Default::default(),
+            body,
+            omitted_image_recovery: None,
+            from_index: 0,
+            priority: 0,
+            classification: None,
+            from_override: None,
+            missing: None,
+            missing_files: Vec::new(),
+            read_receipt: false,
+            request_dsn: false,
+            recovered_html: false,
+            recovered_keywords: Vec::new(),
+            file_in: Some(("folder-s1".into(), "Projects".into())),
+            disable_warnings: Vec::new(),
+            state: compose::snapshot(),
+            style: None,
+            style_login: String::new(),
+            names: Default::default(),
+            after: Some(after),
+        };
+
+        learn_style_on_exit(&sent);
+        // Simulate restart after the undo delay has elapsed: reconcile_filing must find the
+        // persisted record and apply the Email/set filing update.
+        let future = chrono::Utc::now().timestamp() + 60;
+        let (changed, err) = crate::schedule::reconcile_filing(&client, future);
+        assert!(err.is_none(), "reconcile_filing error: {err:?}");
+        assert!(changed, "persisted exit filing must be applied on reconcile");
+        assert!(filed_by_reconcile.load(Ordering::SeqCst), "Email/set filing patch ran");
+
+        // Also verify drain_filing waits for an immediate (delay == 0) AfterSend::run worker.
+        let immediate_done = Arc::new(AtomicBool::new(false));
+        let done_flag = immediate_done.clone();
+        let immediate_client = Arc::new(jmap::Client::fake(
+            "https://s1-immediate-filing.test",
+            "acc-s1",
+            &["urn:ietf:params:jmap:mail"],
+            move |_| {
+                std::thread::sleep(Duration::from_millis(80));
+                done_flag.store(true, Ordering::SeqCst);
+                Ok(vec![json!(["Email/set", {"updated": {"orig-imm": null, "sent-imm": null}, "notUpdated": {}}, "u"])])
+            },
+        ));
+        let mut imm_after = AfterSend::plan(Some("orig-imm".into()), Some("folder-s1".into()), false).unwrap();
+        imm_after.client = Some(immediate_client);
+        imm_after.sent = Some("sent-imm".into());
+        imm_after.run();
+        drain_filing(Duration::from_secs(5));
+        assert!(immediate_done.load(Ordering::SeqCst), "drain_filing must wait for in-flight AfterSend worker");
     }
 }

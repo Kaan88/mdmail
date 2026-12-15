@@ -669,11 +669,14 @@ fn popout_close_refused_during_queued_send_and_scheduled_send_behind_autosave() 
 
         // Hold an in-flight autosave, then trigger Send (Ctrl+Enter) or Schedule behind it.
         assert_eq!(command(&mut test.io, "composer autosave-hold"), "ok");
-        if scheduled {
-            assert_eq!(command(&mut test.io, "composer queue-schedule"), "ok");
+        let expected_at = if scheduled {
+            let reply = command(&mut test.io, "composer queue-schedule 1893456000000");
+            assert_eq!(reply, "ok 1893456000000");
+            Some(1_893_456_000_000_i64)
         } else {
             assert_eq!(command(&mut test.io, "composer popout-key Ctrl+Enter"), "ok");
-        }
+            None
+        };
         let st = composer_state(&mut test.io);
         assert!(st["busy"].is_string(), "queued send/schedule sets busy state: {st}");
 
@@ -684,7 +687,8 @@ fn popout_close_refused_during_queued_send_and_scheduled_send_behind_autosave() 
         assert_eq!(after_close["popout"], true, "close during queued send must not close popout");
         assert!(after_close["busy"].is_string(), "queued send busy state preserved");
 
-        // Now finish the held autosave: the queued Send / Schedule must run and complete (closing composer).
+        // Now finish the held autosave: the queued Send / Schedule must run and produce exactly
+        // one accepted outgoing message with the expected contents and scheduled time (T1).
         assert_eq!(command(&mut test.io, "composer autosave-finish"), "ok");
         let done = composer_state(&mut test.io);
         assert_eq!(
@@ -692,6 +696,24 @@ fn popout_close_refused_during_queued_send_and_scheduled_send_behind_autosave() 
             false,
             "queued send (scheduled={scheduled}) must still execute after autosave finishes: {done}"
         );
+        let outbox: Value = serde_json::from_str(&command(&mut test.io, "composer outbox")).unwrap();
+        let accepted = outbox["accepted"].as_array().expect("accepted array");
+        assert_eq!(accepted.len(), 1, "expected exactly one accepted send (scheduled={scheduled}): {outbox}");
+        assert_eq!(outbox["drafts"], 0, "close must not have converted the send into a draft save: {outbox}");
+        assert_eq!(accepted[0]["to"], "ada@example.com");
+        assert_eq!(accepted[0]["subject"], "Queued send guard");
+        assert!(
+            accepted[0]["text"].as_str().unwrap_or("").contains("Important message"),
+            "outgoing body must match: {outbox}"
+        );
+        let sent_line = outbox["sent"][0].as_str().unwrap_or("");
+        if let Some(at) = expected_at {
+            assert_eq!(accepted[0]["send_at"], at, "scheduled timestamp must be preserved: {outbox}");
+            assert!(sent_line.contains(&format!("at={at}")), "sent summary missing scheduled time: {sent_line}");
+        } else {
+            assert!(accepted[0]["send_at"].is_null(), "immediate send must have no send_at: {outbox}");
+            assert!(sent_line.contains("at=0"), "immediate send must record at=0: {sent_line}");
+        }
     }
 }
 
@@ -740,8 +762,7 @@ fn popout_and_putback_preserve_focus_selection_undo_and_restore_origin_folder() 
 fn popout_autosave_runs_while_main_window_is_hidden() {
     let mut test = PointerDemo::start();
     test.send("composer new");
-    test.send("composer set subject Hidden main autosave");
-    test.send("composer set body Draft body while main is closed");
+    test.send("composer focus-part body");
     assert_eq!(command(&mut test.io, "composer popout"), "ok");
 
     // Close the main window while the detached compose window stays open.
@@ -749,14 +770,32 @@ fn popout_autosave_runs_while_main_window_is_hidden() {
     let st = composer_state(&mut test.io);
     assert_eq!(st["popout"], true);
     assert_eq!(st["main_closed"], true, "main window closed while draft stays open");
+    let outbox_before: Value = serde_json::from_str(&command(&mut test.io, "composer outbox")).unwrap();
+    assert_eq!(outbox_before["drafts"], 0, "fresh untouched draft should not be saved yet");
 
-    // Trigger autosave while the main window is hidden.
-    assert_eq!(command(&mut test.io, "composer autosave-now"), "ok");
-    let saved = composer_state(&mut test.io);
+    // T2: edit the detached draft through real popout input while the main window is hidden, then
+    // wait for the real Timer::Autosave debounce (QUIET = 2s, TICK = 500ms) to save it.
+    assert_eq!(command(&mut test.io, "composer popout-text Hidden main timer save"), "ok");
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut saved = composer_state(&mut test.io);
+    let mut outbox = outbox_before;
+    while Instant::now() < deadline {
+        saved = composer_state(&mut test.io);
+        outbox = serde_json::from_str(&command(&mut test.io, "composer outbox")).unwrap();
+        if outbox["drafts"].as_u64().unwrap_or(0) >= 1 && saved["draft_saved"] == true {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        outbox["drafts"].as_u64().unwrap_or(0) >= 1 && saved["draft_saved"] == true,
+        "timer-driven autosave did not save while main window was hidden: state={saved} outbox={outbox}"
+    );
     assert!(
         saved["save_note"].as_str().unwrap_or("").starts_with("Draft saved"),
-        "autosave must succeed while main window is hidden: {saved}"
+        "timer-driven autosave must update save_note: {saved}"
     );
+    assert_eq!(saved["main_closed"], true, "main window stays hidden during detached autosave");
 }
 
 #[test]
@@ -813,4 +852,76 @@ fn popout_tab_accepts_recipient_suggestion_and_drop_routing_isolates_windows() {
     // detached draft (att_count stays 1, does not become 2).
     assert_eq!(command(&mut test.io, &format!("drop-reader {sample}")), "ok");
     assert_eq!(composer_state(&mut test.io)["att_count"], 1, "main-window reader drop must not attach to detached draft");
+}
+
+#[test]
+fn popout_putback_restores_message_beyond_first_page_without_stealing_focus() {
+    // M4a + M4b: demo=1 has 1,800 Inbox messages (page size 50), so a0-inbox-m60 is beyond the
+    // cached first page. Put back must still restore it by id without declaring it missing and
+    // must keep keyboard focus in the editor when page 2 arrives and selects its row.
+    let (_demo, mut io) = start_demo_with_data(None, "1");
+    // Load page 2 of Inbox so a0-inbox-m60 is reachable, open it, reply, pop out.
+    assert!(command(&mut io, "scroll-list 5000").starts_with("ok "));
+    assert_eq!(command(&mut io, "open a0-inbox-m60"), "ok a0-inbox-m60");
+    assert!(command(&mut io, "tool reply").starts_with("ok"));
+    assert_eq!(command(&mut io, "composer focus-part body"), "ok");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+
+    // Browse to another folder while detached, then Put back: Inbox's cached page 1 (0..50) loads
+    // synchronously without a0-inbox-m60.
+    assert_eq!(command(&mut io, "folder a0-projects"), "ok");
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+
+    let comp = composer_state(&mut io);
+    assert_eq!(comp["popout"], false);
+    assert_eq!(comp["focus"], "Comp(Body)", "Put back keeps focus in composer body");
+    let shell: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+    let reader: Value = serde_json::from_str(&command(&mut io, "reader")).unwrap();
+    assert_eq!(shell["folder"], "a0-inbox", "Put back restored Inbox folder");
+    assert_eq!(reader["id"], "a0-inbox-m60", "answered message beyond first page restored by id: {reader}");
+    let status = shell["status"].as_str().unwrap_or("");
+    assert!(
+        !status.contains("could not be found") && !status.contains("no longer available"),
+        "existing page-2 message must not be declared missing: {status:?}"
+    );
+
+    // When page 2 is loaded, the pending composer restore selects a0-inbox-m60 in the list while
+    // leaving keyboard focus in the composer body (M4b).
+    assert!(command(&mut io, "scroll-list 5000").starts_with("ok "));
+    let after_page: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+    let comp_after = composer_state(&mut io);
+    assert_eq!(after_page["selected"], json!(["a0-inbox-m60"]), "row selected once its page lands: {after_page}");
+    assert_eq!(comp_after["focus"], "Comp(Body)", "loading page must not steal focus from editor: {comp_after}");
+}
+
+#[test]
+fn popout_detached_send_partial_delivery_warning_reopens_main_window() {
+    // S2: with close-to-tray off and the main window closed, sending a detached draft that yields
+    // a partial-delivery warning must reopen the main window to show the warning instead of exiting.
+    let (mut demo, mut io) = start_demo(None);
+    assert_eq!(command(&mut io, "close-to-tray off"), "ok");
+    assert_eq!(command(&mut io, "composer new"), "ok");
+    assert_eq!(command(&mut io, "composer set to ada@example.com"), "ok");
+    assert_eq!(command(&mut io, "composer set subject Partial warning test"), "ok");
+    assert_eq!(command(&mut io, "composer set body Hello"), "ok");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+
+    assert_eq!(command(&mut io, "close-window"), "ok");
+    assert_eq!(composer_state(&mut io)["main_closed"], true);
+    assert_eq!(
+        command(&mut io, "composer send-warning Some recipients were refused: bad@example.com."),
+        "ok"
+    );
+    assert_eq!(command(&mut io, "composer popout-key Ctrl+Enter"), "ok");
+
+    // Process stays alive, main window is visible again, and the warning is on the status bar.
+    assert!(demo.0.try_wait().unwrap().is_none(), "app must not auto-exit and drop a partial-delivery warning");
+    let desk: Value = serde_json::from_str(&command(&mut io, "desk")).unwrap();
+    assert_eq!(desk["hidden"], false, "main window must reopen to display delivery warning: {desk}");
+    let after = composer_state(&mut io);
+    assert_eq!(after["open"], false);
+    assert!(
+        after["status"].as_str().unwrap_or("").contains("Some recipients were refused: bad@example.com."),
+        "partial-delivery warning must be shown on status: {after}"
+    );
 }
