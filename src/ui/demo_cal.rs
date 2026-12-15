@@ -64,6 +64,7 @@ pub fn data(account: usize, today: NaiveDate) -> Option<Data> {
         "duration": "PT30M", "timeZone": tz, "showWithoutTime": false, "calendarIds": {work: true}, "status": "confirmed", "freeBusyStatus": "busy", "privacy": "public",
         "useDefaultAlerts": true, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "interval": 1}]});
     standup["locations"] = json!({"l1": {"@type": "Location", "name": "Video call"}});
+    standup["virtualLocations"] = json!({"v1": {"@type": "VirtualLocation", "name": "Standup call", "uri": "https://meet.example.com/standup"}});
     ev.push(standup);
     for d in [day(11, 24), day(11, 25), day(11, 27)] { timed(&mut ev, id("sd"), "Standup", d, 9, 0, 30, work, "Video call"); }
     timed(&mut ev, id("e"), "Planning prep", day(11, 23), 14, 0, 90, work, "Room 2");

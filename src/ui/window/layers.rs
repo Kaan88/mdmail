@@ -1,6 +1,7 @@
 //! The message pages as composition layers (Windows `win_layer.rs` / `win_servo.rs`, Linux
-//! `linux_servo.rs`): where they go in each frame, the pointer they get from the window, their
-//! cursor, and what happens when the host's layers are made again or turned off.
+//! `linux_servo.rs`, macOS `mac_servo.rs`): where they go in each frame, the pointer they get
+//! from the window, their cursor, and what happens when the host's layers are made again or
+//! turned off.
 //!
 //! **In the frame.** A page is put (`MailWeb::put`, `Cx::place_layer`) after the content is
 //! drawn and before anything that lies over it (toasts, the tooltip, dialogs, menus, scrims):
