@@ -5868,8 +5868,13 @@ mod tests {
                         }
                         if win_w == 520 && font_size == "xx-large" {
                             assert!(stacked, "{key} at 520x480 150%: expected stacked label");
-                            if matches!(key, "dateFormat" | "dateLocale" | "firstDayOfWeek") {
+                            let segments: f32 = page.rows[row].options.iter()
+                                .map(|opt| (p.measure(Face::Ui, 13.0, opt) + 26.0).ceil().max(54.0)).sum();
+                            if matches!(key, "dateFormat" | "dateLocale") || segments + 32.0 > column.w {
                                 assert!(!page.form.is_segmented(fi), "{key} at 520x480 150%: expected responsive dropdown");
+                            } else if page.form.is_segmented(fi) {
+                                assert!(segments + 32.0 <= column.w,
+                                    "{key} at 520x480 150%: segments ({segments}px) overflow column ({}px)", column.w);
                             }
                         }
                         if win_w == 1280 && font_size == "normal" {

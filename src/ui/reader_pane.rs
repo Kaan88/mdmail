@@ -2083,10 +2083,17 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         }
         bar
     }).collect();
+    // Reclaim the avatar gutter on very narrow panes so banner titles do not clip with wider fonts.
+    let (bar_x, bar_w) = if bw < 220.0 {
+        let left = if conv { pad + 15.0 } else { pad };
+        (left, (w - 2.0 * left).max(80.0))
+    } else {
+        (bx, bw)
+    };
     let mut bar_rects = Vec::new();
     for (bar, b) in bars.iter().zip(&rd.banners) {
-        let h = bar.height(p, bw) + if row_of(b) { 44.0 } else { 0.0 };
-        bar_rects.push(Rect::new(bx, y, bw, h));
+        let h = bar.height(p, bar_w) + if row_of(b) { 44.0 } else { 0.0 };
+        bar_rects.push(Rect::new(bar_x, y, bar_w, h));
         y += h + 8.0;
     }
     if !bars.is_empty() { y += 4.0; }
