@@ -25,7 +25,7 @@ jobs:
         # macOS only on main and manual runs: PRs skip it (the account's macOS runners are few).
         os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest","ubuntu-22.04"]') || fromJSON('["windows-latest","ubuntu-22.04","macos-latest"]') }}
     runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
+      ${{ vars.KWEB_VM_BUILD_WINDOWS == 'true' &&
         github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
         matrix.os == 'windows-latest' &&
         ((github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BUILD_MSI != 'true') ||
