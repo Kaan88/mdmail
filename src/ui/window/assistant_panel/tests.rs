@@ -2103,3 +2103,119 @@ fn pr90_l6_ordinary_send_uses_accent_and_send_email_while_staying_always_confirm
     assert_eq!(asked.len(), 2);
     assert!(asked[1].always && asked[1].danger, "delete_messages must keep danger styling");
 }
+
+#[test]
+fn pr90_m1_recheck_vacation_approval_has_no_account_row() {
+    use tools::fake;
+    let store = fake::store();
+    store.override_call(|calls| {
+        let mut out = Vec::new();
+        for call in calls.as_array()? {
+            match call[0].as_str() {
+                Some("VacationResponse/get") => out.push(json!([
+                    "VacationResponse/get",
+                    {"accountId": "a", "state": "v1", "list": [{"id": "singleton", "isEnabled": false}]},
+                    call[2]
+                ])),
+                _ => return None,
+            }
+        }
+        Some(Ok(out))
+    });
+    let mut client = store.client("a");
+    client.caps.push("urn:ietf:params:jmap:vacationresponse".into());
+    client.session["capabilities"]["urn:ietf:params:jmap:vacationresponse"] = json!({});
+    client.session["accounts"]["a"]["accountCapabilities"]["urn:ietf:params:jmap:vacationresponse"] = json!({});
+    client.session["primaryAccounts"]["urn:ietf:params:jmap:vacationresponse"] = json!("a");
+    client.set_live_session(client.session.clone());
+    let mail = Arc::new(tools::mail::MailStore::new(vec![Login::new(client.scoped("a"))], vec![]));
+    let host = Arc::new(fake::TestHost::new(false));
+    let settings = config::Settings { actions: config::Actions::Ask, ..Default::default() };
+    let ctx = tools::Ctx::new(&settings, host.clone(), mail, Cancel::new());
+    let call = ai::ToolCall {
+        id: "vac".into(),
+        name: "set_vacation".into(),
+        args: json!({
+            "enabled": true,
+            "subject": "Out of office",
+            "body": "Back on Monday.",
+            "from_date": "2035-07-10T00:00:00Z",
+            "to_date": "2035-07-12T00:00:00Z"
+        }),
+        invalid: false,
+    };
+    tools::run_tool(&call, &ctx).unwrap();
+    let asked = host.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].account, None, "set_vacation approval must not use _prepared.from ISO timestamp as Account");
+
+    let (shell, _) = compact_approval_fixture();
+    let card = Approval {
+        description: asked[0].description.clone(),
+        account: asked[0].account.clone(),
+        details: asked[0].details.clone(),
+        html_links: asked[0].html_links.clone(),
+        html_link_count: asked[0].html_link_count,
+        confirm_label: asked[0].confirm_label.clone().unwrap_or_else(|| "Do it".into()),
+        danger: asked[0].danger,
+        reply: None,
+    };
+    assert_eq!(shell.compact_account_display(&card), None, "vacation approval must omit Account row");
+}
+
+#[test]
+fn pr90_m1_recheck_wildcard_identity_resolves_to_login_address() {
+    use tools::fake;
+    let store = fake::store()
+        .mailbox("a", json!({"id": "drafts", "name": "Drafts", "role": "drafts"}))
+        .mailbox("a", json!({"id": "sent", "name": "Sent", "role": "sent"}))
+        .identity("a", json!({"id": "w1", "name": "Robin", "email": "*@example.test"}));
+    let mut client = store.client("a");
+    client.username = "robin@example.test".into();
+    let mail = Arc::new(tools::mail::MailStore::new(vec![Login::new(client.scoped("a"))], vec![]));
+    let host = Arc::new(fake::TestHost::new(false));
+    let settings = config::Settings { actions: config::Actions::Ask, ..Default::default() };
+    let ctx = tools::Ctx::new(&settings, host.clone(), mail, Cancel::new());
+    let call = ai::ToolCall {
+        id: "wild".into(),
+        name: "send_message".into(),
+        args: json!({"from": "w1", "to": ["r@example.test"], "subject": "Wildcard", "body": "Hello"}),
+        invalid: false,
+    };
+    tools::run_tool(&call, &ctx).unwrap();
+    let asked = host.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].account.as_deref(), Some("robin@example.test"),
+        "wildcard identity must resolve to login address, not raw *@example.test");
+}
+
+#[test]
+fn pr90_m1_recheck_send_reply_forward_and_draft_keep_resolved_account() {
+    use tools::fake;
+    let original = fake::email("orig", "inbox", "ada@example.test", "sales@example.test", "Q3",
+        "2026-12-01T10:00:00Z", "Original body", &[]);
+    let store = fake::store()
+        .mailbox("a", json!({"id": "drafts", "name": "Drafts", "role": "drafts"}))
+        .mailbox("a", json!({"id": "sent", "name": "Sent", "role": "sent"}))
+        .identity("a", json!({"id": "i1", "name": "Primary", "email": "me@example.test"}))
+        .identity("a", json!({"id": "i2", "name": "Sales", "email": "sales@example.test"}))
+        .email("a", original);
+    let host = Arc::new(fake::TestHost::new(false));
+    let settings = config::Settings { actions: config::Actions::Ask, ..Default::default() };
+    let ctx = tools::Ctx::new(&settings, host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+
+    for (name, args) in [
+        ("send_message", json!({"from": "sales@example.test", "to": ["r@example.test"], "subject": "New", "body": "Hi"})),
+        ("send_message", json!({"replyTo": fake::message("orig"), "body": "Reply body"})),
+        ("send_message", json!({"forward": fake::message("orig"), "from": "sales@example.test", "to": ["r@example.test"], "body": "Fwd"})),
+        ("save_draft", json!({"from": "sales@example.test", "to": ["r@example.test"], "subject": "Draft", "body": "Draft body"})),
+    ] {
+        let call = ai::ToolCall { id: name.into(), name: name.into(), args, invalid: false };
+        tools::run_tool(&call, &ctx).unwrap();
+    }
+    let asked = host.asked();
+    assert_eq!(asked.len(), 4);
+    for (i, card) in asked.iter().enumerate() {
+        assert_eq!(card.account.as_deref(), Some("sales@example.test"), "case {i} must preserve resolved sending account");
+    }
+}

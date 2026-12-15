@@ -691,7 +691,11 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 || (tool.name == "mark_messages" && args["junk"] == true)
                 || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
             name: tool.name,
-            account: args["_prepared"]["from"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned),
+            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose")
+                .then(|| args["_prepared"]["approvalAccount"].as_str())
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned),
             details: tool.details.and_then(|f| f(&args)),
             report_after: matches!(tool.name, "archive_messages" | "move_messages" | "copy_messages")
                 || (tool.name == "mark_messages" && args["junk"].is_boolean()),

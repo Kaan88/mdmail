@@ -295,12 +295,17 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     let mut details = None;
     let mut links = None;
     let mut link_count = None;
+    let mut approval_account = jmap::header_from(&message, &ident, &t.client.username)["email"]
+        .as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     if intent == Intent::Open {
         description.push_str(" in the composer (not sent)");
     } else {
         let roles = t.send(ctx, false, || t.client.role_ids())?;
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
         let email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
+        if let Some(addr) = email["from"][0]["email"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            approval_account = Some(addr.to_owned());
+        }
         details = Some(prepared_details(&email, &message, &extra));
         if intent == Intent::Send {
             if let Some((text, count)) = html_link_details(&email) {
@@ -329,7 +334,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     }
     a["_prepared"] = json!({
         "login": t.login, "account": t.account, "generation": t.generation(),
-        "identity": message.identity_id, "from": message.from,
+        "identity": message.identity_id, "from": message.from, "approvalAccount": approval_account,
         "to": fields.to, "cc": fields.cc, "bcc": fields.bcc, "subject": fields.subject,
         "original": original, "details": details, "htmlLinks": links, "htmlLinkCount": link_count, "calls": calls,
         "assistantOrigins": thread.into_iter().collect::<Vec<_>>(),
