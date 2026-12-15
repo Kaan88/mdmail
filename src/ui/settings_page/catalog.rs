@@ -344,24 +344,20 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
 pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::FILTERS | settings::page::VACATION | settings::page::RECOVERY | settings::page::CONTACTS | settings::page::CALENDAR) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
+pub(super) enum Scope { Device, DeviceAccount, Synced, Account, SyncedAccount }
 
 /// The one plain line under a settings page's title stating where its settings are usually kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StorageStatement {
     pub(super) icon: &'static str,
-    pub(super) text: &'static str,
+    pub(super) text: String,
 }
-
-pub(super) const AI_MEMORY_STATEMENT: StorageStatement = StorageStatement {
-    icon: crate::ui::icons::MONITOR,
-    text: "Kept on this computer. Also synced through your account’s Stalwart Files when Device sync is on.",
-};
 
 impl Scope {
     pub(super) fn note(self) -> &'static str {
         match self {
             Self::Device => "Only on this computer",
+            Self::DeviceAccount => "Only on this computer for this account",
             Self::Synced => "Synced across your devices",
             Self::Account => "For this account only",
             Self::SyncedAccount => "Synced for this account",
@@ -371,6 +367,7 @@ impl Scope {
     pub(super) fn section_note(self) -> &'static str {
         match self {
             Self::Device => "Kept on this computer.",
+            Self::DeviceAccount => "Kept on this computer for this account.",
             Self::Synced => "Synced across your devices.",
             Self::Account => "Saved with your account.",
             Self::SyncedAccount => "Synced for this account.",
@@ -381,15 +378,19 @@ impl Scope {
         match self {
             Self::Device => StorageStatement {
                 icon: crate::ui::icons::MONITOR,
-                text: "Kept on this computer.",
+                text: "Kept on this computer.".into(),
+            },
+            Self::DeviceAccount => StorageStatement {
+                icon: crate::ui::icons::MONITOR,
+                text: "Kept on this computer for this account.".into(),
             },
             Self::Synced | Self::SyncedAccount => StorageStatement {
                 icon: crate::ui::icons::CLOUD,
-                text: "Saved with your account, synced to your devices.",
+                text: "Saved with your account, synced to your devices.".into(),
             },
             Self::Account => StorageStatement {
                 icon: crate::ui::icons::CLOUD,
-                text: "Saved with your account.",
+                text: "Saved with your account.".into(),
             },
         }
     }
@@ -416,6 +417,42 @@ impl<'a> Scopes<'a> {
     pub(super) fn files(&self, section: &str) -> bool {
         self.prefs.bool(crate::device_sync::ENABLED, false)
             && !self.prefs.bool(&format!("deviceSync.only.{section}"), false)
+    }
+
+    pub(super) fn section_excluded(&self, section: &str) -> bool {
+        self.prefs.bool(&format!("deviceSync.only.{section}"), false)
+    }
+
+    pub(super) fn sync_account_label(&self, viewed_login: Option<&str>, viewed_email: &str) -> Option<String> {
+        let selected = self.prefs.str(crate::device_sync::ACCOUNT, "");
+        let selected = selected.trim();
+        if selected.is_empty() || viewed_login == Some(selected) {
+            return None;
+        }
+        let label = crate::device_sync::account_choices()
+            .into_iter()
+            .find(|(key, _)| key == selected)
+            .map(|(_, label)| label)
+            .unwrap_or_else(|| selected.to_owned());
+        if !viewed_email.is_empty() && (label == viewed_email || label.starts_with(&format!("{viewed_email} · "))) {
+            return None;
+        }
+        Some(label)
+    }
+
+    pub(super) fn ai_memory_statement(&self, viewed_login: Option<&str>, viewed_email: &str) -> StorageStatement {
+        let text = if self.section_excluded("history") {
+            "Kept on this computer. Excluded from Device sync on this device.".into()
+        } else if let Some(sync_account) = self.sync_account_label(viewed_login, viewed_email) {
+            if self.files("history") {
+                format!("Kept on this computer. Also synced through {sync_account}’s Stalwart Files.")
+            } else {
+                format!("Kept on this computer. Also synced through {sync_account}’s Stalwart Files when Device sync is on.")
+            }
+        } else {
+            "Kept on this computer. Also synced through your account’s Stalwart Files when Device sync is on.".into()
+        };
+        StorageStatement { icon: crate::ui::icons::MONITOR, text }
     }
 
     fn preference(&self, key: &str) -> bool {
@@ -449,7 +486,7 @@ impl<'a> Scopes<'a> {
             key if key.starts_with("workday:") => ("calendarWorkingDays", false),
             key if key.starts_with("hoverAction:") => ("hoverActions", false),
             key if key.starts_with("memory.") || key.starts_with("chat.") =>
-                return Some(if self.files("history") { SyncedAccount } else { Account }),
+                return Some(if self.files("history") { SyncedAccount } else { DeviceAccount }),
             // kept in this computer's assistant file and no longer synced
             "spam.showClean" => return Some(Device),
             key if key.starts_with("ai.") => {
@@ -467,7 +504,7 @@ impl<'a> Scopes<'a> {
         Some(match (self.preference(pref), account) {
             (true, true) => SyncedAccount,
             (true, false) => Synced,
-            (false, true) => Account,
+            (false, true) => DeviceAccount,
             (false, false) => Device,
         })
     }
@@ -476,11 +513,11 @@ impl<'a> Scopes<'a> {
     /// device-only rows marked. Other ties follow the order below.
     pub(super) fn common(&self, rows: &[SettingRow]) -> Option<Scope> {
         use Scope::*;
-        let mut counts = [0; 4];
+        let mut counts = [0; 5];
         for scope in rows.iter().filter_map(|row| self.row(row)) {
             counts[scope as usize] += 1;
         }
-        [Account, SyncedAccount, Synced, Device].into_iter()
+        [Account, SyncedAccount, Synced, DeviceAccount, Device].into_iter()
             .filter(|&scope| counts[scope as usize] > 0)
             .min_by_key(|&scope| std::cmp::Reverse(counts[scope as usize]))
     }
@@ -499,11 +536,11 @@ impl<'a> Scopes<'a> {
                 let prefs_only: Vec<&SettingRow> = rows.iter()
                     .filter(|r| !r.key.starts_with("server.cal.") && !r.key.starts_with("calset:"))
                     .collect();
-                let mut counts = [0; 4];
+                let mut counts = [0; 5];
                 for scope in prefs_only.into_iter().filter_map(|row| self.row(row)) {
                     counts[scope as usize] += 1;
                 }
-                [Scope::Account, Scope::SyncedAccount, Scope::Synced, Scope::Device].into_iter()
+                [Scope::Account, Scope::SyncedAccount, Scope::Synced, Scope::DeviceAccount, Scope::Device].into_iter()
                     .filter(|&scope| counts[scope as usize] > 0)
                     .min_by_key(|&scope| std::cmp::Reverse(counts[scope as usize]))
                     .or_else(|| self.common(rows))
@@ -514,9 +551,16 @@ impl<'a> Scopes<'a> {
     }
 
     /// The one-line storage statement shown under the title of `page_id`, if the page stores settings.
-    pub(super) fn page_statement(&self, page_id: &str, ai_memory_tab: bool, rows: &[SettingRow]) -> Option<StorageStatement> {
+    pub(super) fn page_statement(
+        &self,
+        page_id: &str,
+        ai_memory_tab: bool,
+        viewed_login: Option<&str>,
+        viewed_email: &str,
+        rows: &[SettingRow],
+    ) -> Option<StorageStatement> {
         if page_id == settings::page::AI && ai_memory_tab {
-            return Some(AI_MEMORY_STATEMENT);
+            return Some(self.ai_memory_statement(viewed_login, viewed_email));
         }
         self.page_scope(page_id, rows).map(Scope::page_statement)
     }
@@ -696,7 +740,10 @@ mod tests {
         let offer = row("server.ident.offer:i1");
         assert_eq!(inbox.row(&offer), Some(Scope::SyncedAccount), "reply-only addresses sync per account");
         assert_eq!(files.row(&offer), Some(Scope::SyncedAccount));
-        assert_eq!(Scopes::new(&empty, false, false).row(&offer), Some(Scope::Account));
+        assert_eq!(Scopes::new(&empty, false, false).row(&offer), Some(Scope::DeviceAccount), "local per-account pref when sync is off");
+        assert_eq!(Scopes::new(&empty, false, false).row(&row("all-mail:folder:inbox")), Some(Scope::DeviceAccount));
+        assert_eq!(Scopes::new(&empty, false, false).row(&row("other-address.0")), Some(Scope::DeviceAccount));
+        assert_eq!(Scopes::new(&empty, false, false).row(&row("memory.delete.0")), Some(Scope::DeviceAccount));
         assert_eq!(files.row(&row("server.ident.name:i1")), Some(Scope::Account), "the identity itself lives on the server");
         assert_eq!(files.row(&row("server.sec.client.id")), Some(Scope::Device));
         assert_eq!(files.row(&row("server.sec.client.secret")), Some(Scope::Device));
@@ -752,6 +799,29 @@ mod tests {
         assert_eq!(row_notes.get("ai.c.openai.key"), Some(&Scope::Device));
         assert!(!row_notes.contains_key("ai.c.claude.claudeModel"));
         assert!(!row_notes.contains_key("ai.c.openai.model"));
+
+        // M1 & L4: Local per-account prefs (unified folders, other addresses, local saved notes)
+        // resolve to DeviceAccount ("Kept on this computer for this account."), not server Account.
+        let local_prefs = Settings::with_prefs(Default::default());
+        let local = Scopes::new(&local_prefs, false, false);
+        let acct_rows = vec![
+            sec("My other addresses"),
+            row("other-address.0"),
+            sec("All mail folders"),
+            row("all-mail:folder:inbox"),
+        ];
+        assert_eq!(local.page_scope(settings::page::ACCOUNT, &acct_rows), Some(Scope::DeviceAccount));
+        let stmt = local.page_statement(settings::page::ACCOUNT, false, None, "", &acct_rows).unwrap();
+        assert_eq!(stmt.icon, crate::ui::icons::MONITOR);
+        assert_eq!(stmt.text, "Kept on this computer for this account.");
+
+        let mem_search_rows = vec![
+            sec("Assistant memory"),
+            row("memory.delete.0"),
+        ];
+        let (mem_sec, _) = local.partition_notes(settings::page::AI, false, Some(Scope::Device), &mem_search_rows);
+        assert_eq!(mem_sec.get("Assistant memory"), Some(&Scope::DeviceAccount));
+        assert_eq!(Scope::DeviceAccount.section_note(), "Kept on this computer for this account.");
     }
 
     #[test]
