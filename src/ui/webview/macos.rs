@@ -566,7 +566,7 @@ impl MailWeb {
     fn build(cx: &mut Cx<'_, Msg>, kind: ViewKind) -> Result<Self, String> {
         #[cfg(feature = "servo-reader")]
         if let ViewKind::Mail(tag) = kind {
-            if super::servo::wanted() {
+            if super::servo::wanted() && !super::servo::at_capacity() {
                 if super::servo::is_ready() {
                     match super::mac_servo::ServoPage::create(cx, tag) {
                         Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),

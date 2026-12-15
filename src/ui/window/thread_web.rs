@@ -1236,17 +1236,17 @@ impl Shell {
     /// Whether conversation cards are actually running on Servo (not when layers are off or when
     /// views fell back to WebView2).
     fn servo_cards_active(&self) -> bool {
-        #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+        #[cfg(feature = "servo-reader")]
         {
             #[cfg(windows)]
             let layers = webview::win_layer::wanted();
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             let layers = webview::servo_ready();
             let main_non_servo = self.web.as_ref().is_some_and(|w| !w.is_servo());
             let all_cards_non_servo = !self.rx.cards.webs.is_empty() && self.rx.cards.webs.iter().all(|w| !w.web.is_servo());
             servo_cards_enabled(webview::servo_pages(), layers, main_non_servo && self.rx.cards.webs.is_empty(), all_cards_non_servo)
         }
-        #[cfg(not(all(any(windows, target_os = "linux"), feature = "servo-reader")))]
+        #[cfg(not(feature = "servo-reader"))]
         {
             false
         }
@@ -1266,12 +1266,6 @@ impl Shell {
             focused.insert(id.clone());
             protected.insert(id);
         }
-        for (id, body) in &self.reader.cards {
-            if body.text.has_selection() {
-                focused.insert(id.clone());
-                protected.insert(id.clone());
-            }
-        }
         for w in &self.rx.cards.webs {
             if w.has_selection {
                 if let Some(id) = w.owner.as_ref() {
@@ -1284,7 +1278,7 @@ impl Shell {
             focused.insert(id.clone());
             protected.insert(id);
         }
-        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+        #[cfg(any(windows, feature = "servo-reader"))]
         if let Some(tag) = self.card_pointer_held() {
             if let Some(id) = self.rx.cards.webs.iter().find(|w| w.tag == tag).and_then(|w| w.owner.clone()) {
                 focused.insert(id.clone());
@@ -1300,11 +1294,12 @@ impl Shell {
 
     /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
     /// for promotion when one of its owners closes.
-    fn planned_card_pages(&self, open: &[String], embedding: bool) -> Vec<String> {
-        let servo = self.servo_cards_active();
+    fn planned_card_pages(&self, open: &[String], embedding: bool, servo: bool) -> Vec<String> {
+        // Other text widgets may retain a range after selection ownership moves.
+        let active = self.reader.sel_card.as_deref();
         let ready: Vec<String> = open.iter().filter(|&id| {
             self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready
-                && (!servo || b.html || !b.text.has_selection()))
+                && (!servo || b.html || active != Some(id.as_str()) || !b.text.has_selection()))
                 && self.rx.cards.prepared.get(id).is_some_and(|p| p.html.is_some())
         }).cloned().collect();
         let can_grow = self.cards_web_ok(embedding);
@@ -1339,7 +1334,7 @@ impl Shell {
         let open = self.reader.other_open();
         let web_ok = self.cards_web_ok(embedding);
         let servo = self.servo_cards_active();
-        let planned = self.planned_card_pages(&open, embedding);
+        let planned = self.planned_card_pages(&open, embedding, servo);
         let viewport = if servo { self.reader.near_viewport_cards(0.0) } else { None };
         self.apply_card_plan(&open, planned, servo && web_ok, viewport.as_ref());
     }
@@ -1364,7 +1359,7 @@ impl Shell {
         self.rx.cards.planned = planned;
     }
 
-    #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+    #[cfg(feature = "servo-reader")]
     pub(crate) fn servo_capacity(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, reader_gen: u64) {
         if tag == 0 {
             if self.rx.web_gen != reader_gen || !self.web.as_ref().is_some_and(MailWeb::is_servo) { return; }
@@ -1480,7 +1475,7 @@ impl Shell {
     /// Destroys every unowned Servo card view (WebView2 keeps its warm pool; Servo recreates
     /// cheaply on the shared engine when a card opens or scrolls back into view).
     fn reap_idle_servo_cards(&mut self, cx: &mut Cx<'_, Msg>) {
-        #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+        #[cfg(any(windows, feature = "servo-reader"))]
         {
             if !self.rx.cards.webs.iter().any(|w| w.owner.is_none() && w.web.is_servo()) { return; }
             let (keep, gone): (Vec<CardWeb>, Vec<CardWeb>) =
@@ -1491,7 +1486,7 @@ impl Shell {
                 w.web.forget(cx);
             }
         }
-        #[cfg(not(any(windows, all(target_os = "linux", feature = "servo-reader"))))]
+        #[cfg(not(any(windows, feature = "servo-reader")))]
         let _ = cx;
     }
 
@@ -1658,9 +1653,9 @@ impl Shell {
     pub(super) fn card_webs(&self) -> impl Iterator<Item = &MailWeb> { self.rx.cards.webs.iter().map(|w| &w.web) }
 
     #[cfg(feature = "servo-reader")]
-    pub(super) fn selected_servo_card(&self) -> Option<&MailWeb> {
+    pub(super) fn selected_servo_card(&self) -> Option<u32> {
         self.rx.cards.webs.iter().find(|w| w.has_selection && w.web.servo_has_keyboard()
-            && w.place == Some(Place::Parked)).map(|w| &w.web)
+            && w.place == Some(Place::Parked)).map(|w| w.tag)
     }
 
     #[cfg(feature = "servo-reader")]
@@ -2123,6 +2118,36 @@ mod tests {
             live_owners = planned;
         }
         crate::search_ui::highlight_query("");
+    }
+
+    #[test]
+    fn fallback_selection_transfer_promotes_the_previous_owner() {
+        let mut shell = Shell::new(true);
+        let open = ["a".to_string(), "b".to_string()];
+        for id in &open {
+            let mut body = CardBody::loading(Head::default());
+            body.landed(Arc::new(json!({"id": id, "preview": "Fallback text"})), &[], true);
+            shell.reader.cards.insert(id.clone(), body);
+            shell.rx.cards.prepared.insert(id.clone(), crate::Prepared {
+                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: String::new(),
+            });
+        }
+        shell.reader.sel_card = Some("a".into());
+        shell.reader.selection_text().select_all();
+        assert_eq!(shell.planned_card_pages(&open, true, true), ["b"]);
+
+        shell.reader.sel_card = Some("b".into());
+        shell.reader.selection_text().select_all();
+        assert!(shell.reader.cards["a"].text.has_selection());
+        let (_, protected) = shell.servo_card_signals();
+        assert!(!protected.contains("a") && protected.contains("b"));
+        let plan = shell.planned_card_pages(&open, true, true);
+        shell.apply_card_plan(&open, plan, true, None);
+        assert!(shell.reader.cards["a"].html && !shell.reader.cards["b"].html);
+        assert_eq!(shell.reader.selection_text().selected_text(), "Fallback text");
+
+        shell.reader.sel_card = None;
+        assert_eq!(shell.planned_card_pages(&open, true, true), open);
     }
 
     #[test]

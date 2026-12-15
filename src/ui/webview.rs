@@ -275,7 +275,7 @@ pub fn navigation(url: &str, locked: bool, links_off: bool) -> (bool, Option<Str
 }
 
 /// "show:0|1" from a card shell's `selectionchange`: non-empty DOM selection state.
-#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"), test))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader")), test))]
 pub(crate) fn parse_selection(spec: &str) -> Option<(u64, bool)> {
     let (show, flag) = page_input(spec)?;
     if show == 0 { return None; }

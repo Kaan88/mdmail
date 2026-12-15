@@ -206,16 +206,12 @@ impl Shell {
         if self.rx.web_key_replay || !webview::servo_pages() { return false; }
         let over = self.popups().any() || self.modal_open();
         match event {
-            Event::Key(k) => self
-                .keyed_servo()
-                .or_else(|| {
-                    // Only Copy may target an offscreen selected card.
-                    if !matches!(webview::servo::classify_key(k), webview::servo::ServoKeyAction::Copy) { return None; }
-                    self.selected_servo_card()
-                })
-                .filter(|_| self.route_key_for_servo(k, over, true).is_some())
-                .is_some_and(|w| w.servo_key(k)),
-            Event::Text(t) if self.servo_key_intercepts(over) => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
+            Event::Key(k) => self.servo_key_target(
+                k, over, self.keyed_servo(), self.web.as_ref().is_some_and(MailWeb::servo_has_keyboard),
+                self.selected_servo_card(),
+            ).and_then(|page| self.page_web(page)).is_some_and(|w| w.servo_key(k)),
+            Event::Text(t) if self.servo_key_intercepts(over) => self.keyed_servo()
+                .and_then(|page| self.page_web(page)).is_some_and(|w| w.servo_text(t)),
             Event::Press { .. } => {
                 let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
                 let at = if webview::layers_active() { self.page_at(cx, point.0, point.1) } else { None };
@@ -319,8 +315,28 @@ impl Shell {
 
     /// The shown Servo page that has the keyboard.
     #[cfg(feature = "servo-reader")]
-    fn keyed_servo(&self) -> Option<&MailWeb> {
-        self.shown_pages().into_iter().filter_map(|(r, _)| self.page_web(r)).find(|w| w.servo_has_keyboard())
+    fn keyed_servo(&self) -> Option<PageRef> {
+        self.shown_pages().into_iter().map(|(r, _)| r)
+            .find(|&r| self.page_web(r).is_some_and(MailWeb::servo_has_keyboard))
+    }
+
+    /// Scrolling a conversation parks secondary cards but hides the main page. Both can
+    /// retain keyboard focus and a DOM selection. Only Copy can reach them offscreen.
+    #[cfg(feature = "servo-reader")]
+    fn servo_key_target(
+        &self, key: &KeyPress, over: bool, shown: Option<PageRef>, main_keyed: bool, selected_card: Option<u32>,
+    ) -> Option<PageRef> {
+        let focused = shown.is_some() || main_keyed || selected_card.is_some();
+        let action = self.route_key_for_servo(key, over, focused)?;
+        if shown.is_some() || !matches!(action, webview::servo::ServoKeyAction::Copy) { return shown; }
+        let conv = self.reader.conv.as_ref()?;
+        if self.signing_out || !self.reader_shown() { return None; }
+        if main_keyed && self.rx.place == Some(webview::Place::Hidden) && self.rx.shell_ready
+            && self.reader.html && self.reader.is_ready() && conv.is_open(conv.main) && !conv.is_folded(conv.main)
+        {
+            return Some(PageRef::Reader);
+        }
+        selected_card.map(PageRef::Card)
     }
 
     /// The card page tag currently holding a pointer press (e.g. while dragging a selection).
@@ -617,6 +633,45 @@ mod tests {
         assert!(web_event_accepts_gen(5, 0), "untagged synthetic/automation event accepted");
         assert!(!web_event_accepts_gen(5, 4), "stale retired reader generation dropped");
         assert!(!web_event_accepts_gen(5, 6), "mismatched future generation dropped");
+    }
+
+    #[cfg(feature = "servo-reader")]
+    #[test]
+    fn copy_follows_focus_across_the_conversation_viewport() {
+        use super::{PageRef, Session, Shell, webview};
+        use crate::ui::{reader_pane::Shown, thread_view::Conv, window::thread_web::cards_of};
+        use mdshared_ui::{host::KeyPress, keys::{KeyName, Mods}};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.session = Session::Demo { account: 0 };
+        shell.reading = true;
+        let (cards, main) = cards_of("a", &[json!({"id":"a"}), json!({"id":"b"})]);
+        shell.reader.conv = Some(Conv::new(cards, &main));
+        shell.reader.shown = Shown::Ready;
+        shell.reader.html = true;
+        shell.rx.shell_ready = true;
+        shell.rx.place = Some(webview::Place::Hidden);
+        let key = |ctrl| KeyPress {
+            name: Some(KeyName::Char('c')), mods: Mods { ctrl, ..Mods::default() }, text: None, repeat: false,
+        };
+        let copy = key(true);
+        let ordinary = key(false);
+        // Supply the focus and placement observations normally read from native views.
+        for (main, card, page) in [(true, None, PageRef::Reader), (false, Some(7), PageRef::Card(7))] {
+            assert_eq!(shell.servo_key_target(&copy, false, None, main, card), Some(page));
+            assert_eq!(shell.servo_key_target(&ordinary, false, None, main, card), None);
+            assert_eq!(shell.servo_key_target(&ordinary, false, Some(page), main, card), Some(page));
+            assert_eq!(shell.servo_key_target(&copy, true, None, main, card), None);
+            shell.run_with_web_key_replay(|sh| assert_eq!(sh.servo_key_target(&copy, false, None, main, card), None));
+        }
+        assert_eq!(shell.servo_key_target(&copy, false, None, false, None), None);
+        shell.signing_out = true;
+        assert_eq!(shell.servo_key_target(&copy, false, None, true, None), None);
+        shell.signing_out = false;
+        shell.reader.conv = None;
+        assert_eq!(shell.servo_key_target(&copy, false, None, true, None), None);
+        assert_eq!(shell.servo_key_target(&copy, false, None, false, Some(7)), None);
     }
 
     /// SL-01/SM-01 regression: a shortcut pressed while a Servo page has keyboard focus

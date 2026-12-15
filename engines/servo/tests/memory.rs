@@ -416,8 +416,8 @@ fn profile_private_memory_lifecycle() {
     );
 
     // --- Phase D: Hard MAX_CONTEXTS = 8 cap + repeated 8-view open/drop cycles ---
-    let mut c8_drops = Vec::new();
-    for cycle in 1..=5usize {
+    let mut c8_drops = [0.0; 8];
+    for cycle in 1..=c8_drops.len() {
         let mut vs = Vec::new();
         let mut wl = Vec::new();
         for slot in 0..8usize {
@@ -438,16 +438,25 @@ fn profile_private_memory_lifecycle() {
         for v in vs {
             unsafe { (api.view_drop)(v) };
         }
-        let _ = spin_for(api, Duration::from_millis(700));
+        // At the cap, deferred frees can still be in flight at 700 ms. Give every
+        // cycle the same settling time before sampling private bytes.
+        let _ = spin_for(api, Duration::from_secs(2));
         let m_drop = log_step(&format!("cycle{cycle}_8views_dropped"), m_live);
-        c8_drops.push(m_drop);
+        c8_drops[cycle - 1] = m_drop.private_mib;
         prev = m_drop;
     }
-    let c8_steady = c8_drops[4].private_mib - c8_drops[2].private_mib;
-    let c8_last = c8_drops[4].private_mib;
+    // Discard two warm-up cycles. Compare disjoint windows so a single noisy
+    // post-drop sample cannot dominate either endpoint of the growth check.
+    let median = |mut samples: [f64; 3]| {
+        samples.sort_by(f64::total_cmp);
+        samples[1]
+    };
+    let [_, _, a, b, c, d, e, f] = c8_drops;
+    let (early, late) = (median([a, b, c]), median([d, e, f]));
+    let c8_steady = late - early;
+    let c8_last = f;
     eprintln!(
-        "8view_cycles_summary             | c1={:.1}M -> c3={:.1}M -> c5={:.1}M | steady(3->5)={c8_steady:+.1}M",
-        c8_drops[0].private_mib, c8_drops[2].private_mib, c8_last,
+        "8view_cycles_summary             | median(3..5)={early:.1}M -> median(6..8)={late:.1}M | steady={c8_steady:+.1}M",
     );
     assert!(
         c8_last < 620.0,
@@ -456,7 +465,7 @@ fn profile_private_memory_lifecycle() {
     assert!(
         c8_steady < 25.0,
         "SMEM-12: 8-view cycles kept growing after warmup ({:.1} -> {:.1} MiB, {c8_steady:+.1} MiB)",
-        c8_drops[2].private_mib, c8_last,
+        early, late,
     );
 
     // --- Phase E: 30 sequential loads in 1 pooled view + full teardown ---

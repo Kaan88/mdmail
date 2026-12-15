@@ -1295,7 +1295,7 @@ impl Shell {
         }
         w.place(cx, slot.unwrap_or_default(), place);
         self.rx.place = Some(place);
-        #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+        #[cfg(feature = "servo-reader")]
         self.update_servo_idle_timer(cx, place == Place::Hidden);
         #[cfg(target_os = "macos")]
         if self.background && self.demo {
