@@ -1,6 +1,7 @@
-//! The message pages as composition layers (Windows; `webview/win_layer.rs`): where they go in
-//! each frame, the pointer they get from the window, their cursor, and what happens when the
-//! host's layers are made again or turned off.
+//! The message pages as composition layers (Windows `win_layer.rs` / `win_servo.rs`, Linux
+//! `linux_servo.rs`, macOS `mac_servo.rs`): where they go in each frame, the pointer they get
+//! from the window, their cursor, and what happens when the host's layers are made again or
+//! turned off.
 //!
 //! **In the frame.** A page is put (`MailWeb::put`, `Cx::place_layer`) after the content is
 //! drawn and before anything that lies over it (toasts, the tooltip, dialogs, menus, scrims):
@@ -38,12 +39,15 @@ pub(super) struct PagePointer {
     leaving: bool,
     /// The host's layer work after each present (`Cx::last_layer_frame`), counted for the probe.
     frames: LayerFrames,
-    /// The screen reader's timer is armed.
+    /// The screen reader's timer is armed (Windows only).
+    #[cfg(windows)]
     reader_timer: bool,
 }
 
 /// How often the system's screen reader flag is read while the pages are layers (S9).
+#[cfg(windows)]
 const SCREEN_READER_TIMER: &str = "layers-screen-reader";
+#[cfg(windows)]
 const SCREEN_READER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default, Debug)]
@@ -140,6 +144,48 @@ impl Shell {
         taken
     }
 
+    /// Whether a key/text event should be routed to the focused Servo page rather than
+    /// handled directly by the window (false while replaying a `WebEvent::Key` or while a
+    /// popup/modal covers the window).
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn servo_key_intercepts(&self, over: bool) -> bool {
+        !self.rx.web_key_replay && !over
+    }
+
+    /// Classifies how a window key press is routed when a Servo page has keyboard focus:
+    /// `None` means bypass Servo routing and let `Shell::event` handle the shortcut directly.
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn route_key_for_servo(
+        &self,
+        key: &KeyPress,
+        over: bool,
+        has_keyed_servo: bool,
+    ) -> Option<webview::servo::ServoKeyAction> {
+        if !has_keyed_servo || !self.servo_key_intercepts(over) {
+            return None;
+        }
+        Some(webview::servo::classify_key(key))
+    }
+
+    /// Releases keyboard focus from every Servo page (reader and conversation cards).
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn blur_servo_pages(&mut self) {
+        let mut blurred = false;
+        if let Some(w) = self.web.as_ref().filter(|w| w.servo_has_keyboard()) {
+            w.focus(false);
+            blurred = true;
+        }
+        for (_, w) in self.tagged_card_webs() {
+            if w.servo_has_keyboard() {
+                w.focus(false);
+                blurred = true;
+            }
+        }
+        if blurred {
+            self.rx.web_focus = false;
+        }
+    }
+
     /// The keyboard of a Servo page (`MDMAIL_WEBVIEW=servo`): such a page has no window of its
     /// own, so the window's keys and typed text go to the shown page that has the keyboard, the
     /// window's own shortcuts coming back as they do from a WebView2 page (`MailWeb::servo_key`).
@@ -148,11 +194,14 @@ impl Shell {
     /// True when the event was a page's.
     #[cfg(feature = "servo-reader")]
     pub(super) fn servo_keys(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if !webview::servo_pages() { return false; }
+        if self.rx.web_key_replay || !webview::servo_pages() { return false; }
         let over = self.popups().any() || self.modal_open();
         match event {
-            Event::Key(k) if !over => self.keyed_servo().is_some_and(|w| w.servo_key(k)),
-            Event::Text(t) if !over => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
+            Event::Key(k) => self
+                .keyed_servo()
+                .filter(|_| self.route_key_for_servo(k, over, true).is_some())
+                .is_some_and(|w| w.servo_key(k)),
+            Event::Text(t) if self.servo_key_intercepts(over) => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
             Event::Press { .. } => {
                 let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
                 let at = if webview::layers_active() { self.page_at(cx, point.0, point.1) } else { None };
@@ -171,6 +220,55 @@ impl Shell {
         }
     }
 
+    /// Servo finished bounded off-UI-thread initialization (`servo::warm_up` / `begin_engine_init`):
+    /// NEVER replaces a reader or card that is currently showing (no mid-reading migration).
+    /// Only wakes a plain-text reader that had no system webview available while Servo was
+    /// transiently starting (Linux Servo-only or Wayland); otherwise Servo takes over on the
+    /// next message or conversation opened (`upgrade_reader_to_servo_on_open`).
+    #[cfg(feature = "servo-reader")]
+    pub(crate) fn servo_init_ready(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !webview::servo_ready() { return; }
+        #[cfg(windows)]
+        if self.rx.web_start.is_some() { return; }
+        if self.web.is_none() && self.reader.is_ready() && !self.reader.html {
+            self.reader_resume_html(cx);
+        } else {
+            cx.request_redraw_all();
+        }
+    }
+
+    /// Called only when opening a different message (`open_message_in`): if Servo finished
+    /// initializing while an earlier message was read in the system engine, retire the old
+    /// system reader and card views now so the newly opened message/conversation uses Servo.
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn upgrade_reader_to_servo_on_open(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !webview::servo_ready() { return; }
+        let mut changed = false;
+        #[cfg(windows)]
+        if self.rx.web_start.take().is_some() {
+            self.timers.cancel(Timer::WebStart);
+            changed = true;
+        }
+        if self.web.as_ref().is_some_and(|w| !w.is_servo()) {
+            if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.web_gen = webview::next_reader_gen();
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+            self.rx.web_focus = false;
+            self.rx.page_keys = Default::default();
+            self.reader.html = false;
+            changed = true;
+        }
+        if self.release_non_servo_cards(cx) {
+            changed = true;
+        }
+        if changed {
+            self.rx.page_ptr = PagePointer::default();
+        }
+    }
+
     /// Servo stopped (a page crashed): every Servo page goes, and the pages are made again with
     /// the system engine: the open message's at once (its text shows while WebView2 starts), the
     /// cards' when they are next shown.
@@ -185,6 +283,7 @@ impl Shell {
         let mut any = false;
         if self.web.as_ref().is_some_and(MailWeb::is_servo) {
             if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.web_gen = webview::next_reader_gen();
             self.rx.shell_ready = false;
             self.rx.place = None;
             self.rx.page_on = None;
@@ -211,8 +310,20 @@ impl Shell {
     /// their slots, where the pointer is among them, and what the last frame drew over them.
     pub(super) fn layers_state(&self) -> Value {
         let pages: Vec<Value> = self.shown_pages().into_iter().map(|(r, s)| json!({"page": format!("{r:?}"), "slot": [s.x, s.y, s.w, s.h]})).collect();
+        #[cfg(windows)]
+        let (mode, holds, keyboard_wait) = (
+            webview::win_layer::status(),
+            webview::win_layer::holds(),
+            webview::win_layer::keyboard_wait().map(|(ms, n)| json!({"ms": ms, "new_windows": n})),
+        );
+        #[cfg(not(windows))]
+        let (mode, holds, keyboard_wait) = (
+            if webview::layers_active() { "layers".to_string() } else { "windowed".to_string() },
+            (0u64, 0u64, 0u64),
+            Option::<Value>::None,
+        );
         json!({
-            "mode": webview::win_layer::status(),
+            "mode": mode,
             "servo": webview::servo_status(),
             "reader_layered": self.web.as_ref().is_some_and(MailWeb::layered),
             "pages": pages,
@@ -220,8 +331,8 @@ impl Shell {
             "held": self.rx.page_ptr.route.held().map(|r| format!("{r:?}")),
             "window_buttons": self.rx.page_ptr.route.win_buttons(),
             "frames": { "committed": self.rx.page_ptr.frames.committed, "whole": self.rx.page_ptr.frames.whole },
-            "holds": webview::win_layer::holds(),
-            "keyboard_wait": webview::win_layer::keyboard_wait().map(|(ms, n)| json!({"ms": ms, "new_windows": n})),
+            "holds": holds,
+            "keyboard_wait": keyboard_wait,
             "ground": self.web.as_ref().map(|w| { let g = w.ground(); format!("#{:02x}{:02x}{:02x}", g[0], g[1], g[2]) }),
         })
     }
@@ -238,13 +349,14 @@ impl Shell {
             },
             // the fallback in the middle of a session (a failed layer, a screen reader): every
             // page that is a layer goes and is made again windowed
+            #[cfg(windows)]
             "give-up" => {
                 webview::win_layer::give_up("asked for (automation)");
                 self.layers_check(cx);
                 "ok".into()
             }
             // the Servo crash fallback in the middle of a session: every Servo page goes and is
-            // made again with WebView2
+            // made again with the system engine
             #[cfg(feature = "servo-reader")]
             "servo-crash" => {
                 if webview::servo::stopped("asked for (automation)") {
@@ -282,9 +394,12 @@ impl Shell {
     /// paints a larger size: `win_layer::Sizer`), the pages take the sizes their slots got in it.
     pub(super) fn layers_presented(&mut self, cx: &mut Cx<'_, Msg>) {
         if !webview::layers_active() { return; }
-        webview::win_layer::presented(cx);
-        // a page is on screen: the screen reader's flag is read while it is (`layers_timer`)
-        self.arm_screen_reader_timer(cx);
+        #[cfg(windows)]
+        {
+            webview::win_layer::presented(cx);
+            // a page is on screen: the screen reader's flag is read while it is (`layers_timer`)
+            self.arm_screen_reader_timer(cx);
+        }
         // for the probe: how many frames had layer work, and how many carried the whole frame
         if let Some(f) = cx.last_layer_frame().filter(|f| Some(f.frame) != self.rx.page_ptr.frames.last) {
             let n = &mut self.rx.page_ptr.frames;
@@ -294,8 +409,8 @@ impl Shell {
         }
     }
 
-    /// The host made its layers again (a lost graphics device): every page takes its new target.
-    /// A page that cannot turns the layers off: the pages are made again as windowed ones.
+    /// The host made its layers again (a lost graphics device or rebuild): every page takes its
+    /// new target. A page that cannot turns the layers off and falls back to the system engine.
     pub(super) fn layers_rebuilt(&mut self, cx: &mut Cx<'_, Msg>) {
         let mut failed = None;
         let mut webs: Vec<&MailWeb> = self.web.iter().collect();
@@ -304,13 +419,23 @@ impl Shell {
         for w in webs {
             if let Err(e) = w.reattach(cx) { failed = Some(e); }
         }
-        if let Some(e) = failed { webview::win_layer::give_up(&format!("the layers could not be made again: {e}")); }
-        self.layers_check(cx);
+        #[cfg(windows)]
+        {
+            if let Some(e) = failed { webview::win_layer::give_up(&format!("the layers could not be made again: {e}")); }
+            self.layers_check(cx);
+        }
+        #[cfg(all(not(windows), feature = "servo-reader"))]
+        if let Some(e) = failed {
+            if webview::servo::stopped(&format!("the layers could not be made again: {e}")) {
+                self.servo_check(cx);
+            }
+        }
         cx.request_redraw_all();
     }
 
     /// Layers were turned off (a layer failed, or a screen reader started): every page that is
     /// still a layer goes, and is made again as a windowed page when it is next needed.
+    #[cfg(windows)]
     pub(crate) fn layers_check(&mut self, cx: &mut Cx<'_, Msg>) {
         if webview::win_layer::wanted() { return; }
         // the keyboard comes out of a reader or card page that goes (a screen reader started
@@ -324,6 +449,7 @@ impl Shell {
         let mut any = false;
         if self.web.as_ref().is_some_and(MailWeb::layered) {
             if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.web_gen = webview::next_reader_gen();
             self.rx.shell_ready = false;
             self.rx.place = None;
             if self.reader.html && self.reader.is_ready() {
@@ -346,6 +472,7 @@ impl Shell {
 
     /// A screen reader started while the pages are layers: their text is out of its reach
     /// (S9), so the pages become windowed ones.
+    #[cfg(windows)]
     pub(super) fn layers_screen_reader(&mut self, cx: &mut Cx<'_, Msg>) {
         if webview::layers_active() && !webview::win_layer::forced() && webview::win_layer::screen_reader() {
             webview::win_layer::give_up("a screen reader started");
@@ -356,6 +483,7 @@ impl Shell {
     /// The screen reader's timer: a reader started while the window has the keyboard sends the
     /// window nothing (the toolkit passes no `WM_SETTINGCHANGE` on), so while the pages are
     /// layers the system's flag is read every [`SCREEN_READER_EVERY`]. True when `name` is it.
+    #[cfg(windows)]
     pub(super) fn layers_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         if name == webview::win_layer::HOLD_TIMER { webview::win_layer::hold_timer(cx); return true; }
         if name != SCREEN_READER_TIMER { return false; }
@@ -368,6 +496,7 @@ impl Shell {
     /// Armed only while a page shows in a window that is on screen: with no page shown (another
     /// view, nothing open) or the window minimised or in the tray it stops, and the next frame
     /// that shows a page arms it again. (A focus coming back reads the flag at once: `event`.)
+    #[cfg(windows)]
     fn arm_screen_reader_timer(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.rx.page_ptr.reader_timer || !webview::layers_active() || webview::win_layer::forced() { return; }
         if !screen_reader_watch(!self.shown_pages().is_empty(), cx.hidden(), cx.window().is_minimized() == Some(true)) { return; }
@@ -378,6 +507,7 @@ impl Shell {
 
 /// Whether the screen reader's flag is read every [`SCREEN_READER_EVERY`]: while a page shows
 /// in a window on screen.
+#[cfg(any(windows, test))]
 fn screen_reader_watch(page_shown: bool, hidden: bool, minimised: bool) -> bool { page_shown && !hidden && !minimised }
 
 #[cfg(test)]
@@ -388,5 +518,152 @@ mod tests {
         assert!(!super::screen_reader_watch(false, false, false), "no page shown");
         assert!(!super::screen_reader_watch(true, true, false), "in the tray");
         assert!(!super::screen_reader_watch(true, false, true), "minimised");
+    }
+
+    /// SL-11 regression: overlay parking is computed from the backends actually visible in the
+    /// active view, not solely from the global `layers_active()` flag.
+    #[test]
+    fn overlay_parking_tracks_visible_non_layered_backends() {
+        use crate::ui::window::reading::overlays_needed_for_visible_backends as need;
+        // Global layers off: always compute overlays.
+        assert!(need(false, false, false, true, false, false));
+        // Layers active globally, all visible mail views layered: no parking needed.
+        assert!(!need(true, false, false, true, false, false));
+        // Layers active globally, but reader fell back to non-layered system engine: MUST park!
+        assert!(need(true, false, false, true, true, false));
+        // Layers active globally, reader layered but a visible card is non-layered: MUST park!
+        assert!(need(true, false, false, true, false, true));
+        // Layers active globally, Files pane with non-layered preview: MUST park!
+        assert!(need(true, true, true, false, false, false));
+        // Layers active globally, Files pane with layered preview: no parking needed.
+        assert!(!need(true, true, false, false, true, true));
+        // Layers active globally, other pane (e.g. Settings): no webviews visible.
+        assert!(!need(true, false, true, false, true, true));
+    }
+
+    /// SL-16 regression: queued `WebEvent`s from a retired reader generation are dropped
+    /// while current-generation and untagged (`0`) events continue through.
+    #[test]
+    fn retired_reader_generation_events_are_dropped() {
+        use crate::ui::window::reading::web_event_accepts_gen;
+        assert!(web_event_accepts_gen(5, 5), "current reader generation accepted");
+        assert!(web_event_accepts_gen(5, 0), "untagged synthetic/automation event accepted");
+        assert!(!web_event_accepts_gen(5, 4), "stale retired reader generation dropped");
+        assert!(!web_event_accepts_gen(5, 6), "mismatched future generation dropped");
+    }
+
+    /// SL-01/SM-01 regression: a shortcut pressed while a Servo page has keyboard focus
+    /// (accelerator such as Ctrl+F / Ctrl+K / Escape, or a single-key shortcut bounced back
+    /// from the shell as `WebEvent::Key`) must bypass `servo_keys` when replayed into
+    /// `Shell::event` and fire the app command exactly once rather than looping forever.
+    #[cfg(feature = "servo-reader")]
+    #[test]
+    fn servo_shortcuts_dispatch_once_without_looping() {
+        use std::collections::VecDeque;
+        use mdshared_ui::host::KeyPress;
+        use mdshared_ui::keys::{KeyName, Mods};
+        use crate::shortcuts::{self, Action, Place};
+        use crate::ui::webview::{self, servo::ServoKeyAction, WebEvent};
+        use crate::ui::window::{reading::replay_web_key_press, Shell};
+
+        let mut shell = Shell::new(true);
+
+        // Drives the real Shell::route_key_for_servo (called by Shell::servo_keys) ->
+        // WebEvent::Key -> replay_web_key_press + Shell::run_with_web_key_replay ->
+        // shortcuts::resolve_key chain while a Servo page continuously holds keyboard focus.
+        let run_press = |shell: &mut Shell, initial: KeyPress, page_ipc: Option<&str>| -> Vec<(KeyPress, Action)> {
+            let mut web_events: VecDeque<WebEvent> = VecDeque::new();
+            let mut app_commands: Vec<(KeyPress, Action)> = Vec::new();
+            let mut pending_shell_events: VecDeque<(KeyPress, bool)> = VecDeque::from([(initial, false)]);
+            let mut steps = 0usize;
+
+            while let Some((press, is_replay)) = pending_shell_events.pop_front() {
+                steps += 1;
+                assert!(steps <= 8, "shortcut looped back into Servo instead of executing once");
+                let mut dispatch_event = |sh: &mut Shell, k: KeyPress| {
+                    match sh.route_key_for_servo(&k, false, true) {
+                        Some(ServoKeyAction::Accelerator { name, mods, repeat }) => {
+                            web_events.push_back(WebEvent::Key { name, mods, repeat });
+                        }
+                        Some(ServoKeyAction::Copy) => {}
+                        Some(ServoKeyAction::Page) => {
+                            // Page shell JS intercepts single-key shortcuts and posts `key:` via IPC.
+                            if let Some(spec) = page_ipc {
+                                let ev = webview::page_key(spec).expect("valid shell page_key");
+                                web_events.push_back(ev);
+                            }
+                        }
+                        None => {
+                            // Bypassed Servo routing: reaches Shell::event -> shortcuts::resolve_key.
+                            let action = k.name.as_ref().map_or(Action::Pass, |name| {
+                                shortcuts::resolve_key(Place::Mail, sh.key_ctx(), name, k.mods)
+                            });
+                            app_commands.push((k, action));
+                        }
+                    }
+                };
+
+                if is_replay {
+                    shell.run_with_web_key_replay(|sh| dispatch_event(sh, press));
+                } else {
+                    dispatch_event(shell, press);
+                }
+
+                // Drain queued WebEvent::Key deliveries (exact replay_web_key_press used by Shell::web_event).
+                while let Some(ev) = web_events.pop_front() {
+                    if let WebEvent::Key { name, mods, repeat } = ev {
+                        pending_shell_events.push_back((replay_web_key_press(name, mods, repeat), true));
+                    }
+                }
+            }
+            assert!(!shell.rx.web_key_replay, "replay flag must reset after dispatch");
+            app_commands
+        };
+
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+
+        // 1. Ctrl+F (accelerator -> FocusSearch)
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Char('f')), mods: ctrl, text: None, repeat: false },
+            None,
+        );
+        assert_eq!(cmds.len(), 1, "Ctrl+F must dispatch exactly one command");
+        assert_eq!(cmds[0].0.name, Some(KeyName::Char('f')));
+        assert_eq!(cmds[0].0.mods, ctrl);
+        assert_eq!(cmds[0].1, Action::FocusSearch);
+
+        // 2. Ctrl+K (accelerator -> Palette)
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Char('k')), mods: ctrl, text: None, repeat: false },
+            None,
+        );
+        assert_eq!(cmds.len(), 1, "Ctrl+K must dispatch exactly one command");
+        assert_eq!(cmds[0].0.name, Some(KeyName::Char('k')));
+        assert_eq!(cmds[0].0.mods, ctrl);
+        assert_eq!(cmds[0].1, Action::Palette);
+
+        // 3. Escape (accelerator -> Shell::key Escape handler)
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Escape), mods: Mods::default(), text: None, repeat: false },
+            None,
+        );
+        assert_eq!(cmds.len(), 1, "Escape must dispatch exactly one command");
+        assert_eq!(cmds[0].0.name, Some(KeyName::Escape));
+        assert_eq!(cmds[0].0.mods, Mods::default());
+
+        // 4. Single-key shortcut (`j`, forwarded to Servo page -> shell posts `|j` -> WebEvent::Key -> Move(1))
+        let cmds = run_press(
+            &mut shell,
+            KeyPress { name: Some(KeyName::Char('j')), mods: Mods::default(), text: Some("j".into()), repeat: false },
+            Some("|j"),
+        );
+        assert_eq!(cmds.len(), 1, "single-key shortcut must dispatch exactly one command");
+        assert_eq!(cmds[0].0.name, Some(KeyName::Char('j')));
+        assert_eq!(cmds[0].0.mods, Mods::default());
+        assert_eq!(cmds[0].0.text.as_deref(), Some("j"));
+        assert_eq!(cmds[0].1, Action::Move(1));
     }
 }

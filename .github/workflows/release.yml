@@ -155,22 +155,32 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev squashfs-tools
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang cmake hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev squashfs-tools libegl1 libegl-mesa0 libgl1-mesa-dri
       - name: Version from the tag
         run: |
           v="${GITHUB_REF_NAME#v}"
           sed -i "0,/^version = \".*\"/s//version = \"${v}\"/" Cargo.toml
+      - name: Build and test the Servo message engine
+        working-directory: engines/servo
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          cargo build --release --locked -j 4
+          cargo test --release --locked -j 4
       - name: Test
-        run: cargo test --release -j 4
+        env:
+          MDMAIL_SERVO_LIBRARY: ${{ github.workspace }}/engines/servo/target/release/libmdmail_servo.so
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          cargo test --release --features servo-reader -j 4
       - name: Build
-        run: cargo build --release -j 4
+        run: cargo build --release --features servo-reader -j 4
       - name: .deb
         run: |
           cargo install cargo-deb --locked
           mkdir -p dist
-          cargo deb --no-build --output dist/
+          cargo deb --no-build --variant servo --output dist/
       - name: AppImage
-        run: bash packaging/linux/make-appimage.sh dist "${GITHUB_REF_NAME#v}"
+        run: bash packaging/linux/make-appimage.sh dist "${GITHUB_REF_NAME#v}" engines/servo/target/release/libmdmail_servo.so
       - uses: actions/upload-artifact@v7
         with:
           name: linux
@@ -189,12 +199,19 @@ jobs:
           test "$(uname -m)" = arm64
           v="${GITHUB_REF_NAME#v}"
           sed -i '' "s/^version = \".*\"/version = \"${v}\"/" Cargo.toml
+      - name: Build and test the Servo message engine
+        working-directory: engines/servo
+        run: |
+          cargo build --release --locked -j 4
+          cargo test --release --locked -j 4
       - name: Test
-        run: cargo test --release -j 4
+        env:
+          MDMAIL_SERVO_LIBRARY: ${{ github.workspace }}/engines/servo/target/release/libmdmail_servo.dylib
+        run: cargo test --release --features servo-reader -j 4
       - name: Build
-        run: cargo build --release -j 4
+        run: cargo build --release --features servo-reader -j 4
       - name: App bundle, ZIP and DMG
-        run: bash packaging/macos/make-bundle.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}"
+        run: bash packaging/macos/make-bundle.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}" engines/servo/target/release/libmdmail_servo.dylib
       - uses: actions/upload-artifact@v7
         with:
           name: macos

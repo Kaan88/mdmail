@@ -1639,11 +1639,18 @@ impl Settings {
                         "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\". Notifications may appear on your lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
-                // the Servo reader is in the Windows build only (feature `servo-reader`)
-                if tab == "reading" && cfg!(all(windows, feature = "servo-reader")) {
+                // the opt-in Servo reader (feature `servo-reader`)
+                if tab == "reading" && cfg!(feature = "servo-reader") {
                     out.push(row("section", "", "Message engine", "What draws messages. Servo is built into mdmail; it is new, so some messages may look different. A change applies when mdmail starts again."));
                     let servo = self.prefs.get(MESSAGE_ENGINE_KEY).and_then(Value::as_i64) == Some(1);
-                    out.push(select(MESSAGE_ENGINE_KEY, "Message engine", "System uses Microsoft Edge WebView2. While a screen reader runs, messages use the system engine.", &["System (default)", "Servo (experimental)"], i32::from(servo)));
+                    let desc = if cfg!(windows) {
+                        "System uses Microsoft Edge WebView2. While a screen reader runs, messages use the system engine."
+                    } else if cfg!(target_os = "macos") {
+                        "System uses Apple WebKit (WKWebView)."
+                    } else {
+                        "System uses WebKitGTK."
+                    };
+                    out.push(select(MESSAGE_ENGINE_KEY, "Message engine", desc, &["System (default)", "Servo (experimental)"], i32::from(servo)));
                 }
                 if tab == "message_list" {
                     let active = self.hover_actions();

@@ -45,6 +45,8 @@ pub enum TAct {
     Unused,
     /// Save the task edits and let the window continue Tab navigation.
     PatchAndTab(String, Map<String, Value>),
+    /// Return to the task list in compact mode (keep the row marked and blink it once).
+    Back,
     Close,
     /// Ask to delete the task (its id).
     Delete(String),
@@ -59,7 +61,7 @@ pub enum TAct {
 enum PFoc { None, Title, Due, DueTime, Step, Notes, RetryNotes }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, AddSubtask, Parent, StepField, Notes, RetryNotes }
+enum PHit { Back, Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, AddSubtask, Parent, StepField, Notes, RetryNotes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum DropKind { List, Repeat, Reminder, Status, Parent }
@@ -102,7 +104,12 @@ pub struct TaskPanel {
     step_in: FieldInput,
     pub notes: TextArea,
     pub notes_rect: Rect,
-    notes_failed: bool,
+    /// Trimmed rejected notes text waiting for explicit Retry (excluded from automatic flush
+    /// until the user clicks Retry or edits the notes text).
+    notes_failed: Option<String>,
+    /// Set when the user edits a failed note back to the acknowledged text, so the page can clear
+    /// its stored failed draft without issuing a server write.
+    cleared_failed_notes: bool,
     alert: i32,
     progress: i32,
     focus: PFoc,
@@ -120,6 +127,12 @@ pub struct TaskPanel {
     content_h: f32,
     today: NaiveDate,
     first_weekday: u8,
+    compact: bool,
+    /// Values the panel opened with (master form), so unopened/untouched fields never mask
+    /// recurring occurrence overrides in the list preview.
+    opened_title: String,
+    opened_notes: String,
+    opened_priority: i32,
 }
 
 fn date_of(d: NaiveDate) -> Date { Date::new(d.year(), d.month() as u8, d.day() as u8).unwrap_or_else(|| Date::from_days(0)) }
@@ -152,14 +165,83 @@ impl TaskPanel {
         TaskPanel {
             id: t.id.clone(), tick_target: t.tick_target.clone(), base: f.clone(), title, done: f.progress == 2, pending_completion: false, saving_completion: false,
             due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: None, cleared_failed_notes: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
-            scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
+            scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 }, compact: false,
+            opened_title: f.title.clone(), opened_notes: f.notes.clone(), opened_priority: f.priority,
         }
     }
 
-    /// Nothing typed or chosen is waiting to be written.
-    pub fn is_clean(&self) -> bool { self.form() == self.base }
+    /// The live title currently typed in the panel (for reflecting edits in the list row).
+    pub fn live_title(&self) -> &str { self.title.text() }
+    /// The live notes currently typed in the panel (for reflecting edits in the list row).
+    pub fn live_notes(&self) -> &str { self.notes.text() }
+    /// The live priority currently selected in the panel (1 = High, 2 = Normal, 3 = Low, 0 = None).
+    pub fn live_priority(&self) -> i32 { self.priority }
+    /// Whether each field has been edited away from what the panel opened with.
+    pub fn title_edited(&self) -> bool { self.title.text().trim() != self.opened_title.trim() }
+    pub fn notes_edited(&self) -> bool { self.notes.text().trim() != self.opened_notes.trim() }
+    pub fn priority_edited(&self) -> bool { self.priority != self.opened_priority }
+
+    /// Advance the panel's baseline and opened_* reference for fields that have been dispatched
+    /// or acknowledged, leaving any newer unsaved edits in the fields untouched.
+    pub(super) fn advance_baseline(&mut self, title: Option<&str>, notes: Option<&str>, priority: Option<i32>) {
+        if let Some(t) = title {
+            let t = t.trim().to_string();
+            self.base.title = t.clone();
+            self.opened_title = t;
+        }
+        if let Some(n) = notes {
+            let n = n.trim().to_string();
+            self.base.notes = n.clone();
+            self.opened_notes = n;
+        }
+        if let Some(p) = priority {
+            let p = p.clamp(0, 3);
+            self.base.priority = p;
+            self.opened_priority = p;
+        }
+    }
+
+    /// Revert a single field after its write failed, touching the visible control ONLY if it
+    /// still holds `sent` (the user has not changed it since that write was sent).
+    pub(super) fn revert_field_title(&mut self, sent: &str, previous: &str) {
+        if self.title.text().trim() == sent.trim() {
+            self.title.field_mut().set_text(previous);
+        }
+        self.base.title = previous.trim().to_string();
+        self.opened_title = previous.trim().to_string();
+    }
+
+    pub(super) fn revert_field_notes(&mut self, sent: &str, previous: &str) {
+        if self.notes_failed.is_none() && self.notes.text().trim() == sent.trim() {
+            self.notes.set_text(previous);
+        }
+        self.base.notes = previous.trim().to_string();
+        self.opened_notes = previous.trim().to_string();
+    }
+
+    pub(super) fn revert_field_priority(&mut self, sent: i32, previous: i32) {
+        let prev = previous.clamp(0, 3);
+        if self.priority == sent.clamp(0, 3) {
+            self.priority = prev;
+        }
+        self.base.priority = prev;
+        self.opened_priority = prev;
+    }
+
+    /// Nothing typed or chosen is waiting to be written (trailing whitespace on title/notes is
+    /// normalised to match what JMAP writes).
+    pub fn is_clean(&self) -> bool {
+        if self.notes_failed.is_some() { return false; }
+        let mut cur = self.form();
+        let mut base = self.base.clone();
+        cur.title = cur.title.trim().to_string();
+        cur.notes = cur.notes.trim().to_string();
+        base.title = base.title.trim().to_string();
+        base.notes = base.notes.trim().to_string();
+        cur == base
+    }
     /// The state last written.
     pub fn written(&self) -> &TaskForm { &self.base }
     pub(super) fn sync_progress(&mut self, item: &TaskItem) {
@@ -208,7 +290,12 @@ impl TaskPanel {
         self.pressed = None;
         let was = self.focus;
         self.focus = PFoc::None;
-        if matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) { self.commit_step_text(); return self.flush(); }
+        if matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) {
+            self.commit_step_text();
+            let act = self.flush();
+            if matches!(act, TAct::None) && self.cleared_failed_notes { return TAct::Redraw; }
+            return act;
+        }
         TAct::None
     }
 
@@ -249,7 +336,7 @@ impl TaskPanel {
     pub fn summary(&self) -> Value {
         let f = self.form();
         serde_json::json!({"id": self.id, "title": f.title, "done": self.status() == 2, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
-            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": self.status(), "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
+            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": self.status(), "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed.is_some(), "focus": format!("{:?}", self.focus)})
     }
 
     // ---- the automation channel and tests set the fields as hands would ----
@@ -308,29 +395,54 @@ impl TaskPanel {
     /// their text until acknowledgement and restores this baseline if the write fails.
     pub(super) fn set_notes_base(&mut self, notes: &str) { self.base.notes = notes.into(); }
 
-    pub(super) fn notes_failed(&mut self, acknowledged: &str) {
+    pub(super) fn notes_failed(&mut self, acknowledged: &str, rejected: &str) {
         self.set_notes_base(acknowledged);
-        self.notes_failed = true;
+        self.notes_failed = Some(rejected.trim().to_owned());
+        self.cleared_failed_notes = false;
     }
 
-    pub(super) fn notes_submitted(&mut self) { self.notes_failed = false; }
+    pub(super) fn notes_submitted(&mut self) {
+        self.notes_failed = None;
+        self.cleared_failed_notes = false;
+    }
+
+    pub(super) fn take_cleared_failed_notes(&mut self) -> bool {
+        std::mem::take(&mut self.cleared_failed_notes)
+    }
 
     pub(super) fn retry_notes(&mut self) -> TAct {
-        if self.locked || !self.notes_failed { return TAct::Redraw; }
+        if self.locked || self.notes_failed.is_none() { return TAct::Redraw; }
         let text = self.notes.text().trim().to_owned();
         self.set_notes_base(&text);
-        self.notes_failed = false;
+        self.notes_failed = None;
+        self.cleared_failed_notes = false;
         self.focus = PFoc::None;
         TAct::Patch(self.id.clone(), serde_json::Map::from_iter([("description".into(), serde_json::json!(text))]))
     }
 
-    /// The changes since the last submission.
+    /// The changes since the last submission. A failed, unchanged note stays out of automatic
+    /// flushes until the user clicks Retry or edits the note text; reverting it back to the
+    /// acknowledged value clears the failed state without a server write.
     pub fn flush(&mut self) -> TAct {
         if self.locked { return TAct::None; }
-        let cur = self.form();
+        let mut cur = self.form();
+        if self.notes_failed.is_some() && cur.notes.trim() == self.base.notes.trim() {
+            self.notes_failed = None;
+            self.cleared_failed_notes = true;
+        } else if self.notes_failed.as_deref().is_some_and(|rejected| cur.notes.trim() == rejected) {
+            cur.notes = self.base.notes.clone();
+        }
         let patch = cal_extra::task_patch(&self.base, &cur, &crate::platform::local_tz());
         if patch.is_empty() { return TAct::None; }
-        self.base = TaskForm { title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.clone() }, ..cur };
+        if patch.contains_key("description") {
+            self.notes_failed = None;
+            self.cleared_failed_notes = false;
+        }
+        self.base = TaskForm {
+            title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.trim().to_string() },
+            notes: cur.notes.trim().to_string(),
+            ..cur
+        };
         // what the server now holds, so a start keeps following the due date
         if let Some(s) = patch.get("start") { self.base.start = s.as_str().unwrap_or("").into(); }
         if let Some(d) = patch.get("due") { self.base.due_raw = d.as_str().unwrap_or("").into(); }
@@ -359,7 +471,7 @@ impl TaskPanel {
     fn hit_at(&self, x: f32, y: f32) -> Option<PHit> {
         let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         match h {
-            Some(PHit::Close | PHit::Delete) => h,
+            Some(PHit::Back | PHit::Close | PHit::Delete) => h,
             Some(_) if !self.body.contains(x, y) => None,
             h => h,
         }
@@ -394,7 +506,7 @@ impl TaskPanel {
             if o == Outcome::Changed { return self.flush_idle(); }
         }
         // leaving a text field writes what was typed
-        if was != new_focus && matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) && !matches!(h, Some(PHit::Close | PHit::Delete | PHit::RetryNotes)) {
+        if was != new_focus && matches!(was, PFoc::Title | PFoc::Notes | PFoc::Step) && !matches!(h, Some(PHit::Back | PHit::Close | PHit::Delete | PHit::RetryNotes)) {
             self.commit_step_text();
             if let TAct::Patch(i, p) = self.flush() { return TAct::Patch(i, p); }
         }
@@ -409,6 +521,7 @@ impl TaskPanel {
         let Some(p) = self.pressed.take() else { return TAct::Redraw };
         if self.hit_at(x, y).as_ref() != Some(&p) { return TAct::Redraw; }
         match p {
+            PHit::Back => { self.commit_step_text(); return TAct::Back; }
             PHit::Close => { self.commit_step_text(); return TAct::Close; }
             PHit::Delete => return TAct::Delete(self.id.clone()),
             PHit::RetryNotes => return self.retry_notes(),
@@ -596,7 +709,7 @@ impl TaskPanel {
         if self.shows_parent() { order.push((Dropdown(DropKind::Parent), PHit::Parent)); }
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
-        if self.notes_failed && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
+        if self.notes_failed.is_some() && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
         let current = from.map_or(Field(self.focus), Dropdown);
         let at = order.iter().position(|(stop, _)| *stop == current);
         let next = match (at, back) {
@@ -659,7 +772,7 @@ impl TaskPanel {
                 KeyName::Escape => self.focus = PFoc::None,
                 _ => {}
             },
-            PFoc::None => { if *name == KeyName::Escape { return TAct::Close; } return TAct::Unused; }
+            PFoc::None => { if *name == KeyName::Escape { return if self.compact { TAct::Back } else { TAct::Close }; } return TAct::Unused; }
         }
         TAct::Redraw
     }
@@ -687,19 +800,25 @@ impl TaskPanel {
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics, focused: bool, today: NaiveDate, compact: bool) {
         self.today = today;
+        self.compact = compact;
         self.rect = r;
         self.hits.clear();
         let labels = self.labels();
         p.fill(r, pal.page);
-        p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
+        if !compact {
+            p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
+        }
         // the head stays; the rest scrolls
         let mut right = r.right() - 8.0;
         if compact {
-            let back = Rect::new(r.x + 12.0, r.y + 10.0, 76.0, 32.0);
-            let ix = super::kit::Ix::of(self.hover == Some(PHit::Close), self.pressed == Some(PHit::Close));
+            let back_w = (76.0 * m.text_scale.max(1.0)).max(p.measure(Face::Ui, m.text, "Back") + 40.0);
+            let back = Rect::new(r.x + 12.0, r.y + 10.0, back_w, 32.0);
+            let ix = super::kit::Ix::of(self.hover == Some(PHit::Back), self.pressed == Some(PHit::Back));
             super::kit::button(p, pal, super::kit::key("task-back"), back, Some(icons::BACK), "Back", super::kit::Role::Subtle, ix);
-            self.hits.push((PHit::Close, back));
-            p.text(Face::Semibold, m.text, back.right() + 14.0, back.cy(), "Task", pal.text, 120.0);
+            self.hits.push((PHit::Back, back));
+            let title_x = back.right() + 14.0;
+            let title_w = (right - 36.0 - title_x).max(0.0);
+            p.text(Face::Semibold, m.text, title_x, back.cy(), "Task", pal.text, title_w);
         } else {
             p.text(Face::Semibold, m.text, r.x + 16.0, r.y + 26.0, "Task", pal.text, 120.0);
             let close = Rect::new(right - 32.0, r.y + 10.0, 32.0, 32.0);
@@ -829,7 +948,7 @@ impl TaskPanel {
         }
         y += 8.0;
         // notes
-        if self.notes_failed {
+        if self.notes_failed.is_some() {
             let retry = Rect::new(x0 + iw - 64.0, y, 64.0, 26.0);
             p.text(Face::Ui, m.text_small, x0, retry.cy(), "Notes could not be saved.", pal.danger, (iw - 72.0).max(0.0));
             if !self.locked {

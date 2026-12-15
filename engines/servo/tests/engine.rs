@@ -150,8 +150,32 @@ fn the_engine_shows_a_page_and_keeps_it_in() {
     let at = |x: u32, y: u32| &px[(y * frame.stride + x * 4) as usize..][..4];
     assert_eq!(at(200, 250), [0, 0, 255, 255], "bottom of the page is its red background");
 
-    // a new page with remote content allowed reaches the server
+    // SL-03/SM-03 regression: switching from a blocked document to an allowed document must
+    // never open the HTTP(S) gate for a still-alive blocked document or its delayed fetches.
+    let blocked_server = Server::new();
+    let blocked_url_now = format!("http://127.0.0.1:{}/leak-before-load.png", blocked_server.port);
+    let blocked_url_delayed = format!("http://127.0.0.1:{}/leak-delayed.png", blocked_server.port);
     unsafe { (api.set_remote)(view, true) };
+    // Even after set_remote(true), the already-loaded blocked document must still be refused,
+    // including a delayed fetch scheduled right across the blocked -> allowed load boundary.
+    let leak_js = format!(
+        "(function(){{var a=new Image();a.src={blocked_url_now:?};setTimeout(function(){{var b=new Image();b.src={blocked_url_delayed:?}}},40);}})()",
+    );
+    script(api, view, &leak_js, 0);
+    let wait_before = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < wait_before {
+        unsafe { (api.spin)() };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(blocked_server.hits(), 0, "set_remote(true) must not unlock an already-loaded blocked document");
+
+    // Also arm a delayed fetch right before `load()` so it races across the blocked -> allowed switch.
+    let race_url = format!("http://127.0.0.1:{}/leak-across-switch.png", blocked_server.port);
+    let race_js = format!("setTimeout(function(){{var c=new Image();c.src={race_url:?}}},20)");
+    script(api, view, &race_js, 0);
+
+    // a new page with remote content allowed reaches its server in a fresh WebView while any
+    // delayed request from the previous blocked document stays blocked
     let serial = load(api, view, &page);
     assert_eq!(serial, 2);
     // (the page does not finish loading: the server never answers)
@@ -162,7 +186,28 @@ fn the_engine_shows_a_page_and_keeps_it_in() {
         hits += server.hits();
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(hits > 0, "remote content loads once it is allowed");
+    assert!(hits > 0, "remote content loads once a new allowed document is loaded");
+    let settle_leak = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < settle_leak {
+        unsafe { (api.spin)() };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(blocked_server.hits(), 0, "delayed request across blocked -> allowed must stay blocked");
+
+    // revoking remote content closes the active document's gate immediately
+    let revoked_server = Server::new();
+    unsafe { (api.set_remote)(view, false) };
+    let revoke_js = format!(
+        "(function(){{var i=new Image();i.src=\"http://127.0.0.1:{}/revoked.png\";}})()",
+        revoked_server.port
+    );
+    script(api, view, &revoke_js, 0);
+    let settle_revoke = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < settle_revoke {
+        unsafe { (api.spin)() };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(revoked_server.hits(), 0, "set_remote(false) must tighten the active document immediately");
 
     // resize: the next frame has the new size
     unsafe { (api.resize)(view, 200, 100, 1.0) };
