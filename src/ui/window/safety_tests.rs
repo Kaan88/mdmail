@@ -72,6 +72,7 @@ fn a_drags_undo_belongs_to_its_account_and_says_undo() {
     let moved = chrono::NaiveDate::from_ymd_opt(2040, 2, 7).unwrap().and_hms_opt(9, 0, 0).unwrap();
     for op in [
         UndoOp::CalendarMove { id: "e".into(), to: moved, all_day: false, scope: 2 },
+        UndoOp::CalendarRsvp { id: "e".into(), rid: None, scope: 2, pid: "p1".into(), status: "needs-action".into(), note: None, expected_status: "accepted".into(), expected_note: String::new() },
         UndoOp::FolderOrder(vec![("f".into(), json!({"parentId": null, "sortOrder": 3}))]),
         UndoOp::FilesMove(vec![("acc".into(), json!({"update": {"n": {"parentId": null}}}))]),
         UndoOp::TaskReopen { id: "t".into(), rid: "2040-02-07T09:00:00".into() },
