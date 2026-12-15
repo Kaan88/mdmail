@@ -24,20 +24,9 @@ jobs:
       matrix:
         # macOS only on main and manual runs: PRs skip it (the account's macOS runners are few).
         os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest","ubuntu-22.04"]') || fromJSON('["windows-latest","ubuntu-22.04","macos-latest"]') }}
-    runs-on: >-
-      ${{ vars.KWEB_VM_ENABLED == 'true' &&
-        github.actor == 'Kaan88' && github.triggering_actor == 'Kaan88' &&
-        matrix.os == 'windows-latest' &&
-        ((github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.BUILD_MSI != 'true') ||
-         (github.event_name == 'pull_request' &&
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           github.event.pull_request.user.login == 'Kaan88')) &&
-        fromJSON('["self-hosted","kweb-vm","windows"]') ||
-        matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -153,8 +142,6 @@ jobs:
         if: github.event_name != 'pull_request' && runner.os == 'Windows'
         shell: pwsh
         run: |
-          # The helper only attempts Chocolatey when CI is set.
-          if ('${{ runner.environment }}' -ne 'github-hosted') { $env:CI = $null }
           ./tools/build-inno.ps1 -Version 0.0.0-beta.1 -Out target\ci-inno
           if (-not $?) { exit 1 }
       - name: WiX 3 toolset (MSI, on hold, only with the repository variable BUILD_MSI = true)
