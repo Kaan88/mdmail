@@ -7,13 +7,14 @@
 //! - Verifies hard `MAX_CONTEXTS = 8` cap (9th simultaneous `view_new` returns `0` until a view
 //!   drops) and flat steady-state private memory across repeated 7-view and 8-view open/drop
 //!   cycles (contexts are never destroyed while the engine runs).
-//! - Profiles Working Set, committed Private Bytes (`PrivateUsage`), and thread count across
-//!   30 sequential loads and full teardown.
+//! - Profiles working set, private memory (Windows commit, Linux private resident),
+//!   and thread count across 30 sequential loads and full teardown.
 //! Separate test binary (one Servo per process).
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use mdmail_servo::abi;
@@ -105,19 +106,33 @@ fn sample_mem() -> MemSample {
         unsafe { CloseHandle(snap) };
     }
     let mib = 1024.0 * 1024.0;
-    if ok != 0 {
-        MemSample {
-            ws_mib: c.working_set_size as f64 / mib,
-            private_mib: c.private_usage as f64 / mib,
-            peak_ws_mib: c.peak_working_set_size as f64 / mib,
-            threads,
-        }
-    } else {
-        MemSample::default()
+    assert_ne!(ok, 0, "GetProcessMemoryInfo failed");
+    MemSample {
+        ws_mib: c.working_set_size as f64 / mib,
+        private_mib: c.private_usage as f64 / mib,
+        peak_ws_mib: c.peak_working_set_size as f64 / mib,
+        threads,
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn sample_mem() -> MemSample {
+    fn field(report: &str, key: &str) -> u64 {
+        report.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
+            .unwrap_or_else(|| panic!("missing /proc field {key}"))
+    }
+    let maps = std::fs::read_to_string("/proc/self/smaps_rollup").expect("read smaps_rollup");
+    let status = std::fs::read_to_string("/proc/self/status").expect("read status");
+    // /proc reports KiB. statm's resident page count also includes shared mappings.
+    MemSample {
+        ws_mib: field(&maps, "Rss:") as f64 / 1024.0,
+        private_mib: (field(&maps, "Private_Clean:") + field(&maps, "Private_Dirty:")) as f64 / 1024.0,
+        peak_ws_mib: field(&status, "VmHWM:") as f64 / 1024.0,
+        threads: field(&status, "Threads:") as u32,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn sample_mem() -> MemSample {
     let ws_mib = std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -125,6 +140,29 @@ fn sample_mem() -> MemSample {
         .map(|pages| (pages * 4096) as f64 / (1024.0 * 1024.0))
         .unwrap_or(0.0);
     MemSample { ws_mib, private_mib: ws_mib, peak_ws_mib: ws_mib, threads: 0 }
+}
+
+fn settled_sample(label: &str, base: MemSample) -> MemSample {
+    // Free pages in glibc arenas still count as private RSS. Record both sides
+    // of the trim in this test process only. Live allocations cannot be trimmed.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let before = {
+        unsafe extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        let before = sample_mem();
+        // SAFETY: glibc's process-wide trim takes no pointers and is thread-safe.
+        unsafe { malloc_trim(0) };
+        before
+    };
+    let after = log_step(label, base);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // Keep the allocator evidence visible even when CI captures successful tests.
+        let _ = writeln!(std::io::stderr(),
+            "{label}: private {:.1} -> {:.1} MiB after trim ({:.1} reclaimed), RSS {:.1}, peak {:.1}, threads {}",
+            before.private_mib, after.private_mib, before.private_mib - after.private_mib,
+            after.ws_mib, after.peak_ws_mib, after.threads);
+    }
+    after
 }
 
 fn log_step(label: &str, base: MemSample) -> MemSample {
@@ -251,6 +289,27 @@ fn card_html(i: usize) -> String {
     )
 }
 
+// The Windows post-drop baseline stepped up around cycle six both in CI
+// and locally. Compare two separated windows *after* that warm-up. Medians
+// resist short-lived spikes, and sustained growth accumulates over
+// eleven cycles (77 or 88 additional WebViews) against the same 25 MiB limit.
+fn check_growth(views: usize, drops: &[f64]) {
+    fn median(window: &[f64]) -> f64 {
+        let mut samples = window.to_vec();
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+    let early = median(&drops[6..13]);
+    let late = median(&drops[17..24]);
+    let growth = late - early;
+    let _ = writeln!(std::io::stderr(),
+        "{views} views: median(7..13)={early:.1} -> median(18..24)={late:.1} ({growth:+.1} MiB)");
+    if views == 8 {
+        assert!(drops[23] < 620.0, "8-view post-drop private memory {:.1} MiB exceeded 620 MiB", drops[23]);
+    }
+    assert!(growth < 25.0, "{views}-view post-drop private growth {growth:+.1} MiB exceeded limit");
+}
+
 #[test]
 fn profile_private_memory_lifecycle() {
     if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
@@ -354,131 +413,51 @@ fn profile_private_memory_lifecycle() {
     unsafe { (api.view_drop)(vd) };
     let _ = spin_for(api, Duration::from_millis(500));
 
-    // --- Phase B: Repeated 4-view open/drop cycles (1 main + 3 cards = SERVO_POOL_MAX) ---
+    // Exercise the normal card pool, overflow and the hard cap in the same process.
     let mut prev = m_start;
-    let mut c4_drops = Vec::new();
-    for cycle in 1..=5usize {
-        let mut vs = Vec::new();
-        let mut wl = Vec::new();
-        for slot in 0..4usize {
-            let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
-            let v = unsafe { (api.view_new)(w, h, 1.0) };
-            assert_ne!(v, 0);
-            let html = card_html(cycle * 10 + slot);
-            let ser = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
-            vs.push(v);
-            wl.push((v, ser));
+    for views in [4, 7, 8] {
+        let cycles = if views == 4 { 5 } else { 24 };
+        let mut drops = Vec::with_capacity(cycles);
+        for cycle in 1..=cycles {
+            let mut batch = Vec::new();
+            for slot in 0..views {
+                let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
+                let v = unsafe { (api.view_new)(w, h, 1.0) };
+                assert_ne!(v, 0, "view {slot} of {views} in cycle {cycle}");
+                let html = card_html(views * 1000 + cycle * 10 + slot);
+                let serial = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
+                batch.push((v, serial));
+            }
+            if views == 8 {
+                assert_eq!(unsafe { (api.view_new)(800, 400, 1.0) }, 0, "ninth view refused");
+            }
+            wait_views(api, &batch, Duration::from_secs(60));
+            let live = log_step(&format!("cycle{cycle}_{views}views_live"), prev);
+            for (v, _) in batch {
+                unsafe { (api.view_drop)(v) };
+            }
+            let _ = spin_for(api, Duration::from_secs(2));
+            assert_eq!(mdmail_servo::engine::idle_pool_size(), Some(views),
+                "cycle {cycle}: every context must be exclusively pooled at 1x1");
+            prev = settled_sample(&format!("cycle{cycle}_{views}views_dropped"), live);
+            drops.push(prev.private_mib);
         }
-        wait_views(api, &wl, Duration::from_secs(45));
-        let m_live = log_step(&format!("cycle{cycle}_4views_live"), prev);
-        for v in vs {
-            unsafe { (api.view_drop)(v) };
+        if views >= 7 {
+            check_growth(views, &drops);
         }
-        let _ = spin_for(api, Duration::from_millis(600));
-        let m_drop = log_step(&format!("cycle{cycle}_4views_dropped"), m_live);
-        c4_drops.push(m_drop);
-        prev = m_drop;
     }
-
-    // --- Phase C: Repeated 7-view open/drop cycles (SMEM-12: overflow contexts pooled, never destroyed) ---
-    let mut c7_drops = Vec::new();
-    for cycle in 1..=5usize {
-        let mut vs = Vec::new();
-        let mut wl = Vec::new();
-        for slot in 0..7usize {
-            let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
-            let v = unsafe { (api.view_new)(w, h, 1.0) };
-            assert_ne!(v, 0);
-            let html = card_html(100 + cycle * 10 + slot);
-            let ser = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
-            vs.push(v);
-            wl.push((v, ser));
-        }
-        wait_views(api, &wl, Duration::from_secs(60));
-        let m_live = log_step(&format!("cycle{cycle}_7views_live"), prev);
-        for v in vs {
-            unsafe { (api.view_drop)(v) };
-        }
-        let _ = spin_for(api, Duration::from_millis(700));
-        let m_drop = log_step(&format!("cycle{cycle}_7views_dropped"), m_live);
-        c7_drops.push(m_drop);
-        prev = m_drop;
-    }
-    let c7_steady = c7_drops[4].private_mib - c7_drops[2].private_mib;
-    eprintln!(
-        "7view_cycles_summary             | c1={:.1}M -> c3={:.1}M -> c5={:.1}M | steady(3->5)={c7_steady:+.1}M",
-        c7_drops[0].private_mib, c7_drops[2].private_mib, c7_drops[4].private_mib,
-    );
-    assert!(
-        c7_steady < 25.0,
-        "SMEM-12: 7-view cycles kept growing after warmup ({:.1} -> {:.1} MiB, {c7_steady:+.1} MiB)",
-        c7_drops[2].private_mib, c7_drops[4].private_mib,
-    );
-
-    // --- Phase D: Hard MAX_CONTEXTS = 8 cap + repeated 8-view open/drop cycles ---
-    let mut c8_drops = [0.0; 8];
-    for cycle in 1..=c8_drops.len() {
-        let mut vs = Vec::new();
-        let mut wl = Vec::new();
-        for slot in 0..8usize {
-            let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
-            let v = unsafe { (api.view_new)(w, h, 1.0) };
-            assert_ne!(v, 0, "view {slot} within MAX_CONTEXTS=8 succeeds");
-            let html = card_html(200 + cycle * 10 + slot);
-            let ser = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
-            vs.push(v);
-            wl.push((v, ser));
-        }
-        if cycle == 1 {
-            // 9th concurrent view must be refused while all 8 contexts are in use.
-            assert_eq!(unsafe { (api.view_new)(800, 400, 1.0) }, 0, "SMEM-12: 9th live view refused at MAX_CONTEXTS=8");
-        }
-        wait_views(api, &wl, Duration::from_secs(60));
-        let m_live = log_step(&format!("cycle{cycle}_8views_live"), prev);
-        for v in vs {
-            unsafe { (api.view_drop)(v) };
-        }
-        // At the cap, deferred frees can still be in flight at 700 ms. Give every
-        // cycle the same settling time before sampling private bytes.
-        let _ = spin_for(api, Duration::from_secs(2));
-        let m_drop = log_step(&format!("cycle{cycle}_8views_dropped"), m_live);
-        c8_drops[cycle - 1] = m_drop.private_mib;
-        prev = m_drop;
-    }
-    // Discard two warm-up cycles. Compare disjoint windows so a single noisy
-    // post-drop sample cannot dominate either endpoint of the growth check.
-    let median = |mut samples: [f64; 3]| {
-        samples.sort_by(f64::total_cmp);
-        samples[1]
-    };
-    let [_, _, a, b, c, d, e, f] = c8_drops;
-    let (early, late) = (median([a, b, c]), median([d, e, f]));
-    let c8_steady = late - early;
-    let c8_last = f;
-    eprintln!(
-        "8view_cycles_summary             | median(3..5)={early:.1}M -> median(6..8)={late:.1}M | steady={c8_steady:+.1}M",
-    );
-    assert!(
-        c8_last < 620.0,
-        "SMEM-12: post-drop private memory after 8-view cycles ({c8_last:.1} MiB) exceeded bound (620 MiB)"
-    );
-    assert!(
-        c8_steady < 25.0,
-        "SMEM-12: 8-view cycles kept growing after warmup ({:.1} -> {:.1} MiB, {c8_steady:+.1} MiB)",
-        early, late,
-    );
 
     // --- Phase E: 30 sequential loads in 1 pooled view + full teardown ---
     let main_v = unsafe { (api.view_new)(900, 700, 1.0) };
     assert_ne!(main_v, 0, "pooled context available immediately after 8-view drop");
-    let m_main_start = log_step("main_reopened_before_30", prev);
+    let m_main_start = settled_sample("main_reopened_before_30", prev);
     for i in 0..30 {
         let h = card_html(500 + i);
         let s = unsafe { (api.load)(main_v, h.as_ptr(), h.len()) };
         wait_views(api, &[(main_v, s)], Duration::from_secs(30));
     }
     let _ = spin_for(api, Duration::from_millis(400));
-    let m_after_30 = log_step("after_30_loads_in_main", m_main_start);
+    let m_after_30 = settled_sample("after_30_loads_in_main", m_main_start);
     assert!(
         m_after_30.private_mib <= m_main_start.private_mib + 40.0,
         "30 sequential loads grew private memory unexpectedly ({:.1} -> {:.1} MiB)",
@@ -487,6 +466,6 @@ fn profile_private_memory_lifecycle() {
     );
     unsafe { (api.view_drop)(main_v) };
     let _ = spin_for(api, Duration::from_millis(800));
-    let _m_final = log_step("final_all_views_dropped", m_after_30);
-    let _ = c4_drops;
+    let _m_final = settled_sample("final_all_views_dropped", m_after_30);
+    assert_eq!(mdmail_servo::engine::idle_pool_size(), Some(8));
 }

@@ -419,6 +419,21 @@ fn view<R>(id: u64, f: impl FnOnce(&mut View) -> R) -> Option<R> {
     with(|e| e.views.get_mut(&id).map(f)).flatten()
 }
 
+/// Rust-only diagnostic for the offscreen lifecycle test. A surviving WebView's
+/// painter would still own its context. Count only fully returned, shrunk contexts.
+#[doc(hidden)]
+pub fn idle_pool_size() -> Option<usize> {
+    with(|e| {
+        (e.views.is_empty()
+            && e.quarantined.is_empty()
+            && e.free_contexts.len() == e.allocated_contexts
+            && e.free_contexts.iter().all(|ctx| {
+                Rc::strong_count(ctx) == 1 && ctx.size() == PhysicalSize::new(1, 1)
+            }))
+        .then_some(e.allocated_contexts)
+    }).flatten()
+}
+
 pub fn start(host: abi::Host) -> bool {
     if ENGINE.with(|e| e.borrow().is_some()) {
         return true;
