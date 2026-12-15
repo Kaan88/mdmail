@@ -115,6 +115,17 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Owner todos (2026-12-16)
+
+- **White boxes on the redesigned Settings pages.** The redesigned pages read better, but the boxes of
+  the older pages, such as Appearance, look better: each section's rows sit in one white, rounded,
+  outlined box, with dividers across its full width. On Account and Password & sign-in most sections
+  are bare rows between lines on the page background, and the boxes that exist are not white. Use the
+  Appearance box for every section of every redesigned page, and keep the redesign's content, order
+  and left-aligned column. The same screenshots show things to fix with it on Account: the buttons
+  beside the selected account's heading and beside "Your name" both say the email address, the bare
+  rows sit 10 px in from the headings, and the account cards touch the next heading.
+
 ## Owner todos (2026-12-14)
 
 - **Copying a masked address says "Saving…" and "Saved".** In Settings > Password & sign-in > Masked
