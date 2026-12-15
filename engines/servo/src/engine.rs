@@ -32,7 +32,7 @@ pub const HOST: &str = "mdmail.invalid";
 
 /// Hard upper bound on [`SoftwareRenderingContext`] instances ever allocated while the engine
 /// runs (1 main reader + up to 7 live conversation cards). Contexts are never destroyed while
-/// the engine runs — dropped views always return their context to `free_contexts` so surfman's
+/// the engine runs — failed or shared contexts stay quarantined so surfman's
 /// ANGLE/WARP device teardown leak cannot accumulate. When all `MAX_CONTEXTS` are in use,
 /// `view_new` returns `0` until an existing view drops.
 const MAX_CONTEXTS: usize = 8;
@@ -74,6 +74,7 @@ fn log(what: std::fmt::Arguments<'_>) {
 
 struct Event {
     view: u64,
+    serial: u64,
     kind: u32,
     value: i64,
     text: String,
@@ -199,7 +200,7 @@ impl LoadTracker {
 struct Page {
     id: u64,
     html: RefCell<String>,
-    serial: Cell<u64>,
+    serial: u64,
     load: RefCell<LoadTracker>,
     live: Cell<bool>,
     remote: Cell<bool>,
@@ -211,6 +212,27 @@ struct Page {
 }
 
 impl Page {
+    fn new(id: u64, serial: u64, html: String, remote: bool, queue: Queue) -> Rc<Self> {
+        let mut tracker = LoadTracker::default();
+        tracker.begin(serial);
+        Rc::new(Self {
+            id, serial, queue,
+            html: RefCell::new(html),
+            load: RefCell::new(tracker),
+            live: Cell::new(true),
+            remote: Cell::new(remote),
+            visible: Cell::new(true),
+            painted: Cell::new(false),
+        })
+    }
+
+    fn replacement(&self, pending: &mut Option<Rc<Self>>, html: String, remote: bool) -> u64 {
+        let serial = pending.as_ref().map_or(self.serial, |p| p.serial) + 1;
+        self.retire();
+        *pending = Some(Self::new(self.id, serial, html, remote, self.queue.clone()));
+        serial
+    }
+
     fn retire(&self) {
         self.live.set(false);
         self.remote.set(false);
@@ -218,11 +240,11 @@ impl Page {
         self.queue.borrow_mut().retain(|ev| ev.view != self.id);
     }
     fn url(&self) -> String {
-        format!("http://{HOST}/{}/{}", self.id, self.serial.get())
+        format!("http://{HOST}/{}/{}", self.id, self.serial)
     }
     fn push(&self, kind: u32, value: i64, text: String) {
         if !self.live.get() { return; }
-        self.queue.borrow_mut().push(Event { view: self.id, kind, value, text });
+        self.queue.borrow_mut().push(Event { view: self.id, serial: self.serial, kind, value, text });
     }
     fn emit_loaded(&self, serial: u64) {
         // Release the served HTML buffer now that the document finished loading.
@@ -470,6 +492,8 @@ pub fn spin() {
     servo.spin_event_loop();
     let events: Vec<Event> = std::mem::take(&mut *queue.borrow_mut());
     for ev in events {
+        // A host callback can replace or drop the view while this batch is draining.
+        if view(ev.view, |v| v.page.live.get() && v.page.serial == ev.serial) != Some(true) { continue; }
         unsafe { (host.event)(host.ctx, ev.view, ev.kind, ev.value, ev.text.as_ptr(), ev.text.len()) }
     }
 }
@@ -484,17 +508,7 @@ pub fn view_new(width: u32, height: u32, s: f32) -> u64 {
         let Some(context) = e.take_context(size) else { return 0 };
         let id = e.next;
         e.next += 1;
-        let page = Rc::new(Page {
-            id,
-            html: RefCell::new(String::new()),
-            serial: Cell::new(0),
-            load: RefCell::new(LoadTracker::default()),
-            live: Cell::new(true),
-            remote: Cell::new(false),
-            visible: Cell::new(true),
-            painted: Cell::new(false),
-            queue: e.queue.clone(),
-        });
+        let page = Page::new(id, 0, String::new(), false, e.queue.clone());
         e.views.insert(
             id,
             View {
@@ -531,22 +545,7 @@ pub fn load(id: u64, html: String) -> u64 {
     // Each request owns its HTML, permission and tracker. Coalesce replacements between
     // spins. A fresh WebView can start even when the old navigation never completes.
     view(id, |v| {
-        let serial = v.pending.as_ref().unwrap_or(&v.page).serial.get() + 1;
-        let mut tracker = LoadTracker::default();
-        tracker.begin(serial);
-        v.page.retire();
-        v.pending = Some(Rc::new(Page {
-            id,
-            html: RefCell::new(with_ipc(&html)),
-            serial: Cell::new(serial),
-            load: RefCell::new(tracker),
-            live: Cell::new(true),
-            remote: Cell::new(v.next_remote),
-            visible: Cell::new(v.page.visible.get()),
-            painted: Cell::new(false),
-            queue: v.page.queue.clone(),
-        }));
-        serial
+        v.page.replacement(&mut v.pending, with_ipc(&html), v.next_remote)
     }).unwrap_or(0)
 }
 
@@ -569,7 +568,7 @@ fn start_pending(servo: &Servo, id: u64) {
 
 /// The view's WebView, once it has shown a page.
 fn webview(id: u64) -> Option<WebView> {
-    view(id, |v| v.webview.clone()).flatten()
+    view(id, |v| v.webview.as_ref().filter(|_| v.page.live.get()).cloned()).flatten()
 }
 
 pub fn set_remote(id: u64, allow: bool) {
@@ -586,6 +585,7 @@ pub fn set_remote(id: u64, allow: bool) {
 
 pub fn script(id: u64, js: String, token: u64) {
     let Some((Some(w), page)) = view(id, |v| (v.webview.clone(), v.page.clone())) else { return };
+    if !page.live.get() { return; }
     w.evaluate_javascript(js, move |r| {
         if token != 0 {
             let text = match r {
@@ -781,6 +781,35 @@ mod tests {
         // <header> is not <head>
         assert_eq!(with_ipc("<!DOCTYPE html><body><header>"), format!("<!DOCTYPE html>{tag}<body><header>"));
         assert_eq!(with_ipc("<p>x"), format!("{tag}<p>x"));
+    }
+
+    #[test]
+    fn replacement_between_complete_and_url_or_url_and_complete() {
+        for complete_first in [true, false] {
+            let queue = Queue::default();
+            let active = Page::new(1, 1, "old".into(), false, queue.clone());
+            active.load.borrow_mut().on_resource(true);
+            active.load.borrow_mut().on_status(LoadStatus::HeadParsed, false);
+            let notify = |complete| if complete {
+                active.load.borrow_mut().on_status(LoadStatus::Complete, false)
+            } else {
+                active.load.borrow_mut().on_url(true)
+            };
+            assert_eq!(notify(complete_first), None);
+            let mut pending = None;
+            active.replacement(&mut pending, "middle".into(), false);
+            assert_eq!(active.replacement(&mut pending, "latest".into(), true), 3);
+            active.emit_loaded(notify(!complete_first).unwrap());
+            assert!(queue.borrow().is_empty());
+            let next = pending.take().unwrap();
+            assert_eq!(&*next.html.borrow(), "latest");
+            assert!(next.remote.get() && !active.remote.get());
+            next.load.borrow_mut().on_resource(true);
+            next.load.borrow_mut().on_status(LoadStatus::HeadParsed, true);
+            let serial = next.load.borrow_mut().on_status(LoadStatus::Complete, true).unwrap();
+            next.emit_loaded(serial);
+            assert_eq!(queue.borrow()[0].value, 3);
+        }
     }
 
     #[test]

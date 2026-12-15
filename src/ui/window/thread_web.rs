@@ -48,16 +48,16 @@ fn plan_card_pages<'a>(mut ready: Vec<String>, owners: impl Iterator<Item = &'a 
 }
 
 /// Servo card plan: ranks candidates strictly by priority:
-///   0. cards actually intersecting the viewport (`viewport`),
-///   1. protected existing owners (active DOM/text selection, keyboard/pointer focus, open menu),
+///   0. protected existing owners (active DOM/text selection, keyboard/pointer focus, open menu),
+///   1. cards actually intersecting the viewport (`viewport`),
 ///   2. focused / selected cards (`focused`),
 ///   3. overscan cards near the viewport (`overscan`).
+///
 /// Within each tier, existing owners stay ahead of new allocations to avoid churn.
 ///
 /// When more than `base_capacity` ready cards actually intersect the viewport (or are protected
 /// owners) and `can_grow` is true, the cap rises up to `hard_max` (`SERVO_CARD_HARD_MAX`, leaving
-/// additional visible cards on their placeholder/text until a slot frees, preferring viewport
-/// cards) and returns to `base_capacity` once they leave. Before the first layout pass (`viewport`
+/// additional visible cards on fallback text until a slot frees) and returns to `base_capacity` once they leave. Before the first layout pass (`viewport`
 /// is `None`), falls back to protected owners -> focused -> existing owners -> conversation order.
 #[allow(clippy::too_many_arguments)]
 fn plan_servo_card_pages<'a>(
@@ -1068,10 +1068,9 @@ impl Shell {
     /// Whether HTML pages can be embedded in this window: either through native child windows
     /// or through composition layers when Servo is selected (e.g. Linux native Wayland).
     pub(super) fn page_embedding(&self, cx: &Cx<'_, Msg>) -> bool {
-        if cx.child_window_capabilities().embedding { return true; }
         #[cfg(all(target_os = "linux", feature = "servo-reader"))]
         if webview::servo_pages() && cx.layer_capabilities().embedding { return true; }
-        false
+        cx.child_window_capabilities().embedding
     }
 
     fn card_landed(&mut self, cx: &mut Cx<'_, Msg>, id: &str, res: Result<(Arc<Value>, crate::Prepared), String>, hide_inline: bool, client: Option<&jmap::Client>) {
@@ -1302,14 +1301,15 @@ impl Shell {
     /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
     /// for promotion when one of its owners closes.
     fn planned_card_pages(&self, open: &[String], embedding: bool) -> Vec<String> {
+        let servo = self.servo_cards_active();
         let ready: Vec<String> = open.iter().filter(|&id| {
-            self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready)
+            self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready
+                && (!servo || b.html || !b.text.has_selection()))
                 && self.rx.cards.prepared.get(id).is_some_and(|p| p.html.is_some())
         }).cloned().collect();
-        let servo = self.servo_cards_active();
         let can_grow = self.cards_web_ok(embedding);
         #[cfg(feature = "servo-reader")]
-        let can_grow = can_grow && !webview::servo::at_capacity();
+        let can_grow = can_grow && !(webview::servo_pages() && webview::servo::at_capacity());
         let max_pool = if servo { SERVO_POOL_MAX } else { POOL_MAX };
         let capacity = if can_grow { max_pool } else { self.rx.cards.webs.len().min(if servo { SERVO_CARD_HARD_MAX } else { max_pool }) };
         let owners = self.rx.cards.webs.iter().filter_map(|w| w.owner.as_deref());
@@ -1340,7 +1340,7 @@ impl Shell {
         let web_ok = self.cards_web_ok(embedding);
         let servo = self.servo_cards_active();
         let planned = self.planned_card_pages(&open, embedding);
-        let viewport = self.reader.near_viewport_cards(0.0);
+        let viewport = if servo { self.reader.near_viewport_cards(0.0) } else { None };
         self.apply_card_plan(&open, planned, servo && web_ok, viewport.as_ref());
     }
 
@@ -1396,7 +1396,8 @@ impl Shell {
 
     fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
         let embedding = self.page_embedding(cx);
-        let want = self.rx.cards.planned.clone();
+        let want = std::mem::take(&mut self.rx.cards.planned);
+        let open = self.reader.other_open();
         let servo_active = self.servo_cards_active();
         let bg = crate::mailview::reader_bg();
         let prefs = settings::snapshot();
@@ -1421,7 +1422,7 @@ impl Shell {
             let keep = wanted && w.bg == bg;
             if !keep && w.owner.is_some() {
                 if let Some(owner) = w.owner.as_ref() {
-                    if !self.reader.other_open().contains(owner) {
+                    if !open.contains(owner) {
                         if let Some(b) = self.reader.cards.get_mut(owner) { b.release_page(); }
                     }
                 }
@@ -1429,7 +1430,10 @@ impl Shell {
                 layout_changed = true;
             }
         }
-        let max_pool = if servo_active { SERVO_POOL_MAX.max(want.len()).min(SERVO_CARD_HARD_MAX) } else { POOL_MAX };
+        // Retire the old card layer and shell before assigning a new owner. Drop is queued
+        // before ViewNew so the worker can reuse the context without reusing the old pixels.
+        self.reap_idle_servo_cards(cx);
+        let max_pool = if servo_active { want.len().clamp(SERVO_POOL_MAX, SERVO_CARD_HARD_MAX) } else { POOL_MAX };
         for id in want {
             if self.rx.cards.webs.iter().any(|w| w.owner.as_deref() == Some(id.as_str())) { continue; }
             let free = self.rx.cards.webs.iter().position(|w| w.owner.is_none());
@@ -1465,9 +1469,11 @@ impl Shell {
             }
             layout_changed = true;
         }
-        // Destroy any unowned Servo card views immediately so collapsed/off-screen cards free
-        // their Servo WebView, ScriptThread, and swap chain instead of lingering in the pool.
-        self.reap_idle_servo_cards(cx);
+        // The new geometry can bring a suspended card into view even without a scroll.
+        if servo_active && self.reader.near_viewport_cards(0.0).is_some_and(|visible|
+            visible.iter().any(|id| self.reader.cards.get(id).is_some_and(|b| b.page_suspended))) {
+            layout_changed = true;
+        }
         if layout_changed { cx.request_redraw_all(); }
     }
 
@@ -1645,6 +1651,12 @@ impl Shell {
 
     #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
     pub(super) fn card_webs(&self) -> impl Iterator<Item = &MailWeb> { self.rx.cards.webs.iter().map(|w| &w.web) }
+
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn selected_servo_card(&self) -> Option<&MailWeb> {
+        self.rx.cards.webs.iter().find(|w| w.has_selection && w.web.servo_has_keyboard()
+            && w.place == Some(Place::Parked)).map(|w| &w.web)
+    }
 
     #[cfg(feature = "servo-reader")]
     pub(super) fn tagged_card_webs(&self) -> impl Iterator<Item = (u32, &MailWeb)> { self.rx.cards.webs.iter().map(|w| (w.tag, &w.web)) }
@@ -2000,8 +2012,7 @@ mod tests {
         assert_eq!(planned_many.len(), 5, "all 5 visible cards keep HTML views");
         assert!(!planned_many.contains(&"c5".into()), "non-visible card evicted when over cap");
 
-        // SMEM-12: More than SERVO_CARD_HARD_MAX (7) visible cards stays capped at 7 (preferring
-        // viewport cards; excess visible cards stay on fallback text/placeholder until a slot frees).
+        // Reserve the protected owner, then allocate the remaining six slots to visible cards.
         let nine_visible = set(&["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]);
         let planned_hard = plan_servo_card_pages(
             ready(),
@@ -2015,7 +2026,8 @@ mod tests {
             true,
         );
         assert_eq!(planned_hard.len(), SERVO_CARD_HARD_MAX, "never exceeds SERVO_CARD_HARD_MAX");
-        assert!(planned_hard.iter().all(|id| nine_visible.contains(id)), "viewport cards win all slots at hard cap");
+        assert_eq!(planned_hard[0], "c9");
+        assert!(planned_hard[1..].iter().all(|id| nine_visible.contains(id)));
 
         // Scrolling so only 2 cards remain visible shrinks back to SERVO_POOL_MAX.
         let two_visible = set(&["c0", "c1"]);
@@ -2106,6 +2118,39 @@ mod tests {
             live_owners = planned;
         }
         crate::search_ui::highlight_query("");
+    }
+
+    #[test]
+    fn selected_owner_displaces_visible_overflow_before_layout() {
+        let mut shell = Shell::new(true);
+        let open: Vec<_> = (0..10).map(|i| format!("c{i}")).collect();
+        let visible: HashSet<_> = open[2..].iter().cloned().collect();
+        let selected = HashSet::from([open[0].clone()]);
+        let plan = plan_servo_card_pages(open.clone(), ["c0", "c1"].into_iter(),
+            Some(&visible), None, &selected, &selected, SERVO_POOL_MAX, SERVO_CARD_HARD_MAX, true);
+        assert_eq!(plan.len(), SERVO_CARD_HARD_MAX);
+        assert_eq!(plan[0], "c0");
+        for id in &open {
+            let mut body = CardBody::loading(Head::default());
+            body.landed(Arc::new(json!({"id": id, "preview": "Fallback text"})), &[], true);
+            body.html = true;
+            body.page_h = Some(4200.0);
+            body.images_blocked = true;
+            shell.reader.cards.insert(id.clone(), body);
+        }
+        shell.reader.set_test_card_geometry(vec![(1, -4220.0, 0.0, -20.0), (2, -20.0, 0.0, 80.0)]);
+        shell.reader.open_scroll = false;
+        shell.apply_card_plan(&open, plan, true, Some(&visible));
+        assert_eq!(shell.reader.anchor, Some((2, -20.0)));
+        let image = &shell.reader.cards["c1"];
+        assert!(image.page_suspended && image.images_blocked && !image.html);
+        assert_eq!(image.page_h, Some(4200.0));
+        for id in ["c8", "c9"] {
+            let overflow = &shell.reader.cards[id];
+            assert!(!overflow.html && !overflow.page_suspended && overflow.page_h.is_none());
+            shell.reader.card_select_all(id);
+            assert!(shell.reader.card_selected_text(id).contains("Fallback text"));
+        }
     }
 
     #[test]

@@ -207,6 +207,11 @@ impl Shell {
         match event {
             Event::Key(k) => self
                 .keyed_servo()
+                .or_else(|| {
+                    // Only Copy may target an offscreen selected card.
+                    if !matches!(webview::servo::classify_key(k), webview::servo::ServoKeyAction::Copy) { return None; }
+                    self.selected_servo_card()
+                })
                 .filter(|_| self.route_key_for_servo(k, over, true).is_some())
                 .is_some_and(|w| w.servo_key(k)),
             Event::Text(t) if self.servo_key_intercepts(over) => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
@@ -314,7 +319,7 @@ impl Shell {
     /// The shown Servo page that has the keyboard.
     #[cfg(feature = "servo-reader")]
     fn keyed_servo(&self) -> Option<&MailWeb> {
-        self.web.iter().chain(self.card_webs()).find(|w| w.servo_has_keyboard())
+        self.shown_pages().into_iter().filter_map(|(r, _)| self.page_web(r)).find(|w| w.servo_has_keyboard())
     }
 
     /// The card page tag currently holding a pointer press (e.g. while dragging a selection).
@@ -505,16 +510,19 @@ impl Shell {
     #[cfg(windows)]
     pub(super) fn layers_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         if name == webview::win_layer::HOLD_TIMER { webview::win_layer::hold_timer(cx); return true; }
-        #[cfg(feature = "servo-reader")]
-        if name == SERVO_IDLE_TIMER {
-            self.rx.page_ptr.servo_idle_timer = false;
-            self.release_idle_servo_reader(cx);
-            return true;
-        }
         if name != SCREEN_READER_TIMER { return false; }
         self.rx.page_ptr.reader_timer = false;
         self.layers_screen_reader(cx);
         self.arm_screen_reader_timer(cx);
+        true
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn servo_idle_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name != SERVO_IDLE_TIMER { return false; }
+        if std::mem::take(&mut self.rx.page_ptr.servo_idle_timer) {
+            self.release_idle_servo_reader(cx);
+        }
         true
     }
 
@@ -546,6 +554,7 @@ impl Shell {
             self.rx.place = None;
             self.rx.page_on = None;
             self.rx.page_next = None;
+            self.rx.web_gen = webview::next_reader_gen();
             self.rx.cards.main_page_replaced();
         }
     }

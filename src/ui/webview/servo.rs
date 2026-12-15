@@ -996,7 +996,7 @@ fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: A
                         if !visible {
                             // SAFETY: on the engine thread, after hiding the view.
                             let mut discarded = abi::Frame::EMPTY;
-                        unsafe { (api.frame)(eid, &mut discarded) };
+                            unsafe { (api.frame)(eid, &mut discarded) };
                         }
                     }
                     if !visible {
@@ -1630,6 +1630,22 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[test]
+    fn queued_hide_and_replacement_reject_late_readback() {
+        let mut slot = FrameSlot::default();
+        let frame = Arc::new(FrameBuf { pixels: vec![0; 4], width: 1, height: 1, stride: 4 });
+        slot.publish(frame.clone());
+        slot.invalidate();
+        slot.invalidate();
+        assert!(slot.frame.is_none());
+        slot.pending -= 1;
+        slot.publish(frame.clone());
+        assert!(slot.frame.is_none());
+        slot.pending -= 1;
+        slot.publish(frame);
+        assert!(slot.frame.is_some());
+    }
+
     /// Spins until `until` holds or the time runs out.
     fn spin_until(limit: Duration, mut until: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
@@ -1920,7 +1936,7 @@ mod tests {
             _ => {}
         })
         .expect("the engine starts");
-        view.load(&crate::mailview::gtk_shell_html(&token));
+        view.load(&crate::mailview::servo_shell_html(&token, true));
         assert!(
             spin_until(Duration::from_secs(30), || heard
                 .borrow()
@@ -1986,7 +2002,7 @@ mod tests {
         let dark = || {
             view.frame().map_or(0, |f| {
                 f.pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .filter(|p| p[0] < 100 && p[1] < 100 && p[2] < 100)
                     .count()
             })
@@ -2093,6 +2109,28 @@ mod tests {
             got.contains("Hello from Servo"),
             "a drag selects the text: {got:?}"
         );
+        assert!(spin_until(Duration::from_secs(5), || heard.borrow().iter().any(|m| m == "sel:1:1")),
+            "the Servo card reports the selection: {:?}", heard.borrow());
+        // Keep the selected owner offscreen while all seven remaining contexts are
+        // occupied. A rejected ninth view must not stop the worker or break Copy.
+        view.set_visible(false);
+        assert!(view.frame().is_none());
+        let full = Rc::new(Cell::new(false));
+        let mut others = Vec::new();
+        for _ in 0..8 {
+            let flag = full.clone();
+            others.push(View::new(16, 16, 1.0, move |ev| match ev {
+                Event::Capacity => flag.set(true),
+                Event::Crashed(why) => panic!("capacity reported as crash: {why}"),
+                _ => {}
+            }).unwrap());
+        }
+        assert!(spin_until(Duration::from_secs(10), || full.get()));
+        token += 1;
+        assert_eq!(selected(token), got);
+        drop(others);
+        view.set_visible(true);
+        assert!(spin_until(Duration::from_secs(10), || view.frame().is_some()));
         // a click clears it; Ctrl+A in the message selects the message
         view.pointer(
             abi::POINTER_DOWN,
@@ -2113,6 +2151,8 @@ mod tests {
             }),
             "a click clears the selection"
         );
+        assert!(spin_until(Duration::from_secs(5), || heard.borrow().iter().any(|m| m == "sel:1:0")),
+            "clearing the selection releases the card: {:?}", heard.borrow());
         view.focus(true);
         let (key, code) =
             dom_key(Some(&mdshared_ui::keys::KeyName::Char('a')), Some("\u{1}")).unwrap();

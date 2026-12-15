@@ -1522,6 +1522,11 @@ impl Reader {
         self.geo.cards.iter().find(|(_, _, _, bottom)| *bottom > oy).map(|&(i, top, ..)| (i, top - oy))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_card_geometry(&mut self, cards: Vec<(usize, f32, f32, f32)>) {
+        self.geo.cards = cards;
+    }
+
     /// The ids of the expanded cards other than the open message's.
     pub fn other_open(&self) -> Vec<String> {
         let Some(c) = self.conv.as_ref() else { return Vec::new() };

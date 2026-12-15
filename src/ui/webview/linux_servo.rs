@@ -334,7 +334,7 @@ impl ServoWeb {
                 let _ = cx.hide_layer(layer);
                 self.slot.set(None);
                 let s = cx.scale();
-                let (w, h) = ((slot.w * s).round() as i32, (slot.h * s).round() as i32);
+                let (w, h) = ((slot.w * s).round() as i32, (slot.h.min(900.0) * s).round() as i32);
                 if w > 0 && h > 0 {
                     self.size_to((0, 0, w, h), s);
                 }

@@ -94,7 +94,12 @@ if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'aux
 addL.call(d,'wheel',wh,{passive:false,capture:true});
 addL.call(d,'scroll',function(){p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
 addL.call(d,'load',p,true);
-addL.call(d,'selectionchange',function(){p();try{var s=gSel.call(gView.call(d)),on=!!(s&&!gCol.call(s));if(on)noteEng(f);if(reportSelection&&cur===f&&on!==selOn){selOn=on;post('sel:'+f._s+':'+(on?1:0))}}catch(x){}});
+function selection(){try{var s=gSel.call(gView.call(d)),on=!!(s&&!gCol.call(s));if(on)noteEng(f);
+if(reportSelection&&cur===f&&on!==selOn){selOn=on;post('sel:'+f._s+':'+(on?1:0))}}catch(x){}}
+addL.call(d,'selectionchange',function(){p();selection()});
+// Servo can finish a drag or a keyboard selection without dispatching selectionchange.
+if(reportSelection){var afterInput=function(){requestAnimationFrame(selection)};
+addL.call(d,'mouseup',afterInput,true);addL.call(d,'keyup',afterInput,true)}
 addL.call(gView.call(d),'resize',function(){p();checkW(f)});
 // the body's own right-click menu (ui/body_menu.rs JS)
  var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
@@ -212,7 +217,7 @@ sTC=Object.getOwnPropertyDescriptor(Node.prototype,'textContent').set,gNV=Object
 gConn=Object.getOwnPropertyDescriptor(Node.prototype,'isConnected').get,gOD=Object.getOwnPropertyDescriptor(Node.prototype,'ownerDocument').get,
 mkTW=DP.createTreeWalker,twNext=TreeWalker.prototype.nextNode,
 mkRng=DP.createRange,rSS=Range.prototype.setStart,rSE=Range.prototype.setEnd,rGCR=Range.prototype.getClientRects,rGBR=Range.prototype.getBoundingClientRect,
-gSel=Window.prototype.getSelection,gCol=Object.getOwnPropertyDescriptor(Selection.prototype,'isCollapsed').get;
+gSel=window.getSelection,gCol=Object.getOwnPropertyDescriptor(Selection.prototype,'isCollapsed').get;
 // tell the app the user scrolled, clicked, selected or focused the message (throttled)
 function noteEng(f){if(!f||cur!==f)return;var now=Date.now();if(now-(f._et||0)>150){f._et=now;post('engaged:'+f._s)}}
 // reading place anchor: the first character whose line starts at or below the top of the view,
@@ -300,7 +305,7 @@ requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 f._exp=null;f._anch=null;f._keepAnch=0;try{f._w=f.contentWindow.innerWidth}catch(e){f._w=0}
 if(f._keep&&cur){try{var kst=gST.call(gDE.call(cur.contentDocument));f._exp=kst;sST.call(gDE.call(f.contentDocument),kst)}catch(e){}}
-tipHide();var old=cur;cur=f;ov(f);codeBuild();
+tipHide();selOn=false;var old=cur;cur=f;ov(f);codeBuild();
 if(fade){f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own
