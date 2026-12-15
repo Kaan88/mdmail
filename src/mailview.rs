@@ -130,6 +130,9 @@ if(/^[\d.]+$|:/.test(h))return ['',h];
 var lab=h.split('.'),n=lab.length,k=(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
 return [n>k?lab.slice(0,n-k).join('.')+'.':'',lab.slice(n-k).join('.')]}
 function regHost(h){return regParts(h)[1]}
+function isIp(h){var q=h.split('.');return q.length===4&&!q.some(function(x){return !/^(0|[1-9]\d*)$/.test(x)||+x>255})}
+function addrLike(h,puny){var q=h.split('.'),e=q[q.length-1];
+return h.indexOf('www.')===0||isIp(h)||(q.length>=2&&(/^[a-z]{2}$/.test(e)||TLD.indexOf(e)>=0||(puny&&e.indexOf('xn--')===0)))}
 // returns null if text does not look like an address, '' if it looks like one but cannot be parsed
 // confidently (fail-safe: warn), or the normalized hostname when parsed confidently
 function shownHost(s){var t=(s||'').trim().replace(/^<+/,'').replace(/[>.,)]+$/,'').toLowerCase();
@@ -138,12 +141,11 @@ var sch=/^https?:\/\//.test(t),rest=sch?t.replace(/^https?:\/\//,''):t,au=rest.s
 if(!au||au.indexOf('@')>=0)return null;
 var ci=au.lastIndexOf(':'),raw=(ci>=0&&/^\d*$/.test(au.slice(ci+1)))?au.slice(0,ci):au;
 raw=raw.replace(/\.+$/,'');if(!raw)return null;
-var rlab=raw.split('.'),rtld=rlab[rlab.length-1];
-var isIp=/^[\d.]+$/.test(raw)&&rlab.length===4&&!rlab.some(function(x){return !/^(0|[1-9]\d*)$/.test(x)||+x>255});
-var looks=sch||raw.indexOf('www.')===0||isIp||(rlab.length>=2&&(/^[a-z]{2}$/.test(rtld)||TLD.indexOf(rtld)>=0||rtld.indexOf('xn--')===0));
-if(!looks)return null;
-if(/[\\/:%]/.test(raw)||(/^[\d.]+$/.test(raw)&&!isIp))return '';
-var h;try{h=new URL('http://'+raw).hostname.replace(/\.+$/,'')}catch(e){return ''}
+var num=/^[\d.]+$/.test(raw),bad=/[\\/:%]/.test(raw)||(num&&!isIp(raw)),h='';
+if(!bad)try{h=new URL('http://'+raw).hostname.replace(/\.+$/,'')}catch(e){}
+// the normalized host counts too: it drops invisible characters (zero-width space, soft hyphen);
+// words of another script with a dot in them normalize to an xn-- ending, which alone proves nothing
+if(!sch&&!addrLike(raw,true)&&!addrLike(h,false))return null;
 var lab=h.split('.');if(lab.length<2||lab.some(function(x){return !x}))return '';
 return h}
 function tipWarn(l,u){if(!suspect(l))return false;
@@ -1025,6 +1027,10 @@ pub(crate) mod tests {
         ("backslash in schemed authority", "https://evil.com/login", r"https://github.com\login.php", true),
         ("ipv4 trailing dot mismatch", "https://evil.com/login", "https://192.168.1.1./admin", true),
         ("ipv4 trailing dot match", "https://192.168.1.1/admin", "https://192.168.1.1./admin", false),
+        // invisible characters, which IDNA drops
+        ("zero-width space after domain", "https://evil.com/login", "github.com\u{200b}", true),
+        ("soft hyphen in domain", "https://evil.com/login", "github.c\u{ad}om", true),
+        ("zero-width space, same site", "https://github.com/login", "github.com\u{200b}", false),
         // Unicode / IDN domains
         ("unicode idn mismatch", "https://evil.example/x", "bücher.de", true),
         ("unicode idn tld with scheme", "https://evil.example/x", "https://münchen.рф/a", true),
@@ -1103,7 +1109,7 @@ pub(crate) mod tests {
         // M1: fail-safe address parsing strips numeric ports and trailing dots, warns when an address-like host cannot be parsed confidently
         assert!(js.contains("var ci=au.lastIndexOf(':'),raw=(ci>=0&&/^\\d*$/.test(au.slice(ci+1)))?au.slice(0,ci):au;"));
         assert!(js.contains("raw=raw.replace(/\\.+$/,'');if(!raw)return null;"));
-        assert!(js.contains("if(!looks)return null;\nif(/[\\\\/:%]/.test(raw)||(/^[\\d.]+$/.test(raw)&&!isIp))return '';"));
+        assert!(js.contains("if(!sch&&!addrLike(raw,true)&&!addrLike(h,false))return null;"));
         // decision logic reuses suspect(l) and fails safe when shownHost returns ''
         assert!(js.contains("function tipWarn(l,u){if(!suspect(l))return false;"));
         assert!(js.contains("if(u.username||u.password||/(^|\\.)xn--/i.test(u.hostname))return true;"));
