@@ -83,6 +83,7 @@ impl Row {
             Row::Approval { card, .. } => {
                 card.description = safe(&card.description);
                 card.confirm_label = safe(&card.confirm_label);
+                redact_optional(&mut card.account);
                 redact_optional(&mut card.details);
                 redact_optional(&mut card.html_links);
             }
@@ -361,7 +362,7 @@ mod tests {
         let mut log = Log::default();
         log.feed.set_view(100.0);
         let (approval, _) = approval_event("Review", tools::Approve {
-            report_after: false, html_links: None, name: "send_message", details: None,
+            report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None,
             confirm_label: None, always: true, danger: true,
         });
         log.event(approval, None);
@@ -448,7 +449,7 @@ mod tests {
     #[test]
     fn keyboard_refocus_reveals_the_pending_card_without_answering_it() {
         let (event, reply) = approval_event("Send", tools::Approve {
-            report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+            report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
         });
         let mut log = Log::default();
         log.event(event, None);

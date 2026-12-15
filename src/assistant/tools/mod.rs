@@ -306,14 +306,18 @@ pub struct Approve<'a> {
     pub always: bool,
     /// The tool's name, shown on the card.
     pub name: &'a str,
+    /// The resolved account/sending address the action targets, when there is a single one.
+    pub account: Option<String>,
     /// The details box: pre-wrap, scrolls (5.7).
     pub details: Option<String>,
     pub html_links: Option<String>,
+    /// Explicit count of links in `html_links` (0 when HTML has no links).
+    pub html_link_count: Option<usize>,
     /// Show the completed change and Undo instead of a provisional automatic card.
     pub report_after: bool,
     /// The primary button's label (`confirmLabel`), else `Do it`.
     pub confirm_label: Option<String>,
-    /// The danger style (red): a `confirm` tool.
+    /// The danger style (red): a destructive `confirm` tool.
     pub danger: bool,
 }
 
@@ -687,12 +691,19 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 || (tool.name == "mark_messages" && args["junk"] == true)
                 || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
             name: tool.name,
+            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose")
+                .then(|| args["_prepared"]["approvalAccount"].as_str())
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned),
             details: tool.details.and_then(|f| f(&args)),
             report_after: matches!(tool.name, "archive_messages" | "move_messages" | "copy_messages")
                 || (tool.name == "mark_messages" && args["junk"].is_boolean()),
             html_links: args["_prepared"]["htmlLinks"].as_str().map(str::to_owned),
+            html_link_count: args["_prepared"]["htmlLinkCount"].as_u64().map(|n| n as usize),
             confirm_label: tool.confirm_label.and_then(|f| f(&args)),
-            danger: risk == Risk::Confirm || (tool.name == "copy_messages" && args["_crossAccount"] == true),
+            danger: (risk == Risk::Confirm && tool.name != "send_message")
+                || (tool.name == "copy_messages" && args["_crossAccount"] == true),
         };
         // The time the user takes to decide is not part of the tool execution budget.
         match wait_for_work(ctx, None, move |c| c.host.approve(&description, opts, &c.signal))? {
