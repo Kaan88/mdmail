@@ -43,10 +43,25 @@ const MONTH_HEAD: f32 = 28.0;
 const DETAILS_W: f32 = 320.0;
 const TASKS_DETAILS_W: f32 = 340.0;
 const TASK_LIST_MIN_W: f32 = 324.0;
+const TASK_STACK_W: f32 = 440.0;
 const TASK_TITLE_MIN_W: f32 = 120.0;
+const TASK_TITLE_ALLOWANCE: f32 = 220.0;
+const TASK_FLASH_SECS: f32 = 1.6;
 
 fn compact_task_pane(content_width: f32) -> bool {
     content_width < TASKS_DETAILS_W + TASK_LIST_MIN_W
+}
+
+fn stack_task_rows(list_width: f32, text_scale: f32) -> bool {
+    list_width < TASK_STACK_W * text_scale.max(1.0)
+}
+
+fn rect_intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 /// The first hour the time grid shows at the top (the mockups' 07:00).
 pub const FIRST_HOUR: i32 = 7;
@@ -390,10 +405,16 @@ struct TaskNoteDraft {
 #[derive(Default)]
 pub(super) struct TaskNotes {
     drafts: std::collections::HashMap<String, TaskNoteDraft>,
+    latest: std::collections::HashMap<String, u64>,
     sequence: u64,
 }
 
 impl TaskNotes {
+    /// True when a newer notes write has been submitted for `id` after `ticket`.
+    pub(super) fn is_stale(&self, id: &str, ticket: u64) -> bool {
+        self.latest.get(id).is_some_and(|&latest| ticket < latest)
+    }
+
     /// On a failed current write, return the last text the server acknowledged.
     pub(super) fn finish(&mut self, id: &str, ticket: u64, saved: Option<&str>) -> Option<String> {
         let draft = self.drafts.get_mut(id)?;
@@ -414,6 +435,83 @@ struct EventMotion(HashSet<u64>);
 impl Drop for EventMotion {
     fn drop(&mut self) {
         for &key in &self.0 { kit::forget_interaction(key); }
+    }
+}
+
+/// One field of a task that has a write in flight.
+#[derive(Clone, Debug)]
+struct InFlightField<T> {
+    ticket: u64,
+    sent: T,
+    /// Last server-acknowledged value to restore if this write fails.
+    revert_to: T,
+    /// True once a genuinely newer remote push/load replaced this field in the cache while our
+    /// write was still in flight, so later reconciliations never undo the remote value.
+    superseded: bool,
+}
+
+/// Per-field in-flight edits for a single task (independent fields reconcile independently).
+#[derive(Clone, Debug, Default)]
+struct InFlightTaskFields {
+    title: Option<InFlightField<String>>,
+    notes: Option<InFlightField<String>>,
+    priority: Option<InFlightField<i32>>,
+}
+
+impl InFlightTaskFields {
+    fn is_empty(&self) -> bool {
+        self.title.is_none() && self.notes.is_none() && self.priority.is_none()
+    }
+}
+
+/// Handle returned when a task write is dispatched; resolved on success, failure, or rejection.
+#[derive(Clone, Debug)]
+pub(super) struct TaskWriteToken {
+    pub id: String,
+    pub ticket: u64,
+    pub title: Option<String>,
+    pub notes: Option<String>,
+    pub priority: Option<i32>,
+}
+
+/// Fields reverted after a failed write (each `(sent, revert_to)` pair) so the caller can
+/// conditionally restore the cached event only if it still holds `sent`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TaskWriteRevert {
+    pub id: String,
+    pub title: Option<(String, String)>,
+    pub notes: Option<(String, String)>,
+    pub priority: Option<(i32, i32)>,
+}
+
+impl TaskWriteRevert {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.notes.is_none() && self.priority.is_none()
+    }
+}
+
+fn apply_item_title(t: &mut TaskItem, new_title: &str) {
+    let matched_master = t.title == t.form.title
+        || (t.form.title.is_empty() && t.title == "(untitled task)");
+    t.form.title = new_title.to_string();
+    if matched_master {
+        t.title = if new_title.is_empty() { "(untitled task)".into() } else { new_title.to_string() };
+    }
+}
+
+fn apply_item_notes(t: &mut TaskItem, new_notes: &str) {
+    let matched_master = t.notes == t.form.notes.lines().next().unwrap_or("");
+    t.form.notes = new_notes.to_string();
+    if matched_master {
+        t.notes = new_notes.lines().next().unwrap_or("").to_string();
+    }
+}
+
+fn apply_item_priority(t: &mut TaskItem, new_priority: i32) {
+    let matched_master = t.priority == t.form.priority;
+    t.form.priority = new_priority;
+    if matched_master {
+        t.priority = new_priority;
     }
 }
 
@@ -496,8 +594,17 @@ pub struct Page {
     pub tasks_enabled: bool,
     /// The title row's search: only the events (and tasks) that match are shown.
     pub query: String,
-    /// The task whose panel is open in the Tasks view.
+        /// The task whose panel is open (or marked after Back in compact mode) in the Tasks view.
     pub task_sel: Option<String>,
+    /// True after pressing Back in compact mode: the list is shown while `task_sel` stays marked.
+    task_compact_list: bool,
+    /// One-shot accent flash on the row we returned to via Back in compact mode.
+    task_flash: Option<(String, std::time::Instant)>,
+    /// Per-field in-flight writes (by task id) to ignore stale pushes and revert only failed fields.
+    in_flight_tasks: HashMap<String, InFlightTaskFields>,
+    in_flight_seq: u64,
+    #[cfg(test)]
+    task_flags_drawn: Vec<(String, Rect)>,
     /// The panel of that task (its fields).
     pub task_panel: Option<TaskPanel>,
     pub(super) task_notes: std::rc::Rc<std::cell::RefCell<TaskNotes>>,
@@ -703,7 +810,7 @@ impl Page {
             scope_calendars: vec![], scope_me: vec![], pending_editor_delete: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_compact_list: false, task_flash: None, in_flight_tasks: HashMap::new(), in_flight_seq: 0, #[cfg(test)] task_flags_drawn: Vec::new(), task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
@@ -742,6 +849,9 @@ impl Page {
             pending = self.select_task(None);
             self.task_focus = false;
             self.task_sel = None;
+            self.task_compact_list = false;
+            self.task_flash = None;
+            self.in_flight_tasks.clear();
             self.task_panel = None;
             self.task_list = None;
             self.task_in = textin::input("mdmail.field.cal-task");
@@ -1018,6 +1128,17 @@ impl Page {
         self.task_ticks.contains(&task.tick_target.occurrence_id(&task.id))
     }
 
+    fn clear_reverted_note_draft(&mut self) {
+        if let Some(panel) = self.task_panel.as_mut() {
+            if panel.take_cleared_failed_notes() {
+                let mut notes = self.task_notes.borrow_mut();
+                if notes.drafts.get(&panel.id).is_some_and(|d| d.failed) {
+                    notes.drafts.remove(&panel.id);
+                }
+            }
+        }
+    }
+
     /// Opens (or closes, `None`) a task's panel; what the panel held that was not written yet goes first.
     pub fn select_task(&mut self, id: Option<String>) -> Act {
         let out = if let Some(panel) = self.task_panel.as_mut().filter(|p| id.as_deref() != Some(p.id.as_str())) {
@@ -1026,9 +1147,28 @@ impl Page {
             self.new_subtasks.extend(panel.take_subtask());
             self.panel_act(act)
         } else { Act::None };
+        self.clear_reverted_note_draft();
         if self.task_sel != id { self.task_panel = None; }
         self.task_sel = id;
+        self.task_compact_list = false;
+        self.task_flash = None;
         self.sync_panel();
+        match out { Act::None => Act::Redraw, a => a }
+    }
+
+    /// Returns to the task list from a compact detail view: flushes edits, closes the panel, keeps
+    /// the row marked and blinks it once so the user can see where they were.
+    pub fn back_from_task_panel(&mut self) -> Act {
+        let out = if let Some(panel) = self.task_panel.as_mut() {
+            let act = panel.blur();
+            let act = if matches!(act, TAct::None) { panel.flush() } else { act };
+            self.new_subtasks.extend(panel.take_subtask());
+            self.panel_act(act)
+        } else { Act::None };
+        self.clear_reverted_note_draft();
+        self.task_panel = None;
+        self.task_compact_list = self.task_sel.is_some();
+        self.task_flash = self.task_sel.clone().map(|id| (id, std::time::Instant::now()));
         match out { Act::None => Act::Redraw, a => a }
     }
 
@@ -1043,7 +1183,8 @@ impl Page {
         let lists: Vec<(String, String, Rgb)> = self.cals.iter().filter(|c| c.id == item.form.list || (c.writable && c.id != crate::calendar::BIRTHDAY_CAL && (!flagged || c.tasks) && crate::calendar::split_ns(&c.id).0 == acc))
             .map(|c| (c.id.clone(), c.name.clone(), c.color)).collect();
         let locked = !self.cals.iter().find(|c| c.id == item.form.list).is_none_or(|c| c.writable);
-        let stale = self.task_panel.as_ref().is_some_and(|tp| tp.id == id && !tp.captures() && tp.is_clean()
+        let has_in_flight = self.in_flight_tasks.contains_key(&id);
+        let stale = !has_in_flight && self.task_panel.as_ref().is_some_and(|tp| tp.id == id && !tp.captures() && tp.is_clean()
             && (tp.written() != &item.form || tp.tick_target != item.tick_target));
         if self.task_panel.as_ref().is_none_or(|tp| tp.id != id) || stale {
             let scroll = self.task_panel.as_ref().map(|tp| tp.scroll_pos());
@@ -1052,7 +1193,7 @@ impl Page {
             tp.set_locked(locked);
             if let Some(draft) = self.task_notes.borrow().drafts.get(&id) {
                 tp.set_notes(&draft.text);
-                if draft.failed { tp.notes_failed(&draft.acknowledged.1); }
+                if draft.failed { tp.notes_failed(&draft.acknowledged.1, &draft.text); }
                 else { tp.set_notes_base(&draft.text); }
             }
             self.task_panel = Some(tp);
@@ -1086,13 +1227,14 @@ impl Page {
         notes.sequence += 1;
         let ticket = notes.sequence;
         let acknowledged = notes.drafts.get(id).map_or_else(|| (0, server_note.into()), |draft| draft.acknowledged.clone());
+        notes.latest.insert(id.into(), ticket);
         notes.drafts.insert(id.into(), TaskNoteDraft { ticket, text: note.into(), acknowledged, failed: false });
         if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_submitted(); }
         ticket
     }
 
-    pub(super) fn show_note_failure(&mut self, id: &str, acknowledged: &str) {
-        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_failed(acknowledged); }
+    pub(super) fn show_note_failure(&mut self, id: &str, acknowledged: &str, rejected: &str) {
+        if let Some(panel) = self.task_panel.as_mut().filter(|panel| panel.id == id) { panel.notes_failed(acknowledged, rejected); }
     }
 
     pub(super) fn retry_note(&mut self) -> Act {
@@ -1101,15 +1243,191 @@ impl Page {
         self.panel_act(act)
     }
 
+    /// Optimistically apply a dispatched task patch to `self.tasks` and record per-field
+    /// in-flight values so stale server pushes are ignored and failures revert only their fields.
+    pub(super) fn begin_task_write(&mut self, id: &str, patch: &serde_json::Map<String, serde_json::Value>) -> Option<TaskWriteToken> {
+        let title = patch.get("title").and_then(serde_json::Value::as_str).map(String::from);
+        let notes = patch.get("description").and_then(serde_json::Value::as_str).map(String::from);
+        let priority = patch.get("priority").and_then(serde_json::Value::as_i64).map(crate::cal_extra::priority_level);
+        if title.is_none() && notes.is_none() && priority.is_none() { return None; }
+        self.in_flight_seq += 1;
+        let ticket = self.in_flight_seq;
+        let prev = self.tasks.iter().find(|t| t.id == id)
+            .map(|t| (t.form.title.clone(), t.form.notes.clone(), t.form.priority));
+        let entry = self.in_flight_tasks.entry(id.into()).or_default();
+        if let Some(ref t) = title {
+            let revert_to = entry.title.as_ref().map(|f| f.revert_to.clone())
+                .unwrap_or_else(|| prev.as_ref().map_or_else(String::new, |p| p.0.clone()));
+            entry.title = Some(InFlightField { ticket, sent: t.clone(), revert_to, superseded: false });
+        }
+        if let Some(ref n) = notes {
+            let revert_to = entry.notes.as_ref().map(|f| f.revert_to.clone())
+                .unwrap_or_else(|| prev.as_ref().map_or_else(String::new, |p| p.1.clone()));
+            entry.notes = Some(InFlightField { ticket, sent: n.clone(), revert_to, superseded: false });
+        }
+        if let Some(p) = priority {
+            let revert_to = entry.priority.as_ref().map(|f| f.revert_to)
+                .unwrap_or_else(|| prev.as_ref().map_or(0, |x| x.2));
+            entry.priority = Some(InFlightField { ticket, sent: p, revert_to, superseded: false });
+        }
+        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == id) {
+            if let Some(ref t) = title { apply_item_title(item, t); }
+            if let Some(ref n) = notes { apply_item_notes(item, n); }
+            if let Some(p) = priority { apply_item_priority(item, p); }
+        }
+        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == id) {
+            panel.advance_baseline(title.as_deref(), notes.as_deref(), priority);
+        }
+        Some(TaskWriteToken { id: id.into(), ticket, title, notes, priority })
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_in_flight_task(&self, id: &str) -> bool { self.in_flight_tasks.contains_key(id) }
+
+    /// True when a newer remote server push replaced cached notes while a local write was in flight.
+    pub(super) fn notes_superseded_by_push(&self, id: &str, cached: &str) -> bool {
+        self.in_flight_tasks.get(id).and_then(|f| f.notes.as_ref())
+            .is_some_and(|f| f.superseded || (cached != f.sent && cached == f.revert_to))
+    }
+
+    /// Reconcile cached server events ONCE after a push or full load against any in-flight field
+    /// writes: stale server values (matching `revert_to` while not yet superseded) keep `sent` in
+    /// the cache, while genuinely newer remote values are preserved and mark the field superseded
+    /// so later reconciliations never undo them.
+    pub(super) fn reconcile_cached_events(&mut self, events: &mut [serde_json::Value]) {
+        if self.in_flight_tasks.is_empty() { return; }
+        for (id, fields) in &mut self.in_flight_tasks {
+            let Some(ev) = events.iter_mut().find(|e| e["id"] == *id) else { continue };
+            if let Some(ref mut f) = fields.title {
+                let incoming = ev["title"].as_str().unwrap_or("");
+                if f.superseded {
+                    f.revert_to = incoming.to_string();
+                } else if incoming == f.revert_to {
+                    ev["title"] = serde_json::json!(f.sent);
+                } else if incoming != f.sent {
+                    f.revert_to = incoming.to_string();
+                    f.superseded = true;
+                }
+            }
+            if let Some(ref mut f) = fields.notes {
+                let incoming = ev["description"].as_str().unwrap_or("");
+                if f.superseded {
+                    f.revert_to = incoming.to_string();
+                } else if incoming == f.revert_to {
+                    ev["description"] = serde_json::json!(f.sent);
+                } else if incoming != f.sent {
+                    f.revert_to = incoming.to_string();
+                    f.superseded = true;
+                }
+            }
+            if let Some(ref mut f) = fields.priority {
+                let incoming = crate::cal_extra::priority_level(ev["priority"].as_i64().unwrap_or(0));
+                if f.superseded {
+                    f.revert_to = incoming;
+                } else if incoming == f.revert_to {
+                    ev["priority"] = serde_json::json!([0, 1, 5, 9][f.sent.clamp(0, 3) as usize]);
+                } else if incoming != f.sent {
+                    f.revert_to = incoming;
+                    f.superseded = true;
+                }
+            }
+        }
+    }
+
+    /// Resolve a dispatched task write on ack (`ok == true`) or failure/rejection (`ok == false`).
+    /// Reconciles each field independently and returns the fields that reverted (if any).
+    pub(super) fn finish_task_write(&mut self, token: &TaskWriteToken, ok: bool) -> TaskWriteRevert {
+        let mut revert = TaskWriteRevert { id: token.id.clone(), ..Default::default() };
+        let Some(entry) = self.in_flight_tasks.get_mut(&token.id) else { return revert };
+        if let Some(ref sent) = token.title {
+            if let Some(f) = entry.title.as_mut() {
+                if f.ticket == token.ticket {
+                    let f = entry.title.take().unwrap();
+                    if ok {
+                        if !f.superseded {
+                            if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                                panel.advance_baseline(Some(&f.sent), None, None);
+                            }
+                        }
+                    } else {
+                        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
+                            if item.form.title == f.sent { apply_item_title(item, &f.revert_to); }
+                        }
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.revert_field_title(&f.sent, &f.revert_to);
+                        }
+                        revert.title = Some((f.sent, f.revert_to));
+                    }
+                } else if ok && !f.superseded {
+                    f.revert_to = sent.clone();
+                }
+            }
+        }
+        if let Some(ref sent) = token.notes {
+            if let Some(f) = entry.notes.as_mut() {
+                if f.ticket == token.ticket {
+                    let f = entry.notes.take().unwrap();
+                    if ok {
+                        if !f.superseded {
+                            if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                                panel.advance_baseline(None, Some(&f.sent), None);
+                            }
+                        }
+                    } else {
+                        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
+                            if item.form.notes == f.sent { apply_item_notes(item, &f.revert_to); }
+                        }
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.revert_field_notes(&f.sent, &f.revert_to);
+                        }
+                        revert.notes = Some((f.sent, f.revert_to));
+                    }
+                } else if ok && !f.superseded {
+                    f.revert_to = sent.clone();
+                }
+            }
+        }
+        if let Some(sent) = token.priority {
+            if let Some(f) = entry.priority.as_mut() {
+                if f.ticket == token.ticket {
+                    let f = entry.priority.take().unwrap();
+                    if ok {
+                        if !f.superseded {
+                            if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                                panel.advance_baseline(None, None, Some(f.sent));
+                            }
+                        }
+                    } else {
+                        if let Some(item) = self.tasks.iter_mut().find(|t| t.id == token.id) {
+                            if item.form.priority == f.sent { apply_item_priority(item, f.revert_to); }
+                        }
+                        if let Some(panel) = self.task_panel.as_mut().filter(|p| p.id == token.id) {
+                            panel.revert_field_priority(f.sent, f.revert_to);
+                        }
+                        revert.priority = Some((f.sent, f.revert_to));
+                    }
+                } else if ok && !f.superseded {
+                    f.revert_to = sent;
+                }
+            }
+        }
+        if entry.is_empty() {
+            self.in_flight_tasks.remove(&token.id);
+        }
+        revert
+    }
+
     /// What the task panel asked for.
     fn panel_act(&mut self, a: TAct) -> Act {
         // a subtask title left in the field is made, also when the panel goes
         if let Some(t) = self.task_panel.as_mut().and_then(TaskPanel::take_subtask) { self.new_subtasks.push(t); }
+        self.clear_reverted_note_draft();
         match a {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
             TAct::Unused => Act::Unused,
             TAct::PatchAndTab(id, patch) => self.task_panel_patch(id, patch, true),
+            TAct::Back => self.back_from_task_panel(),
             TAct::Close => self.close_task_panel(),
             TAct::Delete(id) => {
                 if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
@@ -1742,7 +2060,10 @@ impl Page {
                 if clicks >= 2 { self.pressed = None; return Act::Edit(id); }
                 Act::Select(id)
             }
-            Some(Hit::TaskRow(id, _)) => { let next = if self.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) }; self.select_task(next) }
+            Some(Hit::TaskRow(id, _)) => {
+                let already_open = self.task_panel.as_ref().is_some_and(|tp| tp.id == id);
+                if already_open { self.close_task_panel() } else { self.select_task(Some(id)) }
+            }
             // a task's box on the grid selects its task too (the tick is on release)
             Some(Hit::TaskTick(id)) => { self.sel = Some(id.clone()); Act::Select(id) }
             Some(Hit::TaskBox(..)) | Some(Hit::TaskAdd) | Some(Hit::RsvpNote) => Act::Redraw,
@@ -2066,7 +2387,12 @@ impl Page {
         if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.more_open() || self.ctx_open() { return Act::None; }
         let peeked = self.unpeek() | self.close_preview();
         if self.view == View::Tasks {
-            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return if tp.wheel(dy) { Act::Redraw } else { Act::None }; }
+            if let Some(tp) = self.task_panel.as_mut() {
+                let compact = compact_task_pane(self.content.w);
+                if compact || tp.contains(self.ptr.0, self.ptr.1) || tp.contains(tp.ptr.0, tp.ptr.1) {
+                    return if tp.wheel(dy) { Act::Redraw } else { Act::None };
+                }
+            }
         }
         let sideways = dx.abs() > dy.abs();
         if self.free_scroll && (self.view == View::Month && !sideways || matches!(self.view, View::Day | View::Week) && sideways) {
@@ -2372,7 +2698,8 @@ impl Page {
         }
         if self.view == View::Tasks {
             let tab_into_panel = super::calendar_dropdown::tab_key(name, mods) && !self.task_focus;
-            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures() || tab_into_panel) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
+            let escape_panel = *name == KeyName::Escape && !mods.ctrl && !mods.alt && !self.task_focus;
+            if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.captures() || tab_into_panel || escape_panel) { let a = tp.key(name, mods, typed); return self.panel_act(a); }
         }
         if self.task_focus && self.view == View::Tasks {
             match name {
@@ -3581,16 +3908,48 @@ impl Page {
     }
 
     fn draw_tasks(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, focused: bool) {
-        self.sync_panel();
-        if let Some(panel) = self.task_panel.as_mut().filter(|_| compact_task_pane(body.w)) {
-            panel.draw(p, pal, body, m, focused, self.today, true);
-            return;
+        #[cfg(test)]
+        self.task_flags_drawn.clear();
+        let compact = compact_task_pane(body.w);
+        if !compact {
+            self.task_compact_list = false;
+            self.sync_panel();
+        } else if self.task_compact_list {
+            self.task_panel = None;
+            if let Some(id) = self.task_sel.as_deref() {
+                if !self.tasks.iter().any(|t| t.id == id) {
+                    self.task_sel = None;
+                    self.task_compact_list = false;
+                    self.task_flash = None;
+                }
+            } else {
+                self.task_compact_list = false;
+            }
+        } else {
+            self.sync_panel();
+            if let Some(panel) = self.task_panel.as_mut() {
+                panel.draw(p, pal, body, m, focused, self.today, true);
+                return;
+            }
         }
+        let scale = m.text_scale.max(1.0);
+        let add_h = (36.0 * scale).round();
+        let head_h = (32.0 * scale).round();
+        let row_h = (44.0 * scale).round();
+        let row_pitch = row_h + 2.0;
+        let chip_h = (m.text_small + 10.0).round().max(22.0);
         let w = body.w - if self.task_panel.is_some() { TASKS_DETAILS_W } else { 0.0 };
-        let fr = Rect::new(body.x + 16.0, body.y, (w - 32.0).max(0.0), 36.0);
+        let fr = Rect::new(body.x + 16.0, body.y, (w - 32.0).max(0.0), add_h);
         crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, crate::ui::caret::on(self.task_focus && focused, fr));
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
+        let stacked = stack_task_rows(list.w, scale);
+        let live = self.task_panel.as_ref().map(|tp| (
+            tp.id.clone(),
+            tp.title_edited().then(|| tp.live_title().to_string()),
+            tp.notes_edited().then(|| tp.live_notes().lines().next().unwrap_or("").trim().to_string()),
+            tp.priority_edited().then(|| tp.live_priority()),
+        ));
         let tone_of = |t: &TaskItem| if t.finished { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
         // a subtask is listed right under its parent (Bulwark nestTasks) when both are in one group
         let query = self.query.trim().to_lowercase();
@@ -3604,23 +3963,69 @@ impl Page {
         let titles = ["Overdue", "Today", "Later", "Done"];
         let groups = (0..titles.len()).filter(|&i| sections.contains(&i)).count();
         self.scroll_area = list;
-        self.scroll_height = groups as f32 * 32.0 + tasks.len() as f32 * 46.0;
+        self.scroll_height = groups as f32 * head_h + tasks.len() as f32 * row_pitch;
         self.scroll = self.scroll.clamp(0.0, (self.scroll_height - list.h).max(0.0));
         let mut y = list.y - self.scroll;
         let clip = p.clip(list);
         for (s, title) in titles.iter().enumerate() {
             if !sections.contains(&s) { continue; }
-            let h = Rect::new(list.x + 16.0, y, list.w - 32.0, 32.0);
+            let h = Rect::new(list.x + 16.0, y, list.w - 32.0, head_h);
             p.text(Face::Semibold, m.text_small, h.x + 4.0, h.cy(), title, if s == 0 { pal.danger } else { pal.muted }, h.w);
-            y += 32.0;
+            y += head_h;
             for (t, &(_, depth)) in tasks.iter().zip(&placed).filter(|(_, g)| g.0 == s) {
-                let row = Rect::new(list.x + 8.0, y, list.w - 16.0, 44.0);
-                y += 46.0;
+                let row = Rect::new(list.x + 8.0, y, (list.w - 16.0).max(0.0), row_h);
+                y += row_pitch;
                 if row.bottom() < list.y || row.y > list.bottom() { continue; }
                 let hit = Hit::TaskRow(t.id.clone(), t.tick_target.clone());
-                kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
-                // a subtask starts further in, one step per level, up to four (Bulwark DEPTH_INDENT)
-                let indent = (depth.clamp(0, 4) as f32 * 24.0).min((row.w - 52.0 - TASK_TITLE_MIN_W).max(0.0));
+                let selected = self.task_sel.as_deref() == Some(t.id.as_str());
+                if selected {
+                    let ix = self.ix(&hit);
+                    let mut bg = if ix.pressed { pal.press } else if ix.hovered { mix(pal.on, pal.hover, 0.35) } else { pal.on };
+                    if let Some((flash_id, started)) = self.task_flash.as_ref() {
+                        if flash_id == &t.id {
+                            if !kit::animates() {
+                                self.task_flash = None;
+                            } else {
+                                let elapsed = started.elapsed().as_secs_f32();
+                                if elapsed < TASK_FLASH_SECS {
+                                    let progress = elapsed / TASK_FLASH_SECS;
+                                    let strength = if progress <= 0.4 { 1.0 } else {
+                                        let u = (progress - 0.4) / 0.6;
+                                        (1.0 - u) * (1.0 - u)
+                                    };
+                                    bg = mix(bg, mix(pal.page, pal.accent, 0.26), strength);
+                                    kit::redraw_at(row, std::time::Instant::now() + std::time::Duration::from_millis(16));
+                                } else {
+                                    self.task_flash = None;
+                                }
+                            }
+                        }
+                    }
+                    p.rbox(row, tk::RADIUS, bg);
+                    let bar_inset = (10.0 * scale).min((row.h / 2.0 - 4.0).max(2.0));
+                    p.rbox(Rect::new(row.x, row.y + bar_inset, 3.0, row.h - 2.0 * bar_inset), tk::RADIUS_BAR, pal.accent);
+                } else {
+                    kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
+                }
+                let live_for = live.as_ref().filter(|(id, ..)| id == &t.id);
+                let row_title = live_for.and_then(|(_, lt, _, _)| lt.as_deref())
+                    .map(|s| if s.is_empty() { "Untitled task" } else { s })
+                    .unwrap_or(t.title.as_str());
+                let row_notes = live_for.and_then(|(_, _, ln, _)| ln.as_deref())
+                    .unwrap_or(t.notes.as_str());
+                let priority = live_for.and_then(|(_, _, _, lp)| *lp)
+                    .unwrap_or(t.priority);
+                let high_prio = priority == 1;
+                // a subtask starts further in, one step per level, up to four (Bulwark DEPTH_INDENT),
+                // clamped so the title keeps its 220 px allowance even at 324 px list width
+                let side_w = if stacked {
+                    0.0
+                } else {
+                    let flag_w = if high_prio { 22.0 } else { 0.0 };
+                    let due_w = if t.due.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &t.due) + 32.0 };
+                    flag_w + due_w
+                };
+                let indent = (depth.clamp(0, 4) as f32 * 24.0).min((row.w - 52.0 - TASK_TITLE_ALLOWANCE - side_w).max(0.0));
                 let rad = Rect::new(row.x + 12.0 + indent, row.cy() - 8.0, 16.0, 16.0);
                 let tick = Hit::TaskBox(t.id.clone(), t.tick_target.clone());
                 let occurrence = t.tick_target.occurrence_id(&t.id);
@@ -3637,29 +4042,73 @@ impl Page {
                     p.frame(rad, rad.w / 2.0, pal.field, mix(pal.line, pal.text, 0.35));
                 }
                 let tx = rad.right() + 12.0;
-                let mut right = row.right() - 12.0;
-                let cw = (p.measure(Face::Ui, m.text_small, &t.due) + 24.0).min(right - tx - TASK_TITLE_MIN_W - 8.0);
-                if !t.due.is_empty() && cw >= 40.0 {
-                    let chip = Rect::new(right - cw, row.cy() - 11.0, cw, 22.0);
+                let ink = if checked { pal.faint } else { pal.text };
+                let title_face = if selected { Face::Semibold } else { Face::Ui };
+                let draw_due_chip = |p: &mut Painter, chip: Rect| {
                     let tone = match t.due_tone { 2 => pal.danger, 1 => pal.warn, _ => pal.muted };
                     p.frame(chip, chip.h / 2.0, mix(pal.page, tone, 0.12), mix(pal.page, tone, 0.35));
-                    let ink = if t.due_tone == 0 { pal.muted } else { tone };
-                    if p.measure(Face::Ui, m.text_small, &t.due) <= cw - 24.0 {
-                        p.text_center(Face::Ui, m.text_small, chip, &t.due, ink);
+                    let cink = if t.due_tone == 0 { pal.muted } else { tone };
+                    if p.measure(Face::Ui, m.text_small, &t.due) <= chip.w - 24.0 {
+                        p.text_center(Face::Ui, m.text_small, chip, &t.due, cink);
                     } else {
-                        p.text(Face::Ui, m.text_small, chip.x + 8.0, chip.cy(), &t.due, ink, cw - 16.0);
+                        p.text(Face::Ui, m.text_small, chip.x + 8.0, chip.cy(), &t.due, cink, (chip.w - 16.0).max(0.0));
                     }
-                    right = chip.x - 8.0;
+                };
+                if stacked {
+                    let right = row.right() - 12.0;
+                    let has_second = !t.due.is_empty() || high_prio || !row_notes.is_empty();
+                    let ty = if has_second { row.y + (11.0 * scale).round() } else { row.cy() };
+                    let tw = p.text(title_face, m.text, tx, ty, row_title, ink, (right - tx).max(0.0));
+                    if checked { p.fill(Rect::new(tx, ty, tw, 1.0), pal.faint); }
+                    if has_second {
+                        let y2 = row.bottom() - chip_h / 2.0 - 1.0;
+                        let mut x = tx;
+                        if !t.due.is_empty() {
+                            let reserve = if high_prio { 22.0 } else { 0.0 };
+                            let cw = (p.measure(Face::Ui, m.text_small, &t.due) + 24.0).min((right - x - reserve).max(0.0));
+                            if cw >= 40.0 {
+                                let chip = Rect::new(x, y2 - chip_h / 2.0, cw, chip_h);
+                                draw_due_chip(p, chip);
+                                x = chip.right() + 8.0;
+                            }
+                        }
+                        if high_prio && x + 14.0 <= right {
+                            p.icon(icons::FLAG, 14.0, x + 7.0, y2, pal.accent);
+                            #[cfg(test)]
+                            self.task_flags_drawn.push((t.id.clone(), Rect::new(x, y2 - 7.0, 14.0, 14.0)));
+                            x += 22.0;
+                        }
+                        if !row_notes.is_empty() && right - x >= 24.0 {
+                            p.text(Face::Ui, m.text_caption, x, y2, row_notes, pal.muted, (right - x).max(0.0));
+                        }
+                    }
+                } else {
+                    let mut right = row.right() - 12.0;
+                    if high_prio && right - tx - TASK_TITLE_MIN_W >= 22.0 {
+                        p.icon(icons::FLAG, 14.0, right - 7.0, row.cy(), pal.accent);
+                        #[cfg(test)]
+                        self.task_flags_drawn.push((t.id.clone(), Rect::new(right - 14.0, row.cy() - 7.0, 14.0, 14.0)));
+                        right -= 22.0;
+                    }
+                    let cw = (p.measure(Face::Ui, m.text_small, &t.due) + 24.0).min(right - tx - TASK_TITLE_MIN_W - 8.0);
+                    if !t.due.is_empty() && cw >= 40.0 {
+                        let chip = Rect::new(right - cw, row.cy() - chip_h / 2.0, cw, chip_h);
+                        draw_due_chip(p, chip);
+                        right = chip.x - 8.0;
+                    }
+                    let ty = if row_notes.is_empty() { row.cy() } else { row.cy() - 8.0 * scale };
+                    let tw = p.text(title_face, m.text, tx, ty, row_title, ink, (right - tx).max(0.0));
+                    if checked { p.fill(Rect::new(tx, ty, tw, 1.0), pal.faint); }
+                    if !row_notes.is_empty() { p.text(Face::Ui, m.text_caption, tx, row.cy() + 9.0 * scale, row_notes, pal.muted, (right - tx).max(0.0)); }
                 }
-                let ink = if checked { pal.faint } else { pal.text };
-                let ty = if t.notes.is_empty() { row.cy() } else { row.cy() - 8.0 };
-                let tw = p.text(Face::Ui, m.text, tx, ty, &t.title, ink, (right - tx).max(0.0));
-                if checked { p.fill(Rect::new(tx, ty, tw, 1.0), pal.faint); }
-                if !t.notes.is_empty() { p.text(Face::Ui, tk::TEXT_CAPTION, tx, row.cy() + 9.0, &t.notes, pal.muted, (right - tx).max(0.0)); }
-                self.hits.push((hit, row));
+                if let Some(vis_row) = rect_intersect(row, list) {
+                    self.hits.push((hit, vis_row));
+                }
                 // the circle's hit last: hit() takes the last rectangle drawn, so a click on it
                 // ticks the task (Hit::TaskBox) and one on the rest of the row selects it
-                self.hits.push((tick, Rect::new(rad.x - 6.0, row.y, 28.0, row.h)));
+                if let Some(vis_tick) = rect_intersect(Rect::new(rad.x - 6.0, row.y, 28.0, row.h), list) {
+                    self.hits.push((tick, vis_tick));
+                }
             }
         }
         if tasks.is_empty() {
@@ -6166,5 +6615,499 @@ mod tests {
             Act::Move(_, to, false, _) => assert_eq!(to, (day + Duration::days(1)).and_hms_opt(8, 0, 0).unwrap()),
             a => panic!("not a timed move: {a:?}"),
         }
+    }
+
+    fn fixloop_draw_metrics(p: &mut Page, w: usize, h: usize, side: f32, m: &Metrics) -> mdshared_text::Bitmap {
+        let mut bitmap = mdshared_text::Bitmap::new(w as _, h as _);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        p.draw(&mut painter, &crate::ui::metrics::Colours::new(false), Rect::new(0.0, 40.0, side, h as f32 - 40.0),
+            Rect::new(side, 40.0, w as f32 - side, h as f32 - 40.0), Rect::new(0.0, 0.0, w as f32, h as f32), m, false);
+        bitmap
+    }
+
+    fn has_color_in(bmp: &mdshared_text::Bitmap, r: Rect, target: Rgb, tol: i16) -> bool {
+        let x0 = (r.x.max(0.0) as u32).min(bmp.width);
+        let x1 = (r.right().max(0.0) as u32).min(bmp.width);
+        let y0 = (r.y.max(0.0) as u32).min(bmp.height);
+        let y1 = (r.bottom().max(0.0) as u32).min(bmp.height);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * bmp.width + x) * 4) as usize;
+                let (b, g, r_ch) = (bmp.pixels[i] as i16, bmp.pixels[i + 1] as i16, bmp.pixels[i + 2] as i16);
+                if (r_ch - target[0] as i16).abs() <= tol
+                    && (g - target[1] as i16).abs() <= tol
+                    && (b - target[2] as i16).abs() <= tol
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn many_tasks() -> Page {
+        let mut p = with_tasks();
+        p.set_view(View::Tasks);
+        let base = p.tasks[0].clone();
+        p.tasks = (1..=14).map(|i| {
+            let mut t = base.clone();
+            t.id = format!("t{i}");
+            t.title = format!("Send the signed contract back #{i}");
+            t.due = "Overdue \u{00b7} 7 Dec".into();
+            t.due_tone = 2;
+            t.priority = if i <= 2 { 1 } else { 2 };
+            t.form.title = t.title.clone();
+            t.form.priority = t.priority;
+            t
+        }).collect();
+        p
+    }
+
+    #[test]
+    fn fx_tasks_responsive_back_keeps_mark_scroll_and_reopens_in_one_click() {
+        let mut p = many_tasks();
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        p.scroll_to(120.0);
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        let saved_scroll = p.scroll;
+        assert!(saved_scroll > 0.0);
+
+        let row = task_row(&p, "t6");
+        p.press(row.cx(), row.cy(), 1);
+        p.release(row.cx(), row.cy());
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        assert!(p.task_panel.is_some());
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(..))), "compact detail replaces the list");
+
+        // Click the Back button in the compact detail header.
+        let panel_rect = p.task_panel.as_ref().unwrap().rect;
+        let (bx, by) = (panel_rect.x + 36.0, panel_rect.y + 26.0);
+        p.press(bx, by, 1);
+        p.release(bx, by);
+        assert!(p.task_panel.is_none());
+        assert_eq!(p.task_sel.as_deref(), Some("t6"), "Back keeps the task marked");
+        assert!(p.task_compact_list);
+        assert!(p.task_flash.as_ref().is_some_and(|(id, _)| id == "t6"), "Back triggers a one-shot flash");
+
+        let bmp = fixloop_draw(&mut p, 620, 560, 52.0);
+        assert_eq!(p.scroll, saved_scroll, "Back restores the list scroll position");
+        let marked = task_row(&p, "t6");
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let bar_probe = Rect::new(marked.x, marked.y + 10.0, 4.0, marked.h - 20.0);
+        assert!(has_color_in(&bmp, bar_probe, pal.accent, 18), "marked row draws the left accent bar");
+
+        // Clicking the marked row once reopens the detail.
+        p.press(marked.cx(), marked.cy(), 1);
+        p.release(marked.cx(), marked.cy());
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        assert!(p.task_panel.is_some(), "one click on the marked row reopens it");
+        assert!(!p.task_compact_list);
+    }
+
+    #[test]
+    fn fx_tasks_responsive_resize_keeps_open_task_and_stacks_narrow_list() {
+        let mut p = many_tasks();
+        p.select_task(Some("t1".into()));
+
+        // 800 px with folded rail (52 px): body.w = 748 >= 664 -> two panes; list.w = 408 < 440 -> stacked.
+        let bmp800 = fixloop_draw(&mut p, 800, 600, 52.0);
+        assert!(p.task_panel.is_some());
+        assert!(stack_task_rows(p.scroll_area.w, 1.0), "800 px list ({}) stacks due date and flag", p.scroll_area.w);
+        let row800 = task_row(&p, "t1");
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        assert!(has_color_in(&bmp800, Rect::new(row800.x, row800.y + 10.0, 4.0, row800.h - 20.0), pal.accent, 18));
+
+        // Unfolding the sidebar at 800 px (side = 284 -> body.w = 516 < 664): open task stays open as single view.
+        fixloop_draw(&mut p, 800, 600, 284.0);
+        assert!(p.task_panel.is_some());
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(..))), "open task stays open when two panes no longer fit");
+
+        // Widening to 1280 px with sidebar (284 px): body.w = 996 >= 664, list.w = 656 >= 440 -> one line per row.
+        fixloop_draw(&mut p, 1280, 800, 284.0);
+        assert!(p.task_panel.is_some());
+        assert!(!stack_task_rows(p.scroll_area.w, 1.0), "1280 px list ({}) uses one line per row", p.scroll_area.w);
+
+        // Close (x) in two-pane mode clears both the panel and the mark.
+        p.close_task_panel();
+        fixloop_draw(&mut p, 1280, 800, 284.0);
+        assert!(p.task_panel.is_none());
+        assert!(p.task_sel.is_none());
+    }
+
+    #[test]
+    fn fx_tasks_responsive_smallest_window_and_150_text() {
+        let mut m150 = Metrics::DEFAULT;
+        m150.text_scale = 1.5;
+        m150.text *= 1.5;
+        m150.text_small *= 1.5;
+        m150.text_caption *= 1.5;
+
+        for (label, m) in [("100%", Metrics::DEFAULT), ("150%", m150)] {
+            let mut p = many_tasks();
+            fixloop_draw_metrics(&mut p, 520, 480, 52.0, &m);
+            let row = task_row(&p, "t1");
+            assert!(row.x >= p.scroll_area.x && row.right() <= p.scroll_area.right(), "{label}: row fits in 520 px");
+            assert_eq!(row.h, (44.0 * m.text_scale).round(), "{label}: row height scales with text");
+            if m.text_scale > 1.0 {
+                assert!(stack_task_rows(p.scroll_area.w, m.text_scale), "150% text stacks at 520 px");
+            }
+            // Opening a task at 520 x 480 uses compact detail with Back.
+            p.select_task(Some("t1".into()));
+            fixloop_draw_metrics(&mut p, 520, 480, 52.0, &m);
+            let panel = p.task_panel.as_ref().expect("compact panel opens at 520 x 480");
+            assert_eq!(panel.rect.w, 468.0);
+            assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(..))));
+        }
+    }
+
+    fn task_flag_rect(p: &Page, id: &str) -> Option<Rect> {
+        p.task_flags_drawn.iter().find(|(i, _)| i == id).map(|(_, r)| *r)
+    }
+
+    #[test]
+    fn fx_tasks_responsive_high_priority_flag_in_wide_and_stacked_rows() {
+        let mut p = many_tasks();
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+
+        // Wide (1280 px, one line): High-priority t1 draws accent flag on the right; Normal-priority t3 does not.
+        let wide = fixloop_draw(&mut p, 1280, 800, 284.0);
+        let r1 = task_row(&p, "t1");
+        let f1 = task_flag_rect(&p, "t1").expect("wide High-priority row lays out the flag");
+        assert!(f1.x > r1.cx() && (f1.cy() - r1.cy()).abs() <= 1.0, "wide flag sits centered on the right");
+        assert!(has_color_in(&wide, f1, pal.accent, 24), "wide High-priority flag paints in accent ink");
+        assert!(task_flag_rect(&p, "t3").is_none(), "wide Normal-priority row has no flag");
+
+        // Stacked (800 px with t4 open so neither t1 nor t3 is selected): flag sits on the second line of t1.
+        p.select_task(Some("t4".into()));
+        let stacked = fixloop_draw(&mut p, 800, 600, 52.0);
+        let s1 = task_row(&p, "t1");
+        let sf1 = task_flag_rect(&p, "t1").expect("stacked High-priority row lays out the flag on line 2");
+        assert!(sf1.y >= s1.cy() - 2.0 && sf1.bottom() <= s1.bottom(), "stacked flag sits on the second line");
+        assert!(has_color_in(&stacked, sf1, pal.accent, 24), "stacked High-priority flag paints in accent ink");
+        assert!(task_flag_rect(&p, "t3").is_none(), "stacked Normal-priority row has no flag");
+    }
+
+    #[test]
+    fn fx_tasks_responsive_live_title_edit_updates_list_row_and_keeps_mark() {
+        let mut p = many_tasks();
+        p.select_task(Some("t1".into()));
+        let before = fixloop_draw(&mut p, 800, 600, 52.0);
+        let row = task_row(&p, "t1");
+
+        // Focus the title field in the detail panel and type without pressing Enter.
+        let panel_rect = p.task_panel.as_ref().unwrap().rect;
+        p.press(panel_rect.x + 80.0, panel_rect.y + 72.0, 1);
+        p.release(panel_rect.x + 80.0, panel_rect.y + 72.0);
+        p.key(&KeyName::Char('!'), Mods::default(), Some("!"));
+        p.key(&KeyName::Char('!'), Mods::default(), Some("!"));
+        assert!(p.task_panel.as_ref().unwrap().live_title().ends_with("!!"));
+
+        let after = fixloop_draw(&mut p, 800, 600, 52.0);
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        assert!(has_color_in(&after, Rect::new(row.x, row.y + 10.0, 4.0, row.h - 20.0), pal.accent, 18), "mark stays while typing");
+        // Verify row pixels updated on the title line.
+        let mut diff = 0usize;
+        for y in (row.y as u32)..((row.cy()) as u32) {
+            for x in ((row.x + 40.0) as u32)..((row.right() - 12.0) as u32) {
+                let i = ((y * before.width + x) * 4) as usize;
+                if before.pixels[i..i + 3] != after.pixels[i..i + 3] { diff += 1; }
+            }
+        }
+        assert!(diff > 0, "typing in the detail title updates the list row immediately");
+    }
+
+    #[test]
+    fn fx_tasks_responsive_pending_writes_survive_redraw_reopen_and_revert_on_failure() {
+        let mut p = many_tasks();
+        let orig_title = p.tasks.iter().find(|t| t.id == "t3").unwrap().title.clone();
+        p.select_task(Some("t3".into()));
+        fixloop_draw(&mut p, 800, 600, 52.0);
+
+        // Change priority to High (1) and dispatch write 1 -> optimistically updates page.tasks + panel baseline.
+        let act = p.panel_do(|tp| tp.set_priority(1)).unwrap();
+        let (id, patch1) = match act {
+            Act::TaskPatch(id, patch) => (id, patch),
+            other => panic!("expected TaskPatch, got {other:?}"),
+        };
+        assert_eq!(id, "t3");
+        let tok1 = p.begin_task_write(&id, &patch1).expect("priority token");
+
+        // Redraw before server ack: sync_panel must NOT revert the panel to the stale TaskItem.
+        fixloop_draw(&mut p, 800, 600, 52.0);
+        assert_eq!(p.task_panel.as_ref().unwrap().live_priority(), 1, "pending priority survives redraw");
+
+        // Back + immediate reopen at 620 px before server ack: reopened panel keeps pending priority.
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        p.back_from_task_panel();
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        p.select_task(Some("t3".into()));
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        assert_eq!(p.task_panel.as_ref().unwrap().live_priority(), 1, "reopened panel keeps pending priority");
+
+        // Dispatch a second independent write for title while write 1 (priority) is still in flight.
+        let mut patch2 = serde_json::Map::new();
+        patch2.insert("title".into(), serde_json::json!("Updated contract title"));
+        p.task_panel.as_mut().unwrap().set_title("Updated contract title");
+        let tok2 = p.begin_task_write("t3", &patch2).expect("title token");
+
+        // Priority write succeeds; title write fails -> priority STAYS 1, ONLY title reverts.
+        p.finish_task_write(&tok1, true);
+        assert!(p.in_flight_tasks.contains_key("t3"), "title write is still in flight");
+        let revert = p.finish_task_write(&tok2, false);
+        assert!(!p.in_flight_tasks.contains_key("t3"));
+        assert!(revert.priority.is_none(), "acknowledged priority is never reverted");
+        assert_eq!(revert.title, Some(("Updated contract title".to_string(), orig_title.clone())));
+        assert_eq!(p.task_panel.as_ref().unwrap().live_priority(), 1, "acknowledged priority stays High");
+        assert_eq!(p.tasks.iter().find(|t| t.id == "t3").unwrap().priority, 1);
+        assert_eq!(p.task_panel.as_ref().unwrap().live_title(), orig_title, "failed title reverts");
+        assert_eq!(p.tasks.iter().find(|t| t.id == "t3").unwrap().title, orig_title);
+
+        // If the user edits title again before a failure arrives, failure must NOT clobber the newer text.
+        let mut patch3 = serde_json::Map::new();
+        patch3.insert("title".into(), serde_json::json!("Attempt 3"));
+        p.task_panel.as_mut().unwrap().set_title("Attempt 3");
+        let tok3 = p.begin_task_write("t3", &patch3).expect("attempt 3 token");
+        p.task_panel.as_mut().unwrap().set_title("User kept typing");
+        p.finish_task_write(&tok3, false);
+        assert_eq!(p.task_panel.as_ref().unwrap().live_title(), "User kept typing", "failure does not overwrite newer user typing");
+        assert!(p.task_panel.as_ref().unwrap().title_edited(), "newer typing stays marked dirty");
+    }
+
+    #[test]
+    fn fx_tasks_responsive_edit_back_to_original_after_save() {
+        let mut p = many_tasks();
+        let orig = p.tasks.iter().find(|t| t.id == "t1").unwrap().title.clone();
+        p.select_task(Some("t1".into()));
+        let bmp_a = fixloop_draw(&mut p, 800, 600, 52.0);
+        let row = task_row(&p, "t1");
+
+        // Edit A -> B, dispatch and ack.
+        p.task_panel.as_mut().unwrap().set_title("Completely different title");
+        let mut patch = serde_json::Map::new();
+        patch.insert("title".into(), serde_json::json!("Completely different title"));
+        let tok = p.begin_task_write("t1", &patch).expect("title token");
+        p.finish_task_write(&tok, true);
+        let bmp_b = fixloop_draw(&mut p, 800, 600, 52.0);
+        assert!(!p.task_panel.as_ref().unwrap().title_edited(), "after ack, opened_title matches saved B");
+
+        // Now edit BACK to the original value A without pressing Enter: row must show A, not B.
+        p.task_panel.as_mut().unwrap().set_title(&orig);
+        assert!(p.task_panel.as_ref().unwrap().title_edited(), "editing back to A after saving B is detected as an edit");
+        let bmp_back = fixloop_draw(&mut p, 800, 600, 52.0);
+        let mut diff_from_b = 0usize;
+        let mut diff_from_a = 0usize;
+        for y in (row.y as u32)..(row.cy() as u32) {
+            for x in ((row.x + 40.0) as u32)..((row.right() - 12.0) as u32) {
+                let i = ((y * bmp_b.width + x) * 4) as usize;
+                if bmp_back.pixels[i..i + 3] != bmp_b.pixels[i..i + 3] { diff_from_b += 1; }
+                if bmp_back.pixels[i..i + 3] != bmp_a.pixels[i..i + 3] { diff_from_a += 1; }
+            }
+        }
+        assert!(diff_from_b > 0, "editing back to original A changes the row away from saved B");
+        assert_eq!(diff_from_a, 0, "editing back to original A matches the original A row pixels");
+    }
+
+    #[test]
+    fn fx_tasks_responsive_compact_escape_returns_to_list_with_mark() {
+        let mut p = many_tasks();
+        p.select_task(Some("t1".into()));
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        assert!(p.task_panel.is_some());
+
+        // Escape with no field focused in compact mode triggers Back (keeps mark + flash).
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert!(p.task_panel.is_none(), "Escape in compact detail returns to list");
+        assert_eq!(p.task_sel.as_deref(), Some("t1"), "Escape-Back keeps the row marked");
+        assert!(p.task_compact_list);
+        assert!(p.task_flash.as_ref().is_some_and(|(id, _)| id == "t1"));
+
+        // Reopen, focus the title field, press Escape once to blur, then a second Escape for Back.
+        p.select_task(Some("t1".into()));
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        let pr = p.task_panel.as_ref().unwrap().rect;
+        p.press(pr.x + 80.0, pr.y + 72.0, 1);
+        p.release(pr.x + 80.0, pr.y + 72.0);
+        assert!(p.task_panel.as_ref().unwrap().has_focus());
+
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert!(p.task_panel.is_some(), "first Escape only leaves the title field");
+        assert!(!p.task_panel.as_ref().unwrap().has_focus());
+
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert!(p.task_panel.is_none(), "second Escape reaches Back");
+        assert_eq!(p.task_sel.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn fx_tasks_responsive_scrolled_rows_never_intercept_quick_add() {
+        let mut m150 = Metrics::DEFAULT;
+        m150.text_scale = 1.5;
+        m150.text *= 1.5;
+        m150.text_small *= 1.5;
+        m150.text_caption *= 1.5;
+
+        for (label, m) in [("100%", Metrics::DEFAULT), ("150%", m150)] {
+            let mut p = many_tasks();
+            fixloop_draw_metrics(&mut p, 620, 560, 52.0, &m);
+            // Scroll partway past the Overdue header + first row so row 1 straddles list.y.
+            p.scroll_to(((32.0 * m.text_scale).round() + 20.0) as f64);
+            fixloop_draw_metrics(&mut p, 620, 560, 52.0, &m);
+
+            let add = p.hits.iter().find(|(h, _)| *h == Hit::TaskAdd).unwrap().1;
+            for (h, r) in &p.hits {
+                if matches!(h, Hit::TaskRow(..) | Hit::TaskBox(..)) {
+                    assert!(r.y >= p.scroll_area.y - 0.01, "{label}: hit {h:?} leaked above list viewport");
+                    assert!(r.bottom() <= p.scroll_area.bottom() + 0.01, "{label}: hit {h:?} leaked below list viewport");
+                }
+            }
+            // Clicking the bottom half of the quick-add field must focus quick-add, not select/tick a task.
+            p.press(add.x + 20.0, add.bottom() - 4.0, 1);
+            p.release(add.x + 20.0, add.bottom() - 4.0);
+            assert!(p.task_focus, "{label}: clicking quick-add focuses it");
+            assert!(p.task_sel.is_none(), "{label}: clicking quick-add must not open a scrolled task");
+        }
+    }
+
+    #[test]
+    fn fx_tasks_responsive_recurring_occurrence_overrides_preserved_until_edited() {
+        let mut p = many_tasks();
+        // t3 has master priority Normal (2) and master title, but next occurrence overrides priority to High (1).
+        let t3 = p.tasks.iter_mut().find(|t| t.id == "t3").unwrap();
+        t3.title = "Standup (Room B)".into();
+        t3.priority = 1;
+        t3.form.title = "Standup".into();
+        t3.form.priority = 2;
+
+        p.select_task(Some("t3".into()));
+        let bmp = fixloop_draw(&mut p, 800, 600, 52.0);
+        let tp = p.task_panel.as_ref().unwrap();
+        assert!(!tp.title_edited() && !tp.notes_edited() && !tp.priority_edited(), "opening does not mark fields edited");
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let flag_box = task_flag_rect(&p, "t3").expect("occurrence High-priority flag is preserved on open");
+        assert!(has_color_in(&bmp, flag_box, pal.accent, 24), "occurrence High-priority flag paints in accent ink");
+
+        // Explicitly changing priority in the panel overrides the preview and removes the flag.
+        p.task_panel.as_mut().unwrap().set_priority(3);
+        assert!(p.task_panel.as_ref().unwrap().priority_edited());
+        let after = fixloop_draw(&mut p, 800, 600, 52.0);
+        assert!(task_flag_rect(&p, "t3").is_none(), "explicit priority edit removes the High-priority flag");
+        assert!(!has_color_in(&after, flag_box, pal.accent, 24), "explicit priority edit clears the flag pixels");
+    }
+
+    #[test]
+    fn fx_tasks_responsive_two_pane_row_click_toggles_closed() {
+        let mut p = many_tasks();
+        fixloop_draw(&mut p, 1280, 800, 284.0);
+        let r1 = task_row(&p, "t1");
+        p.press(r1.cx(), r1.cy(), 1);
+        p.release(r1.cx(), r1.cy());
+        fixloop_draw(&mut p, 1280, 800, 284.0);
+        assert!(p.task_panel.is_some());
+
+        let r1_open = task_row(&p, "t1");
+        p.press(r1_open.cx(), r1_open.cy(), 1);
+        p.release(r1_open.cx(), r1_open.cy());
+        fixloop_draw(&mut p, 1280, 800, 284.0);
+        assert!(p.task_panel.is_none(), "clicking the already-open row in two-pane mode closes it");
+        assert!(p.task_sel.is_none());
+    }
+
+    #[test]
+    fn fx_tasks_responsive_compact_detail_wheel_preserves_list_scroll() {
+        let mut p = many_tasks();
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        p.scroll_to(140.0);
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        let saved = p.scroll;
+        assert!(saved > 0.0);
+
+        p.select_task(Some("t6".into()));
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        // Wheel before moving pointer over the detail panel (tp.ptr is still (0, 0)): must NOT reset p.scroll.
+        p.wheel(0.0, 48.0);
+        assert_eq!(p.scroll, saved, "wheeling in compact detail never clobbers saved list scroll");
+
+        p.back_from_task_panel();
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        assert_eq!(p.scroll, saved, "Back restores the exact saved list scroll");
+    }
+
+    #[test]
+    fn fx_tasks_responsive_deep_nesting_keeps_220px_title_allowance() {
+        let mut p = with_tasks();
+        p.set_view(View::Tasks);
+        let base = p.tasks[0].clone();
+        let flat: Vec<TaskItem> = (0..5).map(|d| {
+            let mut t = base.clone();
+            t.id = format!("n{d}");
+            t.title = format!("A very long deeply nested task title at depth {d} that must stay readable");
+            t.due = "Overdue \u{00b7} 7 Dec".into();
+            t.due_tone = 2;
+            t.priority = 1;
+            t.form.uid = format!("u{d}");
+            t.form.parent = if d == 0 { String::new() } else { format!("u{}", d - 1) };
+            t.form.title = t.title.clone();
+            t.form.priority = 1;
+            t
+        }).collect();
+        p.tasks = crate::cal_extra::nest_tasks(flat);
+        assert_eq!(p.tasks.iter().find(|t| t.id == "n4").unwrap().depth, 4, "nest_tasks assigns depth 4");
+        // Exact minimum two-pane content width: 664 px (324 px list + 340 px detail) with side = 52 px.
+        p.select_task(Some("n0".into()));
+        fixloop_draw(&mut p, 716, 600, 52.0);
+        assert_eq!(p.scroll_area.w, 324.0);
+        let r0 = task_row(&p, "n0");
+        let r4 = task_row(&p, "n4");
+        let tick0 = p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskBox(id, _) if id == "n0")).unwrap().1;
+        let tick4 = p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskBox(id, _) if id == "n4")).unwrap().1;
+        assert!(tick4.x > tick0.x, "depth-4 row is actually indented relative to depth-0 ({} vs {})", tick4.x, tick0.x);
+        // Circle right edge is tick4.x + 6 + 16 = tick4.x + 22; title starts 12 px after that; right pad is 12 px.
+        let title_x = tick4.x + 22.0 + 12.0;
+        let title_w = (r4.right() - 12.0) - title_x;
+        assert!(title_w >= 220.0 - 0.5, "depth-4 task at 324 px list keeps >= 220 px for title (got {title_w})");
+        assert!(r0.w > 0.0);
+    }
+
+    #[test]
+    fn fx_tasks_responsive_thresholds_dark_mode_and_flash_lifecycle() {
+        // Exact threshold boundaries.
+        assert!(compact_task_pane(663.0));
+        assert!(!compact_task_pane(664.0));
+        assert!(stack_task_rows(439.0, 1.0));
+        assert!(!stack_task_rows(440.0, 1.0));
+        assert!(stack_task_rows(659.0, 1.5));
+        assert!(!stack_task_rows(660.0, 1.5));
+
+        // Dark mode: accent bar and High-priority flag draw with dark brand accent (#dc7b53).
+        let mut p = many_tasks();
+        p.select_task(Some("t1".into()));
+        let dark_cols = crate::ui::metrics::Colours::new(true);
+        let mut bmp = mdshared_text::Bitmap::new(800, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        p.draw(&mut painter, &dark_cols, Rect::new(0.0, 40.0, 52.0, 560.0),
+            Rect::new(52.0, 40.0, 748.0, 560.0), Rect::new(0.0, 0.0, 800.0, 600.0), &Metrics::DEFAULT, false);
+        let r1 = task_row(&p, "t1");
+        assert!(has_color_in(&bmp, Rect::new(r1.x, r1.y + 10.0, 4.0, r1.h - 20.0), dark_cols.pal.accent, 18), "dark mode draws accent bar");
+        let dark_flag = task_flag_rect(&p, "t1").expect("dark mode lays out High-priority flag");
+        assert!(has_color_in(&bmp, dark_flag, dark_cols.pal.accent, 24), "dark mode draws High-priority flag");
+
+        // Flash expiry: once elapsed >= 1.6 s, drawing clears task_flash.
+        p.back_from_task_panel();
+        p.task_flash = Some(("t1".into(), std::time::Instant::now() - std::time::Duration::from_secs(2)));
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        assert!(p.task_flash.is_none(), "expired flash clears itself on draw");
+
+        // Reduced motion: inside a non-animating frame, flash clears immediately and schedules no redraw.
+        p.select_task(Some("t1".into()));
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        p.back_from_task_panel();
+        assert!(p.task_flash.is_some());
+        crate::ui::kit::begin_frame(std::time::Instant::now(), false, false);
+        fixloop_draw(&mut p, 620, 560, 52.0);
+        let next = crate::ui::kit::end_frame();
+        assert!(p.task_flash.is_none(), "reduced motion clears flash immediately");
+        assert!(next.is_none(), "reduced motion schedules no animation frame");
     }
 }
