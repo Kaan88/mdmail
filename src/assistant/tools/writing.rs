@@ -290,13 +290,15 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     let recipients = [(&message.to[..], ""), (&message.cc[..], "cc "), (&bcc[..], "bcc ")]
         .into_iter().filter(|(s, _)| !s.is_empty()).map(|(s, prefix)| format!("{prefix}{s}")).collect::<Vec<_>>().join(", ");
     let to = if recipients.is_empty() { String::new() } else { format!(" to {recipients}") };
-    let mut description = format!("{verb} {label}{subject}{to} from {}", message.from);
+    let mut approval_account = jmap::header_from(&message, &ident, &t.client.username)["email"]
+        .as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    // the address the mail really goes out from, not a wildcard identity such as *@example.com
+    let from = approval_account.as_deref().unwrap_or(&message.from);
+    let mut description = format!("{verb} {label}{subject}{to} from {from}");
     let mut calls = vec![];
     let mut details = None;
     let mut links = None;
     let mut link_count = None;
-    let mut approval_account = jmap::header_from(&message, &ident, &t.client.username)["email"]
-        .as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     if intent == Intent::Open {
         description.push_str(" in the composer (not sent)");
     } else {
