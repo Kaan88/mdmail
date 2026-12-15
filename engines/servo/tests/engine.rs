@@ -237,4 +237,8 @@ fn the_engine_shows_a_page_and_keeps_it_in() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(server2.hits(), 0, "global delegate must refuse requests after view drop");
+
+    // Explicit shutdown tears down Servo cleanly on the engine thread and is idempotent.
+    unsafe { (api.stop)() };
+    unsafe { (api.stop)() };
 }

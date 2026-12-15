@@ -26,6 +26,9 @@ unsafe extern "C" fn start(host: *const abi::Host) -> bool {
     let host = unsafe { *host };
     guard(false, || engine::start(host))
 }
+unsafe extern "C" fn stop() {
+    guard((), engine::stop)
+}
 unsafe extern "C" fn spin() {
     guard((), engine::spin)
 }
@@ -78,6 +81,7 @@ unsafe extern "C" fn set_visible(view: u64, visible: bool) {
 static API: abi::Api = abi::Api {
     version: abi::ABI_VERSION,
     start,
+    stop,
     spin,
     view_new,
     view_drop,

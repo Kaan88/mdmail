@@ -19,7 +19,9 @@ use core::ffi::c_void;
 /// - v2: `set_remote(view, true)` stages remote permission for the next `load()` (which mints a
 ///   fresh document/WebView) instead of opening an already-live blocked document in place;
 ///   `set_remote(view, false)` still tightens immediately.
-pub const ABI_VERSION: u32 = 2;
+/// - v3: adds `stop()` to drop remaining views and shut down Servo cleanly on the engine thread
+///   before process exit.
+pub const ABI_VERSION: u32 = 3;
 
 /// The symbol that returns [`ABI_VERSION`] (an `unsafe extern "C" fn() -> u32`). It never changes.
 pub const ABI_SYMBOL: &[u8] = b"mdmail_servo_abi\0";
@@ -111,6 +113,9 @@ pub struct Api {
     /// Starts Servo on this thread. False if it could not (no GL, a second call on another
     /// thread); the app then stays on its system engine.
     pub start: unsafe extern "C" fn(host: *const Host) -> bool,
+    /// Drops all remaining views and shuts down Servo on this thread before thread/process exit.
+    /// Idempotent; safe to call when `start` did not run or already stopped.
+    pub stop: unsafe extern "C" fn(),
     /// Runs Servo's pending work and delivers the views' events to the host.
     pub spin: unsafe extern "C" fn(),
     /// A new view of `width` x `height` device pixels at `scale` device pixels per CSS pixel,
