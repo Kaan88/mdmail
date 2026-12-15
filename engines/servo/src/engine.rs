@@ -202,6 +202,12 @@ struct View {
     /// Made at the first `load`: Servo drops a `load` on a view that has not shown a page yet.
     webview: Option<WebView>,
     scale: f32,
+    size: PhysicalSize<u32>,
+    visible: bool,
+    focused: bool,
+    /// Remote-content permission staged for the next document `load()`. Opening remote content
+    /// never mutates an already-live blocked `Page`, so a still-alive document cannot ride on it.
+    next_remote: bool,
     context: Rc<SoftwareRenderingContext>,
     page: Rc<Page>,
     frame: Vec<u8>,
@@ -297,7 +303,21 @@ pub fn view_new(width: u32, height: u32, s: f32) -> u64 {
             dirty: Cell::new(false),
             queue: e.queue.clone(),
         });
-        e.views.insert(id, View { webview: None, scale: s, context, page, frame: Vec::new(), frame_size: (0, 0) });
+        e.views.insert(
+            id,
+            View {
+                webview: None,
+                scale: s,
+                size,
+                visible: true,
+                focused: false,
+                next_remote: false,
+                context,
+                page,
+                frame: Vec::new(),
+                frame_size: (0, 0),
+            },
+        );
         id
     })
     .unwrap_or(0)
@@ -310,23 +330,66 @@ pub fn view_drop(id: u64) {
 }
 
 pub fn load(id: u64, html: String) -> u64 {
-    let Some((servo, w, url, serial)) = with(|e| {
+    enum LoadPlan {
+        Reuse(WebView, Url),
+        Build { context: Rc<SoftwareRenderingContext>, page: Rc<Page>, url: Url, scale: f32, size: PhysicalSize<u32>, visible: bool, focused: bool },
+    }
+    let Some((servo, plan, serial)) = with(|e| {
         let servo = e.servo.clone();
+        let queue = e.queue.clone();
         e.views.get_mut(&id).map(|v| {
             let serial = v.page.serial.get() + 1;
-            v.page.serial.set(serial);
-            *v.page.html.borrow_mut() = with_ipc(&html);
-            let url = Url::parse(&v.page.url()).expect("own url");
-            (servo, v.webview.clone(), url, serial)
+            let need_fresh_webview = v.webview.is_none() || (v.next_remote && !v.page.remote.get());
+            if need_fresh_webview {
+                // Mint a fresh Page (and WebView below) whenever opening remote content from a
+                // blocked state so the old Page's `remote` flag stays `false` permanently and
+                // delayed requests from the previous document cannot pass (SL-03/SM-03).
+                let page = Rc::new(Page {
+                    id,
+                    html: RefCell::new(with_ipc(&html)),
+                    serial: Cell::new(serial),
+                    remote: Cell::new(v.next_remote),
+                    dirty: Cell::new(false),
+                    queue,
+                });
+                let url = Url::parse(&page.url()).expect("own url");
+                v.page = page.clone();
+                let plan = LoadPlan::Build {
+                    context: v.context.clone(),
+                    page,
+                    url,
+                    scale: v.scale,
+                    size: v.size,
+                    visible: v.visible,
+                    focused: v.focused,
+                };
+                (servo, plan, serial)
+            } else {
+                v.page.serial.set(serial);
+                *v.page.html.borrow_mut() = with_ipc(&html);
+                let url = Url::parse(&v.page.url()).expect("own url");
+                let w = v.webview.clone().expect("checked above");
+                (servo, LoadPlan::Reuse(w, url), serial)
+            }
         })
     })
-    .flatten() else { return 0 };
-    match w {
-        Some(w) => w.load(url),
-        None => {
-            let Some((context, page, s)) = view(id, |v| (v.context.clone(), v.page.clone(), v.scale)) else { return 0 };
+    .flatten() else {
+        return 0;
+    };
+    match plan {
+        LoadPlan::Reuse(w, url) => w.load(url),
+        LoadPlan::Build { context, page, url, scale: s, size, visible, focused } => {
             let built = WebViewBuilder::new(&servo, context).url(url).delegate(page).hidpi_scale_factor(scale(s)).build();
-            view(id, |v| v.webview = Some(built));
+            built.resize(size);
+            if !visible {
+                built.hide();
+            }
+            if focused {
+                built.set_focused(true);
+            }
+            // Drop any previous WebView after the `ENGINE` borrow ends.
+            let old = view(id, |v| v.webview.replace(built)).flatten();
+            drop(old);
         }
     }
     serial
@@ -338,7 +401,14 @@ fn webview(id: u64) -> Option<WebView> {
 }
 
 pub fn set_remote(id: u64, allow: bool) {
-    view(id, |v| v.page.remote.set(allow));
+    view(id, |v| {
+        v.next_remote = allow;
+        // Tighten an active document immediately; opening remote content only takes effect on
+        // the next `load()` (which mints a fresh WebView + Page).
+        if !allow {
+            v.page.remote.set(false);
+        }
+    });
 }
 
 pub fn script(id: u64, js: String, token: u64) {
@@ -386,6 +456,7 @@ pub fn resize(id: u64, width: u32, height: u32, s: f32) {
     let size = PhysicalSize { width: width.max(1), height: height.max(1) };
     let Some(w) = view(id, |v| {
         v.scale = s;
+        v.size = size;
         if v.webview.is_none() {
             v.context.resize(size);
         }
@@ -489,13 +560,23 @@ pub fn key(id: u64, down: bool, key: &str, code: &str, mods: u32, repeat: bool) 
 }
 
 pub fn focus(id: u64, focused: bool) {
-    if let Some(w) = webview(id) {
+    if let Some(w) = view(id, |v| {
+        v.focused = focused;
+        v.webview.clone()
+    })
+    .flatten()
+    {
         w.set_focused(focused);
     }
 }
 
 pub fn set_visible(id: u64, visible: bool) {
-    if let Some(w) = webview(id) {
+    if let Some(w) = view(id, |v| {
+        v.visible = visible;
+        v.webview.clone()
+    })
+    .flatten()
+    {
         if visible { w.show() } else { w.hide() }
     }
 }

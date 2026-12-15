@@ -333,6 +333,28 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// The local map-app URI for searching `query` on this computer (nothing is sent from mdmail).
+pub fn map_url(query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() { return None; }
+    #[cfg(windows)]
+    let base = "bingmaps:";
+    #[cfg(target_os = "macos")]
+    let base = "maps:";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = "geo:0,0";
+    let mut url = reqwest::Url::parse(base).ok()?;
+    url.query_pairs_mut().append_pair("q", q);
+    Some(url.into())
+}
+
+/// Open the local map app to search for `query` as written.
+pub fn open_map(query: &str) -> bool {
+    let Some(url) = map_url(query) else { return false };
+    open_url(&url);
+    true
+}
+
 /// Plain text to the clipboard.
 pub fn copy_text(text: &str) -> bool {
     #[cfg(windows)]
@@ -904,5 +926,13 @@ ZoneId=3
         }
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn map_url_encodes_room_query_and_skips_blank() {
+        assert_eq!(map_url("   "), None);
+        let url = map_url("Room 2, third floor & west").unwrap();
+        assert!(url.contains("q=Room+2%2C+third+floor+%26+west") || url.contains("q=Room%202%2C%20third%20floor%20%26%20west"), "unexpected url: {url}");
+        if cfg!(windows) { assert!(url.starts_with("bingmaps:?")); }
     }
 }

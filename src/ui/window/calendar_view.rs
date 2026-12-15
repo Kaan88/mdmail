@@ -17,6 +17,13 @@ use chrono::{Local, NaiveDate, NaiveDateTime};
 use std::time::Instant;
 
 /// The Calendar screen's state: the page, and the data it was built from.
+struct BatchNote {
+    occurrence: String,
+    id: String,
+    text: String,
+    ticket: u64,
+}
+
 #[derive(Default)]
 pub(super) struct CalUi {
     pub page: Option<Page>,
@@ -34,6 +41,7 @@ pub(super) struct CalUi {
     #[cfg(test)]
     task_results: Option<std::sync::mpsc::Sender<TaskBatchCompletion>>,
     task_batch_events: Option<Arc<Vec<Value>>>,
+    task_batch_tokens: HashMap<u64, Vec<(String, cp::TaskWriteToken)>>,
     task_write_revision: u64,
     /// The subscription calendars' ids.
     subs: Vec<String>,
@@ -266,6 +274,8 @@ struct TaskBatchCompletion {
     batch: u64,
     result: TaskBatchResult,
     completing: Vec<String>,
+    notes_login: Option<String>,
+    notes: Vec<BatchNote>,
 }
 
 enum SplitDecision { Keep, Finish(cal_editor::FinishSplit), DemoFinish }
@@ -286,11 +296,93 @@ enum Op {
     NewSubtask(String, String),
     /// Changes to a task: its id and the update.
     TaskPatch(String, serde_json::Map<String, Value>),
-    /// An answer to an invitation: the event, the user's participant id, the status, the note.
-    Rsvp { id: String, pid: String, status: String, note: Option<String> },
+    /// An answer to an invitation: the master event id and the scoped JMAP update patch.
+    Rsvp { id: String, patch: serde_json::Map<String, Value> },
+    /// Undo of an invitation reply: re-read the event on the server, validate occurrence/participant
+    /// and that the current answer still matches `(expected_status, expected_note)`, build a fresh
+    /// reply patch for `status` on `(scope, rid, pid)`, and send with `ifInState`.
+    RsvpUndo {
+        id: String,
+        rid: Option<String>,
+        scope: i32,
+        pid: String,
+        status: String,
+        note: Option<String>,
+        expected_status: String,
+        expected_note: String,
+    },
     /// Changes to an event as a whole (another calendar, a colour of its own), no messages sent.
     EventPatch(String, serde_json::Map<String, Value>),
     EventColor(String, Option<String>, i32),
+}
+
+/// Shared attendee summary used by both the meeting card (`cal_card_meta`) and Day details (`cal_details`).
+struct GuestSummary {
+    organiser: Option<(String, bool)>,
+    other_guests: Vec<String>,
+    guest_count: usize,
+    guests_line: String,
+}
+
+fn guest_summary(event: &Value, me: &[String]) -> GuestSummary {
+    let org_addr = event["organizerCalendarAddress"].as_str().unwrap_or("")
+        .trim().strip_prefix("mailto:").unwrap_or_else(|| event["organizerCalendarAddress"].as_str().unwrap_or("").trim());
+    let mut organiser: Option<(String, bool)> = None;
+    let mut other_guests: Vec<String> = Vec::new();
+    let mut counts = [0usize; 4]; // accepted, tentative, declined, waiting
+    let mut guest_count = 0usize;
+    if let Some(ps) = event["participants"].as_object() {
+        for p in ps.values() {
+            let email = calendar::participant_email(p);
+            let name = p["name"].as_str().filter(|n| !n.trim().is_empty()).map(|s| s.trim().to_string()).unwrap_or_else(|| email.clone());
+            let owner = p["roles"]["owner"] == true || (!org_addr.is_empty() && email.eq_ignore_ascii_case(org_addr));
+            let is_me = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
+            if owner && organiser.is_none() {
+                organiser = Some((name, is_me));
+                continue;
+            }
+            match p["participationStatus"].as_str().unwrap_or("needs-action") {
+                "accepted" => counts[0] += 1,
+                "tentative" => counts[1] += 1,
+                "declined" => counts[2] += 1,
+                _ => counts[3] += 1,
+            }
+            guest_count += 1;
+            if !name.is_empty() {
+                other_guests.push(name);
+            }
+        }
+    }
+    if organiser.is_none() && !org_addr.is_empty() {
+        let is_me = me.iter().any(|m| m.eq_ignore_ascii_case(org_addr));
+        organiser = Some((org_addr.to_string(), is_me));
+    }
+    let guests_line = if guest_count > 0 {
+        let parts: Vec<String> = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "declined"), (counts[3], "waiting")].iter()
+            .filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
+        let heading = calendar::guest_count_label(guest_count);
+        if parts.is_empty() { heading } else { format!("{heading}: {}", parts.join(", ")) }
+    } else {
+        String::new()
+    };
+    GuestSummary { organiser, other_guests, guest_count, guests_line }
+}
+
+/// Compact meeting-card metadata extracted from a JMAP CalendarEvent: valid http(s) meeting link,
+/// organiser `(name, is_me)`, other guests' names for the avatar stack, and guest status summary.
+fn cal_card_meta(event: &Value, me: &[String]) -> cp::CardMeta {
+    let meeting_link = reqwest::Url::parse(cal_editor::meeting_link_of(event).trim()).ok()
+        .filter(|url| matches!(url.scheme(), "https" | "http") && url.has_host()).map(String::from);
+    let summary = guest_summary(event, me);
+    let location = calendar::physical_location_of(event);
+    cp::CardMeta {
+        location,
+        meeting_link,
+        organiser: summary.organiser,
+        other_guests: summary.other_guests,
+        guest_count: summary.guest_count,
+        guests_line: summary.guests_line,
+    }
 }
 
 use crate::calendar::apply_event_patch as apply_patch;
@@ -637,6 +729,9 @@ impl Shell {
                                         jmap::account_supports(&session, calendar::CAL, account)));
                                     sh.cal.cals = l.cals;
                                     sh.cal.events = Arc::new(l.events);
+                                    if let Some(page) = sh.cal.page.as_mut() {
+                                        page.reconcile_cached_events(Arc::make_mut(&mut sh.cal.events).as_mut_slice());
+                                    }
                                     sh.cal.subs = subs;
                                     sh.cal.sub_recs = recs;
                                     sh.cal.loaded = true;
@@ -669,6 +764,9 @@ impl Shell {
         let colors = settings::snapshot().get(calendar::SHARED_COLORS).cloned().unwrap_or(Value::Null);
         calendar::apply_deltas(&mut self.cal.cals, Arc::make_mut(&mut self.cal.events), &calendar::calendar_accounts(c),
             &c.account_for(calendar::CAL), c.login_key(), &colors, ds);
+        if let Some(page) = self.cal.page.as_mut() {
+            page.reconcile_cached_events(Arc::make_mut(&mut self.cal.events).as_mut_slice());
+        }
         self.cal_sync();
         if ds.iter().any(|(_, _, _, delta)| !delta.fetched.is_empty() || !delta.destroyed.is_empty()) { self.fetch_reminders(cx, true); }
     }
@@ -744,11 +842,8 @@ impl Shell {
         let mut cpf = self.cal.prefs.clone().unwrap_or_else(calendar::cal_prefs);
         // the mockups' grid shows events only
         if demo::mockups() { cpf.tasks_on_calendar = false; }
-        let me = self.cal_me();
         let has_events = self.cal.has_events();
         let Some(page) = self.cal.page.as_mut() else { return };
-        // the user's answers to invitations and the events' own colours (the menu and the views)
-        page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
         if !has_events {
             self.cal.expansion = None;
             self.cal.next_expansion = None;
@@ -756,6 +851,9 @@ impl Shell {
             page.agenda_extending = false;
             page.recurrence_limited = false;
             page.occs.clear();
+            page.rsvp_of.clear();
+            page.rsvp_master_ok.clear();
+            page.card_meta.clear();
             page.month_days = None;
             page.agenda.clear();
             page.tasks.clear();
@@ -822,6 +920,22 @@ impl Shell {
             }
         }
         page.occs = result.occs;
+        // Per-occurrence RSVP status and meeting-card metadata (resolved from each merged occurrence
+        // so rescheduled links, removed links, and occurrence-specific replies never leak master state).
+        page.rsvp_of.clear();
+        page.rsvp_master_ok.clear();
+        page.card_meta.clear();
+        for o in &page.occs {
+            if o.kind != 0 { continue; }
+            let Some(master) = self.cal.events.iter().find(|e| e["id"] == o.base.as_str()) else { continue };
+            page.rsvp_master_ok.entry(o.base.clone())
+                .or_insert_with(|| calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me).is_some());
+            let merged = Self::cal_merged(master, o.rid.as_deref());
+            if let Some((_, st, _)) = calendar::rsvp_in(&merged, &self.cal.cals, &self.cal.subs, &me) {
+                page.rsvp_of.insert(o.id.clone(), st);
+            }
+            page.card_meta.insert(o.id.clone(), cal_card_meta(&merged, &me));
+        }
         page.recurrence_limited = result.limited;
         page.month_days = result.month_days;
         page.agenda = result.agenda;
@@ -865,7 +979,17 @@ impl Shell {
     }
 
     fn cal_me(&self) -> Vec<String> {
-        match &self.session { Session::Live { client, .. } => cal_editor::me(client), _ => self.me() }
+        match &self.session {
+            Session::Live { client, .. } => cal_editor::me(client),
+            Session::Demo { account } => {
+                let mut addrs = self.me();
+                if let Some(a) = demo::accounts().get(*account) {
+                    if !addrs.iter().any(|x| x.eq_ignore_ascii_case(&a.email)) { addrs.push(a.email.clone()); }
+                }
+                addrs
+            }
+            _ => self.me(),
+        }
     }
 
     /// A drag or resize of this event sends its guests the new time: the user organizes it and
@@ -964,40 +1088,42 @@ impl Shell {
         let o = page.occs.iter().find(|o| o.id == id)?;
         let master = self.cal.events.iter().find(|e| e["id"] == o.base.as_str())?;
         let cal = self.cal.cals.iter().find(|c| c["id"] == o.calendar.as_str());
-        let mut counts = [0usize; 3];
-        let mut guests = vec![];
         let me = self.cal_me();
-        if let Some(ps) = master["participants"].as_object() {
+        let event = Self::cal_merged(master, o.rid.as_deref());
+        let meta = cal_card_meta(&event, &me);
+        let mut guests = vec![];
+        if let Some(ps) = event["participants"].as_object() {
             for p in ps.values() {
                 let email = calendar::participant_email(p);
                 let name = p["name"].as_str().filter(|n| !n.is_empty()).map(String::from).unwrap_or(email.clone());
                 let (label, tone) = calendar::guest_status(p);
                 let owner = p["roles"]["owner"] == true;
-                match p["participationStatus"].as_str().unwrap_or("needs-action") { "accepted" => counts[0] += 1, "tentative" => counts[1] += 1, "declined" => {}, _ => counts[2] += 1 }
                 let you = me.iter().any(|m| m.eq_ignore_ascii_case(&email));
                 guests.push((if owner { format!("{name} (organiser)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
             }
         }
         // an organiser does not answer their own event
-        let waiting_me = calendar::participation_in(master, &me).is_some_and(|(_, st)| st == "needs-action");
-        let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
+        let waiting_me = calendar::participation_in(&event, &me).is_some_and(|(_, st)| st == "needs-action");
+        let line = meta.guests_line.clone();
         let repeat = recurrence::rules(&master).first().map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
-        let mine = if o.kind == 0 { calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me) } else { None };
+        let mine = if o.kind == 0 { calendar::rsvp_in(&event, &self.cal.cals, &self.cal.subs, &me) } else { None };
         // the Accept, Maybe and Decline buttons answer; without them (a calendar that does not let
         // the user answer) the organiser is reached by email
         let guests_note = if waiting_me && mine.is_none() { "You have not answered this invitation. This calendar does not let you answer here: reply to the organiser by email.".to_string() } else { String::new() };
-        let event = Self::cal_merged(master, o.rid.as_deref());
         let duration = if o.all_day { None } else {
             recurrence::occurrence_at(master, o.rid.as_deref()).and_then(|o| o.utc_span)
                 .and_then(|(start, end)| chrono::Duration::try_milliseconds(end - start))
                 .or_else(|| event["duration"].as_str().and_then(recurrence::duration_secs).and_then(chrono::Duration::try_seconds))
         };
         let color = calendar::event_color(&event).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_else(|| page.color_for(&o.calendar));
-        let meeting_link = reqwest::Url::parse(cal_editor::meeting_link_of(&event).trim()).ok()
-            .filter(|url| matches!(url.scheme(), "https" | "http") && url.has_host()).map(String::from);
+        let meeting_link = meta.meeting_link;
+        let display_location = calendar::location_of(&event);
+        let physical = calendar::physical_location_of(&event);
         Some(Details {
-            id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat, location: o.location.to_string(),
+            id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat,
+            location: display_location, physical_location: Some(physical),
             meeting_link, calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color, duration,
+            organiser: meta.organiser, other_guests: meta.other_guests, guest_count: Some(meta.guest_count),
             guests, guests_line: line, guests_note, notes: cal_editor::description_text(&event), editable: o.kind == 0 && page.writable(&o.calendar),
             rsvp_note: mine.as_ref().map(|m| m.2.clone()).unwrap_or_default(), rsvp: mine.map(|m| m.1),
         })
@@ -1128,20 +1254,7 @@ impl Shell {
                 if let Some(pending) = self.cal.page.as_mut().map(Page::begin_task) { self.cal_act(cx, pending); }
                 self.cal_expand();
             }
-            Act::Rsvp(id, status, note) => {
-                let me = self.cal_me();
-                let base = calendar::base_id(&id).to_string();
-                match self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|e| calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)) {
-                    Some((pid, _, _)) => {
-                        // the answer shows at once; the server sends the reply to the organizer
-                        calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &base, &pid, &status, note.as_deref());
-                        self.cal_expand();
-                        let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
-                        self.cal_write(Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."));
-                    }
-                    None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
-                }
-            }
+            Act::Rsvp(id, status, note, scope) => self.cal_apply_rsvp(id, status, note, scope),
             Act::Duplicate(id) => {
                 let dirty = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).is_some_and(Editor::has_unsaved_changes);
                 if !dirty || self.guard_editor_change(cx, super::dock::AccountChange::DuplicateEvent(id.clone(), None)) {
@@ -1149,6 +1262,14 @@ impl Shell {
                 }
             }
             Act::OpenAttachment(url) | Act::OpenMeeting(url) => crate::platform::open_url(&url),
+            Act::OpenMap(room) => {
+                if crate::platform::open_map(&room) {
+                    self.status = Status::info(format!("Searching for \u{201c}{room}\u{201d} in Maps"));
+                }
+            }
+            Act::CopyText { text, said } => {
+                self.status = if crate::platform::copy_text(&text) { Status::success(said) } else { Status::error("Could not copy to the clipboard.") };
+            }
             Act::ExportIcs(id) => self.cal_export_ics(&id),
             Act::SetCalendar(id, cal) => {
                 let id = calendar::base_id(&id);
@@ -1395,8 +1516,39 @@ impl Shell {
                 self.status = Status::info("Saving task completion…").with_action(self.undo_action(UndoOp::TaskSaving(batch)));
             }
         }
+        self.cal_bind_notes();
+        let notes_login = self.cal_notes_login();
+        let mut batch_notes = Vec::new();
+        for change in &changes {
+            if let TaskChange::Complete { id, edits, .. } = change {
+                if let Some(text) = edits.get("description").and_then(Value::as_str) {
+                    let server_note = self.cal.events.iter().find(|event| event["id"] == *id)
+                        .and_then(|event| event["description"].as_str()).unwrap_or("");
+                    if let Some(page) = self.cal.page.as_mut() {
+                        let ticket = page.note_submitted(id, text, server_note);
+                        batch_notes.push(BatchNote { occurrence: change.occurrence_id(), id: id.clone(), text: text.to_string(), ticket });
+                    }
+                }
+            }
+        }
+        let mut batch_tokens = Vec::new();
+        for change in &changes {
+            if let TaskChange::Complete { id, edits, .. } = change {
+                if !edits.is_empty() {
+                    if let Some(token) = self.cal_begin_task_write(id, edits) {
+                        batch_tokens.push((change.occurrence_id(), token));
+                    }
+                }
+            }
+        }
+        if !batch_tokens.is_empty() {
+            self.cal.task_batch_tokens.insert(batch, batch_tokens);
+        }
         let events = self.cal.events.clone();
         self.cal.task_batch_events.get_or_insert_with(|| events.clone());
+        if self.cal.task_batch_tokens.contains_key(&batch) && self.cal.expansion.is_some() {
+            self.cal_expand();
+        }
         let (cals, subs) = (self.cal.cals.clone(), self.cal.subs.clone());
         if let Some(client) = self.cal_live() {
             let receipt = TaskBatchReceipt::default();
@@ -1417,7 +1569,7 @@ impl Shell {
                 let outcome = res.clone();
                 let mut result = std::mem::take(&mut *output.lock().unwrap());
                 result.error = result.error.or_else(|| res.err());
-                let completion = TaskBatchCompletion { client, batch, result, completing };
+                let completion = TaskBatchCompletion { client, batch, result, completing, notes_login, notes: batch_notes };
                 #[cfg(test)]
                 let completion = match test_results {
                     Some(sink) => {
@@ -1436,16 +1588,31 @@ impl Shell {
             writeq::global().push(&key, writeq::Write::new(run, done));
         } else {
             let result = Self::cal_run_task_batch(None, &events, &cals, &subs, changes);
+            self.cal_finish_batch_notes(notes_login, batch_notes, &result);
             self.cal_finish_task_batch(batch, result, &completing);
         }
     }
 
+    fn cal_finish_batch_notes(&mut self, notes_login: Option<String>, notes: Vec<BatchNote>, result: &TaskBatchResult) {
+        let Some(note_login) = notes_login else { return };
+        for note in notes {
+            let res = if result.written.contains(&note.occurrence) {
+                Ok(())
+            } else {
+                Err(result.error.clone().unwrap_or_else(|| "That task changed before the update could be saved.".into()))
+            };
+            self.cal_note_finished(&note_login, (note.id, note.text, note.ticket), &res);
+        }
+    }
+
     fn cal_task_batch_landed(&mut self, completion: TaskBatchCompletion) -> bool {
-        let TaskBatchCompletion { client, batch, result, completing } = completion;
+        let TaskBatchCompletion { client, batch, result, completing, notes_login, notes } = completion;
         let login = client.login_key();
         let tracked = self.cal_task_receipts.get_mut(login).is_some_and(|batches| batches.remove(&batch).is_some());
         if self.cal_task_receipts.get(login).is_some_and(HashMap::is_empty) { self.cal_task_receipts.remove(login); }
+        self.cal_finish_batch_notes(notes_login, notes, &result);
         if !self.is_live(&client) || !tracked {
+            self.cal.task_batch_tokens.remove(&batch);
             if let Some(error) = result.error {
                 self.status = format!("Could not save task changes for {}: {error}", client.username).as_warning();
             }
@@ -1539,6 +1706,12 @@ impl Shell {
                 } else { reload = true; }
             }
         }
+        if let Some(tokens) = self.cal.task_batch_tokens.remove(&batch) {
+            for (occurrence, token) in tokens {
+                let ok = result.written.contains(&occurrence);
+                self.cal_finish_task_write(token, ok);
+            }
+        }
         if undo_requested && !result.restore.is_empty() {
             self.cal_undo_task_batch(result.restore);
             if reload && matches!(self.session, Session::Live { .. }) { self.cal_load(true); }
@@ -1615,6 +1788,87 @@ impl Shell {
         self.cal_write_with(Op::Move { id, to, all_day, scope }, "Move undone.".into(), None);
     }
 
+    /// Applies a scoped RSVP (0 = this occurrence, 2 = whole series / plain event) and prepares Undo.
+    fn cal_apply_rsvp(&mut self, id: String, status: String, note: Option<String>, scope: i32) {
+        let me = self.cal_me();
+        let base = calendar::base_id(&id).to_string();
+        let rid = calendar::rid_of(&id).map(String::from);
+        let occ_scope = scope == 0 && rid.is_some();
+        let resolved = self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|master| {
+            // Scope 0 resolves against the merged occurrence; scope 2 ("All events") resolves against MASTER.
+            let target = if occ_scope { Self::cal_merged(master, rid.as_deref()) } else { master.clone() };
+            let (pid, prev_status, prev_note) = calendar::rsvp_in(&target, &self.cal.cals, &self.cal.subs, &me)?;
+            let eff_scope = if occ_scope { 0 } else { 2 };
+            let patch = calendar::rsvp_patch_for(master, rid.as_deref(), eff_scope, &pid, &status, note.as_deref());
+            Some((pid, prev_status, prev_note, eff_scope, patch))
+        });
+        match resolved {
+            Some((pid, prev_status, prev_note, eff_scope, patch)) => {
+                let note_changed = note.as_deref().is_some_and(|n| n.trim() != prev_note.trim());
+                if prev_status == status && !note_changed {
+                    self.status = "That is your answer already.".as_warning();
+                    return;
+                }
+                if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
+                    apply_patch(ev, &patch);
+                }
+                self.cal_expand();
+                let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
+                let expected_note = note.as_deref().map(str::trim).unwrap_or(prev_note.trim()).to_string();
+                let undo = Some(UndoOp::CalendarRsvp {
+                    id: base.clone(),
+                    rid: if eff_scope == 0 { rid } else { None },
+                    scope: eff_scope,
+                    pid,
+                    status: prev_status,
+                    note: note_changed.then_some(prev_note),
+                    expected_status: status,
+                    expected_note,
+                });
+                self.cal_write_with(Op::Rsvp { id: base, patch }, format!("{said} The organiser is told."), undo);
+            }
+            None => self.status = if occ_scope {
+                "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into()
+            } else {
+                "You cannot answer this series here (you are not a guest of the series, or the calendar does not let you answer).".into()
+            },
+        }
+    }
+
+    /// Undo of an invitation reply: send a new RSVP restoring the previous answer for the same
+    /// scope (re-reading the event, checking the current answer still matches what this device
+    /// submitted, and guarding with `ifInState` on live JMAP; never deleting overrides).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cal_undo_rsvp(
+        &mut self,
+        id: String,
+        rid: Option<String>,
+        scope: i32,
+        pid: String,
+        status: String,
+        note: Option<String>,
+        expected_status: String,
+        expected_note: String,
+    ) {
+        let base = calendar::base_id(&id).to_string();
+        let Some(master) = self.cal.events.iter().find(|e| e["id"] == base.as_str()) else {
+            self.status = "This event is no longer loaded; reply could not be undone.".as_warning();
+            return;
+        };
+        let patch = match calendar::plan_rsvp_undo(master, rid.as_deref(), scope, &pid, &status, note.as_deref(), &expected_status, &expected_note) {
+            Ok(p) => p,
+            Err(why) => {
+                self.status = why.as_warning();
+                return;
+            }
+        };
+        if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == base.as_str()) {
+            apply_patch(ev, &patch);
+        }
+        self.cal_expand();
+        self.cal_write_with(Op::RsvpUndo { id: base, rid, scope, pid, status, note, expected_status, expected_note }, "Reply undone.".into(), None);
+    }
+
     fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
         let undo = undo.map(|u| self.undo_action(u));
         let deletion = match &op {
@@ -1637,10 +1891,23 @@ impl Shell {
             }),
             _ => None,
         };
+        let pending_patch = match &op {
+            Op::TaskPatch(id, patch) => self.cal_begin_task_write(id, patch),
+            _ => None,
+        };
+        if pending_patch.is_some() && self.cal.expansion.is_some() {
+            self.cal_expand();
+        }
         // Only a save or a matching editor deletion can close the editor after its write.
         let save = matches!(op, Op::Save(..));
+        let task_op = matches!(op, Op::TaskPatch(..) | Op::TaskDone(..) | Op::TaskReopen(..) | Op::NewTask(..) | Op::NewSubtask(..));
         let delete_id = match &op { Op::Delete { id, .. } => Some(id.clone()), _ => None };
-        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::EventPatch(..) | Op::EventColor(..) = op {
+        let rsvp_undo_sync = match &op {
+            Op::RsvpUndo { id, rid, note: Some(restored), expected_note, .. } =>
+                Some((id.clone(), rid.clone(), expected_note.clone(), restored.clone())),
+            _ => None,
+        };
+        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::RsvpUndo { .. } | Op::EventPatch(..) | Op::EventColor(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
         let me = self.cal_me();
@@ -1660,9 +1927,16 @@ impl Shell {
                     post::hop(move |sh, cx| {
                         if let Some(note) = note { sh.cal_note_finished(&c.state_key(), note, &res); }
                         if sh.is_live(&c) {
+                            if let Some(token) = pending_patch { sh.cal_finish_task_write(token, res.is_ok()); }
+                            else if task_op && res.is_ok() { sh.cal.task_write_revision += 1; }
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                             let saved = res.is_ok();
                             sh.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
+                            if saved {
+                                if let (Some(p), Some((base, rid, expected, restored))) = (sh.cal.page.as_mut(), rsvp_undo_sync) {
+                                    p.sync_rsvp_note_after_undo(&base, rid.as_deref(), &expected, &restored);
+                                }
+                            }
                             if save { sh.editor_save_done(cx, super::folder_menu::EditorKind::Calendar, saved); }
                         }
                         cx.request_redraw_all();
@@ -1672,10 +1946,18 @@ impl Shell {
             }
             _ => {
                 let res = self.cal_run_demo(op, &me);
+                let saved = res.is_ok();
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
                 let res = res.map(|_| ());
                 if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
+                if let Some(token) = pending_patch { self.cal_finish_task_write(token, res.is_ok()); }
+                else if task_op && res.is_ok() { self.cal.task_write_revision += 1; }
                 self.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
+                if saved {
+                    if let (Some(p), Some((base, rid, expected, restored))) = (self.cal.page.as_mut(), rsvp_undo_sync) {
+                        p.sync_rsvp_note_after_undo(&base, rid.as_deref(), &expected, &restored);
+                    }
+                }
             }
         }
     }
@@ -1685,6 +1967,7 @@ impl Shell {
 
     fn cal_note_finished(&mut self, login: &str, (id, text, ticket): (String, String, u64), res: &Result<(), String>) {
         let Some(notes) = self.cal.notes_by_login.get(login) else { return };
+        let stale = notes.borrow().is_stale(&id, ticket);
         let failed_baseline = notes.borrow_mut().finish(&id, ticket, res.is_ok().then_some(text.as_str()));
         let key = Self::note_status_key(login, &id);
         // a save that went through answers the failure of this note's earlier try, and nothing else
@@ -1692,13 +1975,75 @@ impl Shell {
         if self.cal_notes_login().as_deref() != Some(login) { return; }
         if let Err(error) = res {
             if let Some(acknowledged) = failed_baseline {
-                if let Some(page) = self.cal.page.as_mut() { page.show_note_failure(&id, &acknowledged); }
+                if let Some(page) = self.cal.page.as_mut() { page.show_note_failure(&id, &acknowledged, &text); }
                 if !self.status.answers_newer(&key, ticket) {
                     self.status = Status::error(format!("Could not save task notes: {error}")).tied(key, ticket);
                 }
             }
-        } else if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
-            event["description"] = json!(text);
+        } else if !stale {
+            if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
+                let superseded = self.cal.page.as_ref().is_some_and(|p| p.notes_superseded_by_push(&id, event["description"].as_str().unwrap_or("")));
+                if !superseded { event["description"] = json!(text); }
+            }
+        }
+    }
+
+    fn cal_apply_optimistic_patch(&mut self, id: &str, patch: &TaskPatch) {
+        let apply = |events: &mut Vec<Value>| {
+            if let Some(ev) = events.iter_mut().find(|e| e["id"] == id) {
+                for key in ["title", "description", "priority"] {
+                    if let Some(val) = patch.get(key) { ev[key] = val.clone(); }
+                }
+            }
+        };
+        apply(Arc::make_mut(&mut self.cal.events));
+        if let Some(batch_events) = self.cal.task_batch_events.as_mut() {
+            apply(Arc::make_mut(batch_events));
+        }
+    }
+
+    fn cal_revert_cached_task(&mut self, revert: &cp::TaskWriteRevert) {
+        if revert.is_empty() { return; }
+        let apply = |events: &mut Vec<Value>| {
+            let Some(ev) = events.iter_mut().find(|e| e["id"] == revert.id) else { return };
+            if let Some((ref sent, ref prev)) = revert.title {
+                if ev["title"].as_str().unwrap_or("") == sent {
+                    ev["title"] = json!(prev);
+                }
+            }
+            if let Some((ref sent, ref prev)) = revert.notes {
+                if ev["description"].as_str().unwrap_or("") == sent {
+                    ev["description"] = json!(prev);
+                }
+            }
+            if let Some((sent, prev)) = revert.priority {
+                if cal_extra::priority_level(ev["priority"].as_i64().unwrap_or(0)) == sent {
+                    ev["priority"] = json!([0, 1, 5, 9][prev.clamp(0, 3) as usize]);
+                }
+            }
+        };
+        apply(Arc::make_mut(&mut self.cal.events));
+        if let Some(batch_events) = self.cal.task_batch_events.as_mut() {
+            apply(Arc::make_mut(batch_events));
+        }
+    }
+
+    fn cal_begin_task_write(&mut self, id: &str, patch: &TaskPatch) -> Option<cp::TaskWriteToken> {
+        let token = self.cal.page.as_mut().and_then(|page| page.begin_task_write(id, patch));
+        if token.is_some() {
+            self.cal_apply_optimistic_patch(id, patch);
+        }
+        token
+    }
+
+    fn cal_finish_task_write(&mut self, token: cp::TaskWriteToken, ok: bool) {
+        if ok { self.cal.task_write_revision += 1; }
+        let revert = self.cal.page.as_mut().map(|page| page.finish_task_write(&token, ok));
+        if !ok {
+            if let Some(revert) = revert.filter(|r| !r.is_empty()) {
+                self.cal_revert_cached_task(&revert);
+                self.cal_sync();
+            }
         }
     }
 
@@ -1787,7 +2132,9 @@ impl Shell {
                 let (list, t) = cal_extra::new_subtask(&parent, &title)?;
                 calendar::create_in(c, &list, t)
             }
-            Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
+            Op::Rsvp { id, patch } => calendar::rsvp_with_patch(c, &id, &patch),
+            Op::RsvpUndo { id, rid, scope, pid, status, note, expected_status, expected_note } =>
+                calendar::rsvp_undo_live(c, &id, rid.as_deref(), scope, &pid, &status, note.as_deref(), &expected_status, &expected_note),
             Op::EventColor(id, color, scope) => cal_editor::recolor(c, &id, &json!(color), scope),
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
         }.map(|_| 0)
@@ -2220,7 +2567,14 @@ impl Shell {
                 Ok(0)
             }
             // the loaded copy has the answer already (Act::Rsvp)
-            Op::Rsvp { id, pid, status, note } => { calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &id, &pid, &status, note.as_deref()); Ok(0) }
+            Op::Rsvp { id, patch } => {
+                if let Some(ev) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|e| e["id"] == id.as_str()) {
+                    apply_patch(ev, &patch);
+                }
+                Ok(0)
+            }
+            // the loaded copy already validated and applied the undo patch once (cal_undo_rsvp)
+            Op::RsvpUndo { .. } => Ok(0),
             Op::EventColor(id, color, scope) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
                 let patch = cal_editor::color_patch(&self.cal.events[at], calendar::rid_of(&id), &json!(color), scope)?;
@@ -2252,6 +2606,11 @@ impl Shell {
     }
 
     // ---------------- events ----------------
+
+    /// Translates winit's wheel sign (positive = content down) to the Calendar page's sign.
+    fn cal_wheel_page(page: &mut Page, dx: f32, dy: f32) -> Act {
+        page.wheel(-dx, -dy)
+    }
 
     /// The Calendar screen's events; false for what is not its.
     pub(super) fn calendar_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
@@ -2378,7 +2737,7 @@ impl Shell {
             // winit's sign: positive moves the content down or right; the page takes later dates
             // and lower hours as positive
             // (over the views only: the sidebar's mini month and lists do not move the month)
-            Event::Wheel { dx, dy, .. } if f.content.contains(self.pointer.0, self.pointer.1) => match page.wheel(-dx, -dy) {
+            Event::Wheel { dx, dy, .. } if f.content.contains(self.pointer.0, self.pointer.1) => match Self::cal_wheel_page(page, dx, dy) {
                 Act::None => return true,
                 a => a,
             },
@@ -2700,7 +3059,8 @@ impl Shell {
                     let st = word(1).to_string();
                     if !["accepted", "tentative", "declined"].contains(&st.as_str()) { return "usage: cal rsvp ID accepted|tentative|declined [note]".into(); }
                     let note = arg.splitn(3, ' ').nth(2).map(String::from);
-                    Act::Rsvp(id, st, note)
+                    let scope = if calendar::rid_of(&id).is_some() { 0 } else { 2 };
+                    Act::Rsvp(id, st, note, scope)
                 }
                 None => return "error no such event".into(),
             },
@@ -3988,6 +4348,498 @@ mod tests {
         let first = plan_save(&master, "2026-11-02T09:00:00", &data, 1, None, &[]);
         assert!(matches!(&first.0[..], [Step::Update(..)]));
     }
+
+    #[test]
+    fn fx_tasks_r2_async_expansion_after_ack_does_not_flicker_back() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Dispatch optimistic edit -> both page.tasks and cached events immediately hold "Renamed".
+        let patch = TaskPatch::from_iter([("title".into(), json!("Renamed"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("Renamed");
+        let token = shell.cal_begin_task_write("a", &patch).expect("title token");
+
+        // Snapshot an async expansion job from the updated cache BEFORE ack, as live mode does.
+        let (from, to) = shell.cal.page.as_ref().unwrap().range();
+        let job = Arc::new(CalExpansion {
+            events: shell.cal.events.clone(),
+            prefs: calendar::cal_prefs(),
+            from, to,
+            people: Default::default(),
+            hidden: Default::default(),
+            query: String::new(),
+            view: View::Tasks,
+            fmt: shell.cal.page.as_ref().unwrap().fmt,
+            today: shell.cal.page.as_ref().unwrap().today,
+            cals: shell.cal.cals.clone(),
+            subs: shell.cal.subs.clone(),
+            tasks_enabled: true,
+            task_list: None,
+        });
+
+        // Ack arrives BEFORE async CalExpansion delivers new TaskRows.
+        shell.cal_finish_task_write(token, true);
+        let task_a = |sh: &Shell| sh.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().clone();
+        assert_eq!(task_a(&shell).title, "Renamed", "optimistic page.tasks already holds Renamed");
+        assert_eq!(task_a(&shell).form.title, "Renamed");
+        assert_eq!(shell.cal.events[0]["title"], "Renamed");
+
+        // Redrawing between ack and async expansion must NOT rebuild the panel back to Original.
+        let mut bmp = mdshared_text::Bitmap::new(800, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+        shell.cal.page.as_mut().unwrap().draw(&mut painter, &crate::ui::metrics::Colours::new(false),
+            Rect::new(0.0, 40.0, 52.0, 560.0), Rect::new(52.0, 40.0, 748.0, 560.0),
+            Rect::new(0.0, 0.0, 800.0, 600.0), &crate::ui::metrics::Metrics::DEFAULT, false);
+        assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_title(), "Renamed");
+
+        // Async expansion finally lands after ack: both list and panel stay Renamed with zero flicker.
+        let rows = job.build();
+        shell.cal_expanded(job, rows);
+        assert_eq!(task_a(&shell).title, "Renamed");
+        assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_title(), "Renamed");
+    }
+
+    #[test]
+    fn fx_tasks_r2_two_field_partial_failure_reverts_only_failed_field() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        Arc::make_mut(&mut shell.cal.events)[0]["priority"] = json!(5);
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Independent field writes: priority -> High (1), title -> "Changed".
+        let prio_patch = TaskPatch::from_iter([("priority".into(), json!(1))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_priority(1);
+        let tok_prio = shell.cal_begin_task_write("a", &prio_patch).expect("prio token");
+
+        let title_patch = TaskPatch::from_iter([("title".into(), json!("Changed"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("Changed");
+        let tok_title = shell.cal_begin_task_write("a", &title_patch).expect("title token");
+
+        // Priority succeeds, title fails.
+        shell.cal_finish_task_write(tok_prio, true);
+        shell.cal_finish_task_write(tok_title, false);
+
+        assert_eq!(shell.cal.events[0]["priority"], 1, "acknowledged priority stays in cache");
+        assert_eq!(shell.cal.events[0]["title"], "Original", "failed title reverts in cache");
+        let page = shell.cal.page.as_ref().unwrap();
+        let ta = page.tasks.iter().find(|t| t.id == "a").unwrap();
+        assert_eq!(ta.priority, 1);
+        assert_eq!(ta.title, "Original");
+        let panel = page.task_panel.as_ref().unwrap();
+        assert_eq!(panel.live_priority(), 1);
+        assert_eq!(panel.live_title(), "Original");
+    }
+
+    #[test]
+    fn fx_tasks_r2_completion_with_pending_title_resolves_on_success_and_failure() {
+        // Case 1: completion with title edit succeeds -> resolves cleanly, zero stuck in-flight entries.
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        let target = shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().tick_target.clone();
+        let patch = TaskPatch::from_iter([("title".into(), json!("Done title")), ("progress".into(), json!("completed"))]);
+        shell.cal_task_act(Act::CompleteTask { id: "a".into(), target, patch, tab: false }, Instant::now());
+        assert!(shell.cal.task_batch_tokens.is_empty(), "batch tokens drained on success");
+        assert!(!shell.cal.page.as_ref().unwrap().has_in_flight_task("a"), "no stuck in-flight entry after completion");
+        assert_eq!(shell.cal.events[0]["title"], "Done title");
+
+        // Case 2: completion batch fails/rejects -> resolves cleanly and reverts the title edit.
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        let edits = TaskPatch::from_iter([("title".into(), json!("Rejected title"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("Rejected title");
+        let token = shell.cal_begin_task_write("a", &edits).expect("batch edit token");
+        shell.cal.task_batch_writes = 1;
+        shell.cal.task_batch_tokens.insert(99, vec![("a".into(), token)]);
+        assert!(shell.cal.page.as_ref().unwrap().has_in_flight_task("a"));
+
+        let failed = TaskBatchResult { error: Some("That task changed before the update could be saved.".into()), ..Default::default() };
+        shell.cal_finish_task_batch(99, failed, &["a".into()]);
+        assert!(shell.cal.task_batch_tokens.is_empty());
+        assert!(!shell.cal.page.as_ref().unwrap().has_in_flight_task("a"), "failed batch clears in-flight state");
+        assert_eq!(shell.cal.events[0]["title"], "Original", "failed completion batch reverts title in cache");
+        assert_eq!(shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().title, "Original");
+        assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_title(), "Original");
+    }
+
+    #[test]
+    fn fx_tasks_r2_server_push_during_flight_ignores_stale_and_preserves_newer() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("A");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Dispatch local write A -> B.
+        let patch = TaskPatch::from_iter([("title".into(), json!("B"))]);
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_title("B");
+        let token = shell.cal_begin_task_write("a", &patch).expect("write token");
+
+        // Stale server push carrying old value "A" arrives during flight: must be ignored.
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("A");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events).as_mut_slice());
+        shell.cal_sync();
+        assert_eq!(shell.cal.events[0]["title"], "B", "stale server push does not revert cache");
+        assert_eq!(shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().title, "B", "stale server push does not revert list");
+
+        // Newer server push carrying remote edit "C" arrives during flight: preserved in cache.
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("C");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events).as_mut_slice());
+        shell.cal_sync();
+        assert_eq!(shell.cal.events[0]["title"], "C", "newer server push is preserved in cache");
+
+        // Our ack arrives: must NOT overwrite newer server-pushed "C" back to "B".
+        shell.cal_finish_task_write(token, true);
+        assert_eq!(shell.cal.events[0]["title"], "C", "ack does not overwrite newer server push");
+
+        // Also verify: if our write fails after newer push "C", cache keeps "C" (not stale "A").
+        let patch2 = TaskPatch::from_iter([("title".into(), json!("D"))]);
+        let tok2 = shell.cal_begin_task_write("a", &patch2).expect("write 2 token");
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("E");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events).as_mut_slice());
+        shell.cal_finish_task_write(tok2, false);
+        assert_eq!(shell.cal.events[0]["title"], "E", "failure after newer push preserves newer server value");
+    }
+
+    #[test]
+    fn fx_tasks_r3_ordinary_write_advances_revision_against_stale_reload() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+
+        // Capture revision before an ordinary title write (simulating a reload/delta started earlier).
+        let before_title = shell.cal.task_revision();
+        let patch = TaskPatch::from_iter([("title".into(), json!("Saved title"))]);
+        shell.cal_task_act(Act::TaskPatch("a".into(), patch), Instant::now());
+        assert!(shell.cal.task_revision() > before_title, "ordinary title write advances task_write_revision");
+        assert!(matches!(shell.cal.delta_outcome(before_title, crate::livesync::Outcome::Apply(vec![])), crate::livesync::Outcome::Full),
+            "stale delta started before ordinary write upgrades to a full reload");
+
+        // Non-preview ordinary write (e.g. due date) also advances task_write_revision.
+        let before_due = shell.cal.task_revision();
+        let due_patch = TaskPatch::from_iter([("due".into(), json!("2026-12-20T09:00:00"))]);
+        shell.cal_task_act(Act::TaskPatch("a".into(), due_patch), Instant::now());
+        assert!(shell.cal.task_revision() > before_due, "non-preview TaskPatch also advances task_write_revision");
+    }
+
+    #[test]
+    fn fx_tasks_r3_remote_push_reconciles_once_and_survives_expansion_and_later_pushes() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("A");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Local write A -> B in flight.
+        let patch = TaskPatch::from_iter([("title".into(), json!("B"))]);
+        let token = shell.cal_begin_task_write("a", &patch).expect("title token");
+
+        // Remote push arrives with newer title "C" and triggers cal_sync() -> cal_expanded().
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("C");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events).as_mut_slice());
+        shell.cal_sync();
+        assert_eq!(shell.cal.events[0]["title"], "C", "remote push stays in cache");
+        assert_eq!(shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().title, "C",
+            "cal_expanded does not undo remote push C back to B");
+
+        // A second push (for an unrelated task "b") triggers another reconciliation while "a" is still in flight.
+        Arc::make_mut(&mut shell.cal.events)[1]["title"] = json!("Other updated");
+        shell.cal.page.as_mut().unwrap().reconcile_cached_events(Arc::make_mut(&mut shell.cal.events).as_mut_slice());
+        shell.cal_sync();
+        assert_eq!(shell.cal.events[0]["title"], "C", "later unrelated push does not undo superseded remote C");
+        assert_eq!(shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().title, "C");
+
+        // Local write B acks: remote C still stands.
+        shell.cal_finish_task_write(token, true);
+        assert_eq!(shell.cal.events[0]["title"], "C");
+        assert_eq!(shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().title, "C");
+    }
+
+    #[test]
+    fn fx_tasks_r3_older_note_ack_never_overwrites_newer_note() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("Initial");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal_bind_notes();
+        let login = shell.cal_notes_login().unwrap();
+
+        // Save notes twice quickly: "First" (t1), then "Second" (t2).
+        let p1 = TaskPatch::from_iter([("description".into(), json!("First"))]);
+        let n1 = shell.cal.page.as_mut().unwrap().note_submitted("a", "First", "Initial");
+        let tok1 = shell.cal_begin_task_write("a", &p1).expect("tok1");
+
+        let p2 = TaskPatch::from_iter([("description".into(), json!("Second"))]);
+        let n2 = shell.cal.page.as_mut().unwrap().note_submitted("a", "Second", "Initial");
+        let tok2 = shell.cal_begin_task_write("a", &p2).expect("tok2");
+        assert_eq!(shell.cal.events[0]["description"], "Second");
+
+        // Case A: older ack (t1) arrives while t2 is still in flight -> must NOT overwrite "Second".
+        shell.cal_note_finished(&login, ("a".into(), "First".into(), n1), &Ok(()));
+        shell.cal_finish_task_write(tok1, true);
+        assert_eq!(shell.cal.events[0]["description"], "Second", "older ack does not overwrite newer in-flight note");
+
+        // Now t2 acks -> stays "Second".
+        shell.cal_note_finished(&login, ("a".into(), "Second".into(), n2), &Ok(()));
+        shell.cal_finish_task_write(tok2, true);
+        assert_eq!(shell.cal.events[0]["description"], "Second");
+
+        // Case B: two new notes where the newer one (t4) acks FIRST, then older (t3) arrives LATE.
+        let p3 = TaskPatch::from_iter([("description".into(), json!("Third"))]);
+        let n3 = shell.cal.page.as_mut().unwrap().note_submitted("a", "Third", "Second");
+        let tok3 = shell.cal_begin_task_write("a", &p3).expect("tok3");
+
+        let p4 = TaskPatch::from_iter([("description".into(), json!("Fourth"))]);
+        let n4 = shell.cal.page.as_mut().unwrap().note_submitted("a", "Fourth", "Second");
+        let tok4 = shell.cal_begin_task_write("a", &p4).expect("tok4");
+
+        shell.cal_note_finished(&login, ("a".into(), "Fourth".into(), n4), &Ok(()));
+        shell.cal_finish_task_write(tok4, true);
+        shell.cal_note_finished(&login, ("a".into(), "Third".into(), n3), &Ok(()));
+        shell.cal_finish_task_write(tok3, true);
+        assert_eq!(shell.cal.events[0]["description"], "Fourth", "late older ack after newer ack does not overwrite cache");
+    }
+
+    #[test]
+    fn fx_tasks_r3_failed_completion_batch_notes_enter_retry_draft() {
+        let mut t = TaskServer::new("r3-batch-notes-fail", Some("b"));
+        let orig_note = t.shell.cal.events.iter().find(|e| e["id"] == "b").unwrap()["description"]
+            .as_str().unwrap_or("").to_string();
+        t.page().select_task(Some("b".into()));
+        let target = t.page().tasks.iter().find(|item| item.id == "b").unwrap().tick_target.clone();
+        t.page().task_panel.as_mut().unwrap().set_notes("Keep these notes on failure");
+
+        // Dispatch a real CompleteTask with edited notes through cal_task_act -> cal_write_task_batch -> fake JMAP server.
+        let patch = TaskPatch::from_iter([
+            ("progress".into(), json!("completed")),
+            ("description".into(), json!("Keep these notes on failure")),
+        ]);
+        t.dispatch(Act::CompleteTask { id: "b".into(), target, patch, tab: false });
+        let completion = t.results.recv_timeout(Duration::from_secs(2)).expect("batch completion");
+        assert!(completion.result.error.is_some(), "server rejected b");
+        t.shell.cal_task_batch_landed(completion);
+
+        // Failed completion batch notes route through the Retry draft path.
+        let summary = t.page().panel_summary().expect("panel still open");
+        assert_eq!(summary["notes_retry"], true, "failed completion batch notes offer Retry");
+        assert_eq!(summary["notes"], "Keep these notes on failure", "failed notes stay in the panel for retry");
+        assert!(!t.page().has_in_flight_task("b"), "in-flight state cleared");
+        assert_eq!(t.shell.cal.events.iter().find(|e| e["id"] == "b").unwrap()["description"].as_str().unwrap_or(""), orig_note);
+
+        let calls_after_fail = t.calls.lock().unwrap().len();
+        // Back, switching tasks, and Close must NOT silently re-flush the failed, unchanged note.
+        let back_act = t.page().back_from_task_panel();
+        assert!(matches!(back_act, Act::Redraw), "Back must not emit a notes TaskPatch, got {back_act:?}");
+        t.dispatch(back_act);
+
+        let reopen = t.page().select_task(Some("b".into()));
+        assert!(matches!(reopen, Act::Redraw));
+        t.dispatch(reopen);
+        assert_eq!(t.page().panel_summary().unwrap()["notes_retry"], true);
+
+        let switch_act = t.page().select_task(Some("a".into()));
+        assert!(matches!(switch_act, Act::Redraw), "switching tasks must not emit a notes TaskPatch, got {switch_act:?}");
+        t.dispatch(switch_act);
+
+        let reopen2 = t.page().select_task(Some("b".into()));
+        t.dispatch(reopen2);
+        let close_act = t.page().close_task_panel();
+        assert!(matches!(close_act, Act::Redraw), "Close must not emit a notes TaskPatch, got {close_act:?}");
+        t.dispatch(close_act);
+        assert_eq!(t.calls.lock().unwrap().len(), calls_after_fail, "Back/switch/Close sent zero server writes");
+
+        // Reopening still preserves the Retry draft, and dispatching explicit Retry writes through the shell.
+        t.page().select_task(Some("b".into()));
+        assert_eq!(t.page().panel_summary().unwrap()["notes_retry"], true);
+        assert_eq!(t.page().panel_summary().unwrap()["notes"], "Keep these notes on failure");
+        let retry_act = t.page().retry_note();
+        assert!(matches!(retry_act, Act::TaskPatch(ref id, ref p) if id == "b" && p["description"] == "Keep these notes on failure"));
+        t.dispatch(retry_act);
+        assert_eq!(t.page().panel_summary().unwrap()["notes_retry"], false, "dispatching Retry clears retry flag while writing");
+        assert_eq!(t.shell.cal.events.iter().find(|e| e["id"] == "b").unwrap()["description"], "Keep these notes on failure",
+            "Retry updates cache optimistically");
+
+        // On a writable demo shell, dispatching both Retry and an edited Close clears the failed draft and saves to cache.
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("Acked");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal_bind_notes();
+        let login = shell.cal_notes_login().unwrap();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Failed once");
+        let fail_ticket = shell.cal.page.as_mut().unwrap().note_submitted("a", "Failed once", "Acked");
+        shell.cal_note_finished(&login, ("a".into(), "Failed once".into(), fail_ticket), &Err("offline".into()));
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], true);
+
+        let retry_act = shell.cal.page.as_mut().unwrap().retry_note();
+        shell.cal_task_act(retry_act, Instant::now());
+        assert_eq!(shell.cal.events[0]["description"], "Failed once", "dispatched Retry persists to cache");
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], false);
+
+        // Fail another note, edit it to new text, and dispatch Close through the shell.
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Failed twice");
+        let fail_ticket2 = shell.cal.page.as_mut().unwrap().note_submitted("a", "Failed twice", "Failed once");
+        shell.cal_note_finished(&login, ("a".into(), "Failed twice".into(), fail_ticket2), &Err("offline".into()));
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Edited after failure");
+        let edited_close = shell.cal.page.as_mut().unwrap().close_task_panel();
+        assert!(matches!(edited_close, Act::TaskPatch(ref id, ref p) if id == "a" && p["description"] == "Edited after failure"),
+            "editing the failed note re-enables flush on close, got {edited_close:?}");
+        shell.cal_task_act(edited_close, Instant::now());
+        assert_eq!(shell.cal.events[0]["description"], "Edited after failure", "dispatched edited Close persists to cache");
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], false, "draft cleared after edited Close succeeds");
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes"], "Edited after failure");
+    }
+
+    #[test]
+    fn fx_tasks_r5_delayed_note_failure_preserves_newer_typing_on_back_and_close() {
+        for use_back in [true, false] {
+            let mut shell = task_tick_shell();
+            Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("A");
+            shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+            shell.cal_sync();
+            shell.cal_bind_notes();
+            let login = shell.cal_notes_login().unwrap();
+            shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+            // Submit note B, then keep typing C BEFORE the server rejects B.
+            shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("B");
+            let ticket_b = shell.cal.page.as_mut().unwrap().note_submitted("a", "B", "A");
+            let patch_b = TaskPatch::from_iter([("description".into(), json!("B"))]);
+            let tok_b = shell.cal_begin_task_write("a", &patch_b).expect("note B token");
+
+            shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("C");
+
+            // Delayed failure for B arrives while editor holds C.
+            shell.cal_note_finished(&login, ("a".into(), "B".into(), ticket_b), &Err("offline".into()));
+            shell.cal_finish_task_write(tok_b, false);
+            assert_eq!(shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap().live_notes(), "C",
+                "delayed failure of B must not erase newer typing C");
+
+            // Back or Close must flush C (NOT suppress C as if it were the rejected B).
+            let act = if use_back {
+                shell.cal.page.as_mut().unwrap().back_from_task_panel()
+            } else {
+                shell.cal.page.as_mut().unwrap().close_task_panel()
+            };
+            assert!(matches!(act, Act::TaskPatch(ref id, ref p) if id == "a" && p["description"] == "C"),
+                "use_back={use_back}: leaving panel must flush newer text C, got {act:?}");
+            shell.cal_task_act(act, Instant::now());
+            assert_eq!(shell.cal.events[0]["description"], "C", "cache saves C");
+
+            // Reopening restores C (NOT old failed draft B) with no Retry banner.
+            shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+            let summary = shell.cal.page.as_ref().unwrap().panel_summary().unwrap();
+            assert_eq!(summary["notes"], "C");
+            assert_eq!(summary["notes_retry"], false);
+        }
+    }
+
+    #[test]
+    fn fx_tasks_r5_reverting_failed_note_to_acked_value_clears_retry_without_write() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("Acked A");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal_bind_notes();
+        let login = shell.cal_notes_login().unwrap();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Submit B and fail it -> failed draft B + Retry shown.
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Rejected B");
+        let ticket_b = shell.cal.page.as_mut().unwrap().note_submitted("a", "Rejected B", "Acked A");
+        let patch_b = TaskPatch::from_iter([("description".into(), json!("Rejected B"))]);
+        let tok_b = shell.cal_begin_task_write("a", &patch_b).expect("note B token");
+        shell.cal_note_finished(&login, ("a".into(), "Rejected B".into(), ticket_b), &Err("offline".into()));
+        shell.cal_finish_task_write(tok_b, false);
+        assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes_retry"], true);
+
+        // User edits the note BACK to the acked value "Acked A" and closes.
+        shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap().set_notes("Acked A");
+        let close_act = shell.cal.page.as_mut().unwrap().close_task_panel();
+        assert!(matches!(close_act, Act::Redraw), "reverting to acked value emits no server write, got {close_act:?}");
+        shell.cal_task_act(close_act, Instant::now());
+
+        // Reopening shows "Acked A" with Retry and failed draft B completely cleared.
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+        let summary = shell.cal.page.as_ref().unwrap().panel_summary().unwrap();
+        assert_eq!(summary["notes"], "Acked A");
+        assert_eq!(summary["notes_retry"], false, "failed draft B and Retry cleared on revert to acked A");
+        assert_eq!(shell.cal.events[0]["description"], "Acked A");
+    }
+
+    #[test]
+    fn fx_tasks_r4_account_switch_before_batch_completion_preserves_note_retry() {
+        let mut t = TaskServer::new("r4-account-switch-batch-notes", Some("b"));
+        t.page().select_task(Some("b".into()));
+        let target = t.page().tasks.iter().find(|item| item.id == "b").unwrap().tick_target.clone();
+        t.page().task_panel.as_mut().unwrap().set_notes("Draft before switch");
+
+        let patch = TaskPatch::from_iter([
+            ("progress".into(), json!("completed")),
+            ("description".into(), json!("Draft before switch")),
+        ]);
+        t.dispatch(Act::CompleteTask { id: "b".into(), target, patch, tab: false });
+
+        // Switch accounts BEFORE the batch callback arrives (cal_reset drops CalUi fields except notes_by_login).
+        let saved_events = t.shell.cal.events.clone();
+        let saved_cals = t.shell.cal.cals.clone();
+        t.shell.cal_reset();
+        t.shell.session = Session::Demo { account: 1 };
+
+        let completion = t.results.recv_timeout(Duration::from_secs(2)).expect("batch completion");
+        assert!(completion.result.error.is_some());
+        t.shell.cal_task_batch_landed(completion);
+
+        // Switch back to the original live account: the failed note draft was NOT stranded and offers Retry.
+        t.shell.session = Session::Live { client: t.client.clone() };
+        t.shell.cal_reset();
+        t.shell.cal.cals = saved_cals;
+        t.shell.cal.events = saved_events;
+        t.shell.cal.loaded = true;
+        t.page().set_view(View::Tasks);
+        t.shell.cal_sync();
+        t.page().select_task(Some("b".into()));
+        let summary = t.page().panel_summary().expect("reopened panel");
+        assert_eq!(summary["notes_retry"], true, "failed batch note survives account switch and offers Retry");
+        assert_eq!(summary["notes"], "Draft before switch");
+    }
+
+    #[test]
+    fn fx_tasks_r4_trailing_whitespace_is_clean_after_ack() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0]["title"] = json!("Original");
+        Arc::make_mut(&mut shell.cal.events)[0]["description"] = json!("");
+        shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().select_task(Some("a".into()));
+
+        // Edit title and notes with trailing whitespace / newline, flush, and dispatch.
+        {
+            let panel = shell.cal.page.as_mut().unwrap().task_panel.as_mut().unwrap();
+            panel.set_title("Trimmed title  ");
+            panel.set_notes("Trimmed notes\n");
+        }
+        let act = shell.cal.page.as_mut().unwrap().panel_do(|_| {}).unwrap();
+        shell.cal_task_act(act, Instant::now());
+
+        let panel = shell.cal.page.as_ref().unwrap().task_panel.as_ref().unwrap();
+        assert!(panel.is_clean(), "acked panel with trailing whitespace/newline is clean");
+        assert!(!panel.title_edited(), "trailing space on acked title is not treated as edited");
+        assert!(!panel.notes_edited(), "trailing newline on acked notes is not treated as edited");
+    }
 }
 
 /// Whether a move of occurrence `id` in `scope` (0 this one, 1 this and following, 2 all) can be undone: a
@@ -4006,5 +4858,424 @@ mod undo_tests {
         assert!(move_undoable("s|2040-02-07T09:00:00", 0), "one occurrence is an override with the same id");
         assert!(!move_undoable("s|2040-02-07T09:00:00", 2), "a whole series gets new occurrence ids");
         assert!(!move_undoable("s|2040-02-07T09:00:00", 1), "this and following splits the series");
+    }
+
+    #[test]
+    fn cal_card_meta_excludes_organiser_from_guest_counts_and_avatars() {
+        use serde_json::json;
+        let me = vec!["robin@example.com".to_string()];
+        let part = |name: &str, email: &str, status: &str, owner: bool| json!({
+            "name": name, "calendarAddress": format!("mailto:{email}"),
+            "roles": if owner { json!({"owner": true, "attendee": true}) } else { json!({"attendee": true}) },
+            "participationStatus": status
+        });
+        // Organiser + 4 attendees => 4 guests (not 5), matching the 4 attendee avatars
+        let ev = json!({
+            "id": "e1",
+            "organizerCalendarAddress": "mailto:ada@example.com",
+            "participants": {
+                "p1": part("Ada Fernwood", "ada@example.com", "accepted", true),
+                "p2": part("Basil Quarry", "basil@example.com", "accepted", false),
+                "p3": part("Delia Marsh", "delia@example.com", "tentative", false),
+                "p4": part("Lena Sorrel", "lena@example.com", "accepted", false),
+                "p5": part("Robin Ashgrove", "robin@example.com", "needs-action", false),
+            }
+        });
+        let m = super::cal_card_meta(&ev, &me);
+        assert_eq!(m.organiser, Some(("Ada Fernwood".into(), false)));
+        assert_eq!(m.other_guests.len(), 4);
+        assert_eq!(m.guests_line, "4 guests: 2 accepted, 1 maybe, 1 waiting");
+
+        // Organiser-only event => no guests, no "1 guest"
+        let solo = json!({
+            "id": "e2",
+            "organizerCalendarAddress": "mailto:robin@example.com",
+            "participants": {
+                "p1": part("Robin Ashgrove", "robin@example.com", "accepted", true)
+            }
+        });
+        let ms = super::cal_card_meta(&solo, &me);
+        assert_eq!(ms.organiser, Some(("Robin Ashgrove".into(), true)));
+        assert!(ms.other_guests.is_empty());
+        assert!(ms.guests_line.is_empty());
+    }
+
+    #[test]
+    fn mc1a_all_events_rsvp_resolves_against_master_and_refuses_occurrence_only_attendee() {
+        use super::*;
+        use crate::ui::window::status::{StatusAction, UndoOp};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let me = shell.cal_me();
+        let me_addr = me[0].clone();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let rid = "2026-11-26T09:30:00";
+
+        let series = json!({
+            "@type": "Event", "id": "s1", "title": "Weekly sync", "start": "2026-11-19T09:30:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "participants": {
+                "o": {"name": "Ada", "calendarAddress": "mailto:ada@example.com", "roles": {"owner": true}},
+                "m": {"name": "Me", "calendarAddress": format!("mailto:{me_addr}"), "roles": {"attendee": true}, "participationStatus": "accepted"}
+            },
+            "recurrenceOverrides": {
+                (rid): {"participants/m/participationStatus": "tentative"}
+            }
+        });
+        let occ_only = json!({
+            "@type": "Event", "id": "s2", "title": "Guest once", "start": "2026-11-19T11:00:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "participants": {
+                "o": {"name": "Ada", "calendarAddress": "mailto:ada@example.com", "roles": {"owner": true}}
+            },
+            "recurrenceOverrides": {
+                (rid): {"participants/extra": {"name": "Me", "calendarAddress": format!("mailto:{me_addr}"), "roles": {"attendee": true}, "participationStatus": "needs-action"}}
+            }
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true, "mayRSVP": true}})];
+        shell.cal.events = Arc::new(vec![series, occ_only]);
+        shell.cal.loaded = true;
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Week);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        shell.cal.page = Some(page);
+        shell.cal_expand();
+
+        // Master permission map: s1 allows All events, s2 (occurrence-only attendee) does NOT
+        let p = shell.cal.page.as_ref().unwrap();
+        assert_eq!(p.rsvp_master_ok.get("s1"), Some(&true));
+        assert_eq!(p.rsvp_master_ok.get("s2"), Some(&false));
+
+        // Decline All events on s1 (master was "accepted", occurrence was "tentative"):
+        // master becomes "declined", Undo captures master's "accepted" (NOT occurrence's "tentative")!
+        shell.cal_apply_rsvp(format!("s1|{rid}"), "declined".into(), None, 2);
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "declined");
+        let undo_op = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        assert!(matches!(&undo_op, UndoOp::CalendarRsvp { id, rid: None, scope: 2, pid, status, note: None, expected_status, expected_note }
+            if id == "s1" && pid == "m" && status == "accepted" && expected_status == "declined" && expected_note.is_empty()), "unexpected undo: {undo_op:?}");
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
+        }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted", "Undo restored master's accepted, not occurrence's tentative");
+        assert_eq!(shell.status.text(), "Reply undone.", "MC-1f: demo Undo must succeed once and show success status");
+        assert_eq!(shell.status.kind(), crate::ui::window::status::StatusKind::Success);
+
+        // Scope 2 ("All events") on s2 (occurrence-only attendee) is refused and does not touch master
+        let before = shell.cal.events[1].clone();
+        shell.cal_apply_rsvp(format!("s2|{rid}"), "declined".into(), None, 2);
+        assert_eq!(shell.cal.events[1], before, "occurrence-only attendee must not write invalid master update");
+        assert!(shell.status.text().contains("cannot answer this series"));
+    }
+
+    #[test]
+    fn mc2a_card_meta_and_details_use_physical_location_not_virtual_and_honour_overrides() {
+        use super::*;
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let rid = "2026-11-26T09:30:00";
+
+        let series = json!({
+            "@type": "Event", "id": "s1", "title": "Sync", "start": "2026-11-19T09:30:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "locations": {"l1": {"@type": "Location", "name": "Room 2"}},
+            "recurrenceOverrides": {(rid): {"locations/l1/name": "Room 9"}}
+        });
+        let online_only = json!({
+            "@type": "Event", "id": "o1", "title": "Remote", "start": "2026-11-26T14:00:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "virtualLocations": {"v1": {"@type": "VirtualLocation", "uri": "https://meet.example.com/only"}}
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true}})];
+        shell.cal.events = Arc::new(vec![series, online_only]);
+        shell.cal.loaded = true;
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Week);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        shell.cal.page = Some(page);
+        shell.cal_expand();
+
+        let p = shell.cal.page.as_ref().unwrap();
+        assert_eq!(p.card_meta[&format!("s1|{rid}")].location, "Room 9");
+        assert_eq!(p.card_meta["o1"].location, "", "online-only card_meta must have no physical room");
+        assert_eq!(p.card_meta["o1"].meeting_link.as_deref(), Some("https://meet.example.com/only"));
+
+        let d_occ = shell.cal_details(&format!("s1|{rid}")).unwrap();
+        assert_eq!(d_occ.location, "Room 9");
+        assert_eq!(d_occ.physical_location.as_deref(), Some("Room 9"));
+        let d_online = shell.cal_details("o1").unwrap();
+        assert_eq!(d_online.location, "https://meet.example.com/only", "MC-2b: Day details keeps online meeting address for display");
+        assert_eq!(d_online.physical_location.as_deref(), Some(""), "online-only Details physical_location stays empty for card map/address logic");
+        assert_eq!(d_online.meeting_link.as_deref(), Some("https://meet.example.com/only"));
+    }
+
+    #[test]
+    fn mc1c_mc1e_mc4a_undo_conflict_day_details_scope_and_shared_guest_count() {
+        use super::*;
+        use crate::ui::window::status::{StatusAction, UndoOp};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let me_addr = shell.cal_me()[0].clone();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let rid = "2026-11-26T09:30:00";
+
+        let part = |name: &str, email: &str, status: &str, owner: bool| json!({
+            "name": name, "calendarAddress": format!("mailto:{email}"),
+            "roles": if owner { json!({"owner": true, "attendee": true}) } else { json!({"attendee": true}) },
+            "participationStatus": status
+        });
+        // Series master is needs-action, this occurrence is already accepted; organiser + 4 attendees
+        let series = json!({
+            "@type": "Event", "id": "s1", "title": "Weekly sync", "start": "2026-11-19T09:30:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"frequency": "weekly"}],
+            "organizerCalendarAddress": "mailto:ada@example.com",
+            "participants": {
+                "o": part("Ada Fernwood", "ada@example.com", "accepted", true),
+                "p2": part("Basil Quarry", "basil@example.com", "accepted", false),
+                "p3": part("Delia Marsh", "delia@example.com", "tentative", false),
+                "p4": part("Lena Sorrel", "lena@example.com", "accepted", false),
+                "m": part("Me", &me_addr, "needs-action", false),
+            },
+            "recurrenceOverrides": {
+                (rid): {"participants/m/participationStatus": "accepted"}
+            }
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true, "mayRSVP": true}})];
+        shell.cal.events = Arc::new(vec![series]);
+        shell.cal.loaded = true;
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Day);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        shell.cal.page = Some(page);
+        shell.cal_expand();
+
+        let occ_id = format!("s1|{rid}");
+        // MC-4a: Day details and meeting card report the exact same guest count (4, excluding organiser)
+        let details = shell.cal_details(&occ_id).unwrap();
+        let meta = shell.cal.page.as_ref().unwrap().card_meta[&occ_id].clone();
+        assert_eq!(meta.guest_count, 4);
+        assert_eq!(details.guest_count(), 4);
+        assert_eq!(details.guest_heading(), "4 guests");
+        assert!(meta.guests_line.starts_with("4 guests:"));
+        assert_eq!(details.guests_line, meta.guests_line);
+
+        // MC-1e: Day details Accept on an already-accepted occurrence opens scope dialog instead of blocking
+        shell.cal.page.as_mut().unwrap().details = Some(details);
+        let first_act = shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0);
+        assert!(matches!(first_act, Act::Redraw), "recurring occurrence must ask scope before saying unchanged: {first_act:?}");
+        assert!(shell.cal.page.as_ref().unwrap().has_ask());
+        // Choosing "This event" (0) says already answered and writes nothing
+        let act_this = shell.cal.page.as_mut().unwrap().answer(0);
+        if let Act::Rsvp(id, st, note, scope) = act_this {
+            shell.cal_apply_rsvp(id, st, note, scope);
+        } else { panic!("expected Act::Rsvp(.., 0), got {act_this:?}"); }
+        assert_eq!(shell.status.text(), "That is your answer already.");
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "needs-action", "master still needs-action");
+
+        // Choosing "All events" (2) succeeds against master!
+        let _ = shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0);
+        let act_all = shell.cal.page.as_mut().unwrap().answer(2);
+        if let Act::Rsvp(id, st, note, scope) = act_all {
+            shell.cal_apply_rsvp(id, st, note, scope);
+        } else { panic!("expected Act::Rsvp(.., 2), got {act_all:?}"); }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted");
+
+        // MC-1c: Another device changes master reply to "tentative" before Undo -> Undo refuses and keeps "tentative"
+        let undo_op = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        Arc::make_mut(&mut shell.cal.events)[0]["participants"]["m"]["participationStatus"] = json!("tentative");
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
+        }
+        assert!(shell.status.text().contains("changed elsewhere"), "expected conflict warning, got {:?}", shell.status.text());
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "tentative", "newer reply preserved");
+    }
+
+    #[test]
+    fn mc3a_window_wheel_scrolls_preview_in_same_direction_as_grid() {
+        use super::*;
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let mut page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        page.set_view(View::Week);
+        page.cals = vec![CalInfo { id: "c1".into(), name: "Work".into(), color: [1, 2, 3], shown: true, writable: true, group: Group::Mine, tasks: false }];
+        page.occs = vec![calendar::Occ {
+            id: "e".into(), base: "e".into(), rid: None, title: "Design call".into(),
+            start: day.and_hms_opt(10, 0, 0).unwrap(), end: day.and_hms_opt(11, 0, 0).unwrap(),
+            all_day: false, calendar: "c1".into(), location: "North Building, Level 3, Conference Room 14".into(),
+            kind: 0, done: false,
+        }];
+        page.details = Some(Details {
+            id: "e".into(), title: "Design call".into(), calendar: "Work".into(),
+            physical_location: Some("North Building, Level 3, Conference Room 14".into()),
+            meeting_link: Some("https://meet.example.com/design-call".into()),
+            rsvp: Some("needs-action".into()),
+            organiser: Some(("Ada Fernwood".into(), false)),
+            other_guests: vec!["Basil Quarry".into(), "Delia Marsh".into()],
+            guests_line: "2 guests: 1 accepted, 1 waiting".into(),
+            notes: "Dry run of the new onboarding flow, then the open questions and follow-up actions.".into(),
+            editable: true,
+            ..Details::default()
+        });
+        let draw_narrow = |p: &mut Page| {
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+            let mut m = crate::ui::metrics::Metrics::DEFAULT;
+            m.text_scale = 1.5; m.text *= 1.5; m.text_small *= 1.5; m.text_caption *= 1.5; m.text_title *= 1.5;
+            p.draw(&mut painter, &crate::ui::metrics::Colours::new(false), Rect::new(0.0, 40.0, 0.0, 440.0),
+                Rect::new(0.0, 40.0, 520.0, 440.0), Rect::new(0.0, 0.0, 520.0, 480.0), &m, false);
+        };
+        draw_narrow(&mut page);
+
+        // 1. Winit scroll-down (dy = -48.0) on the calendar grid increases grid scroll
+        let grid_before = page.scroll_extent().offset;
+        Shell::cal_wheel_page(&mut page, 0.0, -48.0);
+        assert!(page.scroll_extent().offset > grid_before, "winit dy=-48 scrolls grid down");
+
+        // 2. Same winit scroll-down (dy = -48.0) over the open preview card increases preview scroll (same direction!)
+        page.click_event("e", 1);
+        draw_narrow(&mut page);
+        let (px, py) = {
+            let r = page.preview_rect_for_test().unwrap();
+            (r.cx(), r.cy())
+        };
+        page.pointer_move(px, py);
+        let pv_before = page.preview_scroll_for_test().unwrap();
+        Shell::cal_wheel_page(&mut page, 0.0, -48.0);
+        let pv_after_down = page.preview_scroll_for_test().unwrap();
+        assert!(pv_after_down > pv_before, "winit dy=-48 must scroll preview card DOWN ({pv_before} -> {pv_after_down})");
+
+        // 3. Winit scroll-up (dy = +48.0) scrolls preview card back UP
+        Shell::cal_wheel_page(&mut page, 0.0, 48.0);
+        let pv_after_up = page.preview_scroll_for_test().unwrap();
+        assert!(pv_after_up < pv_after_down, "winit dy=+48 must scroll preview card UP ({pv_after_down} -> {pv_after_up})");
+    }
+
+    #[test]
+    fn mc1f_mc1g_demo_undo_succeeds_and_syncs_rsvp_note_preserving_unsent_edits() {
+        use super::*;
+        use crate::ui::window::status::{StatusAction, StatusKind, UndoOp};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        let me_addr = shell.cal_me()[0].clone();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+
+        let invite = json!({
+            "@type": "Event", "id": "e1", "title": "Design review", "start": "2026-11-26T10:00:00",
+            "duration": "PT1H", "calendarIds": {"c1": true},
+            "organizerCalendarAddress": "mailto:ada@example.com",
+            "participants": {
+                "o": {"name": "Ada", "calendarAddress": "mailto:ada@example.com", "roles": {"owner": true}},
+                "m": {"name": "Me", "calendarAddress": format!("mailto:{me_addr}"), "roles": {"attendee": true}, "participationStatus": "needs-action"}
+            }
+        });
+        shell.cal.cals = vec![json!({"id": "c1", "name": "Work", "myRights": {"mayWriteAll": true, "mayRSVP": true}})];
+        shell.cal.events = Arc::new(vec![invite]);
+        shell.cal.loaded = true;
+        let page = Page::new(day, day.and_hms_opt(9, 0, 0).unwrap());
+        shell.cal.page = Some(page);
+        shell.cal_sync();
+        shell.cal.page.as_mut().unwrap().set_view(View::Day);
+        shell.cal_expand();
+        let details = shell.cal_details("e1").unwrap();
+        {
+            let p = shell.cal.page.as_mut().unwrap();
+            p.sel = Some("e1".into());
+            p.details = Some(details);
+        }
+
+        let draw_day = |sh: &mut Shell| {
+            let mut bmp = mdshared_text::Bitmap::new(1200, 700);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = mdshared_ui::gfx::Painter::new(&mut bmp, &mut gfx, 1.0);
+            let m = crate::ui::metrics::Metrics::DEFAULT;
+            sh.cal.page.as_mut().unwrap().draw(&mut painter, &crate::ui::metrics::Colours::new(false),
+                Rect::new(0.0, 40.0, 200.0, 660.0), Rect::new(200.0, 40.0, 1000.0, 660.0), Rect::new(0.0, 0.0, 1200.0, 700.0), &m, false);
+        };
+        draw_day(&mut shell);
+
+        // 1. Reply with a comment ("Late 10m") via Day details
+        shell.cal.page.as_mut().unwrap().rsvp_note.field_mut().set_text("Late 10m");
+        match shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0) {
+            Act::Rsvp(id, st, note, scope) => {
+                assert_eq!(note.as_deref(), Some("Late 10m"));
+                shell.cal_apply_rsvp(id, st, note, scope);
+            }
+            other => panic!("expected Act::Rsvp, got {other:?}"),
+        }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "accepted");
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationComment"], "Late 10m");
+        draw_day(&mut shell);
+
+        // 2. Undo in demo mode: must succeed once (MC-1f) and sync the Day details note field back to "" (MC-1g)
+        let undo_op = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
+        }
+        assert_eq!(shell.status.text(), "Reply undone.", "MC-1f: demo Undo must report success, not conflict");
+        assert_eq!(shell.status.kind(), StatusKind::Success);
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "needs-action");
+        assert!(shell.cal.events[0]["participants"]["m"].get("participationComment").is_none());
+        assert_eq!(shell.cal.page.as_ref().unwrap().rsvp_note.text(), "", "MC-1g: undone comment cleared from note field");
+        draw_day(&mut shell);
+
+        // 3. Another reply (Maybe) after Undo must NOT resend the undone comment
+        match shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(1) {
+            Act::Rsvp(id, st, note, scope) => {
+                assert_eq!(st, "tentative");
+                assert_eq!(note, None, "MC-1g: next reply after Undo must not resend the undone comment");
+                shell.cal_apply_rsvp(id, st, note, scope);
+            }
+            other => panic!("expected Act::Rsvp(tentative), got {other:?}"),
+        }
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "tentative");
+        assert!(shell.cal.events[0]["participants"]["m"].get("participationComment").is_none());
+
+        // 4. Reply with comment, type a genuinely unsent edit, then Undo -> unsent edit must be preserved!
+        shell.cal.page.as_mut().unwrap().rsvp_note.field_mut().set_text("Joining late");
+        match shell.cal.page.as_mut().unwrap().rsvp_answer_for_test(0) {
+            Act::Rsvp(id, st, note, scope) => shell.cal_apply_rsvp(id, st, note, scope),
+            other => panic!("expected Act::Rsvp(accepted), got {other:?}"),
+        }
+        draw_day(&mut shell);
+        shell.cal.page.as_mut().unwrap().rsvp_note.field_mut().set_text("Actually on time");
+        let undo_op2 = match shell.status.action() {
+            Some(StatusAction::Undo { op, .. }) => op.clone(),
+            other => panic!("expected Undo action, got {other:?}"),
+        };
+        if let UndoOp::CalendarRsvp { id, rid, scope, pid, status, note, expected_status, expected_note } = undo_op2 {
+            shell.cal_undo_rsvp(id, rid, scope, pid, status, note, expected_status, expected_note);
+        }
+        assert_eq!(shell.status.text(), "Reply undone.");
+        assert_eq!(shell.status.kind(), StatusKind::Success);
+        assert_eq!(shell.cal.events[0]["participants"]["m"]["participationStatus"], "tentative");
+        assert!(shell.cal.events[0]["participants"]["m"].get("participationComment").is_none());
+        assert_eq!(shell.cal.page.as_ref().unwrap().rsvp_note.text(), "Actually on time", "genuinely unsent edit must be kept");
+        draw_day(&mut shell);
+        assert_eq!(shell.cal.page.as_ref().unwrap().rsvp_note.text(), "Actually on time", "unsent edit stays kept across redraw");
     }
 }

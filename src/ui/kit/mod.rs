@@ -166,6 +166,15 @@ pub fn end_frame() -> Option<(Rect, Instant)> {
 /// Whether the kit has anything moving (between `begin_frame` and `end_frame`).
 pub fn moving() -> bool { KIT.with(|k| k.borrow().moving.is_some()) }
 
+/// Whether a live frame allows motion (false under reduced motion or high contrast while drawing a
+/// frame; true outside a frame so offscreen tests can still inspect animated states).
+pub fn animates() -> bool {
+    KIT.with(|k| {
+        let k = k.borrow();
+        !k.in_frame || (!k.high_contrast && k.anim.animates())
+    })
+}
+
 /// Repaint a control whose progress is driven by its own clock.
 pub fn redraw_at(r: Rect, at: Instant) {
     KIT.with(|k| {
