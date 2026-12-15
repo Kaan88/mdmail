@@ -330,6 +330,9 @@ impl MailWeb {
         })
     }
 
+    pub fn reader_gen(&self) -> u64 {
+        0
+    }
     pub fn set_file_undo(&self, enabled: bool) {
         self.keys.file_undo.set(enabled);
     }

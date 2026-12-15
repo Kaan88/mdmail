@@ -14,7 +14,12 @@
 use core::ffi::c_void;
 
 /// The version of this interface; see the module docs.
-pub const ABI_VERSION: u32 = 1;
+///
+/// - v1: initial C interface.
+/// - v2: `set_remote(view, true)` stages remote permission for the next `load()` (which mints a
+///   fresh document/WebView) instead of opening an already-live blocked document in place;
+///   `set_remote(view, false)` still tightens immediately.
+pub const ABI_VERSION: u32 = 2;
 
 /// The symbol that returns [`ABI_VERSION`] (an `unsafe extern "C" fn() -> u32`). It never changes.
 pub const ABI_SYMBOL: &[u8] = b"mdmail_servo_abi\0";

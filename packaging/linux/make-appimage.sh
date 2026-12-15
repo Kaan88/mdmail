@@ -5,12 +5,23 @@
 set -euo pipefail
 out="${1:?output directory}"
 version="${2:?release version}"
+servo_lib="${3:-}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+engine_features="linux-appimage-engine"
+loader_features="linux-appimage-loader"
+if [ -n "$servo_lib" ]; then
+    if [ ! -f "$servo_lib" ]; then
+        echo "missing Servo engine library: $servo_lib" >&2
+        exit 1
+    fi
+    engine_features="$engine_features,servo-reader"
+    loader_features="$loader_features,servo-reader"
+fi
 cargo build --manifest-path "$root/Cargo.toml" --release --locked -j 4 \
-    --no-default-features --features linux-appimage-engine --example mdmail_web_engine
+    --no-default-features --features "$engine_features" --example mdmail_web_engine
 cargo build --manifest-path "$root/Cargo.toml" --release --locked -j 4 \
-    --no-default-features --features linux-appimage-loader --bin mdmail
+    --no-default-features --features "$loader_features" --bin mdmail
 
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
@@ -28,6 +39,9 @@ appdir="$scratch/AppDir"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/lib" "$out"
 install -m 755 "$CARGO_TARGET_DIR/release/mdmail" "$appdir/usr/bin/mdmail"
 install -m 644 "$CARGO_TARGET_DIR/release/examples/libmdmail_web_engine.so" "$appdir/usr/lib/mdmail-web-engine.so"
+if [ -n "$servo_lib" ]; then
+    install -m 644 "$servo_lib" "$appdir/usr/lib/libmdmail_servo.so"
+fi
 install -m 644 "$root/packaging/linux/mdmail.desktop" "$appdir/mdmail.desktop"
 install -m 644 "$root/packaging/icons/mdmail-256.png" "$appdir/mdmail.png"
 ln -s mdmail.png "$appdir/.DirIcon"
