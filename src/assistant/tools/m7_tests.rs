@@ -104,7 +104,9 @@ fn draft_and_send_use_the_approved_body_recipients_and_identity() {
     assert_eq!(submission["identityId"], "i2");
     assert!(submission["envelope"]["rcptTo"].as_array().unwrap().iter().any(|r| r["email"] == "archive@example.test"));
     let card = &h.asked()[1];
-    assert_eq!(card.confirm_label.as_deref(), Some("Send"));
+    assert_eq!(card.confirm_label.as_deref(), Some("Send email"));
+    assert!(card.always && !card.danger);
+    assert_eq!(card.account.as_deref(), Some("sales@example.test"));
     for text in ["Hello", "sales@example.test", "cc@example.test", "blind@example.test", "archive@example.test"] {
         assert!(card.details.as_deref().unwrap().contains(text));
     }

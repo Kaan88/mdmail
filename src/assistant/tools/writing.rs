@@ -34,7 +34,7 @@ pub(super) fn tools() -> Vec<Tool> {
             name: "send_message", risk: Risk::Confirm,
             description: "Send an email (new, reply or forward) right away. The user always reviews the full message and must click Send. Only when explicitly asked to send.",
             parameters: obj(params, &["body"]), describe: Some(describe_send), details: Some(details),
-            confirm_label: Some(|_| Some("Send".into())), run: Some(send), timeout_ms: Some(180_000),
+            confirm_label: Some(|_| Some("Send email".into())), run: Some(send), timeout_ms: Some(180_000),
         },
     ]
 }
@@ -294,6 +294,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     let mut calls = vec![];
     let mut details = None;
     let mut links = None;
+    let mut link_count = None;
     if intent == Intent::Open {
         description.push_str(" in the composer (not sent)");
     } else {
@@ -301,7 +302,12 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         let drafts = roles.get("drafts").ok_or("No Drafts folder.")?;
         let email = jmap::build_email_object(&message, &ident, drafts, true, &t.client.username)?;
         details = Some(prepared_details(&email, &message, &extra));
-        if intent == Intent::Send { links = html_link_details(&email); }
+        if intent == Intent::Send {
+            if let Some((text, count)) = html_link_details(&email) {
+                links = Some(text);
+                link_count = Some(count);
+            }
+        }
         calls.push(json!(["Email/set", {"accountId": t.account, "create": {"d": email}}, "e"]));
         if intent == Intent::Send {
             let sent = roles.get("sent").ok_or("No Sent folder.")?;
@@ -325,7 +331,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         "login": t.login, "account": t.account, "generation": t.generation(),
         "identity": message.identity_id, "from": message.from,
         "to": fields.to, "cc": fields.cc, "bcc": fields.bcc, "subject": fields.subject,
-        "original": original, "details": details, "htmlLinks": links, "calls": calls,
+        "original": original, "details": details, "htmlLinks": links, "htmlLinkCount": link_count, "calls": calls,
         "assistantOrigins": thread.into_iter().collect::<Vec<_>>(),
         "answering": message.answering, "forwarding": message.forwarding,
     });
@@ -370,15 +376,17 @@ fn prepared_details(email: &Value, outgoing: &jmap::Outgoing, extra: &[String]) 
     detail
 }
 
-fn html_link_details(email: &Value) -> Option<String> {
+fn html_link_details(email: &Value) -> Option<(String, usize)> {
     let html = email["bodyValues"]["h"]["value"].as_str()?;
     let links = rte::html::outgoing_links(html);
-    if links.is_empty() { return Some("No links in the HTML body.".into()); }
-    Some(links.into_iter().map(|(label, url)| {
+    if links.is_empty() { return Some(("No links in the HTML body.".into(), 0)); }
+    let count = links.len();
+    let text = links.into_iter().map(|(label, url)| {
         let label = crate::assistant::context::one_line(&label);
         let label = if label.is_empty() { "(no visible text)" } else { &label };
         format!("{label}\n{}", crate::assistant::context::one_line(&url))
-    }).collect::<Vec<_>>().join("\n\n"))
+    }).collect::<Vec<_>>().join("\n\n");
+    Some((text, count))
 }
 
 fn details(a: &Value) -> Option<String> { a["_prepared"]["details"].as_str().map(str::to_owned) }
@@ -472,9 +480,10 @@ fn send_card_enumerates_only_the_parts_in_the_prepared_message() {
     assert!(!details.contains("unused.png"));
     assert!(details.contains("Reply-To: reply@example.test"));
     assert!(details.ends_with("\n\nBody"));
-    assert_eq!(html_link_details(&email).as_deref(), Some(
-        "Visible label\nhttps://actual.example.test/?a=1&b=2\n\nReply\nmailto:reply@example.test"
-    ));
+    assert_eq!(html_link_details(&email), Some((
+        "Visible label\nhttps://actual.example.test/?a=1&b=2\n\nReply\nmailto:reply@example.test".into(),
+        2,
+    )));
 }
 
 #[cfg(test)]

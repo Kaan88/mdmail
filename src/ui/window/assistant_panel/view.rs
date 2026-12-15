@@ -104,7 +104,7 @@ pub(super) struct View {
     bar_drag: Option<(ScrollId, f32)>,
     input: Option<Area>,
     pub caret: Option<Rect>,
-    body: Rect,
+    pub(super) body: Rect,
     grip: Option<Grip>,
     ime: bool,
     copied: Option<(Hit, Instant)>,
@@ -931,18 +931,48 @@ impl Shell {
         self.draw_compact_approval_in(p, area, pointer, hc, cx.now());
     }
 
+    pub(super) fn compact_account_display(&self, card: &Approval) -> Option<(String, String)> {
+        let acct = card.account.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let seed = self.accounts.iter()
+            .find(|a| a.email.eq_ignore_ascii_case(acct) || a.name.eq_ignore_ascii_case(acct))
+            .filter(|a| !a.name.is_empty())
+            .map_or(acct, |a| a.name.as_str());
+        Some((seed.to_owned(), acct.to_owned()))
+    }
+
+    pub(super) fn compact_html_links(card: &Approval) -> Option<(&str, usize)> {
+        let links = card.html_links.as_deref()?;
+        let count = card.html_link_count.unwrap_or_else(|| {
+            if links.trim() == "No links in the HTML body." {
+                0
+            } else {
+                links.split("\n\n").filter(|s| !s.trim().is_empty()).count()
+            }
+        });
+        (count > 0).then_some((links, count))
+    }
+
+    pub(super) fn ai_compact_wheel(&mut self, pointer: (f32, f32), dy: f32) -> bool {
+        if !self.ai.view.body.contains(pointer.0, pointer.1) { return false; }
+        let next = (self.ai.compact_scroll - dy).clamp(0.0, self.ai.compact_scroll_max);
+        let moved = (next - self.ai.compact_scroll).abs() > f32::EPSILON;
+        self.ai.compact_scroll = next;
+        moved
+    }
+
     pub(super) fn draw_compact_approval_in(&mut self, p: &mut Painter, area: Rect, pointer: (f32, f32), hc: bool, now: Instant) {
         let Some(index) = self.ai.log.pending else { return; };
         let Some(log::Entry { row: Row::Approval { card, links_open, .. }, .. }) = self.ai.log.rows.get(index) else { return; };
+        let acct_display = self.compact_account_display(card);
+        let html_links = Self::compact_html_links(card).map(|(text, count)| (text.to_owned(), count));
         let card = (
             card.description.clone(),
             card.details.clone(),
-            card.html_links.clone(),
             card.confirm_label.clone(),
             card.danger,
             *links_open,
         );
-        let (description, details, html_links, confirm_label, danger, links_open) = card;
+        let (description, details, confirm_label, danger, links_open) = card;
         let pal = if hc && self.demo && self.background && self.ai.view.demo_contrast {
             if self.dark() { mdshared_ui::tokens::HIGH_CONTRAST_DARK } else { mdshared_ui::tokens::HIGH_CONTRAST_LIGHT }
         } else { self.col.pal };
@@ -952,10 +982,6 @@ impl Shell {
         let caption = m.text_caption;
         let title_size = m.text_title;
         let back_to_list = self.list_only() && !self.reading;
-        let (acct_name, acct_label) = self.accounts.get(self.active).map(|a| {
-            let label = if !a.email.is_empty() { a.email.clone() } else { a.name.clone() };
-            (a.name.clone(), label)
-        }).unwrap_or_else(|| (String::new(), "Active account".into()));
 
         self.ai.view.hit_rects.clear();
         self.ai.view.links.clear();
@@ -1014,13 +1040,21 @@ impl Shell {
         let heading_h = p.paragraph_height(Face::Semibold, title_size, content_w, heading);
         let subtitle_h = p.paragraph_height(Face::Ui, small, content_w, subtitle);
 
-        let key_w = p.measure(Face::Ui, caption, "Account").max(p.measure(Face::Ui, caption, "Action")).ceil().max(52.0);
+        let key_w = if acct_display.is_some() {
+            p.measure(Face::Ui, caption, "Account").max(p.measure(Face::Ui, caption, "Action")).ceil().max(52.0)
+        } else {
+            p.measure(Face::Ui, caption, "Action").ceil().max(52.0)
+        };
         let fact_inner_w = (content_w - 24.0).max(40.0);
         let av_size: f32 = 20.0;
         let acct_row_h = av_size.max((size * 1.45).ceil());
         let action_val_w = (fact_inner_w - key_w - 8.0).max(40.0);
         let action_val_h = p.paragraph_height(Face::Semibold, size, action_val_w, &description).max((size * 1.45).ceil());
-        let facts_h = 10.0 + acct_row_h + 8.0 + action_val_h + 10.0;
+        let facts_h = if acct_display.is_some() {
+            10.0 + acct_row_h + 8.0 + action_val_h + 10.0
+        } else {
+            10.0 + action_val_h + 10.0
+        };
 
         let card_inner_w = (content_w - 24.0).max(40.0);
         let (card_icon, card_title) = if confirm_label.to_ascii_lowercase().contains("send") {
@@ -1038,7 +1072,7 @@ impl Shell {
         let card_h = 10.0 + card_head_h + 8.0 + pre_box_h + 10.0;
 
         let links_btn_h = (small * 2.0).ceil().max(24.0);
-        let links_box_h = if let Some(links) = html_links.as_deref().filter(|_| links_open) {
+        let links_box_h = if let Some((links, _)) = html_links.as_ref().filter(|_| links_open) {
             p.paragraph_height(Face::Ui, small, (content_w - 20.0).max(40.0), links) + 16.0
         } else {
             0.0
@@ -1079,16 +1113,16 @@ impl Shell {
         let facts_rect = Rect::new(x, y, content_w, facts_h);
         p.frame(facts_rect, m.radius, pal.bar, pal.line);
         let fx = x + 12.0;
-        let fy = y + 10.0;
-        p.text(Face::Ui, caption, fx, fy + acct_row_h / 2.0, "Account", pal.muted, key_w);
-        let av_rect = Rect::new(fx + key_w + 8.0, fy + (acct_row_h - av_size) / 2.0, av_size, av_size);
-        let av_seed = if !acct_name.is_empty() { acct_name.as_str() } else { acct_label.as_str() };
-        self.avatar(p, av_rect, av_seed);
-        let acct_x = av_rect.right() + 8.0;
-        let acct_w = (facts_rect.right() - 12.0 - acct_x).max(0.0);
-        p.text(Face::Semibold, size, acct_x, fy + acct_row_h / 2.0, &acct_label, pal.text, acct_w);
-
-        let ay = fy + acct_row_h + 8.0;
+        let mut ay = y + 10.0;
+        if let Some((av_seed, acct_label)) = acct_display.as_ref() {
+            p.text(Face::Ui, caption, fx, ay + acct_row_h / 2.0, "Account", pal.muted, key_w);
+            let av_rect = Rect::new(fx + key_w + 8.0, ay + (acct_row_h - av_size) / 2.0, av_size, av_size);
+            self.avatar(p, av_rect, av_seed);
+            let acct_x = av_rect.right() + 8.0;
+            let acct_w = (facts_rect.right() - 12.0 - acct_x).max(0.0);
+            p.text(Face::Semibold, size, acct_x, ay + acct_row_h / 2.0, acct_label, pal.text, acct_w);
+            ay += acct_row_h + 8.0;
+        }
         p.text(Face::Ui, caption, fx, ay + (size * 1.45) / 2.0, "Action", pal.muted, key_w);
         p.paragraph(Face::Semibold, size, fx + key_w + 8.0, ay, action_val_w, &description, pal.text);
         y += facts_h + 12.0;
@@ -1108,9 +1142,8 @@ impl Shell {
         y += card_h;
 
         // Optional HTML links disclosure (.ap-links)
-        if let Some(links) = html_links.as_deref() {
+        if let Some((links, count)) = html_links.as_ref() {
             y += 10.0;
-            let count = links.split("\n\n").filter(|s| !s.trim().is_empty()).count().max(1);
             let links_label = if links_open {
                 format!("⌄  HTML links ({count})")
             } else {
@@ -2138,10 +2171,10 @@ impl Shell {
             }
             Event::Wheel { dx, dy, .. } if surface.contains(pointer.0, pointer.1) => {
                 if compact {
-                    if self.ai.view.body.contains(pointer.0, pointer.1) {
-                        self.ai.compact_scroll = (self.ai.compact_scroll - dy).clamp(0.0, self.ai.compact_scroll_max);
-                    }
-                } else if let Some(row) = self.ai_rich_at(pointer.0, pointer.1) {
+                    if self.ai_compact_wheel(pointer, dy) { self.ai_redraw(cx); }
+                    return true;
+                }
+                if let Some(row) = self.ai_rich_at(pointer.0, pointer.1) {
                     let entry = &mut self.ai.log.rows[row.index];
                     let geometry = transcript::RowFlow::new(entry.page.as_ref().unwrap().shown(), row.rect.x + 12.0, row.rect.y);
                     let wheeled = entry.rich.as_mut().unwrap().wheel(&geometry.flow(row.scale), pointer.0, pointer.1,
@@ -2311,7 +2344,7 @@ mod tests {
         let mut panel = Panel::default();
         panel.open = true;
         let (event, response) = approval_event("Send a message", tools::Approve {
-            report_after: false, html_links: None, name: "send_message", details: Some("Literal draft\n**not markup**".into()),
+            report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: Some("Literal draft\n**not markup**".into()),
             confirm_label: Some("Send email".into()), always: true, danger: true,
         });
         panel.event(event);
@@ -2340,7 +2373,7 @@ mod tests {
         let mut panel = Panel::default();
         panel.open = true;
         let (event, reply) = approval_event("Approve the review", tools::Approve {
-            report_after: false, html_links: None, name: "send_message", details: None,
+            report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None,
             confirm_label: None, always: true, danger: true,
         });
         panel.event(event);
@@ -2731,7 +2764,7 @@ mod tests {
         let mut sh = Shell::new(false);
         sh.ai.open = true;
         let (card, reply) = approval_event("Send a message", tools::Approve {
-            report_after: false, html_links: None, name: "send_message", details: None,
+            report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None,
             confirm_label: None, always: true, danger: true,
         });
         sh.ai.event(card);
@@ -2780,7 +2813,7 @@ mod tests {
         };
         sh.ai.open = true;
         let (approval, reply) = approval_event("Send a message", tools::Approve {
-            report_after: false, html_links: None, name: "send_message", details: None,
+            report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None,
             confirm_label: None, always: true, danger: true,
         });
         sh.ai.event(approval);
@@ -2818,7 +2851,7 @@ mod tests {
             sh.session = Session::Demo { account: 0 };
             sh.ai.open = true;
             let (approval, reply) = approval_event("Send a message", tools::Approve {
-                report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+                report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
             });
             sh.ai.event(approval);
             let reply = reply.unwrap();

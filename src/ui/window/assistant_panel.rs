@@ -390,7 +390,7 @@ impl Panel {
             AnswerEvent::Done => self.announce("Assistant answer complete"),
             AnswerEvent::Approval(card) if card.reply.is_some() => {
                 self.announce("Assistant approval pending");
-                if self.width_hidden && !self.compact_approval {
+                if self.width_hidden && self.log.pending.is_none() && !self.compact_approval {
                     self.compact_approval = true;
                     self.compact_scroll = 0.0;
                 }
@@ -603,12 +603,8 @@ impl UiHost {
         post::hop(move |shell, cx| {
             let batch = std::mem::take(&mut *events.lock().unwrap_or_else(|e| e.into_inner()));
             if !app::is_current(generation) || !shell.ai_matches(&id) { return; }
-            let had_pending = shell.ai.log.pending.is_some();
-            for event in batch { shell.ai.event(event); }
-            if !had_pending && shell.ai.log.pending.is_some() && shell.ai.width_hidden {
-                if shell.list_only() && !shell.reading {
-                    shell.ai.compact_approval = false;
-                }
+            let f = shell.frame(cx);
+            if shell.ai_apply_event_batch(batch, &f) {
                 cx.request_redraw_all();
             } else {
                 shell.ai_redraw(cx);
@@ -648,7 +644,8 @@ impl UiHost {
 fn approval_event(description: &str, opts: tools::Approve<'_>) -> (AnswerEvent, Option<mpsc::Receiver<bool>>) {
     let (tx, rx) = mpsc::channel();
     let event = AnswerEvent::Approval(Approval {
-        description: description.into(), details: opts.details, html_links: opts.html_links, danger: opts.danger,
+        description: description.into(), account: opts.account, details: opts.details,
+        html_links: opts.html_links, html_link_count: opts.html_link_count, danger: opts.danger,
         confirm_label: opts.confirm_label.unwrap_or_else(|| "Do it".into()),
         reply: opts.always.then_some(tx),
     });
@@ -1110,6 +1107,27 @@ impl Shell {
         self.ai.open && self.ai.log.pending.is_some() && !self.ai_approval_on_screen(f)
     }
 
+    pub(super) fn ai_apply_event_batch(&mut self, batch: Vec<AnswerEvent>, f: &Frame) -> bool {
+        let had_pending = self.ai.log.pending.is_some();
+        let before = (
+            self.ai_compact_approval_open(),
+            self.ai_approval_notice_open(),
+            self.ai_rail_dot(f),
+            self.ai.log.pending,
+        );
+        for event in batch { self.ai.event(event); }
+        if !had_pending && self.ai.log.pending.is_some() && self.ai.width_hidden && self.list_only() && !self.reading {
+            self.ai.compact_approval = false;
+        }
+        let after = (
+            self.ai_compact_approval_open(),
+            self.ai_approval_notice_open(),
+            self.ai_rail_dot(f),
+            self.ai.log.pending,
+        );
+        before != after
+    }
+
     pub(super) fn ai_panel_visible(&self, frame: &Frame) -> bool {
         self.ai_surface(frame).is_some() && self.ai.view.is_presented()
     }
@@ -1509,14 +1527,16 @@ fn demo_answer(host: Arc<UiHost>, text: &str, cancel: &Cancel) {
         host.emit(AnswerEvent::Text("I prepared the review update. Please check the recipients and text below.".into()));
         if host.approve("Send the review update", tools::Approve {
             name: "send_message",
+            account: Some("robin@example.com".into()),
             report_after: false,
             html_links: Some("Project agenda\nhttps://example.test/review-agenda\n\nJoin the review\nhttps://meet.example.test/project".into()),
+            html_link_count: Some(2),
             details: Some("To: review@example.test
 Subject: Project review
 Reply-To: replies@example.test
 
 The project review is on Thursday.".into()),
-            confirm_label: Some("Send email".into()), always: true, danger: true,
+            confirm_label: Some("Send email".into()), always: true, danger: false,
         }, cancel) {
             host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
         }
@@ -1543,7 +1563,7 @@ The project review is on Thursday.".into()),
                 Some("Website: shop.example\nDescription: Shopping updates".into()), "Create address"),
         };
         if host.approve(description, tools::Approve {
-            name, details, html_links: None, report_after: false, confirm_label: Some(confirm_label.into()), always: true, danger: true,
+            name, account: None, details, html_links: None, html_link_count: None, report_after: false, confirm_label: Some(confirm_label.into()), always: true, danger: true,
         }, cancel) {
             host.emit(AnswerEvent::Text("The demo recorded your approval.".into()));
         }
