@@ -130,22 +130,25 @@ if(/^[\d.]+$|:/.test(h))return ['',h];
 var lab=h.split('.'),n=lab.length,k=(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
 return [n>k?lab.slice(0,n-k).join('.')+'.':'',lab.slice(n-k).join('.')]}
 function regHost(h){return regParts(h)[1]}
+// returns null if text does not look like an address, '' if it looks like one but cannot be parsed
+// confidently (fail-safe: warn), or the normalized hostname when parsed confidently
 function shownHost(s){var t=(s||'').trim().replace(/^<+/,'').replace(/[>.,)]+$/,'').toLowerCase();
 if(!t||/\s/.test(t))return null;
 var sch=/^https?:\/\//.test(t),rest=sch?t.replace(/^https?:\/\//,''):t,au=rest.split(/[\/?#]/)[0];
 if(!au||au.indexOf('@')>=0)return null;
 var ci=au.lastIndexOf(':'),raw=(ci>=0&&/^\d*$/.test(au.slice(ci+1)))?au.slice(0,ci):au;
-if(!raw||/[\\/:%]/.test(raw))return null;
-if(/^[\d.]+$/.test(raw)){var q=raw.split('.');if(q.length!==4||q.some(function(x){return !/^(0|[1-9]\d*)$/.test(x)||+x>255}))return null}
-var h;try{h=new URL('http://'+raw).hostname.replace(/\.+$/,'')}catch(e){return null}
-var lab=h.split('.');if(lab.length<2||lab.some(function(x){return !x}))return null;
-if(/^[\d.]+$|:/.test(h))return h;
-var tld=lab[lab.length-1],named=/^[a-z]+$/.test(tld)||tld.indexOf('xn--')===0;
-var site=sch||h.indexOf('www.')===0||(named&&(tld.length===2||TLD.indexOf(tld)>=0));
-return named&&site?h:null}
+raw=raw.replace(/\.+$/,'');if(!raw)return null;
+var rlab=raw.split('.'),rtld=rlab[rlab.length-1];
+var isIp=/^[\d.]+$/.test(raw)&&rlab.length===4&&!rlab.some(function(x){return !/^(0|[1-9]\d*)$/.test(x)||+x>255});
+var looks=sch||raw.indexOf('www.')===0||isIp||(rlab.length>=2&&(/^[a-z]{2}$/.test(rtld)||TLD.indexOf(rtld)>=0||rtld.indexOf('xn--')===0));
+if(!looks)return null;
+if(/[\\/:%]/.test(raw)||(/^[\d.]+$/.test(raw)&&!isIp))return '';
+var h;try{h=new URL('http://'+raw).hostname.replace(/\.+$/,'')}catch(e){return ''}
+var lab=h.split('.');if(lab.length<2||lab.some(function(x){return !x}))return '';
+return h}
 function tipWarn(l,u){if(!suspect(l))return false;
 if(u.username||u.password||/(^|\.)xn--/i.test(u.hostname))return true;
-var sh=shownHost(l[1]);return !!sh&&regHost(sh)!==regHost(u.hostname)}
+var sh=shownHost(l[1]);return sh!==null&&(!sh||regHost(sh)!==regHost(u.hostname))}
 function parseRgb(c){var m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(c||'');
 if(m)return [parseInt(m[1],16),parseInt(m[2],16),parseInt(m[3],16)];
 m=/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(c||'');
@@ -1016,6 +1019,12 @@ pub(crate) mod tests {
         ("empty port", "https://github.com.evil.com/login", "github.com:", true),
         ("non-numeric port", "https://github.com.evil.com/login", "github.com:abc", false),
         ("valid port match", "https://github.com/login", "github.com:443", false),
+        // fail-safe schemed authorities & trailing-dot IPv4 (M1 round 3)
+        ("percent-encoded scheme host", "https://evil.com/login", "https://%67ithub.com/login", true),
+        ("percent-encoded dot with scheme", "https://evil.com/login", "https://www%2egithub.com/login", true),
+        ("backslash in schemed authority", "https://evil.com/login", r"https://github.com\login.php", true),
+        ("ipv4 trailing dot mismatch", "https://evil.com/login", "https://192.168.1.1./admin", true),
+        ("ipv4 trailing dot match", "https://192.168.1.1/admin", "https://192.168.1.1./admin", false),
         // Unicode / IDN domains
         ("unicode idn mismatch", "https://evil.example/x", "bücher.de", true),
         ("unicode idn tld with scheme", "https://evil.example/x", "https://münchen.рф/a", true),
@@ -1024,9 +1033,9 @@ pub(crate) mod tests {
         // trailing punctuation
         ("angle brackets and dot", "https://evil.example/login", "<https://paypal.com/login>.", true),
         ("paren and comma", "https://evil.example/login", "paypal.com),", true),
-        // malformed authorities & IP edge cases
-        ("backslash in authority", "https://evil.example/x", r"github.com\evil", false),
-        ("percent-encoded dot", "https://evil.example/x", "github%2ecom", false),
+        // malformed bare authorities & IP edge cases
+        ("backslash in bare authority", "https://evil.example/x", r"github.com\evil", false),
+        ("percent-encoded dot bare", "https://evil.example/x", "github%2ecom", false),
         ("shorthand ipv4", "https://evil.example/x", "1.2", false),
         ("ipv4 with out-of-range port", "https://evil.example/x", "1.2.3.4:99999", true),
         // userinfo / email
@@ -1037,9 +1046,13 @@ pub(crate) mod tests {
         ("same registrable subdomain", "https://click.mail.paypal.com/x?y", "www.paypal.com", false),
         ("same registrable trailing dot", "https://github.com./x", "github.com", false),
         ("trailing dot mismatch", "https://github.com.evil.com./login", "paypal.com", true),
-        // non-URL text & filenames
+        // ordinary neutral text & filenames
         ("filename", "https://evil.example/report.pdf", "report.pdf", false),
+        ("filename in sentence", "https://evil.example/a", "open report.pdf now", false),
         ("plain text", "https://evil.example/a", "Click here", false),
+        ("read more", "https://evil.example/a", "Read more", false),
+        ("version notes", "https://evil.example/a", "v1.2 notes", false),
+        ("abbreviation in sentence", "https://evil.example/a", "e.g. this", false),
     ];
 
     #[test]
@@ -1087,13 +1100,14 @@ pub(crate) mod tests {
         assert!(js.contains("function regHost(h){return regParts(h)[1]}"));
         assert!(js.contains("var u=new URL(l[0]),hp=regParts(u.hostname),warn=tipWarn(l,u);"));
         assert!(js.contains("var b=document.createElement('b');b.textContent=hp[1];"));
-        // M1: authority preprocessing strips numeric ports before URL/IDNA parsing and rejects malformed raw hosts
+        // M1: fail-safe address parsing strips numeric ports and trailing dots, warns when an address-like host cannot be parsed confidently
         assert!(js.contains("var ci=au.lastIndexOf(':'),raw=(ci>=0&&/^\\d*$/.test(au.slice(ci+1)))?au.slice(0,ci):au;"));
-        assert!(js.contains("if(!raw||/[\\\\/:%]/.test(raw))return null;"));
-        // decision logic reuses suspect(l) and mirrors webview::link_warning
+        assert!(js.contains("raw=raw.replace(/\\.+$/,'');if(!raw)return null;"));
+        assert!(js.contains("if(!looks)return null;\nif(/[\\\\/:%]/.test(raw)||(/^[\\d.]+$/.test(raw)&&!isIp))return '';"));
+        // decision logic reuses suspect(l) and fails safe when shownHost returns ''
         assert!(js.contains("function tipWarn(l,u){if(!suspect(l))return false;"));
         assert!(js.contains("if(u.username||u.password||/(^|\\.)xn--/i.test(u.hostname))return true;"));
-        assert!(js.contains("var sh=shownHost(l[1]);return !!sh&&regHost(sh)!==regHost(u.hostname)}"));
+        assert!(js.contains("var sh=shownHost(l[1]);return sh!==null&&(!sh||regHost(sh)!==regHost(u.hostname))}"));
         // L5: warning branch renders full address including fragment; normal branch omits protocol/path/query/hash
         let show = &js[js.find("function tipShow(l)").unwrap()..js.find("function tipFor(t,now)").unwrap()];
         let (warn_branch, normal_branch) = show.split_once("else{").expect("tipShow has warn and normal branches");
@@ -1199,14 +1213,17 @@ setTimeout(function(){{
         assert_eq!(v["spoof"]["bold"], "example.ru", "{v}");
         // M2: trailing DNS dot stripped before bolding registered domain
         assert_eq!(v["dot"]["bold"], "evil.com", "trailing DNS dot must not become 'com.': {v}");
-        // M1: 100% parity between Rust link_warning() and JS tipWarn() on every fixture
+        // M1: fail-safe invariant (whenever Rust asks, bubble MUST warn) + neutral/parity checks
         let parity = v["parity"].as_array().unwrap();
         assert_eq!(parity.len(), LINK_TIP_PARITY_CASES.len());
         for (i, &(label, url, text, want)) in LINK_TIP_PARITY_CASES.iter().enumerate() {
             let rust_warn = crate::ui::webview::link_warning(url, text).is_some();
             let js_warn = parity[i]["bg"].as_str().unwrap() == warn_bg;
             assert_eq!(rust_warn, want, "Rust mismatch on {label}");
-            assert_eq!(js_warn, rust_warn, "JS/Rust parity mismatch on {label} ({url}, {text:?}): {}", parity[i]);
+            if rust_warn {
+                assert!(js_warn, "fail-safe violation: Rust warns but bubble stayed neutral on {label} ({url}, {text:?}): {}", parity[i]);
+            }
+            assert_eq!(js_warn, want, "JS/Rust parity mismatch on {label} ({url}, {text:?}): {}", parity[i]);
         }
         // L4: pointer focus does not show immediately; keyboard focus does
         assert_eq!(v["afterFocusout"], "none", "{v}");
