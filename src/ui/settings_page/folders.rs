@@ -610,7 +610,8 @@ impl Page {
                     let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (control.x - rect.x - 5.0).max(0.0), rect.h - 2.0);
                     p.fill(left, pal.page);
                     p.text(Face::Semibold, 16.0, left.x + 8.0, left.cy() - 9.0, &row.label, pal.text, left.w - 10.0);
-                    p.text(Face::Ui, 12.0, left.x + 8.0, left.cy() + 9.0, &row.desc, pal.muted, left.w - 10.0);
+                    let desc = self.section_desc(row);
+                    p.text(Face::Ui, 12.0, left.x + 8.0, left.cy() + 9.0, &desc, pal.muted, left.w - 10.0);
                 }
             } else if row.label == ROLES || row.key == SCAN {
                 let x = if row.key == SCAN { rect.x + 12.0 + p.measure(Face::Semibold, 13.0, &row.label) + 8.0 }

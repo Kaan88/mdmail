@@ -426,15 +426,20 @@ impl<'a> Scopes<'a> {
     pub(super) fn sync_account_label(&self, viewed_login: Option<&str>, viewed_email: &str) -> Option<String> {
         let selected = self.prefs.str(crate::device_sync::ACCOUNT, "");
         let selected = selected.trim();
-        if selected.is_empty() || viewed_login == Some(selected) {
+        if selected.is_empty() {
             return None;
+        }
+        if let Some(viewed) = viewed_login {
+            if viewed == selected {
+                return None;
+            }
         }
         let label = crate::device_sync::account_choices()
             .into_iter()
             .find(|(key, _)| key == selected)
             .map(|(_, label)| label)
             .unwrap_or_else(|| selected.to_owned());
-        if !viewed_email.is_empty() && (label == viewed_email || label.starts_with(&format!("{viewed_email} · "))) {
+        if viewed_login.is_none() && !viewed_email.is_empty() && label == viewed_email {
             return None;
         }
         Some(label)
@@ -462,51 +467,21 @@ impl<'a> Scopes<'a> {
 
     pub(super) fn row(&self, row: &SettingRow) -> Option<Scope> {
         use Scope::*;
-        let key = row.key.as_str();
-        if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details" | "account-card")
-            || key == super::account::SEARCH_FOLDERS
-            || matches!(row.kind.as_str(), "vacation-template" | "vacation-preview" | "vacation-forward-save")
-            || matches!(key, "settings.account" | "folders.parent" | "folders.tag.hex" | super::ai::TAB)
-            || key.starts_with(super::ai::SELECT) {
-            return None;
+        match classify_row(row) {
+            StorageKind::None => None,
+            StorageKind::DeviceOnly => Some(Device),
+            StorageKind::ServerAccount => Some(Account),
+            StorageKind::Preference { key, account } => Some(match (self.preference(key), account) {
+                (true, true) => SyncedAccount,
+                (true, false) => Synced,
+                (false, true) => DeviceAccount,
+                (false, false) => Device,
+            }),
+            StorageKind::PlainPreference => Some(if self.preference(&row.key) { Synced } else { Device }),
+            StorageKind::AiAssistant => Some(if self.files("assistant") { Synced } else { Device }),
+            StorageKind::AiKey => Some(if self.keys_ready && self.files("keys") { Synced } else { Device }),
+            StorageKind::AiHistory => Some(if self.files("history") { SyncedAccount } else { DeviceAccount }),
         }
-        let (pref, account) = match key {
-            crate::trustbook::TEXT_KEY => return Some(Account),
-            "all-mail:all:" => (crate::shared_mail::ALL_VIEW, false),
-            key if key.starts_with("all-mail:") => (crate::shared_mail::ALL_FOLDERS, true),
-            key if key.starts_with("tag.") || key.starts_with("folders.tag.edit:") => ("emailKeywords", true),
-            key if key.starts_with("other-address.") => ("myOtherAddresses", true),
-            key if key.starts_with("folder.icon:") => ("folderIcons", true),
-            key if key.starts_with("folder.counter:") => ("folderCountModes", true),
-            // the reply-only switch is a synced preference of this account, not a server setting
-            key if key.starts_with("server.ident.offer:") => (crate::identities::KEY_REPLY_ONLY, true),
-            "server.sec.client.id" | "server.sec.client.secret" | "server.sec.client.remove-secret" => return Some(Device),
-            key if key.starts_with("server.") || key.starts_with("folder.") || row.kind == "rule" => return Some(Account),
-            key if key.starts_with("files:") => ("filesSettings", false),
-            key if key.starts_with("workday:") => ("calendarWorkingDays", false),
-            key if key.starts_with("hoverAction:") => ("hoverActions", false),
-            key if key.starts_with("memory.") || key.starts_with("chat.") =>
-                return Some(if self.files("history") { SyncedAccount } else { DeviceAccount }),
-            // kept in this computer's assistant file and no longer synced
-            "spam.showClean" => return Some(Device),
-            key if key.starts_with("ai.") => {
-                let section = match super::ai::conn_field(key) {
-                    Some((_, "path")) => return Some(Device),
-                    Some((_, "key")) => "keys",
-                    _ => "assistant",
-                };
-                // API keys sync only once a passphrase unlocked the key envelope
-                let ready = section != "keys" || self.keys_ready;
-                return Some(if ready && self.files(section) { Synced } else { Device });
-            }
-            _ => (key, false),
-        };
-        Some(match (self.preference(pref), account) {
-            (true, true) => SyncedAccount,
-            (true, false) => Synced,
-            (false, true) => DeviceAccount,
-            (false, false) => Device,
-        })
     }
 
     /// The most common storage on the page. A tie with device storage leaves the
@@ -534,7 +509,7 @@ impl<'a> Scopes<'a> {
             settings::page::BACKUP => Some(if self.any_sync_on() { Scope::Synced } else { Scope::Device }),
             settings::page::CALENDAR => {
                 let prefs_only: Vec<&SettingRow> = rows.iter()
-                    .filter(|r| !r.key.starts_with("server.cal.") && !r.key.starts_with("calset:"))
+                    .filter(|r| !r.key.starts_with("server.cal.") && !r.key.starts_with("calset:") && !r.key.starts_with("calendar.draft.") && !r.key.starts_with("calendar.alert:"))
                     .collect();
                 let mut counts = [0; 5];
                 for scope in prefs_only.into_iter().filter_map(|row| self.row(row)) {
@@ -565,8 +540,9 @@ impl<'a> Scopes<'a> {
         self.page_scope(page_id, rows).map(Scope::page_statement)
     }
 
-    /// Splits differing storage notes into whole-section notes (when every scoped row in a section
-    /// shares one scope that differs from `page_scope`) and per-row notes (for mixed sections).
+    /// Splits differing storage notes into whole-section notes (keyed by stable [`section_id`],
+    /// when every scoped row in a section shares one scope that differs from `page_scope`) and
+    /// per-row notes (for mixed sections).
     pub(super) fn partition_notes(
         &self,
         page_id: &str,
@@ -576,13 +552,32 @@ impl<'a> Scopes<'a> {
     ) -> (std::collections::HashMap<String, Scope>, std::collections::HashMap<String, Scope>) {
         let mut section_notes = std::collections::HashMap::new();
         let mut row_notes = std::collections::HashMap::new();
-        if page_id == settings::page::BACKUP || (page_id == settings::page::AI && ai_memory_tab) {
+        if page_id == settings::page::BACKUP {
+            return (section_notes, row_notes);
+        }
+        // M7: On AI Memory & history, the page statement describes stored notes & chats (`history`),
+        // while `ai.memory` ("Remember notes for later chats") syncs with `assistant` preferences.
+        // Mark `ai.memory` whenever its sync state differs from history's sync state.
+        if page_id == settings::page::AI && ai_memory_tab {
+            let history_syncs = self.files("history");
+            if let Some(toggle) = rows.iter().find(|r| r.key == "ai.memory") {
+                if let Some(scope) = self.row(toggle) {
+                    let toggle_syncs = matches!(scope, Scope::Synced | Scope::SyncedAccount);
+                    if toggle_syncs != history_syncs {
+                        row_notes.insert(toggle.key.clone(), scope);
+                    }
+                }
+            }
             return (section_notes, row_notes);
         }
         let mut sections: Vec<(String, Vec<(String, Scope)>)> = Vec::new();
         for row in rows {
-            if row.kind == "section" && !row.key.starts_with("calset:") && !row.key.starts_with("bookset:") {
-                sections.push((row.label.clone(), Vec::new()));
+            if row.kind == "section"
+                && !row.key.starts_with("calset:")
+                && !row.key.starts_with("bookset:")
+                && !matches!(row.key.as_str(), "contacts.bookResult" | "contacts.categoryResult" | "contacts.orderPreview" | "folders.scan.status")
+            {
+                sections.push((section_id(page_id, row), Vec::new()));
                 continue;
             }
             let Some(scope) = self.row(row) else { continue };
@@ -591,12 +586,12 @@ impl<'a> Scopes<'a> {
             }
             sections.last_mut().unwrap().1.push((row.key.clone(), scope));
         }
-        for (label, items) in sections {
+        for (id, items) in sections {
             if items.is_empty() { continue; }
             let first = items[0].1;
             let uniform = items.iter().all(|(_, s)| *s == first);
-            if uniform && !label.is_empty() && Some(first) != page_scope {
-                section_notes.insert(label, first);
+            if uniform && !id.is_empty() && Some(first) != page_scope {
+                section_notes.insert(id, first);
             } else {
                 for (key, scope) in items {
                     if Some(scope) != page_scope {
@@ -606,6 +601,129 @@ impl<'a> Scopes<'a> {
             }
         }
         (section_notes, row_notes)
+    }
+}
+
+/// Stable identifier for a top-level settings section so section-level storage notes survive
+/// heading text renames (e.g. Account's "Your addresses" -> "Email addresses", Calendar's
+/// "Calendars" -> "Your calendars", Contacts' "Address books" -> "Address books · N").
+pub(super) fn section_id(page_id: &str, row: &SettingRow) -> String {
+    if page_id == settings::page::ACCOUNT
+        && (row.key == super::account::IDENTITIES
+            || matches!(row.label.as_str(), "Your addresses" | "Email addresses"))
+    {
+        return super::account::IDENTITIES.into();
+    }
+    if page_id == settings::page::ACCOUNT
+        && (row.key == super::account::DETAILS
+            || row.label == "Account"
+            || (row.key == "settings.account" && row.desc == "Settings of the selected account."))
+    {
+        return super::account::DETAILS.into();
+    }
+    if page_id == settings::page::CALENDAR
+        && (row.kind == "calendar-heading"
+            || row.key == "calendar.new"
+            || matches!(row.label.as_str(), "Calendars" | "Your calendars"))
+    {
+        return "calendar.your-calendars".into();
+    }
+    if page_id == settings::page::CONTACTS
+        && (row.key == "contacts.manage.newBook"
+            || row.label == "Address books"
+            || row.label.starts_with("Address books · "))
+    {
+        return "contacts.address-books".into();
+    }
+    if page_id == settings::page::FOLDERS {
+        if row.key == super::folders::NEW_FOLDER
+            || row.label == "Your folders"
+            || row.label.starts_with("Your folders  ·  ")
+        {
+            return "folders.your-folders".into();
+        }
+        if row.key == super::folders::NEW_TAG
+            || row.label == "Email tags"
+            || row.label.starts_with("Email tags  ·  ")
+        {
+            return "folders.email-tags".into();
+        }
+    }
+    if !row.key.is_empty() && row.kind == "section" {
+        return row.key.clone();
+    }
+    format!("{page_id}:{}", row.label)
+}
+
+/// Explicit storage classification for every Settings row, matching where its value is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StorageKind {
+    None,
+    DeviceOnly,
+    ServerAccount,
+    Preference { key: &'static str, account: bool },
+    PlainPreference,
+    AiAssistant,
+    AiKey,
+    AiHistory,
+}
+
+pub(super) fn classify_row(row: &SettingRow) -> StorageKind {
+    use StorageKind::*;
+    let key = row.key.as_str();
+    if key.is_empty() {
+        return None;
+    }
+    // L9: Classify saved chat transcript rows (`chat.view.*`, kind "button") and memory rows
+    // before generic button/action rows are excluded.
+    if key.starts_with("memory.") || key.starts_with("chat.") {
+        return AiHistory;
+    }
+    // M6: Address book and contact category cards (`contacts-item`) and inline category rename
+    // write to the server (AddressBook/set, ContactCard/set).
+    if key.starts_with("bookset:")
+        || key.starts_with("contacts.manage.category:")
+        || key == "contacts.manage.categoryName"
+    {
+        return ServerAccount;
+    }
+    if matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details" | "account-card")
+        || key == super::account::SEARCH_FOLDERS
+        || matches!(row.kind.as_str(), "vacation-template" | "vacation-preview" | "vacation-forward-save")
+        || matches!(key, "settings.account" | "folders.parent" | "folders.tag.hex" | super::ai::TAB)
+        || key.starts_with(super::ai::SELECT)
+    {
+        return None;
+    }
+    match key {
+        crate::trustbook::TEXT_KEY => ServerAccount,
+        "all-mail:all:" => Preference { key: crate::shared_mail::ALL_VIEW, account: false },
+        k if k.starts_with("all-mail:") => Preference { key: crate::shared_mail::ALL_FOLDERS, account: true },
+        k if k.starts_with("tag.") || k.starts_with("folders.tag.edit:") => Preference { key: "emailKeywords", account: true },
+        k if k.starts_with("other-address.") => Preference { key: "myOtherAddresses", account: true },
+        k if k.starts_with("folder.icon:") => Preference { key: "folderIcons", account: true },
+        k if k.starts_with("folder.counter:") => Preference { key: "folderCountModes", account: true },
+        // Server-backed folder move, roles, subscriptions, calendar cards & inline calendar edits
+        k if k.starts_with("folders.move:")
+            || k.starts_with("calset:")
+            || k.starts_with("calendar.draft.")
+            || k.starts_with("calendar.alert:") => ServerAccount,
+        // the reply-only switch is a synced preference of this account, not a server setting
+        k if k.starts_with("server.ident.offer:") => Preference { key: crate::identities::KEY_REPLY_ONLY, account: true },
+        "server.sec.client.id" | "server.sec.client.secret" | "server.sec.client.remove-secret" => DeviceOnly,
+        k if k.starts_with("server.") || k.starts_with("folder.") || row.kind == "rule" => ServerAccount,
+        k if k.starts_with("files:") => Preference { key: "filesSettings", account: false },
+        k if k.starts_with("workday:") => Preference { key: "calendarWorkingDays", account: false },
+        k if k.starts_with("hoverAction:") => Preference { key: "hoverActions", account: false },
+        // Local-only device settings (keychain, OS startup/notifications, sync switches)
+        "admin.key" | "spam.showClean" | "settingsSyncDisabled" | "doNotDisturb" | "calendarViewMode" | "protocolOpenMode" => DeviceOnly,
+        k if k.starts_with("desktop.") || k.starts_with("notify.") || k.starts_with("deviceSync.") => DeviceOnly,
+        k if k.starts_with("ai.") => match super::ai::conn_field(k) {
+            Some((_, "path")) => DeviceOnly,
+            Some((_, "key")) => AiKey,
+            _ => AiAssistant,
+        },
+        _ => PlainPreference,
     }
 }
 
@@ -779,7 +897,7 @@ mod tests {
         let page_scope = scopes.page_scope(settings::page::CALENDAR, &cal_rows);
         assert_eq!(page_scope, Some(Scope::Synced));
         let (sec_notes, row_notes) = scopes.partition_notes(settings::page::CALENDAR, false, page_scope, &cal_rows);
-        assert_eq!(sec_notes.get("Your calendars"), Some(&Scope::Account));
+        assert_eq!(sec_notes.get("calendar.your-calendars"), Some(&Scope::Account));
         assert!(row_notes.is_empty());
 
         // Mixed section on AI Connections keeps per-row notes only on differing rows (e.g. local Claude path & unlocked key).
@@ -818,10 +936,255 @@ mod tests {
         let mem_search_rows = vec![
             sec("Assistant memory"),
             row("memory.delete.0"),
+            sec("Chat history"),
+            SettingRow { kind: "button".into(), key: "chat.view.abc".into(), ..SettingRow::default() },
         ];
         let (mem_sec, _) = local.partition_notes(settings::page::AI, false, Some(Scope::Device), &mem_search_rows);
-        assert_eq!(mem_sec.get("Assistant memory"), Some(&Scope::DeviceAccount));
+        assert_eq!(mem_sec.get("ai:Assistant memory"), Some(&Scope::DeviceAccount));
+        assert_eq!(mem_sec.get("ai:Chat history"), Some(&Scope::DeviceAccount));
         assert_eq!(Scope::DeviceAccount.section_note(), "Kept on this computer for this account.");
+
+        // L10: sync_account_label compares login identifiers (not only emails), keeping the label when logins differ.
+        let sync_prefs = Settings::with_prefs(serde_json::json!({"deviceSync.account": "login-work"}).as_object().unwrap().clone());
+        let sync_scopes = Scopes::new(&sync_prefs, false, false);
+        assert_eq!(sync_scopes.sync_account_label(Some("login-work"), "robin@example.test"), None);
+        assert_eq!(sync_scopes.sync_account_label(Some("login-home"), "robin@example.test"), Some("login-work".into()));
+    }
+
+    #[test]
+    fn every_catalog_row_and_custom_key_has_an_explicit_storage_classification() {
+        use StorageKind::*;
+        // 1) Exhaustive table of every plain preference key in `catalog::index()`, paired with
+        // whether Device sync carries it. Any new catalog ID without an explicit entry fails here.
+        const CATALOG_PLAIN_PREFS: &[(&str, bool)] = &[
+            // Account
+            ("hideAccountSwitcher", true),
+            ("subAddressDelimiter", true),
+            ("enableUnifiedMailbox", true),
+            ("unifiedCrossAccount", true),
+            ("tintListRowsByAccount", true),
+            // Privacy & security
+            ("externalContentPolicy", true),
+            ("trustedSenders", true),
+            ("trustedSendersAddressBook", true),
+            ("requestReadReceiptDefault", true),
+            ("requestDsnDefault", true),
+            ("readReceiptResponse", true),
+            ("senderFavicons", true),
+            ("gravatarAvatars", true),
+            ("showAvatarsInJunk", true),
+            // Notifications
+            ("emailNotificationsEnabled", true),
+            ("emailNotificationSound", true),
+            ("pushNotifyInboxOnly", true),
+            ("faviconUnreadBadge", true),
+            ("unreadBadgeAllAccounts", true),
+            ("calendarNotificationsEnabled", true),
+            ("calendarNotificationSound", true),
+            ("notificationSoundChoice", true),
+            // General
+            ("dateFormat", true),
+            ("dateLocale", true),
+            ("timeFormat", true),
+            ("firstDayOfWeek", true),
+            // Appearance
+            ("theme", true),
+            ("accent", true),
+            ("accentCustom", true),
+            ("density", true),
+            ("mailLayout", true),
+            ("toolbarPosition", true),
+            ("showToolbarLabels", true),
+            ("colorfulSidebarIcons", true),
+            ("showFolderTotalCount", true),
+            ("sidebarAccountHead", true),
+            ("menuShadow", true),
+            // Accessibility
+            ("fontSize", true),
+            ("plainTextFont", true),
+            ("readingWidth", true),
+            ("underlineLinks", true),
+            ("reduceMotion", true),
+            ("singleKeyShortcuts", true),
+            ("showRowActionButton", true),
+            ("mailViewMode", true),
+            ("mailTextScale", true),
+            ("mailMinFontSize", true),
+            ("mailOverrideStyles", true),
+            ("mailFitWidth", true),
+            ("toastDuration", true),
+            ("sendConfirmation", true),
+            ("confirmDelete", true),
+            ("confirmArchive", true),
+            ("unreadCountStyle", true),
+            // Message list
+            ("disableThreading", true),
+            ("groupListByDate", true),
+            ("showPreview", true),
+            ("mvInboxType", true),
+            ("mvUnreadSectionSize", true),
+            ("tintListRowsByTag", true),
+            ("showVerificationCodes", true),
+            ("showAttachmentChips", true),
+            ("showTagChips", true),
+            ("hoverActionsMode", true),
+            ("hoverActionsCorner", true),
+            ("deleteAction", true),
+            ("archiveMode", true),
+            ("confirmBulkDelete", true),
+            ("permanentlyDeleteJunk", true),
+            ("retentionTrashDays", true),
+            ("retentionJunkDays", true),
+            ("emailsPerPage", true),
+            ("searchDefaultScope", true),
+            ("clearSearchOnFolderChange", true),
+            // Reading
+            ("markAsReadDelay", true),
+            ("markReadOnReply", true),
+            ("returnToListAfterAction", true),
+            ("messageSpacing", true),
+            ("emailAlwaysLightMode", true),
+            ("mailAttachmentAction", true),
+            ("attachmentImagePreviewsEnabled", true),
+            ("hideInlineImageAttachments", true),
+            // Composing
+            ("plainTextMode", true),
+            ("smartGreetingsEnabled", true),
+            ("spellCheck", true),
+            ("writingLanguage", true),
+            ("defaultReplyMode", true),
+            ("replyUnderMessage", true),
+            ("quickReplyEnabled", true),
+            ("autoSelectReplyIdentity", true),
+            ("replyIdentityMatch", true),
+            ("signatureNewMailEnabled", true),
+            ("signatureReplyForwardEnabled", true),
+            ("signaturePosition", true),
+            ("signatureSeparatorEnabled", true),
+            ("sendDelaySeconds", true),
+            ("attachmentReminderEnabled", true),
+            ("emptySubjectWarningEnabled", true),
+            ("placeholderWarningEnabled", true),
+            ("archiveAfterReply", true),
+            // Folders & tags
+            ("hideUnsubscribedFolders", true),
+            ("nestedTags", true),
+            // Calendar
+            ("defaultEventLength", true),
+            ("calendarDayStartHour", true),
+            ("calendarLimitHours", true),
+            ("calendarDayEndHour", true),
+            ("showWeekNumbers", true),
+            ("showTimeInMonthView", true),
+            ("calendarMonthTimedEvents", true),
+            ("calendarTintedEvents", true),
+            ("calendarFreeScroll", true),
+            ("calendarHoverPreview", true),
+            ("calendarHideNonWorkingDays", true),
+            ("calendarInvitationParsingEnabled", true),
+            ("showBirthdayCalendar", true),
+            ("enableCalendarTasks", true),
+            ("showTasksOnCalendar", true),
+            // Contacts
+            ("groupContactsByLetter", true),
+            ("sortContactsByLastName", true),
+            // Files (downloads)
+            ("filenameSpaceReplacement", true),
+            ("filenameLowercase", true),
+            ("filenameStripDiacritics", true),
+            ("filenameCollapseSeparators", true),
+            ("postExportAction", true),
+        ];
+
+        let mut seen_plain = std::collections::HashSet::new();
+        for page in index() {
+            for row in &page.rows {
+                let kind = classify_row(row);
+                if kind == PlainPreference {
+                    let entry = CATALOG_PLAIN_PREFS.iter().find(|&&(k, _)| k == row.key);
+                    let Some(&(_, syncs)) = entry else {
+                        panic!(
+                            "{}/{}: key {:?} (kind={:?}) has no explicit entry in CATALOG_PLAIN_PREFS or classify_row",
+                            page.id, row.label, row.key, row.kind
+                        );
+                    };
+                    assert_eq!(
+                        crate::device_sync::preference_section(&row.key).is_some(),
+                        syncs,
+                        "{}/{}: key {:?} device_sync expectation mismatch",
+                        page.id, row.label, row.key
+                    );
+                    seen_plain.insert(row.key.as_str());
+                }
+            }
+        }
+        // Every entry in the explicit table must still exist in the catalog (no stale entries).
+        for &(key, _) in CATALOG_PLAIN_PREFS {
+            assert!(seen_plain.contains(key), "stale key {key:?} in CATALOG_PLAIN_PREFS");
+        }
+
+        // 2) Table-driven verification of every custom / runtime row key against where it is really written.
+        let cases: &[(&str, &str, StorageKind)] = &[
+            // Server-backed Contacts (M6)
+            ("contacts-item", "bookset:main", ServerAccount),
+            ("contacts-item", "contacts.manage.category:Family", ServerAccount),
+            ("text", "contacts.manage.categoryName", ServerAccount),
+            ("button", "contacts.manage.newBook", None),
+            // Server-backed Calendar & inline editor
+            ("calendar-card", "calset:c1", ServerAccount),
+            ("select", "calendar.draft.color", ServerAccount),
+            ("text", "calendar.draft.hex", ServerAccount),
+            ("toggle", "calendar.draft.visible", ServerAccount),
+            ("select", "calendar.alert:timed:a1", ServerAccount),
+            ("button", "calendar.link.caldav", None),
+            // Server-backed Folders, Filters, Identities, Security, Trustbook
+            ("select", "folders.move:f1", ServerAccount),
+            ("toggle", "folder.subscribe:f1", ServerAccount),
+            ("select", "folder.role:archive", ServerAccount),
+            ("rule", "r1", ServerAccount),
+            ("text", "server.ident.name:i1", ServerAccount),
+            ("textarea", crate::trustbook::TEXT_KEY, ServerAccount),
+            // Per-account preferences (local or synced under account)
+            ("toggle", "all-mail:folder:inbox", Preference { key: crate::shared_mail::ALL_FOLDERS, account: true }),
+            ("toggle", "all-mail:all:", Preference { key: crate::shared_mail::ALL_VIEW, account: false }),
+            ("toggle", "server.ident.offer:i1", Preference { key: crate::identities::KEY_REPLY_ONLY, account: true }),
+            ("text", "other-address.0", Preference { key: "myOtherAddresses", account: true }),
+            ("select", "folder.icon:f1", Preference { key: "folderIcons", account: true }),
+            ("select", "folder.counter:f1", Preference { key: "folderCountModes", account: true }),
+            ("text", "tag.rename:red", Preference { key: "emailKeywords", account: true }),
+            ("button", "folders.tag.edit:red", None),
+            ("tag-card", "folders.tag.edit:red", Preference { key: "emailKeywords", account: true }),
+            // Local-only device settings
+            ("password", "admin.key", DeviceOnly),
+            ("text", "server.sec.client.id", DeviceOnly),
+            ("password", "server.sec.client.secret", DeviceOnly),
+            ("toggle", "desktop.startAtLogin", DeviceOnly),
+            ("toggle", crate::notify::DEVICE_KEY, DeviceOnly),
+            ("select", crate::notify::PREVIEW_KEY, DeviceOnly),
+            ("toggle", "deviceSync.enabled", DeviceOnly),
+            ("toggle", "deviceSync.only.history", DeviceOnly),
+            ("toggle", "settingsSyncDisabled", DeviceOnly),
+            ("toggle", "doNotDisturb", DeviceOnly),
+            ("select", "calendarViewMode", DeviceOnly),
+            ("select", "protocolOpenMode", DeviceOnly),
+            ("toggle", "spam.showClean", DeviceOnly),
+            // AI Assistant & History (M7, L9)
+            ("toggle", "ai.memory", AiAssistant),
+            ("text", "ai.c.openai.model", AiAssistant),
+            ("password", "ai.c.openai.key", AiKey),
+            ("text", "ai.c.claude.path", DeviceOnly),
+            ("memory-note", "memory.delete.0", AiHistory),
+            ("button", "chat.view.abc", AiHistory),
+            ("button", "ai.memory.sync", None),
+            // Composite synced prefs
+            ("select", "files:sort", Preference { key: "filesSettings", account: false }),
+            ("toggle", "workday:1", Preference { key: "calendarWorkingDays", account: false }),
+            ("toggle", "hoverAction:delete", Preference { key: "hoverActions", account: false }),
+        ];
+        for &(kind, key, expected) in cases {
+            let row = SettingRow { kind: kind.into(), key: key.into(), ..SettingRow::default() };
+            assert_eq!(classify_row(&row), expected, "kind={kind} key={key}");
+        }
     }
 
     #[test]

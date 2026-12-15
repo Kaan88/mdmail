@@ -703,6 +703,7 @@ pub struct Page {
     section_notes: std::collections::HashMap<String, catalog::Scope>,
     storage_statement: Option<catalog::StorageStatement>,
     storage_rect: Rect,
+    storage_text_rect: Rect,
     /// The keystore may be read and written (a live session outside the automation).
     pub store: bool,
     /// The account page's lines.
@@ -806,7 +807,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), ai_tabs_dropdown: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), ai_tabs_dropdown: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -1421,17 +1422,20 @@ impl Page {
     }
 
     fn scope_help(&self, key: &str, description: &str) -> Option<String> {
-        let note = self.scope_notes.get(key)?.note();
+        let note = self.scope_notes.get(key)
+            .or_else(|| key.strip_prefix("folders.tag.edit:").and_then(|id| self.scope_notes.get(&format!("tag.rename:{id}"))))?
+            .note();
         Some(if description.is_empty() { format!("{note}.") }
             else if description.starts_with(ai::KEY_REENTRY) { format!("{description} {note}.") }
             else { format!("{note}. {description}") })
     }
 
-    pub(super) fn section_desc(&self, label: &str, description: &str) -> String {
-        let Some(note) = self.section_notes.get(label).map(|scope| scope.section_note()) else {
-            return description.to_owned();
+    pub(super) fn section_desc(&self, row: &SettingRow) -> String {
+        let id = catalog::section_id(self.tab_id(), row);
+        let Some(note) = self.section_notes.get(&id).map(|scope| scope.section_note()) else {
+            return row.desc.clone();
         };
-        if description.is_empty() { note.to_owned() } else { format!("{note} {description}") }
+        if row.desc.is_empty() { note.to_owned() } else { format!("{note} {}", row.desc) }
     }
 
     fn wrapped_for(&self, key: &str) -> Option<&WrappedSetting> {
@@ -1440,7 +1444,7 @@ impl Page {
 
     fn wrapped_help(&self, row: &SettingRow) -> String {
         if matches!(row.kind.as_str(), "section" | "calendar-heading") {
-            return self.section_desc(&row.label, &row.desc);
+            return self.section_desc(row);
         }
         let help = if row.kind == "textarea" { action_help(row) } else { row.desc.clone() };
         self.scope_help(&row.key, &help).unwrap_or(help)
@@ -1886,7 +1890,7 @@ impl Page {
                 self.form.set_status(id, self.row_status(row));
             }
             if row.kind == "section" && !security::has_heading_action(row) {
-                let desc = self.section_desc(&row.label, &row.desc);
+                let desc = self.section_desc(row);
                 if !desc.is_empty() {
                     self.form.describe_group(&row.label, if wrapped_help { "" } else { &desc });
                 }
@@ -3480,13 +3484,16 @@ impl Page {
                 p.text(Face::Ui, m.text, title_x, centre, sub, pal.muted, width);
             }
         }
-        self.storage_rect = if let Some((stmt, (line_h, h))) = self.storage_statement.as_ref().zip(stmt_layout) {
+        (self.storage_rect, self.storage_text_rect) = if let Some((stmt, (line_h, h))) = self.storage_statement.as_ref().zip(stmt_layout) {
             let y = stmt_y - offset;
             p.icon(stmt.icon, stmt_icon, title_x + stmt_icon / 2.0, y + line_h / 2.0, pal.muted);
             p.paragraph(Face::Ui, m.text_small, stmt_text_x, y, stmt_text_w, &stmt.text, pal.text);
-            scale_rect(Rect::new(title_x, y, width, h), self.zoom)
+            (
+                scale_rect(Rect::new(title_x, y, width, h), self.zoom),
+                scale_rect(Rect::new(stmt_text_x, y, stmt_text_w, h), self.zoom),
+            )
         } else {
-            Rect::default()
+            (Rect::default(), Rect::default())
         };
         if let Some((layout, lines)) = lines_layout.zip(self.lines.as_ref()) {
             let (x, w, y) = (layout.frame.x, layout.frame.w, layout.heading_y);
@@ -3776,7 +3783,7 @@ impl Page {
                 settings::page::AI if matches!(key, ai::MEMORY_SYNC | ai::ACTION_MODE) => true,
                 settings::page::CALENDAR if row.kind == "calendar-heading" => {
                     let available = (width - 8.0).max(1.0);
-                    let desc = self.section_desc(&row.label, &row.desc);
+                    let desc = self.section_desc(row);
                     let wrap = mdshared_ui::gfx::Wrap::Anywhere;
                     return (p.measure(Face::Ui, 12.0, &desc) > available).then(|| WrappedSetting {
                         key: row.key.clone(),
@@ -3789,7 +3796,7 @@ impl Page {
                 }
                 settings::page::AI if key == ai::LIST_HEADING && !self.ai_split.wide => {
                     let available = (width - 24.0).max(1.0);
-                    let desc = self.section_desc(&row.label, &row.desc);
+                    let desc = self.section_desc(row);
                     return (p.measure(Face::Ui, 12.0, &desc) > available).then(|| WrappedSetting {
                         key: row.key.clone(),
                         label_rows: 0,
@@ -5105,7 +5112,8 @@ mod tests {
         assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()), Some("Saved with your account, synced to your devices."));
         // The whole "On this computer" section differs from the synced page, so it carries one
         // section-level note rather than repeating "Only on this computer." on every row inside it.
-        assert_eq!(page.section_desc("On this computer", ""), "Kept on this computer.");
+        let sec = |label: &str| row_of("section", String::new(), label, "", "");
+        assert_eq!(page.section_desc(&sec("On this computer")), "Kept on this computer.");
         let row_help = |page: &Page, key| {
             let model = page.row_by_key(settings::page::NOTIFICATIONS, key).unwrap();
             let index = page.form_index(model).unwrap();
@@ -5117,7 +5125,7 @@ mod tests {
         page.search("show system notifications");
         assert_eq!(page.tab_id(), settings::page::NOTIFICATIONS);
         assert!(page.rows.iter().any(|r| r.kind == "section" && r.label == "On this computer"));
-        assert_eq!(page.section_desc("On this computer", ""), "Kept on this computer.");
+        assert_eq!(page.section_desc(&sec("On this computer")), "Kept on this computer.");
     }
 
     #[test]
@@ -5127,7 +5135,7 @@ mod tests {
         let mut page = Page::new(false, settings::Account::default());
         page.inbox_sync_supported = true;
         assert!(page.open_id(settings::page::NOTIFICATIONS));
-        assert_eq!(page.section_desc("On this computer", ""), "Kept on this computer.");
+        assert_eq!(page.section_desc(&row_of("section", String::new(), "On this computer", "", "")), "Kept on this computer.");
         let preview = page.row_by_key(settings::page::NOTIFICATIONS, crate::notify::PREVIEW_KEY).unwrap();
         let id = page.form.rows()[page.form_index(preview).unwrap()].id().unwrap();
         let reason = page.form.disabled_reason(id).unwrap();
@@ -5149,12 +5157,12 @@ mod tests {
         }
         page.srv = Some(cache.clone());
         assert!(page.open_id(settings::page::CALENDAR));
+        let cal_sec = row_of("calendar-heading", "calendar.new".into(), "Your calendars", "Manage calendars on this account.", "New calendar");
         // With 8 account calendars and sync off, the page statement stays local and "Your calendars"
         // gets one section-level note; view/hour rows do not repeat "Only on this computer.".
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
             Some((crate::ui::icons::MONITOR, "Kept on this computer.")));
-        assert!(page.section_desc("Your calendars", "Manage calendars on this account.")
-            .starts_with("Saved with your account. "));
+        assert!(page.section_desc(&cal_sec).starts_with("Saved with your account. "));
         for key in ["calendarViewMode", "defaultEventLength", "showWeekNumbers", "calendarHideNonWorkingDays", "enableCalendarTasks"] {
             assert!(!page.scope_notes.contains_key(key), "{key} should not repeat Only on this computer");
         }
@@ -5168,8 +5176,7 @@ mod tests {
         page.load();
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
             Some((crate::ui::icons::CLOUD, "Saved with your account, synced to your devices.")));
-        assert!(page.section_desc("Your calendars", "Manage calendars on this account.")
-            .starts_with("Saved with your account. "));
+        assert!(page.section_desc(&cal_sec).starts_with("Saved with your account. "));
     }
 
     #[test]
@@ -5190,6 +5197,7 @@ mod tests {
         )));
         let mem_toggle = page.row_by_key(settings::page::AI, "ai.memory").unwrap();
         assert_eq!(page.rows[mem_toggle].desc, "Notes the assistant keeps from your chats, for each account separately.");
+        assert!(!page.scope_notes.contains_key("ai.memory"), "neither history nor assistant syncs");
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
         assert!(page.rows[mem_sync].desc.contains("Stalwart Files"));
 
@@ -5207,21 +5215,30 @@ mod tests {
             Some("Kept on this computer. Also synced through work@example.test’s Stalwart Files."));
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
         assert_eq!(page.rows[mem_sync].desc, "Also synced through work@example.test’s Stalwart Files.");
+        assert!(!page.scope_notes.contains_key("ai.memory"), "both history and assistant sync");
 
-        // M2: "This device only" for history excludes memory/chats even while Device sync is on.
+        // M2 & M7: "This device only" for history excludes memory/chats while Device sync is on,
+        // AND `ai.memory` (which still syncs with assistant prefs) gets its own Synced exception note.
         Settings::put("deviceSync.only.history", Some(json!(true)));
         page.load();
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
             Some((crate::ui::icons::MONITOR, "Kept on this computer. Excluded from Device sync on this device.")));
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
         assert_eq!(page.rows[mem_sync].desc, "Excluded from Device sync on this device.");
+        assert_eq!(page.scope_notes.get("ai.memory"), Some(&catalog::Scope::Synced));
+
+        // M7 reverse: history syncs while assistant prefs are excluded -> `ai.memory` gets Device note.
+        Settings::put("deviceSync.only.history", Some(json!(false)));
+        Settings::put("deviceSync.only.assistant", Some(json!(true)));
+        page.load();
+        assert_eq!(page.scope_notes.get("ai.memory"), Some(&catalog::Scope::Device));
 
         // L4: Searching "saved note" shows the all-tabs view without mislabeling local notes as server-saved.
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
-        Settings::put("deviceSync.only.history", Some(json!(false)));
+        Settings::put("deviceSync.only.assistant", Some(json!(false)));
         page.search("saved note");
         assert_eq!(page.tab_id(), settings::page::AI);
-        assert_ne!(page.section_desc("Assistant memory", ""), "Saved with your account.");
+        assert_ne!(page.section_desc(&row_of("section", String::new(), "Assistant memory", "", "")), "Saved with your account.");
         page.search("");
 
         // Backup & sync follows the switches live (Settings sync or Device sync).
@@ -5248,6 +5265,65 @@ mod tests {
     }
 
     #[test]
+    fn contacts_server_items_and_account_renamed_identity_section_keep_their_notes() {
+        let _scope = settings::CacheScope::new();
+        // M6: Contacts with server address books & categories (sync off) classifies them as Account,
+        // NOT "Kept on this computer.".
+        let mut page = Page::new(false, settings::Account::default());
+        let cache = crate::server_settings::Shared::default();
+        {
+            let mut k = cache.lock().unwrap();
+            k.books = vec![
+                json!({"id":"b1", "name":"Personal", "isDefault":true}),
+                json!({"id":"b2", "name":"Work", "isDefault":false}),
+            ];
+            k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(vec![
+                json!({"id":"k1", "addressBookIds":{"b1":true}, "keywords":{"Family":true, "Friends":true}}),
+            ])));
+        }
+        page.srv = Some(cache.clone());
+        assert!(page.open_id(settings::page::CONTACTS));
+        page.server_ready = true;
+        page.load();
+        assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
+            Some((crate::ui::icons::CLOUD, "Saved with your account.")));
+        assert!(page.section_desc(&row_of("section", String::new(), "Contact list", "", ""))
+            .starts_with("Kept on this computer."));
+
+        // With 1 address book and 0 categories (2 local display prefs > 1 server book),
+        // the custom `bookset:b1` control keeps its per-row "For this account only." note.
+        {
+            let mut k = cache.lock().unwrap();
+            k.books.truncate(1);
+            k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(vec![
+                json!({"id":"k1", "addressBookIds":{"b1":true}}),
+            ])));
+        }
+        page.load();
+        assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
+            Some((crate::ui::icons::MONITOR, "Kept on this computer.")));
+        assert_eq!(page.scope_help("bookset:b1", "1 contact").as_deref(),
+            Some("For this account only. 1 contact"));
+
+        // M8: Account page with one sending identity renames "Your addresses" -> "Email addresses",
+        // yet the section note is preserved via its stable section_id.
+        let mut acc_page = Page::new(false, settings::Account { email: "robin@example.test".into(), ..Default::default() });
+        let acc_cache = crate::server_settings::Shared::default();
+        {
+            let mut k = acc_cache.lock().unwrap();
+            k.identities = vec![json!({"id":"id1", "name":"Robin", "email":"robin@example.test"})];
+        }
+        acc_page.srv = Some(acc_cache);
+        acc_page.server_ready = true;
+        assert!(acc_page.open_id(settings::page::ACCOUNT));
+        let renamed = acc_page.rows.iter().find(|r| r.kind == "section" && r.label == "Email addresses")
+            .expect("single-identity Account section renamed to Email addresses");
+        assert_eq!(renamed.key, account::IDENTITIES);
+        assert!(acc_page.section_desc(renamed).starts_with("Saved with your account."),
+            "renamed Email addresses section lost its note: {}", acc_page.section_desc(renamed));
+    }
+
+    #[test]
     fn storage_statement_and_calendar_description_paint_within_bounds_across_sizes_and_themes() {
         let _scope = settings::CacheScope::new();
         let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -5263,53 +5339,76 @@ mod tests {
             })
         };
 
-        // 1) Page storage statement bounds, separation from subtitle and body, left alignment, and own ink.
-        let mut page = Page::new(false, settings::Account::default());
-        assert!(page.open_id(settings::page::CALENDAR));
+        // 1) Calendar: storage statement icon + text bounds separately, separation from subtitle & body,
+        // left alignment, and wrapped Calendar section description at 520x480 / 150% in both themes.
+        let mut cal_page = Page::new(false, settings::Account::default());
+        assert!(cal_page.open_id(settings::page::CALENDAR));
         let cache = crate::server_settings::Shared::default();
         cache.lock().unwrap().calendars = vec![
             json!({"id":"c1", "name":"Personal", "color":"#2563eb", "isVisible":true, "isDefault":true, "sortOrder":1}),
             json!({"id":"c2", "name":"Work", "color":"#22c55e", "isVisible":true, "isDefault":false, "sortOrder":2}),
         ];
-        page.srv = Some(cache);
-        page.server_ready = true;
-        page.load();
+        cal_page.srv = Some(cache);
+        cal_page.server_ready = true;
+        cal_page.load();
+
+        // 2) AI Assistant Memory & history: longer multi-line statement text bounds in both themes.
+        let mut ai_page = Page::new(true, settings::Account { email: "robin@example.test".into(), ..Default::default() });
+        ai_page.login = Some("robin".into());
+        assert!(ai_page.open_id(settings::page::AI));
+        ai_page.ai_view.tab = ai::Tab::Memory;
+        ai_page.load();
 
         for dark in [false, true] {
             let pal = super::super::metrics::Colours::new(dark).pal;
             for (w, h, size) in [(520, 480, "medium"), (520, 480, "xx-large"), (1000, 700, "medium")] {
                 let mut m = Metrics::DEFAULT;
                 m.apply_readability(&Settings::with_prefs(json!({"fontSize": size}).as_object().unwrap().clone()));
-                let mut bmp = mdshared_text::Bitmap::new(w, h);
-                bmp.clear(pal.page);
                 let area = Rect::new(0.0, 0.0, w as f32, h as f32);
-                page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &m, false, &mut Animator::new());
-                let body = page.body_rect();
-                let stmt = page.storage_rect;
                 let zoom = m.text_scale;
                 let pad = PAGE_PAD.min(area.w / zoom * 0.06).round();
                 let expected_x = (pad - 3.0) * zoom;
-                assert!(stmt.w > 0.0 && stmt.h > 0.0, "dark={dark} {w}x{h} {size}: empty statement rect {stmt:?}");
-                assert!((stmt.x - expected_x).abs() <= 1.0, "dark={dark} {w}x{h} {size}: statement not left-aligned ({stmt:?} vs x={expected_x})");
-                assert!(stmt.y > 64.0 * zoom, "dark={dark} {w}x{h} {size}: statement overlaps subtitle ({stmt:?})");
-                assert!(stmt.bottom() <= body.y + 1.0, "dark={dark} {w}x{h} {size}: statement overlaps body ({stmt:?} vs {body:?})");
-                assert!(has_ink_in(&bmp, w, h, stmt, &pal), "dark={dark} {w}x{h} {size}: no ink painted inside statement rect {stmt:?}");
 
-                // M3 + L5: At 520x480 with 150% text, Calendar's combined section description wraps into
-                // reserved rows with ink inside its own bounds and stays clear of the New calendar button and first card.
-                if w == 520 && size == "xx-large" {
-                    let heading_i = page.rows.iter().position(|r| r.kind == "calendar-heading").unwrap();
-                    let help_i = heading_i + 1;
-                    assert_eq!(page.rows[help_i].kind, "wrapped-help", "dark={dark}: Calendar section description should wrap at 520x480 xx-large");
-                    assert!(page.rows[help_i].label.starts_with("Saved with your account. "));
-                    let count = page.rows[help_i].index as usize;
-                    let first = scale_rect(page.row_rect_of(help_i).unwrap(), zoom);
-                    let last = scale_rect(page.row_rect_of(help_i + count - 1).unwrap(), zoom);
-                    let desc_rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
-                    assert!(has_ink_in(&bmp, w, h, desc_rect, &pal), "dark={dark}: no ink painted inside wrapped Calendar description {desc_rect:?}");
-                    let card_i = page.rows.iter().position(|r| r.kind == "calendar-card").unwrap();
-                    let card_rect = scale_rect(page.row_rect_of(card_i).unwrap(), zoom);
-                    assert!(card_rect.y >= last.bottom() - 1.0, "dark={dark}: first calendar card overlaps wrapped description ({card_rect:?} vs {last:?})");
+                for (name, page) in [("calendar", &mut cal_page), ("ai_memory", &mut ai_page)] {
+                    let mut bmp = mdshared_text::Bitmap::new(w, h);
+                    bmp.clear(pal.page);
+                    page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &m, false, &mut Animator::new());
+                    let body = page.body_rect();
+                    let stmt = page.storage_rect;
+                    let text_rect = page.storage_text_rect;
+                    assert!(stmt.w > 0.0 && stmt.h > 0.0, "{name} dark={dark} {w}x{h} {size}: empty statement rect {stmt:?}");
+                    assert!(text_rect.x > stmt.x + 10.0 * zoom && text_rect.w > 0.0,
+                        "{name} dark={dark} {w}x{h} {size}: text rect should sit strictly right of icon ({text_rect:?} vs {stmt:?})");
+                    assert!((stmt.x - expected_x).abs() <= 1.0,
+                        "{name} dark={dark} {w}x{h} {size}: statement not left-aligned ({stmt:?} vs x={expected_x})");
+                    assert!(stmt.y > 64.0 * zoom,
+                        "{name} dark={dark} {w}x{h} {size}: statement overlaps subtitle ({stmt:?})");
+                    // L5: Check painted ink inside the text-only rect (excluding the icon), clipped to the visible header.
+                    let visible_text = Rect::new(text_rect.x, text_rect.y, text_rect.w, (body.y - text_rect.y).min(text_rect.h).max(0.0));
+                    assert!(visible_text.h > 0.0, "{name} dark={dark} {w}x{h} {size}: statement text has no visible height");
+                    assert!(has_ink_in(&bmp, w, h, visible_text, &pal),
+                        "{name} dark={dark} {w}x{h} {size}: no ink painted inside statement text rect {visible_text:?}");
+                    if name == "calendar" || !(w == 520 && size == "xx-large") {
+                        assert!(stmt.bottom() <= body.y + 1.0,
+                            "{name} dark={dark} {w}x{h} {size}: statement overlaps body ({stmt:?} vs {body:?})");
+                    }
+
+                    // M3 + L5: At 520x480 with 150% text, Calendar's combined section description wraps into
+                    // reserved rows with ink inside its own bounds and stays clear of the New calendar button and first card.
+                    if name == "calendar" && w == 520 && size == "xx-large" {
+                        let heading_i = page.rows.iter().position(|r| r.kind == "calendar-heading").unwrap();
+                        let help_i = heading_i + 1;
+                        assert_eq!(page.rows[help_i].kind, "wrapped-help", "dark={dark}: Calendar section description should wrap at 520x480 xx-large");
+                        assert!(page.rows[help_i].label.starts_with("Saved with your account. "));
+                        let count = page.rows[help_i].index as usize;
+                        let first = scale_rect(page.row_rect_of(help_i).unwrap(), zoom);
+                        let last = scale_rect(page.row_rect_of(help_i + count - 1).unwrap(), zoom);
+                        let desc_rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
+                        assert!(has_ink_in(&bmp, w, h, desc_rect, &pal), "dark={dark}: no ink painted inside wrapped Calendar description {desc_rect:?}");
+                        let card_i = page.rows.iter().position(|r| r.kind == "calendar-card").unwrap();
+                        let card_rect = scale_rect(page.row_rect_of(card_i).unwrap(), zoom);
+                        assert!(card_rect.y >= last.bottom() - 1.0, "dark={dark}: first calendar card overlaps wrapped description ({card_rect:?} vs {last:?})");
+                    }
                 }
             }
         }

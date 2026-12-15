@@ -1199,7 +1199,7 @@ impl Page {
                     let width = (button_rect.x - rect.x - 10.0).max(0.0);
                     p.text(Face::Semibold, text + 3.0, rect.x + 2.0, heading_y, &title, pal.text, width);
                     if !wrapped_desc {
-                        let desc = self.section_desc(&row.label, &row.desc);
+                        let desc = self.section_desc(row);
                         p.text(Face::Ui, small, rect.x + 2.0, cy + 13.0, &desc, pal.muted, (rect.w - 8.0).max(0.0));
                     }
                     self.calendar.hits.push((hit, button_rect));
