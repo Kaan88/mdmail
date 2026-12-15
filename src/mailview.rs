@@ -86,13 +86,13 @@ addL.call(d,'error',function(e){var t=e.target;try{if(gTN.call(t)==='IMG'&&faile
 addL.call(d,'keydown',function(e){kd(e,f)},true);
 // a link's real destination: shown while hovered or focused, and a click that could deceive goes
 // to the app to be asked about (Z31/F39; registered before cardLink, which then sees it taken)
-addL.call(d,'mouseover',function(e){tipFor(e.target)},true);addL.call(d,'focusin',function(e){tipFor(e.target);noteEng(f)},true);
-addL.call(d,'mouseout',function(e){if(!e.relatedTarget)tipHide()},true);addL.call(d,'focusout',function(){tipHide()},true);
+addL.call(d,'mouseover',function(e){tipFor(e.target,0)},true);addL.call(d,'focusin',function(e){tipFor(e.target,1);noteEng(f)},true);
+addL.call(d,'mouseout',function(e){if(!e.relatedTarget||!webLink(e.relatedTarget))tipHide()},true);addL.call(d,'focusout',function(){tipHide()},true);
 addL.call(d,'pointerdown',function(){noteEng(f)},true);
 addL.call(d,'click',function(e){riskLink(e,f,0)},true);addL.call(d,'auxclick',function(e){riskLink(e,f,1)},true);
 if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'auxclick',function(e){cardLink(e,f,1)},true)}
 addL.call(d,'wheel',wh,{passive:false,capture:true});
-addL.call(d,'scroll',function(){p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
+addL.call(d,'scroll',function(){tipHide();p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
 addL.call(d,'load',p,true);
 addL.call(d,'selectionchange',function(){p();try{var s=gSel.call(gView.call(d));if(s&&!gCol.call(s))noteEng(f)}catch(x){}});
 addL.call(gView.call(d),'resize',function(){p();checkW(f)});
@@ -119,18 +119,50 @@ function suspect(l){var m=/^https?:\/\/([^\/?#]*)/i.exec(l[0]),au=m?m[1]:'';
 return au.indexOf('@')>=0||/(^|\.)xn--/i.test(au)||(l[1].indexOf('.')>=0&&!/\s/.test(l[1]))}
 function riskLink(e,f,button){try{if(!e.isTrusted||e.defaultPrevented||e.button!==button)return;var l=webLink(e.target);if(!l||!suspect(l))return;
 e.preventDefault();e.stopImmediatePropagation();if(cur===f)post('riskylink:'+f._s+':'+JSON.stringify(l))}catch(x){}}
-// the status bubble in the shell's own corner (outside the message): the host, its registered
-// name in bold (body_menu::registrable_labels), then the path
-var tip=null;
-function tipHide(){if(tip)tip.style.display='none'}
-function tipFor(t){try{var l=webLink(t);if(!l){tipHide();return}var u=new URL(l[0]),h=u.hostname,lab=h.split('.'),n=lab.length,
-k=/^[\d.]+$|:/.test(h)?n:(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
-if(!tip){tip=document.createElement('div');tip.style.cssText='position:fixed;left:4px;bottom:4px;max-width:calc(100% - 8px);box-sizing:border-box;padding:2px 8px;font:12px/18px system-ui,sans-serif;background:#2b2b2b;color:#e8e8e8;border:1px solid #555;border-radius:4px;z-index:2147483647;pointer-events:none;white-space:nowrap;overflow:hidden;display:none;direction:ltr';document.body.appendChild(tip)}
-tip.textContent='';var pre=(u.username?u.username+'@':'')+lab.slice(0,n-k).join('.')+(n>k?'.':''),b=document.createElement('b');b.textContent=lab.slice(n-k).join('.');
-// the prefix gives way on the left (an ellipsis), the registered name always shows whole, the path last
-var pv=document.createElement('span');pv.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap';
+// the status bubble in the shell's own corner (outside the message): quiet translucent pill
+// after a hover pause (immediate on keyboard focus); domain only unless the link looks deceptive
+// (same rules as webview::link_warning), in which case full address with warning style
+var tip=null,tipT=0,tipK=null,TLD=['com','net','org','edu','gov','mil','int','info','biz','io','app','dev','online','site','shop','store','xyz','top','club','bank','link','live','cloud','tech','email'];
+function regHost(h){h=(h||'').replace(/\.+$/,'').toLowerCase();if(/^[\d.]+$|:/.test(h))return h;
+var lab=h.split('.'),n=lab.length,k=(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
+return lab.slice(n-k).join('.')}
+function shownHost(s){var t=(s||'').trim().replace(/^<+/,'').replace(/[>.,)]+$/,'').toLowerCase();
+if(!t||/\s/.test(t))return null;
+var sch=/^https?:\/\//.test(t),rest=sch?t.replace(/^https?:\/\//,''):t,au=rest.split(/[\/?#]/)[0];
+if(!au||au.indexOf('@')>=0)return null;
+var h;try{h=new URL('http://'+au).hostname.replace(/\.+$/,'')}catch(e){return null}
+var lab=h.split('.');if(lab.length<2||lab.some(function(x){return !x}))return null;
+if(/^[\d.]+$|:/.test(h))return h;
+var tld=lab[lab.length-1],named=/^[a-z]+$/.test(tld)||tld.indexOf('xn--')===0;
+var site=sch||h.indexOf('www.')===0||(named&&(tld.length===2||TLD.indexOf(tld)>=0));
+return named&&site?h:null}
+function tipWarn(l,u){if(!suspect(l))return false;
+if(u.username||u.password||/(^|\.)xn--/i.test(u.hostname))return true;
+var sh=shownHost(l[1]);return !!sh&&regHost(sh)!==regHost(u.hostname)}
+function parseRgb(c){var m=/^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(c||'');
+if(m)return [parseInt(m[1],16),parseInt(m[2],16),parseInt(m[3],16)];
+m=/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(c||'');
+return m?[+m[1],+m[2],+m[3]]:null}
+function tipStyle(warn){var rgb=parseRgb(cur?pageBg(cur):''),dark=rgb?(rgb[0]*299+rgb[1]*587+rgb[2]*114)/1000<128:darkBg(cur&&cur._bg);
+if(warn)return dark?'background:rgba(58,34,14,.94);color:#ffd8a8;border:1px solid rgba(245,166,35,.65)':'background:rgba(255,244,224,.95);color:#7a3e00;border:1px solid rgba(204,112,0,.55)';
+var bg=rgb?'rgba('+rgb[0]+','+rgb[1]+','+rgb[2]+',.88)':(dark?'rgba(34,34,34,.88)':'rgba(250,250,250,.88)');
+return 'background:'+bg+';color:'+(dark?'#eae6e1':'#2b2520')+';border:1px solid '+(dark?'rgba(255,255,255,.16)':'rgba(0,0,0,.14)')}
+function tipHide(){if(tipT){clearTimeout(tipT);tipT=0}tipK=null;if(tip)tip.style.display='none'}
+function tipShow(l){try{var u=new URL(l[0]),h=u.hostname,lab=h.split('.'),n=lab.length,
+k=/^[\d.]+$|:/.test(h)?n:(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2),warn=tipWarn(l,u);
+if(!tip){tip=document.createElement('div');document.body.appendChild(tip)}
+tip.style.cssText='position:fixed;left:6px;bottom:6px;max-width:calc(100% - 12px);box-sizing:border-box;padding:1px 8px;font:11px/16px system-ui,sans-serif;border-radius:999px;backdrop-filter:blur(4px);z-index:2147483647;pointer-events:none;white-space:nowrap;overflow:hidden;display:block;direction:ltr;'+tipStyle(warn);
+tip.textContent='';var b=document.createElement('b');b.textContent=lab.slice(n-k).join('.');
+if(warn){var pre=(u.username?u.username+'@':'')+lab.slice(0,n-k).join('.')+(n>k?'.':''),
+pv=document.createElement('span');pv.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap';
 pv.appendChild(document.createTextNode('\u2066'+u.protocol+'//'+pre+'\u2069'));tip.appendChild(pv);tip.appendChild(b);
-var rest=document.createElement('span');rest.style.opacity='0.7';rest.textContent=(u.port?':'+u.port:'')+u.pathname+u.search;tip.appendChild(rest);tip.style.display='block'}catch(x){tipHide()}}
+var rest=document.createElement('span');rest.style.opacity='0.8';rest.textContent=(u.port?':'+u.port:'')+u.pathname+u.search;tip.appendChild(rest)}
+else{if(n>k){var sub=document.createElement('span');sub.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap;opacity:0.75';
+sub.appendChild(document.createTextNode('\u2066'+lab.slice(0,n-k).join('.')+'.\u2069'));tip.appendChild(sub)}tip.appendChild(b)}}catch(x){tipHide()}}
+function tipFor(t,now){try{var l=webLink(t);if(!l){tipHide();return}var key=l[0]+'\0'+l[1];
+if(!now&&key===tipK&&(tipT||(tip&&tip.style.display!=='none')))return;
+if(tipT){clearTimeout(tipT);tipT=0}if(tip)tip.style.display='none';tipK=key;
+if(now){tipShow(l)}else{tipT=setTimeout(function(){tipT=0;tipShow(l)},600)}}catch(x){tipHide()}}
 function readerTools(d,f){
  // Mail cannot run its own script. Only the shell's own Copy code buttons post code text (for the app's preview).
  var style=mkEl.call(d,'style');
@@ -312,7 +344,7 @@ else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
-at:function(y,keep){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
+at:function(y,keep){tipHide();atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
 var f=cur;if(keep){f._keepAnch=1;f._af=0}else{f._keepAnch=0;if(y<=1){f._anch=null}else{if(!f._anch)f._anch=capAnch(f.contentDocument);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)})}}}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
 // the same message shown again (images allowed, new colours, a conversation's fill): the frame on
@@ -330,11 +362,11 @@ v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;codeClear();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
+blank:function(bg){seq++;codeClear();tipHide();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes
-park:function(){codeClear();if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
+park:function(){codeClear();tipHide();if(nxt){nxt.remove();nxt=null}if(kept){kept.remove();kept=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];if(cur){cur.style.visibility='hidden';kept=cur;cur=null}},
 unpark:function(s,bg){seq=s;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}
 if(kept){cur=kept;kept=null;cur.style.visibility='visible';bg=cur._bg}document.documentElement.style.background=bg;codeBuild();
 requestAnimationFrame(function(){post('revealed:'+s)})}
@@ -968,6 +1000,125 @@ pub(crate) mod tests {
         assert!(js.contains("if(linkCheck&&e.isTrusted)post('input')"));
         assert!(js.contains("linkCheck:function(on){linkCheck=on}"));
         assert!(js.contains("['pointerdown','keydown','compositionstart']"));
+    }
+
+    #[test]
+    fn link_tip_delays_hover_and_cancels_timer_on_hide_paths() {
+        let js = super::SHELL_JS;
+        // hover waits ~600 ms; keyboard focus shows immediately
+        assert!(js.contains("addL.call(d,'mouseover',function(e){tipFor(e.target,0)},true)"));
+        assert!(js.contains("addL.call(d,'focusin',function(e){tipFor(e.target,1);noteEng(f)},true)"));
+        assert!(js.contains("if(now){tipShow(l)}else{tipT=setTimeout(function(){tipT=0;tipShow(l)},600)}"));
+        // tipHide cancels any pending timer and clears tracked link key
+        assert!(js.contains("function tipHide(){if(tipT){clearTimeout(tipT);tipT=0}tipK=null;if(tip)tip.style.display='none'}"));
+        // moving off a link or onto another cancels any pending timer
+        assert!(js.contains("if(!l){tipHide();return}"));
+        assert!(js.contains("if(tipT){clearTimeout(tipT);tipT=0}if(tip)tip.style.display='none';tipK=key;"));
+        // every hide path cancels the pending timer via tipHide()
+        for path in [
+            "addL.call(d,'mouseout',function(e){if(!e.relatedTarget||!webLink(e.relatedTarget))tipHide()},true)",
+            "addL.call(d,'focusout',function(){tipHide()},true)",
+            "addL.call(d,'scroll',function(){tipHide();",
+            "function away(bg){codeClear();tipHide();",
+            "tipHide();var old=cur;",
+            "blank:function(bg){seq++;codeClear();tipHide();",
+            "park:function(){codeClear();tipHide();",
+            "at:function(y,keep){tipHide();",
+        ] {
+            assert!(js.contains(path), "missing hide path: {path}");
+        }
+    }
+
+    #[test]
+    fn link_tip_uses_translucent_pill_and_only_expands_on_warning() {
+        let js = super::SHELL_JS;
+        // translucent pill derived from page background (no old dark opaque #2b2b2b box)
+        assert!(!js.contains("background:#2b2b2b"), "old dark opaque bubble should be replaced");
+        assert!(js.contains("border-radius:999px"));
+        assert!(js.contains("font:11px/16px system-ui,sans-serif"));
+        assert!(js.contains("parseRgb(cur?pageBg(cur):'')"));
+        assert!(js.contains("',.88)'"));
+        assert!(js.contains("tipStyle(warn)"));
+        // domain stays bold
+        assert!(js.contains("var b=document.createElement('b');b.textContent=lab.slice(n-k).join('.');"));
+        // decision logic reuses suspect(l) and mirrors webview::link_warning
+        assert!(js.contains("function tipWarn(l,u){if(!suspect(l))return false;"));
+        assert!(js.contains("if(u.username||u.password||/(^|\\.)xn--/i.test(u.hostname))return true;"));
+        assert!(js.contains("var sh=shownHost(l[1]);return !!sh&&regHost(sh)!==regHost(u.hostname)}"));
+        // warning branch renders full address; normal branch omits protocol/path/query
+        let show = &js[js.find("function tipShow(l)").unwrap()..js.find("function tipFor(t,now)").unwrap()];
+        let (warn_branch, normal_branch) = show.split_once("else{").expect("tipShow has warn and normal branches");
+        assert!(warn_branch.contains("u.protocol") && warn_branch.contains("u.pathname+u.search"), "warn branch shows full URL: {warn_branch}");
+        assert!(!normal_branch.contains("u.protocol") && !normal_branch.contains("u.pathname") && !normal_branch.contains("u.search"), "normal branch shows domain only: {normal_branch}");
+        // deceptive-link click question stays untouched
+        assert!(js.contains("function suspect(l){var m=/^https?:\\/\\/([^\\/?#]*)/i.exec(l[0]),au=m?m[1]:'';\nreturn au.indexOf('@')>=0||/(^|\\.)xn--/i.test(au)||(l[1].indexOf('.')>=0&&!/\\s/.test(l[1]))}"));
+        assert!(js.contains("function riskLink(e,f,button){try{if(!e.isTrusted||e.defaultPrevented||e.button!==button)return;var l=webLink(e.target);if(!l||!suspect(l))return;\ne.preventDefault();e.stopImmediatePropagation();if(cur===f)post('riskylink:'+f._s+':'+JSON.stringify(l))}catch(x){}}"));
+    }
+
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn link_tip_behavior_in_a_real_browser() {
+        let mail = concat!(
+            "<html><body style='background:#ffffff;color:#111'>",
+            "<a id='plain' href='https://github.com/org/repo/issues/1?tab=1'>view it on GitHub</a> ",
+            "<a id='same' href='https://click.mail.paypal.com/x?y=1'>www.paypal.com</a> ",
+            "<a id='click' href='https://example.org/deep/path'>Click here</a> ",
+            "<a id='pdf' href='https://example.org/report.pdf'>report.pdf</a> ",
+            "<a id='spoof' href='https://evil.example.ru/login?a=1'>paypal.com</a> ",
+            "<a id='user' href='https://paypal.com@evil.example/x'>Sign in</a> ",
+            "<a id='p'></a>",
+            "</body></html>"
+        );
+        let script = r#"
+var fr=__bb.cur(),d=fr.contentDocument;
+function tipEl(){var ds=document.body.querySelectorAll('div');return ds.length?ds[ds.length-1]:null}
+function snap(id){
+  var a=d.getElementById(id);
+  a.dispatchEvent(new FocusEvent('focusin',{bubbles:true}));
+  var el=tipEl();
+  return {text:el?el.textContent:'',bold:el&&el.querySelector('b')?el.querySelector('b').textContent:'',bg:el?el.style.background:'',shown:el?el.style.display!=='none':false};
+}
+var res={
+  plain:snap('plain'),
+  same:snap('same'),
+  click:snap('click'),
+  pdf:snap('pdf'),
+  spoof:snap('spoof'),
+  user:snap('user')
+};
+d.getElementById('plain').dispatchEvent(new FocusEvent('focusout',{bubbles:true}));
+res.afterFocusout=tipEl()?tipEl().style.display:'none';
+// hover does not show immediately, and mouseout cancels pending timer
+var a=d.getElementById('plain');
+a.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+res.hoverImmediate=tipEl()?tipEl().style.display!=='none':false;
+a.dispatchEvent(new MouseEvent('mouseout',{bubbles:true,relatedTarget:d.body}));
+setTimeout(function(){
+  res.afterCancel=tipEl()?tipEl().style.display!=='none':false;
+  a.dispatchEvent(new MouseEvent('mouseover',{bubbles:true}));
+  setTimeout(function(){
+    res.afterDelay=tipEl()?tipEl().style.display!=='none':false;
+    res.afterDelayText=tipEl()?tipEl().textContent:'';
+    console.log('RESULT'+JSON.stringify(res)+'END');
+  },700);
+},700);
+"#;
+        let v = edge_run(mail, script);
+        assert_eq!(v["plain"]["text"], "github.com", "{v}");
+        assert_eq!(v["plain"]["bold"], "github.com", "{v}");
+        assert_eq!(v["same"]["text"], "\u{2066}click.mail.\u{2069}paypal.com", "{v}");
+        assert_eq!(v["same"]["bold"], "paypal.com", "{v}");
+        assert_eq!(v["click"]["text"], "example.org", "{v}");
+        assert_eq!(v["pdf"]["text"], "example.org", "{v}");
+        assert_eq!(v["spoof"]["text"], "\u{2066}https://evil.\u{2069}example.ru/login?a=1", "{v}");
+        assert_eq!(v["spoof"]["bold"], "example.ru", "{v}");
+        assert_ne!(v["spoof"]["bg"], v["plain"]["bg"], "warning pill has distinct style: {v}");
+        assert!(v["user"]["text"].as_str().unwrap().contains("paypal.com@"), "{v}");
+        assert_eq!(v["afterFocusout"], "none", "{v}");
+        assert_eq!(v["hoverImmediate"], false, "{v}");
+        assert_eq!(v["afterCancel"], false, "{v}");
+        assert_eq!(v["afterDelay"], true, "{v}");
+        assert_eq!(v["afterDelayText"], "github.com", "{v}");
     }
 
     #[test]
