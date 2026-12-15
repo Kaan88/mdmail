@@ -966,7 +966,7 @@ impl Shell {
     /// or through composition layers when Servo is selected (e.g. Linux native Wayland).
     pub(super) fn page_embedding(&self, cx: &Cx<'_, Msg>) -> bool {
         if cx.child_window_capabilities().embedding { return true; }
-        #[cfg(all(target_os = "linux", feature = "servo-reader"))]
+        #[cfg(all(not(windows), feature = "servo-reader"))]
         if webview::servo_pages() && cx.layer_capabilities().embedding { return true; }
         false
     }
@@ -1345,7 +1345,7 @@ impl Shell {
 
     /// Layers: during the draw, after the content, each card page that shows in its
     /// card's slot (the same pages `place_card_webs` shows after the frame).
-    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+    #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) fn put_card_layers(&self, cx: &mut Cx<'_, Msg>, p: &mut mdshared_ui::gfx::Painter) {
         let on = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
         if !on || self.reader.card_stills { return; }
@@ -1357,7 +1357,7 @@ impl Shell {
     }
 
     /// Layers: the card pages shown in the last frame, by tag, with their slots.
-    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+    #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) fn card_pages_shown(&self) -> Vec<(u32, Rect)> {
         self.rx.cards.webs.iter().filter_map(|w| Some((w.tag, w.web.page_slot()?))).collect()
     }
@@ -1366,18 +1366,23 @@ impl Shell {
         self.rx.cards.webs.iter().any(|c| c.owner.is_some() && !c.web.layered())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn card_is_non_layered(&self, id: &str) -> bool {
+        self.rx.cards.webs.iter().any(|w| w.owner.as_deref() == Some(id) && !w.web.layered())
+    }
+
     pub(super) fn card_web_of(&self, tag: u32) -> Option<&MailWeb> {
         self.rx.cards.webs.iter().find(|w| w.tag == tag).map(|w| &w.web)
     }
 
-    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+    #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) fn card_webs(&self) -> impl Iterator<Item = &MailWeb> { self.rx.cards.webs.iter().map(|w| &w.web) }
 
     #[cfg(feature = "servo-reader")]
     pub(super) fn tagged_card_webs(&self) -> impl Iterator<Item = (u32, &MailWeb)> { self.rx.cards.webs.iter().map(|w| (w.tag, &w.web)) }
 
     /// Layers were turned off: the layered card pages go (the cards make windowed ones).
-    #[cfg(any(windows, all(target_os = "linux", feature = "servo-reader")))]
+    #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) fn release_layered_cards(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.rx.cards.webs.iter().any(|w| w.web.layered()) { return false; }
         self.release_card_pages();
@@ -1390,7 +1395,7 @@ impl Shell {
 
     /// Retires system-engine card pages when opening a new message/conversation after Servo
     /// has finished initializing (never called on a currently showing conversation).
-    #[cfg(all(any(windows, target_os = "linux"), feature = "servo-reader"))]
+    #[cfg(feature = "servo-reader")]
     pub(super) fn release_non_servo_cards(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.rx.cards.webs.iter().any(|w| !w.web.is_servo()) { return false; }
         self.release_card_pages();

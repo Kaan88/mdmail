@@ -9,8 +9,10 @@ use std::sync::mpsc::Sender;
 
 pub struct Approval {
     pub description: String,
+    pub account: Option<String>,
     pub details: Option<String>,
     pub html_links: Option<String>,
+    pub html_link_count: Option<usize>,
     pub confirm_label: String,
     pub danger: bool,
     /// Informational Automatic-mode cards have no reply.

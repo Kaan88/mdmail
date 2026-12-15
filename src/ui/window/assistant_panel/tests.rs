@@ -640,7 +640,7 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
     let payload = format!("To: review@example.test\n\n<strong>plain & exact</strong>\n{}\n  ending  ",
         "line after line\n".repeat(44));
     let (event, reply) = approval_event("Send the review update", tools::Approve {
-        report_after: false, html_links: None, name: "send_message", details: Some(payload.clone()), confirm_label: Some("Send email".into()),
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: Some(payload.clone()), confirm_label: Some("Send email".into()),
         always: true, danger: true,
     });
     let reply = reply.unwrap();
@@ -680,14 +680,14 @@ fn approval_paints_the_full_literal_payload_and_waits_for_the_reply() {
 #[test]
 fn stopping_skips_pending_approval_without_rewriting_it() {
     let (event, reply) = approval_event("Delete message", tools::Approve {
-        report_after: false, html_links: None, name: "delete_messages", details: Some("The exact message".into()), confirm_label: None,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "delete_messages", details: Some("The exact message".into()), confirm_label: None,
         always: true, danger: true,
     });
     let mut panel = Panel::default();
     panel.open = true;
     panel.event(event);
     let (next, next_reply) = approval_event("Delete another message", tools::Approve {
-        report_after: false, html_links: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     panel.event(next);
     assert_eq!(panel.log.pending, Some(0));
@@ -700,7 +700,7 @@ fn stopping_skips_pending_approval_without_rewriting_it() {
         if card.details.as_deref() == Some("The exact message")));
 
     let (event, reply) = approval_event("Create tag", tools::Approve {
-        report_after: false, html_links: None, name: "create_tag", details: None, confirm_label: None, always: false, danger: false,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "create_tag", details: None, confirm_label: None, always: false, danger: false,
     });
     assert!(reply.is_none());
     panel.event(event);
@@ -860,7 +860,7 @@ fn answer_tags_are_restored_as_literal_text() {
 #[test]
 fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_approvals() {
     let card = || approval_event("Delete permanently", tools::Approve {
-        report_after: false, html_links: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "delete_messages", details: None, confirm_label: None, always: true, danger: true,
     });
     let mut panel = Panel::default();
     for (change, cancels) in [(Panel::hide as fn(&mut Panel), true), (Panel::context_changed, false), (Panel::reset, true)] {
@@ -898,7 +898,7 @@ fn closing_changing_messages_and_switching_accounts_deny_pending_and_queued_appr
 #[test]
 fn passage_from_another_card_replaces_context_and_revokes_only_the_old_approval_scope() {
     let card = || approval_event("Send update", tools::Approve {
-        report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
     });
     let reader = MessageId { login: "login".into(), account: "a".into(), id: "same".into() };
     let other = MessageId { account: "b".into(), ..reader.clone() };
@@ -945,7 +945,7 @@ fn assistant_message_and_folder_navigation_keep_later_approvals_live() {
     panel.run.as_mut().unwrap().end_navigation();
 
     let (event, later) = approval_event("Move mail", tools::Approve {
-        report_after: false, html_links: None, name: "move_messages", details: None,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "move_messages", details: None,
         confirm_label: None, always: true, danger: false,
     });
     panel.event(event);
@@ -1206,9 +1206,10 @@ fn an_unconfigured_assistant_is_closed_for_good_by_a_settings_refresh() {
 fn pr70_1_compact_notice_owns_the_click_and_preserves_approval() {
     let mut shell = Shell::new(true);
     shell.session = Session::Demo { account: 0 };
+    shell.reading = true;
     shell.ai.open = true;
     let (event, reply) = approval_event("Send the update", tools::Approve {
-        report_after: false, html_links: None, name: "send_message", details: None,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None,
         confirm_label: None, always: true, danger: true,
     });
     shell.ai.event(event);
@@ -1217,8 +1218,9 @@ fn pr70_1_compact_notice_owns_the_click_and_preserves_approval() {
     let mut gfx = mdshared_ui::gfx::Gfx::new();
     let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
     shell.draw_hidden_approval(&mut painter, &frame);
+    let notice = shell.ov.approval_notice.expect("fallback notice when list is hidden");
     for clicks in [1, 2] {
-        assert_eq!(shell.overlay_pointer(&Event::Press { x: 390.0, y: 570.0, button: Button::Left, clicks }, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&Event::Press { x: notice.cx(), y: notice.cy(), button: Button::Left, clicks }, None), Some(None));
         assert_eq!(shell.overlay_pointer(&Event::PointerMove { x: 250.0, y: 330.0 }, None), Some(None));
         assert_eq!(shell.overlay_pointer(&Event::Release { x: 250.0, y: 330.0, button: Button::Left }, None), Some(None));
     }
@@ -1233,7 +1235,7 @@ fn width_hiding_preserves_the_run_and_all_approval_replies() {
     panel.open = true;
     panel.run = Some(Run::new(Some(("message-from-a-passage".into(), None)), None));
     let card = || approval_event("Send the update", tools::Approve {
-        report_after: false, html_links: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
+        report_after: false, account: None, html_links: None, html_link_count: None, name: "send_message", details: None, confirm_label: None, always: true, danger: true,
     });
     let (event, reply) = card();
     panel.event(event);
@@ -1682,4 +1684,538 @@ fn raw_thread_ids_resolve_member_mail_before_activation() {
     shell.ai.event(AnswerEvent::Text(format!("[Link]({ANSWER_URL})")));
     assert_eq!(activate_answer_link_with_mail(&mut shell, Some(ctx.mail.clone())), LinkAct::Refuse);
     assert!(store.calls("Thread/get").last().is_some_and(|call| call["ids"] == json!([thread])));
+}
+
+fn compact_approval_fixture() -> (Shell, mpsc::Receiver<bool>) {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.accounts = vec![Account {
+        name: "Robin Ashgrove".into(),
+        email: "robin@example.com".into(),
+        unread: 3,
+        login: crate::oauth::LoginId::from_entry(&json!({"key": "demo:0", "url": "https://demo.invalid", "user": "robin@example.com"})),
+        needs_attention: false,
+        demo_index: Some(0),
+    }];
+    shell.active = 0;
+    let folder = crate::mail::Folder {
+        id: "inbox".into(),
+        name: "Inbox".into(),
+        icon: "inbox".into(),
+        depth: 0,
+        unread: 3,
+        total: 10,
+        color: crate::ui_types::Color::default(),
+        count: "3".into(),
+        chevron: 0,
+        muted: false,
+        pinned: true,
+        quiet: false,
+    };
+    shell.tree.sync(&[folder], &[], |_| true);
+    shell.ai.open = true;
+    let (event, reply) = approval_event("Send 1 email from this account", tools::Approve {
+        report_after: false,
+        account: Some("robin@example.com".into()),
+        html_links: Some("Project agenda\nhttps://example.test/review-agenda\n\nJoin the review\nhttps://meet.example.test/project".into()),
+        html_link_count: Some(2),
+        name: "send_message",
+        details: Some("To: review@example.test\nSubject: Project review\nReply-To: replies@example.test\n\nThe project review is on Thursday.".into()),
+        confirm_label: Some("Send email".into()),
+        always: true,
+        danger: false,
+    });
+    shell.ai.event(event);
+    (shell, reply.unwrap())
+}
+
+#[test]
+fn narrow_split_opens_compact_approval_and_back_shows_list_header_notice() {
+    let (mut shell, reply) = compact_approval_fixture();
+    shell.responsive = layout::Responsive::at(820.0);
+    assert!(!shell.list_only());
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    assert!(shell.ai.width_hidden);
+    assert!(shell.ai_compact_approval_open());
+    assert!(shell.list_shown());
+    assert!(!shell.reader_shown());
+    assert!(!shell.ai_approval_notice_open());
+
+    let frame = shell.layout_frame(820.0, 620.0, &shell.m);
+    assert!(shell.ai_compact_approval_active(&frame));
+    assert_eq!(shell.ai_surface(&frame), Some(frame.reader));
+    assert!(!shell.ai_rail_dot(&frame));
+
+    // Going back to the message keeps the approval pending and shows the list-header notice + rail dot.
+    shell.ai.compact_approval = false;
+    assert!(!shell.ai_compact_approval_open());
+    assert!(shell.reader_shown());
+    assert!(shell.ai_approval_notice_open());
+    assert!(shell.approval_notice_h() >= 34.0);
+    assert!(shell.ai_rail_dot(&frame));
+    assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    // List body shifts down by the approval notice height.
+    let body_with_notice = shell.list_body(&frame);
+    let notice_h = shell.approval_notice_h();
+    assert!((body_with_notice.y - (frame.list.y + shell.m.pane_head + notice_h)).abs() < 0.5);
+
+    // Drawing the notice registers HeadPart::ApprovalReview inside the notice row.
+    let mut bmp = mdshared_text::Bitmap::new(820, 620);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let notice_row = Rect::new(frame.list.x, frame.list.y + shell.m.pane_head, frame.list.w, notice_h);
+    shell.head_geo.clear();
+    shell.draw_approval_notice(&mut painter, notice_row);
+    let review_rect = shell.head_rect(list_head::HeadPart::ApprovalReview).expect("Review button rect");
+    assert!(review_rect.x >= notice_row.x && review_rect.right() <= notice_row.right());
+    assert!(review_rect.y >= notice_row.y && review_rect.bottom() <= notice_row.bottom());
+
+    // Widening back restores the wide panel and clears compact mode.
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN + 16.0));
+    assert!(!shell.ai.width_hidden);
+    assert!(!shell.ai.compact_approval);
+    assert!(shell.ai.view.reveal_pending);
+    assert!(shell.reader_shown());
+    assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Empty));
+}
+
+#[test]
+fn compact_approval_fits_smallest_window_and_150_percent_text_light_and_dark() {
+    use crate::ui::code_dialog::InputTime;
+    for &dark in &[false, true] {
+        for &font_size in &["medium", "xx-large"] {
+            let (mut shell, reply) = compact_approval_fixture();
+            let mut prefs = crate::settings::Settings::load();
+            prefs.prefs.insert("fontSize".into(), json!(font_size));
+            shell.m.apply_readability(&prefs);
+            let text_scale = shell.m.text_scale;
+            if font_size == "xx-large" { assert!(text_scale >= 1.45, "expected ~150% text scale, got {text_scale}"); }
+            shell.col = crate::ui::metrics::Colours::new(dark);
+            shell.responsive = layout::Responsive::at(520.0);
+            assert!(shell.list_only());
+            assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+
+            // List-only mode: when compact_approval is closed, list + approval notice show.
+            shell.ai.compact_approval = false;
+            assert!(shell.list_shown());
+            assert!(shell.ai_approval_notice_open());
+            let mut frame = shell.layout_frame(520.0, 480.0, &shell.m);
+            frame.list = frame.content;
+            frame.reader = frame.content;
+            let notice_h = shell.approval_notice_h();
+            let notice_row = Rect::new(frame.list.x, frame.list.y + shell.m.pane_head, frame.list.w, notice_h);
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+            shell.head_geo.clear();
+            shell.draw_approval_notice(&mut painter, notice_row);
+            let review = shell.head_rect(list_head::HeadPart::ApprovalReview).expect("Review button at 520x480");
+            assert!(review.w >= 40.0 && review.h >= 20.0);
+            assert!(review.x >= notice_row.x && review.right() <= notice_row.right());
+
+            // Opening compact approval fills the content area and hides the list.
+            shell.ai.compact_approval = true;
+            assert!(!shell.list_shown());
+            assert!(!shell.reader_shown());
+            assert_eq!(shell.ai_surface(&frame), Some(frame.reader));
+
+            let now = Instant::now();
+            shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+            let back = shell.ai.view.rect(Hit::CompactBack).expect("Back button");
+            assert!(back.x >= frame.reader.x && back.right() <= frame.reader.right());
+
+            // Scroll to bottom so HTML links, Approve and Skip are fully inside the viewport.
+            shell.ai.compact_scroll = shell.ai.compact_scroll_max;
+            shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+            assert!(shell.ai.view.rect(Hit::HtmlLinks(0)).is_some());
+            let approve = shell.ai.view.rect(Hit::Approve(0)).expect("Approve button visible after scroll");
+            let skip = shell.ai.view.rect(Hit::Skip(0)).expect("Skip button visible after scroll");
+            assert!(approve.x >= frame.reader.x && approve.right() <= frame.reader.right());
+            assert!(skip.x >= frame.reader.x && skip.right() <= frame.reader.right());
+            assert!(approve.bottom() <= frame.reader.bottom() + 0.5);
+            assert!(skip.bottom() <= frame.reader.bottom() + 0.5);
+            // Approve and Skip must never overlap.
+            let overlap = approve.x < skip.right() && skip.x < approve.right()
+                && approve.y < skip.bottom() && skip.y < approve.bottom();
+            assert!(!overlap, "Approve and Skip must not overlap at 520x480 scale={text_scale} dark={dark}");
+
+            // Hardware input guard: buttons are NOT ready before settled hardware input after 2-frame paint.
+            let (_, samples) = shell.ai.view.record_geometry(frame.reader, frame.reader, vec![], false);
+            assert!(samples.iter().any(|(h, _)| *h == Hit::Approve(0)));
+            assert!(samples.iter().any(|(h, _)| *h == Hit::Skip(0)));
+            let t0 = now;
+            let guard = Duration::from_millis(500);
+            assert!(!shell.ai.view.action_ready(Hit::Approve(0), Some(InputTime::new(t0, Some(100))), guard));
+            shell.ai.view.card_presented(true, samples.iter().map(|&(h, r)| (h, r, true)), InputTime::new(t0, Some(100)));
+            shell.ai.view.card_presented(true, samples.iter().map(|&(h, r)| (h, r, true)), InputTime::new(t0, Some(100)));
+            assert!(!shell.ai.view.action_ready(Hit::Approve(0), Some(InputTime::new(t0 + Duration::from_millis(200), Some(300))), guard));
+            assert!(shell.ai.view.action_ready(Hit::Approve(0), Some(InputTime::new(t0 + Duration::from_millis(600), Some(700))), guard));
+
+            // Expanding HTML links increases scroll extent cleanly.
+            let before_max = shell.ai.compact_scroll_max;
+            shell.ai.log.toggle_links(0);
+            shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+            assert!(shell.ai.compact_scroll_max > before_max);
+
+            // AccessKit exposes Approve and Skip without Action::Click (hardware guard preserved).
+            let mut tree = mdshared_ui::a11y::Tree::new(mdshared_ui::a11y::id("test"));
+            let (region, _) = shell.ai.accessibility_tree(frame.reader, 1.0, true, false, &mut tree);
+            tree.add(tree.root(), mdshared_ui::a11y::window("Test", 1.0, vec![region]));
+            let update = tree.end(tree.root());
+            let approve_node = update.nodes.iter().find(|(_, n)| n.label() == Some("Send email")).expect("Approve a11y node");
+            assert!(!approve_node.1.supports_action(mdshared_ui::a11y::accesskit::Action::Click));
+            let back_node = update.nodes.iter().find(|(_, n)| n.label() == Some("Back to message")).expect("Back a11y node");
+            assert!(back_node.1.supports_action(mdshared_ui::a11y::accesskit::Action::Click));
+
+            // Answering Skip resolves the approval cleanly.
+            shell.ai.log.answer(0, false);
+            assert_eq!(reply.try_recv(), Ok(false));
+            assert!(shell.ai.log.pending.is_none());
+        }
+    }
+}
+
+#[test]
+fn pr90_m1_compact_account_uses_resolved_sending_account_and_omits_when_absent() {
+    let (mut shell, _) = compact_approval_fixture();
+    shell.accounts = vec![
+        Account {
+            name: "Personal".into(),
+            email: "personal@example.com".into(),
+            unread: 1,
+            login: crate::oauth::LoginId::from_entry(&json!({"key": "demo:0", "url": "https://demo.invalid", "user": "personal@example.com"})),
+            needs_attention: false,
+            demo_index: Some(0),
+        },
+        Account {
+            name: "Sales Team".into(),
+            email: "sales@example.test".into(),
+            unread: 0,
+            login: crate::oauth::LoginId::from_entry(&json!({"key": "demo:1", "url": "https://demo.invalid", "user": "sales@example.test"})),
+            needs_attention: false,
+            demo_index: Some(1),
+        },
+    ];
+    shell.active = 0; // Active account is personal@example.com
+
+    // Sending account differs from active account -> must show sales@example.test, never personal@example.com.
+    let mut card = Approval {
+        description: "Send update".into(),
+        account: Some("sales@example.test".into()),
+        details: Some("Body".into()),
+        html_links: None,
+        html_link_count: None,
+        confirm_label: "Send email".into(),
+        danger: false,
+        reply: None,
+    };
+    assert_eq!(shell.compact_account_display(&card), Some(("Sales Team".into(), "sales@example.test".into())));
+
+    // Sending account not in self.accounts still renders its resolved address, not active account.
+    card.account = Some("alias@other.example".into());
+    assert_eq!(shell.compact_account_display(&card), Some(("alias@other.example".into(), "alias@other.example".into())));
+
+    // Action with no single account omits the Account row completely.
+    card.account = None;
+    assert_eq!(shell.compact_account_display(&card), None);
+
+    // Drawing with vs without account: omitting Account reduces vertical extent cleanly.
+    shell.responsive = layout::Responsive::at(520.0);
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    let mut frame = shell.layout_frame(520.0, 480.0, &shell.m);
+    frame.reader = frame.content;
+    let mut bmp = mdshared_text::Bitmap::new(520, 480);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let now = Instant::now();
+    shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+    let max_with_account = shell.ai.compact_scroll_max;
+
+    if let Row::Approval { card, .. } = &mut shell.ai.log.rows[0].row {
+        card.account = None;
+    }
+    shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, now);
+    let max_without_account = shell.ai.compact_scroll_max;
+    assert!(max_without_account < max_with_account || max_with_account == 0.0);
+}
+
+#[test]
+fn pr90_l3_second_approval_after_back_does_not_reopen_compact_view_and_redraws_on_chrome_change() {
+    let make_approval = |desc: &str| {
+        approval_event(desc, tools::Approve {
+            report_after: false,
+            account: Some("robin@example.com".into()),
+            html_links: None,
+            html_link_count: None,
+            name: "send_message",
+            details: None,
+            confirm_label: Some("Send email".into()),
+            always: true,
+            danger: false,
+        })
+    };
+
+    // Split narrow (820 px): first approval opens compact view & requests full redraw.
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.responsive = layout::Responsive::at(820.0);
+    shell.ai.open = true;
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    let frame = shell.layout_frame(820.0, 620.0, &shell.m);
+
+    let (ev_a, _rx_a) = make_approval("Approval A");
+    assert!(shell.ai_apply_event_batch(vec![ev_a], &frame), "first approval changes chrome -> full redraw");
+    assert!(shell.ai.compact_approval);
+    assert_eq!(shell.ai.log.pending, Some(0));
+
+    // User presses Back on approval A.
+    shell.ai.compact_approval = false;
+    assert!(shell.ai_approval_notice_open());
+    assert!(shell.ai_rail_dot(&frame));
+
+    // Approval B arrives while approval A is still pending -> MUST NOT reopen compact view.
+    let (ev_b, _rx_b) = make_approval("Approval B");
+    let _ = shell.ai_apply_event_batch(vec![ev_b], &frame);
+    assert!(!shell.ai.compact_approval, "approval B arriving after Back on A must not reopen compact view");
+    assert_eq!(shell.ai.log.pending, Some(0));
+
+    // List-only narrow (520 px, !reading): first approval keeps compact_approval closed and requests full redraw for header/rail dot.
+    let mut narrow = Shell::new(true);
+    narrow.session = Session::Demo { account: 0 };
+    narrow.responsive = layout::Responsive::at(520.0);
+    narrow.ai.open = true;
+    assert!(narrow.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    let mut frame_520 = narrow.layout_frame(520.0, 480.0, &narrow.m);
+    frame_520.list = frame_520.content;
+    frame_520.reader = frame_520.content;
+    let (ev_c, _rx_c) = make_approval("Approval C");
+    assert!(narrow.ai_apply_event_batch(vec![ev_c], &frame_520), "list-only notice/dot change must request full redraw");
+    assert!(!narrow.ai.compact_approval);
+    assert!(narrow.ai_approval_notice_open());
+    assert!(narrow.ai_rail_dot(&frame_520));
+}
+
+#[test]
+fn pr90_l4_compact_wheel_scrolls_only_compact_view_and_not_hidden_wide_transcript() {
+    let (mut shell, _) = compact_approval_fixture();
+    shell.responsive = layout::Responsive::at(520.0);
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    // Give the hidden wide transcript plenty of scrollable content at a non-zero offset.
+    shell.ai.log.feed.set_view(200.0);
+    for _ in 0..5 {
+        let row = shell.ai.log.push(Row::User { text: "Message".into(), passage: String::new() });
+        shell.ai.log.feed.set_height(row, 100.0);
+    }
+    shell.ai.log.feed.scroll_to(120.0);
+    let feed_before = shell.ai.log.feed.scroll();
+
+    // Draw compact approval at 520x480 with large text so compact_scroll_max > 0.
+    let mut prefs = crate::settings::Settings::load();
+    prefs.prefs.insert("fontSize".into(), json!("xx-large"));
+    shell.m.apply_readability(&prefs);
+    let mut frame = shell.layout_frame(520.0, 480.0, &shell.m);
+    frame.reader = frame.content;
+    let mut bmp = mdshared_text::Bitmap::new(520, 480);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, Instant::now());
+    assert!(shell.ai.compact_scroll_max > 0.0);
+
+    let body = shell.ai.view.body;
+    assert!(shell.ai_compact_wheel((body.cx(), body.cy()), -40.0));
+    assert!(shell.ai.compact_scroll > 0.0);
+    assert_eq!(shell.ai.log.feed.scroll(), feed_before, "compact wheel must not scroll hidden wide transcript");
+}
+
+#[test]
+fn pr90_l5_zero_html_links_hides_disclosure_in_compact_view() {
+    let (mut shell, _) = compact_approval_fixture();
+    shell.responsive = layout::Responsive::at(520.0);
+    assert!(shell.ai.sync_width(layout::ASSISTANT_MIN - 1.0));
+    if let Row::Approval { card, .. } = &mut shell.ai.log.rows[0].row {
+        card.html_links = Some("No links in the HTML body.".into());
+        card.html_link_count = Some(0);
+    }
+    let Row::Approval { card, .. } = &shell.ai.log.rows[0].row else { unreachable!(); };
+    assert_eq!(Shell::compact_html_links(card), None);
+
+    // Even without explicit count, the placeholder string must not produce "HTML links (1)".
+    let mut fallback = Approval {
+        description: "Send".into(),
+        account: None,
+        details: None,
+        html_links: Some("No links in the HTML body.".into()),
+        html_link_count: None,
+        confirm_label: "Send email".into(),
+        danger: false,
+        reply: None,
+    };
+    assert_eq!(Shell::compact_html_links(&fallback), None);
+    fallback.html_links = Some("Agenda\nhttps://example.test/a".into());
+    assert_eq!(Shell::compact_html_links(&fallback), Some(("Agenda\nhttps://example.test/a", 1)));
+
+    let mut frame = shell.layout_frame(520.0, 480.0, &shell.m);
+    frame.reader = frame.content;
+    let mut bmp = mdshared_text::Bitmap::new(520, 480);
+    let mut gfx = mdshared_ui::gfx::Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    shell.draw_compact_approval_in(&mut painter, frame.reader, (0.0, 0.0), false, Instant::now());
+    assert!(shell.ai.view.rect(Hit::HtmlLinks(0)).is_none(), "zero-link HTML body must not render HTML links disclosure");
+}
+
+#[test]
+fn pr90_l6_ordinary_send_uses_accent_and_send_email_while_staying_always_confirm() {
+    use tools::fake;
+    let store = fake::store()
+        .mailbox("a", json!({"id": "drafts", "name": "Drafts", "role": "drafts"}))
+        .mailbox("a", json!({"id": "sent", "name": "Sent", "role": "sent"}))
+        .identity("a", json!({"id": "i1", "name": "Primary", "email": "me@example.test"}))
+        .identity("a", json!({"id": "i2", "name": "Sales", "email": "sales@example.test"}));
+    let host = Arc::new(fake::TestHost::new(false));
+    let settings = config::Settings { actions: config::Actions::Auto, ..Default::default() };
+    let ctx = tools::Ctx::new(&settings, host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let send_call = ai::ToolCall {
+        id: "send".into(),
+        name: "send_message".into(),
+        args: json!({"from": "sales@example.test", "to": ["r@example.test"], "subject": "Hi", "body": "Plain text only"}),
+        invalid: false,
+    };
+    tools::run_tool(&send_call, &ctx).unwrap();
+    let asked = host.asked();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].always, "send_message must always require explicit confirmation even in Auto mode");
+    assert!(!asked[0].danger, "ordinary send_message must use accent styling, not danger styling");
+    assert_eq!(asked[0].confirm_label.as_deref(), Some("Send email"));
+    assert_eq!(asked[0].account.as_deref(), Some("sales@example.test"));
+    assert_eq!(asked[0].html_links, None);
+    assert_eq!(asked[0].html_link_count, None);
+
+    // Genuinely destructive actions still use danger styling and always require confirmation.
+    let del_call = ai::ToolCall {
+        id: "del".into(),
+        name: "delete_messages".into(),
+        args: json!({"ids": [fake::message("M1")]}),
+        invalid: false,
+    };
+    let _ = tools::run_tool(&del_call, &ctx);
+    let asked = host.asked();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1].always && asked[1].danger, "delete_messages must keep danger styling");
+}
+
+#[test]
+fn pr90_m1_recheck_vacation_approval_has_no_account_row() {
+    use tools::fake;
+    let store = fake::store();
+    store.override_call(|calls| {
+        let mut out = Vec::new();
+        for call in calls.as_array()? {
+            match call[0].as_str() {
+                Some("VacationResponse/get") => out.push(json!([
+                    "VacationResponse/get",
+                    {"accountId": "a", "state": "v1", "list": [{"id": "singleton", "isEnabled": false}]},
+                    call[2]
+                ])),
+                _ => return None,
+            }
+        }
+        Some(Ok(out))
+    });
+    let mut client = store.client("a");
+    client.caps.push("urn:ietf:params:jmap:vacationresponse".into());
+    client.session["capabilities"]["urn:ietf:params:jmap:vacationresponse"] = json!({});
+    client.session["accounts"]["a"]["accountCapabilities"]["urn:ietf:params:jmap:vacationresponse"] = json!({});
+    client.session["primaryAccounts"]["urn:ietf:params:jmap:vacationresponse"] = json!("a");
+    client.set_live_session(client.session.clone());
+    let mail = Arc::new(tools::mail::MailStore::new(vec![Login::new(client.scoped("a"))], vec![]));
+    let host = Arc::new(fake::TestHost::new(false));
+    let settings = config::Settings { actions: config::Actions::Ask, ..Default::default() };
+    let ctx = tools::Ctx::new(&settings, host.clone(), mail, Cancel::new());
+    let call = ai::ToolCall {
+        id: "vac".into(),
+        name: "set_vacation".into(),
+        args: json!({
+            "enabled": true,
+            "subject": "Out of office",
+            "body": "Back on Monday.",
+            "from_date": "2035-07-10T00:00:00Z",
+            "to_date": "2035-07-12T00:00:00Z"
+        }),
+        invalid: false,
+    };
+    tools::run_tool(&call, &ctx).unwrap();
+    let asked = host.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].account, None, "set_vacation approval must not use _prepared.from ISO timestamp as Account");
+
+    let (shell, _) = compact_approval_fixture();
+    let card = Approval {
+        description: asked[0].description.clone(),
+        account: asked[0].account.clone(),
+        details: asked[0].details.clone(),
+        html_links: asked[0].html_links.clone(),
+        html_link_count: asked[0].html_link_count,
+        confirm_label: asked[0].confirm_label.clone().unwrap_or_else(|| "Do it".into()),
+        danger: asked[0].danger,
+        reply: None,
+    };
+    assert_eq!(shell.compact_account_display(&card), None, "vacation approval must omit Account row");
+}
+
+#[test]
+fn pr90_m1_recheck_wildcard_identity_resolves_to_login_address() {
+    use tools::fake;
+    let store = fake::store()
+        .mailbox("a", json!({"id": "drafts", "name": "Drafts", "role": "drafts"}))
+        .mailbox("a", json!({"id": "sent", "name": "Sent", "role": "sent"}))
+        .identity("a", json!({"id": "w1", "name": "Robin", "email": "*@example.test"}));
+    let mut client = store.client("a");
+    client.username = "robin@example.test".into();
+    let mail = Arc::new(tools::mail::MailStore::new(vec![Login::new(client.scoped("a"))], vec![]));
+    let host = Arc::new(fake::TestHost::new(false));
+    let settings = config::Settings { actions: config::Actions::Ask, ..Default::default() };
+    let ctx = tools::Ctx::new(&settings, host.clone(), mail, Cancel::new());
+    let call = ai::ToolCall {
+        id: "wild".into(),
+        name: "send_message".into(),
+        args: json!({"from": "w1", "to": ["r@example.test"], "subject": "Wildcard", "body": "Hello"}),
+        invalid: false,
+    };
+    tools::run_tool(&call, &ctx).unwrap();
+    let asked = host.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].account.as_deref(), Some("robin@example.test"),
+        "wildcard identity must resolve to login address, not raw *@example.test");
+}
+
+#[test]
+fn pr90_m1_recheck_send_reply_forward_and_draft_keep_resolved_account() {
+    use tools::fake;
+    let original = fake::email("orig", "inbox", "ada@example.test", "sales@example.test", "Q3",
+        "2026-12-01T10:00:00Z", "Original body", &[]);
+    let store = fake::store()
+        .mailbox("a", json!({"id": "drafts", "name": "Drafts", "role": "drafts"}))
+        .mailbox("a", json!({"id": "sent", "name": "Sent", "role": "sent"}))
+        .identity("a", json!({"id": "i1", "name": "Primary", "email": "me@example.test"}))
+        .identity("a", json!({"id": "i2", "name": "Sales", "email": "sales@example.test"}))
+        .email("a", original);
+    let host = Arc::new(fake::TestHost::new(false));
+    let settings = config::Settings { actions: config::Actions::Ask, ..Default::default() };
+    let ctx = tools::Ctx::new(&settings, host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+
+    for (name, args) in [
+        ("send_message", json!({"from": "sales@example.test", "to": ["r@example.test"], "subject": "New", "body": "Hi"})),
+        ("send_message", json!({"replyTo": fake::message("orig"), "body": "Reply body"})),
+        ("send_message", json!({"forward": fake::message("orig"), "from": "sales@example.test", "to": ["r@example.test"], "body": "Fwd"})),
+        ("save_draft", json!({"from": "sales@example.test", "to": ["r@example.test"], "subject": "Draft", "body": "Draft body"})),
+    ] {
+        let call = ai::ToolCall { id: name.into(), name: name.into(), args, invalid: false };
+        tools::run_tool(&call, &ctx).unwrap();
+    }
+    let asked = host.asked();
+    assert_eq!(asked.len(), 4);
+    for (i, card) in asked.iter().enumerate() {
+        assert_eq!(card.account.as_deref(), Some("sales@example.test"), "case {i} must preserve resolved sending account");
+    }
 }

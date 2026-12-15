@@ -530,8 +530,10 @@ pub struct Asked {
     pub always: bool,
     pub danger: bool,
     pub confirm_label: Option<String>,
+    pub account: Option<String>,
     pub details: Option<String>,
     pub html_links: Option<String>,
+    pub html_link_count: Option<usize>,
 }
 
 /// A [`Host`] that answers every card the same way and remembers them.
@@ -562,8 +564,10 @@ impl Host for TestHost {
             always: opts.always,
             danger: opts.danger,
             confirm_label: opts.confirm_label.clone(),
+            account: opts.account.clone(),
             details: opts.details.clone(),
             html_links: opts.html_links.clone(),
+            html_link_count: opts.html_link_count,
         });
         if let Some(c) = &self.cancel_on_approve {
             c.cancel();

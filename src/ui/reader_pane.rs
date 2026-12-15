@@ -674,6 +674,8 @@ struct Geo {
     hidden_tools: &'static [Tool],
     /// The other parts, on screen.
     parts: Vec<(Part, Rect)>,
+    /// Each drawn banner's key and on-screen rectangle.
+    banners: Vec<(String, Rect)>,
     detail_values: Vec<DetailValue>,
     /// The HTML view's slot, on screen (clipped to the view).
     web: Option<Rect>,
@@ -1985,6 +1987,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let old_card_bodies = std::mem::take(&mut rd.geo.card_bodies);
     rd.geo.view = view;
     rd.geo.parts.clear();
+    rd.geo.banners.clear();
     rd.geo.detail_values.clear();
     rd.geo.attachment_tips.clear();
     rd.geo.web = None;
@@ -2080,10 +2083,17 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         }
         bar
     }).collect();
+    // Reclaim the avatar gutter on very narrow panes so banner titles do not clip with wider fonts.
+    let (bar_x, bar_w) = if bw < 220.0 {
+        let left = if conv { pad + 15.0 } else { pad };
+        (left, (w - 2.0 * left).max(80.0))
+    } else {
+        (bx, bw)
+    };
     let mut bar_rects = Vec::new();
     for (bar, b) in bars.iter().zip(&rd.banners) {
-        let h = bar.height(p, bw) + if row_of(b) { 44.0 } else { 0.0 };
-        bar_rects.push(Rect::new(bx, y, bw, h));
+        let h = bar.height(p, bar_w) + if row_of(b) { 44.0 } else { 0.0 };
+        bar_rects.push(Rect::new(bar_x, y, bar_w, h));
         y += h + 8.0;
     }
     if !bars.is_empty() { y += 4.0; }
@@ -2356,6 +2366,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 _ => None,
             };
             infobar::draw_infobar_with(p, &pal, *r, bar, infobar::Look { hover, high_contrast: look.high_contrast, ..Default::default() });
+            rd.geo.banners.push((rd.banners[i].key.clone(), to_screen(*r)));
             let parts = bar.parts(p, *r);
             for (id, ar) in &parts.actions { rd.geo.parts.push((Part::Banner(i as u8, *id as u8), to_screen(*ar))); }
             if let Some(c) = parts.close { rd.geo.parts.push((Part::BannerClose(i as u8), to_screen(c))); }
@@ -4314,42 +4325,95 @@ mod tests {
         assert_eq!(title, "Phishing warning");
         assert!(message.contains("Its links are turned off."), "message={message:?}");
         let bar = InfoBar::new(severity, title.clone(), message.clone()).closable(false);
+        let single_bar = InfoBar::new(severity, title.clone(), "Short.").closable(false);
+        let title_only_bar = InfoBar::new(severity, title.clone(), "").closable(false);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let cols = Colours::new(false);
-        let m = Metrics::DEFAULT;
-        // Single-line reference height at wide width (1280x800 reader pane ~740px -> bw ~640px).
-        let mut wide_bmp = mdshared_text::Bitmap::new(740, 480);
-        let mut wide_p = Painter::new(&mut wide_bmp, &mut gfx, 1.0);
-        let wide_bw = 640.0;
-        let wide_h = bar.height(&mut wide_p, wide_bw);
-        // Narrow 520x480 reader pane widths (list-only ~416px -> bw ~316px; tighter ~260px -> bw ~180px).
-        for (pane_w, bw) in [(416_u32, 316.0_f32), (260_u32, 180.0_f32)] {
-            let mut bmp = mdshared_text::Bitmap::new(pane_w, 480);
-            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-            let title_w = p.measure(Face::Semibold, 13.0, &title);
-            let text_w = (bw - 48.0).max(0.0);
-            assert!(title_w <= text_w, "pane_w={pane_w}: title {title_w}px overflows {text_w}px");
-            let narrow_h = bar.height(&mut p, bw);
-            assert!(narrow_h > wide_h, "pane_w={pane_w}: expected wrapped height {narrow_h} > single-line {wide_h}");
-            // Verify full reader_pane::draw renders the banner without panicking and paints ink on the lower wrapped line.
-            let mut rd = Reader::default();
-            rd.head = Some(head_of(&msg, &["robin@example.com".into()]));
-            rd.shown = Shown::Ready;
-            rd.banners = vec![BannerView { key: phish.id.clone(), severity, title: title.clone(), message: message.clone(), actions: actions.clone(), closable: false }];
-            let look = Look {
-                toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: false, pointer_in: false,
-                high_contrast: false, labels: false, quick_reply: false, blocked_tools: Vec::new(),
-                selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank,
-            };
-            let sender_look = crate::ui::senders::Look {
-                access: crate::avatars::Access::read(),
-                client: None, scope: String::new(), pictures: false, junk_folder: false,
-                contacts_loading: false, high_contrast: false,
-            };
-            draw(&mut p, &cols, &m, Rect::new(0.0, 0.0, pane_w as f32, 480.0), &mut rd, &look, &sender_look);
-            let bg = [cols.pal.page[0], cols.pal.page[1], cols.pal.page[2]];
-            let drawn = bmp.pixels.chunks_exact(4).any(|px| px[..3] != bg);
-            assert!(drawn, "pane_w={pane_w}: reader_pane drew nothing");
+        let look = Look {
+            toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: false, pointer_in: false,
+            high_contrast: false, labels: false, quick_reply: false, blocked_tools: Vec::new(),
+            selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank,
+        };
+        let sender_look = crate::ui::senders::Look {
+            access: crate::avatars::Access::read(),
+            client: None, scope: String::new(), pictures: false, junk_folder: false,
+            contacts_loading: false, high_contrast: false,
+        };
+        for dark in [false, true] {
+            let cols = Colours::new(dark);
+            for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
+                let mut m = Metrics::DEFAULT;
+                m.apply_readability(&crate::settings::Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
+                let pane_h: u32 = 480;
+                // Normal 1280x800 reader pane (~740px) and narrow 520x480 reader pane widths (416px list-only, 260px tight).
+                for pane_w in [740_u32, 416_u32, 260_u32] {
+                    let mut bmp = mdshared_text::Bitmap::new(pane_w, pane_h);
+                    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                    let mut rd = Reader {
+                        head: Some(head_of(&msg, &["robin@example.com".into()])),
+                        shown: Shown::Ready,
+                        banners: vec![BannerView {
+                            key: phish.id.clone(), severity, title: title.clone(),
+                            message: message.clone(), actions: actions.clone(), closable: false,
+                        }],
+                        ..Default::default()
+                    };
+                    let area = Rect::new(0.0, 0.0, pane_w as f32, pane_h as f32);
+                    draw(&mut p, &cols, &m, area, &mut rd, &look, &sender_look);
+
+                    // Assert the banner's actual bounds placed by production reader_pane::draw.
+                    let banner = rd.geo.banners.iter().find(|(k, _)| k == "phish")
+                        .unwrap_or_else(|| panic!("pane_w={pane_w} {scale_label} dark={dark}: missing phishing banner rect")).1;
+                    assert!(banner.x >= area.x && banner.right() <= area.right(),
+                        "pane_w={pane_w} {scale_label} dark={dark}: banner {banner:?} overflows horizontally");
+                    assert!(banner.y >= rd.geo.view.y && banner.bottom() <= rd.geo.view.bottom(),
+                        "pane_w={pane_w} {scale_label} dark={dark}: banner {banner:?} overflows view {:?}", rd.geo.view);
+                    let body_screen_y = rd.geo.view.y + rd.geo.body.y - rd.scroll.offset().1 as f32;
+                    assert!(banner.bottom() <= body_screen_y,
+                        "pane_w={pane_w} {scale_label} dark={dark}: banner bottom {} overlaps body top {body_screen_y}", banner.bottom());
+
+                    let expected_h = bar.height(&mut p, banner.w);
+                    let single_h = single_bar.height(&mut p, banner.w);
+                    assert!((banner.h - expected_h).abs() <= 1.0,
+                        "pane_w={pane_w} {scale_label} dark={dark}: banner height {} != expected {expected_h}", banner.h);
+                    let title_w = p.measure(Face::Semibold, 13.0, &title);
+                    let text_w = (banner.w - 48.0).max(0.0);
+                    assert!(title_w <= text_w, "pane_w={pane_w} {scale_label}: title {title_w}px overflows {text_w}px");
+                    if pane_w <= 416 {
+                        assert!(banner.h > single_h,
+                            "pane_w={pane_w} {scale_label} dark={dark}: expected wrapped height {} > single-line {single_h}", banner.h);
+                    }
+
+                    // Render a title-only InfoBar at the exact same banner rect and verify that
+                    // the lower wrapped line band contains message ink distinct from the chrome/fill.
+                    let mut ref_bmp = mdshared_text::Bitmap::new(pane_w, pane_h);
+                    ref_bmp.clear(cols.pal.page);
+                    {
+                        let mut ref_p = Painter::new(&mut ref_bmp, &mut gfx, 1.0);
+                        infobar::draw_infobar_with(&mut ref_p, &cols.pal, banner, &title_only_bar, infobar::Look::default());
+                    }
+                    let x0 = (banner.x + 36.0).ceil().max(0.0) as usize;
+                    let x1 = (banner.right() - 10.0).floor().min(pane_w as f32) as usize;
+                    let y0 = if banner.h > single_h {
+                        (banner.bottom() - 22.0).max(banner.y + single_h - 6.0).ceil() as usize
+                    } else {
+                        (banner.bottom() - 24.0).max(banner.y + 24.0).ceil() as usize
+                    };
+                    let y1 = (banner.bottom() - 6.0).floor().min(pane_h as f32) as usize;
+                    assert!(x0 < x1 && y0 < y1, "pane_w={pane_w} {scale_label}: empty last-line band x={x0}..{x1} y={y0}..{y1}");
+                    let mut last_line_ink = 0usize;
+                    let stride = pane_w as usize * 4;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let off = y * stride + x * 4;
+                            if bmp.pixels[off..off + 3] != ref_bmp.pixels[off..off + 3] {
+                                last_line_ink += 1;
+                            }
+                        }
+                    }
+                    assert!(last_line_ink > 0,
+                        "pane_w={pane_w} {scale_label} dark={dark}: no message ink painted in last wrapped line band x={x0}..{x1} y={y0}..{y1} of {banner:?}");
+                }
+            }
         }
     }
     fn narrowing_a_scrolled_plain_text_message_keeps_the_top_line_at_standard_and_large_text() {

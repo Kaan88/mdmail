@@ -608,7 +608,7 @@ impl Session {
         let root = approval_dir(&executable.path);
         let Some(ctx) = ctx else { return authorize_in(executable, &root, cancel, None); };
         let mut ask = |path: &Path| ctx.host.approve(CLAUDE_APPROVAL_TEXT,
-            Approve { report_after: false, html_links: None, name: "Claude executable", details: Some(path.to_string_lossy().into_owned()),
+            Approve { report_after: false, account: None, html_links: None, html_link_count: None, name: "Claude executable", details: Some(path.to_string_lossy().into_owned()),
                 confirm_label: Some("Run executable".into()), always: true, danger: true }, cancel);
         authorize_in(executable, &root, cancel, Some(&mut ask))
     }
