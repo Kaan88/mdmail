@@ -194,8 +194,9 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
                 p.rbox(tag, 4.0, mix(pal.page, pal.accent, 0.12));
                 p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
             }
-            if !data.desc.is_empty() {
-                p.text(Face::Ui, 12.0, x, y + 18.0, &data.desc, pal.muted, w);
+            let desc = page.section_desc(&data.label, &data.desc);
+            if !desc.is_empty() {
+                p.text(Face::Ui, 12.0, x, y + 18.0, &desc, pal.muted, w);
             }
         } else if data.key == "server.sec.shown" {
             let green = green(pal);

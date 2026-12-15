@@ -199,6 +199,8 @@ pub const LIGHTNING: &str = "M9 1.5L3.5 9H8l-1 5.5L12.5 7H8z";
 /// docs/mockups/icons.css
 pub const MONITOR: &str = "M2 3h12a.5 .5 0 0 1 .5 .5v7.5a.5 .5 0 0 1-.5 .5H2a.5 .5 0 0 1-.5-.5V3.5A.5 .5 0 0 1 2 3zM6 14h4M8 11.5V14";
 /// docs/mockups/icons.css
+pub const CLOUD: &str = "M4.5 12.5a3 3 0 0 1-.3-6 4 4 0 0 1 7.6-.5A3.2 3.2 0 0 1 11.5 12.5z";
+/// docs/mockups/icons.css
 pub const TASK: &str = "M3 2.5h10a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H3a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM5 8.2l2.2 2.2L11 6";
 /// docs/mockups/icons.css
 pub const VERIFIED: &str = "M8 1.5l1.6 1.2 2-.1.6 1.9 1.6 1.2-.7 1.9.7 1.9-1.6 1.2-.6 1.9-2-.1L8 14.5l-1.6-1.2-2 .1-.6-1.9-1.6-1.2.7-1.9-.7-1.9 1.6-1.2.6-1.9 2 .1zM5.6 8.1l1.6 1.6 3.2-3.2";

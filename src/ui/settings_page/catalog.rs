@@ -346,6 +346,18 @@ pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECU
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
 
+/// The one plain line under a settings page's title stating where its settings are usually kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StorageStatement {
+    pub(super) icon: &'static str,
+    pub(super) text: &'static str,
+}
+
+pub(super) const AI_MEMORY_STATEMENT: StorageStatement = StorageStatement {
+    icon: crate::ui::icons::MONITOR,
+    text: "Kept on this computer. Also synced through your account’s Stalwart Files when Device sync is on.",
+};
+
 impl Scope {
     pub(super) fn note(self) -> &'static str {
         match self {
@@ -353,6 +365,32 @@ impl Scope {
             Self::Synced => "Synced across your devices",
             Self::Account => "For this account only",
             Self::SyncedAccount => "Synced for this account",
+        }
+    }
+
+    pub(super) fn section_note(self) -> &'static str {
+        match self {
+            Self::Device => "Kept on this computer.",
+            Self::Synced => "Synced across your devices.",
+            Self::Account => "Saved with your account.",
+            Self::SyncedAccount => "Synced for this account.",
+        }
+    }
+
+    pub(super) fn page_statement(self) -> StorageStatement {
+        match self {
+            Self::Device => StorageStatement {
+                icon: crate::ui::icons::MONITOR,
+                text: "Kept on this computer.",
+            },
+            Self::Synced | Self::SyncedAccount => StorageStatement {
+                icon: crate::ui::icons::CLOUD,
+                text: "Saved with your account, synced to your devices.",
+            },
+            Self::Account => StorageStatement {
+                icon: crate::ui::icons::CLOUD,
+                text: "Saved with your account.",
+            },
         }
     }
 }
@@ -445,6 +483,85 @@ impl<'a> Scopes<'a> {
         [Account, SyncedAccount, Synced, Device].into_iter()
             .filter(|&scope| counts[scope as usize] > 0)
             .min_by_key(|&scope| std::cmp::Reverse(counts[scope as usize]))
+    }
+
+    /// Whether either Device sync (Stalwart Files) or Inbox settings sync is currently active.
+    pub(super) fn any_sync_on(&self) -> bool {
+        self.prefs.bool(crate::device_sync::ENABLED, false) || self.inbox
+    }
+
+    /// The usual storage scope for page `page_id` (used for the one-line page statement and for
+    /// deciding which sections or rows differ from their page).
+    pub(super) fn page_scope(&self, page_id: &str, rows: &[SettingRow]) -> Option<Scope> {
+        match page_id {
+            settings::page::BACKUP => Some(if self.any_sync_on() { Scope::Synced } else { Scope::Device }),
+            settings::page::CALENDAR => {
+                let prefs_only: Vec<&SettingRow> = rows.iter()
+                    .filter(|r| !r.key.starts_with("server.cal.") && !r.key.starts_with("calset:"))
+                    .collect();
+                let mut counts = [0; 4];
+                for scope in prefs_only.into_iter().filter_map(|row| self.row(row)) {
+                    counts[scope as usize] += 1;
+                }
+                [Scope::Account, Scope::SyncedAccount, Scope::Synced, Scope::Device].into_iter()
+                    .filter(|&scope| counts[scope as usize] > 0)
+                    .min_by_key(|&scope| std::cmp::Reverse(counts[scope as usize]))
+                    .or_else(|| self.common(rows))
+            }
+            settings::page::AI => Some(if self.files("assistant") { Scope::Synced } else { Scope::Device }),
+            _ => self.common(rows),
+        }
+    }
+
+    /// The one-line storage statement shown under the title of `page_id`, if the page stores settings.
+    pub(super) fn page_statement(&self, page_id: &str, ai_memory_tab: bool, rows: &[SettingRow]) -> Option<StorageStatement> {
+        if page_id == settings::page::AI && ai_memory_tab {
+            return Some(AI_MEMORY_STATEMENT);
+        }
+        self.page_scope(page_id, rows).map(Scope::page_statement)
+    }
+
+    /// Splits differing storage notes into whole-section notes (when every scoped row in a section
+    /// shares one scope that differs from `page_scope`) and per-row notes (for mixed sections).
+    pub(super) fn partition_notes(
+        &self,
+        page_id: &str,
+        ai_memory_tab: bool,
+        page_scope: Option<Scope>,
+        rows: &[SettingRow],
+    ) -> (std::collections::HashMap<String, Scope>, std::collections::HashMap<String, Scope>) {
+        let mut section_notes = std::collections::HashMap::new();
+        let mut row_notes = std::collections::HashMap::new();
+        if page_id == settings::page::BACKUP || (page_id == settings::page::AI && ai_memory_tab) {
+            return (section_notes, row_notes);
+        }
+        let mut sections: Vec<(String, Vec<(String, Scope)>)> = Vec::new();
+        for row in rows {
+            if row.kind == "section" && !row.key.starts_with("calset:") && !row.key.starts_with("bookset:") {
+                sections.push((row.label.clone(), Vec::new()));
+                continue;
+            }
+            let Some(scope) = self.row(row) else { continue };
+            if sections.is_empty() {
+                sections.push((String::new(), Vec::new()));
+            }
+            sections.last_mut().unwrap().1.push((row.key.clone(), scope));
+        }
+        for (label, items) in sections {
+            if items.is_empty() { continue; }
+            let first = items[0].1;
+            let uniform = items.iter().all(|(_, s)| *s == first);
+            if uniform && !label.is_empty() && Some(first) != page_scope {
+                section_notes.insert(label, first);
+            } else {
+                for (key, scope) in items {
+                    if Some(scope) != page_scope {
+                        row_notes.insert(key, scope);
+                    }
+                }
+            }
+        }
+        (section_notes, row_notes)
     }
 }
 
@@ -593,6 +710,48 @@ mod tests {
         assert_eq!(inbox.common(&[synced, account.clone(), device]), Some(Scope::Account));
         assert_eq!(inbox.common(&[account]), Some(Scope::Account));
         assert_eq!(inbox.common(&[]), None);
+    }
+
+    #[test]
+    fn partition_notes_groups_whole_differing_sections_and_keeps_mixed_row_notes() {
+        let prefs = Settings::with_prefs(serde_json::json!({"deviceSync.enabled": true}).as_object().unwrap().clone());
+        let scopes = Scopes::new(&prefs, false, false).keys_ready(false);
+        let sec = |label: &str| SettingRow { kind: "section".into(), label: label.into(), ..SettingRow::default() };
+        let sub = |key: &str, label: &str| SettingRow { kind: "section".into(), key: key.into(), label: label.into(), ..SettingRow::default() };
+        let row = |key: &str| SettingRow { kind: "toggle".into(), key: key.into(), ..SettingRow::default() };
+        // Whole differing section on Calendar (including calset: sub-sections) gets one section note.
+        let cal_rows = vec![
+            sec("Your calendars"),
+            sub("calset:1", "Work"),
+            row("server.cal.visible:1"),
+            sub("calset:2", "Personal"),
+            row("server.cal.visible:2"),
+            sec("Views & hours"),
+            row("calendarLimitHours"),
+        ];
+        let page_scope = scopes.page_scope(settings::page::CALENDAR, &cal_rows);
+        assert_eq!(page_scope, Some(Scope::Synced));
+        let (sec_notes, row_notes) = scopes.partition_notes(settings::page::CALENDAR, false, page_scope, &cal_rows);
+        assert_eq!(sec_notes.get("Your calendars"), Some(&Scope::Account));
+        assert!(row_notes.is_empty());
+
+        // Mixed section on AI Connections keeps per-row notes only on differing rows (e.g. local Claude path & unlocked key).
+        let ai_rows = vec![
+            sec("Claude"),
+            row("ai.c.claude.claudeModel"),
+            row("ai.c.claude.path"),
+            sec("OpenAI"),
+            row("ai.c.openai.model"),
+            row("ai.c.openai.key"),
+        ];
+        let ai_scope = scopes.page_scope(settings::page::AI, &ai_rows);
+        assert_eq!(ai_scope, Some(Scope::Synced));
+        let (sec_notes, row_notes) = scopes.partition_notes(settings::page::AI, false, ai_scope, &ai_rows);
+        assert!(sec_notes.is_empty());
+        assert_eq!(row_notes.get("ai.c.claude.path"), Some(&Scope::Device));
+        assert_eq!(row_notes.get("ai.c.openai.key"), Some(&Scope::Device));
+        assert!(!row_notes.contains_key("ai.c.claude.claudeModel"));
+        assert!(!row_notes.contains_key("ai.c.openai.model"));
     }
 
     #[test]
