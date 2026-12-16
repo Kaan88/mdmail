@@ -1782,8 +1782,7 @@ impl Page {
             let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
                 kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
             };
-            rows.push(row("section", String::new(), "Assistant memory", "", ""));
-            rows.push(row("value", AI_MEMORY_NOTE.into(), "These account notes are sent to your AI provider with later chats.", "", ""));
+            rows.push(row("section", String::new(), "Assistant memory", "These account notes are sent to your AI provider with later chats.", ""));
             match store.notes(account) {
                 Ok(notes) if notes.is_empty() => rows.push(row("value", String::new(), "No saved notes.", "", "")),
                 Ok(notes) => for (i, note) in notes.iter().enumerate() {
@@ -3898,7 +3897,7 @@ impl Page {
     fn boxed_page(&self) -> bool {
         matches!(self.tab_id(), settings::page::ACCOUNT | settings::page::SECURITY
             | settings::page::FOLDERS | settings::page::VACATION | settings::page::CALENDAR
-            | settings::page::CONTACTS | settings::page::FILTERS)
+            | settings::page::CONTACTS | settings::page::FILTERS | settings::page::AI)
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -3908,7 +3907,7 @@ impl Page {
         let mut form_rows = 0;
         let layout: Vec<_> = self.rows.iter().filter_map(|row| {
             let fi = form_rows;
-            if boxed_page { form_rows += usize::from(form_row(0, row).is_some()); }
+            if boxed_page { form_rows += usize::from(form_row(0, row).is_some() && (!self.ai_split.wide || Self::in_ai_details_form(row))); }
             let key = row.key.as_str();
             let height = |p: &mut Painter, text: &str, size| {
                 p.paragraph_height_wrapped(Face::Ui, size, (width - 30.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
@@ -3972,7 +3971,6 @@ impl Page {
                 settings::page::ACCOUNT if key == "subAddressDelimiter" => false,
                 settings::page::PRIVACY if key == "readReceiptResponse" => false,
                 settings::page::NOTIFICATIONS if key == crate::notify::PREVIEW_KEY => false,
-                settings::page::AI if matches!(key, ai::MEMORY_SYNC | ai::ACTION_MODE) => true,
                 settings::page::CALENDAR if row.kind == "calendar-heading" => {
                     let available = (width - 8.0).max(1.0);
                     let desc = self.section_desc(row);
@@ -3981,19 +3979,6 @@ impl Page {
                         key: row.key.clone(),
                         label_rows: 0,
                         help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0) / 38.0).ceil() as usize,
-                        pad_help: false,
-                        dropdown: false,
-                        above_control: false,
-                        wrap_choice: false,
-                    });
-                }
-                settings::page::AI if key == ai::LIST_HEADING && !self.ai_split.wide => {
-                    let available = (width - 24.0).max(1.0);
-                    let desc = self.section_desc(row);
-                    return (p.measure(Face::Ui, 12.0, &desc) > available).then(|| WrappedSetting {
-                        key: row.key.clone(),
-                        label_rows: 0,
-                        help_rows: ((p.paragraph_height(Face::Ui, 12.0, available, &desc) + 4.0) / 38.0).ceil() as usize,
                         pad_help: false,
                         dropdown: false,
                         above_control: false,
@@ -5548,7 +5533,7 @@ mod tests {
             "Kept on this computer. Also synced through your account’s Stalwart Files when Device sync is on.",
         )));
         let mem_toggle = page.row_by_key(settings::page::AI, "ai.memory").unwrap();
-        assert_eq!(page.rows[mem_toggle].desc, "Notes the assistant keeps from your chats, for each account separately.");
+        assert_eq!(page.rows[mem_toggle].desc, "Keep notes from chats separately for each account.");
         assert!(!page.scope_notes.contains_key("ai.memory"), "neither history nor assistant syncs");
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
         assert!(page.rows[mem_sync].desc.contains("Stalwart Files"));
@@ -7284,7 +7269,7 @@ mod tests {
             let i = page.rows.iter().position(|r| r.kind == "wrapped-memory")
                 .unwrap_or_else(|| panic!("unwrapped storage explanation at {w} px and {size}"));
             let storage = &page.rows[i];
-            assert!(storage.label.starts_with("Notes are stored on this device"));
+            assert_eq!(storage.label, "Sync for this account");
             assert!(storage.desc.ends_with("Stalwart Files."));
             let first = page.row_rect_of(i).unwrap();
             let last = page.row_rect_of(i + storage.index as usize - 1).unwrap();
@@ -7352,9 +7337,11 @@ mod tests {
         let compact = Rect::new(104., 40., 416., 570.);
         page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, compact, &m, false, &mut Animator::new());
         let heading = page.row_by_key(settings::page::AI, ai::LIST_HEADING).unwrap();
-        assert_eq!(page.rows[heading + 1].label, "Services the assistant can use. The starred one is the default.");
+        assert_eq!(page.rows[heading].desc, "The starred connection is the default.");
         let add = page.row_by_key(settings::page::AI, ai::ADD).unwrap();
-        assert!(page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add connection"));
+        let add_row = &page.rows[add];
+        assert!(add_row.desc.is_empty() && (page.wrapped_for_row(add_row).is_none()
+            || page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add connection")));
 
         page.ai_view.tab = ai::Tab::Memory;
         page.load();

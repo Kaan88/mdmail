@@ -20,6 +20,9 @@ pub const ADD: &str = "ai.add";
 pub const SELECT: &str = "ai.select.";
 pub const MAKE_DEFAULT: &str = "ai.default.";
 pub(super) const LIST_HEADING: &str = "ai.connections";
+/// The Connections heading's note.
+pub(super) const LIST_NOTE: &str = "The starred connection is the default.";
+const ADDRESS_HELP: &str = "Include /v1 for a Chat Completions service. Anthropic uses the Messages API.";
 pub(super) const KEY_REENTRY: &str = "Re-enter this key. The saved key has no verified address.";
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIONS: [Actions; 3] = [Actions::Off, Actions::Ask, Actions::Auto];
@@ -237,7 +240,7 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
         rows.push(choice(TAB, "Show", "", &TABS.map(|(_, l)| l), index));
     }
     if view.all || view.tab == Tab::Connections {
-        rows.push(row("section", LIST_HEADING, "Connections", "Services the assistant can use. The starred one is the default.", ""));
+        rows.push(row("section", LIST_HEADING, "Connections", LIST_NOTE, ""));
         let selected = view.selected(s).map(|c| c.id.clone());
         let default = s.default_conn().map(|c| c.id.clone());
         for c in &s.connections {
@@ -245,7 +248,7 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
             let open = !view.all && selected.as_deref() == Some(c.id.as_str());
             rows.push(row("button", &format!("{SELECT}{}", c.id), &format!("{}{star}", c.label()), &summary(c, true), if open { "Editing" } else { "Edit" }));
         }
-        rows.push(row("button", ADD, "Add connection", "An OpenAI-compatible service from a preset or your own address; change its type for Anthropic or Claude on this computer.", "Add"));
+        rows.push(row("button", ADD, "Add connection", "", "Add"));
         for c in &s.connections {
             if view.all || selected.as_deref() == Some(c.id.as_str()) { rows.extend(connection_rows(s, c, default.as_deref() == Some(c.id.as_str()))); }
         }
@@ -256,8 +259,8 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     if view.all || view.tab == Tab::Memory {
         rows.push(row("section", "", "Memory", "", ""));
         rows.push(toggle("ai.memory", "Remember notes for later chats",
-            "Notes the assistant keeps from your chats, for each account separately.", s.memory));
-        rows.push(row("button", MEMORY_SYNC, "Notes are stored on this device for the active account.",
+            "Keep notes from chats separately for each account.", s.memory));
+        rows.push(row("button", MEMORY_SYNC, "Sync for this account",
             "", "Device sync"));
     }
     rows
@@ -268,7 +271,7 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
     let store = format!("Stored in {}. Ctrl+Shift+U shows or hides the key.", crate::platform::keystore_name());
     let kinds = kinds_for(s, &c.id);
     let mut rows = vec![
-        row("section", "", c.label(), if is_default { "The default connection." } else { "" }, ""),
+        row("section", "", c.label(), "", ""),
         row("text", &key("name"), "Name", "Shown in the list and the assistant’s Service menu.", &c.name),
         choice(&key("type"), "Type", "", &kinds.iter().map(|k| k.label()).collect::<Vec<_>>(), kinds.iter().position(|k| *k == c.kind).unwrap_or(0)),
     ];
@@ -277,30 +280,27 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
             let reentry = c.key_needs_reentry();
             if c.kind == Kind::OpenAi {
                 let presets: Vec<&str> = PRESETS.iter().map(|p| p.label).collect();
-                rows.push(choice(&key("preset"), "Preset", "Choosing one fills the API address. Custom is any Chat Completions address.",
+                rows.push(choice(&key("preset"), "Preset", "Choose a preset to fill the address. Ollama and LM Studio can run without a key.",
                     &presets, PRESETS.iter().position(|p| p.id == c.preset).unwrap_or(PRESETS.len() - 1)));
             }
-            let address = if c.kind == Kind::OpenAi { "Include /v1. Leave blank to switch this connection off." } else { "The Messages API or a compatible gateway." };
-            rows.push(row("text", &key("base"), "API address", address, &c.base_url));
-            let note = if reentry { KEY_REENTRY.to_owned() } else if c.kind == Kind::OpenAi { format!("{store} Ollama and LM Studio need no key.") } else { store };
+            rows.push(row("text", &key("base"), "API address", ADDRESS_HELP, &c.base_url));
+            let note = if reentry { KEY_REENTRY.to_owned() } else { store };
             rows.push(row("password", &key("key"), "API key", &note, if reentry { "" } else { &c.key }));
-            let hint = if c.kind == Kind::OpenAi { format!("For example, {}.", config::preset(&c.preset).model) } else { "For example, claude-haiku-5-5 or claude-sonnet-5-5.".into() };
-            rows.push(row("text", &key("model"), "Model", &hint, &c.model));
+            rows.push(row("text", &key("model"), "Model", "Enter a model provided by this service.", &c.model));
         }
         Kind::Claude => {
             let exe = if cfg!(windows) { "Path to claude.exe" } else { "Path to claude" };
-            rows.push(toggle(&key("enabled"), "Use Claude on this computer", "Uses the installed Claude Code app and its login. No API key is needed.", c.enabled));
-            rows.push(row("text", &key(&CLAUDE_MODEL[1..]), "Model", "Any model Claude Code accepts. Down shows suggestions.", &c.model));
+            rows.push(toggle(&key("enabled"), "Use Claude on this computer", "Use the locally installed Claude Code app and its login.", c.enabled));
+            rows.push(row("text", &key(&CLAUDE_MODEL[1..]), "Model", "Enter a model Claude Code accepts or choose a suggestion.", &c.model));
             rows.push(row("text", &key("path"), exe, "Optional. Leave blank to find Claude Code automatically.", &c.path));
             rows.push(row("button", &format!("ai.test.{}", c.id), "Claude Code connection", "", "Test"));
         }
     }
     rows.push(row("button", &format!("{MAKE_DEFAULT}{}", c.id), "Default connection",
-        if is_default { "The assistant uses this one unless you pick another in its Service menu." } else { "" },
-        if is_default { "Default ★" } else { "Make default" }));
+        "Used unless you select another service in the assistant.", if is_default { "Default ★" } else { "Make default" }));
     if c.kind != Kind::OpenAi {
-        let note = "Uncheck models to hide them. If every model is unchecked, the default is offered.";
-        rows.push(row("section", "", &format!("{} models in the panel’s menu", c.label()), note, ""));
+        let note = "Use the checkboxes to control which models appear. If none are selected, the default stays available.";
+        rows.push(row("section", "", "Models in the panel’s menu", note, ""));
         if c.kind == Kind::Anthropic {
             rows.push(row("button", &format!("ai.models.{}", c.id), "Anthropic model list", "", "Get the list from Anthropic"));
         }
@@ -316,7 +316,7 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
             SettingRow { on: !s.hidden_models.contains(&id), ..row("model", &format!("ai.show-model.{id}"), label, &m.id, "") }
         }));
     }
-    rows.push(row("button", &format!("ai.remove.{}", c.id), &format!("Remove {}", c.label()), "Its key is deleted from this computer when you save.", "Remove"));
+    rows.push(row("button", &format!("ai.remove.{}", c.id), "Remove connection", "Its key is deleted from this computer when you save.", "Remove"));
     rows
 }
 
@@ -324,12 +324,12 @@ fn assistant_rows(s: &Settings) -> Vec<SettingRow> {
     let lines = |key, label, desc, value| row("textarea", key, label, desc, value);
     vec![
         row("section", "", "Assistant", "", ""),
-        lines("ai.instructions", "Instructions for the assistant", "Added to every request. Include your tone, sign-off, language and anything the assistant should know.", &s.instructions),
-        choice("ai.effort", "Thinking effort", "How long supported Claude models may think before answering.", &["Model default", "Low", "Medium", "High", "Max"], EFFORT.iter().position(|e| *e == s.effort).unwrap_or(0)),
-        row("text", "ai.translateTo", "Translate to", "Default language for translation.", &s.translate_to),
+        lines("ai.instructions", "Instructions for the assistant", "Add your tone, sign-off, language and other guidance to every request.", &s.instructions),
+        choice("ai.effort", "Thinking effort", "Choose how long supported Claude models can think before answering.", &["Model default", "Low", "Medium", "High", "Max"], EFFORT.iter().position(|e| *e == s.effort).unwrap_or(0)),
+        row("text", "ai.translateTo", "Translate to", "The default language for translation.", &s.translate_to),
         toggle("ai.lookups", "Let the assistant look things up", "Includes mail, calendar and contacts.", s.lookups),
         choice(ACTION_MODE, "Actions", "Sending and deleting always ask for approval.", &["Off", "Ask first", "Automatic"], ACTIONS.iter().position(|a| *a == s.actions).unwrap_or(1)),
-        lines("ai.prompts", "Saved prompts", "One per line, as Name: what to ask. They appear in the assistant’s Actions menu.", &s.prompts),
+        lines("ai.prompts", "Saved prompts", "Enter one per line as Name: what to ask. Prompts appear in the assistant’s Actions menu.", &s.prompts),
         toggle("ai.visible", "Show the AI assistant", "Open it from the message menu or with Ctrl+Shift+Y.", !s.hidden),
     ]
 }

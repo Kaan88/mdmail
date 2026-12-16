@@ -1,7 +1,8 @@
 //! The wide AI page's tab strip and connection list. The details use the Settings form.
 use super::{ai, Act, Page, SetHit};
 use crate::ui::kit::scroll::{Extent, Scroll};
-use crate::ui::{icons, kit, metrics::Metrics, tokens as tk};
+use crate::ui::{kit, metrics::Metrics, tokens as tk};
+use mdshared_ui::controls::button;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::keys::{KeyName, Mods};
@@ -20,6 +21,8 @@ pub(super) struct Split {
     hits: Vec<(Hit, Rect)>,
     hover: Option<Hit>,
     list: Rect,
+    /// The Connections card: the list's viewport and Add connection, inside its outline.
+    card: Rect,
     list_content: f32,
     scroll: f32,
     bar: Scroll,
@@ -27,10 +30,24 @@ pub(super) struct Split {
 }
 
 const LIST_SCROLL_TIMER: &str = "mdmail.settings.ai-list-scroll";
+/// The tab strip: each tab's height, side padding and the room between tabs, and the room
+/// between the strip and the tab's sections (the mockup's `.r3-tab` and `.rd-col` gap).
+const TAB_H: f32 = 38.0;
+const TAB_PAD_X: f32 = 14.0;
+const TAB_GAP_X: f32 = 3.0;
+const TAB_GAP: f32 = 20.0;
+/// The connections card: a connection's row, its side padding, and the room above and below
+/// Add connection.
+const ROW_H: f32 = 56.0;
+const ROW_PAD_X: f32 = mdshared_ui::settings::INLINE_ROW_PAD_X;
+const ADD_PAD_Y: f32 = 10.0;
+/// The inline form's heading and description lines, so this section matches the details'.
+const HEADING_LINE: f32 = 19.0;
+const DESCRIPTION_LINE: f32 = 18.0;
 
 impl Default for Split {
     fn default() -> Self {
-        Self { wide: false, focus: Focus::Start, hits: vec![], hover: None, list: Rect::default(),
+        Self { wide: false, focus: Focus::Start, hits: vec![], hover: None, list: Rect::default(), card: Rect::default(),
             list_content: 0.0, scroll: 0.0, bar: Scroll::new(LIST_SCROLL_TIMER), reveal: false }
     }
 }
@@ -49,6 +66,7 @@ impl Split {
     pub(super) fn clear_rects(&mut self) {
         self.hits.clear();
         self.list = Rect::default();
+        self.card = Rect::default();
         self.list_content = 0.0;
     }
 
@@ -64,12 +82,6 @@ impl Split {
 
     fn extent(&self) -> Extent {
         Extent { area: self.list, content: self.list_content.into(), view: self.list.h.into(), offset: self.scroll.into() }
-    }
-
-    fn draw_choice(&self, p: &mut Painter, pal: &Palette, m: &Metrics, hit: Hit, r: Rect, selected: bool, focused: bool, pressed: bool) {
-        let ix = kit::Ix::of(self.hover == Some(hit), pressed);
-        kit::row_fill(p, pal, kit::key(("ai-settings", hit)), r, selected, ix);
-        if focused { mdshared_ui::focus::draw_ring(p, pal, r, m.radius); }
     }
 }
 
@@ -235,80 +247,121 @@ impl Page {
     }
 
     pub(super) fn draw_ai_split(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, focused: bool) -> Rect {
-        let strip_h = tk::BTN_H * m.text_scale.max(1.0);
-        let mut x = body.x + tk::AI_ROW_GAP;
+        // Round 3 (`docs/mockups/rd-settings-ai-assistant.html`, `.r3-ai-tabs`): text tabs on a
+        // hairline that spans the column, the chosen one in the text colour over an accent bar.
+        let strip = Rect::new(body.x, body.y, body.w, TAB_H * m.text_scale.max(1.0));
+        let top = strip.bottom() + TAB_GAP;
+        let below = Rect::new(body.x, top, body.w, (body.bottom() - top).max(0.0));
+        let connections = self.ai_view.tab == ai::Tab::Connections;
+        let (list, details) = panes(below, m.text_scale);
+        let right = if connections { details.right() } else { body.right() } - super::SCROLLBAR_LANE;
+        p.fill(Rect::new(strip.x, strip.bottom() - 1.0, (right - strip.x).max(0.0), 1.0), pal.line);
+        let mut x = strip.x;
         for (i, (tab, label)) in ai::TABS.iter().enumerate() {
-            let w = p.measure(Face::Semibold, m.text, label).ceil() + 2.0 * tk::AI_ROW_INSET;
-            let r = Rect::new(x, body.y, w, strip_h);
+            let w = p.measure(Face::Semibold, m.text, label).ceil() + 2.0 * TAB_PAD_X;
+            let r = Rect::new(x, strip.y, w, strip.h);
             let selected = *tab == self.ai_view.tab;
             let hit = Hit::Tab(i);
             self.ai_split.hits.push((hit, r));
-            self.ai_split.draw_choice(p, pal, m, hit, r, selected, selected && focused && self.ai_split.focus == Focus::Tabs, self.press.is(&SetHit::AiSplit(hit)));
-            p.text_center(Face::Semibold, m.text, r, label, pal.text);
-            x = r.right() + tk::AI_ROW_GAP;
+            let ix = kit::Ix::of(self.ai_split.hover == Some(hit), self.press.is(&SetHit::AiSplit(hit)));
+            kit::row_fill(p, pal, kit::key(("ai-settings", hit)), Rect::new(r.x, r.y + 2.0, r.w, r.h - 6.0), false, ix);
+            p.text_center(Face::Semibold, m.text, Rect::new(r.x, r.y, r.w, r.h - 2.0), label, if selected { pal.text } else { pal.muted });
+            if selected { p.fill(Rect::new(r.x, r.bottom() - 2.0, r.w, 2.0), pal.accent); }
+            if selected && focused && self.ai_split.focus == Focus::Tabs {
+                mdshared_ui::focus::draw_ring(p, pal, Rect::new(r.x, r.y + 2.0, r.w, r.h - 4.0), m.radius);
+            }
+            x = r.right() + TAB_GAP_X;
         }
-        let top = body.y + strip_h + tk::AI_PANE_GAP;
-        let below = Rect::new(body.x, top, body.w, (body.bottom() - top).max(0.0));
-        if self.ai_view.tab != ai::Tab::Connections { return below; }
-        let (list, details) = panes(below, m.text_scale);
+        if !connections { return below; }
         self.draw_connection_list(p, pal, list, m, focused);
         details
     }
 
+    /// The Connections section: its heading and note above one outlined card that holds the
+    /// connections (a hairline between them) and the Add connection button.
     fn draw_connection_list(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics, focused: bool) {
         let Some(form) = self.ai_form.as_ref() else { return };
         let selected = self.ai_selected_index();
         let default = form.default_conn().map(|c| c.id.as_str());
-        let row_h = tk::AI_CONNECTION_ROW_H * m.text_scale.max(1.0);
-        let pitch = row_h + tk::AI_ROW_GAP;
-        let full = form.connections.len() as f32 * pitch;
-        let inset = tk::AI_ROW_GAP;
-        let add_h = tk::BTN_H * m.text_scale.max(1.0);
-        let height = full.min((area.h - add_h - 2.0 * inset).max(0.0));
-        self.ai_split.list = Rect::new(area.x, area.y, area.w, height + inset);
-        self.ai_split.list_content = full + inset;
+        let scale = m.text_scale.max(1.0);
+        // the form's own heading: 14 px semibold on a 19 px line, its note 12 px muted under it
+        p.text(Face::Semibold, tk::TEXT_HEAD, area.x, area.y + HEADING_LINE / 2.0, "Connections", pal.text, area.w);
+        let note_h = p.paragraph_height(Face::Ui, tk::TEXT_SMALL, area.w, ai::LIST_NOTE).max(DESCRIPTION_LINE);
+        p.paragraph(Face::Ui, tk::TEXT_SMALL, area.x, area.y + HEADING_LINE + (DESCRIPTION_LINE - 15.0).max(0.0) / 2.0, area.w, ai::LIST_NOTE, pal.muted);
+        let card_y = area.y + HEADING_LINE + note_h + mdshared_ui::settings::INLINE_HEADING_GAP;
+        let row_h = ROW_H * scale;
+        let add_h = button::HEIGHT + 2.0 * ADD_PAD_Y;
+        let full = form.connections.len() as f32 * row_h;
+        let room = (area.bottom() - card_y - add_h - 2.0).max(0.0);
+        let height = full.min(room);
+        let card = Rect::new(area.x, card_y, area.w, height + add_h + 2.0);
+        super::draw_card_box(p, card, super::card_fill(pal), pal.line);
+        self.ai_split.card = card;
+        self.ai_split.list = Rect::new(card.x + 1.0, card.y + 1.0, card.w - 2.0, height);
+        self.ai_split.list_content = full;
         if std::mem::take(&mut self.ai_split.reveal) {
             if let Some(i) = selected {
-                let y = i as f32 * pitch;
+                let y = i as f32 * row_h;
                 self.ai_split.scroll = (y + row_h - height).max(self.ai_split.scroll).min(y);
             }
         }
         self.ai_split.scroll = self.ai_split.scroll.clamp(0.0, self.ai_split.max_scroll());
         let ext = self.ai_split.extent();
-        let row_right = ext.bar().map_or(area.right(), |(track, _)| track.x);
-        let row_w = row_right - area.x - 2.0 * inset;
+        let view = self.ai_split.list;
+        let row_right = ext.bar().map_or(view.right(), |(track, _)| track.x);
         // The list's viewport clips both the drawing and the clickable part of each row.
-        let clip = p.clip(self.ai_split.list);
+        let clip = p.clip(view);
         for (i, c) in form.connections.iter().enumerate() {
-            let r = Rect::new(area.x + inset, area.y + inset + i as f32 * pitch - self.ai_split.scroll, row_w, row_h);
-            let y = r.y.max(area.y);
-            let h = r.bottom().min(self.ai_split.list.bottom()) - y;
+            let r = Rect::new(view.x, view.y + i as f32 * row_h - self.ai_split.scroll, row_right - view.x, row_h);
+            let y = r.y.max(view.y);
+            let h = r.bottom().min(view.bottom()) - y;
             if h <= 0.0 { continue; }
             let hit = Hit::Connection(i);
             let is_selected = selected == Some(i);
-            self.ai_split.hits.push((hit, Rect::new(r.x, y, r.w, h)));
-            self.ai_split.draw_choice(p, pal, m, hit, r, is_selected, is_selected && focused && self.ai_split.focus == Focus::List, self.press.is(&SetHit::AiSplit(hit)));
+            let shown = Rect::new(r.x, y, r.w, h);
+            self.ai_split.hits.push((hit, shown));
+            let pressed = self.press.is(&SetHit::AiSplit(hit));
+            let fill = if is_selected { Some(pal.on) } else if pressed && self.ai_split.hover == Some(hit) { Some(pal.press) }
+                else if self.ai_split.hover == Some(hit) { Some(pal.hover) } else { None };
+            if let Some(fill) = fill { fill_under_corner(p, shown, r.y <= view.y + 0.5, fill); }
+            if is_selected { p.fill(Rect::new(r.x, y, 3.0, h), pal.accent); }
+            if i + 1 < form.connections.len() { p.fill(Rect::new(view.x, r.bottom() - 1.0, view.w, 1.0), pal.line); }
             let star = default == Some(c.id.as_str());
-            let tx = r.x + tk::AI_ROW_INSET;
-            let tw = r.w - 2.0 * tk::AI_ROW_INSET;
-            let line = m.text * 0.65;
-            p.text(Face::Semibold, m.text, tx, r.cy() - line, c.label(), pal.text, tw - if star { m.icon } else { 0.0 });
+            let tx = r.x + ROW_PAD_X;
+            let tw = (r.w - 2.0 * ROW_PAD_X).max(1.0);
+            let line = m.text * 0.68;
+            let star_w = if star { p.measure(Face::Ui, m.text, "★").ceil() + 8.0 } else { 0.0 };
+            p.text(Face::Semibold, m.text, tx, r.cy() - line, c.label(), pal.text, tw - star_w);
             p.text(Face::Ui, m.text_small, tx, r.cy() + line, &ai::connection_caption(c), pal.muted, tw);
-            if star { p.text(Face::Ui, m.text, tx + tw - m.icon, r.cy() - line, "★", pal.accent, m.icon); }
+            if star { p.text(Face::Ui, m.text, tx + tw - star_w + 8.0, r.cy() - line, "★", pal.accent, star_w); }
+            if is_selected && focused && self.ai_split.focus == Focus::List {
+                mdshared_ui::focus::draw_ring(p, pal, shown.inset(2.0), m.radius);
+            }
         }
         p.restore(clip);
         self.ai_split.bar.draw(p, pal, ext, false);
-        let add = Rect::new(area.x + inset, self.ai_split.list.bottom() + inset, area.w - 2.0 * inset, add_h.min(area.h));
+        let line_y = view.bottom();
+        if !form.connections.is_empty() { p.fill(Rect::new(view.x, line_y - 1.0, view.w, 1.0), pal.line); }
+        let label = "Add connection";
+        let w = button::width(p, label, button::Kind::Secondary).min((card.w - 2.0 * ROW_PAD_X).max(0.0));
+        let add = Rect::new(card.x + ROW_PAD_X, line_y + ADD_PAD_Y, w, button::HEIGHT);
         if add.bottom() <= area.bottom() {
             let hit = Hit::Add;
             self.ai_split.hits.push((hit, add));
-            self.ai_split.draw_choice(p, pal, m, hit, add, false, focused && self.ai_split.focus == Focus::Add, self.press.is(&SetHit::AiSplit(hit)));
-            p.icon(icons::PLUS, m.icon, add.x + tk::AI_ROW_INSET + m.icon / 2.0, add.cy(), pal.accent);
-            let x = add.x + 2.0 * tk::AI_ROW_INSET + m.icon;
-            p.text(Face::Semibold, m.text, x, add.cy(), "Add connection", pal.accent, add.right() - x);
+            let ix = kit::Ix::of(self.ai_split.hover == Some(hit), self.press.is(&SetHit::AiSplit(hit)))
+                .focused(focused && self.ai_split.focus == Focus::Add);
+            kit::button(p, pal, kit::key(("ai-settings", hit)), add, None, label, kit::Role::Secondary, ix);
+            if ix.focused { mdshared_ui::focus::draw_ring(p, pal, add, m.radius); }
         }
     }
+}
 
+/// Fills a row of the connections card; the row at the card's top follows its rounded corners.
+fn fill_under_corner(p: &mut Painter, r: Rect, top: bool, fill: mdshared_ui::gfx::Rgb) {
+    let radius = super::CARD_RADIUS - 1.0;
+    if !top || r.h <= radius { p.fill(r, fill); return; }
+    p.rbox(Rect::new(r.x, r.y, r.w, 2.0 * radius), radius, fill);
+    p.fill(Rect::new(r.x, r.y + radius, r.w, r.h - radius), fill);
 }
 
 #[cfg(test)]
@@ -362,7 +415,7 @@ mod tests {
         let list = hit(&page, Hit::Connection(0));
         let name = page.row_rect_for_key(&ai::conn_key(&first, "name")).unwrap();
         assert!((240.0..=280.0).contains(&list.w));
-        assert!(list.right() < page.body_rect().x && list.y < name.y && hit(&page, Hit::Add).y > name.y);
+        assert!(list.right() < page.body_rect().x && hit(&page, Hit::Add).y > list.bottom());
         assert!(hit(&page, Hit::Tab(2)).bottom() < list.y);
         assert!(page.row_at(list.cx(), list.cy()).is_none());
         let name_id = page.row_by_key("ai", &ai::conn_key(&first, "name")).unwrap();
@@ -502,6 +555,297 @@ mod tests {
         assert!(!page.wheel(list.cx(), list.cy(), 60.0));
         assert_eq!(page.ai_split.scroll, 60.0);
         assert_eq!(page.form.scroll(), 0.0);
+    }
+
+    /// The three sample connections of `docs/mockups/rd-settings-ai-assistant.html`.
+    fn sample_page() -> Page {
+        let mut page = Page::new(true, crate::settings::Account {
+            email: "robin@example.test".into(), username: "robin@example.test".into(),
+            kind: "Personal".into(), server: "https://mail.example.test".into(), auth: "Password".into(),
+        });
+        page.login = Some("robin@example.test".into());
+        assert!(page.open_id(crate::settings::page::AI));
+        let mut config = Settings::default();
+        config.add_named("openai", Kind::OpenAi, "openai");
+        config.conn_mut("openai").unwrap().name = "OpenAI".into();
+        config.add_named("anthropic", Kind::Anthropic, "");
+        config.conn_mut("anthropic").unwrap().name = "Anthropic".into();
+        config.add_named("claude", Kind::Claude, "");
+        config.conn_mut("claude").unwrap().name = "Claude Code".into();
+        config.instructions = "Keep internal replies concise.".into();
+        page.ai_saved = Some(config.clone());
+        page.ai_form = Some(config);
+        page.load();
+        page
+    }
+
+    fn render(page: &mut Page, w: u32, h: u32, dark: bool) -> mdshared_text::Bitmap {
+        let pal = crate::ui::metrics::Colours::new(dark).pal;
+        let mut bitmap = mdshared_text::Bitmap::new(w, h);
+        let mut gfx = Gfx::new();
+        page.single = w < 700;
+        page.back_list = false;
+        page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32),
+            &Metrics::DEFAULT, false, &mut Animator::new());
+        bitmap
+    }
+
+    #[test]
+    fn renders_each_tab_for_review() {
+        let Some(out) = std::env::var_os("MDMAIL_AI_RENDER_OUT").map(std::path::PathBuf::from) else { return };
+        let _scope = crate::settings::CacheScope::new();
+        let shots = [(0, "connections", None), (0, "anthropic", Some("anthropic")), (0, "claude", Some("claude")),
+            (1, "assistant", None), (2, "memory", None)];
+        for (tab, name, connection) in shots {
+            for &(w, h) in &[(1280u32, 800u32), (520, 480), (1280, 1200), (520, 1900)] {
+                for (dark, theme) in [(false, "light"), (true, "dark")] {
+                    let mut page = sample_page();
+                    if let Some(id) = connection { page.ai_view.selected = Some(id.into()); page.load(); }
+                    for _ in 0..2 { render(&mut page, w, h, dark); }
+                    if tab > 0 {
+                        let i = page.rows.iter().position(|r| r.key == ai::TAB).unwrap();
+                        page.apply(page.control_id(i), mdshared_ui::settings::Value::Choice(tab));
+                    }
+                    for _ in 0..2 { render(&mut page, w, h, dark); }
+                    let bitmap = render(&mut page, w, h, dark);
+                    crate::ui::shot::write_png(&out.join(format!("{name}-{w}x{h}-{theme}.png")), w, h, &bitmap.pixels).unwrap();
+                }
+            }
+        }
+    }
+
+    fn ink_in(bmp: &mdshared_text::Bitmap, r: Rect, ink: mdshared_ui::gfx::Rgb, tol: u8) -> bool {
+        let (w, h) = (bmp.width as i32, bmp.height as i32);
+        let [tr, tg, tb] = ink;
+        let (x0, x1) = ((r.x.floor() as i32).clamp(0, w), (r.right().ceil() as i32).clamp(0, w));
+        let (y0, y1) = ((r.y.floor() as i32).clamp(0, h), (r.bottom().ceil() as i32).clamp(0, h));
+        (y0..y1).any(|y| (x0..x1).any(|x| {
+            let i = ((y * w + x) * 4) as usize;
+            let px = [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]];
+            px[0].abs_diff(tr) <= tol && px[1].abs_diff(tg) <= tol && px[2].abs_diff(tb) <= tol
+        }))
+    }
+
+    /// No row's help line is cut short: it fits beside the control, or the page wraps it.
+    fn assert_help_is_whole(page: &Page, case: &str) {
+        let mut bitmap = mdshared_text::Bitmap::new(8, 8);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        for (i, row) in page.rows.iter().enumerate() {
+            if row.desc.is_empty() || page.wrapped_for_row(row).is_some()
+                || !matches!(row.kind.as_str(), "text" | "password" | "toggle" | "select" | "button") { continue; }
+            let Some(fi) = page.form_index(i) else { continue };
+            let rect = page.form.rect_of_row(fi);
+            let control = page.form.control_rect(fi);
+            let room = if control.w > 0.0 { control.x - rect.x } else { rect.w } - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0;
+            let help = page.wrapped_help(row);
+            let width = p.measure(Face::Ui, super::super::FORM_HELP_SIZE, &help);
+            assert!(width <= room + 1.0, "{case}: the help of {} is {width} px in {room} px", row.key);
+        }
+    }
+
+    /// Every drop-down is wide enough for its longest choice (the page shares one width).
+    fn assert_dropdowns_fit(page: &Page, case: &str) {
+        let mut bitmap = mdshared_text::Bitmap::new(8, 8);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        for (i, row) in page.rows.iter().enumerate() {
+            if row.kind != "select" { continue; }
+            let Some(fi) = page.form_index(i) else { continue };
+            let control = page.form.control_rect(fi);
+            if control.w <= 0.0 { continue; }
+            for option in &row.options {
+                let need = p.measure(Face::Ui, 13.0, option).ceil() + 26.0;
+                assert!(need <= control.w + 1.0, "{case}: {} cuts {option:?} ({need} px in {} px)", row.key, control.w);
+            }
+        }
+    }
+
+    fn show_tab(page: &mut Page, tab: usize) {
+        let i = page.rows.iter().position(|r| r.key == ai::TAB).unwrap();
+        page.apply(page.control_id(i), mdshared_ui::settings::Value::Choice(tab));
+    }
+
+    #[test]
+    fn round_three_tabs_sit_on_a_hairline_and_the_connections_share_one_outlined_card() {
+        let _scope = crate::settings::CacheScope::new();
+        for dark in [false, true] {
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut page = sample_page();
+            render(&mut page, 1280, 800, dark);
+            let bmp = render(&mut page, 1280, 800, dark);
+            assert!(page.ai_split.wide);
+            let tabs: Vec<Rect> = (0..3).map(|i| hit(&page, Hit::Tab(i))).collect();
+            assert!(tabs.windows(2).all(|t| t[0].y == t[1].y && t[0].right() < t[1].x), "one row of tabs");
+            let card = page.ai_split.card;
+            // the column is left-aligned: the tabs, the Connections card and the details share its edge
+            assert_eq!(tabs[0].x, card.x);
+            let under = |r: Rect| Rect::new(r.x + 4.0, r.bottom() - 2.0, r.w - 8.0, 2.0);
+            assert!(ink_in(&bmp, under(tabs[0]), pal.accent, 2), "dark={dark}: the chosen tab's bar");
+            assert!(!ink_in(&bmp, under(tabs[1]), pal.accent, 2) && !ink_in(&bmp, under(tabs[2]), pal.accent, 2));
+            let details = page.form.column_rect();
+            let line = Rect::new(details.right() - 40.0, tabs[0].bottom() - 1.0, 30.0, 1.0);
+            assert!(ink_in(&bmp, line, pal.line, 2), "dark={dark}: the hairline runs under the details too");
+            assert!(details.x > card.right() && page.form.group_rect(0).y < card.y, "details beside the list, headings level");
+            let rows: Vec<Rect> = (0..3).map(|i| hit(&page, Hit::Connection(i))).collect();
+            let add = hit(&page, Hit::Add);
+            for r in rows.iter().chain([&add]) {
+                assert!(r.x > card.x && r.right() < card.right() && r.y > card.y && r.bottom() < card.bottom(), "{r:?} in {card:?}");
+            }
+            assert!(rows.windows(2).all(|r| r[0].bottom() <= r[1].y) && rows[2].bottom() < add.y);
+            assert!(ink_in(&bmp, Rect::new(rows[1].right() - 30.0, rows[1].y + 3.0, 10.0, 3.0), super::super::card_fill(&pal), 1),
+                "dark={dark}: the card has the section boxes' fill");
+            assert!(ink_in(&bmp, Rect::new(rows[0].x + 60.0, rows[0].bottom() - 1.0, 10.0, 1.0), pal.line, 2), "a hairline between connections");
+            for x in [card.x + 2.0, card.right() - 8.0] {
+                let edge = Rect::new(x, card.y + 6.0, 6.0, card.h - 12.0);
+                for ink in [pal.text, pal.muted] { assert!(!ink_in(&bmp, edge, ink, 4), "dark={dark}: text at the card's edge {edge:?}"); }
+            }
+            assert_help_is_whole(&page, &format!("connections dark={dark}"));
+            assert_dropdowns_fit(&page, &format!("connections dark={dark}"));
+        }
+    }
+
+    #[test]
+    fn every_tab_keeps_its_boxes_whole_help_and_drop_downs_at_normal_size_and_520_by_480() {
+        let _scope = crate::settings::CacheScope::new();
+        for (w, h) in [(1280u32, 800u32), (520, 480)] {
+            for tab in 0..3 {
+                for connection in ["openai", "anthropic", "claude"] {
+                    if tab > 0 && connection != "openai" { continue; }
+                    let mut page = sample_page();
+                    page.ai_view.selected = Some(connection.into());
+                    page.load();
+                    render(&mut page, w, h, false);
+                    if tab > 0 { show_tab(&mut page, tab); }
+                    render(&mut page, w, h, false);
+                    let case = format!("{w}x{h} tab {tab} {connection}");
+                    assert_eq!(page.ai_split.wide, w == 1280, "{case}");
+                    let column = page.form.column_rect();
+                    let headers = page.form.rows().iter().filter(|r| matches!(r, mdshared_ui::settings::Row::Header(_))).count();
+                    for group in (0..headers).map(|g| page.form.group_rect(g)).filter(|r| r.w > 0.0) {
+                        assert!((group.x - column.x).abs() <= 1.0 && group.right() <= column.right() + 1.0, "{case}: {group:?} in {column:?}");
+                    }
+                    assert_help_is_whole(&page, &case);
+                    assert_dropdowns_fit(&page, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_api_key_stays_a_secret_field_and_its_help_wraps_instead_of_being_cut() {
+        let _scope = crate::settings::CacheScope::new();
+        let mut page = sample_page();
+        page.ai_form.as_mut().unwrap().set_key("openai", "sk-synthetic-test-value");
+        page.load();
+        render(&mut page, 1280, 800, false);
+        render(&mut page, 1280, 800, false);
+        let i = page.row_by_key("ai", &ai::conn_key("openai", "key")).unwrap();
+        let fi = page.form_index(i).unwrap();
+        assert!(matches!(page.form.rows()[fi], mdshared_ui::settings::Row::Text { secret: true, .. }), "drawn as dots, never copied");
+        assert_eq!(page.rows[i + 1].kind, "wrapped-help");
+        assert_eq!(page.rows[i + 1].label, page.wrapped_help(&page.rows[i]));
+        assert!(page.rows[i + 1].label.contains("Ctrl+Shift+U shows or hides the key."));
+        let test = page.control_rect_of(i, Some(mdshared_ui::settings::Slot::Button)).expect("Test connection is drawn");
+        assert!(page.row_rect_of(i).unwrap().contains(test.cx(), test.cy()));
+    }
+
+    #[test]
+    fn the_advanced_switch_hides_nothing_on_the_ai_page() {
+        // The approved mockup marks no AI row as advanced.
+        let _scope = crate::settings::CacheScope::new();
+        for tab in 0..3 {
+            let mut page = sample_page();
+            show_tab(&mut page, tab);
+            let keys = |page: &Page| page.rows.iter().map(|r| (r.kind.clone(), r.key.clone())).collect::<Vec<_>>();
+            let shown = keys(&page);
+            crate::settings::Settings::put(crate::settings::SHOW_ADVANCED_KEY, Some(serde_json::json!(false)));
+            page.load();
+            assert!(!page.show_advanced);
+            assert_eq!(keys(&page), shown, "tab {tab}");
+            crate::settings::Settings::put(crate::settings::SHOW_ADVANCED_KEY, Some(serde_json::json!(true)));
+        }
+    }
+
+    #[test]
+    fn clicking_and_arrowing_the_tabs_switches_what_the_page_shows() {
+        let _scope = crate::settings::CacheScope::new();
+        let mut page = sample_page();
+        render(&mut page, 1280, 800, false);
+        render(&mut page, 1280, 800, false);
+        let tab = hit(&page, Hit::Tab(1));
+        page.press(tab.cx(), tab.cy(), Mods::default(), 1);
+        page.release(tab.cx(), tab.cy());
+        assert_eq!(page.ai_view.tab, ai::Tab::Assistant);
+        assert!(page.rows.iter().any(|r| r.key == "ai.instructions") && !page.rows.iter().any(|r| r.key.starts_with("ai.c.")));
+        render(&mut page, 1280, 800, false);
+        assert_eq!(page.ai_split.card, Rect::default(), "the Connections card belongs to its tab");
+        assert_eq!(hit(&page, Hit::Tab(1)).x, tab.x);
+        page.ai_split.focus = Focus::Tabs;
+        page.key(&KeyName::Right, Mods::default(), None);
+        assert_eq!(page.ai_view.tab, ai::Tab::Memory);
+        assert!(page.rows.iter().any(|r| r.key == "ai.memory"));
+        page.key(&KeyName::Right, Mods::default(), None);
+        assert_eq!(page.ai_view.tab, ai::Tab::Connections);
+        page.key(&KeyName::Left, Mods::default(), None);
+        assert_eq!(page.ai_view.tab, ai::Tab::Memory);
+    }
+
+    #[test]
+    fn add_connection_in_the_card_adds_selects_and_lists_the_new_connection() {
+        let _scope = crate::settings::CacheScope::new();
+        let mut page = sample_page();
+        render(&mut page, 1280, 800, false);
+        render(&mut page, 1280, 800, false);
+        let add = hit(&page, Hit::Add);
+        page.press(add.cx(), add.cy(), Mods::default(), 1);
+        let act = page.release(add.cx(), add.cy());
+        assert_eq!(act, Act::Button(ai::ADD.into()));
+        assert!(page.ai_connection_button(ai::ADD));
+        render(&mut page, 1280, 800, false);
+        assert_eq!(page.ai_selected_index(), Some(3));
+        let new = hit(&page, Hit::Connection(3));
+        let card = page.ai_split.card;
+        assert!(new.bottom() < hit(&page, Hit::Add).y && hit(&page, Hit::Add).bottom() < card.bottom());
+        let first = hit(&page, Hit::Connection(0));
+        page.press(first.cx(), first.cy(), Mods::default(), 1);
+        page.release(first.cx(), first.cy());
+        assert_eq!(page.ai_selected_index(), Some(0));
+        assert!(page.ai_dirty(), "the added connection waits for Save");
+    }
+
+    #[test]
+    fn an_open_drop_down_keeps_the_tabs_list_and_headings_drawn() {
+        let _scope = crate::settings::CacheScope::new();
+        for dark in [false, true] {
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut page = sample_page();
+            render(&mut page, 1280, 800, dark);
+            render(&mut page, 1280, 800, dark);
+            let closed = (page.ai_split.hits.clone(), page.ai_split.card, page.form.group_rect(0));
+            let preset = page.row_by_key("ai", &ai::conn_key("openai", "preset")).unwrap();
+            let r = page.control_rect_of(preset, None).unwrap();
+            page.press(r.cx(), r.cy(), Mods::default(), 1);
+            page.release(r.cx(), r.cy());
+            assert!(page.dropdown_open());
+            let bmp = render(&mut page, 1280, 800, dark);
+            assert!(page.dropdown_open());
+            assert_eq!((page.ai_split.hits.clone(), page.ai_split.card, page.form.group_rect(0)), closed, "nothing moves under the menu");
+            let tab = hit(&page, Hit::Tab(0));
+            assert!(ink_in(&bmp, Rect::new(tab.x + 4.0, tab.bottom() - 2.0, tab.w - 8.0, 2.0), pal.accent, 2));
+            let heading = page.form.group_rect(0);
+            assert!(ink_in(&bmp, Rect::new(heading.x, heading.y - 24.0, 60.0, 20.0), pal.text, 40), "the details heading is still drawn");
+            // the Assistant tab's drop-down too
+            show_tab(&mut page, 1);
+            render(&mut page, 1280, 800, dark);
+            let effort = page.row_by_key("ai", "ai.effort").unwrap();
+            let r = page.control_rect_of(effort, None).unwrap();
+            page.press(r.cx(), r.cy(), Mods::default(), 1);
+            page.release(r.cx(), r.cy());
+            assert!(page.dropdown_open());
+            render(&mut page, 1280, 800, dark);
+            assert_eq!(hit(&page, Hit::Tab(1)), closed.0.iter().find(|(h, _)| *h == Hit::Tab(1)).unwrap().1);
+        }
     }
 
     #[test]

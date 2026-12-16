@@ -81,8 +81,8 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Import & export", "vcard vcf import export contacts"),
         ],
         settings::page::AI => &[
-            ("Connections", "show save API key test connection base URL endpoint local Claude connections menu"),
-            ("Assistant memory", "memory & history saved note delete note"),
+            ("Connections", "show save API key test connection base URL endpoint local Claude connections menu services gateway compatible switch off example suggestions"),
+            ("Assistant memory", "memory & history saved note delete note AI provider later chats"),
             ("Chat history", "view transcript saved chat"),
         ],
         _ => &[],
