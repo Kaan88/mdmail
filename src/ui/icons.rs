@@ -4,12 +4,6 @@
 
 pub use mdshared_ui::glyph::{BOX, CLOCK, FILTER, GEAR, LOCK, SHIELD};
 
-/// Six joined teeth around a circular bore, on the toolkit's 16 px stroke grid.
-pub const SETTINGS_GEAR: &str = "M6.37 3.27L6.71 1.37L9.29 1.37L9.63 3.27\
-    L11.28 4.23L13.09 3.57L14.38 5.8L12.91 7.05L12.91 8.95L14.38 10.2L13.09 12.43L11.28 11.77\
-    L9.63 12.73L9.29 14.63L6.71 14.63L6.37 12.73L4.72 11.77L2.91 12.43L1.62 10.2L3.09 8.95\
-    L3.09 7.05L1.62 5.8L2.91 3.57L4.72 4.23zM10.25 8a2.25 2.25 0 1 0-4.5 0a2.25 2.25 0 1 0 4.5 0z";
-
 #[cfg(test)]
 #[test]
 fn rail_settings_gear_renders_inside_its_box_with_an_open_bore() {
@@ -20,7 +14,7 @@ fn rail_settings_gear_renders_inside_its_box_with_an_open_bore() {
     let size = Metrics::DEFAULT.rail_icon;
     let margin = 3.0;
     let center = margin + size / 2.0;
-    assert_eq!(RailItem::Settings.icon(), SETTINGS_GEAR);
+    assert_eq!(RailItem::Settings.icon(), GEAR);
     for scale in [1.0, 1.5, 2.0] {
         for dark in [false, true] {
             let pal = Colours::new(dark).pal;
@@ -31,14 +25,15 @@ fn rail_settings_gear_renders_inside_its_box_with_an_open_bore() {
             let background = [pal.title[2], pal.title[1], pal.title[0], 255];
             let min = (margin * scale).floor() as usize;
             let max = ((margin + size) * scale).ceil() as usize;
-            let middle = (center * scale) as usize;
+            let middle = center * scale;
             let mut ink = 0;
             for (i, pixel) in bmp.pixels.chunks_exact(4).enumerate() {
                 if pixel == background { continue; }
                 let (x, y) = (i % side as usize, i / side as usize);
                 assert!((min..max).contains(&x) && (min..max).contains(&y), "{scale}x, dark={dark}, {x},{y}");
-                let bore = middle - 1..=middle;
-                assert!(!bore.contains(&x) || !bore.contains(&y), "{scale}x, dark={dark}: the bore is open");
+                // Pixels whose centre is within 1 px of the gear's centre (the 2x2 at whole scales).
+                let (dx, dy) = (x as f32 + 0.5 - middle, y as f32 + 0.5 - middle);
+                assert!(dx.hypot(dy) > 1.0 + 1e-3, "{scale}x, dark={dark}: the bore is open");
                 ink += 1;
             }
             assert!(ink >= 60, "{scale}x, dark={dark}: the gear rasterized");
@@ -230,7 +225,7 @@ mod icon_tests {
 
     const ALL_ICONS: &[(&str, &str)] = &[
         ("BOX", BOX), ("CLOCK", CLOCK), ("FILTER", FILTER), ("GEAR", GEAR), ("LOCK", LOCK), ("SHIELD", SHIELD),
-        ("SETTINGS_GEAR", SETTINGS_GEAR), ("MAIL", MAIL), ("CALENDAR", CALENDAR), ("CONTACTS", CONTACTS),
+        ("MAIL", MAIL), ("CALENDAR", CALENDAR), ("CONTACTS", CONTACTS),
         ("FOLDER", FOLDER), ("BELL", BELL), ("SPARKLE", SPARKLE), ("SIDEBAR_RIGHT", SIDEBAR_RIGHT),
         ("HEART", HEART), ("FLAG", FLAG), ("BRIEFCASE", BRIEFCASE), ("MESSAGE", MESSAGE), ("INBOX", INBOX),
         ("COMBINED_VIEW_MARK", COMBINED_VIEW_MARK), ("LAYERS", LAYERS), ("UNREAD_ENVELOPE", UNREAD_ENVELOPE),
