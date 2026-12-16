@@ -1979,6 +1979,12 @@ impl Shell {
             }
         };
         let action = action.as_str();
+        // marked unread on purpose (any control): an expanded card of them in view is not marked
+        // read again by itself (read tracking), under its list id or its server id
+        if matches!(action, "unread" | "unread!") {
+            let kept: Vec<String> = ids.iter().flat_map(|id| [id.clone(), crate::unified::real_id(id).to_string()]).collect();
+            self.rx.cards.keep_unread(&kept);
+        }
         let folder = folder.to_string();
         // in a view over several mailboxes (Starred or search), each group acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
@@ -2892,6 +2898,9 @@ impl Shell {
 
     /// A mail command chosen from a menu.
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
+        // a command run, from wherever (a menu, the palette, the system's menu, a hook): a newer
+        // gesture than an earlier press in a card's text (`Reader::text_card`)
+        self.reader.bump_gesture();
         // the commands that act on the rows the menu was opened for
         let on_rows = matches!(c, Cmd::Mail(_) | Cmd::Move | Cmd::MoveTo { .. } | Cmd::CopyTo(_) | Cmd::NewTag | Cmd::Tag);
         if on_rows && self.menu_group_changed(cx) { self.rx.menu_for.clear(); self.rx.menu_scope = None; return; }
@@ -3722,6 +3731,8 @@ impl Shell {
             // forward-name ID: the file name Forward as attachment gives a listed message
             "forward-name" => mail::email(rest.trim()).map(|m| crate::dlnames::forward_name(&m)).unwrap_or_else(|| "no message".into()),
             "act" | "act-row" => {
+                // (an action run by the hook is a gesture, as a real one is)
+                self.reader.bump_gesture();
                 let action = args.next().unwrap_or("");
                 let ids: Vec<String> = args.map(String::from).collect();
                 let ids = if ids.is_empty() { self.targets(cmd == "act-row") } else { ids };

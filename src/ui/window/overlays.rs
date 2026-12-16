@@ -510,6 +510,9 @@ impl Shell {
 
     /// What a chosen entry does.
     fn palette_run(&mut self, cx: &mut Cx<'_, Msg>, act: PAct) {
+        // a palette command run (Enter, a click on its row): a newer gesture than an earlier press
+        // in a card's text (`Reader::text_card`)
+        self.reader.bump_gesture();
         match act {
             PAct::Folder(id) => {
                 self.go_view(cx, RailItem::Mail);

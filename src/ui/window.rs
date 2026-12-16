@@ -3950,9 +3950,6 @@ impl Shell {
         // Shift+F10 (or the Menu key) on the list: the cursor row's menu, as a right click there
         if self.list_menu_key(cx, &k) { return; }
         let Some(name) = k.name.clone() else { return };
-        // every key (not a modifier alone, not Ctrl+C) is a newer gesture than a press in a card's
-        // text (`Reader::text_card`); a key that changes that text's selection stamps it again
-        if !(k.mods.ctrl && matches!(name, KeyName::Char('c' | 'C'))) { self.reader.bump_gesture(); }
         if name == KeyName::Escape && matches!(self.session, Session::SignIn(_)) && self.view == RailItem::Settings {
             return self.close_offline_accounts(cx);
         }
@@ -4901,7 +4898,7 @@ impl Shell {
             // the text box with the keyboard: text, caret, selection, frame, edit menu
             "textbox" => self.textbox_state(cx),
             // undo [list|toast]: Ctrl+Z, the stack, the newest Undo toast's link
-            "undo" => self.undo_command(cx, rest),
+            "undo" => { self.reader.bump_gesture(); self.undo_command(cx, rest) }
             // the sidebar: its rows and rects, the confirm dialog's answer, the drag's state
             "tree" | "list-rows" | "list-controls" | "fask" | "drag-state" => self.folder_command(cx, cmd, rest),
             // palette, sheet, centre: open (or close) the overlays, for the shots
@@ -6317,10 +6314,11 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        // a pointer press or a wheel anywhere is a newer gesture than an earlier press in a card's
-        // text (a header click, an expand or collapse, the toolbar, a scroll); a press in a card's
-        // text stamps itself after this (`Reader::press`)
-        if matches!(event, Event::Press { .. } | Event::Wheel { .. }) { self.reader.bump_gesture(); }
+        // the one entry every input passes, before any handler can take it (chords, the palette,
+        // popups, menus, fields): a press, a wheel, a key or typed text anywhere is a newer gesture
+        // than an earlier press in a card's text (`gesture_input`); a press in a card's text, or a
+        // key that changes its selection, stamps itself after this
+        if gesture_input(&event) { self.reader.bump_gesture(); }
         // a new window size: the ring's card is checked against the next layout
         if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.rx.ring_layout_check = true; }
         #[cfg(windows)]
@@ -7506,6 +7504,23 @@ fn list_menu_key_target(focus: Option<Fid>, cursor: Option<usize>) -> ListMenuKe
 
 pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt }
 
+/// An input that is a reader gesture (`Reader::bump_gesture`), counted at `Shell::event`'s top,
+/// before any handler: every pointer press and wheel, every key and every typed text, except the
+/// menu request itself (Shift+F10, which reads the target), a modifier alone and Ctrl+C (copying
+/// keeps the target).
+fn gesture_input(event: &Event) -> bool {
+    match event {
+        Event::Press { .. } | Event::Wheel { .. } | Event::Preedit(_) => true,
+        Event::Text(t) => t.chars().any(|c| !c.is_control()),
+        Event::Key(k) => match &k.name {
+            None => false,
+            Some(KeyName::Char('c' | 'C')) if k.mods.ctrl && !k.mods.alt && !k.mods.shift => false,
+            Some(_) => !is_shift_f10(k),
+        },
+        _ => false,
+    }
+}
+
 // Outer None keeps the last native area while a plain body temporarily has no drawn caret.
 // The rich body's host composition is explicitly disabled when it loses input.
 fn body_ime_update(caret: Option<Rect>, rich: bool, rich_has_input: bool) -> Option<Option<Rect>> {
@@ -7560,6 +7575,26 @@ fn toast_first(modal: bool, popup_owns_pointer: bool) -> bool { !modal && !popup
 
 #[cfg(test)]
 mod tests {
+    /// Round 10: the gesture count is taken at the window's one input entry, so a palette command
+    /// (Ctrl+K, typing, Enter) or a chord (Ctrl+U) counts as plain keys do; only the menu request,
+    /// a modifier alone and Ctrl+C leave an earlier press in a card's text the latest gesture.
+    #[test]
+    fn every_input_but_the_menu_request_a_lone_modifier_and_copy_is_a_gesture() {
+        use super::*;
+        let key = |name: Option<KeyName>, mods: Mods| Event::Key(KeyPress { name, mods, text: None, repeat: false });
+        let ctrl = Mods { ctrl: true, ..Default::default() };
+        let shift = Mods { shift: true, ..Default::default() };
+        for k in ['k', 'u', 'r'] { assert!(gesture_input(&key(Some(KeyName::Char(k)), ctrl)), "Ctrl+{k}"); }
+        assert!(gesture_input(&key(Some(KeyName::Enter), Mods::default())));
+        assert!(gesture_input(&key(Some(KeyName::Escape), Mods::default())));
+        assert!(gesture_input(&key(Some(KeyName::Right), shift)));
+        assert!(gesture_input(&Event::Text("s".into())));
+        assert!(!gesture_input(&key(Some(KeyName::F(10)), shift)), "the menu request reads the target");
+        assert!(!gesture_input(&key(None, shift)), "a modifier alone");
+        assert!(!gesture_input(&key(Some(KeyName::Char('c')), ctrl)), "copying keeps the target");
+        assert!(!gesture_input(&Event::Text("\u{3}".into())));
+    }
+
     #[test]
     fn pr65_7_check_restore_suppresses_automatic_receipts() {
         use super::*;

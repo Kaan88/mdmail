@@ -192,6 +192,9 @@ impl CardWeb {
 struct CardReadMarks {
     waiting: HashMap<String, std::time::Instant>,
     attempted: HashSet<String>,
+    /// Cards marked unread on purpose (Ctrl+U, U, a menu's Mark as unread) while expanded in
+    /// view: no automatic mark until the card leaves the view or is collapsed (`keep_shown`).
+    kept_unread: HashSet<String>,
 }
 
 impl CardReadMarks {
@@ -199,7 +202,7 @@ impl CardReadMarks {
         self.waiting.retain(|id, _| visible.contains(&id.as_str()));
         let mut read = Vec::new();
         for &id in visible {
-            if self.attempted.contains(id) { continue; }
+            if self.attempted.contains(id) || self.kept_unread.contains(id) { continue; }
             match plan {
                 MarkRead::Never => continue,
                 MarkRead::Now => {}
@@ -216,6 +219,15 @@ impl CardReadMarks {
     }
 
     fn next(&self) -> Option<std::time::Instant> { self.waiting.values().copied().min() }
+
+    /// `ids` were marked unread on purpose: they stay unread while they show.
+    fn keep_unread(&mut self, ids: &[String]) {
+        for id in ids { self.waiting.remove(id); self.kept_unread.insert(id.clone()); }
+    }
+
+    /// The cards expanded in view now (`shown`): a kept-unread card that left the view or was
+    /// collapsed is marked again by the usual rule when it next shows expanded.
+    fn keep_shown(&mut self, shown: &HashSet<String>) { self.kept_unread.retain(|id| shown.contains(id)); }
 }
 
 /// What the open message's page was told: whether it is in a conversation, and how far the
@@ -334,6 +346,10 @@ impl Pool {
     }
 
     pub(super) fn clear_read_visibility(&mut self) { self.marks.waiting.clear(); }
+
+    /// Messages marked unread on purpose, from any control: a card of them expanded in view is not
+    /// marked read again by itself while it stays so (`CardReadMarks::keep_unread`).
+    pub(super) fn keep_unread(&mut self, ids: &[String]) { self.marks.keep_unread(ids); }
 
     pub(super) fn read_pending(&self, id: &str) -> bool { self.read_local.contains(id) }
 
@@ -587,6 +603,12 @@ impl Shell {
         if !on || !self.conv_seen(cx) || self.modal_open() {
             self.rx.cards.clear_read_visibility();
             return;
+        }
+        // a card marked unread on purpose stays so while it shows expanded
+        if let Some(c) = self.reader.conv.as_ref() {
+            let shown: HashSet<String> = (0..c.len()).filter(|&i| c.is_open(i) && !c.is_folded(i) && self.reader.card_in_view(i))
+                .map(|i| c.cards[i].id.clone()).collect();
+            self.rx.cards.marks.keep_shown(&shown);
         }
         let visible: Vec<_> = self.reader.visible_unread_cards().collect();
         let now = cx.now();
@@ -2018,6 +2040,7 @@ impl Shell {
             }
             // a card menu's mail action: `act N delete|archive|spam|read!|...`
             ("act", r) => {
+                self.reader.bump_gesture();
                 let (n, action) = r.split_once(' ').unwrap_or((r, ""));
                 let id = n.parse::<usize>().ok().and_then(|i| self.reader.conv.as_ref()?.cards.get(i).map(|k| k.id.clone()));
                 match (id, action.trim()) {
@@ -2121,6 +2144,24 @@ mod tests {
         assert!(pool.refuse_read(&mut conv, "first"));
         assert!(conv.cards[0].unread && !pool.read_pending("first"));
         assert!(!pool.refuse_read(&mut conv, "first"));
+    }
+
+    #[test]
+    fn a_card_marked_unread_on_purpose_stays_unread_while_it_shows() {
+        use std::time::{Duration, Instant};
+        let mut marks = CardReadMarks::default();
+        let start = Instant::now();
+        let plan = MarkRead::After(Duration::from_secs(2));
+        let shown = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        // m8 expanded in view, read; Ctrl+U makes it unread on purpose
+        marks.keep_unread(&["m8".to_string()]);
+        marks.keep_shown(&shown(&["m8", "m6"]));
+        assert!(marks.observe(&["m8"], plan, start).is_empty());
+        assert!(marks.observe(&["m8"], plan, start + Duration::from_secs(5)).is_empty(), "no automatic mark while it shows");
+        // collapsed (or scrolled away), then shown again: read by the usual delay
+        marks.keep_shown(&shown(&["m6"]));
+        assert!(marks.observe(&["m8"], plan, start + Duration::from_secs(6)).is_empty());
+        assert_eq!(marks.observe(&["m8"], plan, start + Duration::from_secs(8)), ["m8"]);
     }
 
     #[test]

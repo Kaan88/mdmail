@@ -1156,11 +1156,105 @@ def collapse_then_open_control(r):
 ROUND9 = [collapse_then_open_after_text_click, collapse_then_open_control]
 
 
+# ---------------- round 10 ----------------
+
+def expanded_m8(r):
+    """450×480, plain text: the group open by Enter, its oldest card m8 expanded, the view at the top."""
+    r.start((450, 480))
+    plain_thread(r, "native", [(id, f"distinct-{k}", f"2026-11-0{k + 1}T10:00:00Z", "Payment edited", "no.reply",
+                                "no.reply@pay.example.net", 8 - k, True) for k, id in enumerate((M8, M7, M6))])
+    r.send(f"select {GROUP}")
+    r.send("key Enter")
+    r.stack(3)
+    ring_to(r, 0)
+    r.send("key Enter")
+    r.send("key Home")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["conv"]["cards"][0]["open"], r.reader()["conv"]["cards"][0]
+
+
+def blank_point(r):
+    """Blank space at the top of the reader's view (the subject line)."""
+    x0, y0, w, h = r.reader()["conv"]["viewport"]
+    return x0 + 20, y0 + 10
+
+
+def command_then_menu(r, text_click, how):
+    """Click once in m8's text (or blank space), run a command by the palette or a chord: it acts on
+    "All 3". Shift+F10 is then the group's menu, never m8's: its Delete asks about all three."""
+    expanded_m8(r)
+    x, y = text_point(r, 0) if text_click else blank_point(r)
+    r.send(f"click {x} {y}")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    assert not json.loads(r.send("thread ring"))["on"]
+    if how == "palette":
+        palette(r, "star")
+        wait_for(lambda: [r.keywords(id).get("$flagged") for id in (M6, M7, M8)], lambda f: f == [True] * 3, timeout=5)
+    else:
+        r.send("key Ctrl+U")
+        wait_for(lambda: r.keywords(M6), lambda k: k.get("$seen") is not True, timeout=5)
+    time.sleep(0.8)
+    r.send("key Shift+F10")
+    menu = wait_for(lambda: r.reader()["menu"], lambda m: m, timeout=5)
+    r.shot(f"{how}-menu-{'click' if text_click else 'control'}")
+    assert "Pin" in menu and "Select all" not in menu, menu
+    res = r.send("menu-pick Delete")
+    assert res.startswith("ok"), res
+    time.sleep(0.5)
+    gone = [id for id in (M6, M7, M8) if r.send(f"keywords {id}").startswith("no message")]
+    assert gone == [], (res, gone)
+    answer = r.send("fask yes")
+    assert answer.startswith("ok"), answer
+    time.sleep(0.5)
+    gone = [id for id in (M6, M7, M8) if r.send(f"keywords {id}").startswith("no message")]
+    assert gone == [M6, M7, M8], (answer, gone)
+
+
+def palette_star_after_text_click(r):
+    """Round 10 High: a click in m8's text, then Ctrl+K "star" Enter: Shift+F10 is the group's menu."""
+    command_then_menu(r, True, "palette")
+
+
+def palette_star_control(r):
+    """Round 10 High (control): the same after a click in blank space."""
+    command_then_menu(r, False, "palette")
+
+
+def ctrl_u_after_text_click(r):
+    """Round 10 High: a click in m8's text, then Ctrl+U: Shift+F10 is the group's menu."""
+    command_then_menu(r, True, "ctrl-u")
+
+
+def ctrl_u_control(r):
+    """Round 10 High (control): the same after a click in blank space."""
+    command_then_menu(r, False, "ctrl-u")
+
+
+def unread_sticks_on_shown_card(r):
+    """Round 10 Medium: "All 3", Ctrl+U with m8 expanded in view: m8 stays unread (no automatic
+    mark while it shows), then collapsing and opening it again reads it as usual."""
+    expanded_m8(r)
+    x, y = blank_point(r)
+    r.send(f"click {x} {y}")
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    r.send("key Ctrl+U")
+    wait_for(lambda: r.keywords(M6), lambda k: k.get("$seen") is not True, timeout=5)
+    time.sleep(3.5)
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["conv"]["cards"][0]["open"]
+    assert r.keywords(M8).get("$seen") is not True, r.keywords(M8)
+    r.shot("unread-kept")
+
+
+ROUND10 = [palette_star_after_text_click, palette_star_control, ctrl_u_after_text_click, ctrl_u_control, unread_sticks_on_shown_card]
+
+
 ROUND6 = [keymenu_card, keymenu_group, sender_filter, sender_block, sender_contact, scroll_ring, group_answers_newest,
           undo_unread, undo_unread_conversation, undo_unread_unified, source_keeps_view, summary_counts_emails, demo_undo_card]
 
 
-SCENARIOS = ROUND9 + ROUND8 + ROUND7 + ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
+SCENARIOS = ROUND10 + ROUND9 + ROUND8 + ROUND7 + ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
              selection_bar_hold, conversation_ring, restore_key, palette_star_label, card_files,
              forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
              ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]
