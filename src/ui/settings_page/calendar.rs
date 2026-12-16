@@ -11,7 +11,7 @@ pub(super) const COLUMN: f32 = 720.0;
 const HEADING: &str = "calendar.new";
 const DAYS: &str = "calendar.working-days";
 const SAVE: &str = "calendar.save";
-const COLOR: &str = "calendar.draft.color";
+pub(super) const COLOR: &str = "calendar.draft.color";
 const HEX: &str = "calendar.draft.hex";
 const NAME: &str = "server.cal.newname";
 const VISIBLE: &str = "calendar.draft.visible";
@@ -393,9 +393,31 @@ pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
     *rows = out;
 }
 
+/// A calendar's Edit button in search results (`search_results`).
+pub(super) const SEARCH_EDIT: &str = "calendar.edit:";
+
+/// A search shows New calendar as the one button that opens the page's own editor (with its
+/// Create and Cancel), and a calendar's name as its Edit button: never a second, bare creation
+/// form or a name that saves on its own.
+fn search_results(rows: &mut Vec<SettingRow>) {
+    let mut new_shown = false;
+    rows.retain_mut(|r| {
+        if matches!(r.key.as_str(), "server.cal.newname" | "server.cal.create") {
+            if new_shown { return false; }
+            new_shown = true;
+            *r = button("server.cal.create", "New calendar", "Create a calendar to organise your events.", Action::New.title());
+        } else if let Some(id) = r.key.strip_prefix("server.cal.rename:") {
+            // its own key: the calendar's heading keeps `calset:<id>` (one key, one row)
+            *r = button(&format!("{SEARCH_EDIT}{id}"), &r.label, &r.desc, "Edit");
+        }
+        true
+    });
+}
+
 impl Page {
     pub(super) fn calendar_rows(&mut self, rows: &mut Vec<SettingRow>) {
         if !self.query.is_empty() {
+            search_results(rows);
             return;
         }
         let mut out = Vec::with_capacity(rows.len());
@@ -462,6 +484,14 @@ impl Page {
 }
 
 impl View {
+    /// The calendar whose editor is open (for the tests).
+    #[cfg(test)]
+    pub(super) fn panel_id(&self) -> Option<&str> { self.panel.as_ref().map(|p| p.id.as_str()) }
+
+    /// How many parts of the cards take a press (for the tests).
+    #[cfg(test)]
+    pub(super) fn hit_count(&self) -> usize { self.hits.len() }
+
     #[cfg(test)]
     pub(super) fn card_rects(&self) -> Vec<Rect> {
         self.cards.iter().map(|(_, r)| *r).collect()
@@ -619,6 +649,16 @@ impl Page {
         self.calendar.saving.is_none() && self.calendar.panel.as_ref().is_some_and(|p| p.draft != p.before)
     }
 
+    /// What the unsaved calendar change is, for the list of drafts a Save or Discard covers.
+    pub(super) fn calendar_draft_label(&self) -> Option<&'static str> {
+        if !self.calendar_draft_dirty() { return None; }
+        Some(match self.calendar.panel.as_ref()?.editor {
+            Editor::New => "New calendar",
+            Editor::Reminders => "Default reminders",
+            _ => "Calendar",
+        })
+    }
+
     pub(super) fn take_calendar_draft(&mut self) -> Draft {
         if !self.calendar_draft_dirty() && self.calendar.saving.is_none() { return Draft::default(); }
         Draft { panel: self.calendar.panel.take(), saving: self.calendar.saving.take(), error: std::mem::take(&mut self.calendar.error) }
@@ -666,11 +706,7 @@ impl Page {
             };
             (cache.sec.epoch, before)
         };
-        if !self.query.is_empty() {
-            self.find.field_mut().set_text("");
-            self.search("");
-            self.find_focus = false;
-        }
+        self.leave_search_for_editor();
         self.calendar.error.clear();
         self.calendar.panel = Some(Panel::new(editor, id, epoch, before));
         self.calendar.focus = Some(editor.focus(id));
@@ -691,6 +727,7 @@ impl Page {
         if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
             self.calendar.error.clear();
+            self.return_to_search();
         }
     }
 
@@ -762,6 +799,11 @@ impl Page {
             return Some(self.calendar_open(Editor::New, ""));
         }
         if key == SAVE {
+            // Cancel on a changed calendar asks as Escape does (Save / Discard / Cancel)
+            if slot == Some(Slot::Pill) && self.calendar_draft_dirty() {
+                self.flush_deferred();
+                return Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar));
+            }
             return Some(if slot == Some(Slot::Pill) { self.calendar_cancel_editor() } else { self.calendar_save() });
         }
         if let Some(group) = key.strip_prefix("calendar.add-alert:").and_then(|s| s.parse::<usize>().ok()) {
@@ -792,7 +834,7 @@ impl Page {
         if let Some(id) = key.strip_prefix("server.cal.delete:") {
             return Some(self.calendar_open(Editor::Delete, id));
         }
-        if let Some(id) = key.strip_prefix("calset:") {
+        if let Some(id) = key.strip_prefix("calset:").or_else(|| key.strip_prefix(SEARCH_EDIT)) {
             return Some(self.calendar_open(Editor::Edit, id));
         }
         None
@@ -905,6 +947,7 @@ impl Page {
             self.calendar.error = error.clone();
         } else if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
+            self.return_to_search();
         }
     }
 
@@ -1130,40 +1173,10 @@ impl Page {
         let small = m.text_small;
         let line_gap = calendar_line_gap(p, text, small);
         let clip = p.clip(body);
-        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
-            if self.wrapped_for_row(row).is_some_and(|layout| layout.label_rows > 0) {
-                continue;
+        for (i, _) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
+            if self.row_rect_of(i).is_some_and(|rect| rect.bottom() > body.y && rect.y < body.bottom()) {
+                self.draw_advanced_tag(p, pal, i);
             }
-            let Some(rect) = self.row_rect_of(i) else {
-                continue;
-            };
-            if rect.bottom() <= body.y || rect.y >= body.bottom() {
-                continue;
-            }
-            let left = rect.x + 14.0;
-            let right = self.control_rect_of(i, None).map_or(rect.right(), |r| r.x) - 8.0;
-            let badge_size = 10.0;
-            let width = p.measure(Face::Semibold, badge_size, "Advanced").ceil() + 12.0;
-            let label_x = left + p.measure(Face::Ui, 13.5, &row.label) + 8.0;
-            let has_inline_help = !self.is_wrapped_help(row)
-                && (!row.desc.is_empty() || self.scope_notes.contains_key(&row.key));
-            let label_y = rect.cy() - if has_inline_help { 7.5 } else { 0.0 };
-            if right - left < width {
-                continue;
-            }
-            let (tag_x, tag_y) = if label_x + width <= right {
-                (label_x, label_y)
-            } else {
-                let help = self.wrapped_help(row);
-                let x = right - width;
-                if !has_inline_help || left + p.measure(Face::Ui, 11.5, &help) + 8.0 > x {
-                    continue;
-                }
-                (x, rect.cy() + 9.0)
-            };
-            let tag = Rect::new(tag_x, tag_y - 8.0, width, 16.0);
-            p.rbox(tag, 4.0, pal.on);
-            p.text(Face::Semibold, badge_size, tag.x + 6.0, tag_y, "Advanced", pal.accent, tag.w - 12.0);
         }
         if !self.calendar_mode() {
             p.restore(clip);
@@ -1173,7 +1186,10 @@ impl Page {
         let mut caldav_after_cards = None;
         for (i, row) in self.rows.iter().enumerate() {
             if row.key == "calendar.link.caldav" {
-                caldav_after_cards = self.row_rect_of(i);
+                // its card starts at its label when the label stands above the button
+                let first = i - self.wrapped_for_row(row).map_or(0, |layout| layout.label_rows);
+                caldav_after_cards = self.row_rect_of(first).zip(self.row_rect_of(i))
+                    .map(|(top, own)| Rect::new(own.x, top.y, own.w, own.bottom() - top.y));
                 continue;
             }
             if !matches!(row.kind.as_str(), "calendar-card" | "calendar-heading" | "calendar-days") {
@@ -1433,7 +1449,6 @@ fn swatch(hex: &str, fallback: Rgb) -> Rgb {
 mod tests {
     use super::*;
     use crate::{jmap::Client, settings::CacheScope};
-    use mdshared_ui::gfx::Gfx;
     use std::sync::Mutex;
 
     fn fixture() -> Vec<Value> {
@@ -1458,7 +1473,7 @@ mod tests {
 
     fn draw(page: &mut Page, width: u32) {
         let mut bmp = mdshared_text::Bitmap::new(width, 950);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         page.draw_page(
             &mut Painter::new(&mut bmp, &mut gfx, 1.0),
             &mdshared_ui::theme::LIGHT,

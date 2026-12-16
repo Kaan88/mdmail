@@ -2,7 +2,7 @@
 use super::{card_fill, row_of, Act, FormValue, Page, RowControls, ControlPress, Slot, SettingRow};
 use crate::{folders, settings, tags};
 use crate::ui::{icons, press::Press};
-use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::Item, theme::Palette};
+use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::{Item, MarkedItem}, theme::Palette};
 use serde_json::Value;
 
 pub(super) const COLUMN: f32 = 720.0;
@@ -15,11 +15,14 @@ pub(crate) const SAVE: &str = "folders.save";
 pub(crate) const CONFIRM: &str = "folders.confirm";
 pub(crate) const SCAN: &str = "folders.scan";
 pub(crate) const ADOPT: &str = "folders.adopt:";
-const PARENT: &str = "folders.parent";
-const NEW_NAME: &str = "server.folder.newname";
+pub(super) const PARENT: &str = "folders.parent";
+pub(super) const NEW_NAME: &str = "server.folder.newname";
 const HEX: &str = "folders.tag.hex";
 const ROLES: &str = "Standard folder roles";
-const FOLDER_CARD: &str = "folder-card";
+/// The key the page gives the Standard folder roles heading: found by it, never by its words
+/// (a folder or a tag can be called "Standard folder roles" too).
+pub(super) const ROLES_SECTION: &str = "folders.roles";
+pub(super) const FOLDER_CARD: &str = "folder-card";
 const TAG_CARD: &str = "tag-card";
 
 #[derive(Clone, PartialEq)]
@@ -72,8 +75,25 @@ pub(crate) fn parent_choices(boxes: &[Value], moving: Option<&str>) -> Vec<(Stri
     out
 }
 
+/// A search shows the folders and tags with the page's normal editor one press away, never a
+/// second editable copy: a name is an Edit or Rename button (the same editor, with its Save and
+/// Cancel), and New folder and New tag are only their buttons, not another creation form.
+fn search_results(rows: &mut Vec<SettingRow>) {
+    rows.retain(|r| !matches!(r.key.as_str(), settings::TAG_NEW_NAME | settings::TAG_NEW_COLOUR | settings::TAG_NEW_CREATE
+        | NEW_NAME | "server.folder.create"));
+    for r in rows.iter_mut() {
+        let edit = if let Some(id) = r.key.strip_prefix("tag.rename:") { Some((format!("folders.tag.edit:{id}"), "Edit")) }
+            else { r.key.strip_prefix("server.folder.rename:").map(|id| (format!("folders.rename:{id}"), "Rename")) };
+        if let Some((key, text)) = edit { *r = row("button", &key, &r.label, &r.desc, text); }
+    }
+}
+
 pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    if let Some(roles) = rows.iter().position(|row| row.label == ROLES) { rows.truncate(roles); }
+    // the roles' section, its role rows and an inline question about one of them, up to the next section
+    if let Some(roles) = rows.iter().position(|row| row.kind == "section" && row.key == ROLES_SECTION) {
+        let end = rows[roles + 1..].iter().position(|row| row.kind == "section").map_or(rows.len(), |n| roles + 1 + n);
+        rows.drain(roles..end);
+    }
     rows.retain(|row| row.key != SCAN && !row.key.starts_with(ADOPT) && row.key != "folders.scan.status");
 }
 
@@ -97,6 +117,21 @@ impl Page {
             _ => None,
         }
     }
+
+    /// What the unsaved folder or tag change is, for the list of drafts a Save or Discard covers.
+    pub(super) fn folder_draft_label(&self) -> Option<&'static str> {
+        self.folder_draft_save()?;
+        Some(match self.folders_view.editor.as_ref()? {
+            Editor::NewFolder { .. } => "New folder",
+            Editor::RenameFolder { .. } => "Folder name",
+            Editor::Move { .. } => "Folder move",
+            Editor::NewTag => "New tag",
+            _ => "Tag",
+        })
+    }
+
+    /// The folder or tag editor holds a change its Save would write.
+    pub(crate) fn folder_draft_changed(&self) -> bool { self.folder_draft_save().is_some() }
 
     pub(super) fn retain_folder_draft(&mut self) {
         let view = &mut self.folders_view;
@@ -128,11 +163,7 @@ impl Page {
             _ => false,
         };
         if !same && self.folder_draft_save().is_some() { return false; }
-        if !self.query.is_empty() && !matches!(editor, Editor::Confirm { question: Question::Role { .. }, .. }) {
-            self.find.field_mut().set_text("");
-            self.search("");
-            self.find_focus = false;
-        }
+        if !matches!(editor, Editor::Confirm { question: Question::Role { .. }, .. }) { self.leave_search_for_editor(); }
         if !same {
             if matches!(editor, Editor::NewTag) { self.tag_name.clear(); }
             self.folders_view.original = Some(editor.clone());
@@ -148,6 +179,7 @@ impl Page {
 
     pub(super) fn folders_search_editor(&self, rows: &mut Vec<SettingRow>) {
         if self.query.is_empty() { return; }
+        search_results(rows);
         if let Some(Editor::Confirm { question: Question::Role { role, .. }, .. }) = &self.folders_view.editor {
             let key = format!("folder.role:{role}");
             if let Some(i) = rows.iter().position(|r| r.key == key) {
@@ -205,6 +237,7 @@ impl Page {
         };
         if self.tab_id() == settings::page::FOLDERS { self.pending = None; }
         self.folders_view.hex.clear();
+        self.return_to_search();
         self.load();
         self.focus_folder_control(&return_to);
         true
@@ -358,8 +391,11 @@ impl Page {
         out.extend(source.iter().filter(|r| r.label == "No tags yet.").cloned());
         out.extend(self.scan_rows());
         if show_folders {
-            for mut role in source.into_iter().filter(|r| r.label == ROLES || r.key.starts_with("folder.role:")) {
-                if role.label == ROLES { role.desc = "Choose which folder serves each standard mailbox role.".into(); }
+            for mut role in source.into_iter().filter(|r| (r.kind == "section" && r.label == ROLES) || r.key.starts_with("folder.role:")) {
+                if role.kind == "section" {
+                    role.key = ROLES_SECTION.into();
+                    role.desc = "Choose which folder serves each standard mailbox role.".into();
+                }
                 let inline = matches!(editor, Some(Editor::Confirm { question: Question::Role { role: id, .. }, .. }) if role.key.strip_prefix("folder.role:") == Some(id));
                 if let Some(id) = role.key.strip_prefix("folder.role:") {
                     if let Some(holder) = boxes.iter().find(|b| b["role"] == id).and_then(|b| b["id"].as_str())
@@ -458,6 +494,8 @@ impl Page {
             (_, HEX, FormValue::Text(t)) => self.folders_view.hex.clone_from(t),
             (Editor::NewFolder { choices, parent, .. }, PARENT, FormValue::Choice(i)) => {
                 if let Some((id, _)) = choices.get(*i) { parent.clone_from(id); }
+                // the row says where the folder goes, as Move's does: read again from the draft
+                self.load();
                 return Some(Act::Redraw);
             }
             (Editor::Move { choices, parent, .. }, PARENT, FormValue::Choice(i)) => {
@@ -473,10 +511,8 @@ impl Page {
 
     pub(super) fn folder_controls(&self, row: &SettingRow) -> Option<RowControls> {
         let controls = match row.kind.as_str() {
-            FOLDER_CARD => RowControls::new().button(format!("{}  ▾", row.text))
-                .more_items_full(actions(row).into_iter().map(|(_, label, icon)| Item::new((), label).icon(icon).into())),
-            TAG_CARD => RowControls::new().more_items_full(actions(row).into_iter()
-                .map(|(_, label, icon)| Item::new((), label).icon(icon).into())),
+            FOLDER_CARD => RowControls::new().button(format!("{}  ▾", row.text)).more_items_full(more_items(row)),
+            TAG_CARD => RowControls::new().more_items_full(more_items(row)),
             _ if matches!(row.key.as_str(), SAVE | CONFIRM | "server.folder.create" | settings::TAG_NEW_CREATE)
                 && self.folders_view.editor.is_some() => RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true),
             _ => return None,
@@ -614,12 +650,10 @@ impl Page {
                     p.rbox(dot, size, tags::dot_rgb(hue));
                     self.folders_view.hits.push((dot, format!("folders.swatch:{i}"), hue));
                 }
-            } else if row.label == ROLES || row.key == SCAN {
-                let (x, y) = if row.key == SCAN {
-                    (rect.x + 14.0 + p.measure(Face::Ui, 13.5, &row.label) + 8.0, rect.cy() - 8.0)
-                } else {
-                    (rect.x + p.measure(Face::Semibold, 14.0, ROLES) + 8.0, rect.y + 9.5)
-                };
+            } else if row.key == SCAN {
+                self.draw_advanced_tag(p, pal, index);
+            } else if row.key == ROLES_SECTION {
+                let (x, y) = (rect.x + p.measure(Face::Semibold, 14.0, ROLES) + 8.0, rect.y + 9.5);
                 pill(p, pal, x, y, rect.right() - 12.0, "Advanced");
             }
         }
@@ -644,6 +678,12 @@ fn folder_glyph(icon: &str, role: &str) -> &'static str {
         "Trash" => icons::DELETE, "Spam" => icons::SPAM, "Archive" => icons::ARCHIVE,
         _ => icons::FOLDER,
     }
+}
+
+/// A folder's or a tag's "⋯" menu.
+pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
+    if !matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) { return Vec::new(); }
+    actions(row).into_iter().map(|(_, label, icon)| Item::new((), label).icon(icon).into()).collect()
 }
 
 fn actions(row: &SettingRow) -> Vec<(String, &'static str, &'static str)> {
@@ -729,6 +769,52 @@ mod tests {
         assert!(matches!(&page.folders_view.editor, Some(Editor::Move { parent: Some(id), .. }) if id == "a"));
     }
 
+    /// Round 3 #1: the first pick drops "Choose a folder", so the old position names the next
+    /// destination. The row must show the parent Move uses, before and after a resize.
+    #[test]
+    fn a_disappearing_placeholder_never_shifts_the_shown_move_destination() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let draw = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx, w: u32, h: u32| {
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            bmp.clear(pal.page);
+            page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32),
+                &crate::ui::metrics::Metrics::DEFAULT, false, &mut mdshared_ui::anim::Animator::new());
+        };
+        // paths too long for the row: the chosen one shows whole above Change
+        let first = "Projects / Clients / A rather long client name that needs its own lines / Archive 2025";
+        let second = "Projects / Suppliers / Another long supplier name that needs its own lines / Receipts";
+        let moved = || Editor::Move { id: "in".into(), choices: vec![("a".into(), first.into()), ("c".into(), second.into())], parent: None };
+        let parent = |page: &Page| match &page.folders_view.editor { Some(Editor::Move { parent, .. }) => parent.clone(), _ => None };
+        let shown = |page: &Page| {
+            let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+            let caption = page.wrapped_for(PARENT).filter(|l| l.wrap_choice).map(|l| page.rows[i - l.label_rows].desc.clone());
+            (page.rows[i].options[super::super::choice_index(&page.rows[i])].clone(), caption)
+        };
+        let mut page = mailbox_page();
+        assert!(page.folders_editor(moved(), PARENT));
+        draw(&mut page, &mut gfx, 520, 480);
+        let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+        assert_eq!(page.rows[i].options.len(), 3, "a placeholder and two destinations");
+        // the first real destination
+        assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+        assert_eq!(parent(&page).as_deref(), Some("a"));
+        draw(&mut page, &mut gfx, 520, 480);
+        assert_eq!(shown(&page), (first.to_string(), Some(first.to_string())), "shows the parent Move uses");
+        draw(&mut page, &mut gfx, 700, 560);
+        draw(&mut page, &mut gfx, 520, 480);
+        assert_eq!(shown(&page).0, first, "a resize keeps it");
+        // then the next one: never ignored as already chosen
+        let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+        assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+        assert_eq!(parent(&page).as_deref(), Some("c"));
+        draw(&mut page, &mut gfx, 520, 480);
+        assert_eq!(shown(&page), (second.to_string(), Some(second.to_string())));
+        assert_eq!(page.save_inline_editor(), Act::Button(SAVE.into()));
+        assert_eq!(parent(&page).as_deref(), Some("c"), "Move uses the shown parent");
+    }
+
     #[test]
     fn pr70_2_folder_editor_refocus_and_replacement_keep_the_draft() {
         let mut page = mailbox_page();
@@ -799,8 +885,9 @@ mod tests {
             ("scan messages", SCAN), ("standard folder roles", "folder.role:archive"),
             ("move folder", "folders.move:p"), ("new subfolder", "folders.sub:p"),
             ("folder icon", "folder.icon:p"), ("folder subscription", "folder.subscribe:p"),
-            ("folder message count", "folder.counter:p"), ("rename folder", "server.folder.rename:p"),
-            ("delete tag", "tag.rename:red"), ("custom hex", NEW_TAG), ("new folder", "server.folder.create"),
+            // a name opens the page's own editor from the result: no second editable copy (H05)
+            ("folder message count", "folder.counter:p"), ("rename folder", "folders.rename:p"),
+            ("delete tag", "folders.tag.edit:red"), ("custom hex", NEW_TAG), ("new folder", NEW_FOLDER),
         ] {
             page.search(query);
             assert!(page.open_id(settings::page::FOLDERS), "{query}");

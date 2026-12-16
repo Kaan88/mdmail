@@ -1056,6 +1056,10 @@ const NOTHING_TO_RECOVER: &str = "Nothing to recover. There are no recoverable i
 /// A line of plain text in a page's box.
 pub fn note(text: &str) -> SettingRow { row("value", "", text, "", "", false) }
 
+/// The line a server page shows when it could not be read (with the server's own words under
+/// it when they say more).
+pub const LOAD_FAILED: &str = "Could not load from the server";
+
 pub fn unavailable_note(reason: &str) -> SettingRow {
     row("section", "", "Not available on this server", reason, "", false)
 }
@@ -1181,7 +1185,10 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
         }
         if tab == "recover" { out.push(row("section", "", RECOVER_HEADING, "", "", false)); }
-        out.push(row("value", "", "Could not load from the server", &k.error, "", false));
+        // the server's words under the line, unless they only say the line again
+        let same = |a: &str, b: &str| a.trim().trim_end_matches('.').eq_ignore_ascii_case(b.trim().trim_end_matches('.'));
+        let detail = if same(&k.error, LOAD_FAILED) { "" } else { k.error.as_str() };
+        out.push(row("value", "", LOAD_FAILED, detail, "", false));
         // Filters has its own Retry below; every other server page reads again from here
         if tab != "filters" { out.push(row("button", "server.rule.reload", "This page", "Read this page from the server again.", "Retry", false)); }
     }
@@ -2023,6 +2030,25 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
 
 /// Whether a server page holds typing its Save has not sent ([`unsaved_forms`]).
 pub fn unsaved(cache: &Shared) -> bool { !unsaved_forms(cache).is_empty() }
+
+/// The asked Discard of one form closing (its Save `save`, as [`unsaved_forms`] names it): a
+/// filter, a template or an address closes without its typing. A form being saved is left to its answer.
+pub fn discard_form(cache: &Shared, save: &str) {
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    match save {
+        "server.rule.save" => crate::rule_settings::discard(&mut k),
+        "server.tpl.create" if tpl_unsaved(&k) => {
+            clear_tpl_form(&mut k);
+            if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
+        }
+        "server.ident.save" if !k.id_busy => {
+            k.id_form = None;
+            k.id_gen += 1;
+            if k.confirm_delete.starts_with("ident") { k.confirm_delete.clear(); }
+        }
+        _ => {}
+    }
+}
 
 /// Drops what [`unsaved_forms`] reports (the asked Discard, or an account change). A form being
 /// saved is left to its answer.

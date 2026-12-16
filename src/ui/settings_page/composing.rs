@@ -23,7 +23,7 @@ pub(super) const SIGNED_OUT: &str = "Sign in to manage templates.";
 /// The rows shown only with Show advanced settings on (the mockup's `data-adv` rows).
 const ADVANCED: [&str; 2] = ["replyIdentityMatch", "signatureSeparatorEnabled"];
 /// The choices the mockup draws as drop-downs (the form would draw two short ones as segments).
-const DROPDOWNS: [&str; 3] = ["defaultReplyMode", "replyIdentityMatch", "signaturePosition"];
+pub(super) const DROPDOWNS: [&str; 3] = ["defaultReplyMode", "replyIdentityMatch", "signaturePosition"];
 
 /// The page's rows as the round 3 page arranges them. Nothing is dropped: a template's Delete
 /// becomes the Delete… item of its row (`controls`, `action`).
@@ -71,10 +71,15 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
 /// Delete… asks before it deletes.
 pub(super) fn controls(row: &SettingRow) -> Option<RowControls> {
     row.key.strip_prefix(EDIT)?;
-    Some(RowControls::new().button(row.text.clone()).more_items_full(menu_items()))
+    Some(RowControls::new().button(row.text.clone()).more_items_full(more_items(row)?))
 }
 
 /// A template row's overflow menu: Delete… (item 0).
+pub(super) fn more_items(row: &SettingRow) -> Option<Vec<MarkedItem<usize>>> {
+    row.key.strip_prefix(EDIT)?;
+    Some(menu_items())
+}
+
 fn menu_items() -> Vec<MarkedItem<usize>> {
     vec![Item::new(0, "Delete\u{2026}").icon(icons::DELETE).danger()]
 }
@@ -123,10 +128,10 @@ pub(super) fn trim_notes(sections: &mut std::collections::HashMap<String, catalo
 pub(super) fn draw(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
     page.draw_clear_of_popup(p, body, |p, area| {
         draw_headings(page, p, pal, area);
-        for (i, row) in page.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
+        for (i, _) in page.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
             let Some(rect) = page.row_rect_of(i) else { continue };
             if rect.bottom() <= area.y || rect.y >= area.bottom() { continue; }
-            advanced_pill(page, p, pal, i, row, rect);
+            page.draw_advanced_tag(p, pal, i);
         }
     });
 }
@@ -147,29 +152,13 @@ fn draw_headings(page: &Page, p: &mut Painter, pal: &Palette, area: Rect) {
     }
 }
 
-fn advanced_pill(page: &Page, p: &mut Painter, pal: &Palette, i: usize, row: &SettingRow, rect: Rect) {
-    if page.wrapped_for_row(row).is_some_and(|layout| layout.label_rows > 0) { return; }
-    let indent = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
-    let left = rect.x + indent;
-    let right = page.control_rect_of(i, None).map_or(rect.right(), |r| r.x) - 8.0;
-    let width = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-    let label_x = left + p.measure(Face::Ui, 13.5, &row.label) + 8.0;
-    let has_inline_help = !page.is_wrapped_help(row)
-        && (!row.desc.is_empty() || page.scope_notes.contains_key(&row.key));
-    let label_y = rect.cy() - if has_inline_help { 7.5 } else { 0.0 };
-    if label_x + width > right { return; }
-    let tag = Rect::new(label_x, label_y - 8.0, width, 16.0);
-    p.rbox(tag, 4.0, pal.on);
-    p.text(Face::Semibold, 10.0, tag.x + 6.0, label_y, "Advanced", pal.accent, tag.w - 12.0);
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::server_settings as server;
     use mdshared_ui::gfx::Gfx;
 
-    pub(super) fn page() -> Page {
+    pub(in crate::ui::settings_page) fn page() -> Page {
         let mut page = Page::new(false, settings::Account {
             email: "mail@kweb.ovh".into(), username: "mail@kweb.ovh".into(), kind: "Personal".into(),
             server: "https://mail.kweb.ovh".into(), auth: "Password".into(),
@@ -205,7 +194,7 @@ mod tests {
     fn render_composing() {
         let _scope = settings::CacheScope::new();
         let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut write = |name: &str, page: &mut Page, w: u32, h: u32, dark: bool, crop: bool| {
             let bmp = paint(page, &mut gfx, w, h, dark);
             let height = if crop {
@@ -317,7 +306,7 @@ mod tests {
     fn edit_opens_the_form_and_delete_asks_through_the_shared_dialog() {
         let _scope = settings::CacheScope::new();
         let mut page = page();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 1200u32);
         paint(&mut page, &mut gfx, w, h, false);
         let i = page.row_by_key(settings::page::COMPOSING, "server.tpl.edit:t1").unwrap();
@@ -364,7 +353,7 @@ mod tests {
     #[test]
     fn reply_and_signature_choices_are_dropdowns_and_still_save() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (w, h) in [(900u32, 1800u32), (520, 480)] {
             let mut page = page();
             paint(&mut page, &mut gfx, w, h, false);
@@ -386,7 +375,7 @@ mod tests {
     #[test]
     fn long_help_wraps_at_the_smallest_window() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = page();
         paint(&mut page, &mut gfx, 520, 480, false);
         for key in ["smartGreetingsEnabled", "spellCheck", "placeholderWarningEnabled", "signaturePosition", "signatureSeparatorEnabled"] {
@@ -428,7 +417,7 @@ mod tests {
     #[test]
     fn section_icons_and_advanced_pills_are_painted() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
         let mut page = page();
@@ -451,6 +440,14 @@ mod tests {
         for key in ADVANCED {
             let i = page.row_by_key(settings::page::COMPOSING, key).unwrap();
             let r = page.row_rect_of(i).unwrap();
+            // after the label, or on its own line under the label when the label stands above
+            // its control (a choice too long for the drop-down with a wider interface font)
+            if let Some(above) = page.wrapped_for(key).map(|l| l.label_rows).filter(|&n| n > 0) {
+                let top = page.row_rect_of(i - above).unwrap();
+                let block = Rect::new(top.x, top.y, top.w, r.y - top.y);
+                assert!(any(block, pal.on, 16), "{key} has its Advanced pill under its label");
+                continue;
+            }
             let label_end = r.x + mdshared_ui::settings::INLINE_CHILD_INDENT
                 + Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
             assert!(any(Rect::new(label_end + 9.0, r.cy() - 8.0, 12.0, 16.0), pal.on, 16), "{key} has its Advanced pill");
@@ -492,7 +489,7 @@ mod tests {
     #[test]
     fn page_overlays_keep_their_place_while_a_popup_is_open() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
         for (name, opener) in [("composing", "writingLanguage"), ("composing", "server.tpl.edit:t1"), ("security", "test.choice"),
@@ -538,7 +535,7 @@ mod tests {
     #[test]
     fn privacy_advanced_tag_stays_while_a_popup_is_open() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
         let mut page = Page::new(false, settings::Account::default());

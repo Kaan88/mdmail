@@ -292,7 +292,8 @@ pub(super) fn sections<'a>(id: &str, q: &'a str) -> impl Iterator<Item = &'stati
         .map(|&(heading, _)| heading)
 }
 
-// The reason doubles as enabled help, so switching a parent does not change row height.
+/// The setting row `key` depends on, and why it is unavailable while that is off (shown only
+/// then: `Page::load`).
 pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
     use crate::notify::{DEVICE_KEY, PREVIEW_KEY};
     Some(match key {
@@ -314,6 +315,8 @@ pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
         crate::similar::KEY => ("disableThreading", "Available when Group messages by conversation is on."),
         "hoverActionsCorner" => ("hoverActionsMode", "Available when actions float in a corner."),
         "accentCustom" => ("accent", "Available when you choose a custom accent colour."),
+        // the Files view draws no icon to colour while its icons are off (`files_page::row_icon`)
+        "files:coloredIcons" => ("files:showIcons", "Available when Show file icons is on."),
         key if key.starts_with("deviceSync.") && !matches!(key, "deviceSync.enabled" | "deviceSync.status") =>
             ("deviceSync.enabled", "Available when Sync between devices is on."),
         _ => return None,

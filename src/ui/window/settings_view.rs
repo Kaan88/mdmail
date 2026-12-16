@@ -99,6 +99,25 @@ fn only_inactive_account_cards_offer_repair_or_resume() {
     }
 }
 
+/// The confirmed delete of a saved assistant note: this, then the note's text.
+const MEMORY_NOTE: &str = "memory.note:";
+
+/// A name short enough for a question's title.
+fn short_name(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= 48 && !text.trim().contains('\n') { return line.into(); }
+    format!("{}\u{2026}", line.chars().take(47).collect::<String>().trim_end())
+}
+
+/// The server form a Cancel closes (an address, a template), with the page it is on and its Save.
+fn form_closing(cancel: &str) -> sp::InlineEditorTarget {
+    if cancel == "server.ident.cancel" {
+        sp::InlineEditorTarget::CloseForm { page: crate::settings::page::ACCOUNT, save: "server.ident.save" }
+    } else {
+        sp::InlineEditorTarget::CloseForm { page: crate::settings::page::COMPOSING, save: "server.tpl.create" }
+    }
+}
+
 fn removed_draft_rows() -> Vec<crate::ui_types::SettingRow> {
     use crate::ui_types::SettingRow;
     let Ok((drafts, targets)) = crate::recovery::removed() else { return vec![]; };
@@ -313,7 +332,7 @@ impl Shell {
         // a field typed into and not left yet (an AI connection's name) is part of the form
         self.settings_commit_typing();
         if !self.settings_page.as_ref().is_some_and(|p| {
-            if then == SettingsLeave::Quit { p.has_unsaved() } else { p.has_unsaved_other_than_inline() }
+            if then.ends_app() { p.has_unsaved() } else { p.has_unsaved_other_than_inline() }
         }) { return true; }
         self.ask_to_save_settings(then);
         false
@@ -393,17 +412,17 @@ impl Shell {
             SaveChoice::Cancel => if then == SettingsLeave::Quit { self.settings_quit_stays(); },
             SaveChoice::Discard => {
                 if let Some(p) = self.settings_page.as_mut() {
-                    if matches!(then, SettingsLeave::Inline { .. }) { p.discard_inline_editor(); }
+                    if let SettingsLeave::Inline { editor, .. } = &then { p.discard_editor(editor); }
                     else { p.discard_unsaved(); }
                 }
                 self.settings_continue(cx, then);
             }
-            SaveChoice::Save => match if matches!(then, SettingsLeave::Inline { .. }) {
+            SaveChoice::Save => match if let SettingsLeave::Inline { editor, .. } = &then {
                 self.settings_commit_typing();
                 self.fm.settings_write_failed = false;
-                let act = self.settings_page.as_mut().map_or(Act::None, Page::save_inline_editor);
+                let act = self.settings_page.as_mut().map_or(Act::None, |p| p.save_editor(editor));
                 self.settings_act(cx, act);
-                self.settings_inline_verdict()
+                self.settings_inline_verdict(editor)
             } else { self.settings_save_unsaved(cx) } {
                 Some(true) => self.settings_continue(cx, then),
                 Some(false) => if then == SettingsLeave::Quit { self.settings_quit_stays(); },
@@ -464,8 +483,8 @@ impl Shell {
         self.settings_write_verdict(kept)
     }
 
-    fn settings_inline_verdict(&mut self) -> Option<bool> {
-        let kept = self.settings_page.as_ref().is_some_and(Page::inline_editor_dirty);
+    fn settings_inline_verdict(&mut self, editor: &sp::InlineEditorTarget) -> Option<bool> {
+        let kept = self.settings_page.as_ref().is_some_and(|p| p.editor_dirty(editor));
         self.settings_write_verdict(kept)
     }
 
@@ -513,9 +532,10 @@ impl Shell {
                 if *then == SettingsLeave::Quit { self.settings_quit_stays(); }
                 return None;
             }
-            if matches!(then, SettingsLeave::Inline { .. }) {
+            if let SettingsLeave::Inline { editor, .. } = then {
                 if !self.inline_destination_current(then) { return None; }
-                return Some((after, self.settings_inline_verdict() == Some(true)));
+                let editor = editor.clone();
+                return Some((after, self.settings_inline_verdict(&editor) == Some(true)));
             }
         }
         Some((after, self.settings_verdict() == Some(true)))
@@ -526,6 +546,7 @@ impl Shell {
             SettingsLeave::Rail(i) => self.activate(cx, Target::Rail(i)),
             SettingsLeave::Close => { self.leave_settings(); if self.switch_view(RailItem::Mail) { cx.request_redraw_all(); } }
             SettingsLeave::Quit => self.quit(cx),
+            SettingsLeave::Update => self.restart_to_update(cx),
             SettingsLeave::Inline { ref editor, .. } if self.inline_destination_current(&then) => {
                 use sp::InlineEditorTarget;
                 match editor {
@@ -537,7 +558,9 @@ impl Shell {
                             self.settings_act(cx, act);
                         }
                     }
-                    InlineEditorTarget::CloseCalendar => {}
+                    // the question was about closing: its Save or Discard closed the editor
+                    InlineEditorTarget::CloseCalendar | InlineEditorTarget::CloseFolder | InlineEditorTarget::CloseContact
+                    | InlineEditorTarget::CloseLines(_) | InlineEditorTarget::CloseForm { .. } => {}
                 }
             }
             SettingsLeave::Inline { .. } => {}
@@ -884,6 +907,13 @@ impl Shell {
         }
     }
 
+    /// About's Restart to update, once nothing unsaved is left in Settings: the install starts,
+    /// and its end quits (`finish_update_install`).
+    fn restart_to_update(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
+        self.refresh_update_settings(cx);
+    }
+
     pub(crate) fn refresh_update_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         #[cfg(windows)]
         {
@@ -1071,6 +1101,19 @@ impl Shell {
     }
 
     pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, rule_state: Option<String>) {
+        // the AI page's own deletes: a saved note (by its text) or a saved chat
+        let local = key.strip_prefix(MEMORY_NOTE).map(|note| (true, note)).or_else(|| key.strip_prefix(sp::CHAT_DELETE).map(|id| (false, id)));
+        if let Some((note, what)) = local {
+            let Some(page) = self.settings_page.as_mut().filter(|_| self.view == RailItem::Settings) else { return };
+            self.status = match (note, if note { page.delete_memory_note(what) } else { page.delete_chat(what) }) {
+                (true, Ok(())) => Status::success("Deleted the note."),
+                (false, Ok(())) => Status::success("Deleted the chat."),
+                (true, Err(e)) => Status::error(format!("Could not delete the note: {e}")),
+                (false, Err(e)) => Status::error(format!("Could not delete the chat: {e}")),
+            };
+            cx.request_redraw_all();
+            return;
+        }
         let cache = self.settings_page.as_ref().and_then(|p| p.srv.as_ref());
         if let Some(cache) = cache.filter(|c| self.view == RailItem::Settings && c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch) {
             let job = match rule_state {
@@ -1245,6 +1288,7 @@ impl Shell {
                     Ok(None) => {}
                     Err(sp::contacts::ActionError::Message(e)) => self.status = Status::warning(e),
                     Err(sp::contacts::ActionError::ReplaceEditor) => self.ask_replace_settings_editor(sp::InlineEditorTarget::Contact(k.into())),
+                    Err(sp::contacts::ActionError::CloseEditor) => self.ask_replace_settings_editor(sp::InlineEditorTarget::CloseContact),
                 }
                 cx.request_redraw_all();
             }
@@ -1354,12 +1398,8 @@ impl Shell {
                 }
             }
             "ai.memory.sync" => {
-                if let Some(page) = self.settings_page.as_mut() {
-                    page.find.field_mut().set_text("");
-                    page.search("");
-                    page.open_id(crate::settings::page::BACKUP);
-                    page.reveal_form_control("deviceSync.only.history".into());
-                }
+                if let Some(why) = self.settings_page.as_mut().and_then(Page::open_memory_sync) { self.status = why.as_info(); }
+                self.settings_run_deferred(cx);
                 cx.request_redraw_all();
             }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
@@ -1369,17 +1409,32 @@ impl Shell {
                     cx.request_redraw_all();
                 }
             }
+            // deleting a saved note or chat asks first, naming it (Cancel is focused, Delete red)
             k if k.starts_with("memory.delete") => {
-                if let Some(page) = self.settings_page.as_mut() {
-                    self.status = match page.delete_memory(k) {
-                        Ok(()) => Status::success("Deleted assistant memory."),
-                        Err(e) => Status::error(format!("Could not delete assistant memory: {e}")),
-                    };
-                    cx.request_redraw_all();
-                }
+                let Some(note) = self.settings_page.as_ref().and_then(|p| p.memory_note(k)).map(str::to_string) else { return };
+                self.ask_open(super::folder_menu::Ask::SettingsDelete { key: format!("{MEMORY_NOTE}{note}"),
+                    title: format!("Delete the note \u{201c}{}\u{201d}?", short_name(&note)),
+                    body: "The assistant stops sending it with your chats. This cannot be undone.", epoch: 0, rule_state: None });
+                cx.request_redraw_all();
+            }
+            k if let Some(id) = k.strip_prefix(sp::CHAT_DELETE) => {
+                let Some(title) = self.settings_page.as_ref().and_then(|p| p.chat_title(id)).map(str::to_string) else { return };
+                self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(),
+                    title: format!("Delete the chat \u{201c}{}\u{201d}?", short_name(&title)),
+                    body: "Its transcript is deleted from this account\u{2019}s chat history. This cannot be undone.", epoch: 0, rule_state: None });
+                cx.request_redraw_all();
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
-            crate::security::SIGN_IN_AGAIN_KEY => self.sign_in_again(cx, "Sign in with your password or an app password to use that page."),
+            // Recover deleted items with a browser sign-in: Password & sign-in's repair, which
+            // keeps the saved sign-in until the new one succeeds (never a sign-out first)
+            crate::security::SIGN_IN_AGAIN_KEY => {
+                let Some(account) = self.accounts.get(self.active).cloned() else { return; };
+                self.repair_account_row(cx, &account);
+                if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
+                    self.signin.status = "Sign in with your password or an app password to open the server\u{2019}s archive.".into();
+                    self.switch_settings_tab = Some(crate::settings::page::RECOVERY.into());
+                }
+            }
             "server.sec.client.save" | "server.sec.client.reload" => {
                 self.settings_own_client(key == "server.sec.client.save");
                 cx.request_redraw_all();
@@ -1397,6 +1452,11 @@ impl Shell {
                     self.switch_settings_tab = Some(crate::settings::page::SECURITY.into());
                 }
             }
+            // Cancel on a changed address or template: Save / Discard / Cancel first, as everywhere
+            "server.ident.cancel" | "server.tpl.cancel" if self.settings_page.as_ref().is_some_and(|p| p.editor_dirty(&form_closing(key))) => {
+                self.ask_replace_settings_editor(form_closing(key));
+                cx.request_redraw_all();
+            }
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();
@@ -1405,6 +1465,13 @@ impl Shell {
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let client = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                 let Some(page) = self.settings_page.as_mut() else { return };
+                // Cancel, × or Escape on a changed filter: Save / Discard / Cancel, as everywhere
+                let filter = sp::InlineEditorTarget::CloseForm { page: crate::settings::page::FILTERS, save: "server.rule.save" };
+                if k == "server.rule.close" && page.editor_dirty(&filter) {
+                    self.ask_replace_settings_editor(filter);
+                    cx.request_redraw_all();
+                    return;
+                }
                 if page.filter_drop_pending() && matches!(k.split(':').next(), Some("server.rule.up" | "server.rule.down" | "server.rule.above" | "server.rule.drop")) { return; }
                 if page.waits_for_key(k) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
                 let Some(cache) = &page.srv else { return };
@@ -1433,8 +1500,6 @@ impl Shell {
                 let drop = job.as_ref().and_then(|_| page.filter_drop_started(k));
                 page.load();
                 let reveal = match k {
-                    "server.rule.close" => Some("server.rule.keepEditing"),
-                    "server.rule.keepEditing" => Some("server.rule.close"),
                     "server.rule.preview" => Some("server.rule.hidePreview"),
                     "server.rule.hidePreview" => Some("server.rule.preview"),
                     _ => None,
@@ -1555,8 +1620,10 @@ impl Shell {
             }
             "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
             "desktop.update.restart" => {
-                if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
-                self.refresh_update_settings(cx);
+                // the user's own quit: unsaved Settings edits are asked about first, and the
+                // update starts only after their Save or Discard (`settings_continue`)
+                if self.settings_may_leave(SettingsLeave::Update, true) { self.restart_to_update(cx); }
+                cx.request_redraw_all();
             }
             k if k.starts_with("server.signin.again") => self.sign_in_again_for_scopes(cx),
             k if k.starts_with("server.") => {
@@ -1623,19 +1690,27 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// The user's Sign out or Remove of an account: a question naming the account comes first
+    /// (Cancel is its default), with the drafts kept only on this computer said in it. Nothing is
+    /// changed before its answer ([`remove_login_asked`](Self::remove_login_asked)).
     pub(super) fn request_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
-        // the shown account's unsaved edits are asked about first (Save, Discard or Cancel),
-        // never dropped by a removal that is then cancelled
+        match crate::recovery::unsent_count(&login.key) {
+            Ok(count) => {
+                let sign_out = self.accounts.get(self.active).is_some_and(|a| a.login.key == login.key);
+                self.ask_open(super::folder_menu::Ask::RemoveLogin { login: login.clone(), count, sign_out });
+            }
+            Err(error) => self.status = format!("Could not check local drafts: {error}").as_error(),
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The Sign out or Remove question was answered yes: the shown account's unsaved Settings
+    /// edits are asked about next (Save, Discard or Cancel), never dropped by a removal that is
+    /// then cancelled, and the removal waits for drafts being saved.
+    pub(super) fn remove_login_asked(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
         if !self.removal_keeps_settings(login) && !self.guard_editor_change(cx, dock::AccountChange::Remove(login.clone())) { return; }
         if !self.prepare_account_change(cx) { return; }
-        match crate::recovery::unsent_count(&login.key) {
-            Ok(0) => self.remove_login_confirmed(cx, login),
-            Ok(count) => self.ask_open(super::folder_menu::Ask::RemoveLogin { login: login.clone(), count }),
-            Err(error) => {
-                self.status = format!("Could not check local drafts: {error}").as_error();
-                cx.request_redraw_all();
-            }
-        }
+        self.remove_login_confirmed(cx, login);
     }
 
     pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
@@ -2230,8 +2305,9 @@ impl Shell {
                 Some(l) => { l.area.set_text(&arg.replace("\\n", "\n")); "ok".into() }
                 None => "error no editor open".into(),
             },
+            // lines-cancel is the editor's Cancel: a changed text asks first, as the button does
             "lines-save" | "lines-cancel" => {
-                let a = page.close_lines(sub == "lines-save");
+                let a = if sub == "lines-save" { page.close_lines(true) } else { page.cancel_lines() };
                 self.settings_act(cx, a);
                 format!("ok {}", self.status)
             }
@@ -2716,6 +2792,118 @@ mod tests {
         shell.fm.settings_after = Some(AfterSave::Account);
         shell.leave_settings();
         assert_eq!(shell.fm.settings_after, Some(AfterSave::Account));
+    }
+
+    /// Flows H02 and H09: Restart to update is the user's quit (an inline draft is asked about
+    /// too), and the question lists every draft its Save or Discard covers, page by page.
+    #[test]
+    fn restart_to_update_asks_first_and_the_question_lists_each_draft() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        let _scope = settings::CacheScope::new();
+        let mut shell = shell_on_the_reply();
+        let page = shell.settings_page.as_mut().unwrap();
+        // a calendar draft: kept on leaving to Mail, but a restart would lose it
+        page.srv.as_ref().unwrap().lock().unwrap().calendars = vec![json!({"id":"a", "name":"Personal", "color":"#3b82f6"})];
+        assert!(page.open_id(settings::page::CALENDAR));
+        page.server_ready = true;
+        assert_eq!(page.calendar_open(sp::calendar::Editor::Edit, "a"), Act::Redraw);
+        let name = page.row_by_key(settings::page::CALENDAR, "server.cal.rename:a").expect("the name field");
+        page.apply(page.control_id(name), mdshared_ui::settings::Value::Text("Home".into()));
+        assert!(page.has_unsaved());
+        assert!(shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "an inline draft stays when leaving to Mail");
+        assert!(!shell.settings_may_leave(SettingsLeave::Update, true), "Restart to update asks");
+        assert!(matches!(shell.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))));
+        assert!(matches!(shell.fm.settings_leave, Some((SettingsLeave::Update, _))));
+        // a second draft on another page: both are listed
+        let page = shell.settings_page.as_mut().unwrap();
+        assert!(page.open_id(settings::page::PRIVACY));
+        let i = page.rows.iter().position(|r| r.kind == "textarea" && r.label == "Trusted senders").unwrap();
+        page.open_lines(i);
+        page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("new@example.test");
+        let (_, body, action) = shell.ask_words(&Ask::SaveEditor(EditorKind::Settings));
+        assert_eq!(action, "Save");
+        assert!(body.contains("restarts to update"), "{body}");
+        assert!(body.contains("\u{2022} Trusted senders (Privacy & security)") && body.contains("\u{2022} Calendar (Calendar)"), "{body}");
+        // the button runs the same check before the install starts; its Save or Discard goes on
+        let view = include_str!("settings_view.rs");
+        let restart = view.split("\"desktop.update.restart\" => {").nth(1).unwrap().split("\n            }").next().unwrap();
+        assert!(restart.contains("if self.settings_may_leave(SettingsLeave::Update, true) { self.restart_to_update(cx); }"), "{restart}");
+        assert!(!restart.contains("install_now"), "{restart}");
+        let go_on = view.split("fn settings_continue").nth(1).unwrap().split("fn drop_settings_drafts").next().unwrap();
+        assert!(go_on.contains("SettingsLeave::Update => self.restart_to_update(cx)"), "{go_on}");
+    }
+
+    /// Flows H01: the window asks the shared question for a closing editor, with words for it.
+    #[test]
+    fn closing_a_changed_editor_asks_the_shared_question() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        let _scope = settings::CacheScope::new();
+        let mut shell = shell_on_the_reply();
+        let page = shell.settings_page.as_mut().unwrap();
+        assert!(page.open_id(settings::page::PRIVACY));
+        let i = page.rows.iter().position(|r| r.kind == "textarea" && r.label == "Trusted senders").unwrap();
+        page.open_lines(i);
+        page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("new@example.test");
+        let Act::ReplaceInline(close) = page.key(&KeyName::Escape, Mods::default(), None) else { panic!("Escape asks") };
+        shell.ask_replace_settings_editor(close);
+        assert!(matches!(shell.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))));
+        let (_, body, _) = shell.ask_words(&Ask::SaveEditor(EditorKind::Settings));
+        assert_eq!(body, "Save or discard your changes before closing this editor.");
+        assert_eq!(Ask::SaveEditor(EditorKind::Settings).tone().default_choice(), crate::ui::confirm::Choice::Cancel, "Cancel is the default");
+        assert!(shell.settings_page.as_ref().unwrap().lines.is_some(), "asking keeps the text");
+        // the server forms' Cancel asks the same question before anything is cleared
+        let view = include_str!("settings_view.rs");
+        let rule = view.split("k if k.starts_with(\"server.rule.\") && !k.starts_with(\"server.rule.delete:\") => {").nth(1).unwrap();
+        let ask = rule.find("ask_replace_settings_editor(filter)").expect("a changed filter asks");
+        assert!(ask < rule.find("crate::server_settings::button(k, cache)").unwrap());
+        assert!(view.contains("\"server.ident.cancel\" | \"server.tpl.cancel\" if self.settings_page.as_ref().is_some_and(|p| p.editor_dirty(&form_closing(key)))"));
+    }
+
+    /// Flows H03: Recover deleted items signs in again by repairing (the saved sign-in stays
+    /// until the new one works), and Sign out and Remove name the account, Cancel first.
+    #[test]
+    fn recover_sign_in_repairs_and_sign_out_or_remove_asks_naming_the_account() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        use crate::ui::confirm::{Choice, Tone};
+        let view = include_str!("settings_view.rs");
+        let recover = view.split("crate::security::SIGN_IN_AGAIN_KEY => {").nth(1).unwrap().split("\n            }").next().unwrap();
+        assert!(recover.contains("self.repair_account_row(cx, &account)") && !recover.contains("sign_out"), "{recover}");
+        assert!(!include_str!("../window.rs").contains("fn sign_in_again("), "no sign-in-again that signs out first");
+        let shell = Shell::new(true);
+        let login = crate::login_store::LoginId::from_entry(&json!({"user": "ann@example.com", "loginId": "k"}));
+        let out = Ask::RemoveLogin { login: login.clone(), count: 0, sign_out: true };
+        let (title, body, action) = shell.ask_words(&out);
+        assert_eq!((title.as_str(), action), ("Sign out of ann@example.com?", "Sign out"));
+        assert!(body.contains("Your mail stays on the server"), "{body}");
+        assert_eq!(out.tone(), Tone::Careful);
+        let remove = Ask::RemoveLogin { login, count: 2, sign_out: false };
+        let (title, body, action) = shell.ask_words(&remove);
+        assert_eq!((title.as_str(), action), ("Remove ann@example.com?", "Remove"));
+        assert!(body.contains(&crate::recovery::removal_warning(2)), "the pending drafts are still said: {body}");
+        for ask in [out, remove] { assert_eq!(ask.tone().default_choice(), Choice::Cancel); }
+        // asked even with no draft kept on this computer, before anything changes
+        let request = view.split("fn request_remove_login").nth(1).unwrap().split("fn remove_login_asked").next().unwrap();
+        assert!(!request.contains("Ok(0)") && request.contains("Ask::RemoveLogin"), "{request}");
+    }
+
+    /// Flows H04: deleting an AI note or a saved chat asks first, naming it.
+    #[test]
+    fn ai_note_and_chat_deletes_ask_first_naming_the_item() {
+        use super::*;
+        let view = include_str!("settings_view.rs");
+        let arms = view.split("k if k.starts_with(\"memory.delete\") => {").nth(1).unwrap().split("k if k.starts_with(crate::shared_mail::ACTION)").next().unwrap();
+        assert!(arms.matches("Ask::SettingsDelete").count() == 2 && !arms.contains("delete_memory") && !arms.contains("chat_archive::remove"), "{arms}");
+        assert_eq!(super::short_name("Use a short greeting."), "Use a short greeting.");
+        assert!(super::short_name(&"x".repeat(80)).ends_with('\u{2026}'));
+        let shell = Shell::new(true);
+        let ask = super::super::folder_menu::Ask::SettingsDelete { key: "memory.note:Hi".into(), title: "Delete the note \u{201c}Hi\u{201d}?".into(),
+            body: "The assistant stops sending it with your chats. This cannot be undone.", epoch: 0, rule_state: None };
+        let (_, _, action) = shell.ask_words(&ask);
+        assert_eq!(action, "Delete");
+        assert_eq!(ask.tone(), crate::ui::confirm::Tone::Destructive);
     }
 
     #[test]

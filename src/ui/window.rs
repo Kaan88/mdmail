@@ -1639,11 +1639,6 @@ impl Shell {
     /// just shows the form.
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) { self.sign_out_saying(cx, None); }
 
-    /// Sign out as the menu does (the saved login is forgotten) and open the sign-in form with the
-    /// server and user filled in, `why` added to its line. For a page that needs a password or
-    /// app-password sign-in while this session is a browser one.
-    pub(super) fn sign_in_again(&mut self, cx: &mut Cx<'_, Msg>, why: &str) { self.sign_out_saying(cx, Some(why.to_string())); }
-
     fn sign_out_saying(&mut self, cx: &mut Cx<'_, Msg>, why: Option<String>) {
         if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }

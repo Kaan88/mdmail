@@ -91,7 +91,7 @@ impl View {
             if !unified && !searching && (row.key.starts_with("all-mail:")
                 || matches!(row.key.as_str(), "unifiedCrossAccount" | "tintListRowsByAccount" | FOLDER_ACCOUNT
                     | crate::unified::UNREAD_PREF | crate::unified::STARRED_PREF)
-                || matches!(row.label.as_str(), "Lists in the sidebar" | FOLDERS | "Standard folders" | "Your folders")) { continue; }
+                || (row.kind == "section" && matches!(row.label.as_str(), "Lists in the sidebar" | FOLDERS | "Standard folders" | "Your folders"))) { continue; }
             if row.key == "enableUnifiedMailbox" && !searching {
                 row.desc = "Show All inboxes and other combined lists in the sidebar.".into();
             }
@@ -141,20 +141,64 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
 }
 
 pub(super) fn advanced(row: &SettingRow) -> bool {
-    matches!(row.label.as_str(), "Mail server" | "Username" | "Account type")
-        || matches!(row.key.as_str(), "subAddressDelimiter" | "hideAccountSwitcher" | "accounts.remove-old" | super::OTHER_ADDRESSES_SECTION)
+    use crate::settings::account_detail::{KIND, SERVER, USERNAME};
+    // by key only: an address or a saved account may be named "Mail server"
+    matches!(row.key.as_str(), USERNAME | KIND | SERVER | "subAddressDelimiter" | "hideAccountSwitcher" | "accounts.remove-old" | super::OTHER_ADDRESSES_SECTION)
 }
 
 pub(super) fn card_action(row: &SettingRow, press: Option<ControlPress>) -> Act {
     match press {
-        Some(ControlPress { slot: Slot::More, item: Some(0), .. }) => Act::Button(row.key.clone()),
+        Some(ControlPress { slot: Slot::More, item: Some(0), .. }) if !row.text.is_empty() => Act::Button(row.key.clone()),
         Some(ControlPress { slot: Slot::Button, .. }) => row.options.get(1).cloned().map_or(Act::None, Act::Button),
         _ => Act::None,
     }
 }
 
+/// An account card's "⋯" menu: Sign out or Remove (none on the shown account's card when its
+/// Sign out is the page's own row).
+pub(super) fn card_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
+    if row.text.is_empty() { return vec![]; }
+    vec![Item::new((), row.text.clone()).danger()]
+}
+
+/// A card with no menu and no button: nothing to press, so the form shows it read-only.
+pub(super) fn card_is_static(row: &SettingRow) -> bool {
+    row.kind == "account-card" && card_items(row).is_empty() && row.options.first().is_none_or(|b| b.is_empty())
+}
+
+/// Where a card's name and caption start (after the avatar) and how wide they may be (to the
+/// card's controls, or to its padding when it has none).
+pub(super) fn caption_span(page: &Page, row: &SettingRow, fi: usize, rect: Rect) -> (f32, f32) {
+    let control = page.form.control_rect(fi);
+    let right = if control.w > 0.0 && !card_is_static(row) { control.x - 8.0 } else { rect.right() - 14.0 };
+    let x = rect.x + 14.0 + 28.0 + 10.0;
+    (x, (right - x - 4.0).max(0.0))
+}
+
+/// A card's name (an address wraps anywhere) and caption (by words, and inside a word too wide
+/// for `w`, such as a long address) in `w`: their lines, and how much taller than the card's two
+/// lines they are (0 when both fit on one line).
+pub(super) fn card_text(p: &mut Painter, row: &SettingRow, w: f32) -> (f32, f32, f32, f32) {
+    let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+    let name_line = p.paragraph_height(Face::Semibold, 14.0, f32::INFINITY, &row.label);
+    let name = if p.measure(Face::Semibold, 14.0, &row.label).ceil() <= w { name_line }
+        else { p.paragraph_height_wrapped(Face::Semibold, 14.0, w.max(1.0), &row.label, wrap) };
+    let caption_line = p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &row.desc);
+    let caption = if row.desc.is_empty() || p.measure(Face::Ui, 12.0, &row.desc).ceil() <= w { caption_line }
+        else { p.paragraph_height_wrapped(Face::Ui, 12.0, w.max(1.0), &row.desc, wrap) };
+    (name_line, name, caption_line, caption)
+}
+
+pub(super) fn card_text_extra(p: &mut Painter, row: &SettingRow, w: f32) -> f32 {
+    let (name_line, name, caption_line, caption) = card_text(p, row, w);
+    (name - name_line) + (caption - caption_line)
+}
+
 pub(super) fn card_controls(row: &SettingRow) -> RowControls {
-    let mut controls = RowControls::new().more_items_full([Item::new((), row.text.clone()).danger()]);
+    // the shown account's Sign out is its own row on the page (once): its card has no menu
+    let items = card_items(row);
+    let mut controls = RowControls::new();
+    if !items.is_empty() { controls = controls.more_items_full(items); }
     if let Some(button) = row.options.first() { controls = controls.button(button.clone()); }
     controls
 }
@@ -163,27 +207,43 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
     let clip = p.clip(body);
     let fill = card_fill(pal);
     for (i, row) in page.rows.iter().enumerate() {
-        let Some(rect) = page.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else { continue; };
+        let Some(rect) = page.row_rect_of(i) else { continue };
+        // a card's caption wrapped under its name takes the rows after it (`wrap_boxed_help`):
+        // the card is drawn while any of them shows, clipped to the body
+        let extra = if row.kind == "account-card" { page.wrapped_for_row(row).map_or(0, |l| l.help_rows) } else { 0 };
+        let last = if extra > 0 { page.row_rect_of(i + extra).unwrap_or(rect) } else { rect };
+        if last.bottom() <= body.y || rect.y >= body.bottom() { continue; }
         if row.kind == "account-card" {
-            // The form's control span starts at whichever action is actually present.
-            let right = page.form_index(i).map(|f| page.form.control_rect(f).x).unwrap_or(rect.right());
-            let left = Rect::new(rect.x + 2.0, rect.y + 4.0, (right - rect.x - 10.0).max(0.0), (rect.h - 8.0).max(0.0));
+            // The form's control span starts at whichever action is actually present; a card
+            // with none gives the whole row to its name and caption.
+            let Some(fi) = page.form_index(i) else { continue };
+            let (x, w) = caption_span(page, row, fi, rect);
+            let right = x + w + 4.0;
+            let left = Rect::new(rect.x + 2.0, rect.y + 4.0, (right - rect.x - 2.0).max(0.0), (rect.h - 8.0).max(0.0));
             p.fill(left, fill);
+            if extra > 0 { p.fill(Rect::new(rect.x + 1.0, rect.bottom() - 1.0, (rect.w - 2.0).max(0.0), (last.bottom() - rect.bottom() - 3.0).max(0.0)), fill); }
             let avatar = Rect::new(rect.x + 14.0, rect.cy() - 14.0, 28.0, 28.0);
             let tint = if row.on { pal.accent } else { pal.muted };
             p.rbox(avatar, 14.0, mdshared_ui::gfx::mix(fill, tint, 0.18));
             let letters = crate::ui::contacts_page::initials_of(&row.label);
-            let w = p.measure(Face::Semibold, 11.0, &letters);
-            p.text(Face::Semibold, 11.0, avatar.cx() - w / 2.0, avatar.cy(), &letters, tint, avatar.w);
-            let x = avatar.right() + 10.0;
-            let w = (left.right() - x).max(0.0);
-            p.text(Face::Semibold, 14.0, x, rect.cy() - 8.0, &row.label, pal.text, w);
-            p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);
+            let letters_w = p.measure(Face::Semibold, 11.0, &letters);
+            p.text(Face::Semibold, 11.0, avatar.cx() - letters_w / 2.0, avatar.cy(), &letters, tint, avatar.w);
+            if extra > 0 {
+                // the name and the caption wrap as `card_text` measured them
+                let (name_line, name, caption_line, _) = card_text(p, row, w);
+                p.paragraph_wrapped(Face::Semibold, 14.0, x, rect.cy() - 8.0 - name_line / 2.0, w, &row.label, pal.text, mdshared_ui::gfx::Wrap::Anywhere);
+                p.paragraph_wrapped(Face::Ui, 12.0, x, rect.cy() + 9.0 - caption_line / 2.0 + (name - name_line), w, &row.desc, pal.muted, mdshared_ui::gfx::Wrap::Anywhere);
+            } else {
+                p.text(Face::Semibold, 14.0, x, rect.cy() - 8.0, &row.label, pal.text, w);
+                p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);
+            }
         } else if row.key == ADDRESSES && row.text == "Edit addresses…" {
             if let Some(control) = page.control_rect_of(i, None) {
                 let look = button::Look { focused: page.kb && page.form.focus_id() == Some(page.control_id(i)), ..Default::default() };
                 button::draw(p, pal, control, &row.text, button::Kind::Primary, look);
             }
+        } else if page.shows_advanced_tag(row) {
+            page.draw_advanced_tag(p, pal, i);
         } else if advanced(row) {
             let section = row.kind == "section";
             let label = if section { p.measure(Face::Semibold, 14.0, &row.label) } else { p.measure(Face::Ui, 13.5, &row.label) };

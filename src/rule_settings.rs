@@ -34,8 +34,6 @@ pub struct Editor {
     token: Arc<()>,
     /// What the form held when it opened ([`Editor::fingerprint`]): typing is unsaved when it differs.
     start: String,
-    /// The footer is asking for an explicit decision about the unsaved changes.
-    close_asked: bool,
 }
 
 impl Editor {
@@ -56,7 +54,7 @@ impl Editor {
             state: k.filter_state.clone(),
             pending: false, message: String::new(), scan: None, token: Arc::new(()),
             placement, preview: None, preview_open: false, preview_token: Arc::new(()), scan_after_save: false,
-            start: String::new(), close_asked: false,
+            start: String::new(),
         };
         if k.demo {
             e.preview = Some(Ok(["Disk space low on orbit", "Disk space low on atlas", "Code review", "Receipt"].into_iter()
@@ -133,7 +131,6 @@ impl Editor {
     }
 
     fn buttons(&mut self, key: &str) -> bool {
-        self.close_asked = false;
         match key {
             "condition.add" => self.conditions.push(Cond { field: "from".into(), cmp: "contains".into(), ..Cond::default() }),
             "action.add" => self.actions.push(Act { kind: "move".into(), ..Act::default() }),
@@ -185,22 +182,22 @@ mod tests {
     }
 
     #[test]
-    fn fixloop_set04_cancel_requires_an_explicit_discard_at_the_footer() {
+    fn fixloop_set04_cancel_never_drops_a_changed_filter_and_only_the_asked_discard_does() {
         let mut k = Cache::default();
         k.filters_loaded = true;
         press(&mut k, "new", vec![]);
         edit(k.rule_editor.as_mut().unwrap(), "name", &json!("Draft"));
-        press(&mut k, "close", vec![]);
+        // Cancel (and × and Escape, the same "close") leaves the filter open for the window's
+        // Save / Discard / Cancel question; the footer keeps its plain Cancel
+        for _ in 0..2 {
+            press(&mut k, "close", vec![]);
+            assert_eq!(k.rule_editor.as_ref().unwrap().name, "Draft");
+        }
         let mut shown = vec![];
         rows(&k, &mut shown);
-        assert!(shown[shown.len()-3..].iter().any(|r| r.text == "Keep editing"));
-        assert_eq!(shown.last().unwrap().text, "Discard changes");
-        press(&mut k, "close", vec![]);
-        assert!(k.rule_editor.as_ref().unwrap().dirty());
-        press(&mut k, "keepEditing", vec![]);
-        assert_eq!(k.rule_editor.as_ref().unwrap().name, "Draft");
-        press(&mut k, "close", vec![]);
-        press(&mut k, "discard", vec![]);
+        assert_eq!(shown.last().unwrap().text, "Cancel");
+        assert!(!shown.iter().any(|r| r.text == "Keep editing" || r.text == "Discard changes"));
+        discard(&mut k);
         assert!(k.rule_editor.is_none());
     }
 
@@ -310,14 +307,13 @@ mod tests {
         let forms = server::unsaved_forms(&shared);
         assert_eq!(forms.iter().map(|f| f.save).collect::<Vec<_>>(), ["server.rule.save"]);
         let mut k = std::mem::take(&mut *shared.lock().unwrap());
-        // Cancel asks, editing resumes the draft, and only an explicit discard closes it.
+        // Cancel keeps the draft for the window's question; only an explicit discard closes it.
         press(&mut k, "close", vec![]);
-        assert!(k.rule_editor.as_ref().unwrap().close_asked);
+        assert!(k.rule_editor.as_ref().unwrap().dirty());
         edit(k.rule_editor.as_mut().unwrap(), "condition.value:0", &json!("bills"));
-        assert!(!k.rule_editor.as_ref().unwrap().close_asked);
         press(&mut k, "close", vec![]);
         assert!(k.rule_editor.is_some());
-        press(&mut k, "discard", vec![]);
+        discard(&mut k);
         assert!(k.rule_editor.is_none());
         // the asked Discard drops it too
         press(&mut k, "new", vec![]);
@@ -625,18 +621,16 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         out.push(toggle("scanAfterSave", "Also apply to existing messages", "Review matching Inbox messages after saving.", e.scan_after_save));
     }
     out.push(button("save", "", "", "Save filter"));
-    if e.close_asked {
-        out.push(row("value", "server.rule.discardPrompt", "Discard unsaved changes to this filter?", "", "", false));
-        out.push(button("keepEditing", "", "", "Keep editing"));
-        out.push(button("discard", "", "", "Discard changes"));
-    } else {
-        out.push(button("close", "", "", "Cancel"));
-    }
+    out.push(button("close", "", "", "Cancel"));
+}
+
+/// The asked Discard of a changed filter: the editor closes without it (one being saved stays).
+pub fn discard(k: &mut Cache) {
+    if k.rule_editor.as_ref().is_some_and(|e| !e.pending) { k.rule_editor = None; }
 }
 
 pub fn edit(e: &mut Editor, key: &str, value: &Value) {
     if e.pending { return; }
-    e.close_asked = false;
     let value_text = || value.as_str().unwrap_or_default().to_string();
     let on = value == true;
     let idx = value.as_u64().unwrap_or_default() as usize;
@@ -724,17 +718,10 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
     }
     let e = k.rule_editor.as_mut()?;
     if e.pending { return None; }
+    // Cancel, × and Escape close an unchanged filter; a changed one stays open for the window's
+    // Save / Discard / Cancel question (`discard` is its Discard), never dropped here
     if key == "close" {
-        if e.dirty() {
-            e.close_asked = true;
-        } else {
-            k.rule_editor = None;
-        }
-        return None;
-    }
-    if key == "keepEditing" { e.close_asked = false; return None; }
-    if key == "discard" {
-        if e.close_asked { k.rule_editor = None; }
+        if !e.dirty() { k.rule_editor = None; }
         return None;
     }
     if matches!(key, "preview" | "hidePreview") {
