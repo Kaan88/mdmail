@@ -266,7 +266,137 @@ def preview_enter(r):
     wait_for(lambda: r.keywords(M8).get("$seen"), lambda v: v is True, timeout=8)
 
 
-SCENARIOS = [ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]
+def forward_card(r):
+    """Round 4 High 1: More on the ring's card forwards that card's message, never the open one."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == 1
+    r.click_tool("More")
+    menu = r.reader()["menu"]
+    assert "Forward as attachment" in menu and "View source" not in menu, menu
+    r.shot("card-more")
+    r.send("menu-pick Forward as attachment")
+    names = wait_for(lambda: (r.shell().get("composer") or {}).get("attachment_names"), lambda n: n)
+    want = r.send(f"forward-name {M7}")
+    assert names == [want] and want != r.send(f"forward-name {M6}"), (names, want)
+    r.shot("card-forward")
+
+
+def row_hold(r):
+    """Round 4 High 2: a row's "Archive all 2" held while a member comes back archives nothing."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("thread act 0 archive")
+    wait_for(r.shell, lambda s: [GROUP, 2] in s["list_similar"])
+    buttons = {b["action"]: (b["x"], b["y"]) for b in json.loads(r.send(f"list-controls {GROUP}"))["buttons"]}
+    x, y = buttons["Archive"]
+    r.send(f"hover {x - 40} {y}")
+    r.send(f"hover {x} {y}")
+    time.sleep(0.6)
+    r.send(f"down {x} {y}")
+    r.send("undo")
+    wait_for(r.shell, lambda s: [GROUP, 3] in s["list_similar"])
+    r.send(f"up {x} {y}")
+    assert r.shell()["status"].startswith("The list changed"), r.shell()["status"]
+    assert [GROUP, 3] in r.shell()["list_similar"], "nothing was archived"
+    r.shot("row-hold-refused")
+
+
+def card_restore(r):
+    """Round 4 Medium 3: Restore on the ring's card in Trash restores that card, not Archive."""
+    tag_view(r)
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    x, y = r.tool_at("Archive")
+    r.send(f"hover {x} {y}")
+    tip = wait_for(lambda: r.shell()["tip"], lambda t: t, timeout=6)
+    assert tip.startswith("Restore"), tip
+    r.send(f"click {x} {y}")
+    last = r.reader()["last"]
+    assert last.startswith("move:") and M7 in last and M6 not in last and M8 not in last, last
+    r.shot("card-restored")
+
+
+def held_star(r):
+    """Round 4 Medium 4: a held toolbar press keeps the ring, the label and the button's place."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    x, y = r.tool_at("Star")
+    r.send(f"down {x} {y}")
+    r.shot("held-star")
+    assert r.reader()["scope"] == "This message", r.reader()["scope"]
+    assert r.tool_at("Star") == [x, y], "the button stays under the pointer"
+    time.sleep(0.1)
+    r.send(f"up {x} {y}")
+    assert r.keywords(M7).get("$flagged") is True
+    assert r.keywords(M6).get("$flagged") is not True and r.keywords(M8).get("$flagged") is not True
+
+
+def held_more_narrow(r):
+    r.start((520, 480))
+    r.send(f"select {GROUP}")
+    r.send("key Enter")
+    r.stack(3)
+    r.send("key Up")
+    x, y = r.tool_at("More")
+    before = r.reader()["tools"]
+    r.send(f"down {x} {y}")
+    r.shot("held-more")
+    r.send(f"up {x} {y}")
+    assert r.reader()["tools"] == before
+    menu = r.reader()["menu"]
+    assert "Delete" in menu and "Star" in menu, menu
+    r.send("menu-pick Star")
+    assert r.keywords(M7).get("$flagged") is True and r.keywords(M6).get("$flagged") is not True
+
+
+def f6_close(r):
+    """Round 4 Medium 5: closing the reader from its toolbar gives the keyboard back to the list."""
+    r.start()
+    for row in (GROUP, "a0-inbox-m3"):
+        r.send(f"select {row}")
+        wait_for(r.reader, lambda v: v["shown"] == "ready")
+        time.sleep(1.0)
+        for _ in range(12):
+            r.send("key F6")
+            if r.shell()["focus"].startswith("ReaderTool"):
+                break
+        focus = r.shell()["focus"]
+        assert focus.startswith("ReaderTool"), (row, focus)
+        r.send("key e")
+        wait_for(r.shell, lambda s: s["focus"] == "List", timeout=8)
+    r.shot("f6-closed")
+
+
+def divider(r):
+    """Round 4 Medium 6: the ring on a folded divider acts on the whole group, labelled so."""
+    run5 = "a0-inbox-m9"
+    r.start()
+    assert [run5, 5] in r.shell()["list_similar"], r.shell()["list_similar"]
+    r.send(f"select {run5}")
+    r.stack(5)
+    r.send("key Enter")
+    r.send("key Up")
+    r.send("key Up")
+    ring = json.loads(r.send("thread ring"))
+    assert ring["on"] and ring["card"] is None, ring
+    assert r.reader()["scope"] == "All 5", r.reader()["scope"]
+    r.shot("divider-all-5")
+    r.send("key e")
+    last = r.reader()["last"]
+    assert all(f"a0-inbox-m{k}" in last for k in range(9, 14)), last
+
+
+SCENARIOS = [forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
+             ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]
 
 
 if __name__ == "__main__":

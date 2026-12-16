@@ -347,10 +347,19 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn palette_mail_target(&self) -> Option<(bool, Vec<String>)> {
+    pub(super) fn palette_mail_target(&self) -> Option<(bool, Vec<String>)> {
         (self.view == RailItem::Mail).then(|| {
             let from_list = self.mail_commands_use_list();
-            (from_list, self.targets(from_list))
+            // the exact messages its commands take: a list row's members, the reader's scope (a
+            // whole similar-emails group, the ring's card): the palette goes when they change
+            let ids = if from_list { mail::action_ids(&self.targets(true)) } else {
+                match self.reader_scope() {
+                    Some(super::reading::ReaderScope::Group { row, .. }) => mail::action_ids(&[row]),
+                    Some(super::reading::ReaderScope::Card(id)) => vec![id],
+                    _ => self.targets(false),
+                }
+            };
+            (from_list, ids)
         })
     }
 
@@ -535,8 +544,11 @@ impl Shell {
             "mail:star" => self.command_mail_action(cx, "star"),
             "mail:spam" => {
                 let ids = self.targets(from_list);
-                let role = self.acting_role(&ids);
-                self.act(cx, ids, if role == "junk" { "notspam" } else { "spam" }, from_list);
+                let junk = match self.reader_scope().filter(|_| !from_list) {
+                    Some(scope) => self.scope_state(&scope).2,
+                    None => self.acting_role(&ids) == "junk",
+                };
+                self.command_mail_action(cx, if junk { "notspam" } else { "spam" });
             }
             "ct:new" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
             "fl:upload" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
@@ -736,6 +748,10 @@ impl Shell {
 
     fn command_mail_action(&mut self, cx: &mut Cx<'_, Msg>, action: &str) {
         let from_list = self.mail_commands_use_list();
+        // from the reader: its scope, as its toolbar and keys (`act_scope`)
+        if !from_list {
+            if let Some(scope) = self.reader_scope() { self.act_scope(cx, scope, action); return; }
+        }
         self.act(cx, self.targets(from_list), action, from_list);
     }
 

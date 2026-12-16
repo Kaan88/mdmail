@@ -1019,7 +1019,11 @@ impl Shell {
     }
 
     pub(super) fn forward_attachment(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(m) = self.rx.msg.clone().filter(|_| self.reader.is_ready() && self.reader.guard.is_open(id)) else { return };
+        // the open message, or a card of its conversation (the ring's card in More): that card's
+        // own message and file, never the open one's
+        let m = if self.reader.guard.is_open(id) { self.rx.msg.as_deref().cloned().filter(|_| self.reader.is_ready()) }
+            else if self.card_is_here(id) { self.card_message(id) } else { None };
+        let Some(m) = m else { return };
         let Some(blob) = m["blobId"].as_str().or(self.demo.then_some("demo-message")) else { return };
         let subject = crate::compose::forward_subject(m["subject"].as_str().unwrap_or_default());
         let attachment = jmap::Attachment {

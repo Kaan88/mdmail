@@ -2521,7 +2521,7 @@ impl Shell {
         self.clear_reader_engaged();
         // the keyboard was in the reader (its cards, a card that went): it goes back to the list
         // rather than staying on "No message selected"
-        if self.focus.is_focused(Fid::Reader) && self.list_shown() { self.focus.focus(Fid::List); }
+        if self.focus_in_reader() && self.list_shown() { self.focus.focus(Fid::List); }
         self.reader.kb_focus = false;
         if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
@@ -4285,12 +4285,19 @@ impl Shell {
         }
     }
 
+    /// The keyboard is somewhere in the reader: its body, its toolbar (More too) or its details.
+    fn focus_in_reader(&self) -> bool {
+        matches!(self.focus.focused(), Some(Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails))
+    }
+
     /// A pointer press on `t` began: a toolbar button keeps the reader scope shown at that moment
     /// (its label: "This message" with the ring on a card) for its click, then the press takes
     /// the keyboard's ring away from the conversation's cards.
     fn press_began(&mut self, t: Target) {
         self.rx.press_scope = match t { Target::Tool(tool) => self.reader_scope().map(|s| (tool, s)), _ => None };
-        self.reader.kb_focus = false;
+        // a toolbar button keeps the ring: its scope, its label and the toolbar's buttons stay as
+        // they were through the release (the press must land where it began)
+        if !matches!(t, Target::Tool(_)) { self.reader.kb_focus = false; }
     }
 
     /// A part of the sign-in form was pressed (or Enter / Space on it).
@@ -5150,7 +5157,7 @@ impl Shell {
             // the tooltip showing (`window/tips.rs`) and the parked drafts (`window/dock.rs`)
             "tip": self.tips.model.shown().map(|o| o.text.clone()),
             "parked": self.dock.slots.iter().map(|s| json!({"subject": s.comp.text(super::composer::Fld::Subject), "inline": s.comp.inline.is_some(), "save": format!("{:?}", s.save), "attachments": s.state.attachment_count(), "from": s.comp.from_addr, "fromId": s.comp.from_id, "draft": s.state.draft_id()})).collect::<Vec<_>>(),
-            "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "popout": self.composer_popped_out(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
+            "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "popout": self.composer_popped_out(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "attachment_names": crate::compose::attachment_rows().into_iter().map(|a| a.0).collect::<Vec<_>>(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
             "recovery_written": self.dock_rec_debug(),
             "recovered": self.dock.recovered.len(),
             "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "loginId": a.login.key, "unread": a.unread, "needs_attention": a.needs_attention})).collect::<Vec<_>>(),
@@ -5879,7 +5886,7 @@ impl Shell {
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             // the Archive button is Move to Inbox in Archive and Restore in Trash
-            rp::set_archive_as(self.archive_slot(&open_ids, self.mail_action_folder(), false).map(|(_, label)| label));
+            rp::set_archive_as(self.scope_archive_label());
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
@@ -6711,6 +6718,8 @@ impl App for Shell {
                     Some(Target::RowControl(i, _)) => self.mlist.rows.get(i).map(|row| row.id.clone()),
                     _ => None,
                 };
+                // a row's button ("Archive all 2") acts on the messages the row stood for at the press
+                self.rx.pressed_frozen = self.rx.pressed_row.as_ref().map(|id| mail::freeze(std::slice::from_ref(id))).unwrap_or_default();
                 self.hover = t;
                 // a press anywhere but the search field takes the keyboard from it
                 if self.focus.is_focused(Fid::Search) && t != Some(Target::Search) { self.focus.blur(); }
@@ -6838,11 +6847,14 @@ impl App for Shell {
                     };
                     if same_row && self.target(cx, x, y) == Some(t) {
                         if matches!(t, Target::ListRow(_)) { self.open_full(cx); }
+                        // the row's group grew, shrank or formed while the button was held
+                        else if matches!(t, Target::RowControl(..)) && !mail::frozen_holds(&self.rx.pressed_frozen) { self.group_changed(cx); }
                         else { self.activate(cx, t); }
                     }
                     cx.request_redraw_all();
                 }
                 self.rx.pressed_row = None;
+                self.rx.pressed_frozen = Default::default();
             }
             // the sign-in card scrolls in a window too short for it
             Event::Wheel { dy, .. } if self.signed_out() => {
@@ -7542,6 +7554,8 @@ mod tests {
         // the keyboard is not in the cards: the whole group, labelled so
         assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { ref row, n: 3, .. }) if row == "m6"));
         assert_eq!(sh.reader_scope_label().as_deref(), Some("All 3"));
+        assert_eq!(sh.palette_mail_target(), Some((false, vec!["m6".to_string(), "m7".to_string(), "m8".to_string()])),
+            "the palette's commands take the whole group, as the toolbar");
         // only the oldest starred: the toolbar's Star shows and does Unstar for the group
         mail::patch_local(&["m8".into()], |m| m["keywords"]["$flagged"] = json!(true));
         assert!(sh.reader_tool_state().0, "the group's star reads every member, as its action does");
@@ -7552,11 +7566,33 @@ mod tests {
         assert_eq!(sh.reader_scope(), Some(ReaderScope::Card("m7".into())));
         assert_eq!(sh.reader_scope_label().as_deref(), Some("This message"));
         assert!(!sh.reader_tool_state().0, "m7 alone is not starred");
-        // a pointer press on Archive takes the ring away; its click still acts on m7 alone
+        assert_eq!(sh.palette_mail_target(), Some((false, vec!["m7".to_string()])), "the palette's commands take the ring's card too");
+        assert!(sh.focus_in_reader());
+        sh.focus.focus(Fid::ReaderTool(Tool::More));
+        assert!(sh.focus_in_reader(), "a toolbar button is the reader's: closing it gives the list the keyboard");
+        sh.focus.focus(Fid::Reader);
+        // a pointer press on Archive keeps the ring (scope, label and toolbar stay through the
+        // release) and its click acts on m7 alone
         sh.press_began(Target::Tool(Tool::Archive));
-        assert!(!sh.reader.kb_focus);
+        assert!(sh.reader.kb_focus, "a toolbar press keeps the ring");
         assert_eq!(sh.rx.press_scope, Some((Tool::Archive, ReaderScope::Card("m7".into()))));
-        assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { .. })), "after the press the label would say All 3");
+        assert_eq!(sh.reader_scope_label().as_deref(), Some("This message"), "the label does not flip under the press");
+        // a press elsewhere in the reader takes the ring away
+        sh.press_began(Target::Part(rp::Part::Star));
+        assert!(!sh.reader.kb_focus && sh.rx.press_scope.is_none());
+        assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { .. })));
+        // the ring on a folded divider is no one message: the whole group
+        sh.reader.kb_focus = true;
+        let mut five = Vec::new();
+        for (i, id) in ["d1", "d2", "d3", "d4"].iter().enumerate() {
+            five.push(crate::ui::thread_view::Card { id: id.to_string(), received: format!("2024-06-15T11:0{i}:00Z"), ..Default::default() });
+        }
+        let (mut cards, _) = super::thread_web::cards_of("m6", &thread);
+        cards.extend(five);
+        let mut conv = crate::ui::thread_view::Conv::new(cards, "m6");
+        while !matches!(conv.focus_entry(), crate::ui::thread_view::Entry::More { .. }) { assert!(conv.step(false), "a divider above"); }
+        sh.reader.conv = Some(conv);
+        assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { .. })), "never the open message for a divider");
         // a group's stack shows all its messages, in Trash too (a tag's view): the stack and the
         // scope are the row's
         let trashed: Vec<_> = thread.iter().map(|m| { let mut m = m.clone(); m["mailboxIds"] = json!({"trash": true}); m }).collect();
