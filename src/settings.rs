@@ -629,8 +629,8 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     // Bulwark's Email tags > Nested tags (S-nestedTags): mdmail lists the tags in the sidebar
     ("nestedTags", "Show tags as a tree", "Nest tags underneath other tags, as Work/Clients under Work. Parents open and close like folders; one that is not a tag itself is a heading."),
     // Bulwark's is a note of the server's policy; here mdmail deletes, by `retention`'s rules
-    ("retentionTrashDays", "Trash retention (days)", "Delete older messages permanently after you confirm for this account. Leave blank or enter 0 to turn off mdmail’s cleanup."),
-    ("retentionJunkDays", "Spam retention (days)", "Delete older Spam permanently after you confirm for this account. Leave blank or enter 0 to turn off mdmail’s cleanup."),
+    ("retentionTrashDays", "Trash retention (days)", "Delete older messages permanently after you confirm on this computer for this account. Leave blank or enter 0 to turn off mdmail’s cleanup."),
+    ("retentionJunkDays", "Spam retention (days)", "Delete older Spam permanently after you confirm on this computer for this account. Leave blank or enter 0 to turn off mdmail’s cleanup."),
 ];
 
 /// The Text size option a stored value shows: Bulwark's older "extra-large" is "x-large" (the same
@@ -2056,7 +2056,7 @@ mod tests {
         let t = rows.iter().find(|r| r.key == "retentionTrashDays").unwrap();
         assert_eq!(t.label.as_str(), "Trash retention (days)");
         assert_eq!(t.text.as_str(), "30");
-        assert!(t.desc.starts_with("Delete older messages permanently after you confirm for this account."), "{}", t.desc);
+        assert!(t.desc.starts_with("Delete older messages permanently after you confirm on this computer for this account."), "{}", t.desc);
         let j = rows.iter().find(|r| r.key == "retentionJunkDays").unwrap();
         assert_eq!(j.label.as_str(), "Spam retention (days)");
         assert_eq!(j.text.as_str(), "");

@@ -52,23 +52,72 @@ pub(super) fn dropdown_width(p: &mut Painter, rows: &[SettingRow], width: f32) -
     Some(widest.max(200.0).min((width - 22.0).floor().max(40.0)))
 }
 
-/// A switch row's layout: its help wraps as on the other redesigned pages, and a label too long
-/// to stand beside the switch (large text in a narrow window) goes on lines of its own above it
-/// instead of being cut short.
-pub(super) fn wrap_row(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize, width: f32) -> Option<WrappedSetting> {
-    let help = page.wrap_boxed_help(p, row, fi);
-    if row.kind != "toggle" { return help; }
+const LABEL_SIZE: f32 = 13.5;
+const LABEL_HELP_GAP: f32 = 3.0;
+const SWITCH_ROW_H: f32 = 39.0;
+const WRAP: mdshared_ui::gfx::Wrap = mdshared_ui::gfx::Wrap::Words;
+
+/// A switch row whose label is too long to stand beside its switch on one line (large text in a
+/// narrow window): the label's left inset and the room it has before the switch.
+fn long_label(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<(f32, f32)> {
+    if row.kind != "toggle" { return None; }
     let rect = page.form.rect_of_row(fi);
     let control = page.form.control_rect(fi);
+    if control.w <= 0.0 { return None; }
     let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
-    let room = control.x - rect.x - left - 8.0;
-    if control.w <= 0.0 || p.measure(Face::Ui, 13.5, &row.label) <= room { return help; }
-    let lines = p.paragraph_height_wrapped(Face::Ui, 13.0, (width - 30.0).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere);
-    let mut layout = help.unwrap_or(WrappedSetting {
-        key: row.key.clone(), label_rows: 0, help_rows: 0, pad_help: false, dropdown: false, above_control: false, wrap_choice: false,
-    });
-    layout.label_rows = ((lines + 6.0) / 30.0).ceil() as usize;
-    Some(layout)
+    let room = (control.x - rect.x - left - 8.0).max(1.0);
+    (p.measure(Face::Ui, LABEL_SIZE, &row.label) > room).then_some((left, room))
+}
+
+/// A switch row's layout: its help wraps as on the other redesigned pages. A label too long for
+/// one line wraps beside the switch (`draw_long_labels`): its first line stays in the switch's
+/// row and the rest, then the help, take the wrapped rows under it, so no line is cut short and
+/// no empty band opens between the label and its switch.
+pub(super) fn wrap_row(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize, _width: f32) -> Option<WrappedSetting> {
+    let help_layout = page.wrap_boxed_help(p, row, fi);
+    let Some((left, room)) = long_label(page, p, row, fi) else { return help_layout };
+    let rect = page.form.rect_of_row(fi);
+    let line = p.paragraph_height(Face::Ui, LABEL_SIZE, f32::INFINITY, &row.label);
+    let label = p.paragraph_height_wrapped(Face::Ui, LABEL_SIZE, room, &row.label, WRAP);
+    let help = page.wrapped_help(row);
+    let help_h = if help.is_empty() { 0.0 } else {
+        let width = (rect.w - left - mdshared_ui::settings::INLINE_ROW_PAD_X).max(1.0);
+        LABEL_HELP_GAP + p.paragraph_height_wrapped(Face::Ui, super::FORM_HELP_SIZE, width, &help, mdshared_ui::gfx::Wrap::Anywhere)
+    };
+    // what the switch's row has under its first line already counts; the row's height without
+    // its help line (`form_style`: a 28 px switch, 5.5 above and below), not the height it has
+    // now, so the layout is the same from the first frame
+    let below = label - line + help_h - (SWITCH_ROW_H - line) / 2.0 + super::WRAPPED_HELP_BOTTOM;
+    let (help_rows, pad_help) = super::boxed_help_rows(below.max(1.0));
+    Some(WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows, pad_help, dropdown: false, above_control: false, wrap_choice: false })
+}
+
+/// Paints the labels `wrap_row` wrapped beside their switch, and the help under them, over the
+/// switch row's one-line label and the wrapped rows that follow it.
+fn draw_long_labels(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
+    let card = super::card_fill(pal);
+    for (i, row) in page.rows.iter().enumerate() {
+        let Some(fi) = page.form_index(i) else { continue };
+        let Some((left, room)) = long_label(page, p, row, fi) else { continue };
+        let Some(layout) = page.wrapped_for_row(row).filter(|l| l.help_rows > 0) else { continue };
+        let rect = page.form.rect_of_row(fi);
+        let last = page.row_rect_of(i + layout.help_rows).unwrap_or(rect);
+        if last.bottom() <= body.y || rect.y >= body.bottom() { continue; }
+        let control = page.form.control_rect(fi);
+        let x = rect.x + left;
+        p.fill(Rect::new(rect.x + 1.0, rect.y + 1.0, (control.x - rect.x - 5.0).max(0.0), (rect.h - 2.0).max(0.0)), card);
+        p.fill(Rect::new(rect.x + 1.0, rect.bottom() - 1.0, (rect.w - 2.0).max(0.0), (last.bottom() - rect.bottom()).max(0.0)), card);
+        let line = p.paragraph_height(Face::Ui, LABEL_SIZE, f32::INFINITY, &row.label);
+        let top = rect.cy() - line / 2.0;
+        let ink = if page.disabled.contains(&row.key) { pal.muted } else { pal.text };
+        p.paragraph_wrapped(Face::Ui, LABEL_SIZE, x, top, room, &row.label, ink, WRAP);
+        let help = page.wrapped_help(row);
+        if !help.is_empty() {
+            let label = p.paragraph_height_wrapped(Face::Ui, LABEL_SIZE, room, &row.label, WRAP);
+            let width = (rect.w - left - mdshared_ui::settings::INLINE_ROW_PAD_X).max(1.0);
+            p.paragraph_wrapped(Face::Ui, super::FORM_HELP_SIZE, x, top + label + LABEL_HELP_GAP, width, &help, pal.muted, mdshared_ui::gfx::Wrap::Anywhere);
+        }
+    }
 }
 
 fn icon(label: &str) -> Option<&'static str> {
@@ -90,6 +139,7 @@ fn icon(label: &str) -> Option<&'static str> {
 /// paints over its title line only, so a description the page wrapped below stays as it is.
 pub(super) fn draw_sections(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
     let clip = p.clip(body);
+    draw_long_labels(page, p, pal, body);
     for (i, row) in page.rows.iter().enumerate() {
         if row.kind != "section" { continue; }
         let icon = icon(&row.label);
@@ -242,8 +292,26 @@ mod tests {
                             let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
                             let room = control.x - rect.x - left - 6.0;
                             let layout = page.wrapped_for_row(row);
+                            let label = mp.measure(Face::Ui, 13.5, &row.label);
+                            if row.kind == "toggle" && label > room + 0.5 {
+                                // wrapped beside the switch: the label and its help end inside the rows under it
+                                let l = layout.unwrap_or_else(|| panic!("{case}: {} is cut short", row.key));
+                                assert!(l.label_rows == 0 && l.help_rows > 0, "{case}: {} wraps beside its switch", row.key);
+                                let (left, room) = super::long_label(&page, &mut mp, row, fi).unwrap();
+                                let line = mp.paragraph_height(Face::Ui, 13.5, f32::INFINITY, &row.label);
+                                let mut end = rect.cy() - line / 2.0 + mp.paragraph_height_wrapped(Face::Ui, 13.5, room, &row.label, super::WRAP);
+                                let help = page.wrapped_help(row);
+                                if !help.is_empty() {
+                                    end += super::LABEL_HELP_GAP + mp.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE,
+                                        rect.w - left - mdshared_ui::settings::INLINE_ROW_PAD_X, &help, mdshared_ui::gfx::Wrap::Anywhere);
+                                }
+                                let last = page.row_rect_of(i + l.help_rows).unwrap();
+                                assert!(end <= last.bottom() + 0.5, "{case}: {} ends at {end}, its rows at {}", row.key, last.bottom());
+                                // the switch's row starts the label: no empty band above the switch
+                                assert!(page.rows[i - 1].kind != "wrapped-label", "{case}: {} stacked above its switch", row.key);
+                                continue;
+                            }
                             if layout.is_none_or(|l| l.label_rows == 0) {
-                                let label = mp.measure(Face::Ui, 13.5, &row.label);
                                 assert!(label <= room + 0.5, "{case}: label of {} is {label} px in {room} px", row.key);
                             }
                             let help = page.wrapped_help(row);

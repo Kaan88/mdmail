@@ -1,5 +1,5 @@
-//! Trash and Junk retention (Settings > Message list > Deleting & archiving: "Trash retention (days)"
-//! and "Junk retention (days)"; Bulwark shows them as the folder's retention notice).
+//! Trash and Junk retention (Settings > Message list > Retention: "Trash retention (days)"
+//! and "Spam retention (days)"; Bulwark shows them as the folder's retention notice).
 //!
 //! Stalwart empties Trash and Junk itself only by a server-wide admin setting
 //! (`expunge-trash-after`), which JMAP gives a user no way to set, so mdmail does it on sync.
