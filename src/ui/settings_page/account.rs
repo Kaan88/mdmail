@@ -91,7 +91,7 @@ impl View {
             if !unified && !searching && (row.key.starts_with("all-mail:")
                 || matches!(row.key.as_str(), "unifiedCrossAccount" | "tintListRowsByAccount" | FOLDER_ACCOUNT
                     | crate::unified::UNREAD_PREF | crate::unified::STARRED_PREF)
-                || matches!(row.label.as_str(), "Lists in the sidebar" | FOLDERS | "Standard folders" | "Your folders")) { continue; }
+                || (row.kind == "section" && matches!(row.label.as_str(), "Lists in the sidebar" | FOLDERS | "Standard folders" | "Your folders"))) { continue; }
             if row.key == "enableUnifiedMailbox" && !searching {
                 row.desc = "Show All inboxes and other combined lists in the sidebar.".into();
             }
@@ -141,8 +141,9 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
 }
 
 pub(super) fn advanced(row: &SettingRow) -> bool {
-    matches!(row.label.as_str(), "Mail server" | "Username" | "Account type")
-        || matches!(row.key.as_str(), "subAddressDelimiter" | "hideAccountSwitcher" | "accounts.remove-old" | super::OTHER_ADDRESSES_SECTION)
+    use crate::settings::account_detail::{KIND, SERVER, USERNAME};
+    // by key only: an address or a saved account may be named "Mail server"
+    matches!(row.key.as_str(), USERNAME | KIND | SERVER | "subAddressDelimiter" | "hideAccountSwitcher" | "accounts.remove-old" | super::OTHER_ADDRESSES_SECTION)
 }
 
 pub(super) fn card_action(row: &SettingRow, press: Option<ControlPress>) -> Act {
@@ -153,10 +154,18 @@ pub(super) fn card_action(row: &SettingRow, press: Option<ControlPress>) -> Act 
     }
 }
 
+/// An account card's "⋯" menu: Sign out or Remove (none on the shown account's card when its
+/// Sign out is the page's own row).
+pub(super) fn card_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
+    if row.text.is_empty() { return vec![]; }
+    vec![Item::new((), row.text.clone()).danger()]
+}
+
 pub(super) fn card_controls(row: &SettingRow) -> RowControls {
     // the shown account's Sign out is its own row on the page (once): its card has no menu
+    let items = card_items(row);
     let mut controls = RowControls::new();
-    if !row.text.is_empty() { controls = controls.more_items_full([Item::new((), row.text.clone()).danger()]); }
+    if !items.is_empty() { controls = controls.more_items_full(items); }
     if let Some(button) = row.options.first() { controls = controls.button(button.clone()); }
     controls
 }
@@ -186,6 +195,8 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
                 let look = button::Look { focused: page.kb && page.form.focus_id() == Some(page.control_id(i)), ..Default::default() };
                 button::draw(p, pal, control, &row.text, button::Kind::Primary, look);
             }
+        } else if page.shows_advanced_tag(row) {
+            page.draw_advanced_tag(p, pal, i);
         } else if advanced(row) {
             let section = row.kind == "section";
             let label = if section { p.measure(Face::Semibold, 14.0, &row.label) } else { p.measure(Face::Ui, 13.5, &row.label) };

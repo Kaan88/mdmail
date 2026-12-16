@@ -49,7 +49,7 @@ pub(super) fn choice_setting(key: &str) -> bool {
 pub(super) fn dropdown_width(p: &mut Painter, rows: &[SettingRow], width: f32) -> Option<f32> {
     let widest = rows.iter().filter(|r| r.kind == "select").flat_map(|r| &r.options)
         .map(|option| p.measure(Face::Ui, 13.0, option).ceil() + super::DROPDOWN_CHROME).reduce(f32::max)?;
-    Some(widest.max(200.0).min((width - 22.0).floor().max(40.0)))
+    Some(widest.max(200.0).min(super::dropdown_room(width)))
 }
 
 const LABEL_SIZE: f32 = 13.5;
@@ -59,13 +59,14 @@ const WRAP: mdshared_ui::gfx::Wrap = mdshared_ui::gfx::Wrap::Words;
 
 /// A switch row whose label is too long to stand beside its switch on one line (large text in a
 /// narrow window): the label's left inset and the room it has before the switch.
-fn long_label(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<(f32, f32)> {
+pub(super) fn long_label(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<(f32, f32)> {
     if row.kind != "toggle" { return None; }
     let rect = page.form.rect_of_row(fi);
     let control = page.form.control_rect(fi);
     if control.w <= 0.0 { return None; }
     let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
-    let room = (control.x - rect.x - left - 8.0).max(1.0);
+    // the toolkit's 12 px between a label and its control
+    let room = (control.x - rect.x - left - super::LABEL_GAP).max(1.0);
     (p.measure(Face::Ui, LABEL_SIZE, &row.label) > room).then_some((left, room))
 }
 

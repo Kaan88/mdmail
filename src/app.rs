@@ -700,7 +700,7 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             // the storage meter sits in the account's card above the server, as the mockup has it
             // (settings-accounts: Storage usage, then JMAP server)
             let (meters, rest): (Vec<_>, Vec<_>) = extra.into_iter().partition(|r| r.kind == "meter");
-            let at = rows.iter().position(|r| r.label == "Mail server").unwrap_or(rows.len());
+            let at = rows.iter().position(|r| r.key == settings::account_detail::SERVER).unwrap_or(rows.len());
             rows.splice(at..at, meters);
             rows.extend(rest);
         } else if tab == "composing" || tab == "addresses" {

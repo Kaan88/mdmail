@@ -3,9 +3,7 @@
 //! the line under each title, and the Recover page's notes when the server has nothing to list.
 
 use super::catalog::StorageStatement;
-use super::{Painter, NOTE_ROW_HEIGHT};
 use crate::settings;
-use mdshared_ui::gfx::{Face, Rect};
 use crate::ui_types::SettingRow;
 
 /// The pages this module belongs to.
@@ -25,18 +23,6 @@ pub(super) fn statement(id: &str) -> Option<StorageStatement> {
     Some(StorageStatement { icon, text: text.into() })
 }
 
-/// How many note rows a button row's label needs when it is too long to sit beside its button:
-/// the name of a deleted item is the user's own text, so it wraps rather than ending in "\u{2026}".
-/// 0 when it fits, and on every other page.
-pub(super) fn label_rows(page: &super::Page, p: &mut Painter, row: &SettingRow, rect: Rect, control: Rect) -> usize {
-    if !handles(page.tab_id()) || row.kind != "button" || row.label.is_empty() { return 0; }
-    let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
-    let beside = if control.w > 0.0 { control.x - rect.x - pad - 12.0 } else { rect.w - 2.0 * pad };
-    if p.measure(Face::Ui, 13.5, &row.label).ceil() <= beside.max(1.0) { return 0; }
-    let height = p.paragraph_height_wrapped(Face::Ui, 13.0, (rect.w - 2.0 * pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere);
-    (height / NOTE_ROW_HEIGHT).ceil().max(1.0) as usize
-}
-
 /// How far a wrapped name sits lower in its rows, so it stays close to the line and button it names.
 pub(super) fn label_nudge(id: &str, row: &SettingRow) -> f32 {
     if handles(id) && row.kind == "wrapped-label" { 10.0 } else { 0.0 }
@@ -54,7 +40,7 @@ pub(super) fn unavailable(id: &str, reason: &str, rows: &mut Vec<SettingRow>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{rect_has_rgb, white_boxes_fixture_page};
     use super::statement;
     use super::super::*;
@@ -71,7 +57,7 @@ mod tests {
     }
 
     /// The page as the app shows it in one of the Recover deleted items states.
-    pub(super) fn recover_page(state: &str) -> Page {
+    pub(in crate::ui::settings_page) fn recover_page(state: &str) -> Page {
         let mut page = white_boxes_fixture_page(settings::page::RECOVERY);
         {
             let srv = page.srv.clone().unwrap();
@@ -89,7 +75,7 @@ mod tests {
 
     /// About & updates with the Updates section of the default profile (a test process runs under a
     /// throwaway profile, which only gets the explaining note).
-    pub(super) fn about_page(enabled: bool) -> Page {
+    pub(in crate::ui::settings_page) fn about_page(enabled: bool) -> Page {
         let mut page = white_boxes_fixture_page(settings::page::ABOUT);
         if enabled {
             let mut rows: Vec<SettingRow> = page.rows.iter().take_while(|r| r.label != "Updates").cloned().collect();
@@ -161,7 +147,9 @@ mod tests {
                     let mut painter = Painter::new(&mut painter_bmp, &mut gfx, 1.0);
                     for (i, row) in page.rows.iter().enumerate().filter(|(_, r)| r.kind == "button") {
                         let Some(rect) = page.row_rect_of(i) else { continue };
-                        let control = page.control_rect_of(i, None).unwrap_or_default();
+                        // the control where the form laid it out, in view or scrolled away
+                        // (`control_rect_of` is empty for a row out of view, which no label fits beside)
+                        let control = page.form.control_rect(page.form_index(i).unwrap());
                         let fits = painter.measure(Face::Ui, 13.5, &row.label).ceil() <= control.x - rect.x - pad - 12.0;
                         let wrapped = page.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0);
                         assert!(fits || wrapped, "{case}: {:?} is cut short", row.label);

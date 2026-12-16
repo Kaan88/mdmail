@@ -19,7 +19,7 @@ const TEMPLATE_SAMPLE: &str = "vacation.templateSample";
 const TEMPLATE_TOGGLE: &str = "vacation.templateToggle";
 const TEMPLATE_CANCEL: &str = "vacation.templateCancel";
 const PREVIEW: &str = "vacation.replyPreview";
-const PREVIEW_PANEL: &str = "vacation.previewPanel";
+pub(super) const PREVIEW_PANEL: &str = "vacation.previewPanel";
 const SPACE: &str = "vacation-space";
 const FORWARD_ON: &str = "server.vacation.forwardEnabled";
 pub(super) const FORWARD_TO: &str = "server.vacation.forwardTo";
@@ -125,7 +125,7 @@ pub(crate) fn template_rows(k: &Cache, v: &Value, out: &mut Vec<SettingRow>) {
 #[derive(Default)]
 pub(super) struct View {
     templates: bool,
-    preview_open: bool,
+    pub(super) preview_open: bool,
     preview: Preview,
     pending_focus: Option<&'static str>,
     editors: Vec<(usize, Rect)>,
@@ -484,7 +484,10 @@ impl Page {
                     let clip = p.clip(left);
                     p.fill(left, card);
                     let label_y = if wrapped { left.cy() } else { left.y + 11.0 };
-                    p.text(Face::Ui, 13.0, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
+                    // a label too long for the row stands above it (`Page::label_rows`)
+                    if !self.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0) {
+                        p.text(Face::Ui, 13.0, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
+                    }
                     if self.forward_draft(row).is_some() {
                         draw_badge(p, Rect::new(left.x + 72.0, label_y - 9.0, 56.0, 17.0), pal.text,
                             super::super::tokens::warn_fill(pal.dark), "Unsaved");

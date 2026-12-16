@@ -23,7 +23,7 @@ pub(super) const SIGNED_OUT: &str = "Sign in to manage templates.";
 /// The rows shown only with Show advanced settings on (the mockup's `data-adv` rows).
 const ADVANCED: [&str; 2] = ["replyIdentityMatch", "signatureSeparatorEnabled"];
 /// The choices the mockup draws as drop-downs (the form would draw two short ones as segments).
-const DROPDOWNS: [&str; 3] = ["defaultReplyMode", "replyIdentityMatch", "signaturePosition"];
+pub(super) const DROPDOWNS: [&str; 3] = ["defaultReplyMode", "replyIdentityMatch", "signaturePosition"];
 
 /// The page's rows as the round 3 page arranges them. Nothing is dropped: a template's Delete
 /// becomes the Delete… item of its row (`controls`, `action`).
@@ -71,10 +71,15 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
 /// Delete… asks before it deletes.
 pub(super) fn controls(row: &SettingRow) -> Option<RowControls> {
     row.key.strip_prefix(EDIT)?;
-    Some(RowControls::new().button(row.text.clone()).more_items_full(menu_items()))
+    Some(RowControls::new().button(row.text.clone()).more_items_full(more_items(row)?))
 }
 
 /// A template row's overflow menu: Delete… (item 0).
+pub(super) fn more_items(row: &SettingRow) -> Option<Vec<MarkedItem<usize>>> {
+    row.key.strip_prefix(EDIT)?;
+    Some(menu_items())
+}
+
 fn menu_items() -> Vec<MarkedItem<usize>> {
     vec![Item::new(0, "Delete\u{2026}").icon(icons::DELETE).danger()]
 }
@@ -123,10 +128,10 @@ pub(super) fn trim_notes(sections: &mut std::collections::HashMap<String, catalo
 pub(super) fn draw(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
     page.draw_clear_of_popup(p, body, |p, area| {
         draw_headings(page, p, pal, area);
-        for (i, row) in page.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
+        for (i, _) in page.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
             let Some(rect) = page.row_rect_of(i) else { continue };
             if rect.bottom() <= area.y || rect.y >= area.bottom() { continue; }
-            advanced_pill(page, p, pal, i, row, rect);
+            page.draw_advanced_tag(p, pal, i);
         }
     });
 }
@@ -145,22 +150,6 @@ fn draw_headings(page: &Page, p: &mut Painter, pal: &Palette, area: Rect) {
         p.icon(glyph, 16.0, rect.x + 8.0, y, pal.muted);
         p.text(Face::Semibold, 14.0, rect.x + TITLE_INSET, y, &row.label, pal.text, (rect.w - TITLE_INSET).max(0.0));
     }
-}
-
-fn advanced_pill(page: &Page, p: &mut Painter, pal: &Palette, i: usize, row: &SettingRow, rect: Rect) {
-    if page.wrapped_for_row(row).is_some_and(|layout| layout.label_rows > 0) { return; }
-    let indent = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
-    let left = rect.x + indent;
-    let right = page.control_rect_of(i, None).map_or(rect.right(), |r| r.x) - 8.0;
-    let width = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-    let label_x = left + p.measure(Face::Ui, 13.5, &row.label) + 8.0;
-    let has_inline_help = !page.is_wrapped_help(row)
-        && (!row.desc.is_empty() || page.scope_notes.contains_key(&row.key));
-    let label_y = rect.cy() - if has_inline_help { 7.5 } else { 0.0 };
-    if label_x + width > right { return; }
-    let tag = Rect::new(label_x, label_y - 8.0, width, 16.0);
-    p.rbox(tag, 4.0, pal.on);
-    p.text(Face::Semibold, 10.0, tag.x + 6.0, label_y, "Advanced", pal.accent, tag.w - 12.0);
 }
 
 #[cfg(test)]

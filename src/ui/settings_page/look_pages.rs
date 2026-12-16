@@ -25,6 +25,12 @@ pub(super) fn draw_badges(page: &Page, p: &mut Painter, pal: &Palette, body: Rec
     if !matches!(page.tab_id(), settings::page::APPEARANCE | settings::page::ACCESSIBILITY) { return; }
     let clip = p.clip(body);
     for (i, row) in page.rows.iter().enumerate().filter(|(_, r)| advanced(r) && r.key != "menuShadow") {
+        if row.kind != "section" {
+            if page.row_rect_of(i).is_some_and(|rect| rect.bottom() > body.y && rect.y < body.bottom()) {
+                page.draw_advanced_tag(p, pal, i);
+            }
+            continue;
+        }
         // a label moved above its control sits in the first of its own rows
         let above = page.wrapped_for_row(row).map_or(0, |layout| layout.label_rows);
         let Some(rect) = i.checked_sub(above).and_then(|at| page.row_rect_of(at)).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else { continue };

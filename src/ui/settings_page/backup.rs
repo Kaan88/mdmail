@@ -49,7 +49,7 @@ pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, searching: bool) {
 pub(super) fn dropdown_width(p: &mut Painter, rows: &[SettingRow], width: f32) -> Option<f32> {
     let widest = rows.iter().filter(|r| r.kind == "select").flat_map(|r| &r.options)
         .map(|option| p.measure(Face::Ui, 13.0, option).ceil() + DROPDOWN_CHROME).reduce(f32::max)?;
-    Some(widest.max(200.0).min((width * 0.6).floor().max(200.0)).min((width - 22.0).floor().max(40.0)))
+    Some(widest.max(200.0).min((width * 0.6).floor().max(200.0)).min(super::dropdown_room(width)))
 }
 
 /// A row's layout: help wraps as on the other redesigned pages (the status row's too, an action
