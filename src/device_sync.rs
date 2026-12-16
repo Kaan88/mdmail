@@ -14,6 +14,8 @@ pub(crate) use worker::{
     account_choices, active, change_passphrase, changed, document_missing, flush, forget_login, init, is_selected,
     keys_ready, push, refresh, reupload, status, submit_passphrase,
 };
+#[cfg(test)]
+pub(crate) use worker::{TestView, TEST_VIEW};
 pub(crate) const FILE_NAME: &str = remote::NAME;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const FORMAT: u32 = 1;

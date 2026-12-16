@@ -217,6 +217,8 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "server.sec.key.new" => &["key name expires allowed IPs allowed IP addresses create API key revoke"],
         "server.masked.new" => &["create masked address website domain description"],
         "backup.mail.eml" | "backup.mail.mbox" => &["Mail files", "Export all mail", "Download all mail", "Mail backup", "mbox eml export mail"],
+        // its help said "Downloads a JSON file" before the 0.17 wording
+        "backup.export" => &["Download settings", "Settings backup"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
         "fontSize" => &["Text & layout", "Font size", "Fonts", BW_TEXT_SIZE],
         "plainTextFont" => &["Font for plain text mail", "Fonts"],

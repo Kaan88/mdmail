@@ -981,7 +981,7 @@ const UNSUPPORTED: &str = "Not available: this server keeps no account metadata 
 const ADDRESS_LIMIT: &str = "Only 20 entries fit in My other addresses. Extra addresses from settings sync were left out.";
 const BLOCKED: &str = "Paused: this account's settings could not be read while another account's were here. mdmail shows the default settings and tries again at the next sign-in.";
 const FROZEN: &str = "Paused: mdmail could not read your settings file when it started, so nothing is synced until you restart it.";
-const ABOUT: &str = "Your other computers signed in to this account get the same mdmail settings, kept in your account on the server (anyone you share your Inbox with can read them). Sign-ins, trusted senders, remote content, warnings and this computer's desktop settings stay here.";
+const ABOUT: &str = "Share preferences through the account’s Inbox metadata until you move to Files. Anyone you share your Inbox with can read them. Sign-ins, trusted senders, remote content, warnings and this computer’s desktop settings stay on this computer.";
 
 /// The row's text: what the sync does (or why it cannot), and the last push's error.
 fn describe(note: Option<&str>, err: Option<&str>) -> String {

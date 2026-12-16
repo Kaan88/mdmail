@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 
 mod account;
 mod ai_split;
+mod backup;
 pub(in crate::ui) mod calendar;
 mod catalog;
 mod composing;
@@ -194,6 +195,7 @@ fn action_help(r: &SettingRow) -> String {
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             lines_preview(&r.text, &r.desc),
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
+        "details" if r.key == backup::STATUS => r.desc.clone(),
         "button" | "meter" | "identity" | "account-card" | "memory-note" | "contacts-item"
         | "folder-card" | "tag-card" | "calendar-days" | "calendar-heading" => r.desc.clone(),
         _ => String::new(),
@@ -556,6 +558,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "textarea" => Row::action(id, r.label.clone(), if matches!(r.key.as_str(), crate::trust::TRUSTED_KEY | crate::trustbook::TEXT_KEY) { "Edit list\u{2026}" } else { "Edit\u{2026}" }).help(lines_preview(&r.text, &r.desc)),
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             Row::action(id, r.label.clone(), "Show").help(lines_preview(&r.text, &r.desc)),
+        "details" if r.key == backup::STATUS => Row::action(id, r.label.clone(), "View details\u{2026}"),
         "details" => Row::action(id, r.label.clone(), if matches!(r.key.as_str(), crate::security::QR_KEY | "server.sec.shown") { "Show" } else { "View details" }),
         // a filter rule: on or off (its other parts are edited in the rule editor)
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
@@ -623,7 +626,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::CONTACTS => "Address books, contact order, and vCard import and export.",
         settings::page::FILES => "Set the default view for browsing your Files.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
-        settings::page::BACKUP => "Sync settings between devices and back them up.",
+        settings::page::BACKUP => "Share settings between devices or save a copy yourself.",
         settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
         settings::page::ABOUT => "The version you run, and updates.",
         _ => "",
@@ -1169,7 +1172,7 @@ impl Page {
         };
         if id == settings::page::FOLDERS { self.folders_search_editor(&mut rows); }
         for row in &mut rows {
-            if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| !(id == settings::page::ACCOUNT || plain_pages::handles(&id) || look_pages::handles(&id)) || self.disabled.contains(&row.key)) {
+            if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| !(id == settings::page::ACCOUNT || plain_pages::handles(&id) || look_pages::handles(&id) || backup::handles(&id)) || self.disabled.contains(&row.key)) {
                 row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
             }
         }
@@ -1222,10 +1225,12 @@ impl Page {
                 settings::page::PRIVACY => plain_pages::hide_advanced(&id, &mut rows),
                 settings::page::COMPOSING => composing::hide_advanced(&mut rows),
                 id if list_reading::handles(id) => list_reading::hide_advanced(&mut rows),
+                settings::page::BACKUP => backup::hide_advanced(&mut rows),
                 _ => {}
             }
         }
         if id == settings::page::SECURITY { security::prepare_rows(&mut rows); }
+        if backup::handles(&id) { backup::prepare_rows(&mut rows, !self.query.is_empty()); }
         if id == settings::page::VACATION { self.prepare_vacation(&mut rows, !self.query.is_empty()); }
         self.section_notes = section_notes;
         self.scope_notes = row_notes;
@@ -1498,6 +1503,7 @@ impl Page {
             settings::page::FILTERS => filters::COLUMN,
             settings::page::COMPOSING => composing::COLUMN,
             id if list_reading::handles(id) => list_reading::COLUMN,
+            settings::page::BACKUP => backup::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -1628,6 +1634,7 @@ impl Page {
             | settings::page::AI | settings::page::NOTIFICATIONS | settings::page::PRIVACY | settings::page::GENERAL
             | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING
             | settings::page::FILTERS | settings::page::APPEARANCE | settings::page::FILES);
+        let stable_fields = stable_fields || backup::handles(&tab);
         if !same_page { self.editor_ids.clear(); }
         if stable_fields {
             // A preview can arrive while another field still has local typing. When the
@@ -2105,6 +2112,7 @@ impl Page {
         }
         if self.tab_id() == settings::page::CALENDAR { self.calendar_decorate(); }
         if self.tab_id() == settings::page::COMPOSING { composing::decorate(self); }
+        if backup::handles(self.tab_id()) { backup::decorate(self); }
         for layout in self.wrapped.iter().filter(|layout| layout.above_control && layout.dropdown) {
             if let Some(i) = self.row_by_key(settings::page::AI, &layout.key) { self.form.show_as_dropdown(self.control_id(i)); }
         }
@@ -3856,6 +3864,7 @@ impl Page {
         if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
         if self.tab_id() == settings::page::COMPOSING { composing::draw(self, p, pal, body); }
         if list_reading::handles(self.tab_id()) { self.draw_clear_of_popup(p, body, |p, area| list_reading::draw_sections(self, p, pal, area)); }
+        if backup::handles(self.tab_id()) { backup::draw_sections(self, p, pal, body); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, self.window_rect(super::caret::clip(r, body))); }
@@ -3886,6 +3895,7 @@ impl Page {
 
     fn quantity_dropdown_width(&self, p: &mut Painter, width: f32) -> Option<f32> {
         if list_reading::handles(self.tab_id()) { return list_reading::dropdown_width(p, &self.rows, width); }
+        if backup::handles(self.tab_id()) { return backup::dropdown_width(p, &self.rows, width); }
         let widest = self.rows.iter().filter(|r| r.kind == "select" && quantity_setting(&r.key))
             .flat_map(|r| &r.options).map(|s| p.measure(Face::Ui, 13.0, s).ceil() + DROPDOWN_CHROME).reduce(f32::max)?;
         let standard = if self.tab_id() == settings::page::CALENDAR { (width - 85.0).clamp(40.0, 200.0) } else { 200.0 };
@@ -3901,6 +3911,7 @@ impl Page {
             || self.tab_id() == settings::page::COMPOSING
             || list_reading::handles(self.tab_id())
             || self.tab_id() == settings::page::AI
+            || backup::handles(self.tab_id())
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -3992,6 +4003,7 @@ impl Page {
                     && (!self.ai_split.wide || Self::in_ai_details_form(row))
                     && (key == AI_MEMORY_NOTE || matches!(row.kind.as_str(), "button" | "textarea" | "text" | "password" | "toggle" | "select" | "memory-note" | "model")) => true,
                 _ if list_reading::handles(self.tab_id()) => return list_reading::wrap_row(self, p, row, fi, width),
+                _ if backup::handles(self.tab_id()) => return backup::wrap_row(self, p, row, fi, width),
                 _ if boxed_page => return self.wrap_boxed_help(p, row, fi),
                 _ => return None,
             };
