@@ -48,6 +48,25 @@ mod flows_tests;
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
 
+/// The tests' fonts: the system's, or with `MDMAIL_TEST_UI_FONTS=<file>;<file>…` only those
+/// files for every face. Linux runners draw the interface with DejaVu Sans, wider than Segoe UI:
+/// `MDMAIL_TEST_UI_FONTS=…/DejaVuSans.ttf;…/DejaVuSans-Bold.ttf` measures as they do.
+#[cfg(test)]
+pub(crate) fn test_gfx() -> mdshared_ui::gfx::Gfx {
+    use std::sync::OnceLock;
+    static FONTS: OnceLock<Option<mdshared_text::FixedFonts>> = OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let list = std::env::var("MDMAIL_TEST_UI_FONTS").ok().filter(|l| !l.trim().is_empty())?;
+        let paths: Vec<std::path::PathBuf> = list.split(';').map(|p| std::path::PathBuf::from(p.trim())).collect();
+        let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+        Some(mdshared_text::fixed_fonts(&refs).expect("MDMAIL_TEST_UI_FONTS: font files"))
+    });
+    match fonts {
+        Some(fonts) => mdshared_ui::gfx::Gfx::with_fonts(fonts),
+        None => mdshared_ui::gfx::Gfx::new(),
+    }
+}
+
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
 pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
 
@@ -4819,7 +4838,7 @@ mod tests {
         page.form.set_rows(vec![form_row(0, &page.rows[0]).unwrap()]);
         page.decorate();
         let mut bmp = mdshared_text::Bitmap::new(1000, 700);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 1000.0, 700.0), true);
         assert!(page.form.focus_row(0));
@@ -4850,7 +4869,7 @@ mod tests {
         let identity = page.row_by_key(settings::page::ACCOUNT, "server.ident.edit:i2").unwrap();
         let fi = page.form_index(identity).unwrap();
         let mut bitmap = mdshared_text::Bitmap::new(1280, 1600);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 1280.0, 1600.0), true);
         assert!(page.form.focus_row(id));
@@ -4924,7 +4943,7 @@ mod tests {
         let id = page.control_id(i);
         let fi = page.form_index(i).unwrap();
         let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let bounds = Rect::new(0.0, 0.0, 1280.0, 1600.0);
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
@@ -4962,7 +4981,7 @@ mod tests {
         assert!(page.form.focus_row(AI_MODEL));
 
         let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut painter, &pal, Rect::new(0.0, 0.0, 1280.0, 800.0), true);
@@ -5005,7 +5024,7 @@ mod tests {
         let id = page.control_id(index);
         let fi = page.form_index(index).unwrap();
         let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut painter, &pal, Rect::new(0.0, 0.0, 1280.0, 800.0), true);
@@ -5039,7 +5058,7 @@ mod tests {
     fn multiline_editors_leave_held_escape_to_the_settings_guard() {
         use mdshared_ui::host::{Event, KeyPress};
         let mut page = Page::new(true, settings::Account::default());
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let area = Area::new(Rect::new(0.0, 0.0, 300.0, 200.0), Face::Ui, 13.0, 1.0);
         let mods = Mods::default();
         let escape = Event::Key(KeyPress { name: Some(KeyName::Escape), mods, text: None, repeat: true });
@@ -5158,7 +5177,7 @@ mod tests {
     fn one_pane_wide_the_list_and_a_page_take_turns() {
         let mut p = Page::new(false, settings::Account::default());
         p.single = true;
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut anim = Animator::new();
         let area = Rect::new(0.0, 0.0, 472.0, 440.0);
         let mut paint = |p: &mut Page| {
@@ -5200,7 +5219,7 @@ mod tests {
     /// the list showing the page's rows take no keys: Enter from the search opens the first page.
     #[test]
     fn narrow_deep_links_open_their_page_and_the_list_takes_no_row_keys() {
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut anim = Animator::new();
         let area = Rect::new(0.0, 0.0, 472.0, 440.0);
         let mut paint = |p: &mut Page| {
@@ -5245,7 +5264,7 @@ mod tests {
         // what typing would leave in the row (the control's id is its setting's, not its place)
         assert!(p.form.focus_row(p.control_id(id)));
         for c in "abuse desk example".chars() { let _ = p.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); }
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut anim = Animator::new();
         {
             let mut bmp = mdshared_text::Bitmap::new(1280, 3000);
@@ -5613,7 +5632,7 @@ mod tests {
         assert_eq!(page.outcome(Outcome::Action(index as u32)), Act::Redraw);
         assert!(page.lines.as_ref().is_some_and(Lines::secret), "never kept as a draft after Settings is left");
         let mut bitmap = mdshared_text::Bitmap::new(900, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let frame = Rect::new(100.0, 100.0, 400.0, 400.0);
         draw_qr(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), frame, uri);
         let (n, _) = crate::security::qr_modules(uri).unwrap();
@@ -5787,7 +5806,7 @@ mod tests {
         assert!(p.row_by_key(tab, OTHER_ADDRESSES_SECTION).is_some());
 
         let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
@@ -5845,7 +5864,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
@@ -5888,7 +5907,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bitmap = mdshared_text::Bitmap::new(1200, 420);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let mut anim = Animator::new();
         for (width, dark) in [(1200.0, false), (390.0, true)] {
@@ -6197,7 +6216,7 @@ mod tests {
         // Verify the Your folders section description with its storage note wraps in full when
         // narrow (520x480) and at 150% text (content pane of 1280x800) without overflowing.
         {
-            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut gfx = crate::ui::settings_page::test_gfx();
             for (w, h, font_size) in [(520u32, 480u32, "medium"), (520, 480, "xx-large"), (956, 800, "xx-large")] {
                 let mut m = Metrics::DEFAULT;
                 m.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
@@ -6326,7 +6345,7 @@ mod tests {
     #[test]
     fn storage_statement_and_calendar_description_paint_within_bounds_across_sizes_and_themes() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let has_ink_in = |bmp: &mdshared_text::Bitmap, w: u32, h: u32, r: Rect, pal: &Palette| -> bool {
             let bg = [pal.page[2], pal.page[1], pal.page[0], 255];
             let x0 = (r.x.floor().max(0.0) as usize).min(w as usize);
@@ -6417,7 +6436,7 @@ mod tests {
     #[test]
     fn storage_statement_icon_ink_bounds_cover_cloud_and_monitor() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = Page::new(false, settings::Account::default());
         assert!(page.open_id(settings::page::CALENDAR));
 
@@ -6482,7 +6501,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(true, settings::Account::default());
         assert!(page.open_id(settings::page::AI));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut render = |note| {
             let row = row_of("memory-note", "memory.delete.0".into(), "Saved note", note, note);
@@ -6503,7 +6522,7 @@ mod tests {
         page.managed_accounts = (0..2).map(|i| row_of("account-card", format!("accounts.remove.{i}"), "", "", "")).collect();
         assert!(page.open_id(settings::page::FOLDERS));
         let mut bitmap = mdshared_text::Bitmap::new(900, 320);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
         let mut draw = |page: &mut Page| page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
@@ -6557,7 +6576,7 @@ mod tests {
         ]);
         assert!(page.form.focus_row(page.control_id(1)));
         let mut bitmap = mdshared_text::Bitmap::new(900, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
             Rect::new(0.0, 0.0, 900.0, 720.0), &Metrics::DEFAULT, true, &mut Animator::new());
@@ -6578,7 +6597,7 @@ mod tests {
         for key in ["calendarDayStartHour", "workday:1"] {
             assert!(!page.disabled.contains(key), "{key} still affects the calendar");
         }
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut bmp = mdshared_text::Bitmap::new(900, 720);
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
         let rect = Rect::new(0.0, 0.0, 900.0, 720.0);
@@ -7011,7 +7030,7 @@ mod tests {
         assert!(page.show_advanced, "advanced settings are shown on a fresh profile");
         assert!(page.open_id(settings::page::GENERAL));
         let mut bitmap = mdshared_text::Bitmap::new(200, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         let bounds = Rect::new(0.0, 0.0, 200.0, 720.0);
@@ -7056,7 +7075,7 @@ mod tests {
         page.srv = Some(cache);
         assert!(page.open_id(settings::page::SECURITY));
         let mut bitmap = mdshared_text::Bitmap::new(990, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         for (query, key) in [
@@ -7131,7 +7150,7 @@ mod tests {
         let tab = settings::page::MESSAGE_LIST;
         assert!(page.open_id(tab));
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut failures = Vec::new();
         for (w, h, size) in [(820., 620., "xx-large"), (520., 610., "xx-large"), (520., 610., "huge")] {
@@ -7162,7 +7181,7 @@ mod tests {
         use settings::page::*;
         let _scope = settings::CacheScope::new();
         let mut bmp = mdshared_text::Bitmap::new(820, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut failures = Vec::new();
         for (tab, keys) in [
@@ -7239,7 +7258,7 @@ mod tests {
     #[test]
     fn general_date_controls_stack_and_stay_clear_of_labels_at_narrow_and_wide_widths() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let keys = ["dateFormat", "dateLocale", "timeFormat", "firstDayOfWeek"];
         for dark in [false, true] {
             let pal = super::super::metrics::Colours::new(dark).pal;
@@ -7303,7 +7322,7 @@ mod tests {
     #[test]
     fn account_chooser_aligns_with_narrow_column_right_edge() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let tabs = [
             settings::page::FOLDERS,
             settings::page::FILTERS,
@@ -7358,7 +7377,7 @@ mod tests {
     #[test]
     fn sieve_editor_shares_filters_column_geometry() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let shared = crate::server_settings::Shared::default();
         {
             let mut cache = shared.lock().unwrap();
@@ -7417,7 +7436,7 @@ mod tests {
         page.single = true;
 
         let mut bitmap = mdshared_text::Bitmap::new(520, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let mut metrics = Metrics::DEFAULT;
         metrics.apply_readability(&Settings::with_prefs(json!({"fontSize":"huge"}).as_object().unwrap().clone()));
@@ -7456,7 +7475,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         Settings::put(crate::trustbook::SETTING_KEY, Some(json!(false)));
         let mut bmp = mdshared_text::Bitmap::new(620, 610);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
         let pal = mdshared_ui::theme::LIGHT;
         let mut failures = Vec::new();
@@ -7521,7 +7540,7 @@ mod tests {
     fn r6_2_resize_reveals_the_focused_settings_field_and_keeps_its_selection() {
         let _scope = settings::CacheScope::new();
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
         let pal = mdshared_ui::theme::LIGHT;
         let mut larger = Metrics::DEFAULT;
@@ -7570,7 +7589,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let pal = mdshared_ui::theme::LIGHT;
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut anim = Animator::new();
         let mut zoomed = Metrics::DEFAULT;
@@ -7617,7 +7636,7 @@ mod tests {
         page.load();
         let pal = mdshared_ui::theme::LIGHT;
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut zoomed = Metrics::DEFAULT;
         zoomed.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7672,7 +7691,7 @@ mod tests {
     fn r5_3_assistant_header_reserves_and_paints_the_full_disclosure() {
         let pal = mdshared_ui::theme::LIGHT;
         let mut page = narrow_ai_test_page();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let disclosure = subtitle(settings::page::AI);
         for (w, h, size) in [(520, 480, "xx-large"), (520, 610, "normal"), (620, 620, "xx-large"), (1280, 800, "normal")] {
             let mut m = Metrics::DEFAULT;
@@ -7710,7 +7729,7 @@ mod tests {
         page.load();
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let paint = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx| {
             let mut bmp = mdshared_text::Bitmap::new(520, 800);
             page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &mdshared_ui::theme::LIGHT,
@@ -7749,7 +7768,7 @@ mod tests {
         page.ai_view.tab = ai::Tab::Memory;
         page.load();
         let mut bmp = mdshared_text::Bitmap::new(620, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         for (w, h, size) in [(520., 610., "medium"), (620., 620., "xx-large")] {
             let mut m = Metrics::DEFAULT;
@@ -7783,7 +7802,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7806,7 +7825,7 @@ mod tests {
         page.ai_view.tab = ai::Tab::Assistant;
         page.load();
         let mut bmp = mdshared_text::Bitmap::new(520, 610);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7855,7 +7874,7 @@ mod tests {
         page.ai_view.tab = ai::Tab::Assistant;
         page.load();
         let mut bmp = mdshared_text::Bitmap::new(520, 610);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7878,7 +7897,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = narrow_ai_test_page();
         let mut bmp = mdshared_text::Bitmap::new(620, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7907,7 +7926,7 @@ mod tests {
         let id = page.control_id(i);
         assert_eq!(page.apply(id, FormValue::Bool(true)), Act::Applied("doNotDisturb".into()));
         let mut bmp = mdshared_text::Bitmap::new(700, 350);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 700.0, 350.0),
             &Metrics::DEFAULT, false, &mut Animator::new());
@@ -7953,7 +7972,7 @@ mod tests {
         let mut page = Page::new(false, settings::Account::default());
         page.open_id(settings::page::NOTIFICATIONS);
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut metrics = Metrics::DEFAULT;
         let mut draw = |page: &mut Page, metrics: &Metrics| {
@@ -7993,7 +8012,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bmp = mdshared_text::Bitmap::new(620, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         page.open_id(settings::page::PRIVACY);
         page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(108.0, 32.0, 512.0, 588.0),
@@ -8270,7 +8289,7 @@ b@x.org
         let _scope = settings::CacheScope::new();
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
         let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in PLAIN_PAGES {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 for (w, h) in [(580u32, 2000u32), (520u32, 480u32)] {
@@ -8362,7 +8381,7 @@ b@x.org
     fn plain_pages_wrapped_help_rows_have_even_spacing_and_the_read_receipt_choice_stays_on_one_line() {
         let _scope = settings::CacheScope::new();
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         // (the row's height with its wrapped help rows, the number of those help rows, one help row's height)
         let height_of = |page: &Page, key: &str| -> (f32, usize, f32) {
             let i = page.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key}"));
@@ -8450,7 +8469,7 @@ b@x.org
         let mut page = white_boxes_fixture_page(settings::page::PRIVACY);
         // the tag is painted beside the label
         let mut bmp = mdshared_text::Bitmap::new(580, 1600);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         bmp.clear(pal.page);
         page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 580.0, 1600.0), &Metrics::DEFAULT, false, &mut Animator::new());
@@ -8484,7 +8503,7 @@ b@x.org
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
         crate::tags::save_for("mail@kweb.ovh", &crate::tags::defaults());
         let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (580, 2400);
         for tab in [settings::page::ACCOUNT, settings::page::SECURITY, settings::page::FOLDERS,
             settings::page::VACATION, settings::page::CALENDAR, settings::page::CONTACTS, settings::page::FILTERS,
@@ -8581,7 +8600,7 @@ b@x.org
         let (w, h) = (580, 2000);
         let body = Rect::new(0.0, 0.0, w as f32, h as f32);
         let pal = mdshared_ui::theme::LIGHT;
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let paint = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx| {
             let mut bmp = mdshared_text::Bitmap::new(w, h);
             page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, body, &Metrics::DEFAULT, false, &mut Animator::new());
@@ -8613,7 +8632,7 @@ b@x.org
     #[test]
     fn white_boxes_layout_on_all_seven_redesigned_pages_across_sizes_scales_and_themes() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pages = [
             settings::page::ACCOUNT,
             settings::page::SECURITY,
@@ -8800,7 +8819,7 @@ b@x.org
     #[test]
     fn white_boxes_follow_all_five_themes_including_warm_cool_and_high_contrast() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let themes = [
             ("light", super::super::metrics::Colours::resolve("light", Some(false), "theme", "").pal, true),
             ("dark", super::super::metrics::Colours::resolve("dark", Some(true), "theme", "").pal, true),
@@ -8864,7 +8883,7 @@ b@x.org
         assert_eq!(name_row.text, "Robin Ashgrove");
 
         // 2) "Character before an address tag" wraps its long synced help text inside its white box.
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let (w, h) = (960u32, 1600u32);
         let mut bmp = mdshared_text::Bitmap::new(w, h);
@@ -8893,7 +8912,7 @@ b@x.org
     #[test]
     fn advanced_badges_leave_space_after_their_labels() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (tab, keys) in [
             (settings::page::ACCOUNT, &["subAddressDelimiter", "hideAccountSwitcher"][..]),
             (settings::page::CALENDAR, &["calendar.link.caldav", "calendarFreeScroll"][..]),
@@ -8944,7 +8963,7 @@ b@x.org
     #[test]
     fn email_tags_explain_definition_storage_once() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
         let mut page = white_boxes_fixture_page(settings::page::FOLDERS);
         // Force server-majority page scope ("Saved with your account.") with 2 tags + 4 folders.
@@ -8985,7 +9004,7 @@ b@x.org
     fn rd17_appearance_group_render() {
         let _scope = settings::CacheScope::new();
         let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in [settings::page::APPEARANCE, settings::page::ACCESSIBILITY, settings::page::FILES] {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 for (w, h) in [(900u32, 2600u32), (520, 2600)] {
@@ -9010,7 +9029,7 @@ b@x.org
     #[test]
     fn rd17_look_pages_box_each_section_and_keep_text_off_the_edges() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in RD17_PAGES {
             for (w, h) in [(900u32, 2600u32), (390, 2600)] {
                 for dark in [false, true] {
@@ -9069,7 +9088,7 @@ b@x.org
             (settings::page::ACCESSIBILITY, "mailMinFontSize", "smallest text"),
             (settings::page::ACCESSIBILITY, "mailOverrideStyles", "my font and colours"),
         ];
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for shown in [true, false] {
             Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(shown)));
             for (tab, key, query) in advanced {
@@ -9137,7 +9156,7 @@ b@x.org
     #[test]
     fn rd17_theme_cards_and_the_accent_colour_row_still_work_on_the_boxed_appearance_page() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = white_boxes_fixture_page(settings::page::APPEARANCE);
         let (w, h) = (900u32, 2000u32);
         let pal = super::super::metrics::Colours::new(false).pal;
@@ -9173,7 +9192,7 @@ b@x.org
     #[test]
     fn rd17_look_pages_draw_with_a_drop_down_open_and_keep_their_pills() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (tab, key) in [(settings::page::ACCESSIBILITY, "fontSize"), (settings::page::ACCESSIBILITY, "mailMinFontSize"),
             (settings::page::APPEARANCE, "accent")] {
             let mut page = white_boxes_fixture_page(tab);

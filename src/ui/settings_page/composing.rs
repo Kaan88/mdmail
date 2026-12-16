@@ -194,7 +194,7 @@ mod tests {
     fn render_composing() {
         let _scope = settings::CacheScope::new();
         let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut write = |name: &str, page: &mut Page, w: u32, h: u32, dark: bool, crop: bool| {
             let bmp = paint(page, &mut gfx, w, h, dark);
             let height = if crop {
@@ -306,7 +306,7 @@ mod tests {
     fn edit_opens_the_form_and_delete_asks_through_the_shared_dialog() {
         let _scope = settings::CacheScope::new();
         let mut page = page();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 1200u32);
         paint(&mut page, &mut gfx, w, h, false);
         let i = page.row_by_key(settings::page::COMPOSING, "server.tpl.edit:t1").unwrap();
@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn reply_and_signature_choices_are_dropdowns_and_still_save() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (w, h) in [(900u32, 1800u32), (520, 480)] {
             let mut page = page();
             paint(&mut page, &mut gfx, w, h, false);
@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn long_help_wraps_at_the_smallest_window() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = page();
         paint(&mut page, &mut gfx, 520, 480, false);
         for key in ["smartGreetingsEnabled", "spellCheck", "placeholderWarningEnabled", "signaturePosition", "signatureSeparatorEnabled"] {
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn section_icons_and_advanced_pills_are_painted() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
         let mut page = page();
@@ -440,8 +440,11 @@ mod tests {
         for key in ADVANCED {
             let i = page.row_by_key(settings::page::COMPOSING, key).unwrap();
             let r = page.row_rect_of(i).unwrap();
-            let label_end = r.x + mdshared_ui::settings::INLINE_CHILD_INDENT
-                + Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
+            // after the label, or where the label was when it stands above its control (a
+            // choice too long for the drop-down with a wider interface font)
+            let stacked = page.wrapped_for(key).is_some_and(|l| l.label_rows > 0);
+            let label_end = r.x + mdshared_ui::settings::INLINE_CHILD_INDENT - if stacked { 8.0 } else { 0.0 }
+                + if stacked { 0.0 } else { Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label) };
             assert!(any(Rect::new(label_end + 9.0, r.cy() - 8.0, 12.0, 16.0), pal.on, 16), "{key} has its Advanced pill");
             assert!(!any(Rect::new(label_end + 2.0, r.cy() - 5.0, 4.0, 10.0), pal.on, 8), "{key}: the pill keeps clear of its label");
         }
@@ -481,7 +484,7 @@ mod tests {
     #[test]
     fn page_overlays_keep_their_place_while_a_popup_is_open() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
         for (name, opener) in [("composing", "writingLanguage"), ("composing", "server.tpl.edit:t1"), ("security", "test.choice"),
@@ -527,7 +530,7 @@ mod tests {
     #[test]
     fn privacy_advanced_tag_stays_while_a_popup_is_open() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
         let mut page = Page::new(false, settings::Account::default());

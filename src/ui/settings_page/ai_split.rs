@@ -370,7 +370,6 @@ mod tests {
     use crate::assistant::config::{Settings, Kind, CUSTOM};
     use crate::ui_types::SettingTab;
     use mdshared_ui::anim::Animator;
-    use mdshared_ui::gfx::Gfx;
 
     fn page() -> (Page, String, String) {
         let mut page = Page::new(false, crate::settings::Account::default());
@@ -397,7 +396,7 @@ mod tests {
 
     fn draw_at(page: &mut Page, width: u32, height: u32, single: bool, metrics: &Metrics) {
         let mut bitmap = mdshared_text::Bitmap::new(width, height);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         page.single = single;
         page.draw_page(&mut painter, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, width as f32, height as f32),
@@ -591,7 +590,7 @@ mod tests {
     fn render(page: &mut Page, w: u32, h: u32, dark: bool) -> mdshared_text::Bitmap {
         let pal = crate::ui::metrics::Colours::new(dark).pal;
         let mut bitmap = mdshared_text::Bitmap::new(w, h);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         page.single = w < 700;
         page.back_list = false;
         page.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32),
@@ -638,7 +637,7 @@ mod tests {
     /// No row's help line is cut short: it fits beside the control, or the page wraps it.
     fn assert_help_is_whole(page: &Page, case: &str) {
         let mut bitmap = mdshared_text::Bitmap::new(8, 8);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
         for (i, row) in page.rows.iter().enumerate() {
             if row.desc.is_empty() || page.wrapped_for_row(row).is_some()
@@ -656,7 +655,7 @@ mod tests {
     /// Every drop-down is wide enough for its longest choice (the page shares one width).
     fn assert_dropdowns_fit(page: &Page, case: &str) {
         let mut bitmap = mdshared_text::Bitmap::new(8, 8);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
         for (i, row) in page.rows.iter().enumerate() {
             if row.kind != "select" { continue; }

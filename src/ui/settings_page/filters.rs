@@ -832,7 +832,7 @@ fn summary_line(p: &mut Painter, pal: &Palette, label: &str, spans: &[SummarySpa
 mod tests {
     use super::*;
     use crate::server_settings::{self, Shared};
-    use mdshared_ui::{anim::Policy, gfx::Gfx};
+    use mdshared_ui::anim::Policy;
     use mdshared_ui::settings::Value as FormValue;
     use serde_json::json;
     use std::time::{Duration, Instant};
@@ -845,7 +845,7 @@ mod tests {
 
     fn draw_with(page: &mut Page, anim: &mut Animator, width: f32) {
         let mut bitmap = mdshared_text::Bitmap::new(1000, 960);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT,
             Rect::new(0.0, 0.0, width, 960.0), &crate::ui::metrics::Metrics::DEFAULT, false, anim);
     }
@@ -905,7 +905,7 @@ mod tests {
         let shared = new_editor();
         let mut page = page_with_cache(&shared);
         let mut bitmap = mdshared_text::Bitmap::new(300, 650);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = crate::ui::metrics::Colours::new(false).pal;
         page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
             Rect::new(0.0, 0.0, 300.0, 650.0), &crate::ui::metrics::Metrics::DEFAULT,
@@ -931,7 +931,7 @@ mod tests {
         server_settings::edit("server.rule.condition.field:0", &json!(size), &shared);
         let mut page = page_with_cache(&shared);
         let mut bitmap = mdshared_text::Bitmap::new(820, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         for size in ["xx-large", "huge"] {
             let mut metrics = Metrics::DEFAULT;
@@ -1304,7 +1304,7 @@ mod tests {
         let grip = hit_rect(&page, "reviews", Action::Grip);
         assert_eq!(page.press(grip.cx(), grip.cy(), Mods::default(), 1), Act::Redraw);
         let mut bitmap = mdshared_text::Bitmap::new(420, 960);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let m = crate::ui::metrics::Metrics::DEFAULT;
         page.draw_filters(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT,
             m.text, m.text_small, &mut anim);
@@ -1324,7 +1324,7 @@ mod tests {
 
         let shared = demo();
         shared.lock().unwrap().filters_loaded = true;
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = Colours::new(dark).pal;
             for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
@@ -1449,7 +1449,7 @@ mod tests {
         assert!(!expected_rules[0].1, "first rule must be disabled for this regression test");
 
         let pal = Colours::new(false).pal;
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let normal = Metrics::DEFAULT;
         let mut scaled = Metrics::DEFAULT;
         scaled.apply_readability(&Settings::with_prefs(json!({"fontSize": "xx-large"}).as_object().unwrap().clone()));

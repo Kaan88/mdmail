@@ -1441,7 +1441,6 @@ fn swatch(hex: &str, fallback: Rgb) -> Rgb {
 mod tests {
     use super::*;
     use crate::{jmap::Client, settings::CacheScope};
-    use mdshared_ui::gfx::Gfx;
     use std::sync::Mutex;
 
     fn fixture() -> Vec<Value> {
@@ -1466,7 +1465,7 @@ mod tests {
 
     fn draw(page: &mut Page, width: u32) {
         let mut bmp = mdshared_text::Bitmap::new(width, 950);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         page.draw_page(
             &mut Painter::new(&mut bmp, &mut gfx, 1.0),
             &mdshared_ui::theme::LIGHT,

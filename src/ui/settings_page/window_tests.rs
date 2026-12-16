@@ -80,6 +80,8 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx) -> Vec<String> {
         // the theme pictures are as wide as the row and named by their heading; a filter's card
         // paints its own name over its row (`draw_filter_card`)
         if row.key == "theme" || row.kind == "rule" { continue; }
+        // cards and headings the page paints itself, over the form's label, with their own fit
+        if matches!(row.kind.as_str(), "account-card" | "calendar-heading" | "calendar-days" | "calendar-card" | "folder-card" | "tag-card") { continue; }
         let what = format!("{} {:?} ({})", row.kind, row.label, row.key);
         // KNOWN, not fixed here: an AI connection's key field with its Show and Test connection
         // suffix is wider than a 520 px window's card (it only exists when a connection has a
@@ -110,7 +112,7 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx) -> Vec<String> {
 #[test]
 fn labels_and_controls_fit_on_every_page_in_the_real_window() {
     let _scope = settings::CacheScope::new();
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let mut failures = Vec::new();
     for tab in all_pages() {
         for (w, h) in WINDOWS {
@@ -163,7 +165,7 @@ fn focused_key(page: &Page) -> Option<String> {
 #[test]
 fn every_control_shows_its_own_setting_after_the_page_reflows() {
     let _scope = settings::CacheScope::new();
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let mut failures = Vec::new();
     for tab in all_pages() {
         for (w, h) in WINDOWS {
@@ -196,7 +198,7 @@ fn every_control_shows_its_own_setting_after_the_page_reflows() {
 #[test]
 fn focus_stays_on_its_setting_when_the_window_narrows() {
     let _scope = settings::CacheScope::new();
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let m = window_metrics("xx-large");
     for tab in [settings::page::DESKTOP, settings::page::RECOVERY, settings::page::TROUBLESHOOTING, settings::page::ABOUT] {
         let mut page = if tab == settings::page::RECOVERY { super::small_pages::tests::recover_page("items") }
@@ -342,7 +344,7 @@ fn scroll_into_view(page: &mut Page, bmp: &mut mdshared_text::Bitmap, gfx: &mut 
 #[test]
 fn a_masked_address_says_its_details_once_when_they_wrap() {
     let _scope = settings::CacheScope::new();
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let m = window_metrics("medium");
     let pal = crate::ui::metrics::Colours::new(false).pal;
     let mut page = white_boxes_fixture_page(settings::page::SECURITY);
@@ -435,7 +437,7 @@ fn open_popup(page: &mut Page, key: &str, slot: Option<Slot>) -> Rect {
 fn nothing_outside_an_open_popup_changes() {
     let _scope = settings::CacheScope::new();
     crate::tags::save_for("mail@kweb.ovh", &crate::tags::defaults());
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let m = window_metrics("medium");
     let pal = crate::ui::metrics::Colours::new(false).pal;
     let (w, h) = (1280, 800);
@@ -506,7 +508,7 @@ fn nothing_outside_an_open_popup_changes() {
 #[test]
 fn nothing_paints_over_an_open_popup() {
     let _scope = settings::CacheScope::new();
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let m = window_metrics("medium");
     let pal = crate::ui::metrics::Colours::new(false).pal;
     let (w, h) = (1280, 800);
@@ -544,7 +546,7 @@ fn nothing_paints_over_an_open_popup() {
 fn render_window_cases() {
     let _scope = settings::CacheScope::new();
     let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     for (theme, dark) in [("light", false), ("dark", true)] {
         let pal = crate::ui::metrics::Colours::new(dark).pal;
         for font in ["medium", "xx-large"] {
@@ -601,7 +603,7 @@ fn render_window_cases() {
 #[test]
 fn a_large_header_wraps_and_scrolls_away_with_the_rows() {
     let _scope = settings::CacheScope::new();
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let pal = crate::ui::metrics::Colours::new(false).pal;
     let m = window_metrics("xx-large");
     let mut page = super::small_pages::tests::recover_page("items");
