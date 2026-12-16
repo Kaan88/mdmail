@@ -208,7 +208,10 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let id = page.control_id(i);
             if matches!(data.kind.as_str(), "text" | "password") {
                 let help = if page.is_wrapped_help(data) { String::new() } else { page.wrapped_help(data) };
-                p.text(Face::Semibold, 13.0, x, row.cy() - if help.is_empty() { 0.0 } else { 8.0 }, &data.label, pal.text, w);
+                // a label too long for the row stands above it (`Page::label_rows`)
+                if !page.wrapped_for_row(data).is_some_and(|l| l.label_rows > 0) {
+                    p.text(Face::Semibold, 13.0, x, row.cy() - if help.is_empty() { 0.0 } else { 8.0 }, &data.label, pal.text, w);
+                }
                 if !help.is_empty() { p.text(Face::Ui, 11.5, x, row.cy() + 8.0, &help, pal.muted, w); }
             } else if is_create(&data.key) || data.key == "server.sec.secret.done" {
                 let disabled = page.form.disabled_reason(id).is_some();
@@ -241,8 +244,10 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let help = if page.is_wrapped_help(data) { "" } else { &data.desc };
             note(p, pal, Rect::new(row.x, row.y, w, row.h), &data.label, help,
                 mix(card, pal.danger, 0.11), tokens::danger_ink(pal));
-        } else if data.key.starts_with("server.masked.open:") {
-            // Keep the toolkit's Copy and Edit stops. The bottom line is the list's metadata.
+        } else if data.key.starts_with("server.masked.open:") && !page.is_wrapped_help(data) {
+            // Keep the toolkit's Copy and Edit stops. The bottom line is the list's metadata,
+            // in the order of the row's help; once that help wraps under the row, the wrapped
+            // paragraph is its one copy.
             let edit_x = left_of_control(&page.form, index, row);
             let x = row.x + 14.0;
             let y = row.cy() + 2.0;
@@ -253,7 +258,7 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let state_w = p.measure(Face::Ui, 12.0, state).ceil();
             let website = data.options.first().filter(|s| !s.is_empty()).map_or("Not specified", String::as_str);
             let description = data.options.get(1).filter(|s| !s.is_empty()).map_or("No description", String::as_str);
-            p.text(Face::Ui, 12.0, x, y + 7.0, &format!("{website} · {description}"), pal.muted, (w - state_w - 13.0).max(0.0));
+            p.text(Face::Ui, 12.0, x, y + 7.0, &format!("{description} · {website}"), pal.muted, (w - state_w - 13.0).max(0.0));
             p.text(Face::Ui, 12.0, x + (w - state_w).max(0.0), y + 7.0, state, ink, w.min(state_w));
         }
     }

@@ -7,7 +7,7 @@ use crate::contacts::{
 use crate::server_settings::BookChange;
 use crate::{settings, ui::icons};
 use mdshared_ui::gfx::{Painter, Rect};
-use mdshared_ui::menu::Item;
+use mdshared_ui::menu::{Item, MarkedItem};
 use mdshared_ui::theme::Palette;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -351,15 +351,10 @@ impl Page {
         let controls = RowControls::new();
         if row.kind == "contacts-item" {
             let mut controls = controls.button("Rename");
-            if row.key.starts_with(CATEGORY) {
-                controls = controls.more_items_full([Item::new((), "Remove category").danger()]);
-            } else if row.on {
-                controls = controls.pill("Default");
+            if row.key.starts_with(CATEGORY) || !row.on {
+                controls = controls.more_items_full(more_items(row));
             } else {
-                controls = controls.more_items_full([
-                    Item::new((), "Set as default").icon(icons::STAR).into(),
-                    Item::new((), "Delete address book").danger(),
-                ]);
+                controls = controls.pill("Default");
             }
             return Some(controls);
         }
@@ -588,6 +583,14 @@ impl Page {
         }
         p.restore(clip);
     }
+}
+
+/// A category's or an address book's "⋯" menu (none for the default book).
+pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
+    if row.kind != "contacts-item" { return Vec::new(); }
+    if row.key.starts_with(CATEGORY) { return vec![Item::new((), "Remove category").danger()]; }
+    if row.on { return Vec::new(); }
+    vec![Item::new((), "Set as default").icon(icons::STAR).into(), Item::new((), "Delete address book").danger()]
 }
 
 pub(super) fn decorate_action(form: &mut Form, id: u32, key: &str, saving: bool) {

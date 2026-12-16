@@ -11,7 +11,7 @@ pub(super) const COLUMN: f32 = 720.0;
 const HEADING: &str = "calendar.new";
 const DAYS: &str = "calendar.working-days";
 const SAVE: &str = "calendar.save";
-const COLOR: &str = "calendar.draft.color";
+pub(super) const COLOR: &str = "calendar.draft.color";
 const HEX: &str = "calendar.draft.hex";
 const NAME: &str = "server.cal.newname";
 const VISIBLE: &str = "calendar.draft.visible";
@@ -462,6 +462,10 @@ impl Page {
 }
 
 impl View {
+    /// How many parts of the cards take a press (for the tests).
+    #[cfg(test)]
+    pub(super) fn hit_count(&self) -> usize { self.hits.len() }
+
     #[cfg(test)]
     pub(super) fn card_rects(&self) -> Vec<Rect> {
         self.cards.iter().map(|(_, r)| *r).collect()
@@ -1130,40 +1134,10 @@ impl Page {
         let small = m.text_small;
         let line_gap = calendar_line_gap(p, text, small);
         let clip = p.clip(body);
-        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
-            if self.wrapped_for_row(row).is_some_and(|layout| layout.label_rows > 0) {
-                continue;
+        for (i, _) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
+            if self.row_rect_of(i).is_some_and(|rect| rect.bottom() > body.y && rect.y < body.bottom()) {
+                self.draw_advanced_tag(p, pal, i);
             }
-            let Some(rect) = self.row_rect_of(i) else {
-                continue;
-            };
-            if rect.bottom() <= body.y || rect.y >= body.bottom() {
-                continue;
-            }
-            let left = rect.x + 14.0;
-            let right = self.control_rect_of(i, None).map_or(rect.right(), |r| r.x) - 8.0;
-            let badge_size = 10.0;
-            let width = p.measure(Face::Semibold, badge_size, "Advanced").ceil() + 12.0;
-            let label_x = left + p.measure(Face::Ui, 13.5, &row.label) + 8.0;
-            let has_inline_help = !self.is_wrapped_help(row)
-                && (!row.desc.is_empty() || self.scope_notes.contains_key(&row.key));
-            let label_y = rect.cy() - if has_inline_help { 7.5 } else { 0.0 };
-            if right - left < width {
-                continue;
-            }
-            let (tag_x, tag_y) = if label_x + width <= right {
-                (label_x, label_y)
-            } else {
-                let help = self.wrapped_help(row);
-                let x = right - width;
-                if !has_inline_help || left + p.measure(Face::Ui, 11.5, &help) + 8.0 > x {
-                    continue;
-                }
-                (x, rect.cy() + 9.0)
-            };
-            let tag = Rect::new(tag_x, tag_y - 8.0, width, 16.0);
-            p.rbox(tag, 4.0, pal.on);
-            p.text(Face::Semibold, badge_size, tag.x + 6.0, tag_y, "Advanced", pal.accent, tag.w - 12.0);
         }
         if !self.calendar_mode() {
             p.restore(clip);
@@ -1173,7 +1147,10 @@ impl Page {
         let mut caldav_after_cards = None;
         for (i, row) in self.rows.iter().enumerate() {
             if row.key == "calendar.link.caldav" {
-                caldav_after_cards = self.row_rect_of(i);
+                // its card starts at its label when the label stands above the button
+                let first = i - self.wrapped_for_row(row).map_or(0, |layout| layout.label_rows);
+                caldav_after_cards = self.row_rect_of(first).zip(self.row_rect_of(i))
+                    .map(|(top, own)| Rect::new(own.x, top.y, own.w, own.bottom() - top.y));
                 continue;
             }
             if !matches!(row.kind.as_str(), "calendar-card" | "calendar-heading" | "calendar-days") {

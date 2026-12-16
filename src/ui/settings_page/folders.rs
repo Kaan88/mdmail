@@ -2,7 +2,7 @@
 use super::{card_fill, row_of, Act, FormValue, Page, RowControls, ControlPress, Slot, SettingRow};
 use crate::{folders, settings, tags};
 use crate::ui::{icons, press::Press};
-use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::Item, theme::Palette};
+use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::{Item, MarkedItem}, theme::Palette};
 use serde_json::Value;
 
 pub(super) const COLUMN: f32 = 720.0;
@@ -19,7 +19,10 @@ const PARENT: &str = "folders.parent";
 const NEW_NAME: &str = "server.folder.newname";
 const HEX: &str = "folders.tag.hex";
 const ROLES: &str = "Standard folder roles";
-const FOLDER_CARD: &str = "folder-card";
+/// The key the page gives the Standard folder roles heading: found by it, never by its words
+/// (a folder or a tag can be called "Standard folder roles" too).
+pub(super) const ROLES_SECTION: &str = "folders.roles";
+pub(super) const FOLDER_CARD: &str = "folder-card";
 const TAG_CARD: &str = "tag-card";
 
 #[derive(Clone, PartialEq)]
@@ -73,7 +76,11 @@ pub(crate) fn parent_choices(boxes: &[Value], moving: Option<&str>) -> Vec<(Stri
 }
 
 pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    if let Some(roles) = rows.iter().position(|row| row.label == ROLES) { rows.truncate(roles); }
+    // the roles' section, its role rows and an inline question about one of them, up to the next section
+    if let Some(roles) = rows.iter().position(|row| row.kind == "section" && row.key == ROLES_SECTION) {
+        let end = rows[roles + 1..].iter().position(|row| row.kind == "section").map_or(rows.len(), |n| roles + 1 + n);
+        rows.drain(roles..end);
+    }
     rows.retain(|row| row.key != SCAN && !row.key.starts_with(ADOPT) && row.key != "folders.scan.status");
 }
 
@@ -358,8 +365,11 @@ impl Page {
         out.extend(source.iter().filter(|r| r.label == "No tags yet.").cloned());
         out.extend(self.scan_rows());
         if show_folders {
-            for mut role in source.into_iter().filter(|r| r.label == ROLES || r.key.starts_with("folder.role:")) {
-                if role.label == ROLES { role.desc = "Choose which folder serves each standard mailbox role.".into(); }
+            for mut role in source.into_iter().filter(|r| (r.kind == "section" && r.label == ROLES) || r.key.starts_with("folder.role:")) {
+                if role.kind == "section" {
+                    role.key = ROLES_SECTION.into();
+                    role.desc = "Choose which folder serves each standard mailbox role.".into();
+                }
                 let inline = matches!(editor, Some(Editor::Confirm { question: Question::Role { role: id, .. }, .. }) if role.key.strip_prefix("folder.role:") == Some(id));
                 if let Some(id) = role.key.strip_prefix("folder.role:") {
                     if let Some(holder) = boxes.iter().find(|b| b["role"] == id).and_then(|b| b["id"].as_str())
@@ -473,10 +483,8 @@ impl Page {
 
     pub(super) fn folder_controls(&self, row: &SettingRow) -> Option<RowControls> {
         let controls = match row.kind.as_str() {
-            FOLDER_CARD => RowControls::new().button(format!("{}  ▾", row.text))
-                .more_items_full(actions(row).into_iter().map(|(_, label, icon)| Item::new((), label).icon(icon).into())),
-            TAG_CARD => RowControls::new().more_items_full(actions(row).into_iter()
-                .map(|(_, label, icon)| Item::new((), label).icon(icon).into())),
+            FOLDER_CARD => RowControls::new().button(format!("{}  ▾", row.text)).more_items_full(more_items(row)),
+            TAG_CARD => RowControls::new().more_items_full(more_items(row)),
             _ if matches!(row.key.as_str(), SAVE | CONFIRM | "server.folder.create" | settings::TAG_NEW_CREATE)
                 && self.folders_view.editor.is_some() => RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true),
             _ => return None,
@@ -614,12 +622,10 @@ impl Page {
                     p.rbox(dot, size, tags::dot_rgb(hue));
                     self.folders_view.hits.push((dot, format!("folders.swatch:{i}"), hue));
                 }
-            } else if row.label == ROLES || row.key == SCAN {
-                let (x, y) = if row.key == SCAN {
-                    (rect.x + 14.0 + p.measure(Face::Ui, 13.5, &row.label) + 8.0, rect.cy() - 8.0)
-                } else {
-                    (rect.x + p.measure(Face::Semibold, 14.0, ROLES) + 8.0, rect.y + 9.5)
-                };
+            } else if row.key == SCAN {
+                self.draw_advanced_tag(p, pal, index);
+            } else if row.key == ROLES_SECTION {
+                let (x, y) = (rect.x + p.measure(Face::Semibold, 14.0, ROLES) + 8.0, rect.y + 9.5);
                 pill(p, pal, x, y, rect.right() - 12.0, "Advanced");
             }
         }
@@ -644,6 +650,12 @@ fn folder_glyph(icon: &str, role: &str) -> &'static str {
         "Trash" => icons::DELETE, "Spam" => icons::SPAM, "Archive" => icons::ARCHIVE,
         _ => icons::FOLDER,
     }
+}
+
+/// A folder's or a tag's "⋯" menu.
+pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
+    if !matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) { return Vec::new(); }
+    actions(row).into_iter().map(|(_, label, icon)| Item::new((), label).icon(icon).into()).collect()
 }
 
 fn actions(row: &SettingRow) -> Vec<(String, &'static str, &'static str)> {
