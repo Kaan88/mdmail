@@ -26,6 +26,10 @@ use url::Url;
 
 use crate::abi;
 
+#[cfg(windows)]
+#[path = "windows_memory.rs"]
+mod windows_memory;
+
 /// The host every page is served from. `.invalid` never resolves, and the engine answers every
 /// request for it itself.
 pub const HOST: &str = "mdmail.invalid";
@@ -403,6 +407,8 @@ impl Engine {
         }
         ctx.resize(PhysicalSize { width: 1, height: 1 });
         ctx.present();
+        #[cfg(windows)]
+        windows_memory::trim_current_device();
         self.free_contexts.push(ctx);
     }
 }
@@ -463,7 +469,10 @@ pub fn start(host: abi::Host) -> bool {
     // no back-forward cache needed for mail views
     prefs.session_history_max_length = 1;
     // mail documents are small: small thread pools cut per-process threads and allocator arenas
-    prefs.layout_threads = 1;
+    // Stylo's traversal caches are intentionally leaked once per thread. Keep styling
+    // on its shared worker pool so short-lived page threads don't each allocate them.
+    // Stylo disables the pool entirely at one thread.
+    prefs.layout_threads = 2;
     prefs.thread_pool_workers_max = 2;
     prefs.thread_pool_webrender_workers_max = 1;
     prefs.thread_pool_async_runtime_workers_max = 2;

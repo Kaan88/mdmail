@@ -5,7 +5,7 @@
 //! - Verifies idle views stop producing `EV_FRAME` events.
 //! - Verifies rapid load replacements emit `EV_LOADED` for the final serial exactly once.
 //! - Verifies hard `MAX_CONTEXTS = 8` cap (9th simultaneous `view_new` returns `0` until a view
-//!   drops) and flat steady-state private memory across repeated 7-view and 8-view open/drop
+//!   drops) and flat steady-state memory across repeated 7-view and 8-view open/drop
 //!   cycles (contexts are never destroyed while the engine runs).
 //! - Profiles working set, private memory (Windows commit, Linux private resident),
 //!   and thread count across 30 sequential loads and full teardown.
@@ -18,6 +18,8 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use mdmail_servo::abi;
+
+const WINDOWS_HEAP_GROWTH_LIMIT_MIB: f64 = 8.0;
 
 #[derive(Debug, Clone)]
 struct Ev {
@@ -41,6 +43,40 @@ struct MemSample {
     private_mib: f64,
     peak_ws_mib: f64,
     threads: u32,
+    allocated_heap_mib: Option<f64>,
+}
+
+#[cfg(windows)]
+fn allocated_heap_mib() -> Option<f64> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::core::s;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct HeapSummary {
+        cb: u32,
+        allocated: usize,
+        committed: usize,
+        reserved: usize,
+        max_reserve: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> *mut c_void;
+    }
+    type Summarize = unsafe extern "system" fn(*mut c_void, u32, *mut HeapSummary) -> i32;
+    static SUMMARIZE: std::sync::OnceLock<Option<Summarize>> = std::sync::OnceLock::new();
+    // Resolve the function at runtime so the profiler still runs on older Windows builds.
+    let summarize = (*SUMMARIZE.get_or_init(|| unsafe {
+        let kernel32 = GetModuleHandleA(s!("kernel32.dll")).ok()?;
+        let proc = GetProcAddress(kernel32, s!("HeapSummary"))?;
+        Some(std::mem::transmute::<_, Summarize>(proc))
+    }))?;
+    let mut summary = HeapSummary { cb: size_of::<HeapSummary>() as u32, ..Default::default() };
+    // SAFETY: the default heap stays valid for the process and the output has the documented layout.
+    let ok = unsafe { summarize(GetProcessHeap(), 0, &mut summary) };
+    (ok != 0).then_some(summary.allocated as f64 / (1024.0 * 1024.0))
 }
 
 #[cfg(windows)]
@@ -112,6 +148,7 @@ fn sample_mem() -> MemSample {
         private_mib: c.private_usage as f64 / mib,
         peak_ws_mib: c.peak_working_set_size as f64 / mib,
         threads,
+        allocated_heap_mib: allocated_heap_mib(),
     }
 }
 
@@ -129,6 +166,7 @@ fn sample_mem() -> MemSample {
         private_mib: (field(&maps, "Private_Clean:") + field(&maps, "Private_Dirty:")) as f64 / 1024.0,
         peak_ws_mib: field(&status, "VmHWM:") as f64 / 1024.0,
         threads: field(&status, "Threads:") as u32,
+        allocated_heap_mib: None,
     }
 }
 
@@ -139,7 +177,7 @@ fn sample_mem() -> MemSample {
         .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
         .map(|pages| (pages * 4096) as f64 / (1024.0 * 1024.0))
         .unwrap_or(0.0);
-    MemSample { ws_mib, private_mib: ws_mib, peak_ws_mib: ws_mib, threads: 0 }
+    MemSample { ws_mib, private_mib: ws_mib, peak_ws_mib: ws_mib, threads: 0, allocated_heap_mib: None }
 }
 
 fn settled_sample(label: &str, base: MemSample) -> MemSample {
@@ -167,8 +205,9 @@ fn settled_sample(label: &str, base: MemSample) -> MemSample {
 
 fn log_step(label: &str, base: MemSample) -> MemSample {
     let m = sample_mem();
+    let heap = m.allocated_heap_mib.map(|size| format!(" | HeapLive={size:6.1}M")).unwrap_or_default();
     eprintln!(
-        "{label:<32} | WS={:6.1}M (d{:+6.1}M) | Priv={:6.1}M (d{:+6.1}M) | PeakWS={:6.1}M | Thr={:3}",
+        "{label:<32} | WS={:6.1}M (d{:+6.1}M) | Priv={:6.1}M (d{:+6.1}M) | PeakWS={:6.1}M | Thr={:3}{heap}",
         m.ws_mib,
         m.ws_mib - base.ws_mib,
         m.private_mib,
@@ -289,25 +328,42 @@ fn card_html(i: usize) -> String {
     )
 }
 
-// The Windows post-drop baseline stepped up around cycle six both in CI
-// and locally. Compare two separated windows *after* that warm-up. Medians
-// resist short-lived spikes, and sustained growth accumulates over
-// eleven cycles (77 or 88 additional WebViews) against the same 25 MiB limit.
-fn check_growth(views: usize, drops: &[f64]) {
-    fn median(window: &[f64]) -> f64 {
-        let mut samples = window.to_vec();
+// Compare two separated windows after the initial context and allocator warm-up.
+fn check_growth(views: usize, drops: &[MemSample]) {
+    fn median(mut samples: Vec<f64>) -> f64 {
         samples.sort_by(f64::total_cmp);
         samples[samples.len() / 2]
     }
-    let early = median(&drops[6..13]);
-    let late = median(&drops[17..24]);
-    let growth = late - early;
+    let early = &drops[6..13];
+    let late_start = drops.len() - 7;
+    let late = &drops[late_start..];
+    let early_private = median(early.iter().map(|m| m.private_mib).collect());
+    let late_private = median(late.iter().map(|m| m.private_mib).collect());
+    let private_growth = late_private - early_private;
     let _ = writeln!(std::io::stderr(),
-        "{views} views: median(7..13)={early:.1} -> median(18..24)={late:.1} ({growth:+.1} MiB)");
+        "{views} views private: median(7..13)={early_private:.1} -> median({}..{})={late_private:.1} ({private_growth:+.1} MiB)",
+        late_start + 1, drops.len());
     if views == 8 {
-        assert!(drops[23] < 620.0, "8-view post-drop private memory {:.1} MiB exceeded 620 MiB", drops[23]);
+        let private = drops[23].private_mib;
+        assert!(private < 620.0, "8-view post-drop private memory {private:.1} MiB exceeded 620 MiB");
     }
-    assert!(growth < 25.0, "{views}-view post-drop private growth {growth:+.1} MiB exceeded limit");
+
+    // Windows private commit includes free space in the heap and WARP's caches.
+    // Stylo uses the default process heap. Check its outstanding allocations and
+    // keep the process-wide cap above for memory outside that heap.
+    let early_heap = early.iter().map(|m| m.allocated_heap_mib).collect::<Option<Vec<_>>>();
+    let late_heap = late.iter().map(|m| m.allocated_heap_mib).collect::<Option<Vec<_>>>();
+    if let (Some(early_heap), Some(late_heap)) = (early_heap, late_heap) {
+        let early_heap = median(early_heap);
+        let late_heap = median(late_heap);
+        let growth = late_heap - early_heap;
+        let _ = writeln!(std::io::stderr(),
+            "{views} views allocated heap: {early_heap:.1} -> {late_heap:.1} ({growth:+.1} MiB)");
+        assert!(growth < WINDOWS_HEAP_GROWTH_LIMIT_MIB,
+            "{views}-view post-drop allocated heap growth {growth:+.1} MiB exceeded {WINDOWS_HEAP_GROWTH_LIMIT_MIB} MiB");
+    } else {
+        assert!(private_growth < 25.0, "{views}-view post-drop private growth {private_growth:+.1} MiB exceeded limit");
+    }
 }
 
 #[test]
@@ -414,9 +470,17 @@ fn profile_private_memory_lifecycle() {
     let _ = spin_for(api, Duration::from_millis(500));
 
     // Exercise the normal card pool, overflow and the hard cap in the same process.
+    let seven_view_cycles = std::env::var("MDMAIL_SERVO_MEMORY_7_VIEW_CYCLES")
+        .map(|value| value.parse::<usize>().expect("parse 7-view cycle count"))
+        .unwrap_or(24);
+    assert!(seven_view_cycles >= 24, "the 7-view profile requires at least 24 cycles");
     let mut prev = m_start;
     for views in [4, 7, 8] {
-        let cycles = if views == 4 { 5 } else { 24 };
+        let cycles = match views {
+            4 => 5,
+            7 => seven_view_cycles,
+            _ => 24,
+        };
         let mut drops = Vec::with_capacity(cycles);
         for cycle in 1..=cycles {
             let mut batch = Vec::new();
@@ -440,7 +504,7 @@ fn profile_private_memory_lifecycle() {
             assert_eq!(mdmail_servo::engine::idle_pool_size(), Some(views),
                 "cycle {cycle}: every context must be exclusively pooled at 1x1");
             prev = settled_sample(&format!("cycle{cycle}_{views}views_dropped"), live);
-            drops.push(prev.private_mib);
+            drops.push(prev);
         }
         if views >= 7 {
             check_growth(views, &drops);
@@ -450,7 +514,11 @@ fn profile_private_memory_lifecycle() {
     // --- Phase E: 30 sequential loads in 1 pooled view + full teardown ---
     let main_v = unsafe { (api.view_new)(900, 700, 1.0) };
     assert_ne!(main_v, 0, "pooled context available immediately after 8-view drop");
-    let m_main_start = settled_sample("main_reopened_before_30", prev);
+    let html = card_html(499);
+    let serial = unsafe { (api.load)(main_v, html.as_ptr(), html.len()) };
+    wait_views(api, &[(main_v, serial)], Duration::from_secs(30));
+    let _ = spin_for(api, Duration::from_millis(400));
+    let m_main_start = settled_sample("main_loaded_before_30", prev);
     for i in 0..30 {
         let h = card_html(500 + i);
         let s = unsafe { (api.load)(main_v, h.as_ptr(), h.len()) };
@@ -458,14 +526,31 @@ fn profile_private_memory_lifecycle() {
     }
     let _ = spin_for(api, Duration::from_millis(400));
     let m_after_30 = settled_sample("after_30_loads_in_main", m_main_start);
-    assert!(
-        m_after_30.private_mib <= m_main_start.private_mib + 40.0,
-        "30 sequential loads grew private memory unexpectedly ({:.1} -> {:.1} MiB)",
-        m_main_start.private_mib,
-        m_after_30.private_mib,
-    );
+    let heap_growth = m_main_start.allocated_heap_mib.zip(m_after_30.allocated_heap_mib)
+        .map(|(before, after)| after - before);
+    if let Some(growth) = heap_growth {
+        assert!(growth < WINDOWS_HEAP_GROWTH_LIMIT_MIB,
+            "30 sequential loads grew allocated heap by {growth:+.1} MiB");
+    } else {
+        assert!(
+            m_after_30.private_mib <= m_main_start.private_mib + 40.0,
+            "30 sequential loads grew private memory unexpectedly ({:.1} -> {:.1} MiB)",
+            m_main_start.private_mib,
+            m_after_30.private_mib,
+        );
+    }
     unsafe { (api.view_drop)(main_v) };
     let _ = spin_for(api, Duration::from_millis(800));
-    let _m_final = settled_sample("final_all_views_dropped", m_after_30);
+    let m_final = settled_sample("final_all_views_dropped", m_after_30);
+    // The active WARP device can hold onto private commit across reloads. Compare
+    // process commit after it has been pooled and trimmed in both samples.
+    if heap_growth.is_some() {
+        assert!(
+            m_final.private_mib <= prev.private_mib + 40.0,
+            "30 sequential loads grew post-drop private memory unexpectedly ({:.1} -> {:.1} MiB)",
+            prev.private_mib,
+            m_final.private_mib,
+        );
+    }
     assert_eq!(mdmail_servo::engine::idle_pool_size(), Some(8));
 }

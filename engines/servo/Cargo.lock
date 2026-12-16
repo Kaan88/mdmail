@@ -3063,6 +3063,7 @@ dependencies = [
  "rustls",
  "servo",
  "url",
+ "windows",
 ]
 
 [[package]]
