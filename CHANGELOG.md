@@ -7,9 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Settings: a choice shown as buttons, such as Reading width on Accessibility in a small window with large text on macOS, no longer runs past the edge of its box; when the buttons do not fit inside it, the choice is a drop-down.
-
-## 0.17.0 — 2026-12-16
+## 0.17.1 — 2026-12-17
 
 Every Settings page in the new look, with its sections in white boxes; Settings always asks before unsaved work is dropped; and runs of similar notifications from one sender show as one row.
 
@@ -27,6 +25,7 @@ Every Settings page in the new look, with its sections in white boxes; Settings 
 - Settings: Message list and Reading are redesigned: each section sits in one white box with its icon, Trash and Spam retention have their own Retention section, and Retention and Message engine are advanced settings. Choices show as buttons while they fit and as drop-downs in a narrow window.
 - Settings: Composing is redesigned: templates, writing, proofreading, replying, signatures and sending checks each sit in one white box; Default reply mode, Received address matching and Signature position are drop-downs; Received address matching and Signature delimiter are advanced settings. Section headings on the redesigned pages no longer lose their icons or shift while a menu is open.
 - Settings: Privacy & security, Notifications, General and Desktop app are redesigned like the other new pages: each section sits in one white box, long help wraps, Remote content and read-receipt answers are drop-downs, and "Show sender pictures in Spam" is an advanced setting.
+- Settings: a choice shown as buttons, such as Reading width on Accessibility in a small window with large text on macOS, no longer runs past the edge of its box; when the buttons do not fit inside it, the choice is a drop-down.
 
 ## 0.16.1 — 2026-12-16
 
