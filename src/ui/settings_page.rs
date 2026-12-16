@@ -29,6 +29,7 @@ mod account;
 mod ai_split;
 pub(in crate::ui) mod calendar;
 mod catalog;
+mod composing;
 pub(crate) mod contacts;
 mod filters;
 pub(crate) mod folders;
@@ -60,6 +61,8 @@ const FORM_TAIL: &str = "";
 const AI_MEMORY_NOTE: &str = "ai.memory.about";
 // The toolkit's dropdown text leaves room for the left inset and chevron.
 const DROPDOWN_CHROME: f32 = 36.0;
+/// The widest overflow menu a Settings row opens, for what an open one may cover.
+const POPUP_MENU_MAX_W: f32 = 300.0;
 
 fn scale_rect(r: Rect, factor: f32) -> Rect {
     Rect::new(r.x * factor, r.y * factor, r.w * factor, r.h * factor)
@@ -609,7 +612,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
         settings::page::PRIVACY => "Control what messages can load and when mdmail sends receipts.",
         settings::page::READING => "Opening messages, attachments and downloads.",
-        settings::page::COMPOSING => "Writing, replying, sending and templates.",
+        settings::page::COMPOSING => "Set up writing, replies and checks before sending.",
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
         settings::page::VACATION => "Set an automatic reply and forward mail while you’re away.",
         settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
@@ -1103,6 +1106,7 @@ impl Page {
         if id == settings::page::CONTACTS {
             rows = self.contacts_rows(rows, &s);
         }
+        if id == settings::page::COMPOSING { composing::prepare_rows(&mut rows, self.srv.is_none()); }
         let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
             self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
         let sync_account = scopes.sync_account_label(self.login.as_deref(), &self.account.email);
@@ -1133,6 +1137,7 @@ impl Page {
             scopes.page_statement(&id, ai_memory_tab, self.login.as_deref(), &self.account.email, &rows)
         };
         let (mut section_notes, mut row_notes) = scopes.partition_notes(&id, ai_memory_tab, page_scope, &rows);
+        if id == settings::page::COMPOSING { composing::trim_notes(&mut section_notes, &mut row_notes); }
         if id == settings::page::ACCOUNT {
             self.account_view.rows(&mut rows, &self.query, &self.account.email, self.accounts_only);
             if self.query.is_empty() {
@@ -1229,6 +1234,7 @@ impl Page {
                 settings::page::CALENDAR => calendar::hide_advanced(&mut rows),
                 settings::page::APPEARANCE | settings::page::ACCESSIBILITY => look_pages::hide_advanced(&mut rows),
                 settings::page::PRIVACY => plain_pages::hide_advanced(&id, &mut rows),
+                settings::page::COMPOSING => composing::hide_advanced(&mut rows),
                 _ => {}
             }
         }
@@ -1503,6 +1509,7 @@ impl Page {
             settings::page::VACATION => vacation::COLUMN,
             settings::page::CALENDAR => calendar::COLUMN,
             settings::page::FILTERS => filters::COLUMN,
+            settings::page::COMPOSING => composing::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -2077,6 +2084,8 @@ impl Page {
                     if let Some(controls) = self.folder_controls(row) { c = controls; }
                 } else if self.tab_id() == settings::page::CALENDAR {
                     if let Some(controls) = self.calendar_controls(row) { c = controls; }
+                } else if self.tab_id() == settings::page::COMPOSING {
+                    if let Some(controls) = composing::controls(row) { c = controls; }
                 }
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
@@ -2108,6 +2117,7 @@ impl Page {
             }
         }
         if self.tab_id() == settings::page::CALENDAR { self.calendar_decorate(); }
+        if self.tab_id() == settings::page::COMPOSING { composing::decorate(self); }
         for layout in self.wrapped.iter().filter(|layout| layout.above_control && layout.dropdown) {
             if let Some(i) = self.row_by_key(settings::page::AI, &layout.key) { self.form.show_as_dropdown(self.control_id(i)); }
         }
@@ -2563,6 +2573,7 @@ impl Page {
                 if self.tab_id() == settings::page::CONTACTS && contacts::custom_action(r) {
                     return contacts::action(r, press.map(|p| (p.slot, p.item)));
                 }
+                if let Some(act) = composing::action(r, press) { return act; }
                 match r.kind.as_str() {
                     "textarea" | "details" | "filter-code" => {
                         if r.key == filters::CODE { self.filters.invalidate(false); }
@@ -3849,14 +3860,15 @@ impl Page {
         if filter_editor && !self.dropdown_open() { self.draw_filter_preview_link(p, pal); }
         if contacts && !self.dropdown_open() { self.draw_contacts_accents(p, pal, body); }
         if vacation && !self.dropdown_open() { self.vacation_draw(p, pal, body, m, lines_caret); }
-        if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
+        if security { self.draw_clear_of_popup(p, body, |p, area| security::draw_details(self, p, pal, area)); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
         let popup = if self.dropdown_open() { self.choice_popup_rect(p, body) } else { None };
         look_pages::draw_badges(self, p, pal, body, popup);
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
-        if plain_pages::handles(self.tab_id()) && !self.dropdown_open() { plain_pages::draw_advanced_tags(self, p, pal); }
+        if plain_pages::handles(self.tab_id()) { self.draw_clear_of_popup(p, body, |p, area| plain_pages::draw_advanced_tags(self, p, pal, area)); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
         if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
+        if self.tab_id() == settings::page::COMPOSING { composing::draw(self, p, pal, body); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, self.window_rect(super::caret::clip(r, body))); }
@@ -3898,6 +3910,7 @@ impl Page {
             | settings::page::FOLDERS | settings::page::VACATION | settings::page::CALENDAR
             | settings::page::CONTACTS | settings::page::FILTERS)
             || matches!(self.tab_id(), settings::page::PRIVACY | settings::page::NOTIFICATIONS | settings::page::GENERAL | settings::page::DESKTOP)
+            || self.tab_id() == settings::page::COMPOSING
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -4107,6 +4120,51 @@ impl Page {
             if self.ai_tabs_dropdown { self.form.show_as_dropdown(id); }
             else { self.form.show_as_segments(id); }
         }
+    }
+
+    /// Draws a page's overlay on the form (heading icons, Advanced tags, accents): `draw` runs once
+    /// for each part of `body` that an open popup leaves uncovered, clipped to it, so the overlay
+    /// keeps its place while a drop-down or menu is open. With no popup it runs once, for `body`.
+    pub(super) fn draw_clear_of_popup(&self, p: &mut Painter, body: Rect, mut draw: impl FnMut(&mut Painter, Rect)) {
+        let bands = match self.popup_cover(p, body) {
+            None => vec![body],
+            Some(cover) => {
+                let left = cover.x.clamp(body.x, body.right());
+                let right = cover.right().clamp(body.x, body.right());
+                let top = cover.y.clamp(body.y, body.bottom());
+                let bottom = cover.bottom().clamp(body.y, body.bottom());
+                vec![
+                    Rect::new(body.x, body.y, body.w, top - body.y),
+                    Rect::new(body.x, bottom, body.w, body.bottom() - bottom),
+                    Rect::new(body.x, top, left - body.x, bottom - top),
+                    Rect::new(right, top, body.right() - right, bottom - top),
+                ]
+            }
+        };
+        for band in bands.into_iter().filter(|band| band.w > 0.0 && band.h > 0.0) {
+            let clip = p.clip(band);
+            draw(p, band);
+            p.restore(clip);
+        }
+    }
+
+    /// What the open popup may cover, for [`draw_clear_of_popup`](Self::draw_clear_of_popup):
+    /// a drop-down's list exactly; an overflow menu, whose items only the toolkit knows, as the
+    /// widest menu right-aligned at its button over the body's height; anything else, all of
+    /// `body`. `None` when no popup is open.
+    pub(super) fn popup_cover(&self, p: &mut Painter, body: Rect) -> Option<Rect> {
+        if !self.dropdown_open() { return None; }
+        if let Some(rect) = self.choice_popup_rect(p, body) { return Some(rect.inset(-p.px())); }
+        let more = self.form.focus_slot().filter(|(_, slot)| *slot == Slot::More)
+            .and_then(|(id, _)| self.form_row_index(id)).and_then(|i| self.form_index(i))
+            .map(|fi| self.form.slot_rect(fi, Slot::More)).filter(|anchor| anchor.w > 0.0);
+        Some(match more {
+            Some(anchor) => {
+                let x = (anchor.right() - POPUP_MENU_MAX_W).max(body.x);
+                Rect::new(x, body.y, anchor.right() + 2.0 - x, body.h)
+            }
+            None => body,
+        })
     }
 
     /// Match the toolkit's choice and reported-menu placement using the same menu layout.
@@ -7972,7 +8030,8 @@ b@x.org
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let (w, h) = (580, 2400);
         for tab in [settings::page::ACCOUNT, settings::page::SECURITY, settings::page::FOLDERS,
-            settings::page::VACATION, settings::page::CALENDAR, settings::page::CONTACTS, settings::page::FILTERS]
+            settings::page::VACATION, settings::page::CALENDAR, settings::page::CONTACTS, settings::page::FILTERS,
+            settings::page::COMPOSING]
         {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 let mut page = white_boxes_fixture_page(tab);
@@ -8106,6 +8165,7 @@ b@x.org
             settings::page::CALENDAR,
             settings::page::CONTACTS,
             settings::page::FILTERS,
+            settings::page::COMPOSING,
         ];
         for &tab in &pages {
             for &(w, h) in &[(1280u32, 800u32), (520u32, 480u32)] {

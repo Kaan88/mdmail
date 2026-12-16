@@ -24,9 +24,10 @@ pub(super) fn handles(id: &str) -> bool {
 }
 
 /// The "Advanced" tag after an Advanced row's label, or below it when the label's line is full.
-pub(super) fn draw_advanced_tags(page: &Page, p: &mut Painter, pal: &Palette) {
+/// The Advanced tags, in `body` (all of the form's body, or a part an open popup leaves
+/// uncovered: `Page::draw_clear_of_popup`).
+pub(super) fn draw_advanced_tags(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
     let id = page.tab_id();
-    let body = page.form.body_rect();
     let clip = p.clip(body);
     for (i, row) in page.rows.iter().enumerate().filter(|(_, row)| advanced(id, row)) {
         if page.wrapped_for_row(row).is_some_and(|layout| layout.label_rows > 0) { continue; }
