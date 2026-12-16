@@ -1175,9 +1175,11 @@ impl Page {
             let cy = rect.cy();
             match row.kind.as_str() {
                 "calendar-heading" => {
+                    let wrapped_desc = self.wrapped_for(&row.key).is_some_and(|l| l.help_rows > 0);
                     let title = if count == 0 { row.label.clone() } else { format!("{}  {count}", row.label) };
                     let w = (p.measure(Face::Ui, text, &row.text) + 23.0).min(rect.w * 0.46);
-                    let button_rect = Rect::new(rect.right() - w - 2.0, cy - 19.0, w, 26.0);
+                    let heading_y = if wrapped_desc { cy } else { cy - 9.0 };
+                    let button_rect = Rect::new(rect.right() - w - 2.0, heading_y - 13.0, w, 26.0);
                     let hit = Hit { row: i, action: Action::New };
                     button::draw(
                         p,
@@ -1195,8 +1197,11 @@ impl Page {
                         mdshared_ui::focus::draw_ring(p, pal, button_rect, 5.0);
                     }
                     let width = (button_rect.x - rect.x - 10.0).max(0.0);
-                    p.text(Face::Semibold, text + 3.0, rect.x + 2.0, cy - 9.0, &title, pal.text, width);
-                    p.text(Face::Ui, small, rect.x + 2.0, cy + 13.0, &row.desc, pal.muted, (rect.w - 8.0).max(0.0));
+                    p.text(Face::Semibold, text + 3.0, rect.x + 2.0, heading_y, &title, pal.text, width);
+                    if !wrapped_desc {
+                        let desc = self.section_desc(row);
+                        p.text(Face::Ui, small, rect.x + 2.0, cy + 13.0, &desc, pal.muted, (rect.w - 8.0).max(0.0));
+                    }
                     self.calendar.hits.push((hit, button_rect));
                 }
                 "calendar-days" => {
