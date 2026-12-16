@@ -275,9 +275,9 @@ impl Shell {
                 let rect = mlist::RowControls::load().rect_of(box_rect, &self.m, row, action)?;
                 let label = if action == mlist::RowAction::Archive && self.mail_action_folder() == mail::SEARCH {
                     self.archive_slot(std::slice::from_ref(&row.id), self.mail_action_folder(), true)
-                        .map_or("Archive", |(_, label)| label)
-                } else { action.label(row) };
-                over(format!("row:{i}:{action:?}"), label.into(), rect)
+                        .map_or("Archive", |(_, label)| label).to_string()
+                } else { action.tip(row) };
+                over(format!("row:{i}:{action:?}"), label, rect)
             }
             Target::Comp(p) => {
                 let r = self.composer.as_ref()?.rect(p)?;

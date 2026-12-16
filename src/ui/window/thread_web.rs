@@ -369,6 +369,7 @@ impl Shell {
         let (shown, hidden) = self.conv_visible(id, thread);
         mail::set_conv_messages(thread.to_vec());
         self.reader.conv_hidden = hidden;
+        self.reader.similar = mail::similar_members(id).is_some();
         let thread = shown.as_slice();
         if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); return; }
         crate::mailview::set_conv_bg(Some(self.card_bg()));
@@ -784,6 +785,8 @@ impl Shell {
     pub(super) fn conv_refresh(&mut self, cx: &mut Cx<'_, Msg>) {
         // (a single message too: an answer to it makes it a conversation, in place)
         let Some(open) = self.reader.guard.current().map(String::from).filter(|_| self.reader.is_ready() && threading_on()) else { return };
+        // a similar-emails group is the list's, not a server thread: its members as listed now
+        if let Some(group) = mail::similar_thread(&open) { return self.conv_merged(cx, &open, group); }
         match &self.session {
             Session::Demo { .. } => { let t = self.listed_thread(&open); self.conv_merged(cx, &open, t); }
             Session::Live { client, .. } => {
@@ -826,6 +829,7 @@ impl Shell {
         }
         let (thread, hidden) = self.conv_visible(open, &thread);
         self.reader.conv_hidden = hidden;
+        self.reader.similar = mail::similar_members(open).is_some();
         let (cards, _) = cards_of(open, &thread);
         mail::set_conv_messages(thread);
         let seen = self.conv_seen(cx);
@@ -924,6 +928,15 @@ impl Shell {
             self.card_opened(cx, i);
         }
         cx.request_redraw_all();
+    }
+
+    /// Whether the open conversation's cards are not the messages of `group` (a similar-emails
+    /// group as the list holds it now): one joined, left, or changed its read state.
+    pub(super) fn conv_differs(&self, group: &[Value]) -> bool {
+        let Some(c) = self.reader.conv.as_ref() else { return true };
+        let open = self.reader.guard.current().unwrap_or("");
+        let (cards, _) = cards_of(open, group);
+        cards.len() != c.cards.len() || cards.iter().any(|k| c.index_of(&k.id).is_none_or(|i| c.cards[i].unread != k.unread))
     }
 
     /// Whether a sync delta touches the open conversation (or the open message's thread): its

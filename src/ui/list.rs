@@ -642,6 +642,23 @@ impl RowAction {
         })
     }
 
+    /// The control's tooltip: on a similar-emails group's row it names the whole group ("Archive
+    /// all 3"), as the action takes every message of it.
+    pub fn tip(self, row: &Mail) -> String {
+        let Some(n) = row.similar_count() else { return self.label(row).into() };
+        match self {
+            Self::Delete => format!("Delete all {n}"),
+            Self::Archive => format!("Archive all {n}"),
+            Self::Star if row.flagged => format!("Unstar all {n}"),
+            Self::Star => format!("Star all {n}"),
+            Self::Read if row.unread => format!("Mark all {n} as read"),
+            Self::Read => format!("Mark all {n} as unread"),
+            Self::Tag => format!("Tag all {n}"),
+            Self::Spam => format!("Report all {n} as spam"),
+            Self::More | Self::CopyCode => self.label(row).into(),
+        }
+    }
+
     pub fn label(self, row: &Mail) -> &'static str {
         match self {
             Self::More => "Actions", Self::Delete => "Delete", Self::Star if row.flagged => "Unstar",
@@ -1084,7 +1101,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let size = if r.h < 30.0 * m.text_scale.max(1.0) { m.text_small } else { m.text };
         let y = b.cy();
         let mx = if replace_status { right } else { compact_status(p, &pal, m, row, sx, right, y) };
-        p.text(strong, size, sender_x, y, &sender, sender_c, (sx.min(mx) - sender_x - 12.0).max(0.0));
+        sender_and_count(p, &pal, strong, size, sender_x, y, &sender, sender_c, (sx.min(mx) - sender_x - 12.0).max(0.0), row.similar_count());
         let room = (mx - sx).max(0.0);
         if room > 0.0 {
             let (text, hits) = subject();
@@ -1106,7 +1123,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
-    p.text(strong, m.text, sender_x, y1, &sender, sender_c, (mx - sender_x - 4.0).max(0.0));
+    sender_and_count(p, &pal, strong, m.text, sender_x, y1, &sender, sender_c, (mx - sender_x - 4.0).max(0.0), row.similar_count());
     let right = geo.right - if more { 30.0 } else { 0.0 };
     // line 2: subject and the conversation's size
     let mut sx = right;
@@ -1140,6 +1157,20 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     }
     let (text, hits) = preview();
     draw_hit_text(p, &pal, Face::Ui, m.text_secondary, x, y3, &text, pal.muted, px - x, &hits);
+}
+
+/// The sender, and for a similar-emails group the number of its messages after it ("no.reply 3",
+/// `crate::similar`): the name is cut with … before the count is.
+#[allow(clippy::too_many_arguments)]
+fn sender_and_count(p: &mut Painter, pal: &Palette, face: Face, size: f32, x: f32, y: f32, sender: &str, ink: Rgb, room: f32, count: Option<usize>) {
+    let Some(n) = count.map(|n| n.to_string()) else {
+        p.text(face, size, x, y, sender, ink, room);
+        return;
+    };
+    const GAP: f32 = 5.0;
+    let nw = p.measure(Face::Ui, size, &n);
+    let used = p.text(face, size, x, y, sender, ink, (room - nw - GAP).max(0.0));
+    p.text(Face::Ui, size, x + used + GAP, y, &n, pal.muted, nw.min((room - used - GAP).max(0.0)));
 }
 
 fn match_text<'a>(text: &'a str, segments: Option<&[(String, bool)]>, subject: bool)

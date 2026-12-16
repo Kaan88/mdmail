@@ -167,6 +167,8 @@ fn pick<'a>(list: &[&'a str], n: u64) -> &'a str { list[(n % list.len() as u64) 
 /// nearly all read and elsewhere all read; what the user wrote (Sent, Drafts) is always read.
 fn seen(account: usize, mailbox: &str, k: usize, role: &str) -> bool {
     if matches!(role, "sent" | "drafts" | "trash") { return true; }
+    // the similar-emails run (`similar_run`): the newest unread, the other two read
+    if role == "inbox" && SIMILAR_RUN.contains(&k) { return k != SIMILAR_RUN.start; }
     let r = seed(account, mailbox, k, 1) % 100;
     let inbox = role == "inbox";
     match k {
@@ -263,7 +265,9 @@ fn fixture_message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     let n = total(account, mailbox);
     let gap = gap_secs(n);
     // newest first: message k is at least k gaps old, never older than the next one
-    let age = k as i64 * gap + (seed(account, mailbox, k, 2) % (gap as u64 * 9 / 10).max(1)) as i64 + 120;
+    // (the similar-emails run: two minutes apart, after the first of them)
+    let (ak, shift) = if role == "inbox" && SIMILAR_RUN.contains(&k) { (SIMILAR_RUN.start, 120 * (k - SIMILAR_RUN.start) as i64) } else { (k, 0) };
+    let age = ak as i64 * gap + (seed(account, mailbox, ak, 2) % (gap as u64 * 9 / 10).max(1)) as i64 + 120 + shift;
     let at = chrono::DateTime::from_timestamp(now - age, 0).unwrap_or_default();
     let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)];
     let r = seed(account, mailbox, k, 3);
@@ -315,7 +319,28 @@ fn fixture_message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
         "attachments": files,
     });
     if role == "inbox" && k < SPECIALS { special(&mut v, k, me); }
+    if role == "inbox" && SIMILAR_RUN.contains(&k) { similar_run(&mut v, k); }
     v
+}
+
+/// The Inbox rows right after the specials: three notifications from one address with one
+/// subject, each its own conversation, a few minutes apart (Settings > Message list > Also group
+/// similar emails folds them into one row, "no.reply 3"). The conversation of three just above
+/// them (`special`) is a conversation row: it stays its own row.
+pub const SIMILAR_RUN: std::ops::Range<usize> = SPECIALS..SPECIALS + 3;
+
+fn similar_run(v: &mut Value, k: usize) {
+    const IDS: [&str; 3] = ["5997229", "5997219", "5997227"];
+    let i = k - SIMILAR_RUN.start;
+    let mailbox = v["mailboxIds"].as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+    v["threadId"] = json!(format!("{mailbox}-tsimilar{i}"));
+    v["from"] = json!([{"email": "no.reply@pay.example.net"}]);
+    v["to"] = json!([{"name": ACCOUNTS[0].0, "email": ACCOUNTS[0].1}]);
+    v["subject"] = json!("Payment edited");
+    v["preview"] = json!(format!("Dear customer, The payment with ID: {} is edited. See the new amount in your account.", IDS[i]));
+    v["keywords"] = if i == 0 { json!({"$label:pink": true}) } else { json!({"$seen": true, "$label:pink": true}) };
+    v["hasAttachment"] = json!(false);
+    v["attachments"] = json!([]);
 }
 
 pub fn mark_hits_read(account: usize, hits: &[(String, usize)], now: i64) -> usize {

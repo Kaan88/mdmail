@@ -1442,6 +1442,10 @@ impl Shell {
             latest["id"] = json!(id);
             return earlier.iter().cloned().chain(std::iter::once(latest)).collect();
         }
+        // a similar-emails group: its members, stacked as a conversation (`crate::similar`)
+        if let Some(group) = mail::similar_thread(id) {
+            return group.into_iter().filter(|m| !self.demo_out.gone.contains(&crate::unified::same_source(id, m["id"].as_str().unwrap_or("")))).collect();
+        }
         let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
         let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str())
             .flat_map(|m| crate::thread_rows::members(&m).cloned().collect::<Vec<_>>()).collect();
@@ -2571,8 +2575,11 @@ impl Shell {
         let login = |id: &String| mail::owner(id).unwrap_or_else(|| current.clone());
         let owner = tag_owner(ids, &login);
         let defs = owner.as_deref().map(crate::tags::defs_for).unwrap_or_default();
+        // a similar-emails group's row: a tag any member has is ticked, as on a conversation row
+        let group = if from_list { ids.first().map(|id| mail::similar_row_members(id)).unwrap_or_default() } else { Vec::new() };
         let mut items: Vec<MarkedItem<Pick>> = defs.iter().map(|t| {
-            let on = menu_has_tag(first.as_ref(), &t.id, from_list);
+            let on = if group.is_empty() { menu_has_tag(first.as_ref(), &t.id, from_list) }
+                else { group.iter().any(|m| menu_has_tag(Some(m), &t.id, true)) };
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&crate::tags::full_path(&defs, t))).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();

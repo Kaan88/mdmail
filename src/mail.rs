@@ -47,6 +47,8 @@ struct ListState {
     cached: Option<(usize, u64)>,
     /// This list's first page may be kept by the preload (a folder's, never a search's).
     uncacheable: bool,
+    /// This list is a search's results (no similar-emails groups, `crate::similar`).
+    search: bool,
     /// Syncs and reloads of this list begun so far (each job carries its number).
     syncs: u64,
     /// Rows an undo put back and keeps listed, released once a sync begun after `.1` (the
@@ -717,6 +719,17 @@ pub fn sender(v: &Value) -> String {
     f["name"].as_str().filter(|s| !s.is_empty()).or(f["email"].as_str()).unwrap_or("(unknown)").to_string()
 }
 
+/// The sender as a list row names it: the display name, else the part of the address before the
+/// `@` ("no.reply" for no.reply@pay.example.net, as Gmail and the conversation rows show it).
+pub fn list_sender(v: &Value) -> String {
+    let f = &v["from"][0];
+    if let Some(name) = f["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) { return name.to_string(); }
+    match f["email"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(email) => email.split('@').next().filter(|local| !local.is_empty()).unwrap_or(email).to_string(),
+        None => "(unknown)".into(),
+    }
+}
+
 /// How unified rows show their account: Bulwark's tintListRowsByAccount (a bool there;
 /// mdmail's select stores dot / tint / none). The dot needs two or more accounts.
 fn account_mark(p: &crate::settings::Settings) -> &'static str {
@@ -797,11 +810,24 @@ pub struct Mail {
     pub hl_subject: String,
     pub hl_preview: String,
     pub avatar_sender: crate::avatars::Sender,
+    /// The other messages a similar-emails group folds into this row (`crate::similar`), in
+    /// list order (newest first); empty for every other row. The row is the newest member.
+    pub similar: Vec<String>,
+    /// A similar-emails group's identity: its oldest member's own `list_key`, so the place and the
+    /// selection stay on the group while newer matching mail joins it on top (and a row that a
+    /// new matching message turns into a group keeps them).
+    pub similar_key: Option<String>,
 }
 
 impl Mail {
     pub fn list_key(&self) -> String {
+        if let Some(key) = &self.similar_key { return key.clone(); }
         self.conversation.as_ref().map_or_else(|| self.id.clone(), |id| format!("\u{1d}{id}"))
+    }
+
+    /// How many messages the row stands for as a similar-emails group (None: not a group).
+    pub fn similar_count(&self) -> Option<usize> {
+        (!self.similar.is_empty()).then(|| self.similar.len() + 1)
     }
 }
 
@@ -863,7 +889,7 @@ fn prune_previews<'a>(keep: impl Iterator<Item = &'a str>) {
 /// One row's data from one message. `t` is the parsed received time (computed once for the header), `header` the group
 /// header, `checked` the selection state.
 fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str, checked: bool, ctx: &RowCtx) -> Mail {
-    let s = crate::thread_rows::participants(m, ctx.recipients).unwrap_or_else(|| sender(m));
+    let s = crate::thread_rows::participants(m, ctx.recipients).unwrap_or_else(|| list_sender(m));
     let kw = &m["keywords"];
     let id = m["id"].as_str().unwrap_or("").to_string();
     let tag_ids: std::collections::BTreeSet<&str> = crate::thread_rows::members(m)
@@ -923,6 +949,8 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         hl_subject: hl.as_ref().map(|h| h.0.clone()).unwrap_or_default(),
         hl_preview: hl.map(|h| h.1).unwrap_or_default(),
         avatar_sender: avatar_sender(m, ctx.junk),
+        similar: Vec::new(),
+        similar_key: None,
     }
 }
 
@@ -930,9 +958,143 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
 fn build_rows(st: &ListState, p: &crate::settings::Settings) -> Vec<Mail> {
     let ctx = RowCtx::new(p, st);
     if st.collapse {
-        return render_rows(st, displayed_emails(st, ctx.lp.per_page).into_iter(), 0, String::new(), &ctx);
+        let shown = displayed_emails(st, ctx.lp.per_page);
+        let runs = similar_runs(st, &shown, p.flag(crate::similar::KEY));
+        return render_runs(st, &shown, &runs, &ctx);
     }
     build_rows_from(st, 0, String::new(), &ctx)
+}
+
+// ---------------- similar emails (`crate::similar`) ----------------
+
+/// Whether the list folds similar emails: the switch, conversations on, the date order, and
+/// not a search, Drafts or Sent.
+fn similar_scope(st: &ListState, switch_on: bool) -> crate::similar::Scope {
+    let folder_role = crate::thread_rows::filter_mailbox(&st.filter).map(mailbox_role);
+    crate::similar::Scope {
+        switch_on,
+        conversations: st.collapse,
+        // the list's query is ordered by the received date (newest first) whatever the view
+        date_sorted: crate::jmap::list_sort()[0]["property"] == "receivedAt",
+        search: st.search,
+        drafts_or_sent: folder_role.as_deref().is_some_and(|role| matches!(role, "sent" | "drafts")),
+    }
+}
+
+/// The rows in the order shown (`shown`) split into runs: a run of two or more is a similar-emails
+/// group, every other row a run of one (all runs of one when the fold does not apply).
+fn similar_runs(st: &ListState, shown: &[&Value], switch_on: bool) -> Vec<std::ops::Range<usize>> {
+    let single = || (0..shown.len()).map(|i| i..i + 1).collect();
+    if !similar_scope(st, switch_on).applies() { return single(); }
+    // a view over several folders (All mail, unified inboxes, a tag): members share the folder
+    let mixed = crate::thread_rows::filter_mailbox(&st.filter).is_none();
+    let keys: Vec<_> = shown.iter().enumerate().map(|(i, m)| {
+        let size = st.threads.get(crate::thread_rows::key(m).unwrap_or("")).copied().unwrap_or(1);
+        let pinned = crate::thread_rows::any_keyword(m, "$pinned");
+        let zone = u8::from(pinned) | if st.unread_first.is_some() && i < st.section { 2 } else { 0 };
+        // in a mixed view the user's own mail (Sent, Drafts) stays out, as those folders do
+        let own = mixed && message_roles(m["id"].as_str().unwrap_or(""), m).iter().any(|r| r == "sent" || r == "drafts");
+        crate::similar::key(m, size, zone, mixed, own)
+    }).collect();
+    crate::similar::runs(&keys)
+}
+
+/// The similar-emails groups of the list as it is now (two or more members each, in the order
+/// shown, the row's own message first), from the settings as saved.
+fn similar_groups(st: &ListState) -> Vec<Vec<&Value>> {
+    if !st.collapse || !crate::settings::flag_pref(crate::similar::KEY) { return Vec::new(); }
+    let shown = displayed_emails(st, page_size());
+    similar_runs(st, &shown, true).into_iter().filter(|r| r.len() > 1).map(|r| shown[r].to_vec()).collect()
+}
+
+/// The group message `id` belongs to (its row's message or a folded one), as the list holds them,
+/// newest first: what opening the group stacks in the reader. None: not in a group.
+pub fn similar_members(id: &str) -> Option<Vec<Value>> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        let groups = similar_groups(&l);
+        groups.into_iter().find(|g| g.iter().any(|m| m["id"] == id)).map(|g| g.into_iter().cloned().collect())
+    })
+}
+
+/// `ids` with each similar-emails group's row followed by the messages folded into it: what an
+/// action on the rows acts on (a conversation's members are added after, `thread_rows::action_ids`).
+fn with_similar(groups: &[Vec<&Value>], ids: &[String]) -> Vec<String> {
+    if groups.is_empty() { return ids.to_vec(); }
+    ids.iter().flat_map(|id| {
+        let folded = groups.iter().find(|g| g[0]["id"] == id.as_str())
+            .map(|g| g[1..].iter().filter_map(|m| m["id"].as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default();
+        std::iter::once(id.clone()).chain(folded)
+    }).collect()
+}
+
+/// The messages a list row stands for: a similar-emails group's members, else the row's message.
+fn row_messages<'a>(st: &'a ListState, groups: &[Vec<&'a Value>], id: &str) -> Vec<&'a Value> {
+    if let Some(g) = groups.iter().find(|g| g[0]["id"] == id) { return g.clone(); }
+    st.message(id).into_iter().collect()
+}
+
+/// [`similar_members`] as the messages of a conversation, as `jmap::Client::thread_emails` answers
+/// them: server ids (the members share the account, so the reader's `unified::same_source` with
+/// the open row gives each its list id back). What the reader stacks for an open group.
+pub fn similar_thread(id: &str) -> Option<Vec<Value>> {
+    similar_members(id).map(|group| group.into_iter().map(|mut m| {
+        if let Some(real) = m["id"].as_str().map(|i| crate::unified::real_id(i).to_string()) { m["id"] = json!(real); }
+        m
+    }).collect())
+}
+
+/// The messages of a similar-emails group whose row is `id` (two or more, newest first); empty for
+/// any other row. What a list menu's state reads (a tag on any member is ticked).
+pub fn similar_row_members(id: &str) -> Vec<Value> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        let groups = similar_groups(&l);
+        groups.iter().find(|g| g[0]["id"] == id).map(|g| g.iter().map(|m| (*m).clone()).collect()).unwrap_or_default()
+    })
+}
+
+/// The ids shown as rows of their own: not the messages folded into a group's row.
+fn hidden_in_groups(groups: &[Vec<&Value>]) -> HashSet<String> {
+    groups.iter().flat_map(|g| g[1..].iter()).filter_map(|m| m["id"].as_str().map(String::from)).collect()
+}
+
+/// The rows of a collapsed list from its runs (`similar_runs`): one row per run, a group's row
+/// summing up its members.
+fn render_runs(st: &ListState, shown: &[&Value], runs: &[std::ops::Range<usize>], ctx: &RowCtx) -> Vec<Mail> {
+    let mut last = String::new();
+    runs.iter().map(|run| {
+        let i = run.start;
+        let m = shown[i];
+        let t = parse_time(&m["receivedAt"]);
+        let header = row_header(st, i, m, t.as_ref(), &mut last, ctx);
+        let mut row = mail_row(st, m, t, &header, st.checked.contains(m["id"].as_str().unwrap_or("")), ctx);
+        if run.len() > 1 {
+            let members: Vec<Mail> = shown[run.start + 1..run.end].iter()
+                .map(|m| mail_row(st, m, parse_time(&m["receivedAt"]), "", false, ctx)).collect();
+            fold_similar(&mut row, &members);
+        }
+        row
+    }).collect()
+}
+
+/// A similar-emails group's row: the newest member's sender, subject, preview and time (`row`),
+/// unread when any member is, the star, clip, pin, reply and forward marks of any member, and every
+/// member's tags once, in the order of the newest member that has each.
+fn fold_similar(row: &mut Mail, others: &[Mail]) {
+    for o in others {
+        row.unread |= o.unread;
+        row.flagged |= o.flagged;
+        row.pinned |= o.pinned;
+        row.attach |= o.attach;
+        row.answered |= o.answered;
+        row.forwarded |= o.forwarded;
+        for (c, name) in o.tags.iter().zip(&o.tag_names) {
+            if !row.tag_names.contains(name) { row.tags.push(*c); row.tag_names.push(name.clone()); }
+        }
+    }
+    row.similar = others.iter().map(|o| o.id.clone()).collect();
+    row.similar_key = others.last().map(Mail::list_key);
 }
 
 /// Preserve server order for anchors while navigation follows the visible pins.
@@ -956,13 +1118,19 @@ fn render_rows<'a>(st: &ListState, messages: impl Iterator<Item = &'a Value>, st
     messages.enumerate().map(|(j, m)| {
         let i = start + j;
         let t = parse_time(&m["receivedAt"]);
-        let g = if crate::thread_rows::any_keyword(m, "$pinned") { "Pinned".into() } else { t.as_ref().map(group_label).unwrap_or_default() };
-        let header = if st.unread_first.is_some() {
-            // Bulwark unread-first Inbox: the unread section, then everything else
-            if i == 0 && st.section > 0 { "Unread".to_string() } else if i == st.section { "Everything else".to_string() } else { String::new() }
-        } else if ctx.lp.group_by_date && g != last { last = g.clone(); g } else { String::new() };
+        let header = row_header(st, i, m, t.as_ref(), &mut last, ctx);
         mail_row(st, m, t, &header, st.checked.contains(m["id"].as_str().unwrap_or("")), ctx)
     }).collect()
+}
+
+/// The header above the row at index `i` (message `m`, received `t`), `last` the date group of the
+/// row before it (updated).
+fn row_header(st: &ListState, i: usize, m: &Value, t: Option<&DateTime<Local>>, last: &mut String, ctx: &RowCtx) -> String {
+    let g = if crate::thread_rows::any_keyword(m, "$pinned") { "Pinned".into() } else { t.map(group_label).unwrap_or_default() };
+    if st.unread_first.is_some() {
+        // Bulwark unread-first Inbox: the unread section, then everything else
+        if i == 0 && st.section > 0 { "Unread".to_string() } else if i == st.section { "Everything else".to_string() } else { String::new() }
+    } else if ctx.lp.group_by_date && g != *last { *last = g.clone(); g } else { String::new() }
 }
 
 /// The group header of the row at index `i` (for rebuilding one row in place).
@@ -1009,7 +1177,9 @@ fn toggle_checked_of(rows: &mut [Mail], st: &mut ListState, id: &str) {
 
 fn toggle_all_checked(st: &mut ListState) {
     if st.checked.is_empty() {
-        st.checked = st.emails.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        // the rows: not the messages folded into a similar-emails group's row (its row stands for them)
+        let hidden = hidden_in_groups(&similar_groups(st));
+        st.checked = st.emails.iter().filter_map(|m| m["id"].as_str().filter(|id| !hidden.contains(*id)).map(String::from)).collect();
     } else {
         st.checked.clear();
     }
@@ -1024,6 +1194,15 @@ fn select_all_of(rows: &mut [Mail], st: &mut ListState) {
 /// Rebuild only the rows whose id is in `ids` (a mark changed their keywords), in place.
 fn refresh_marked_of(rows: &mut [Mail], st: &ListState, ids: &[String], p: &crate::settings::Settings) {
     if ids.is_empty() { return; }
+    // similar-emails groups: a row is not its message's position; the rows built again replace
+    // those that changed when the shape is the same (else the window's rebuild brings them)
+    if st.collapse && similar_scope(st, p.flag(crate::similar::KEY)).applies() {
+        let fresh = build_rows(st, p);
+        if fresh.len() == rows.len() && rows.iter().zip(&fresh).all(|(a, b)| a.list_key() == b.list_key()) {
+            for (row, new) in rows.iter_mut().zip(fresh) { if !same_row(row, &new) { *row = new; } }
+        }
+        return;
+    }
     let ctx = RowCtx::new(p, st);
     let index: HashMap<&str, usize> = st.emails.iter().enumerate().filter_map(|(i, m)| m["id"].as_str().map(|id| (id, i))).collect();
     for id in ids {
@@ -1043,6 +1222,8 @@ fn refresh_marked_of(rows: &mut [Mail], st: &ListState, ids: &[String], p: &crat
 /// page cannot land at the wrong offset; the caller rebuilds the list instead.
 fn append_rows_of(rows: &mut Vec<Mail>, st: &ListState, start: usize, p: &crate::settings::Settings) -> bool {
     if rows.len() != start { return false; }
+    // a page can grow the group at its edge: the list is built again (`more_landed` rebuilds)
+    if st.collapse && similar_scope(st, p.flag(crate::similar::KEY)).applies() { return false; }
     let ctx = RowCtx::new(p, st);
     let last = st.emails.get(start.wrapping_sub(1)).map(|m| {
         if m["keywords"]["$pinned"] == true { "Pinned".into() } else { parse_time(&m["receivedAt"]).as_ref().map(group_label).unwrap_or_default() }
@@ -1744,6 +1925,7 @@ pub fn start_view(filter: Value, request: crate::mail_scope::Request) -> ListLoa
         l.release.clear();
         l.cached = None;
         l.uncacheable = false;
+        l.search = false;
         // the rows and states still belong to the previous list: a sync before the first page
         // arrives must not run the new filter against them
         l.sync = None;
@@ -1868,6 +2050,13 @@ pub fn list_collapsed() -> bool { LIST.with(|l| l.borrow().collapse) }
 /// The list just started is not one to keep in the preload cache (a search). UI thread.
 pub fn mark_uncacheable(generation: u64) {
     LIST.with(|l| { let mut l = l.borrow_mut(); if l.generation == generation { l.uncacheable = true; } });
+}
+
+/// The list just started is a search's results: never kept by the preload, and no similar-emails
+/// groups (each hit stands alone, `crate::similar`). UI thread.
+pub fn mark_search(generation: u64) {
+    mark_uncacheable(generation);
+    LIST.with(|l| { let mut l = l.borrow_mut(); if l.generation == generation { l.search = true; } });
 }
 
 pub fn note_cached_shown(generation: u64) {
@@ -2308,7 +2497,10 @@ pub fn next_after(cur: &str, ids: &[String]) -> Option<String> {
     if cur.is_empty() { return None; }
     LIST.with(|l| {
         let l = l.borrow();
-        let rows = displayed_emails(&l, page_size());
+        // the rows as shown: the messages folded into a similar-emails group are not rows
+        let hidden = hidden_in_groups(&similar_groups(&l));
+        let rows: Vec<&Value> = displayed_emails(&l, page_size()).into_iter()
+            .filter(|m| m["id"].as_str().is_none_or(|id| !hidden.contains(id) || id == cur)).collect();
         let pos = rows.iter().position(|m| m["id"] == cur)?;
         let excluded: HashSet<_> = ids.iter().map(String::as_str).collect();
         rows[pos + 1..].iter().chain(rows[..pos].iter().rev()).filter_map(|m| m["id"].as_str())
@@ -2386,7 +2578,11 @@ pub fn conversation_row_of(id: &str) -> Option<String> {
 pub fn action_ids(ids: &[String]) -> Vec<String> {
     #[cfg(test)]
     ACTION_ID_EXPANSIONS.with(|n| n.set(n.get() + 1));
-    LIST.with(|l| crate::thread_rows::action_ids(&l.borrow().emails, ids))
+    LIST.with(|l| {
+        let l = l.borrow();
+        let ids = with_similar(&similar_groups(&l), ids);
+        crate::thread_rows::action_ids(&l.emails, &ids)
+    })
 }
 
 #[cfg(test)]
@@ -2425,6 +2621,10 @@ pub fn menu_row_ids(ids: &[String], threads: &HashMap<String, String>) -> Vec<St
 pub fn row_action_ids(id: &str) -> Vec<String> {
     LIST.with(|l| {
         let list = l.borrow();
+        let groups = similar_groups(&list);
+        if groups.iter().any(|g| g[0]["id"] == id) {
+            return crate::thread_rows::action_ids(&list.emails, &with_similar(&groups, &[id.to_string()]));
+        }
         if let Some((index, None)) = list.location(id) {
             crate::thread_rows::members(&list.emails[index])
                 .filter_map(|m| m["id"].as_str().map(String::from)).collect()
@@ -2705,10 +2905,15 @@ pub fn resolve_toggle(ids: &[String], action: &str) -> String {
 }
 
 pub fn resolve_row_toggle(ids: &[String], action: &str) -> String {
-    let first = ids.first().and_then(|i| email(i));
+    // the first row's messages: a similar-emails group's members, else its message (with its
+    // conversation's members)
+    let first: Vec<Value> = ids.first().map(|id| LIST.with(|l| {
+        let l = l.borrow();
+        row_messages(&l, &similar_groups(&l), id).into_iter().cloned().collect()
+    })).unwrap_or_default();
     match action {
-        "star" if first.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, "$flagged")) => "unstar".into(),
-        "read" if first.as_ref().is_some_and(|m| !crate::thread_rows::unread(m)) => "unread".into(),
+        "star" if first.iter().any(|m| crate::thread_rows::any_keyword(m, "$flagged")) => "unstar".into(),
+        "read" if !first.is_empty() && !first.iter().any(crate::thread_rows::unread) => "unread".into(),
         a => forced(a).unwrap_or(a).to_string(),
     }
 }
@@ -3921,6 +4126,8 @@ mod tests {
         assert_eq!(a.tags, b.tags, "{what}: tags");
         assert_eq!(a.files, b.files, "{what}: files");
         assert_eq!(a.avatar_sender, b.avatar_sender, "{what}: avatar sender");
+        assert_eq!(a.similar, b.similar, "{what}: similar");
+        assert_eq!(a.similar_key, b.similar_key, "{what}: similar key");
     }
 
     fn assert_rows_named(model: &[Mail], expected: &[Mail], what: &str) {
@@ -4966,5 +5173,188 @@ mod tests {
         assert!(first_page_snapshot().is_none());
         cached_list(&[]);
         assert!(first_page_snapshot().is_none());
+    }
+}
+
+/// "Also group similar emails" over the list (`crate::similar` has the rules on their own).
+#[cfg(test)]
+mod similar_tests {
+    use super::*;
+
+    const PAY: &str = "no.reply@pay.example.net";
+
+    /// A single-message row as a collapsed list holds it: its own conversation of one.
+    fn m(id: &str, from: &str, subject: &str, minute: u32, seen: bool, tag: Option<&str>) -> Value {
+        let mut keywords = json!({"$seen": seen});
+        if let Some(t) = tag { keywords[format!("$label:{t}")] = json!(true); }
+        let mut row = json!({
+            "id": id, "threadId": format!("t-{id}"), "from": [{"email": from}], "subject": subject,
+            "preview": format!("Preview of {id}"), "receivedAt": format!("2024-06-15T12:{minute:02}:00Z"),
+            "mailboxIds": {"inbox": true}, "keywords": keywords, "hasAttachment": false,
+        });
+        crate::thread_rows::attach(&mut row, Vec::new(), "me@example.test");
+        row
+    }
+
+    fn pay(id: &str, minute: u32, seen: bool) -> Value { m(id, PAY, "Payment edited", minute, seen, Some("pink")) }
+
+    fn other(id: &str, minute: u32) -> Value { m(id, "delia@example.org", "Invoice 20481", minute, true, None) }
+
+    fn state(filter: Value, emails: Vec<Value>) -> ListState {
+        ListState { filter, collapse: true, emails, total: 100, ..Default::default() }
+    }
+
+    fn inbox(emails: Vec<Value>) -> ListState { state(json!({"inMailbox": "inbox"}), emails) }
+
+    fn on() -> crate::settings::Settings { crate::settings::Settings::with_prefs(serde_json::Map::new()) }
+
+    fn shape(rows: &[Mail]) -> Vec<(String, usize)> {
+        rows.iter().map(|r| (r.id.clone(), r.similar_count().unwrap_or(1))).collect()
+    }
+
+    #[test]
+    fn the_switch_is_on_by_default_and_is_a_message_list_display_row() {
+        assert!(crate::settings::default_bool(crate::similar::KEY), "the owner chose on for everyone");
+        assert!(on().flag(crate::similar::KEY));
+        assert!(crate::settings_sync::is_synced(crate::similar::KEY), "settings sync carries it with the other list switches");
+    }
+
+    #[test]
+    fn a_run_folds_into_one_row_that_sums_up_its_members() {
+        let mut flagged = pay("p2", 4, true);
+        flagged["keywords"]["$flagged"] = json!(true);
+        flagged["keywords"]["$label:blue"] = json!(true);
+        let st = inbox(vec![pay("p1", 5, false), flagged, pay("p3", 3, true), other("o", 2), pay("p4", 1, true)]);
+        let rows = build_rows(&st, &on());
+        assert_eq!(shape(&rows), [("p1".into(), 3), ("o".into(), 1), ("p4".into(), 1)]);
+        let g = &rows[0];
+        assert_eq!(g.similar, ["p2", "p3"]);
+        assert_eq!(g.sender, "no.reply", "no display name: the part before the @");
+        assert_eq!(g.subject, "Payment edited");
+        assert_eq!(g.preview, "Preview of p1", "the newest member's");
+        assert_eq!(g.time, build_rows(&inbox(vec![pay("p1", 5, false)]), &on())[0].time, "the newest time");
+        assert!(g.unread && g.flagged, "unread and starred when any member is");
+        assert_eq!(g.tag_names, ["Pink", "Blue"], "every member's tag, once, newest first");
+        assert_eq!(rows[2].similar_key, None);
+        assert_eq!(rows[2].sender, "no.reply", "a row of its own names the sender the same way");
+    }
+
+    #[test]
+    fn a_new_matching_mail_on_top_joins_and_the_row_keeps_its_place_and_selection() {
+        let before = build_rows(&inbox(vec![pay("p1", 5, true), pay("p2", 4, true), other("o", 2)]), &on());
+        let after = build_rows(&inbox(vec![pay("new", 9, false), pay("p1", 5, true), pay("p2", 4, true), other("o", 2)]), &on());
+        assert_eq!(shape(&after), [("new".into(), 3), ("o".into(), 1)]);
+        assert!(after[0].unread, "the dot comes on with the new mail");
+        assert_eq!(after[0].list_key(), before[0].list_key(), "the list keeps the place and selection on the group");
+        // and a single row a matching mail lands on becomes a group under the same key
+        let single = build_rows(&inbox(vec![pay("p2", 4, true), other("o", 2)]), &on());
+        assert_eq!(single[0].list_key(), before[0].list_key());
+    }
+
+    #[test]
+    fn an_unrelated_mail_or_a_conversation_between_members_splits_the_group() {
+        let rows = build_rows(&inbox(vec![pay("p1", 5, true), other("o", 4), pay("p2", 3, true), pay("p3", 2, true)]), &on());
+        assert_eq!(shape(&rows), [("p1".into(), 1), ("o".into(), 1), ("p2".into(), 2)]);
+        // the email between them gone: the halves join (nothing is stored)
+        let rows = build_rows(&inbox(vec![pay("p1", 5, true), pay("p2", 3, true), pay("p3", 2, true)]), &on());
+        assert_eq!(shape(&rows), [("p1".into(), 3)]);
+        // a conversation with replies (the server's thread has three) stays its own row
+        let mut st = inbox(vec![pay("p1", 5, true), pay("c", 4, true), pay("p2", 3, true), pay("p3", 2, true)]);
+        st.threads.insert("t-c".into(), 3);
+        let rows = build_rows(&st, &on());
+        assert_eq!(shape(&rows), [("p1".into(), 1), ("c".into(), 1), ("p2".into(), 2)]);
+        assert_eq!(rows[1].threads, 3, "the conversation keeps its own count");
+    }
+
+    #[test]
+    fn nothing_folds_with_the_switch_off_conversations_off_in_search_drafts_or_sent() {
+        let run = || vec![pay("p1", 5, true), pay("p2", 4, true), pay("p3", 3, true)];
+        let off = crate::settings::Settings::with_prefs(json!({crate::similar::KEY: false}).as_object().unwrap().clone());
+        assert_eq!(build_rows(&inbox(run()), &off).len(), 3, "the switch off");
+        assert_eq!(build_rows(&inbox(run()), &on()).len(), 1);
+        let mut st = inbox(run());
+        st.collapse = false;
+        assert_eq!(build_rows(&st, &on()).len(), 3, "Group messages by conversation off");
+        let mut st = inbox(run());
+        st.search = true;
+        assert_eq!(build_rows(&st, &on()).len(), 3, "search results");
+        install_mailboxes("acc", "acc", vec![json!({"id": "sent", "role": "sent", "name": "Sent"}),
+            json!({"id": "drafts", "role": "drafts", "name": "Drafts"}), json!({"id": "inbox", "role": "inbox", "name": "Inbox"})]);
+        for folder in ["sent", "drafts"] {
+            let st = state(json!({"inMailbox": folder}), run());
+            assert_eq!(build_rows(&st, &on()).len(), 3, "{folder}");
+        }
+        assert!(similar_scope(&inbox(run()), true).date_sorted, "the list is ordered by date");
+        install_mailboxes("", "", Vec::new());
+    }
+
+    #[test]
+    fn in_mixed_views_members_share_the_folder_and_groups_never_cross_accounts() {
+        let at = |login: &str, n: &str, minute: u32, folder: &str| {
+            let mut v = pay(&crate::unified::row_id(login, None, n), minute, true);
+            v["mailboxIds"] = json!({folder: true});
+            v
+        };
+        // All inboxes: Personal and Work both got "Payment edited" from the same address
+        let st = state(json!({"unified": true}), vec![at("personal", "1", 9, "in-p"), at("personal", "2", 8, "in-p"),
+            at("work", "1", 7, "in-w"), at("work", "2", 6, "in-w")]);
+        let rows = build_rows(&st, &on());
+        assert_eq!(rows.iter().map(|r| r.similar_count()).collect::<Vec<_>>(), [Some(2), Some(2)]);
+        // All mail: the same account, two folders
+        let st = state(json!({"unified": true, "allMail": true}), vec![at("me", "1", 9, "inbox"), at("me", "2", 8, "archive"), at("me", "3", 7, "archive")]);
+        let rows = build_rows(&st, &on());
+        assert_eq!(rows.iter().map(|r| r.similar_count().unwrap_or(1)).collect::<Vec<_>>(), [1, 2]);
+        // a mixed view leaves out what the user sent
+        install_mailboxes("acc", "acc", vec![json!({"id": "sent", "role": "sent", "name": "Sent"})]);
+        let own = |id: &str, minute: u32| { let mut v = pay(id, minute, true); v["mailboxIds"] = json!({"sent": true}); v };
+        let st = state(json!({"hasKeyword": "$label:pink"}), vec![own("s1", 9), own("s2", 8)]);
+        assert_eq!(build_rows(&st, &on()).len(), 2);
+        install_mailboxes("", "", Vec::new());
+    }
+
+    #[test]
+    fn pinned_rows_and_the_unread_section_keep_to_themselves() {
+        let mut pinned = pay("p1", 5, true);
+        pinned["keywords"]["$pinned"] = json!(true);
+        let rows = build_rows(&inbox(vec![pinned, pay("p2", 4, true), pay("p3", 3, true)]), &on());
+        assert_eq!(shape(&rows), [("p1".into(), 1), ("p2".into(), 2)]);
+        let mut st = inbox(vec![pay("u1", 5, false), pay("u2", 4, false), pay("r1", 3, true)]);
+        st.unread_first = Some(2);
+        st.section = 2;
+        let rows = build_rows(&st, &on());
+        assert_eq!(shape(&rows), [("u1".into(), 2), ("r1".into(), 1)]);
+        assert_eq!((rows[0].header.as_str(), rows[1].header.as_str()), ("Unread", "Everything else"));
+    }
+
+    #[test]
+    fn actions_on_the_group_row_take_every_member_and_never_a_neighbouring_group() {
+        let _s = crate::settings::CacheScope::new();
+        // two groups from the same address, split by another sender's mail
+        set_rows_for_test(true, vec![pay("p1", 9, false), pay("p2", 8, true), other("o", 7), pay("q1", 6, true), pay("q2", 5, true)]);
+        assert_eq!(action_ids(&["p1".into()]), ["p1", "p2"]);
+        assert_eq!(action_ids(&["q1".into(), "o".into()]), ["q1", "q2", "o"]);
+        assert_eq!(row_action_ids("p1"), ["p1", "p2"], "the hover buttons too");
+        // a member alone (a card in the reader) is only itself
+        assert_eq!(action_ids(&["p2".into()]), ["p2"]);
+        // the toggles read the whole group: one unread member marks all read, one star unstars
+        assert_eq!(resolve_row_toggle(&["p1".into()], "read"), "read");
+        assert_eq!(resolve_row_toggle(&["q1".into()], "read"), "unread");
+        LIST.with(|l| l.borrow_mut().emails[4]["keywords"]["$flagged"] = json!(true));
+        assert_eq!(resolve_row_toggle(&["q1".into()], "star"), "unstar");
+        // Select all ticks the rows (the folded members come with their row's actions)
+        select_all(&mut []);
+        let mut ticked = checked_ids();
+        ticked.sort();
+        assert_eq!(ticked, ["o", "p1", "q1"]);
+        // the next row after the open one skips the folded members
+        assert_eq!(next_after("p1", &["p1".into(), "p2".into()]), Some("o".into()));
+        // the reader stacks the group from any member
+        let ids = |g: Option<Vec<Value>>| g.unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(similar_members("p2")), ["p1", "p2"]);
+        assert_eq!(ids(similar_thread("q1")), ["q1", "q2"]);
+        assert!(similar_members("o").is_none());
+        assert_eq!(similar_row_members("q1").len(), 2, "the tag menu reads every member of the row");
+        assert!(similar_row_members("q2").is_empty(), "a folded member is no row");
+        forget_list();
     }
 }

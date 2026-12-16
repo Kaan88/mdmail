@@ -819,6 +819,9 @@ pub struct Reader {
     /// What the conversation leaves out (only in Trash or Junk), as its line says it: "2 messages
     /// in Trash"; empty when nothing is left out.
     pub conv_hidden: String,
+    /// The conversation shown is a similar-emails group (`crate::similar`): its count says "3 similar
+    /// emails", not "3 messages".
+    pub similar: bool,
     /// In a conversation the open message's page is as tall as itself: how far its top is
     /// scrolled out above the view.
     pub page_top: f32,
@@ -907,6 +910,7 @@ impl Reader {
             kb_focus: false,
             quick_who: String::new(),
             conv_hidden: String::new(),
+            similar: false,
             page_top: 0.0,
             card_slots: Vec::new(),
             card_page_w: 0.0,
@@ -964,6 +968,7 @@ impl Reader {
         self.kb_focus = false;
         self.quick_who.clear();
         self.conv_hidden.clear();
+        self.similar = false;
         self.page_top = 0.0;
         self.card_slots.clear();
         self.card_stills = false;
@@ -2313,7 +2318,11 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let s = rd.scroll.scrolled(p, view);
     let subject_cy = last_y + subject_line / 2.0;
     let n_conv = rd.conv.as_ref().map(|c| c.len()).unwrap_or(0);
-    let count = if n_conv > 1 { format!("{n_conv} messages") } else { String::new() };
+    let count = match n_conv {
+        0 | 1 => String::new(),
+        n if rd.similar => format!("{n} similar emails"),
+        n => format!("{n} messages"),
+    };
     let room = subject_room;
     let count_w = if count.is_empty() { 0.0 } else { (p.measure(Face::Ui, m.text_small, &count) + 10.0).min(room / 3.0) };
     // Keep a readable subject on narrow panes. Draw only the chips that fit beside it.
@@ -4277,6 +4286,50 @@ mod tests {
         assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["5"], "the main message obeys the same viewport rule");
         rd.conv.as_mut().unwrap().open_quiet(5, false);
         assert!(rd.visible_unread_cards().next().is_none());
+    }
+
+    #[test]
+    fn opening_a_similar_emails_group_marks_only_its_expanded_cards_read() {
+        let _s = crate::settings::CacheScope::new();
+        let pay = |id: &str, minute: u32, seen: bool| {
+            let mut row = serde_json::json!({"id": id, "threadId": format!("t-{id}"), "from": [{"email": "no.reply@pay.example.net"}],
+                "subject": "Payment edited", "receivedAt": format!("2024-06-15T12:{minute:02}:00Z"),
+                "mailboxIds": {"inbox": true}, "keywords": {"$seen": seen}});
+            crate::thread_rows::attach(&mut row, Vec::new(), "me@example.test");
+            row
+        };
+        // newest first as listed: the newest and one older member unread, two read
+        crate::mail::set_rows_for_test(true, vec![pay("n", 9, false), pay("u", 8, false), pay("r1", 7, true), pay("r2", 6, true)]);
+        let thread = crate::mail::similar_thread("n").expect("one group of four");
+        // the cards as the reader makes them from the group (`thread_web::cards_of`)
+        let cards = crate::msgload::thread_rows("n", &thread).into_iter().zip(&thread).map(|(t, m)| tv::Card {
+            id: t.id, unread: t.unread, received: m["receivedAt"].as_str().unwrap_or("").into(), ..Default::default()
+        }).collect();
+        let mut rd = Reader::new();
+        rd.conv = Some(tv::Conv::new(cards, "n"));
+        rd.guard.begin("n");
+        rd.shown = Shown::Ready;
+        let conv = rd.conv.as_ref().unwrap();
+        let open: Vec<&str> = conv.opened().into_iter().map(|i| conv.cards[i].id.as_str()).collect();
+        assert_eq!(open, ["u", "n"], "the newest and the unread are open, the read ones one line each");
+        for id in ["u", "r1", "r2"] {
+            let mut body = CardBody::loading(Head::default());
+            body.state = Shown::Ready;
+            rd.cards.insert(id.into(), body);
+        }
+        // the whole stack in view
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 600.0);
+        rd.scroll.set_view((350.0, 600.0));
+        rd.scroll.set_content((350.0, 400.0));
+        rd.geo.cards = (0..4).map(|i| { let top = i as f32 * 100.0; (i, top, top + 20.0, top + 100.0) }).collect();
+        let mut marked: Vec<&str> = rd.visible_unread_cards().collect();
+        marked.sort();
+        assert_eq!(marked, ["n", "u"], "only the expanded cards are read by opening");
+        // a card closed again before its delay ran stays unread
+        let i = rd.conv.as_ref().unwrap().index_of("u").unwrap();
+        rd.conv.as_mut().unwrap().open_quiet(i, false);
+        assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["n"]);
+        crate::mail::forget_list();
     }
 
     #[test]

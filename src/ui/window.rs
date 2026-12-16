@@ -2138,7 +2138,7 @@ impl Shell {
         }
         let load = mail::start_view(filter, request);
         crate::search_ui::highlight_query(self.search_text().unwrap_or_default());
-        if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
+        if self.searching.is_some() { mail::mark_search(load.generation); }
         self.desk.open_when_listed = None;
         self.comp.restore_answered = None;
         self.checks_return = None;
@@ -2176,6 +2176,13 @@ impl Shell {
         self.want_search_snippets();
         self.sched_list_read();
         self.try_finish_composer_answered_restore(cx);
+        // an open similar-emails group follows the list: a message that joined it on top comes
+        // in, one that left goes (`thread_web::conv_refresh` stacks the group from the list)
+        if let Some(open) = self.reader.guard.current().map(String::from) {
+            if self.reader.conv.is_some() && mail::similar_thread(&open).is_some_and(|g| self.conv_differs(&g)) {
+                self.conv_refresh(cx);
+            }
+        }
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
             if mail::email(&id).is_none() && !self.reading
@@ -2686,8 +2693,11 @@ impl Shell {
                     return self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, None, mode);
                 };
                 let id = id.to_string();
-                // the HTML, its inline pictures and the conversation (U5: no longer text only)
-                let want_thread = crate::msgload::threading(&settings::snapshot());
+                // the HTML, its inline pictures and the conversation (U5: no longer text only); a
+                // similar-emails group stacks its members as a conversation (`crate::similar`):
+                // the list's copies, each card's body fetched as it opens
+                let group = mail::similar_thread(&id);
+                let want_thread = crate::msgload::threading(&settings::snapshot()) && group.is_none();
                 let tid = crate::msgload::list_thread(&id);
                 let observe = self.ai_reader_observer();
                 std::thread::spawn(move || {
@@ -2695,7 +2705,8 @@ impl Shell {
                         crate::msgload::fetch_for_open_in(&c, &id, want_thread, tid)
                     }).map(|(m, t)| {
                         let prepared = crate::msgload::prepared_body(&c, &id, &m);
-                        (m, t.map(|t| t.as_ref().clone()).unwrap_or_default(), Some(prepared))
+                        let thread = group.unwrap_or_else(|| t.map(|t| t.as_ref().clone()).unwrap_or_default());
+                        (m, thread, Some(prepared))
                     });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&session) { return; }
@@ -5114,6 +5125,8 @@ impl Shell {
             "list_scroll": self.mlist.scroll(),
             "list_visible": self.mlist.visible_rows().first().zip(self.mlist.visible_rows().last()).map(|(a, b)| [*a, *b]),
             "list_headings": self.mlist.headings().iter().map(|(h, n)| json!([h, n])).collect::<Vec<_>>(),
+            // the similar-emails groups among the rows (`crate::similar`): [row id, members]
+            "list_similar": self.mlist.rows.iter().filter_map(|r| r.similar_count().map(|n| json!([r.id, n]))).collect::<Vec<_>>(),
             "selected": self.mlist.sel.iter().map(|i| self.mlist.rows.get(i).map(|r| r.id.clone()).unwrap_or_default()).collect::<Vec<_>>(),
             "checks": self.mlist.checks(),
             "unread_selected": self.mlist.single().map(|m| m.unread),

@@ -125,6 +125,7 @@ mod signout;
 mod smart_compose;
 mod trust;
 mod thread_rows;
+mod similar;
 mod trustbook;
 mod search_ui;
 mod dnd;

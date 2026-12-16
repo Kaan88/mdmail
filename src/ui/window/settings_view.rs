@@ -958,6 +958,12 @@ impl Shell {
                 self.close_reader(cx);
                 self.relist(cx);
             }
+            // Message list > Also group similar emails: the rows again from the same messages, and
+            // an open group (or a message that now joins one) stacked again (`crate::similar`)
+            crate::similar::KEY => {
+                self.mlist.rebuild(mail::list_rows());
+                self.conv_refresh(cx);
+            }
             // Reading > Inbox type: the folder shown is listed again in its new shape
             "mvInboxType" | "mvUnreadSectionSize" => {
                 if let Some(id) = self.open.clone().filter(|_| self.searching.is_none()) { self.open_folder(cx, &id); }
