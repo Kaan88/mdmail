@@ -22,7 +22,7 @@ use std::time::Instant;
 pub(super) const TIMER: &str = "mdmail.menu.cascade";
 
 pub(super) enum WinMenu {
-    Flat(Menu<Pick>),
+    Flat(Box<Menu<Pick>>),
     Tree(Box<Cascade<Pick>>, TreeState),
 }
 
@@ -54,7 +54,7 @@ pub(super) enum KeyOut {
 }
 
 impl From<Menu<Pick>> for WinMenu {
-    fn from(m: Menu<Pick>) -> WinMenu { WinMenu::Flat(m) }
+    fn from(m: Menu<Pick>) -> WinMenu { WinMenu::Flat(Box::new(m)) }
 }
 
 impl WinMenu {
@@ -298,7 +298,7 @@ impl WinMenu {
     /// A copy of every open level as last placed: what plays the menu's exit once it closed.
     pub fn levels(&self) -> Vec<Menu<Pick>> {
         match self {
-            WinMenu::Flat(m) => vec![m.clone()],
+            WinMenu::Flat(m) => vec![m.as_ref().clone()],
             WinMenu::Tree(c, _) => (0..c.depth()).filter_map(|k| c.menu(k)).cloned().collect(),
         }
     }

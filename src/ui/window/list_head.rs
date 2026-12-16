@@ -826,7 +826,7 @@ impl Shell {
         if items.is_empty() { return; }
         let mut m = Menu::new_marked(items, anchor.x, anchor.bottom() + 2.0, false).around(anchor).min_width(280.0);
         m.set_high_contrast(cx.high_contrast());
-        self.menu = Some(winmenu::WinMenu::Flat(m));
+        self.menu = Some(m.into());
         self.head_menu = Some(HeadPart::Name);
         self.tip_hide();
     }

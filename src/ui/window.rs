@@ -8288,7 +8288,7 @@ mod tests {
 
                 // SG-8: render the grouped folder menu in both themes at 100% and 150% text scale.
                 let menu_items = sh.build_folder_menu_items(name_rect);
-                let mut menu = WinMenu::Flat(Menu::new_marked(menu_items, name_rect.x, name_rect.bottom() + 2.0, false).around(name_rect).min_width(280.0));
+                let mut menu = WinMenu::from(Menu::new_marked(menu_items, name_rect.x, name_rect.bottom() + 2.0, false).around(name_rect).min_width(280.0));
                 let before_menu = bmp.pixels.clone();
                 {
                     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
