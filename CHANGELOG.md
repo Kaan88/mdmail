@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings: Privacy & security, Notifications, General and Desktop app are redesigned like the other new pages: each section sits in one white box, long help wraps, Remote content and read-receipt answers are drop-downs, and "Show sender pictures in Spam" is an advanced setting.
 ## 0.16.1 — 2026-12-16
 
 Compose in a window of its own with pictures and code in the body, Servo as an optional message engine, white section boxes on the redesigned Settings pages, a meeting card built around the next step, and layouts that fit small windows.

@@ -523,6 +523,34 @@ mod tests {
         }
     }
 
+    /// Privacy's Advanced tag stays while a drop-down elsewhere on the page is open.
+    #[test]
+    fn privacy_advanced_tag_stays_while_a_popup_is_open() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = Gfx::new();
+        let (w, h) = (900u32, 2400u32);
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id(settings::page::PRIVACY));
+        page.load();
+        let tag_ink = |page: &Page, bmp: &mdshared_text::Bitmap| {
+            let i = page.row_by_key(settings::page::PRIVACY, "showAvatarsInJunk").expect("the Advanced row");
+            let r = page.row_rect_of(i).unwrap();
+            (r.y as i32..r.bottom() as i32).flat_map(|y| (r.x as i32 + 14..(r.right() - 120.0) as i32).map(move |x| (x, y)))
+                .filter(|&(x, y)| close(pixel(bmp, w, x, y), pal.on, 10)).count()
+        };
+        let closed = paint(&mut page, &mut gfx, w, h, false);
+        let before = tag_ink(&page, &closed);
+        assert!(before > 20, "the tag is drawn ({before})");
+        let i = page.row_by_key(settings::page::PRIVACY, crate::trust::POLICY_KEY).unwrap();
+        let control = page.form.control_rect(page.form_index(i).unwrap());
+        page.press(control.cx(), control.cy(), Mods::default(), 1);
+        page.release(control.cx(), control.cy());
+        assert!(page.dropdown_open());
+        let open = paint(&mut page, &mut gfx, w, h, false);
+        assert_eq!(tag_ink(&page, &open), before, "the Advanced tag stays while the drop-down is open");
+    }
+
     #[test]
     fn replying_still_finds_the_signature_rows() {
         let _scope = settings::CacheScope::new();
