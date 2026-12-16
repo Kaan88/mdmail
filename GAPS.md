@@ -318,6 +318,8 @@ planned, or delete it:
 - Message list (#111): an invalid retention value (e.g. "abc") and its error disappear when Show advanced settings is turned off; nothing is written, and leaving Settings still reports it.
 - Appearance (#112): the theme cards sit outside a white box (toolkit row); a stacked dependent label (Custom colour at 520x480) loses its indent and disabled colour; rows whose help wraps at 520 px keep ~10 px extra space; mockup wording dropped "System accent follows your device colour".
 - AI Assistant (#113): connection names and captions in the wide list are still cut with "…"; the API address help no longer says a blank address switches the connection off; in search results "Sync for this account" shows without its storage note.
+- Backup & sync (#114): with Show advanced settings off and "AI API keys: this device only" on, the passphrase rows disappear and the switch that explains why is hidden; in a real 520x480 window at Normal text the Sync account always uses the "address on its own line + Change" layout; its 520x480 tests draw a 520 px page, not the real window's narrower column.
+- Recover deleted items (#115): a wrapped item name sits about 45 px above its Restore button (the button row keeps an empty label line); "Sign in again…" no longer says it signs out first; the 520x480 test draws a page, not the real window.
 - General (#109): at 520x480 the Date format help drops under the controls (shared layout).
 
 ## Later (0.16.0 merges #83, #105, #107, 2026-12-16)

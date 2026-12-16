@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings: Backup & sync is redesigned with one white box per section; the "This device only" switches are advanced settings, and the sync status shows the first line of the last sync note with a count of the rest. Passphrases and both confirmations work as before.
+- Settings: Recover deleted items, Troubleshooting and About & updates are redesigned with white boxes; every empty or error state on Recover deleted items is a plain line in its box, and long item names wrap instead of ending in "…".
 - Settings: Appearance, Accessibility and Files are redesigned with one white box per section; Shape, Menu shadow, "Smallest text in messages" and "Use my font and colours in messages" are advanced settings, and Mail layout is a simple choice.
 - Settings: AI Assistant keeps its tabs and connection list in the new look: plain tabs, connections in one box, and help that wraps instead of being cut off. The Memory tab says where memory is kept once.
 - Settings: Message list and Reading are redesigned: each section sits in one white box with its icon, Trash and Spam retention have their own Retention section, and Retention and Message engine are advanced settings. Choices show as buttons while they fit and as drop-downs in a narrow window.
