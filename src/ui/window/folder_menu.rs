@@ -1135,9 +1135,9 @@ impl Shell {
             Ask::A11yReset => ("Reset accessibility settings?".into(),
                 crate::a11y::RESET_TEXT.into(), "Reset"),
             Ask::DeviceSyncReupload => ("Upload sync settings again?".into(),
-                "The synced file is missing from Files. This device’s settings become the new copy, and your other devices take it on their next sync.".into(), "Upload again"),
+                "The synced file is missing from Files. This device’s settings become the new copy. Your other devices receive it on their next sync.".into(), "Upload again"),
             Ask::SettingsImport => ("Import settings?".into(),
-                "The settings in the file are added to yours: each one in the file replaces the same setting here, and the settings it does not name stay as they are.".into(), "Choose file"),
+                "Settings in the JSON file replace matching settings on this device. Settings the file does not name stay as they are.".into(), "Choose file…"),
             Ask::OpenLink(url) => {
                 let body = if let Some(mail) = crate::mailto::parse(url) {
                     mail.to.first().map_or_else(|| "Open a new draft in the current account.".into(), |to| format!("Open a new draft addressed to {to}."))

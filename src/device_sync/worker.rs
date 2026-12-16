@@ -71,7 +71,26 @@ fn send(request: Request) {
 }
 
 pub(crate) fn status() -> Status {
+    #[cfg(test)]
+    if let Some(view) = TEST_VIEW.with(|view| view.borrow().clone()) {
+        return view.status;
+    }
     STATUS.lock().unwrap().clone()
+}
+
+/// Tests: what Settings reads of device sync on this thread (the status, the account choices and
+/// whether the synced document is missing), without the process-wide state other tests share.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct TestView {
+    pub(crate) status: Status,
+    pub(crate) choices: Vec<(String, String)>,
+    pub(crate) missing: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_VIEW: std::cell::RefCell<Option<TestView>> = const { std::cell::RefCell::new(None) };
 }
 
 /// API keys can sync on this device: the last sync used the key envelope, or (before the first
@@ -97,6 +116,10 @@ fn keys_count_as_ready_from_a_stored_passphrase_before_any_sync() {
 }
 
 pub(crate) fn account_choices() -> Vec<(String, String)> {
+    #[cfg(test)]
+    if let Some(view) = TEST_VIEW.with(|view| view.borrow().clone()) {
+        return view.choices;
+    }
     let active = ACTIVE.lock().unwrap().clone();
     let rows = if let Some(client) = active {
         local::logins(&client)
@@ -202,6 +225,10 @@ pub(crate) fn change_passphrase(passphrase: String) {
 
 /// The synced document is missing and Settings should offer to upload it again.
 pub(crate) fn document_missing() -> bool {
+    #[cfg(test)]
+    if let Some(view) = TEST_VIEW.with(|view| view.borrow().clone()) {
+        return view.missing;
+    }
     MISSING.load(std::sync::atomic::Ordering::Relaxed)
 }
 

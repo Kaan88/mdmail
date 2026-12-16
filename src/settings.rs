@@ -988,6 +988,29 @@ fn text(kind: &str, key: &str, label: &str, desc: &str, value: &str) -> SettingR
     r
 }
 
+/// Backup & sync > Device sync status: the first line of the last sync's note, and how many
+/// lines more View details shows.
+pub(crate) fn status_summary(note: &str) -> String {
+    let lines: Vec<&str> = note.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    match lines.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_string(),
+        [first, rest @ ..] => format!("{first} (+{} more in View details)", rest.len()),
+    }
+}
+
+/// Backup & sync > Devices: when a device last synced, as the mockup words it ("Today, 09:28",
+/// "Yesterday, 18:42"), else its date.
+pub(crate) fn device_sync_time(time: chrono::DateTime<chrono::Local>, now: chrono::DateTime<chrono::Local>) -> String {
+    let clock = time.format("%H:%M");
+    let days = (now.date_naive() - time.date_naive()).num_days();
+    match days {
+        0 => format!("Today, {clock}"),
+        1 => format!("Yesterday, {clock}"),
+        _ => time.format("%Y-%m-%d %H:%M").to_string(),
+    }
+}
+
 /// Settings that an earlier version could store before the archive.
 pub(crate) fn retired_key(key: &str) -> bool {
     matches!(key,
@@ -1509,16 +1532,17 @@ impl Settings {
             "ai" if indexing => out.extend(crate::ui::assistant_settings::index_rows()),
             "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file(), &Default::default())),
             "sync" => {
-                out.push(row("section", "", "Device sync", "Use your own Stalwart Files to share settings and history between mdmail installs."));
+                out.push(row("section", "", "Device sync", "Use Stalwart Files to share settings and history between mdmail installations."));
                 let enabled = self.bool(crate::device_sync::ENABLED, false);
                 let status = if indexing { Default::default() } else { crate::device_sync::status() };
-                out.push(toggle(crate::device_sync::ENABLED, "Sync between devices", &status.note, enabled));
+                out.push(toggle(crate::device_sync::ENABLED, "Sync between devices", "Share supported settings and history through Stalwart Files.", enabled));
+                // the last sync's note: its first line under the row, the whole of it in View details
                 if indexing || !status.note.is_empty() {
-                    out.push(text("details", "deviceSync.status", "Device sync status", "", &status.note));
+                    out.push(text("details", "deviceSync.status", "Device sync status", &status_summary(&status.note), &status.note));
                 }
                 if !self.bool(crate::settings_sync::FILES_MIGRATED, false) {
                     let key = crate::settings_sync::DISABLED_KEY;
-                    let desc = if indexing { "Share preferences through the account’s Inbox.".into() } else { crate::settings_sync::row_desc() };
+                    let desc = if indexing { "Share preferences through the account’s Inbox metadata until you move to Files.".into() } else { crate::settings_sync::row_desc() };
                     out.push(toggle(key, "Settings sync", &desc, !self.bool(key, false)));
                 }
                 {
@@ -1534,35 +1558,35 @@ impl Settings {
                         None => 0,
                     };
                     if labels.is_empty() { labels.push("No account available"); }
-                    out.push(select(crate::device_sync::ACCOUNT, "Sync account", "The file lives in this account’s personal Files.", &labels, index));
+                    out.push(select(crate::device_sync::ACCOUNT, "Sync account", "The synced file lives in this account’s personal Files.", &labels, index));
                     if indexing || crate::device_sync::document_missing() {
-                        out.push(text("button", "deviceSync.reupload", "Upload again", "The synced file is gone from Files. Recreate it from this device’s settings.", "Upload again"));
+                        out.push(text("button", "deviceSync.reupload", "Upload again", "Recreate the missing synced file using this device’s settings.", "Upload again…"));
                     }
-                    out.push(text("button", "deviceSync.refresh", "Sync now", "Check for changes in the selected account’s Files.", "Sync now"));
+                    out.push(text("button", "deviceSync.refresh", "Sync now", "Check the selected account’s Files for changes.", "Sync now"));
                     // the keys' "this device only" override refuses a passphrase: no buttons then (M1)
                     if indexing || !self.bool("deviceSync.only.keys", false) {
-                        out.push(text("password", "deviceSync.passphrase", "Sync passphrase", "Enter your current passphrase, or use at least 12 characters to create one.", ""));
-                        out.push(text("button", "deviceSync.unlock", "Set or enter passphrase", "Remember the passphrase in this device’s OS secret store.", "Set or unlock"));
-                        out.push(text("button", "deviceSync.rotate", "Change passphrase", "Unlock with your current passphrase first, then enter the new one above.", "Change"));
+                        out.push(text("password", "deviceSync.passphrase", "Sync passphrase", "Enter your current passphrase or use at least 12 characters to create one.", ""));
+                        out.push(text("button", "deviceSync.unlock", "Set or enter passphrase", "Remember the passphrase in this device’s secret store.", "Set or unlock"));
+                        out.push(text("button", "deviceSync.rotate", "Change passphrase", "Unlock first, then enter the new passphrase above.", "Change"));
                     }
                     out.push(row("section", "", "Devices", "Last sync reported by each installation."));
                     for (label, last_sync) in status.devices {
-                        let time = chrono::DateTime::from_timestamp_millis(last_sync).map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+                        let time = chrono::DateTime::from_timestamp_millis(last_sync).map(|time| device_sync_time(time.with_timezone(&chrono::Local), chrono::Local::now())).unwrap_or_default();
                         out.push(text("value", "", &label, "", &time));
                     }
-                    out.push(row("section", "", "This device only", "Pause sending and receiving for selected sections on this device."));
+                    out.push(row("section", "", "This device only", "Pause sending and receiving for individual sections."));
                     for (section, label) in crate::device_sync::SECTIONS {
                         let key = format!("deviceSync.only.{section}");
-                        let desc = if *section == "history" { "Only recent chats sync (about 1 MiB); older chats stay on each device." } else { "" };
+                        let desc = if *section == "history" { "Only recent chats sync (about 1 MiB). Older chats stay on this device." } else { "" };
                         out.push(toggle(&key, label, desc, self.bool(&key, false)));
                     }
                 }
-                out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));
-                out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your settings (API keys are not included).", "Export"));
-                out.push(text("button", "backup.import", "Import settings", "Adds the settings in a file you exported to yours: each one in the file replaces the same setting here, and the rest stay.", "Import"));
-                out.push(row("section", "", "Mail files", "Save all of your mail from the server as files on this computer."));
-                out.push(text("button", "backup.mail.eml", "Save all mail as EML files", "One folder per mail folder and one .eml file per message, in a new \"Mail export\" folder inside the folder you choose.", "Save"));
-                out.push(text("button", "backup.mail.mbox", "Save all mail as MBOX files", "One .mbox file per mail folder that has messages, in a new \"Mail export\" folder inside the folder you choose.", "Save"));
+                out.push(row("section", "", "Backup", ""));
+                out.push(text("button", "backup.export", "Export settings", "Save a JSON file containing your settings. API keys are excluded.", "Export…"));
+                out.push(text("button", "backup.import", "Import settings", "Apply settings from a JSON file. Each imported setting replaces its matching entry.", "Import…"));
+                out.push(row("section", "", "Mail files", "Exports go into a new Mail export folder inside the destination you choose."));
+                out.push(text("button", "backup.mail.eml", "Save all mail as EML files", "Create a folder for each mail folder and an .eml for each message.", "Save…"));
+                out.push(text("button", "backup.mail.mbox", "Save all mail as MBOX files", "Create an .mbox file for every mail folder with messages.", "Save…"));
             }
             "backup" => {
                 out.push(row("section", "", "Fix problems", "When mail, contacts or settings look wrong or out of date."));
