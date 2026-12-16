@@ -315,6 +315,7 @@ planned, or delete it:
 
 - Privacy (#109): the read-receipt drop-down is as wide as Remote content's (~265 px) because the toolkit has one drop-down width per page; a per-row width needs the shared toolkit.
 - Composing (#110): the shared popup helper assumes overflow menus are at most 300 px wide (the inline Form does not expose the menu rect; a toolkit Form::menu_rect() would make it exact); overlays clip to the list rect, not its shadow; the band-splitting code exists twice (draw_wrapped_settings could use popup_cover).
+- Message list (#111): an invalid retention value (e.g. "abc") and its error disappear when Show advanced settings is turned off; nothing is written, and leaving Settings still reports it.
 - General (#109): at 520x480 the Date format help drops under the controls (shared layout).
 
 ## Later (0.16.0 merges #83, #105, #107, 2026-12-16)
