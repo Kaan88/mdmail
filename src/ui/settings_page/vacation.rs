@@ -6,6 +6,8 @@ use crate::rte::{html, layout, model};
 
 // Empty in-card note rows reserve vertical space inside the section's white box.
 const SPACE_HEIGHT: f32 = 34.0;
+const PREVIEW_INSET: f32 = 14.0;
+const PREVIEW_TEXT_PAD: f32 = 12.0;
 
 pub(super) const COLUMN: f32 = 720.0;
 const SUBJECT: &str = "server.vacation.subject";
@@ -165,9 +167,9 @@ impl Preview {
         p.text(Face::Semibold, size, frame.x + 62.0, frame.y + 16.0, &self.subject, pal.text, (frame.w - 74.0).max(0.0));
         p.fill(Rect::new(frame.x + 12.0, frame.y + 32.0, (frame.w - 24.0).max(0.0), 1.0), pal.line);
         let Some(doc) = &self.doc else { return };
-        let clip = p.clip(frame);
-        let x = frame.x + 12.0;
+        let x = frame.x + PREVIEW_TEXT_PAD;
         let y = frame.y + 41.0;
+        let clip = p.clip(Rect::new(x, y, preview_text_width(frame.w), (frame.bottom() - y).max(0.0)));
         let painted = self.layout.paint(doc, &model::Sel::default(), false, size);
         for b in painted.back.iter().chain(&painted.front) {
             let colour = match b.role {
@@ -186,6 +188,10 @@ impl Preview {
         p.restore(clip);
     }
 }
+
+fn preview_frame_width(column_width: f32) -> f32 { (column_width - 2.0 * PREVIEW_INSET).max(1.0) }
+
+fn preview_text_width(frame_width: f32) -> f32 { (frame_width - 2.0 * PREVIEW_TEXT_PAD).max(1.0) }
 
 fn preview_html(text: &str, html: &str) -> String {
     let allowed = crate::vacation::sanitize_html(html);
@@ -338,7 +344,7 @@ impl Page {
         }
         if let Some(i) = self.row_by_key(settings::page::VACATION, PREVIEW_PANEL) {
             let preview = &mut self.vacation_view.preview;
-            preview.layout((self.form_width - 26.0).max(1.0), size);
+            preview.layout(preview_text_width(preview_frame_width(self.form_width)), size);
             let reserve = ((preview.layout.height + 65.0) / SPACE_HEIGHT).ceil().max(2.0) as usize;
             let end = i + 1 + self.rows[i + 1..].iter().take_while(|r| spacing(r, PREVIEW_PANEL)).count();
             if end - i != reserve {
@@ -393,13 +399,18 @@ impl Page {
                 && self.rows.iter().any(|row| row.key == l.key))
     }
 
+    fn vacation_caption_end(&self, i: usize) -> usize {
+        i + self.wrapped_for_row(&self.rows[i]).map_or(0, |layout| layout.help_rows)
+    }
+
     pub(super) fn vacation_reveal_caret(&mut self, p: &mut Painter, body: Rect, text: f32) {
         let Some(lines) = self.lines.as_ref() else { return };
         let Some(i) = self.row_by_key(settings::page::VACATION, &lines.key) else { return };
-        let extra = self.rows[i + 1..].iter().take_while(|item| spacing(item, &lines.key)).count();
+        let caption = self.vacation_caption_end(i);
+        let extra = self.rows[caption + 1..].iter().take_while(|item| spacing(item, &lines.key)).count();
         self.form.layout(p, body);
-        let Some(row) = self.row_rect_of(i) else { return };
-        let Some(last) = self.row_rect_of(i + extra) else { return };
+        let Some(row) = self.row_rect_of(caption) else { return };
+        let Some(last) = self.row_rect_of(caption + extra) else { return };
         let frame = editor_frame(self.form.column_rect(), row, last.bottom(), true);
         let l = self.lines.as_mut().unwrap();
         let area = l.text_area(p, frame.inset(7.0), text, true);
@@ -428,13 +439,14 @@ impl Page {
             if row.kind == SPACE { continue; }
             let Some(r) = self.row_rect_of(i) else { continue };
             let space_key = if notice(row) { &row.label } else { &row.key };
-            let extra = self.rows[i + 1..].iter().take_while(|item| spacing(item, space_key)).count();
-            let bottom = self.row_rect_of(i + extra).map_or(r.bottom(), |r| r.bottom());
+            let caption = if inline_editor(&row.key) { self.vacation_caption_end(i) } else { i };
+            let extra = self.rows[caption + 1..].iter().take_while(|item| spacing(item, space_key)).count();
+            let bottom = self.row_rect_of(caption + extra).map_or(r.bottom(), |r| r.bottom());
             if bottom <= body.y || r.y >= body.bottom() { continue; }
             let full = Rect::new(column.x, r.y, column.w, bottom - r.y);
             if row.key == PREVIEW_PANEL {
                 p.fill(Rect::new(r.x, r.y, r.w, (bottom - r.y - 1.0).max(0.0)), card);
-                let well = Rect::new(column.x + 14.0, r.y + 4.0, (column.w - 28.0).max(1.0), (bottom - r.y - 10.0).max(1.0));
+                let well = Rect::new(column.x + PREVIEW_INSET, r.y + 4.0, preview_frame_width(column.w), (bottom - r.y - 10.0).max(1.0));
                 self.vacation_view.preview.draw(p, pal, well, m.text);
             } else if row.key == TEMPLATE_SAMPLE {
                 p.fill(Rect::new(r.x, r.y, r.w, (bottom - r.y - 1.0).max(0.0)), card);
@@ -443,9 +455,10 @@ impl Page {
                 p.text(Face::Semibold, m.text, well.x + 12.0, well.y + 16.0, &row.desc, pal.text, (well.w - 24.0).max(0.0));
                 draw_text(p, pal, Rect::new(well.x + 12.0, well.y + 29.0, (well.w - 24.0).max(0.0), (well.h - 36.0).max(0.0)), m.text, &row.text);
             } else if inline_editor(&row.key) {
-                p.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, (bottom - r.bottom() - 1.0).max(0.0)), card);
+                let caption_rect = self.row_rect_of(caption).unwrap_or(r);
+                p.fill(Rect::new(r.x, caption_rect.bottom() - 1.0, r.w, (bottom - caption_rect.bottom() - 1.0).max(0.0)), card);
                 let active = self.lines.as_ref().is_some_and(|l| l.key == row.key);
-                let frame = editor_frame(full, r, full.bottom(), active);
+                let frame = editor_frame(full, caption_rect, full.bottom(), active);
                 p.frame(frame, 6.0, pal.field, if active { pal.accent } else { pal.line });
                 if active { editor = Some(frame); }
                 else {
@@ -458,7 +471,7 @@ impl Page {
                 if row.key == HTML {
                     let x = r.x + 22.0 + p.measure(Face::Ui, 13.5, &row.label);
                     let pw = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-                    let tag = Rect::new(x, r.cy() - 15.5, pw, 16.0);
+                    let tag = Rect::new(x, r.cy() - if caption == i { 15.5 } else { 8.0 }, pw, 16.0);
                     if tag.right() < r.right() - 78.0 {
                         p.rbox(tag, 4.0, pal.on);
                         p.text(Face::Semibold, 10.0, tag.x + 6.0, tag.cy(), "Advanced", pal.accent, pw - 12.0);
@@ -834,5 +847,49 @@ mod tests {
         preview.update("", "<plain> & text", "");
         assert!(preview.body.contains("&lt;plain&gt; &amp; text"));
         assert_eq!(preview.subject, "Reuses the sender’s subject");
+    }
+
+    #[test]
+    fn narrow_reply_preview_fits_the_frame_and_keeps_the_html_editor_below_its_help() {
+        let _scope = settings::CacheScope::new();
+        let shared = live(true);
+        shared.lock().unwrap().vacation.as_mut().unwrap()["htmlBody"] = json!(concat!(
+            "<p>Thank you for writing. I’m away from my desk this week and will read your message as soon as I return.</p>",
+            "<p>If you need a reply before then, please contact the office. They can help with enquiries, bookings, and changes to existing appointments.</p>",
+        ));
+        let mut page = page(&shared);
+        page.load();
+        page.toggle_vacation_preview();
+        let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
+        let (w, h) = (460, 1800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            bmp.clear(pal.page);
+            page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal,
+                Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+            let html = page.row_by_key(settings::page::VACATION, HTML).unwrap();
+            assert!(page.is_wrapped_help(&page.rows[html]));
+            let caption = page.row_rect_of(page.vacation_caption_end(html)).unwrap();
+            let (_, editor) = page.vacation_view.editors.iter().find(|(i, _)| *i == html).unwrap();
+            assert!(editor.y >= caption.bottom() && editor.h > 40.0);
+            assert_eq!(page.vacation_editor_at(editor.cx(), editor.cy()), Some(html));
+
+            let preview = &page.vacation_view.preview.layout;
+            let width = page.form.column_rect().w;
+            assert_eq!(preview.width, width - 52.0);
+            let i = page.row_by_key(settings::page::VACATION, PREVIEW_PANEL).unwrap();
+            let extra = page.rows[i + 1..].iter().take_while(|r| spacing(r, PREVIEW_PANEL)).count();
+            let start = page.row_rect_of(i).unwrap().y;
+            let end = page.row_rect_of(i + extra).unwrap().bottom();
+            assert!(preview.height + 55.0 <= end - start, "the last reply line must fit in the preview");
+
+            if let Some(out) = &out {
+                let bottom = page.form.rect_of_row(page.form.rows().len() - 1).bottom();
+                let height = (bottom + 8.0).ceil().min(h as f32) as u32;
+                crate::ui::shot::write_png(&out.join(format!("vacation-preview-{theme}.png")), w, height, &bmp.pixels).unwrap();
+            }
+        }
     }
 }

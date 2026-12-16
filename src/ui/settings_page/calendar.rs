@@ -1183,9 +1183,24 @@ impl Page {
                 continue;
             };
             let focused = focus == Some(self.control_id(i));
-            let card_box = Rect::new(col.x, rect.y + 2.0, col.w, (rect.h - 4.0).max(0.0));
+            let mut card_row = rect;
+            let mut starts_group = false;
             if row.kind == "calendar-card" {
-                self.calendar.cards.push((i, card_box));
+                starts_group = i == 0 || self.rows[i - 1].kind != "calendar-card";
+                let ends_group = self.rows.get(i + 1).is_none_or(|next| next.kind != "calendar-card");
+                let top = rect.y + if starts_group { 2.0 } else { 0.0 };
+                let bottom = rect.bottom() - if ends_group { 2.0 } else { 0.0 };
+                card_row = Rect::new(col.x, top, col.w, (bottom - top).max(0.0));
+                self.calendar.cards.push((i, card_row));
+                if starts_group {
+                    let count = self.rows[i..].iter().take_while(|r| r.kind == "calendar-card").count();
+                    let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
+                    if last.bottom() > body.y && rect.y < body.bottom() {
+                        p.fill(Rect::new(col.x, rect.y - 2.0, col.w, last.bottom() - rect.y + 4.0), pal.page);
+                        let group = Rect::new(col.x, top, col.w, (last.bottom() - 2.0 - top).max(0.0));
+                        super::draw_card_box(p, group, card, pal.line);
+                    }
+                }
             }
             if rect.bottom() <= body.y || rect.y >= body.bottom() {
                 continue;
@@ -1287,17 +1302,23 @@ impl Page {
                     }
                 }
                 _ => {
-                    p.fill(Rect::new(col.x, rect.y - 2.0, col.w, rect.h + 4.0), pal.page);
                     let grabbed = self.calendar.drag.as_ref().is_some_and(|drag| drag.row == i);
-                    let hovered = pointer.is_some_and(|(x, y)| card_box.contains(x, y));
-                    let face = if hovered && !grabbed { pal.hover } else { card };
-                    super::draw_card_box(p, card_box, face, if focused { pal.accent } else { pal.line });
+                    let hovered = pointer.is_some_and(|(x, y)| card_row.contains(x, y));
+                    if !starts_group {
+                        let px = p.px().max(1.0);
+                        p.fill(Rect::new(card_row.x + 1.0, card_row.y - px, card_row.w - 2.0, px), pal.line);
+                    }
+                    if focused {
+                        mdshared_ui::focus::draw_ring(p, pal, card_row.inset(3.0), 5.0);
+                    } else if hovered && !grabbed {
+                        p.rbox(card_row.inset(2.0), 5.0, pal.hover);
+                    }
                     if grabbed && glide {
                         continue;
                     }
-                    let grip = Rect::new(card_box.x + 4.0, cy - 12.0, 21.0, 24.0);
+                    let grip = Rect::new(card_row.x + 4.0, cy - 12.0, 21.0, 24.0);
                     let dot = Rect::new(grip.right() + 3.0, cy - 11.0, 22.0, 22.0);
-                    let switch = Rect::new(card_box.right() - 44.0, cy - 10.0, 36.0, 20.0);
+                    let switch = Rect::new(card_row.right() - 44.0, cy - 10.0, 36.0, 20.0);
                     let rgb = swatch(&row.text, pal.accent);
                     p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
                     p.rbox(Rect::new(dot.cx() - 7.0, cy - 7.0, 14.0, 14.0), 7.0, rgb);
@@ -1315,13 +1336,13 @@ impl Page {
                             (Action::Default, icons::STAR, row.index == 0, true),
                             (Action::Reminders, icons::BELL, true, true),
                             (Action::Edit, icons::EDIT, true, true),
-                            (Action::Down, icons::DOWN, card_box.w >= 390.0, down),
-                            (Action::Up, icons::UP, card_box.w >= 390.0, up),
+                            (Action::Down, icons::DOWN, card_row.w >= 390.0, down),
+                            (Action::Up, icons::UP, card_row.w >= 390.0, up),
                         ] {
                             if !shown {
                                 continue;
                             }
-                            let w = if card_box.w < 310.0 { 19.0 } else { 24.0 };
+                            let w = if card_row.w < 310.0 { 19.0 } else { 24.0 };
                             let r = Rect::new(right - w, cy - 12.0, w, 24.0);
                             if enabled && pointer.is_some_and(|(x, y)| r.contains(x, y)) {
                                 p.rbox(r, 4.0, pal.on);

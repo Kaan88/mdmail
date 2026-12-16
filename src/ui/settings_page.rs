@@ -22,7 +22,7 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::settings::{ControlPress, FieldSuffix, Form, LayoutPreview, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, Toggle};
-use mdshared_ui::menu::{Item, MarkedItem};
+use mdshared_ui::menu::{Item, MarkedItem, Menu};
 use serde_json::{json, Value};
 
 mod account;
@@ -68,6 +68,7 @@ struct WrappedSetting {
     key: String,
     label_rows: usize,
     help_rows: usize,
+    pad_help: bool,
     dropdown: bool,
     above_control: bool,
     wrap_choice: bool,
@@ -118,6 +119,14 @@ pub(super) const CARD_RADIUS: f32 = mdshared_ui::settings::INLINE_CARD_RADIUS;
 const FORM_HELP_SIZE: f32 = 11.5;
 // The toolkit reserves at least 34 logical pixels for each in-card note row.
 const NOTE_ROW_HEIGHT: f32 = 34.0;
+const WRAPPED_HELP_TOP: f32 = 1.0;
+const WRAPPED_HELP_BOTTOM: f32 = 5.0;
+
+fn boxed_help_rows(height: f32) -> (usize, bool) {
+    let rows = (height / NOTE_ROW_HEIGHT).ceil();
+    let needs_padding = rows > 0.0 && height + WRAPPED_HELP_TOP + WRAPPED_HELP_BOTTOM > rows * NOTE_ROW_HEIGHT;
+    (rows as usize, needs_padding)
+}
 
 /// The section card fill shared by Appearance (`mdshared_ui::settings::Form`) and every
 /// custom-drawn settings card or overlay: white/field on light themes, bar on dark themes.
@@ -504,6 +513,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     Some(match r.kind.as_str() {
         "wrapped-filter-toolbar" => Row::header(" "),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" if r.text == "section" => Row::header(" "),
+        "wrapped-help" if r.text == "padded" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "folder-swatches" =>
             Row::text(NOTE_ID | id, String::new(), String::new()),
         "empty" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
@@ -1572,6 +1582,11 @@ impl Page {
                 let section_tag = if matches!(rows[i].kind.as_str(), "section" | "calendar-heading") { "section" } else { "" };
                 let block = |kind: &str, count: usize, text: &str, help: &str| {
                     let mut row = row_of(kind, String::new(), text, help, section_tag);
+                    if kind == "wrapped-help" && layout.pad_help {
+                        // The toolkit's help-height row reserves the extra padding while the
+                        // paragraph is painted over the otherwise empty row.
+                        row.text = "padded".into();
+                    }
                     row.index = count as i32;
                     std::iter::once(row).chain((1..count).map(|_| row_of("wrapped-space", String::new(), "", "", section_tag))).collect::<Vec<_>>()
                 };
@@ -2064,7 +2079,7 @@ impl Page {
                     .map(|&(id, title)| (title, id)));
             }
             // a read-only value and a note (toolkit Form row marks)
-            if matches!(row.kind.as_str(), "value" | "empty") {
+            if matches!(row.kind.as_str(), "value" | "empty") || (row.kind == "wrapped-help" && row.text == "padded") {
                 if let Some(id) = control.as_ref().and_then(Row::id) {
                     if id & VALUE_ID != 0 { self.form.show_as_value(id); }
                     else { self.form.show_as_note(id); }
@@ -3913,22 +3928,26 @@ impl Page {
                 let help = self.wrapped_help(row);
                 let help_fits = p.measure(Face::Ui, 11.5, &help).ceil() <= side;
                 if !wrap_choice && label_fits && ((!boxed_page && !filter_size) || help_fits) {
-                    return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, dropdown, above_control: false, wrap_choice });
+                    return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, pad_help: false, dropdown, above_control: false, wrap_choice });
                 }
                 let note_rows = |h: f32| ((h + 6.0) / 30.0).ceil() as usize;
                 // Reserve room for the longest wrapped value, so changing the choice doesn't move the control.
                 let value_height = if wrap_choice {
                     3.0 + row.options.iter().map(|option| height(p, option, 13.0)).fold(0.0, f32::max)
                 } else { 0.0 };
+                let (help_rows, pad_help) = if help.is_empty() {
+                    (0, false)
+                } else {
+                    let room = (width - 30.0 - indent).max(1.0);
+                    let size = if boxed_page { FORM_HELP_SIZE } else { 12.0 };
+                    let h = p.paragraph_height_wrapped(Face::Ui, size, room, &help, mdshared_ui::gfx::Wrap::Anywhere);
+                    if boxed_page { boxed_help_rows(h) } else { (note_rows(h), false) }
+                };
                 return Some(WrappedSetting {
                     key: row.key.clone(),
                     label_rows: if label_fits && !wrap_choice { 0 } else { note_rows(height(p, &row.label, 13.0) + value_height) },
-                    help_rows: if help.is_empty() { 0 } else {
-                        let room = (width - 30.0 - indent).max(1.0);
-                        let size = if boxed_page { FORM_HELP_SIZE } else { 12.0 };
-                        let h = p.paragraph_height_wrapped(Face::Ui, size, room, &help, mdshared_ui::gfx::Wrap::Anywhere);
-                        if boxed_page { (h / NOTE_ROW_HEIGHT).ceil() as usize } else { note_rows(h) }
-                    },
+                    help_rows,
+                    pad_help,
                     dropdown,
                     above_control: false,
                     wrap_choice,
@@ -3943,6 +3962,7 @@ impl Page {
                     key,
                     label_rows: 0,
                     help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, width, &desc, wrap) + 4.0) / 39.0).ceil() as usize,
+                    pad_help: false,
                     dropdown: false,
                     above_control: false,
                     wrap_choice: false,
@@ -3961,6 +3981,7 @@ impl Page {
                         key: row.key.clone(),
                         label_rows: 0,
                         help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0) / 38.0).ceil() as usize,
+                        pad_help: false,
                         dropdown: false,
                         above_control: false,
                         wrap_choice: false,
@@ -3973,6 +3994,7 @@ impl Page {
                         key: row.key.clone(),
                         label_rows: 0,
                         help_rows: ((p.paragraph_height(Face::Ui, 12.0, available, &desc) + 4.0) / 38.0).ceil() as usize,
+                        pad_help: false,
                         dropdown: false,
                         above_control: false,
                         wrap_choice: false,
@@ -4010,6 +4032,7 @@ impl Page {
                     // Each in-card note row reserves at least 34 logical pixels.
                     label_rows: blocks(height(p, &row.label, 13.0) + if help.is_empty() { 0.0 } else { height(p, &help, 12.0) + 3.0 }),
                     help_rows: 0,
+                    pad_help: false,
                     dropdown,
                     above_control,
                     wrap_choice: false,
@@ -4019,6 +4042,7 @@ impl Page {
                 key: row.key.clone(),
                 label_rows: if stack_label { blocks(height(p, &row.label, 13.0)) } else { 0 },
                 help_rows: if wrap_help { blocks(height(p, &help, 12.0)) } else { 0 },
+                pad_help: false,
                 dropdown: choices + 32.0 > width,
                 above_control,
                 wrap_choice: false,
@@ -4031,7 +4055,8 @@ impl Page {
     }
 
     fn wrap_boxed_help(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<WrappedSetting> {
-        if !matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "text" | "password" | "meter" | "identity" | "contacts-item")
+        let inline_editor = row.kind == "textarea" && self.tab_id() == settings::page::VACATION && vacation::inline_editor(&row.key);
+        if !(inline_editor || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "text" | "password" | "meter" | "identity" | "contacts-item"))
             || self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row)
         {
             return None;
@@ -4043,7 +4068,7 @@ impl Page {
             let width = (rect.w - 2.0 * pad).max(1.0);
             return (p.measure(Face::Ui, 13.0, &row.label).ceil() > width).then(|| {
                 let h = p.paragraph_height_wrapped(Face::Ui, 13.0, width, &row.label, mdshared_ui::gfx::Wrap::Anywhere);
-                WrappedSetting { key, label_rows: (h / NOTE_ROW_HEIGHT).ceil() as usize, help_rows: 0,
+                WrappedSetting { key, label_rows: (h / NOTE_ROW_HEIGHT).ceil() as usize, help_rows: 0, pad_help: false,
                     dropdown: false, above_control: false, wrap_choice: false }
             });
         }
@@ -4061,7 +4086,8 @@ impl Page {
         if p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width { return None; }
         let width = (rect.w - left - pad).max(1.0);
         let height = p.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE, width, &help, mdshared_ui::gfx::Wrap::Anywhere);
-        Some(WrappedSetting { key, label_rows: 0, help_rows: (height / NOTE_ROW_HEIGHT).ceil() as usize,
+        let (help_rows, pad_help) = boxed_help_rows(height);
+        Some(WrappedSetting { key, label_rows: 0, help_rows, pad_help,
             dropdown: false, above_control: false, wrap_choice: false })
     }
 
@@ -4085,10 +4111,53 @@ impl Page {
         }
     }
 
+    /// Match the toolkit's choice and reported-menu placement using the same menu layout.
+    fn choice_popup_rect(&self, p: &mut Painter, body: Rect) -> Option<Rect> {
+        let i = self.form_row_index(self.form.focus_id()?)?;
+        let fi = self.form_index(i)?;
+        let row = &self.rows[i];
+        let mut menu = if self.wrapped_for_row(row).is_some_and(|layout| layout.wrap_choice) {
+            let anchor = self.form.slot_rect(fi, Slot::More);
+            let items = row.options.iter().enumerate().map(|(i, label)| Item::new(i, label)).collect();
+            Menu::new(items, anchor.x, anchor.bottom() + 4.0, false).around(anchor).min_width(anchor.w)
+        } else if let Row::Choice { options, value, .. } = self.form.rows().get(fi)? {
+            let anchor = self.form.control_rect(fi);
+            let items = options.iter().enumerate().map(|(i, label)| Item::new(i, label).checked(i == *value)).collect();
+            Menu::new(items, anchor.right(), anchor.bottom() + 4.0, true)
+        } else {
+            return None;
+        };
+        menu.place_in(p, body);
+        Some(menu.rect())
+    }
+
     fn draw_wrapped_settings(&self, p: &mut Painter, pal: &Palette, body: Rect, in_card: bool) {
+        let popup_open = in_card && self.dropdown_open();
+        if let Some(popup) = popup_open.then(|| self.choice_popup_rect(p, body)).flatten() {
+            // The form has already painted the popup. Draw the underlying copy in the four
+            // exposed bands, keeping each paragraph's original position and line breaks.
+            let menu = popup.inset(-p.px());
+            let left = menu.x.clamp(body.x, body.right());
+            let right = menu.right().clamp(body.x, body.right());
+            let top = menu.y.clamp(body.y, body.bottom());
+            let bottom = menu.bottom().clamp(body.y, body.bottom());
+            for band in [
+                Rect::new(body.x, body.y, body.w, top - body.y),
+                Rect::new(body.x, bottom, body.w, body.bottom() - bottom),
+                Rect::new(body.x, top, left - body.x, bottom - top),
+                Rect::new(right, top, body.right() - right, bottom - top),
+            ].into_iter().filter(|band| band.w > 0.0 && band.h > 0.0) {
+                self.draw_wrapped_rows(p, pal, band, in_card, false);
+            }
+        } else {
+            self.draw_wrapped_rows(p, pal, body, in_card, popup_open);
+        }
+    }
+
+    fn draw_wrapped_rows(&self, p: &mut Painter, pal: &Palette, body: Rect, in_card: bool, unknown_popup: bool) {
         let clip = p.clip(body);
         let fill = card_fill(pal);
-        let popup_anchor = (in_card && self.dropdown_open()).then(|| {
+        let popup_anchor = unknown_popup.then(|| {
             let row_idx = self.form.focus_id().and_then(|id| self.form_row_index(id))?;
             let fi = self.form_index(row_idx)?;
             let ctrl = self.form.control_rect(fi);
@@ -4130,7 +4199,7 @@ impl Page {
                         row_clip = Some(p.clip(Rect::new(rect.x, rect.y, avail_w, last.bottom() - rect.y)));
                     }
                 }
-            } else if in_card && self.dropdown_open() {
+            } else if unknown_popup {
                 continue;
             }
             let wrap = mdshared_ui::gfx::Wrap::Anywhere;
@@ -4157,7 +4226,7 @@ impl Page {
                 let left = if i > 0 && catalog::dependency(&self.rows[i - 1].key).is_some() {
                     mdshared_ui::settings::INLINE_CHILD_INDENT
                 } else { pad };
-                (rect.x + left, rect.y + 1.0, (rect.w - left - pad).max(1.0))
+                (rect.x + left, rect.y + WRAPPED_HELP_TOP, (rect.w - left - pad).max(1.0))
             } else if in_card {
                 (rect.x + 14.0, rect.y + 4.0, (rect.w - 28.0).max(1.0))
             } else {
@@ -7792,6 +7861,18 @@ b@x.org
                     let sort = page.row_rect_for_key("sortContactsByLastName").unwrap();
                     assert_eq!(order.h, sort.h, "Order preview uses the same padding as the surrounding rows");
                 }
+                if tab == settings::page::FOLDERS {
+                    let i = page.row_by_key(tab, "nestedTags").unwrap() + 1;
+                    let help = &page.rows[i];
+                    assert_eq!(help.kind, "wrapped-help");
+                    let first = page.row_rect_of(i).unwrap();
+                    let last = page.row_rect_of(i + help.index as usize - 1).unwrap();
+                    let height = Painter::new(&mut bmp, &mut gfx, 1.0).paragraph_height_wrapped(
+                        Face::Ui, FORM_HELP_SIZE, first.w - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X,
+                        &help.label, mdshared_ui::gfx::Wrap::Anywhere);
+                    assert!(first.y + WRAPPED_HELP_TOP + height + WRAPPED_HELP_BOTTOM <= last.bottom(),
+                        "{theme}: wrapped tag help needs padding above the divider");
+                }
                 if matches!(tab, settings::page::CALENDAR | settings::page::VACATION) {
                     let key = if tab == settings::page::CALENDAR { "defaultEventLength" } else { vacation::FORWARD_TO };
                     let i = page.row_by_key(tab, key).unwrap();
@@ -7799,6 +7880,42 @@ b@x.org
                     assert_eq!(page.rows[i + 1].label, page.wrapped_help(&page.rows[i]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn downward_dropdown_keeps_wrapped_help_beside_and_below_it() {
+        let _scope = settings::CacheScope::new();
+        let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
+        let (w, h) = (580, 2000);
+        let body = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let pal = mdshared_ui::theme::LIGHT;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let paint = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx| {
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, body, &Metrics::DEFAULT, false, &mut Animator::new());
+            bmp
+        };
+        let before = paint(&mut page, &mut gfx);
+        let i = page.row_by_key(settings::page::CALENDAR, "defaultEventLength").unwrap();
+        let anchor = page.control_rect_of(i, None).unwrap();
+        page.press(anchor.cx(), anchor.cy(), Mods::default(), 1);
+        page.release(anchor.cx(), anchor.cy());
+        assert!(page.dropdown_open());
+        let mut after = paint(&mut page, &mut gfx);
+        let form_body = page.form.body_rect();
+        let popup = page.choice_popup_rect(&mut Painter::new(&mut after, &mut gfx, 1.0), form_body).unwrap();
+        assert!(popup.y >= anchor.bottom(), "exercise a dropdown that opens below its control");
+        for beside in [true, false] {
+            let band = page.rows.iter().enumerate().filter(|(_, r)| is_card_wrapped(r) && r.kind == "wrapped-help")
+                .filter_map(|(i, _)| page.row_rect_of(i))
+                .find(|r| if beside { r.y > popup.y && r.y + 20.0 < popup.bottom() }
+                    else { r.y > popup.bottom() + 18.0 && r.bottom() < h as f32 })
+                .expect("wrapped help outside the popup");
+            let sample = Rect::new(band.x + 14.0, band.y + 2.0, 80.0, 16.0);
+            assert!(sample.right() < popup.x);
+            assert!(rect_has_rgb(&before, w, h, sample, pal.muted, 8));
+            assert!(rect_has_rgb(&after, w, h, sample, pal.muted, 8), "wrapped help disappeared at {sample:?}");
         }
     }
 
@@ -7919,23 +8036,29 @@ b@x.org
                             }
                         }
 
-                        // 2) Verify standalone cards on Calendar and Filters use card_fill, align with col.x,
-                        //    do not overlap, and have page-coloured separation (no nested outer box).
+                        // 2) Verify the Calendar box's full-width dividers and the individual Filters cards.
                         if tab == settings::page::CALENDAR {
-                            let mut prev_card: Option<Rect> = None;
+                            let mut previous: Option<Rect> = None;
                             for cr in page.calendar.card_rects() {
                                 saw_card = true;
                                 assert!((cr.x - col.x).abs() <= 1.0 && (cr.w - col.w).abs() <= 1.0,
-                                    "calendar {w}x{h} {font_size} dark={dark}: card {cr:?} misaligned with col {col:?}");
-                                if let Some(prev) = prev_card {
-                                    assert!(cr.y >= prev.bottom() - 0.5, "calendar cards overlap: {prev:?} vs {cr:?}");
+                                    "calendar {w}x{h} {font_size} dark={dark}: row {cr:?} misaligned with col {col:?}");
+                                if let Some(prev) = previous {
+                                    assert!((cr.y - prev.bottom()).abs() <= 0.5, "calendar rows should meet at their divider");
+                                    if cr.y > body.y + 2.0 && cr.y < body.bottom() - 2.0 {
+                                        for x in [cr.x + 2.0, cr.cx(), cr.right() - 5.0] {
+                                            let sample = scale_rect(Rect::new(x, cr.y - 1.0, 3.0, 1.5), zoom);
+                                            assert!(rect_has_rgb(&bmp, w, h, sample, pal.line, 8),
+                                                "calendar {w}x{h} {font_size} dark={dark}: divider missing at {sample:?}");
+                                        }
+                                    }
                                 }
                                 if cr.y + 6.0 >= body.y && cr.bottom() <= body.bottom() {
                                     let sample = scale_rect(Rect::new(cr.x + 3.0, cr.y + 3.0, 5.0, 5.0), zoom);
                                     assert!(rect_has_rgb(&bmp, w, h, sample, card, 6),
-                                        "calendar {w}x{h} {font_size} dark={dark}: standalone card missing card_fill {card:?}");
+                                        "calendar {w}x{h} {font_size} dark={dark}: calendar box missing card_fill {card:?}");
                                 }
-                                prev_card = Some(cr);
+                                previous = Some(cr);
                             }
                         }
                         if tab == settings::page::FILTERS {
