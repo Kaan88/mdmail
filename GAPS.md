@@ -308,6 +308,8 @@ planned, or delete it:
 
 ## Later (0.16.0 reviews, 2026-12-14)
 
+- **Stopping Servo at quit (#101 review):** if Servo takes longer than 3 s to stop, mdmail still exits through the library's C++ destructors, so the old Linux crash could return (`src/ui/mod.rs:175`); the last `join()` has no time limit (`src/ui/webview/servo.rs:1123`); `stop()` hides a panic during teardown (`engines/servo/src/lib.rs:30`); the twenty-card engine test does not call `stop`, and the child-process test has no deadline.
+- **macOS Cmd+Q skips the normal quit (#101 review):** the system menu's Quit calls `terminate:` directly, past mdmail's own quit steps. Check whether a draft, a settings change or a queued write can be lost, and route it through the normal quit.
 - **Servo reader (#73 review r2):** the 15 s start-up timeout can switch Servo off for the session if a slow shell becomes ready just after it fires (`src/ui/webview/win_servo.rs:221`); the status probe can still say "starting" after the view failed (`src/ui/webview/servo.rs:154`); the teardown test may drop the view before its first load (`engines/servo/tests/engine.rs:187`); the bench times the first message after `open` returns, leaving out Servo's start-up, and labels runs by the requested engine (`tools/servo-desktop-check.py:843`, `:845`). Drag-select copy fails in the desktop check on both engines.
 - **Narrow reader (#76 review r4):** reopening a kept conversation can apply a stale read mark to a card from another folder (`src/ui/window.rs:2748`); the reopen test stops before timer scheduling and receipt dispatch.
 

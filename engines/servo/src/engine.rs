@@ -215,10 +215,11 @@ struct View {
 }
 
 struct Engine {
+    /// Dropped before `servo` so every WebView and rendering context is gone before Servo tears down.
+    views: HashMap<u64, View>,
     servo: Servo,
     host: abi::Host,
     queue: Queue,
-    views: HashMap<u64, View>,
     next: u64,
     tokens: u64,
 }
@@ -261,15 +262,26 @@ pub fn start(host: abi::Host) -> bool {
     servo.set_delegate(Rc::new(GlobalDelegate));
     ENGINE.with(|e| {
         *e.borrow_mut() = Some(Engine {
+            views: HashMap::new(),
             servo,
             host,
             queue: Rc::default(),
-            views: HashMap::new(),
             next: 1,
             tokens: 0,
         })
     });
     true
+}
+
+/// Drops all remaining views and shuts down Servo on this thread.
+///
+/// Idempotent: calling when Servo was never started or already stopped is a no-op.
+pub fn stop() {
+    let gone = ENGINE.with(|e| e.try_borrow_mut().ok().and_then(|mut e| e.take()));
+    if let Some(mut engine) = gone {
+        engine.views.clear();
+        drop(engine);
+    }
 }
 
 pub fn spin() {

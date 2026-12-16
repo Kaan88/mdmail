@@ -6,6 +6,7 @@ use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::Item, theme::Palette};
 use serde_json::Value;
 
 pub(super) const COLUMN: f32 = 720.0;
+pub(crate) const FOLDERS_HEADING: &str = "folders.your-folders";
 pub(crate) const NEW_FOLDER: &str = "folders.new";
 pub(crate) const NEW_TAG: &str = "folders.tag.new";
 pub(crate) const CANCEL: &str = "folders.cancel";
@@ -259,7 +260,7 @@ impl Page {
         out
     }
 
-    pub(super) fn prepare_folder_rows(&self, source: Vec<SettingRow>) -> Vec<SettingRow> {
+    pub(super) fn prepare_folder_rows(&self, source: Vec<SettingRow>, appearance_note: Option<&str>) -> Vec<SettingRow> {
         if !self.query.is_empty() { return source; }
         let boxes = self.folder_boxes();
         let cache = self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
@@ -274,15 +275,17 @@ impl Page {
             }
             out.extend(get("server.rule.reload"));
         }
-        let folder_help = if self.srv.is_none() {
-            "Your folders are on your mail server. Sign in to an account to create, rename and delete them."
+        let folder_help: String = if self.srv.is_none() {
+            "Your folders are on your mail server. Sign in to an account to create, rename and delete them.".into()
         } else if self.server_loading {
-            "Reading folders from your mail server…"
+            "Reading folders from your mail server…".into()
+        } else if let Some(note) = appearance_note {
+            format!("Create, rename, move and delete folders. Click a folder icon to change it. {note}")
         } else {
-            "Create, rename, move and delete folders. Click a folder icon to change it."
+            "Create, rename, move and delete folders. Click a folder icon to change it.".into()
         };
         let folder_heading = if show_folders { format!("Your folders  ·  {}", boxes.len()) } else { "Your folders".into() };
-        out.push(row("section", "", &folder_heading, folder_help, ""));
+        out.push(row("section", FOLDERS_HEADING, &folder_heading, &folder_help, ""));
         if show_folders {
             out.push(row("button", NEW_FOLDER, "Create a folder", "Add a top-level folder or subfolder.", "New folder"));
         }
@@ -570,7 +573,7 @@ impl Page {
                     }
                 }
                 let max = (end - label_x).max(0.0);
-                let help = self.scope_help(&row.key, &row.desc);
+                let help = (row.kind != FOLDER_CARD).then(|| self.scope_help(&row.key, &row.desc)).flatten();
                 let help = help.as_deref().unwrap_or(&row.desc);
                 let top = if help.is_empty() { left.cy() } else { left.cy() - 8.0 };
                 p.text(Face::Semibold, 13.0, label_x, top, &row.label, pal.text, max);
