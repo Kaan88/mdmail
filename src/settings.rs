@@ -1565,14 +1565,15 @@ impl Settings {
                 out.push(text("button", "backup.mail.mbox", "Save all mail as MBOX files", "One .mbox file per mail folder that has messages, in a new \"Mail export\" folder inside the folder you choose.", "Save"));
             }
             "backup" => {
-                out.push(row("section", "", "Fix problems", "When mail, contacts or settings look wrong or out of date."));
+                out.push(row("section", "", "Fix problems", "Use these actions if mail, contacts or settings look out of date."));
                 // Bulwark clearCachedData (S-keyless-063)
                 out.push(text("button", "cache.refresh", "Refresh cached data", "Reload contacts, calendars and folders from the server. You stay signed in.", "Refresh"));
                 if indexing || write_failure().is_some() {
-                    out.push(text("button", "settings.retry", "Save settings again", "The last change could not be written to the settings file. Try again now.", "Save"));
+                    out.push(text("button", "settings.retry", "Save settings again", "The last change could not be written to the settings file. Try saving again.", "Save"));
                 }
-                out.push(text("button", "backup.reset", "Reset settings", "Puts every setting back to its default. Your mail is not touched.", "Reset"));
-                out.push(row("section", "", "About", &format!("mdmail {}: mail, calendar and contacts for Stalwart.", crate::updater::VERSION)));
+                out.push(text("button", "backup.reset", "Reset settings", "Restore default settings. Your mail stays on the server.", "Reset\u{2026}"));
+                out.push(row("section", "", "About", ""));
+                out.push(text("value", "", "mdmail", "Mail, calendar and contacts for Stalwart.", &format!("Version {}", crate::updater::VERSION)));
                 out.extend(crate::desktop::settings_rows_for("about", self, indexing));
             }
             "admin" => {
@@ -2898,6 +2899,26 @@ mod bad_file_tests {
         }
         assert_eq!(str_pref("where", ""), "outer", "the outer scope's cache is back");
         assert_eq!(path(), outer.file(), "and its file");
+    }
+
+    #[test]
+    fn troubleshooting_offers_save_again_only_after_a_failed_write() {
+        let _files = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = CacheScope::new();
+        let keys = |s: &Settings| s.rows_with(page::TROUBLESHOOTING, &Config::default(), &Account::default(), &mut |_, rows| rows).iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let mut s = Settings::load();
+        assert_eq!(keys(&s), ["", "cache.refresh", "backup.reset"]);
+        std::fs::create_dir_all(scope.file()).unwrap();
+        s.remember("timeFormat", json!("12h"));
+        assert!(write_failure().is_some());
+        let rows = s.rows_with(page::TROUBLESHOOTING, &Config::default(), &Account::default(), &mut |_, rows| rows);
+        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["", "cache.refresh", "settings.retry", "backup.reset"]);
+        let retry = &rows[2];
+        assert_eq!((retry.label.as_str(), retry.text.as_str(), retry.desc.as_str()), ("Save settings again", "Save",
+            "The last change could not be written to the settings file. Try saving again."));
+        std::fs::remove_dir_all(scope.file()).unwrap();
+        assert!(retry_save().is_ok());
+        assert_eq!(keys(&s), ["", "cache.refresh", "backup.reset"]);
     }
 
     #[test]

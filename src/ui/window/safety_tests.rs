@@ -244,3 +244,13 @@ fn a_folder_drops_undo_writes_back_only_what_the_drop_changed() {
     let back = super::folder_menu::old_places(&boxes, &patches);
     assert_eq!(back, vec![("b".to_string(), json!({"parentId": "a"})), ("a".to_string(), json!({"sortOrder": 1}))]);
 }
+
+#[test]
+fn the_reset_question_names_what_happens_and_keeps_both_buttons() {
+    let sh = Shell::new(true);
+    let (title, text, yes) = sh.ask_words(&Ask::SettingsReset);
+    assert_eq!(title, "Reset all settings?");
+    assert!(text.contains("restores the defaults") && text.contains("turns Settings sync back on"), "{text}");
+    assert!(text.contains("Other devices can receive the defaults"), "{text}");
+    assert_eq!((yes, Ask::SettingsReset.cancel_label()), ("Reset", "Cancel"));
+}

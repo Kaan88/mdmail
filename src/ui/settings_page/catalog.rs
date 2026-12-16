@@ -68,7 +68,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Standard folder roles", "inbox drafts sent trash archive spam junk"),
         ],
         settings::page::COMPOSING => &[("Email templates", "templates new template edit template delete template save template placeholders favourite Bulwark")],
-        settings::page::RECOVERY => &[("Recover deleted items", "restore recoverable messages deleted mail load more sign in again")],
+        settings::page::RECOVERY => &[("Recoverable items", "recover deleted items restore recoverable messages events contacts files filter scripts archive deleted mail older items load more sign in again")],
         settings::page::CALENDAR => &[
             ("Your calendars", "new calendar create calendar name colour color show in calendar default calendar set as default delete calendar default reminders timed all-day drag reorder sort order"),
             ("Views & hours", "calendar views working hours first day of week"),
@@ -537,6 +537,7 @@ impl<'a> Scopes<'a> {
         if page_id == settings::page::AI && ai_memory_tab {
             return Some(self.ai_memory_statement(viewed_login, viewed_email));
         }
+        if let Some(statement) = super::small_pages::statement(page_id) { return Some(statement); }
         self.page_scope(page_id, rows).map(Scope::page_statement)
     }
 

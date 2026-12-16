@@ -105,11 +105,12 @@ pub fn start_at_login_shown(p: &settings::Settings) -> bool {
 }
 
 /// The Updates section of About; outside the default profile only a note (see `updater::enabled`).
-fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::SettingRow> {
+pub(crate) fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::SettingRow> {
     let mut out = vec![];
     let toggle = |key: &str, label: &str, desc: &str, on: bool| { let mut r = row("toggle", key, label, desc); r.on = on; r };
     if !enabled {
-        out.push(row("section", "", "Updates", "This profile does not update mdmail. The default profile checks for updates and installs them."));
+        out.push(row("section", "", "Updates", ""));
+        out.push(row("value", "", "The default profile checks for and installs updates.", ""));
         return out;
     }
     out.push(row("section", "", "Updates", ""));
@@ -118,15 +119,11 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
     #[cfg(unix)]
     {
         let (button, label, status) = updater::about();
-        let mut r = row("button", button, "Updates", &format!("mdmail {} · {status}", updater::VERSION));
+        let mut r = row("button", button, "Updates", &status);
         r.text = s(label);
         out.push(r);
     }
-    let update_help = if cfg!(windows) {
-        "Checks every few hours and downloads new versions in the background. Nothing installs until you say so."
-    } else {
-        "Checks at launch and every few hours. Choose an available update to download and install it."
-    };
+    let update_help = "Check in the background every few hours. Installation requires your approval.";
     out.push(toggle("desktop.autoUpdate", "Check for updates automatically", update_help, p.bool("desktop.autoUpdate", true)));
     out
 }
@@ -147,7 +144,7 @@ fn windows_update_rows(out: &mut Vec<crate::ui_types::SettingRow>) {
     } else {
         updater::status_text(&st, kind)
     };
-    let mut r = row("button", button, "Updates", &format!("mdmail {} · {status}", updater::VERSION));
+    let mut r = row("button", button, "Updates", &status);
     r.text = s(label);
     out.push(r);
     if ready && !approved {
@@ -217,8 +214,8 @@ mod tests {
         assert_eq!(about, ["", "desktop.update.check", "desktop.autoUpdate"]);
         // another profile does not update: a note, no buttons or toggles
         let about: Vec<String> = about_rows(false, &p).iter().map(|r| r.key.to_string()).collect();
-        assert_eq!(about, [""]);
+        assert_eq!(about, ["", ""]);
         // (a test process runs under a throwaway profile)
-        assert_eq!(settings_rows("about", &p).len(), 1);
+        assert_eq!(settings_rows("about", &p).len(), 2);
     }
 }

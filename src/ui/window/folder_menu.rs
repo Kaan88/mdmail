@@ -1131,7 +1131,7 @@ impl Shell {
             Ask::ClaudeExecutable(path) => ("Approve this Claude executable?".into(),
                 format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
             Ask::SettingsReset => ("Reset all settings?".into(),
-                "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+                "This restores the defaults and turns Settings sync back on. Other devices can receive the defaults on their next sync.".into(), "Reset"),
             Ask::A11yReset => ("Reset accessibility settings?".into(),
                 crate::a11y::RESET_TEXT.into(), "Reset"),
             Ask::DeviceSyncReupload => ("Upload sync settings again?".into(),

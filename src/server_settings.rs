@@ -1039,7 +1039,7 @@ const ARCHIVE_PAGE: usize = 100;
 /// The archive's answer without an Enterprise licence (Stalwart v1.2.4
 /// `jmap/src/registry/mod.rs` assert_enterprise_object: forbidden, "only available in the
 /// Enterprise edition").
-pub const UNLICENSED: &str = "Recovering deleted items needs a Stalwart Enterprise licence, and this server has none.";
+pub const UNLICENSED: &str = "Recovering deleted items requires a Stalwart Enterprise licence.";
 
 fn unlicensed(err: &Value) -> bool {
     err["type"] == "forbidden" && ["description", "detail", "details"].iter()
@@ -1048,6 +1048,14 @@ fn unlicensed(err: &Value) -> bool {
 
 /// Why a page left the list for this session (settings-plan.md §3, L11), shown at the top of
 /// the page when a search or a link opens it anyway.
+/// Recover deleted items: its one section, and the plain line in its box when there is nothing to list.
+pub const RECOVER_HEADING: &str = "Recoverable items";
+const SIGNED_OUT_RECOVER: &str = "Sign in to check for recoverable items.";
+const NOTHING_TO_RECOVER: &str = "Nothing to recover. There are no recoverable items in the server\u{2019}s archive.";
+
+/// A line of plain text in a page's box.
+pub fn note(text: &str) -> SettingRow { row("value", "", text, "", "", false) }
+
 pub fn unavailable_note(reason: &str) -> SettingRow {
     row("section", "", "Not available on this server", reason, "", false)
 }
@@ -1107,7 +1115,7 @@ fn absorb_archived(k: &mut Cache, page: ArchivePage) {
 fn archived_parts(it: &Value) -> (String, &'static str, String) {
     let text = |k: &str| it[k].as_str().filter(|s| !s.is_empty()).map(String::from);
     match it["@type"].as_str().unwrap_or("Email") {
-        "CalendarEvent" => (text("title").unwrap_or_else(|| "(no title)".into()), "Event", crate::mail::parse_time(&it["startTime"]).map(|t| format!("starts {}", crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false))).unwrap_or_default()),
+        "CalendarEvent" => (text("title").unwrap_or_else(|| "(no title)".into()), "Event", crate::mail::parse_time(&it["startTime"]).map(|t| format!("Starts {}", crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false))).unwrap_or_default()),
         "ContactCard" => (text("name").unwrap_or_else(|| "(no name)".into()), "Contact", String::new()),
         "FileNode" => (text("name").unwrap_or_else(|| "(no name)".into()), "File", String::new()),
         "SieveScript" => (text("name").unwrap_or_else(|| "(no name)".into()), "Filter script", String::new()),
@@ -1124,7 +1132,7 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
         "security" => ("Password & sign-in", "Your password, two-step sign-in and app passwords are kept on your mail server. Sign in to an account to change them."),
         "vacation" => ("Out of office", "The automatic reply is kept on your mail server. Sign in to an account to set it."),
         "filters" => ("Filters", "Sign in to see and change the filters for incoming mail."),
-        "recover" => ("Recover deleted items", "Your mail server keeps deleted messages for a while. Sign in to an account to put them back."),
+        "recover" => (RECOVER_HEADING, ""),
         "organize" => ("Your folders", "Your folders are on your mail server. Sign in to an account to create, rename and delete them."),
         "calendars" => ("Your calendars", "Sign in to an account to create, rename, colour and delete calendars."),
         "addressbooks" => ("Your address books", "Sign in to an account to create, rename and delete address books."),
@@ -1137,6 +1145,7 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
 /// security the API keys and Encryption at rest sections too, unavailable, with why.
 pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
     let mut out = vec![offline_note(part)?];
+    if part == "recover" { out.push(note(SIGNED_OUT_RECOVER)); }
     if part == "security" {
         out.push(row("section", "", "Sign-in", "Sign in to see how mdmail connects to your account.", "", false));
         out.push(row("section", "", "Two-step sign-in", "Sign in to manage verification codes for your account.", "", false));
@@ -1159,7 +1168,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         match tab {
             "security" => return offline_rows(tab),
             "vacation" => return Some(crate::ui::settings_page::vacation::demo_rows(&k)),
-            "recover" => return Some(vec![row("empty", "", "Nothing to recover", "Sign in to check for recoverable messages.", "archive", false)]),
+            "recover" => return Some(vec![row("section", "", RECOVER_HEADING, "", "", false), note(SIGNED_OUT_RECOVER)]),
             _ => {}
         }
     }
@@ -1171,6 +1180,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         if tab == "addresses" && !k.ids_loaded && k.identities.is_empty() {
             out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
         }
+        if tab == "recover" { out.push(row("section", "", RECOVER_HEADING, "", "", false)); }
         out.push(row("value", "", "Could not load from the server", &k.error, "", false));
         // Filters has its own Retry below; every other server page reads again from here
         if tab != "filters" { out.push(row("button", "server.rule.reload", "This page", "Read this page from the server again.", "Retry", false)); }
@@ -1222,24 +1232,21 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
         "recover" => {
             let empty = k.error.is_empty() && k.archived.is_empty() && !k.archived_oauth;
-            out.push(row("section", "", "Recover deleted items", "", "", false));
+            if k.error.is_empty() { out.push(row("section", "", RECOVER_HEADING, "", "", false)); }
             if k.archived_oauth {
-                out.push(row("value", "", "Not available with this sign-in", "Your server only lets a password or app-password sign-in see its archive of deleted items. You signed in with your browser. Sign in again with your password or an app password to recover items.", "", false));
-                out.push(row("button", crate::security::SIGN_IN_AGAIN_KEY, "Sign in again", "Signs you out here, then sign in with a password or an app password.", "Sign in again", false));
+                out.push(row("button", crate::security::SIGN_IN_AGAIN_KEY, "Not available with this sign-in", "Use your password or an app password to open this server\u{2019}s archive.", "Sign in again\u{2026}", false));
             }
-            if empty {
-                out.push(row("empty", "", "Nothing to recover", "There are no recoverable items in the server’s archive.", "archive", false));
-            }
+            if empty { out.push(note(NOTHING_TO_RECOVER)); }
             for it in k.archived.iter() {
                 let id = it["id"].as_str().unwrap_or("");
                 let when = crate::mail::parse_time(&it["archivedAt"])
                     .map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false)).unwrap_or_default();
                 let (title, kind, detail) = archived_parts(it);
-                let desc = if detail.is_empty() { format!("{kind}  ·  deleted {when}") } else { format!("{kind}  ·  {detail}  ·  deleted {when}") };
+                let desc = if detail.is_empty() { format!("{kind} \u{b7} Deleted {when}") } else { format!("{kind} \u{b7} {detail} \u{b7} Deleted {when}") };
                 out.push(row("button", &format!("server.restore:{id}"), &title, &desc, "Restore", false));
             }
             if k.archived_more {
-                out.push(row("button", "server.recover.more", "Older items", "There are more deleted items on the server.", "Load more", false));
+                out.push(row("button", "server.recover.more", "Older items", "There are more deleted items in the archive.", "Load more", false));
             }
         }
         "calendars" => {
