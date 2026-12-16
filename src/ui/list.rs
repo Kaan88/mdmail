@@ -46,6 +46,18 @@ pub enum Hit {
     Heading(usize),
 }
 
+/// The new row of old row `i` across a rebuild: the row with its key, else (a similar-emails group
+/// that split or joined, or one that a message joined or left at either end, whose key changed)
+/// the row that now shows the message the old row opened, else any of the others it stood for.
+fn found_again(old_keys: &[String], old_members: &[Vec<String>], new_of: &HashMap<String, usize>, held: &HashMap<&str, usize>,
+    open: Option<&str>, i: usize) -> Option<usize> {
+    // the row that stood for the message the reader shows: the row that holds it now (a group
+    // that joined and split again leaves the selection where the reader is)
+    if let Some(&j) = open.filter(|o| old_members.get(i).is_some_and(|m| m.iter().any(|x| x == o))).and_then(|o| held.get(o)) { return Some(j); }
+    if let Some(&j) = old_keys.get(i).and_then(|k| new_of.get(k)) { return Some(j); }
+    old_members.get(i)?.iter().find_map(|id| held.get(id.as_str()).copied())
+}
+
 /// The key of a gap above the heading of a row's group (`HEAD` + the row's id).
 pub const HEAD: &str = "\u{0}head:";
 
@@ -99,6 +111,9 @@ pub struct MessageList {
     keep_top: bool,
     /// The scrollbar: its thumb drags, its track pages (`kit::scroll`).
     pub bar: super::kit::scroll::Scroll,
+    /// The message the reader shows (the window keeps it current): across a rebuild the row
+    /// that stood for it stays on the row that holds it now, however groups split and join.
+    pub open: Option<String>,
 }
 
 /// The host timer of the list's scrollbar repeat.
@@ -129,6 +144,7 @@ impl MessageList {
             sliding: false,
             keep_top: false,
             bar: super::kit::scroll::Scroll::new(BAR_TIMER),
+            open: None,
         }
     }
 
@@ -303,12 +319,20 @@ impl MessageList {
         // at the top, or on the way there (a slide pending or running): new mail slides in
         let at_top = self.sections.clamp_scroll(self.sections.scroll) <= 0.0 || self.slide.is_some() || self.sliding;
         let old_ids: Vec<String> = self.rows.iter().map(Mail::list_key).collect();
+        // what each old row stood for (its message, then a similar-emails group's others)
+        let old_members: Vec<Vec<String>> = self.rows.iter().map(|r| std::iter::once(r.id.clone()).chain(r.similar.iter().cloned()).collect()).collect();
         self.layout(rows);
         let new_of: HashMap<String, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.list_key(), i)).collect();
-        self.sel.remap(|i| old_ids.get(i).and_then(|id| new_of.get(id.as_str()).copied()));
+        let held: HashMap<&str, usize> = self.rows.iter().enumerate()
+            .flat_map(|(j, r)| std::iter::once(r.id.as_str()).chain(r.similar.iter().map(String::as_str)).map(move |id| (id, j))).collect();
+        let open = self.open.as_deref();
+        let found = |i: usize| found_again(&old_ids, &old_members, &new_of, &held, open, i);
+        self.sel.remap(found);
         if self.sel.is_empty() { self.checking = false; }
         if let Some((id, off)) = place {
-            if let Some(&r) = new_of.get(id.as_str()) {
+            let again = new_of.get(id.as_str()).copied()
+                .or_else(|| old_ids.iter().position(|k| *k == id).and_then(|i| found_again(&old_ids, &old_members, &new_of, &held, open, i)));
+            if let Some(r) = again {
                 let to = self.sections.top(self.entry_of_row[r]) + off;
                 self.sections.scroll = self.sections.clamp_scroll(to);
                 // new mail above a list that sat at its top: the view stays on what it showed for
@@ -453,6 +477,11 @@ impl MessageList {
     }
 
     /// The view has come within `MORE_AHEAD` rows of the end of what is loaded.
+    /// All the rows fit in the view (it has a height): nothing to scroll, so a wheel never moves it.
+    pub fn fits(&self) -> bool {
+        self.sections.view > 0.0 && self.sections.clamp_scroll(f64::MAX) <= 0.0
+    }
+
     pub fn near_end(&self) -> bool {
         let last = self.visible_rows().last().copied();
         !self.rows.is_empty() && last.is_some_and(|l| l + MORE_AHEAD >= self.rows.len())
@@ -640,6 +669,23 @@ impl RowAction {
             "delete" => Self::Delete, "star" => Self::Star, "markRead" => Self::Read,
             "archive" => Self::Archive, "tag" => Self::Tag, "spam" => Self::Spam, _ => return None,
         })
+    }
+
+    /// The control's tooltip: on a similar-emails group's row it names the whole group ("Archive
+    /// all 3"), as the action takes every message of it.
+    pub fn tip(self, row: &Mail) -> String {
+        let Some(n) = row.similar_count() else { return self.label(row).into() };
+        match self {
+            Self::Delete => format!("Delete all {n}"),
+            Self::Archive => format!("Archive all {n}"),
+            Self::Star if row.flagged => format!("Unstar all {n}"),
+            Self::Star => format!("Star all {n}"),
+            Self::Read if row.unread => format!("Mark all {n} as read"),
+            Self::Read => format!("Mark all {n} as unread"),
+            Self::Tag => format!("Tag all {n}"),
+            Self::Spam => format!("Report all {n} as spam"),
+            Self::More | Self::CopyCode => self.label(row).into(),
+        }
     }
 
     pub fn label(self, row: &Mail) -> &'static str {
@@ -1084,7 +1130,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let size = if r.h < 30.0 * m.text_scale.max(1.0) { m.text_small } else { m.text };
         let y = b.cy();
         let mx = if replace_status { right } else { compact_status(p, &pal, m, row, sx, right, y) };
-        p.text(strong, size, sender_x, y, &sender, sender_c, (sx.min(mx) - sender_x - 12.0).max(0.0));
+        sender_and_count(p, &pal, strong, size, sender_x, y, &sender, sender_c, (sx.min(mx) - sender_x - 12.0).max(0.0), row.similar_count());
         let room = (mx - sx).max(0.0);
         if room > 0.0 {
             let (text, hits) = subject();
@@ -1106,7 +1152,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // line 1: sender, the marks, the time
     let tw = p.text_right(Face::Ui, m.text_small, right, y1, &row.time, pal.muted);
     let mx = marks(p, &pal, row, right - tw - 6.0, y1, 19.0);
-    p.text(strong, m.text, sender_x, y1, &sender, sender_c, (mx - sender_x - 4.0).max(0.0));
+    sender_and_count(p, &pal, strong, m.text, sender_x, y1, &sender, sender_c, (mx - sender_x - 4.0).max(0.0), row.similar_count());
     let right = geo.right - if more { 30.0 } else { 0.0 };
     // line 2: subject and the conversation's size
     let mut sx = right;
@@ -1140,6 +1186,20 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     }
     let (text, hits) = preview();
     draw_hit_text(p, &pal, Face::Ui, m.text_secondary, x, y3, &text, pal.muted, px - x, &hits);
+}
+
+/// The sender, and for a similar-emails group the number of its messages after it ("no.reply 3",
+/// `crate::similar`): the name is cut with … before the count is.
+#[allow(clippy::too_many_arguments)]
+fn sender_and_count(p: &mut Painter, pal: &Palette, face: Face, size: f32, x: f32, y: f32, sender: &str, ink: Rgb, room: f32, count: Option<usize>) {
+    let Some(n) = count.map(|n| n.to_string()) else {
+        p.text(face, size, x, y, sender, ink, room);
+        return;
+    };
+    const GAP: f32 = 5.0;
+    let nw = p.measure(Face::Ui, size, &n);
+    let used = p.text(face, size, x, y, sender, ink, (room - nw - GAP).max(0.0));
+    p.text(Face::Ui, size, x + used + GAP, y, &n, pal.muted, nw.min((room - used - GAP).max(0.0)));
 }
 
 fn match_text<'a>(text: &'a str, segments: Option<&[(String, bool)]>, subject: bool)
@@ -1212,6 +1272,18 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_list_that_fits_its_view_says_so_and_asks_for_more_by_itself() {
+        let rows = |n: usize| (0..n).map(|i| Mail { id: format!("m{i}"), ..Default::default() }).collect::<Vec<_>>();
+        let mut l = MessageList::new(78.0, 28.0);
+        l.replace(rows(3));
+        assert!(!l.fits(), "no view height yet: unknown");
+        l.set_view(600.0);
+        assert!(l.fits(), "three rows in 600 px: the wheel cannot move it (a folded first page)");
+        l.replace(rows(40));
+        assert!(!l.fits());
+    }
 
     #[test]
     fn pr65_21_hover_action_opacity_tracks_arming_in_every_layout() {

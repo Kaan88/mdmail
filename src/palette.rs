@@ -71,6 +71,8 @@ pub struct Ctx {
     pub settings_tabs: Vec<(String, String)>,
     pub has_mail: bool,
     pub mail_many: bool,
+    /// The commands act on a whole similar-emails group: its answers go to the newest message.
+    pub mail_group: bool,
     /// The open message is a conversation (Expand all, Collapse all).
     pub conversation: bool,
     pub mail_unread: bool,
@@ -108,9 +110,11 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
             0 if x.has_mail => {
                 let g = "Mail";
                 if !x.mail_many {
-                    v.push(cmd("mail:reply", g, I_REPLY, "Reply", &k("r")));
-                    v.push(cmd("mail:reply-all", g, I_REPLYALL, "Reply all", &k("a")));
-                    v.push(cmd("mail:forward", g, I_FORWARD, "Forward", if x.single_keys { "f" } else { "Ctrl + Shift + G" }));
+                    let (reply, reply_all, forward) = if x.mail_group { ("Reply to newest", "Reply all to newest", "Forward newest") }
+                        else { ("Reply", "Reply all", "Forward") };
+                    v.push(cmd("mail:reply", g, I_REPLY, reply, &k("r")));
+                    v.push(cmd("mail:reply-all", g, I_REPLYALL, reply_all, &k("a")));
+                    v.push(cmd("mail:forward", g, I_FORWARD, forward, if x.single_keys { "f" } else { "Ctrl + Shift + G" }));
                 }
                 v.push(cmd("mail:archive", g, I_ARCHIVE, "Archive", &k("e")));
                 v.push(cmd("mail:delete", g, I_DELETE, "Delete", &k("#")));

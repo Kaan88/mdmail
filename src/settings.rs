@@ -875,7 +875,7 @@ const APPEARANCE: [Group; 7] = [
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 5] = [
-    ("Display", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
+    ("Display", "", &["disableThreading", crate::similar::KEY, "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
     ("Quick actions", "Choose the buttons that appear when you point at a message.", &["hoverAction:", "hoverActionsMode", "hoverActionsCorner"]),
     ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk"]),
     // Advanced (Settings > Message list hides it while "Show advanced settings" is off)
