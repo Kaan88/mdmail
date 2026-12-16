@@ -175,8 +175,9 @@ pub(super) fn caption_span(page: &Page, row: &SettingRow, fi: usize, rect: Rect)
     (x, (right - x - 4.0).max(0.0))
 }
 
-/// A card's name (an address wraps anywhere) and caption (by words) in `w`: their lines, and
-/// how much taller than the card's two lines they are (0 when both fit on one line).
+/// A card's name (an address wraps anywhere) and caption (by words, and inside a word too wide
+/// for `w`, such as a long address) in `w`: their lines, and how much taller than the card's two
+/// lines they are (0 when both fit on one line).
 pub(super) fn card_text(p: &mut Painter, row: &SettingRow, w: f32) -> (f32, f32, f32, f32) {
     let wrap = mdshared_ui::gfx::Wrap::Anywhere;
     let name_line = p.paragraph_height(Face::Semibold, 14.0, f32::INFINITY, &row.label);
@@ -184,7 +185,7 @@ pub(super) fn card_text(p: &mut Painter, row: &SettingRow, w: f32) -> (f32, f32,
         else { p.paragraph_height_wrapped(Face::Semibold, 14.0, w.max(1.0), &row.label, wrap) };
     let caption_line = p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &row.desc);
     let caption = if row.desc.is_empty() || p.measure(Face::Ui, 12.0, &row.desc).ceil() <= w { caption_line }
-        else { p.paragraph_height_wrapped(Face::Ui, 12.0, w.max(1.0), &row.desc, mdshared_ui::gfx::Wrap::Words) };
+        else { p.paragraph_height_wrapped(Face::Ui, 12.0, w.max(1.0), &row.desc, wrap) };
     (name_line, name, caption_line, caption)
 }
 
@@ -206,7 +207,12 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
     let clip = p.clip(body);
     let fill = card_fill(pal);
     for (i, row) in page.rows.iter().enumerate() {
-        let Some(rect) = page.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else { continue; };
+        let Some(rect) = page.row_rect_of(i) else { continue };
+        // a card's caption wrapped under its name takes the rows after it (`wrap_boxed_help`):
+        // the card is drawn while any of them shows, clipped to the body
+        let extra = if row.kind == "account-card" { page.wrapped_for_row(row).map_or(0, |l| l.help_rows) } else { 0 };
+        let last = if extra > 0 { page.row_rect_of(i + extra).unwrap_or(rect) } else { rect };
+        if last.bottom() <= body.y || rect.y >= body.bottom() { continue; }
         if row.kind == "account-card" {
             // The form's control span starts at whichever action is actually present; a card
             // with none gives the whole row to its name and caption.
@@ -215,9 +221,6 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
             let right = x + w + 4.0;
             let left = Rect::new(rect.x + 2.0, rect.y + 4.0, (right - rect.x - 2.0).max(0.0), (rect.h - 8.0).max(0.0));
             p.fill(left, fill);
-            // a caption wrapped under the name takes the rows after the card (`wrap_boxed_help`)
-            let extra = page.wrapped_for_row(row).map_or(0, |l| l.help_rows);
-            let last = page.row_rect_of(i + extra).unwrap_or(rect);
             if extra > 0 { p.fill(Rect::new(rect.x + 1.0, rect.bottom() - 1.0, (rect.w - 2.0).max(0.0), (last.bottom() - rect.bottom() - 3.0).max(0.0)), fill); }
             let avatar = Rect::new(rect.x + 14.0, rect.cy() - 14.0, 28.0, 28.0);
             let tint = if row.on { pal.accent } else { pal.muted };
@@ -229,7 +232,7 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
                 // the name and the caption wrap as `card_text` measured them
                 let (name_line, name, caption_line, _) = card_text(p, row, w);
                 p.paragraph_wrapped(Face::Semibold, 14.0, x, rect.cy() - 8.0 - name_line / 2.0, w, &row.label, pal.text, mdshared_ui::gfx::Wrap::Anywhere);
-                p.paragraph_wrapped(Face::Ui, 12.0, x, rect.cy() + 9.0 - caption_line / 2.0 + (name - name_line), w, &row.desc, pal.muted, mdshared_ui::gfx::Wrap::Words);
+                p.paragraph_wrapped(Face::Ui, 12.0, x, rect.cy() + 9.0 - caption_line / 2.0 + (name - name_line), w, &row.desc, pal.muted, mdshared_ui::gfx::Wrap::Anywhere);
             } else {
                 p.text(Face::Semibold, 14.0, x, rect.cy() - 8.0, &row.label, pal.text, w);
                 p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);

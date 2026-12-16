@@ -126,6 +126,19 @@ fn choice_index(row: &SettingRow) -> usize {
     (row.index.max(0) as usize).min(row.options.len().saturating_sub(1))
 }
 
+/// Where the option at `choice` of the options `before` is among the options `now`: the same
+/// position when the options are unchanged, else the one option that says the same; `None` when
+/// it is gone or not one of a kind (the row's own selection then stands).
+fn same_choice(before: &[String], choice: usize, now: &[String]) -> Option<usize> {
+    let label = before.get(choice)?;
+    if before == now { return Some(choice); }
+    let mut at = now.iter().enumerate().filter(|(_, option)| *option == label).map(|(i, _)| i);
+    match (at.next(), at.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
+}
+
 /// The inline form's style, as the settings mockups draw it (kit `.set-row`, `.seg.neutral`,
 /// `.dropdown`). The sizes are fixed; the colours follow the palette, so they are given when it
 /// is known (`draw_page`, every frame; a change of colour lays nothing out again).
@@ -426,6 +439,12 @@ struct LinesHeader {
     together: Option<f32>,
     /// The form control the keyboard was on when the header was last laid out.
     focus: Option<u32>,
+    /// The text field being typed in when the header was last laid out, a hash of its text
+    /// (never a copy: it may be a key) and the page's size and header height then: the header
+    /// makes way when any of them changes (a new field, an edit, a resize or another text
+    /// size), not on every frame the field keeps the keyboard (scrolling back up to the heading
+    /// then holds).
+    typing: Option<(u32, u64, [u32; 3])>,
     // Start with the editor's label and help in view. Scroll up to read the page heading.
     // Page headers (`from_top`) start at the top so the title and disclosure stay visible.
     from_end: f32,
@@ -2677,7 +2696,7 @@ impl Page {
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
         let chosen = match (&v, self.form_row_index(id)) {
             (FormValue::Choice(c), Some(i)) if self.rows[i].kind == "select" && !self.disabled.contains(&self.rows[i].key) =>
-                Some((self.rows[i].key.clone(), *c)),
+                Some((self.rows[i].key.clone(), *c, self.rows[i].options.clone())),
             _ => None,
         };
         let act = self.apply_value(id, v);
@@ -2685,11 +2704,16 @@ impl Page {
         // choice under its label with Change, `wrap_form_help`): a change the page keeps in
         // memory without reading its rows again (an editor's draft) still moves the row's
         // selection, so the caption, the menu's check and a later resize show what was chosen.
-        if let Some((key, choice)) = chosen.filter(|_| !matches!(act, Act::Say(_))) {
+        // The choice is found again by what it says, never by its old position: the handler may
+        // have built the row again with other options (a "Choose a folder" placeholder gone), and
+        // the old position then names another choice than the one stored.
+        if let Some((key, choice, before)) = chosen.filter(|_| !matches!(act, Act::Say(_))) {
             if let Some(i) = self.rows.iter().position(|r| r.key == key && r.kind == "select") {
-                if choice_index(&self.rows[i]) != choice && choice < self.rows[i].options.len() {
-                    self.rows[i].index = choice as i32;
-                    if self.wrapped_for(&key).is_some_and(|layout| layout.wrap_choice) { self.reflow_form(); }
+                if let Some(now) = same_choice(&before, choice, &self.rows[i].options) {
+                    if choice_index(&self.rows[i]) != now {
+                        self.rows[i].index = now as i32;
+                        if self.wrapped_for(&key).is_some_and(|layout| layout.wrap_choice) { self.reflow_form(); }
+                    }
                 }
             }
         }
@@ -4063,11 +4087,18 @@ impl Page {
         // the keyboard moved into the rows (Tab), or a field is being typed in: the header
         // makes way for them
         let focus = self.form.focus_id().filter(|_| self.kb && !self.find_focus);
-        let typing = self.form.focused_text_id().is_some() && !self.find_focus;
-        if together && ((focus.is_some() && focus != self.form_heading.focus) || typing) {
+        let typing = self.form.focused_text_id().filter(|_| !self.find_focus).map(|id| {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            if let Some(FormValue::Text(text)) = self.form.value(id) { text.hash(&mut hash); }
+            (id, hash.finish(), [page.w.to_bits(), page.h.to_bits(), unscrolled_top.to_bits()])
+        });
+        let typed = typing.is_some() && typing != self.form_heading.typing;
+        if together && ((focus.is_some() && focus != self.form_heading.focus) || typed) {
             self.form_heading.from_end = (unscrolled_top - page.y).max(0.0);
         }
         self.form_heading.focus = focus;
+        self.form_heading.typing = typing;
         let body_top = if together {
             // the whole header at rest: the rows start under it and get its room as it
             // scrolls away. The AI page keeps room for a control above its Save footer; its
