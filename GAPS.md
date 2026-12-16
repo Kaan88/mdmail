@@ -307,6 +307,11 @@ planned, or delete it:
 - Done in 0.16.0 (#93): **Where settings are stored** (`docs/mockups/fx-settings-storage-statement.html`).
 - Done in 0.16.0 (#91): **Compose in a window of its own** (`docs/mockups/fx-compose-window.html`).
 
+## Later (white boxes review #104, 2026-12-16)
+
+- Settings: opening a folder's ⋯ menu can briefly hide wrapped descriptions further down the page, outside the menu (choice dropdowns are fixed).
+- Filters: a long If/Then summary is cut off on one line; the tooltip has the full text. Could wrap to two lines.
+
 ## Later (0.16.0 reviews, 2026-12-14)
 
 - **Stopping Servo at quit (#101 review):** if Servo takes longer than 3 s to stop, mdmail still exits through the library's C++ destructors, so the old Linux crash could return (`src/ui/mod.rs:175`); the last `join()` has no time limit (`src/ui/webview/servo.rs:1123`); `stop()` hides a panic during teardown (`engines/servo/src/lib.rs:30`); the twenty-card engine test does not call `stop`, and the child-process test has no deadline.
