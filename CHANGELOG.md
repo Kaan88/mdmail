@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-## 0.16.0 — 2026-12-16
+## 0.16.1 — 2026-12-16
 
 Compose in a window of its own with pictures and code in the body, Servo as an optional message engine, white section boxes on the redesigned Settings pages, a meeting card built around the next step, and layouts that fit small windows.
 
