@@ -241,12 +241,16 @@ impl Shell {
         let from_list = self.mail_commands_use_list();
         let cur = self.targets(from_list);
         let message = super::reading::menu_message(&cur, mail::email, self.rx.msg.as_deref());
-        let flagged = message.as_ref().is_some_and(|m| {
-            if from_list { crate::thread_rows::any_keyword(m, "$flagged") } else { m["keywords"]["$flagged"] == true }
-        });
-        let unread = message.as_ref().is_some_and(|m| {
-            if from_list { crate::thread_rows::unread(m) } else { m["keywords"]["$seen"] != true }
-        });
+        // the labels say what the commands do: the list's first row as a whole (`row_view`), or
+        // the reader's scope (a whole group, the ring's card) as its toolbar reads it
+        let scope = if from_list { None } else { self.reader_scope() };
+        let (flagged, unread) = match &scope {
+            Some(scope) => { let (f, u, _) = self.scope_state(scope); (f, u) }
+            None => {
+                let row = cur.first().and_then(|i| mail::row_view(i));
+                (row.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, "$flagged")), row.as_ref().is_some_and(crate::thread_rows::unread))
+            }
+        };
         let role = self.acting_role(&cur);
         let settings_open = self.view == RailItem::Settings && self.settings_page.is_some();
         let settings_tabs: Vec<(String, String)> = self.settings_page.as_ref()
@@ -259,6 +263,11 @@ impl Shell {
             settings_tabs,
             has_mail: message.is_some(),
             mail_many: cur.len() > 1,
+            // a whole similar-emails group: the reader's "All N", or a group's row in the list
+            mail_group: match &scope {
+                Some(scope) => matches!(scope, super::reading::ReaderScope::Group { .. }),
+                None => cur.len() == 1 && mail::similar_row_size(&cur[0]).is_some(),
+            },
             conversation: self.reader_shown() && self.reader.conv.is_some(),
             mail_unread: unread,
             mail_flagged: flagged,
@@ -347,10 +356,19 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn palette_mail_target(&self) -> Option<(bool, Vec<String>)> {
+    pub(super) fn palette_mail_target(&self) -> Option<(bool, Vec<String>)> {
         (self.view == RailItem::Mail).then(|| {
             let from_list = self.mail_commands_use_list();
-            (from_list, self.targets(from_list))
+            // the exact messages its commands take: a list row's members, the reader's scope (a
+            // whole similar-emails group, the ring's card): the palette goes when they change
+            let ids = if from_list { mail::action_ids(&self.targets(true)) } else {
+                match self.reader_scope() {
+                    Some(super::reading::ReaderScope::Group { row, .. }) => mail::action_ids(&[row]),
+                    Some(super::reading::ReaderScope::Card(id)) => vec![id],
+                    _ => self.targets(false),
+                }
+            };
+            (from_list, ids)
         })
     }
 
@@ -492,6 +510,9 @@ impl Shell {
 
     /// What a chosen entry does.
     fn palette_run(&mut self, cx: &mut Cx<'_, Msg>, act: PAct) {
+        // a palette command run (Enter, a click on its row): a newer gesture than an earlier press
+        // in a card's text (`Reader::text_card`)
+        self.reader.bump_gesture();
         match act {
             PAct::Folder(id) => {
                 self.go_view(cx, RailItem::Mail);
@@ -525,18 +546,22 @@ impl Shell {
         let from_list = self.mail_commands_use_list();
         match id {
             "mail:expand-all" | "mail:collapse-all" if self.reader_shown() => self.conv_all(cx, id == "mail:expand-all"),
-            "mail:reply" => self.compose(cx, crate::ui::actions::Kind::Reply, from_list),
-            "mail:reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, from_list),
-            "mail:forward" => self.compose(cx, crate::ui::actions::Kind::Forward, from_list),
-            "mail:archive" => self.command_mail_action(cx, if self.mail_action_folder() == mail::SEARCH { super::reading::SLOT } else { "archive" }),
+            "mail:reply" => self.command_compose(cx, crate::ui::actions::Kind::Reply),
+            "mail:reply-all" => self.command_compose(cx, crate::ui::actions::Kind::ReplyAll),
+            "mail:forward" => self.command_compose(cx, crate::ui::actions::Kind::Forward),
+            // the Archive slot, as the reader's button (Restore in Trash, Move to Inbox in Archive)
+            "mail:archive" => self.command_mail_action(cx, if !from_list || self.mail_action_folder() == mail::SEARCH { super::reading::SLOT } else { "archive" }),
             "mail:delete" => self.command_mail_action(cx, "delete"),
             "mail:read" => self.command_mail_action(cx, "read!"),
             "mail:unread" => self.command_mail_action(cx, "unread!"),
             "mail:star" => self.command_mail_action(cx, "star"),
             "mail:spam" => {
                 let ids = self.targets(from_list);
-                let role = self.acting_role(&ids);
-                self.act(cx, ids, if role == "junk" { "notspam" } else { "spam" }, from_list);
+                let junk = match self.reader_scope().filter(|_| !from_list) {
+                    Some(scope) => self.scope_state(&scope).2,
+                    None => self.acting_role(&ids) == "junk",
+                };
+                self.command_mail_action(cx, if junk { "notspam" } else { "spam" });
             }
             "ct:new" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
             "fl:upload" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
@@ -734,8 +759,22 @@ impl Shell {
         }
     }
 
+    /// An answer from the palette or a Ctrl chord: the list's row, or the reader's scope's message
+    /// (the ring's card), as the reader's own keys answer (`scope_compose`).
+    fn command_compose(&mut self, cx: &mut Cx<'_, Msg>, kind: crate::ui::actions::Kind) {
+        let from_list = self.mail_commands_use_list();
+        match self.reader_scope().filter(|_| !from_list) {
+            Some(scope) => self.scope_compose(cx, &scope, kind),
+            None => self.compose(cx, kind, from_list),
+        }
+    }
+
     fn command_mail_action(&mut self, cx: &mut Cx<'_, Msg>, action: &str) {
         let from_list = self.mail_commands_use_list();
+        // from the reader: its scope, as its toolbar and keys (`act_scope`)
+        if !from_list {
+            if let Some(scope) = self.reader_scope() { self.act_scope(cx, scope, action); return; }
+        }
         self.act(cx, self.targets(from_list), action, from_list);
     }
 

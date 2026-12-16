@@ -236,6 +236,8 @@ pub struct FolderUi {
     pub drag: Drag<Vec<String>, MailDrop>,
     /// Row identity stays stable if the list reloads between press and release.
     deferred: Option<DeferredListPress>,
+    /// The similar-emails groups the dragged rows stood for at the press (`mail::freeze`).
+    pub(super) drag_frozen: mail::Frozen,
     expand_at: Option<(Key, Instant)>,
     drag_scroll_armed: bool,
     /// The id of the next folder the demo makes.
@@ -1664,6 +1666,7 @@ impl Shell {
         let Some(id) = self.mlist.rows.get(r).map(|m| m.id.clone()) else { return false };
         let ids = if many { self.targets(true) } else { vec![id.clone()] };
         if ids.is_empty() { return false; }
+        self.fm.drag_frozen = mail::freeze(&ids);
         self.fm.drag.press(x, y, ids, row);
         self.fm.deferred = Some(DeferredListPress { id, many, avatar });
         true
@@ -1857,6 +1860,12 @@ impl Shell {
 
     /// Mail dropped on a sidebar row: moved or tagged as the menus do (the undo toast follows).
     fn drop_mail(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, target: MailDrop) {
+        // a group the dragged rows stood for grew, shrank or formed during the drag: not dropped
+        if !mail::frozen_holds(&std::mem::take(&mut self.fm.drag_frozen)) {
+            self.status = mail::GROUP_CHANGED.as_warning();
+            self.rx.last = "drop refused: the group changed".into();
+            return;
+        }
         // the sidebar holds the folders of the account on screen: another account's messages (a
         // unified row of another login or a shared account) are not moved there (Copy to account
         // copies them); a tag is a keyword and goes to each message's own account

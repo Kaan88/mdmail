@@ -116,6 +116,12 @@ pub fn keyed(label: &str, cmd: Cmd) -> String { text(label, cmd.key()) }
 /// Spam, `unread`: it is unread): what a press does. Archive's word is the button's own
 /// (`Tool::label`, by the folder: Restore in Trash, Move to Inbox in Archive).
 pub fn reader_tool(t: Tool, starred: bool, junk: bool, unread: bool) -> String {
+    reader_tool_in(t, starred, junk, unread, false)
+}
+
+/// [`reader_tool`], `newest`: a whole similar-emails group is the scope ("All N"), whose answers go
+/// to its newest message ("Reply to newest").
+pub fn reader_tool_in(t: Tool, starred: bool, junk: bool, unread: bool, newest: bool) -> String {
     use super::actions::Kind;
     let reply_cmd = |kind| if kind == Kind::ReplyAll { Cmd::ReplyAll } else { Cmd::Reply };
     let cmd = match t {
@@ -126,6 +132,9 @@ pub fn reader_tool(t: Tool, starred: bool, junk: bool, unread: bool) -> String {
         Tool::Back | Tool::Newer | Tool::Older | Tool::More => None,
     };
     let label = match t {
+        Tool::Reply if newest => if Kind::primary_reply() == Kind::ReplyAll { "Reply all to newest" } else { "Reply to newest" },
+        Tool::ReplyAll if newest => if Kind::alternate_reply() == Kind::ReplyAll { "Reply all to newest" } else { "Reply to newest" },
+        Tool::Forward if newest => "Forward newest",
         Tool::Star if starred => "Unstar",
         Tool::Unread if unread => "Mark as read",
         Tool::Spam => if junk { "Not spam" } else { "Report spam" },
@@ -222,6 +231,18 @@ mod tests {
 
     /// The palette's single-key hints are keys the sheet lists for the same command: the
     /// palette, the sheet and the tooltips name one key.
+    #[test]
+    fn a_whole_groups_answers_say_they_go_to_the_newest() {
+        use crate::ui::reader_pane::Tool;
+        assert!(reader_tool_in(Tool::Forward, false, false, false, true).starts_with("Forward newest"));
+        assert!(reader_tool_in(Tool::Reply, false, false, false, true).contains("to newest"));
+        assert!(reader_tool_in(Tool::ReplyAll, false, false, false, true).contains("to newest"));
+        assert!(reader_tool(Tool::Forward, false, false, false).starts_with("Forward") && !reader_tool(Tool::Forward, false, false, false).contains("newest"));
+        let x = crate::palette::Ctx { app: 0, has_mail: true, mail_group: true, ..Default::default() };
+        let labels: Vec<String> = crate::palette::commands(&x).into_iter().filter(|c| c.id.starts_with("mail:reply") || c.id == "mail:forward").map(|c| c.label).collect();
+        assert_eq!(labels, ["Reply to newest", "Reply all to newest", "Forward newest"]);
+    }
+
     #[test]
     fn the_palette_hints_are_keys_of_the_sheet() {
         let x = crate::palette::Ctx { app: 0, has_mail: true, single_keys: true, ..Default::default() };

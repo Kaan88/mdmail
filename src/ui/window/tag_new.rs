@@ -27,6 +27,9 @@ pub struct TagNew {
     pub buttons: Option<(Rect, Rect)>,
     /// When it came up (Enter makes the tag only after the settle).
     pub opened: std::time::Instant,
+    /// The similar-emails groups the list's rows stood for when the card came up: Create puts the
+    /// tag on those messages only, and does nothing if a group grew, shrank or formed meanwhile.
+    pub frozen: crate::mail::Frozen,
 }
 
 /// What a press on the card can be on: the buttons, or the dimmed window around it.
@@ -35,7 +38,8 @@ pub enum TagHit { Create, Cancel, Outside }
 
 impl TagNew {
     pub fn new(ids: Vec<String>, expand: bool, login: String) -> TagNew {
-        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand, login, press: Press::new(), buttons: None, opened: std::time::Instant::now() }
+        let frozen = if expand { crate::mail::freeze(&ids) } else { Default::default() };
+        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand, login, press: Press::new(), buttons: None, opened: std::time::Instant::now(), frozen }
     }
 
     /// The name typed, without the spaces around it.
@@ -208,6 +212,13 @@ impl Shell {
     /// the card with the reason under the field.
     pub(super) fn tag_new_create(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(t) = self.rx.tag_new.as_mut() else { return };
+        // the rows' groups changed while the card was up: no tag goes on a message not meant
+        if !crate::mail::frozen_holds(&t.frozen) {
+            self.rx.tag_new = None;
+            self.group_changed(cx);
+            return;
+        }
+        let Some(t) = self.rx.tag_new.as_mut() else { return };
         let name = t.name().to_string();
         let (ids, expand) = (t.ids.clone(), t.expand);
         let login = t.login.clone();
@@ -231,6 +242,30 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_new_tag_card_keeps_the_groups_its_rows_stood_for() {
+        use serde_json::json;
+        let _s = crate::settings::CacheScope::new();
+        let pay = |id: &str, minute: u32, pinned: bool| {
+            let mut row = json!({"id": id, "threadId": format!("t-{id}"), "from": [{"email": "no.reply@pay.example.net"}],
+                "subject": "Payment edited", "receivedAt": format!("2024-06-15T12:{minute:02}:00Z"),
+                "mailboxIds": {"inbox": true}, "keywords": {"$seen": true, "$pinned": pinned}});
+            crate::thread_rows::attach(&mut row, Vec::new(), "me@example.test");
+            row
+        };
+        crate::mail::set_rows_for_test(true, vec![pay("m6", 9, true), pay("m7", 8, false), pay("m8", 7, false)]);
+        crate::mail::list_rows();
+        let card = TagNew::new(vec!["m6".into()], true, "me".into());
+        assert!(crate::mail::frozen_holds(&card.frozen));
+        // m6 unpinned while the card is up: it would tag three; Create refuses
+        crate::mail::patch_local(&["m6".into()], |m| m["keywords"]["$pinned"] = json!(false));
+        crate::mail::list_rows();
+        assert!(!crate::mail::frozen_holds(&card.frozen));
+        // the reader's own card (one message, not the list's rows) has nothing to hold
+        assert!(crate::mail::frozen_holds(&TagNew::new(vec!["m6".into()], false, "me".into()).frozen));
+        crate::mail::forget_list();
+    }
 
     #[test]
     fn only_one_message_owner_can_create_a_tag() {

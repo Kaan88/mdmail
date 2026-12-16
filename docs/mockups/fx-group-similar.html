@@ -1,0 +1,573 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proposal: group similar emails from the same sender</title>
+<!-- mdmail proposal (2026-12-16), for the owner to approve before anything is built.
+     Mail list: notification emails with the same sender and the same subject (three "Payment edited" mails)
+     are three rows today. Proposal: when they sit next to each other in the list they become one row,
+     "no.reply 3", like Gmail. How an opened group looks is NOT decided: option A (the messages stacked in
+     the reading pane, like a conversation) and option B (the group opens in place in the list) are both drawn.
+     Built from tokens.css, icons.css and kit.css. All people, addresses and data are made up.
+     Append #dark or #light to the address to force a theme. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<script>
+(function(){var h=document.documentElement,q=location.hash;
+function rd(k){try{return localStorage.getItem(k)}catch(e){return null}}
+var t=/dark/.test(q)?'dark':(/light/.test(q)?'light':(rd('bb-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')));
+h.dataset.theme=t;})();
+</script>
+<style>
+/* ---- the proposal page around the pictures (not part of the design) ---- */
+.fx { max-width: 1340px; margin: 0 auto; padding: 64px 24px 72px; display: flex; flex-direction: column; gap: 20px; font-size: 14px; line-height: 1.55; }
+.fx-sec { background: var(--popup); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 20px 22px; }
+.fx-kicker { font-size: 11.5px; font-weight: var(--weight-semibold); letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
+.fx h2 { font-size: var(--text-title); font-weight: var(--weight-semibold); margin: 2px 0 8px; }
+.fx h3 { font-size: var(--sizes-text-heading); font-weight: var(--weight-semibold); margin: 0 0 6px; }
+.fx p { margin: 0; }
+.fx .lede { max-width: 900px; }
+.fx .more { color: var(--muted); margin-top: 6px; max-width: 900px; }
+.fx .cap { font-size: 12.5px; color: var(--muted); line-height: 1.45; margin-top: 8px; }
+.fx .cap b, .fx .more b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx .grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; margin-top: 16px; align-items: start; }
+.fx .col-h { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.fx .col-h h3 { margin: 0; }
+.fx-shots { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 18px 24px; margin-top: 16px; }
+.fx-shots figure { margin: 0; display: flex; flex-direction: column; gap: 8px; max-width: 100%; }
+.fx-shots img { display: block; height: auto; max-width: 100%; border: 1px solid var(--popup-line); border-radius: var(--sizes-radius); box-shadow: var(--shadow-popup); background: #fff; }
+.fx-shots figcaption { font-size: 12.5px; color: var(--muted); line-height: 1.45; max-width: 480px; }
+.fx-shots figcaption b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-ctx { border-left: 3px solid var(--accent); padding: 10px 14px; background: color-mix(in srgb, var(--accent) 6%, var(--popup)); border-radius: 0 var(--radius-control) var(--radius-control) 0; margin-top: 14px; max-width: 900px; }
+.fx ol.rules { margin: 10px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; max-width: 900px; }
+.tag-rec { display: inline-block; height: 18px; padding: 0 7px; border-radius: 9px; background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent); font-size: 10.5px; font-weight: var(--weight-semibold); line-height: 18px; white-space: nowrap; }
+.tag-q { display: inline-block; height: 18px; padding: 0 7px; border-radius: 9px; background: var(--hover); color: var(--muted); font-size: 10.5px; font-weight: var(--weight-semibold); line-height: 18px; white-space: nowrap; }
+.fx .seg > span { cursor: pointer; }
+.fx kbd, .kb { display: inline-block; min-width: 20px; padding: 0 5px; height: 18px; line-height: 16px; text-align: center; border-radius: 4px; border: 1px solid var(--popup-line); background: var(--field); font: 11.5px/16px inherit; font-family: inherit; color: var(--text); }
+
+/* ---- settings box (left-aligned, white rounded box, as in Settings today) ---- */
+.set-frame { border: 1px solid var(--popup-line); border-radius: 10px; background: var(--page); padding: 18px 20px 20px; max-width: 760px; }
+.set-frame .crumb { font-size: 12.5px; color: var(--muted); margin-bottom: 4px; }
+.set-frame h1 { font-size: var(--text-hero); font-weight: var(--weight-semibold); margin: 0 0 14px; }
+.set-frame h4 { margin: 0 0 8px; font-size: var(--sizes-text-heading); font-weight: var(--weight-semibold); display: flex; align-items: center; gap: 8px; }
+.sbox { background: var(--field); border: 1px solid var(--line); border-radius: 10px; }
+.srow { display: flex; align-items: center; gap: 16px; padding: 12px 16px; border-top: 1px solid var(--line); }
+.srow:first-child { border-top: 0; }
+.srow .l { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.srow .l b { font-weight: var(--weight-semibold); }
+.srow .l span { color: var(--muted); font-size: 12.5px; }
+.srow.sub { padding-left: 40px; position: relative; }
+.srow.sub::before { content: ""; position: absolute; left: 22px; top: 0; height: 50%; width: 10px; border-left: 1.5px solid var(--popup-line); border-bottom: 1.5px solid var(--popup-line); border-bottom-left-radius: 6px; }
+.srow.dim .l, .srow.dim .sw { opacity: .45; }
+.srow.dim .sw { pointer-events: none; }
+.sw { appearance: none; -webkit-appearance: none; width: 36px; height: 20px; border-radius: 10px; border: 1px solid var(--toggle-off-edge, var(--popup-line)); background: var(--field); position: relative; cursor: pointer; flex: none; margin: 0; }
+.sw::before { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); }
+.sw:checked { background: var(--accent); border-color: var(--accent); }
+.sw:checked::before { left: 19px; background: var(--on-accent); }
+.set-prev { margin-top: 14px; }
+.set-prev .lab { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: var(--weight-semibold); }
+.set-prev .frm { height: auto; max-width: 420px; }
+.alt { margin-top: 14px; border: 1px dashed var(--popup-line); border-radius: 10px; padding: 12px 14px; max-width: 760px; color: var(--muted); }
+.alt .srow { padding: 8px 0; border: 0; }
+.alt select { height: 28px; border-radius: var(--radius-control); border: 1px solid var(--popup-line); background: var(--field); color: var(--text); padding: 0 8px; font: inherit; }
+
+/* ---- the list and reader frames (a part of the window, not the whole window) ---- */
+.frm { display: flex; border: 1px solid var(--popup-line); border-radius: 10px; overflow: hidden; background: var(--page); height: 500px; box-shadow: var(--shadow-popup); max-width: 100%; }
+.frm .lp { width: 300px; flex: none; display: flex; flex-direction: column; min-height: 0; }
+.frm .lp.full { width: 100%; }
+.frm .rp { flex: 1; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); min-height: 0; background: var(--page); }
+.frm .rp.full { border-left: 0; }
+.frm .pane-head { height: 40px; }
+.frm .mlist { overflow: hidden; }
+.frm .cmdbar { padding: 0 6px; flex-wrap: nowrap; overflow: hidden; }
+.frm .rhead { padding: 14px 16px 8px; gap: 8px; }
+.frm .rsubj { font-size: 19px; }
+.frm .thread { padding: 0 14px 14px; gap: 6px; }
+.frm .rscr { flex: 1; min-height: 0; overflow: hidden; }
+.mrow { cursor: default; }
+.mrow .from.gf { flex: 0 1 auto; }
+.mrow .sp { flex: 1; min-width: 0; }
+.mrow .gn { font-size: 12.5px; color: var(--muted); flex: none; margin-left: -2px; }
+.mrow.unread .gn { color: var(--text); font-weight: var(--weight-semibold); }
+.mrow .acct { font-size: 11px; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.mrow .acct i { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
+.mrow .l3 .chip { max-width: 40%; overflow: hidden; }
+.mrow.child { padding-top: 6px; padding-bottom: 6px; padding-left: 58px; margin-bottom: 1px; }
+.mrow.child .cd { font-size: 12px; color: var(--muted); flex: none; width: 36px; }
+.mrow.child .prev { font-size: 12.5px; }
+.mrow.child.unread .prev { color: var(--text); font-weight: var(--weight-semibold); }
+.mrow.child .l1 { gap: 8px; }
+.mrow.child.unread .udot { left: 4px; }
+.kids { position: relative; margin: 0 0 4px; }
+.kids::before { content: ""; position: absolute; left: 36px; top: -4px; bottom: 10px; width: 1px; background: var(--popup-line); }
+.gchev { width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; flex: none; color: var(--muted); margin-left: -2px; }
+.gchev .ic { width: 12px; height: 12px; transform: rotate(-90deg); }
+.gchev.open .ic { transform: none; }
+.mrow.on .gchev, .mrow:hover .gchev { background: var(--hover); }
+.mrow.focus-ring { outline: 2px solid var(--accent); outline-offset: -2px; }
+.mrow.dense2 { padding: 5px 12px 5px 14px; }
+.mrow.dense2 .l1 { gap: 8px; }
+.mrow.dense2 .from { flex: 0 1 auto; }
+.mrow.dense2 .subj { flex: 1; color: var(--text); font-weight: var(--weight-regular); }
+.mrow.dense2.unread .subj { font-weight: var(--weight-semibold); }
+.mrow.ghost { opacity: .5; }
+.nb { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--accent); color: var(--on-accent); font-size: 10.5px; font-weight: 700; line-height: 1; flex: none; }
+.nb.abs { position: absolute; left: -4px; top: calc(50% + 6px); z-index: 2; }
+.mrow .hover-acts { z-index: 2; }
+
+/* reader: stacked cards (option A) */
+.who-line { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.scope { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 11px; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); font-size: 12px; font-weight: var(--weight-semibold); white-space: nowrap; flex: none; }
+.scope .ic { width: 12px; height: 12px; }
+.tmsg { cursor: default; position: relative; }
+.tmsg .tm-head { padding: 10px 12px 4px; gap: 10px; align-items: center; }
+.tmsg .tm-head .who { flex: 1; min-width: 0; }
+.tmsg .tm-head .n { font-weight: var(--weight-semibold); }
+.tmsg .tm-head .a { color: var(--muted); font-size: 12.5px; }
+.tmsg .tm-head .when { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.tmsg .tm-head .btn { width: 26px; height: 26px; }
+.tmsg .tm-body { padding: 2px 14px 12px 52px; font-size: 13.5px; line-height: 1.55; }
+.tmsg.collapsed { padding: 8px 12px; gap: 10px; }
+.tmsg.unr .when::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--unread-dot); margin-right: 6px; vertical-align: middle; }
+.tmsg.fcs { outline: 2px solid var(--accent); outline-offset: -1px; }
+.tmsg .msg-acts { display: none; gap: 2px; }
+.tmsg.fcs .msg-acts, .tmsg:hover .msg-acts { display: flex; }
+.hint { font-size: 12px; color: var(--muted); padding: 6px 14px 0; display: flex; gap: 6px; align-items: center; }
+.sum { margin: 22px 18px; border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--card-fill); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.sum .t { font-weight: var(--weight-semibold); font-size: var(--sizes-text-heading); }
+.sum .acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.msgview { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.msgview .bd { font-size: 13.5px; line-height: 1.6; padding-left: 52px; }
+.cnt-lab { font-size: 12px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; white-space: nowrap; }
+.cnt-lab b { color: var(--accent); font-weight: var(--weight-semibold); }
+
+.cmp { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 12px; }
+.cmp th, .cmp td { text-align: left; vertical-align: top; padding: 8px 12px 8px 0; border-top: 1px solid var(--line); }
+.cmp th { font-weight: var(--weight-semibold); width: 150px; color: var(--muted); }
+.cmp thead th { border-top: 0; color: var(--text); }
+.cmp td { width: calc((100% - 150px) / 2); }
+.kv { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; font-size: 13px; }
+.kv > div { border-top: 1px solid var(--line); padding-top: 8px; display: grid; grid-template-columns: 110px 1fr; gap: 10px; }
+.kv b { color: var(--muted); font-weight: var(--weight-semibold); }
+
+/* annotated row */
+.anat { display: flex; gap: 28px; align-items: flex-start; flex-wrap: wrap; margin-top: 16px; }
+.anat .frm { width: 440px; height: auto; }
+.anat ol { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; max-width: 520px; font-size: 13.5px; flex: 1; min-width: 300px; }
+.anat li::marker { color: var(--accent); font-weight: var(--weight-semibold); }
+.themes { display: flex; flex-wrap: wrap; gap: 18px 24px; margin-top: 18px; }
+.themes figure { margin: 0; }
+.themes iframe { display: block; border: 1px solid var(--popup-line); border-radius: 10px; width: 470px; height: 560px; background: transparent; }
+.themes figcaption { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.n520 { display: flex; flex-wrap: wrap; gap: 20px 24px; margin-top: 16px; }
+.n520 figure { margin: 0; width: 522px; max-width: 100%; }
+.n520 .frm { width: 522px; height: 470px; }
+.n520 .frm .lp { width: 100%; }
+.n520 figcaption { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+.n520 figcaption b { color: var(--text); }
+.n520 .mrow .av { width: 40px; height: 40px; font-size: 19px; }
+.n520 .mrow.child { padding-left: 66px; }
+.n520 .kids::before { left: 34px; }
+.n520 .rhead { padding: 14px 16px 8px; }
+
+/* edge-case strip */
+.edges { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 16px; }
+.edge { border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--card-fill); padding: 14px 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+.edge h3 { margin: 0; }
+.edge .why { font-size: 12.5px; color: var(--muted); }
+.edge .lab { font-size: 11.5px; font-weight: var(--weight-semibold); letter-spacing: .03em; text-transform: uppercase; color: var(--muted); margin-top: 4px; }
+.seq { display: flex; flex-direction: column; gap: 3px; }
+.seq .p { display: flex; align-items: center; gap: 8px; font-size: 12px; height: 22px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--popup-line); background: var(--page); white-space: nowrap; overflow: hidden; }
+.seq .p .t { color: var(--muted); width: 34px; flex: none; }
+.seq .p.m { border-color: color-mix(in srgb, var(--accent) 55%, var(--popup-line)); background: color-mix(in srgb, var(--accent) 9%, var(--page)); }
+.seq .p.new { box-shadow: inset 3px 0 0 var(--accent); }
+.seq .p .tg { margin-left: auto; font-size: 10.5px; color: var(--accent); font-weight: var(--weight-semibold); }
+.edge .frm { height: auto; box-shadow: none; }
+.edge .frm .lp { width: 100%; }
+.edge .mlist { padding: 4px 0; }
+.tick { display: inline-block; }
+@media (max-width: 1000px) { .fx .grid2, .edges { grid-template-columns: 1fr; } }
+
+/* decisions */
+.dec { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 14px; }
+.dec .box { border: 1px solid var(--line); border-radius: var(--radius-card); background: var(--card-fill); padding: 16px 18px; }
+.dec .box ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; }
+.dec .box .opt { color: var(--muted); }
+.dec .box .opt b { color: var(--text); }
+@media (max-width: 1000px) { .dec { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="mk"><a href="rd-index.html">&larr; Redesign</a><span class="mk-t">Proposal: group similar emails from the same sender</span><span class="mk-n">Mail list, for approval before anything is built. Two ways to open a group are drawn side by side; the switches and rows below respond to clicks.</span><button id="mk-theme" aria-pressed="false">Dark</button></div>
+
+<main class="fx">
+
+<!-- 1. today -->
+<section class="fx-sec" id="today">
+  <div class="fx-kicker">Today</div>
+  <h2>Three notifications, three rows</h2>
+  <p class="lede">Payment notifications from one sender with one subject arrive as separate conversations, because the server gives each its own thread. The list fills with near-identical rows. Gmail shows the same mails as one row.</p>
+  <div class="fx-shots">
+    <figure><img src="assets/group-similar/today-mdmail.png" width="495" alt="mdmail today: three separate rows from the same sender, all called Payment edited, each with a Pink tag"><figcaption><b>mdmail today.</b> Three rows, 12:05, 12:05 and 12:03, each with the Pink tag.</figcaption></figure>
+    <figure><img src="assets/group-similar/gmail-reference.png" width="360" alt="Gmail: one row, no.reply 2, Payment edited"><figcaption><b>Gmail.</b> One row: the sender with a count, then the subject.</figcaption></figure>
+  </div>
+  <div class="fx-ctx"><b>The rule you chose</b>
+    <ol class="rules">
+      <li><b>Same sender and same subject, and next to each other.</b> Rows are grouped only when no other email sits between them. An unrelated email between two matching ones splits the group. A new matching email arriving on top joins the group.</li>
+      <li><b>Same sender</b> means the same email address (upper and lower case ignored). The display name is not compared.</li>
+      <li><b>Same subject</b> means equal after removing leading <code>Re:</code>, <code>Fwd:</code> and <code>Fw:</code> (one or more), collapsing runs of spaces, and ignoring upper and lower case.</li>
+      <li><b>Nothing is stored.</b> The groups are worked out from the rows on screen each time the list changes, so deleting the email in between joins the two halves again.</li>
+    </ol>
+  </div>
+</section>
+
+<!-- 2. setting -->
+<section class="fx-sec" id="setting">
+  <div class="fx-kicker">Setting</div>
+  <h2>A second switch under &ldquo;Group messages by conversation&rdquo; <span class="tag-rec">Recommended</span></h2>
+  <p class="lede">Settings &gt; Message list &gt; Display. The new switch sits right under the conversation switch, indented to show it builds on it. It is greyed while conversations are off, because a group is drawn from rows that conversation grouping already made. Try the switches: the small list underneath follows them.</p>
+  <div class="set-frame" style="margin-top:14px">
+    <div class="crumb">Settings &rsaquo; Message list</div>
+    <h1>Message list</h1>
+    <h4><i class="ic ic-layout-list" style="color:var(--muted)"></i>Display</h4>
+    <div class="sbox">
+      <div class="srow" id="r-conv"><div class="l"><b>Group messages by conversation</b><span>Show replies together as one conversation instead of as separate messages.</span></div><input class="sw" type="checkbox" role="switch" id="sw-conv" aria-label="Group messages by conversation" checked></div>
+      <div class="srow sub" id="r-sim"><div class="l"><b>Also group similar emails from the same sender</b><span>Emails with the same sender and the same subject that sit next to each other in the list show as one row, for example a run of &ldquo;Payment edited&rdquo; notices. Only while the list is sorted by date.</span></div><input class="sw" type="checkbox" role="switch" id="sw-sim" aria-label="Also group similar emails from the same sender" checked></div>
+      <div class="srow"><div class="l"><b>Group by date</b><span>Show messages under date headers such as Today, Yesterday and Last week. Only applies while the list is sorted by date.</span></div><input class="sw" type="checkbox" role="switch" aria-label="Group by date" checked></div>
+      <div class="srow"><div class="l"><b>Show preview text</b><span>Display inline preview text inside the focused one-line message list</span></div><input class="sw" type="checkbox" role="switch" aria-label="Show preview text" checked></div>
+    </div>
+    <div class="set-prev"><div class="lab">What the list does with the switches as set</div><div id="setPrev"></div></div>
+  </div>
+  <div class="alt">
+    <b style="color:var(--text)">Considered and not recommended: one control with three choices.</b>
+    <div class="srow"><div class="l"><b>Group messages</b><span>Off &middot; By conversation &middot; By conversation and similar emails</span></div><select aria-label="Group messages (alternative)" disabled><option>By conversation and similar emails</option></select></div>
+    It replaces today's switch, so the existing saved setting needs converting, and nobody can turn off only the new grouping without losing conversations too. The separate switch keeps today's switch meaning what it means now.
+  </div>
+</section>
+
+<!-- 3. collapsed row -->
+<section class="fx-sec" id="row">
+  <div class="fx-kicker">Proposed</div>
+  <h2>The collapsed group row</h2>
+  <p class="lede">A group is one row, drawn like any message row. What is different: the count after the sender's name, and the row summarises its members.</p>
+  <div class="anat">
+    <div class="frm" id="galframe"><div class="lp full"><div class="mlist" id="gal"></div></div></div>
+    <ol>
+      <li><b>Sender and count.</b> &ldquo;no.reply 3&rdquo;: the sender's name, then the number of emails. When the sender has no name, the part before the @ stands in for the whole address (as Gmail does; today the list shows the whole address). The count stays visible when the name is cut with &hellip;. A conversation keeps its count in the box beside the time, so the two do not look alike.</li>
+      <li><b>Newest time</b> of the members, on the right.</li>
+      <li><b>Unread.</b> If any member is unread, the row is bold and has the unread dot, as any unread row. Which ones are unread shows once the group is opened.</li>
+      <li><b>Tags: all of them, once.</b> Every tag used by any member, in the order of the newest member that has it: Pink, or Pink and Blue. Two chips at most; the rest become &ldquo;+1&rdquo;. A star or paper clip on any member shows on the row.</li>
+      <li><b>Subject and preview of the newest</b> member (&ldquo;Payment edited&rdquo;, then its first words). The avatar is the sender's.</li>
+      <li><b>Hover.</b> The quick actions (archive, delete, mark read) act on the whole group, and their tooltips say &ldquo;all 3&rdquo;.</li>
+    </ol>
+  </div>
+  <div class="themes">
+    <figure><iframe src="fx-group-similar.html#light,solo" title="Group rows, light"></iframe><figcaption>Light. Rows: unread group; selected group; two tags; read group with star and clip; a plain row; a conversation row.</figcaption></figure>
+    <figure><iframe src="fx-group-similar.html#dark,solo" title="Group rows, dark"></iframe><figcaption>Dark. The same rows; the brown accent is #dc7b53 here.</figcaption></figure>
+  </div>
+</section>
+
+<!-- 4. A or B -->
+<section class="fx-sec" id="open">
+  <div class="fx-kicker">Proposed: you choose</div>
+  <h2>Opening a group: A or B</h2>
+  <p class="lede">Both start from the same collapsed row. Click inside each picture to try it, or use the buttons above it. Both are drawn at the list width of 300 px; the narrow window is further down.</p>
+  <div class="grid2">
+    <div>
+      <div class="col-h"><h3>A &middot; Stacked in the reading pane</h3><span class="tag-rec">Recommended</span></div>
+      <div class="seg neutral" id="segA" style="margin-bottom:10px"><span class="on" data-s="open">Group selected</span><span data-s="focus">One card focused</span></div>
+      <div class="frm" id="frmA"></div>
+      <div class="cap" id="capA"></div>
+    </div>
+    <div>
+      <div class="col-h"><h3>B &middot; Expands in the list</h3></div>
+      <div class="seg neutral" id="segB" style="margin-bottom:10px"><span class="on" data-s="collapsed">Collapsed</span><span data-s="expanded">Group selected, open</span><span data-s="child">One message selected</span></div>
+      <div class="frm" id="frmB"></div>
+      <div class="cap" id="capB"></div>
+    </div>
+  </div>
+  <table class="cmp">
+    <thead><tr><th></th><td><h3>A &middot; Stacked in the reading pane</h3></td><td><h3>B &middot; Expands in the list</h3></td></tr></thead>
+    <tr><th>Click</th><td>Selects the group row. The reading pane shows the messages newest first as cards, like a conversation: unread ones and the newest are open, the others one line each. Opening it marks the open ones read.</td><td>Clicking the row opens it in place: the members appear under it as indented rows, and the reading pane shows a short summary with the group actions. Clicking a member opens just that message and marks it read. Clicking the group row again closes it.</td></tr>
+    <tr><th>Keyboard</th><td><kbd>&darr;</kbd> <kbd>&uarr;</kbd> move between rows; a group is one stop. <kbd>Enter</kbd> moves focus into the cards. There <kbd>&darr;</kbd> <kbd>&uarr;</kbd> move between cards, <kbd>Enter</kbd> opens or closes one, <kbd>Esc</kbd> goes back to the list.</td><td><kbd>&darr;</kbd> <kbd>&uarr;</kbd> walk the visible rows, members included once the group is open. <kbd>&rarr;</kbd> opens a group, <kbd>&larr;</kbd> closes it (on a member it jumps to the group row). <kbd>Enter</kbd> on a group opens it and goes to the newest member; on a member it moves focus to the reading pane.</td></tr>
+    <tr><th>Actions on the group</th><td>The toolbar, with the label &ldquo;All 3&rdquo; beside it, and the keys <kbd>e</kbd> archive, <kbd>#</kbd> delete, <kbd>u</kbd> mark unread, <kbd>l</kbd> tag, act on all members while the list row has focus. A toast says &ldquo;3 messages moved to Trash&rdquo; with Undo.</td><td>The same keys and buttons act on all members while the group row is selected; the reading pane's summary has them as buttons too (Mark all read, Archive all, Delete all). Same toast with Undo.</td></tr>
+    <tr><th>Actions on one message</th><td>The icons on a card (Reply, Delete, More) and the same keys while the card has focus. The label beside the toolbar changes to &ldquo;This message&rdquo; so it is clear what the toolbar will do.</td><td>Select the member, then the toolbar and keys act on that one message only; the label reads &ldquo;This message&rdquo;. Delete the second-to-last member and the group falls back to a plain row.</td></tr>
+    <tr><th>Narrow window</th><td>The list stays as it is. A group opens full width with Back, exactly as a conversation does.</td><td>The list gets taller when a group is open; the members are rows in the single column. Opening a member goes to the full-width reader with Back, which returns to the open group.</td></tr>
+    <tr><th>Good at</th><td>Reading everything at once without leaving the list; one click, no list jumping; list rows stay one fixed shape, so scrolling and selection do not change; reuses the conversation reader.</td><td>Acting on one message without opening the group; seeing each message's own time and tags in the list; picking one message out of a group of twenty.</td></tr>
+    <tr><th>Costs</th><td>To act on one message you open the group first. A group of 20 is a long stack (open ones are limited to unread ones and the newest, the rest one line).</td><td>The list becomes a tree: list height changes under you, arrow keys and selection are more complex, multi-select must say whether a group row means one or all, and the reading pane has a third state (the summary).</td></tr>
+  </table>
+</section>
+
+<!-- 5. narrow -->
+<section class="fx-sec" id="narrow">
+  <div class="fx-kicker">Proposed</div>
+  <h2>In a narrow window (520 px)</h2>
+  <p class="lede">One column. The row keeps the avatar, the name with its count, the time, the subject, and the preview with the tags; the name is cut before the count is.</p>
+  <div class="n520">
+    <figure><div class="frm" id="nA1"></div><figcaption><b>A, the list.</b> A group row looks like any row.</figcaption></figure>
+    <figure><div class="frm" id="nA2"></div><figcaption><b>A, after pressing the row.</b> The stack takes the full width with Back, as a conversation does. Back returns to the list with the group row still selected.</figcaption></figure>
+    <figure><div class="frm" id="nB1"></div><figcaption><b>B, the group open in the list.</b> Members are indented rows; with two tags the chips fold to &ldquo;Pink +1&rdquo;.</figcaption></figure>
+    <figure><div class="frm" id="nB2"></div><figcaption><b>B, after pressing a member.</b> One message, full width, with Back to the open group.</figcaption></figure>
+  </div>
+</section>
+
+<!-- 6. all inboxes -->
+<section class="fx-sec" id="all">
+  <div class="fx-kicker">Proposed</div>
+  <h2>In All inboxes</h2>
+  <p class="lede">Rows from every account are mixed by time, each with its account's name. A group never reaches across accounts: here the Personal and the Work account both got &ldquo;Payment edited&rdquo; from the same address, side by side in the list, and they stay two groups.</p>
+  <div class="grid2">
+    <div><div class="frm" id="frmAll" style="height:auto"></div></div>
+    <div>
+      <h3>What decides</h3>
+      <div class="kv">
+        <div><b>Account</b><span>Members must be in the same account. The account name on the group row is that account's.</span></div>
+        <div><b>Folder</b><span>Members must also be in the same folder. It matters in views that mix folders, such as All mail.</span></div>
+        <div><b>Actions</b><span>Delete, archive and tag on the group row act on its members only, never on the neighbouring group, even with the same sender.</span></div>
+        <div><b>Account marker</b><span>The row shows the account chip as other rows do; a group has one account, so one chip.</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 7. edge cases -->
+<section class="fx-sec" id="edges">
+  <div class="fx-kicker">Edge cases</div>
+  <h2>When groups split and join</h2>
+  <p class="lede">In each card, the first strip is the emails in the order the list holds them (brown boxes are &ldquo;no.reply: Payment edited&rdquo;, grey ones are other emails). Under it is what the list shows.</p>
+  <div class="edges" id="edgeGrid"></div>
+</section>
+
+<!-- 8. decisions -->
+<section class="fx-sec" id="decisions">
+  <div class="fx-kicker">Decisions for you</div>
+  <h2>What we need from you, and what we recommend</h2>
+  <div class="dec">
+    <div class="box"><h3>1 &middot; How an opened group looks</h3>
+      <ul>
+        <li class="opt"><span class="tag-rec">Recommended</span> <b>A, stacked in the reading pane.</b> One click reads everything; the list never changes shape; the narrow window works with what already exists; and it is the conversation reader you already know.</li>
+        <li class="opt"><b>B, expands in the list.</b> Better for picking one message out of a big group, at the price of a list that changes height and a tree to steer with the keyboard.</li>
+      </ul></div>
+    <div class="box"><h3>2 &middot; Where the setting lives</h3>
+      <ul>
+        <li class="opt"><span class="tag-rec">Recommended</span> <b>A separate switch under the conversation switch,</b> greyed while conversations are off.</li>
+        <li class="opt"><b>One control with three choices.</b> Fewer rows, but it replaces today's switch.</li>
+      </ul></div>
+    <div class="box"><h3>3 &middot; The switch's default <span class="tag-q">Question</span></h3>
+      <ul>
+        <li class="opt"><b>On for everyone</b> (Gmail does) &mdash; the list changes for existing users on update.</li>
+        <li class="opt"><span class="tag-rec">Recommended</span> <b>Off until switched on,</b> with a line in the release notes. Nobody finds the list changed.</li>
+      </ul></div>
+    <div class="box"><h3>4 &middot; Questions about the rule <span class="tag-q">Question</span></h3>
+      <ul>
+        <li><b>Sorting.</b> &ldquo;Next to each other&rdquo; is judged in the order shown. We propose to group only while sorted by date (newest or oldest first), as &ldquo;Group by date&rdquo; already does. Sorted by sender or subject, matching emails would almost always be adjacent, which turns the rule into &ldquo;every sender and subject, always&rdquo;. OK?</li>
+        <li><b>Conversations.</b> Only single-message rows join a group. A conversation with replies stays its own row and splits a group around it. Otherwise a group's count mixes emails and conversations. OK?</li>
+        <li><b>Search results, Drafts, Sent.</b> We propose no grouping in search results (each hit stands alone) and in Drafts and Sent. OK?</li>
+        <li><b>Loading more.</b> The list loads in pages. A group at the edge of a page can grow from 3 to 5 when the next page loads. The row just updates its count.</li>
+        <li><b>Opening marks read.</b> In A, opening a group marks the open cards read; the one-line cards stay unread until opened. OK?</li>
+      </ul></div>
+  </div>
+  <h3 style="margin-top:18px">What stays the same</h3>
+  <p class="lede" style="margin-top:4px">Conversation grouping and its setting; the server's threads (nothing is merged on the server, and nothing is written to it except the actions you press); sorting; the date headers; tags, stars and flags on each message; the keys for archive, delete, mark unread and tag.</p>
+</section>
+
+</main>
+
+<script>
+(function () {
+  var h = document.documentElement, q = location.hash, solo = /solo/.test(q);
+
+  /* ---------- data (made up) ---------- */
+  var NR = [
+    { d: '12:05', id: '5997229', unread: true },
+    { d: '12:05', id: '5997219', unread: false },
+    { d: '12:03', id: '5997227', unread: false }
+  ];
+  function tag(name, v) { return '<span class="chip"><span class="tagdot" style="background:var(--tag-' + v + ')"></span>' + name + '</span>'; }
+  var PINK = tag('Pink', 'pink'), BLUE = tag('Blue', 'blue');
+  function prevOf(m) { return 'Dear Robin, The payment with ID: ' + m.id + ' is edited. See the new amount in your account.'; }
+
+  /* ---------- rows ---------- */
+  function mrow(o) {
+    var cls = 'mrow' + (o.unread ? ' unread' : '') + (o.on ? ' on' : '') + (o.cls ? ' ' + o.cls : '');
+    var chips = o.chips == null ? '' : o.chips, nb = function (k, n) { return o.nb ? '<b class="nb">' + n + '</b>' : ''; };
+    return '<div class="' + cls + '"' + (o.attrs || '') + '><span class="udot"></span><span class="av ' + o.t + '">' + o.ini + '</span><div class="body">' +
+      '<div class="l1"><span class="from' + (o.n ? ' gf' : '') + '">' + o.from + '</span>' +
+      (o.n ? '<span class="gn">' + o.n + '</span>' : '') + nb('c', 1) + (o.chev ? '<span class="gchev' + (o.chev === 'open' ? ' open' : '') + '"><i class="ic ic-down"></i></span>' : '') +
+      '<span class="sp"></span>' + (o.acct ? o.acct : '') + (o.star ? '<i class="ic ic-star star"></i>' : '') + (o.clip ? '<i class="ic ic-clip"></i>' : '') +
+      nb('d', 2) + '<span class="date">' + o.date + '</span>' + (o.count ? '<span class="count">' + o.count + '</span>' : '') + '</div>' +
+      '<div class="l2"><span class="subj">' + o.subj + '</span>' + nb('s', 5) + '</div>' +
+      '<div class="l3"><span class="prev">' + o.prev + '</span>' + chips + nb('t', 4) + '</div></div>' + (o.hover ? '<div class="hover-acts"><span class="btn subtle icon" title="Archive all 3"><i class="ic ic-archive"></i></span><span class="btn subtle icon" title="Delete all 3"><i class="ic ic-delete"></i></span><span class="btn subtle icon" title="Mark all 3 read"><i class="ic ic-check"></i></span>' + (o.nb ? '<b class="nb">6</b>' : '') + '</div>' : '') + (o.nb ? '<b class="nb abs">3</b>' : '') + '</div>';
+  }
+  function child(m, on, unreadOverride, chip) {
+    var u = unreadOverride == null ? m.unread : unreadOverride;
+    return '<div class="mrow child' + (u ? ' unread' : '') + (on ? ' on' : '') + '"><span class="udot"></span><div class="body"><div class="l1"><span class="cd">' + m.d + '</span><span class="prev">The payment with ID: ' + m.id + ' is edited. See the new amount.</span>' + (chip || PINK) + '</div></div></div>';
+  }
+  var NRG = { from: 'no.reply', t: 't5', ini: 'NO', subj: 'Payment edited' };
+  function grp(extra) { var o = { from: NRG.from, t: NRG.t, ini: NRG.ini, subj: NRG.subj, n: 3, date: '12:05', prev: prevOf(NR[0]), chips: PINK, unread: true }; for (var k in extra) o[k] = extra[k]; return mrow(o); }
+  var PH = '<div class="pane-head"><span class="title" style="margin-right:8px">Inbox</span><span class="switch lit">All</span><span class="switch">Unread</span><span class="switch">Starred</span><span class="grow"></span><span class="btn subtle icon"><i class="ic ic-reload"></i></span><span class="btn subtle icon"><i class="ic ic-more"></i></span></div>';
+  var DELIA = { from: 'Delia Marsh', t: 't7', ini: 'DM', subj: 'Invitation: Design review, Thursday 10:00', date: 'Yesterday', prev: 'Let’s go through the new reader together. Bring your notes.', unread: false, clip: true };
+  var ELIO = { from: 'Elio Brandt', t: 't9', ini: 'EB', subj: 'Budget sheet, second pass', date: '11:20', prev: 'The numbers in column F are estimates again. See what you think.' };
+  var HANA = { from: 'Hana Ito', t: 't7', ini: 'HI', subj: 'Re: Photos from the offsite', date: '10:41', prev: 'Here are the two I promised, and the agenda for next time.', count: 3, unread: true };
+  function dh(t) { return '<div class="dhead">' + t + '</div>'; }
+
+  /* ---------- settings preview ---------- */
+  var sConv = document.getElementById('sw-conv'), sSim = document.getElementById('sw-sim');
+  function drawSet() {
+    var sim = sConv.checked && sSim.checked;
+    document.getElementById('r-sim').classList.toggle('dim', !sConv.checked);
+    sSim.disabled = !sConv.checked;
+    var rows = '';
+    if (sim) rows = grp({});
+    else rows = NR.map(function (m) { return mrow({ from: 'no.reply', t: 't5', ini: 'NO', subj: 'Payment edited', date: m.d, prev: prevOf(m), chips: PINK, unread: m.unread }); }).join('');
+    document.getElementById('setPrev').innerHTML = '<div class="frm"><div class="lp full"><div class="mlist" style="padding-top:4px">' + rows + '</div></div></div>';
+  }
+  sConv.onchange = sSim.onchange = drawSet; drawSet();
+
+  /* ---------- gallery (collapsed rows) ---------- */
+  var gal = '';
+  gal += dh('Today');
+  gal += grp({ nb: !solo });
+  gal += grp({ on: true, unread: false, n: 3, date: '11:48', from: 'Example Bank', t: 't9', ini: 'EB', subj: 'Statement ready', prev: 'Your November statement is ready to read in your account.', chips: tag('Blue', 'blue') });
+  gal += grp({ unread: false, hover: !solo, nb: false, cls: 'hot', n: 4, date: '10:12', from: 'Parcel Tracker', t: 't2', ini: 'PT', subj: 'Out for delivery', prev: 'Your parcel 8842-1190 is out for delivery today.', chips: PINK + BLUE });
+  gal += grp({ unread: false, n: 2, date: '09:30', from: 'Team Calendar', t: 't6', ini: 'TC', subj: 'Reminder: standup', prev: 'Standup starts in 15 minutes in the usual room.', chips: '', star: true, clip: true });
+  gal += dh('Yesterday');
+  gal += mrow(DELIA);
+  gal += mrow(HANA);
+  document.getElementById('gal').innerHTML = gal;
+  document.getElementById('galframe').style.height = solo ? '540px' : '';
+
+  /* ---------- option A: stacked in the reading pane ---------- */
+  var stA = 'open';
+  function cardA(i, m, openCard, fcs) {
+    var bodyTxt = 'Dear Robin, the payment with ID: ' + m.id + ' is edited. The new amount is shown in your account. No action is needed.';
+    if (openCard) return '<div class="tmsg' + (m.unread ? ' unr' : '') + (fcs ? ' fcs' : '') + '" data-i="' + i + '"><div class="tm-head"><span class="av t5 s28">NO</span><div class="who"><div class="n">no.reply</div><div class="a">to me</div></div><span class="msg-acts"><span class="btn subtle icon" title="Reply"><i class="ic ic-reply s14"></i></span><span class="btn subtle icon" title="Delete this message"><i class="ic ic-delete s14"></i></span><span class="btn subtle icon" title="More"><i class="ic ic-more s14"></i></span></span><span class="when">' + m.d + '</span></div><div class="tm-body"><p>' + bodyTxt + '</p></div></div>';
+    return '<div class="tmsg collapsed' + (m.unread ? ' unr' : '') + (fcs ? ' fcs' : '') + '" data-i="' + i + '"><span class="av t5 s24">NO</span><span class="n" style="font-weight:600">no.reply</span><span class="snip">Payment ID ' + m.id + ' is edited. The new amount…</span><span class="msg-acts"><span class="btn subtle icon" title="Delete this message"><i class="ic ic-delete s14"></i></span></span><span class="when" style="color:var(--muted);font-size:12px">' + m.d + '</span></div>';
+  }
+  function reader(lab, bodyHtml, back) {
+    return '<div class="cmdbar bar">' + (back ? '<span class="btn subtle lbl"><i class="ic ic-back"></i><span>Back</span></span><span class="sep-v"></span>' : '') +
+      '<span class="btn subtle icon" title="Archive (e)"><i class="ic ic-archive"></i></span><span class="btn subtle icon" title="Delete (#)"><i class="ic ic-delete"></i></span><span class="btn subtle icon" title="Mark as unread (u)"><i class="ic ic-unread"></i></span><span class="btn subtle icon" title="Tag (l)"><i class="ic ic-tag"></i></span><span class="btn subtle icon" title="Move"><i class="ic ic-move-to"></i></span>' +
+      '<span class="cnt-lab">' + lab + '</span><span class="grow"></span><span class="btn subtle icon" title="More actions"><i class="ic ic-more"></i></span></div>' + bodyHtml;
+  }
+  function stackHtml(fcsIdx, narrow) {
+    var cards = NR.map(function (m, i) { return cardA(i, m, i === 0 || (i === 1 && fcsIdx === 1), fcsIdx === i); }).join('');
+    return '<div class="rscr"><div class="rhead"><h1 class="rsubj">Payment edited' + PINK + '</h1><div class="who-line"><span class="scope"><i class="ic ic-info"></i>3 similar emails</span>from no.reply@pay.example.net, one after another, not a conversation</div></div><div class="thread">' + cards + '</div></div>';
+  }
+  var frmA = document.getElementById('frmA');
+  function drawA() {
+    var f = stA === 'focus' ? 1 : -1;
+    var list = PH + '<div class="mlist">' + dh('Today') + mrow({ from: 'Elio Brandt', t: 't9', ini: 'EB', subj: 'Budget sheet, second pass', date: '12:20', prev: 'The numbers in column F are estimates again.' }) + grp({ on: true, unread: false }) + mrow(DELIA) + mrow(HANA) + '</div>';
+    frmA.innerHTML = '<div class="lp">' + list + '</div><div class="rp">' + reader(f < 0 ? 'Toolbar acts on <b>all 3</b>' : 'Toolbar acts on <b>this message</b>', stackHtml(f)) + '</div>';
+    document.getElementById('capA').innerHTML = f < 0
+      ? '<b>Click the group row.</b> The newest and the unread are open; the others are one line. The toolbar acts on all three. Click a card to focus it.'
+      : '<b>One card focused</b> (click or arrow keys). Its own icons appear, and the toolbar and keys now act on <b>this message only</b>; the label says so. Esc returns to the list row.';
+    document.querySelectorAll('#segA span').forEach(function (s) { s.classList.toggle('on', s.dataset.s === stA); });
+    frmA.querySelectorAll('.tmsg').forEach(function (c) { c.onclick = function () { stA = 'focus'; drawA(); }; });
+    var sel = frmA.querySelector('.mrow.on'); if (sel) sel.onclick = function () { stA = 'open'; drawA(); };
+  }
+  document.querySelectorAll('#segA span').forEach(function (s) { s.onclick = function () { stA = s.dataset.s; drawA(); }; });
+
+  /* ---------- option B: expands in the list ---------- */
+  var stB = 'collapsed', selB = 0;
+  function bList(narrow) {
+    var open = stB !== 'collapsed';
+    var rows = dh('Today') + mrow({ from: 'Elio Brandt', t: 't9', ini: 'EB', subj: 'Budget sheet, second pass', date: '12:20', prev: 'The numbers in column F are estimates again.' });
+    rows += grp({ on: stB !== 'child', unread: stB === 'collapsed' ? false : false, chev: open ? 'open' : 'closed', cls: 'bgrp' });
+    if (open) rows += '<div class="kids">' + NR.map(function (m, i) { return child(m, stB === 'child' && i === selB, stB === 'child' && i === selB ? false : m.unread); }).join('') + '</div>';
+    rows += mrow(DELIA) + mrow(HANA);
+    return PH + '<div class="mlist">' + rows + '</div>';
+  }
+  function bReader() {
+    if (stB === 'child') {
+      var m = NR[selB];
+      return reader('Toolbar acts on <b>this message</b>', '<div class="rscr"><div class="msgview"><h1 class="rsubj" style="font-size:19px">Payment edited' + PINK + '</h1><div class="tmsg" style="border:0;background:none"><div class="tm-head" style="padding:0"><span class="av t5 s28">NO</span><div class="who"><div class="n">no.reply</div><div class="a">to me</div></div><span class="when">' + m.d + '</span></div></div><div class="bd">Dear Robin, the payment with ID: ' + m.id + ' is edited. The new amount is shown in your account. No action is needed.</div></div></div>');
+    }
+    return reader('Toolbar acts on <b>all 3</b>', '<div class="rscr"><div class="sum"><div class="t">3 similar emails from no.reply</div><div style="color:var(--muted)">&ldquo;Payment edited&rdquo;, 12:03 to 12:05. ' + (stB === 'expanded' ? 'Pick one below to read it.' : 'Press &rarr; or click the row to open the group.') + '</div><div class="acts"><span class="btn std sm"><i class="ic ic-check"></i>Mark all read</span><span class="btn std sm"><i class="ic ic-archive"></i>Archive all</span><span class="btn std sm"><i class="ic ic-delete"></i>Delete all</span></div></div></div>');
+  }
+  var frmB = document.getElementById('frmB');
+  function drawB() {
+    frmB.innerHTML = '<div class="lp">' + bList() + '</div><div class="rp">' + bReader() + '</div>';
+    document.getElementById('capB').innerHTML = {
+      collapsed: '<b>Click the group row</b> (or press &rarr;) to open it in place. The reading pane shows a summary with the group actions.',
+      expanded: '<b>Open in place.</b> Members are indented rows with their own time, text and tag. The toolbar still acts on all 3. Click a member to read it.',
+      child: '<b>One member selected.</b> The message is shown, marked read, and the toolbar and keys act on <b>this message only</b>. &larr; jumps to the group row.'
+    }[stB];
+    document.querySelectorAll('#segB span').forEach(function (s) { s.classList.toggle('on', s.dataset.s === stB); });
+    var g = frmB.querySelector('.bgrp'); g.onclick = function () { stB = stB === 'collapsed' ? 'expanded' : (stB === 'expanded' ? 'collapsed' : 'expanded'); drawB(); };
+    frmB.querySelectorAll('.child').forEach(function (c, i) { c.onclick = function () { selB = i; stB = 'child'; drawB(); }; });
+  }
+  document.querySelectorAll('#segB span').forEach(function (s) { s.onclick = function () { stB = s.dataset.s; if (stB === 'child' && selB == null) selB = 0; drawB(); }; });
+
+  /* ---------- narrow 520 px ---------- */
+  var chips2 = PINK + BLUE;
+  function narrowList(openB) {
+    var r = dh('Today') + mrow({ from: 'Elio Brandt', t: 't9', ini: 'EB', subj: 'Budget sheet, second pass', date: '12:20', prev: 'The numbers in column F are estimates again. See what you think.' });
+    r += grp({ unread: true, on: !openB, chev: openB ? 'open' : null, chips: openB ? tag('Pink +1', 'pink') : PINK });
+    if (openB) r += '<div class="kids">' + NR.map(function (m, i) { return child(m, i === 1, m.unread, i === 1 ? BLUE : PINK); }).join('') + '</div>';
+    r += mrow(DELIA) + mrow(HANA);
+    return PH + '<div class="mlist">' + r + '</div>';
+  }
+  function put(id, html) { document.getElementById(id).innerHTML = html; }
+  put('nA1', '<div class="lp full">' + narrowList(false) + '</div>');
+  put('nA2', '<div class="rp full">' + reader('<b>All 3</b>', stackHtml(-1), true) + '</div>');
+  put('nB1', '<div class="lp full">' + narrowList(true) + '</div>');
+  put('nB2', '<div class="rp full">' + reader('<b>This message</b>', '<div class="rscr"><div class="msgview"><h1 class="rsubj" style="font-size:19px">Payment edited' + PINK + '</h1><div class="tmsg" style="border:0;background:none"><div class="tm-head" style="padding:0"><span class="av t5 s28">NO</span><div class="who"><div class="n">no.reply</div><div class="a">to me</div></div><span class="when">12:05</span></div></div><div class="bd">Dear Robin, the payment with ID: 5997219 is edited. The new amount is shown in your account. No action is needed.</div></div></div>', true) + '</div>');
+  /* the narrow B list: no hidden rows, no dim; fix the avatars' size for the 520 look through CSS */
+
+  /* ---------- all inboxes ---------- */
+  var P = '<span class="acct"><i style="background:var(--tile-2)"></i>Personal</span>', W = '<span class="acct"><i style="background:var(--tile-8)"></i>Work</span>';
+  var allRows = PH.replace('Inbox', 'All inboxes') + '<div class="mlist" style="padding-bottom:10px">' + dh('Today') +
+    mrow({ from: 'Elio Brandt', t: 't9', ini: 'EB', subj: 'Budget sheet, second pass', date: '12:20', prev: 'The numbers in column F are estimates again.', acct: W }) +
+    grp({ n: 3, acct: P, unread: true }) +
+    grp({ n: 2, acct: W, unread: false, date: '12:04', prev: prevOf(NR[2]), t: 't5', chips: PINK, cls: 'x' }) +
+    mrow({ from: 'Delia Marsh', t: 't7', ini: 'DM', subj: 'Invitation: Design review', date: '11:02', prev: 'Let’s go through the new reader together.', acct: P }) +
+    '</div>';
+  put('frmAll', '<div class="lp full">' + allRows + '</div>');
+
+  /* ---------- edge cases ---------- */
+  function pill(t, who, cls, tg) { return '<div class="p ' + (cls || '') + '"><span class="t">' + t + '</span>' + who + (tg ? '<span class="tg">' + tg + '</span>' : '') + '</div>'; }
+  function m(t, id, cls, tg) { return pill(t, 'no.reply: Payment edited', 'm ' + (cls || ''), tg); }
+  function o(t, w) { return pill(t, w || 'Delia Marsh: Invoice 20481'); }
+  function drow(from, subj, date, n, unread, chips, ghost) {
+    return '<div class="mrow dense2' + (unread ? ' unread' : '') + (ghost ? ' ghost' : '') + '"><span class="udot"></span><div class="body"><div class="l1"><span class="from gf">' + from + '</span>' + (n ? '<span class="gn">' + n + '</span>' : '') + '<span class="subj" style="margin-left:6px;color:var(--muted)">' + subj + '</span>' + (chips || '') + '<span class="date">' + date + '</span></div></div></div>';
+  }
+  function res(rows) { return '<div class="frm"><div class="lp full"><div class="mlist">' + rows + '</div></div></div>'; }
+  var NRr = function (d, u, n, ghost) { return drow('no.reply', 'Payment edited', d, n, u, PINK, ghost); };
+  var DEL = function (d, u) { return drow('Delia Marsh', 'Invoice 20481', d, 0, u, ''); };
+  var edges = [
+    { t: '1 &middot; Next to each other: one group', why: 'Same sender, same subject, nothing between them.',
+      seq: m('12:05') + m('12:05') + m('12:03'), res: NRr('12:05', true, 3) },
+    { t: '2 &middot; An email in between splits the group', why: 'Delia\'s invoice sits between the first and the other two, so the group is only the last two.',
+      seq: m('12:05') + o('12:04') + m('12:03') + m('12:02'), res: NRr('12:05', true) + DEL('12:04', false) + NRr('12:03', false, 2) },
+    { t: '3 &middot; A matching email arrives on top: it joins', why: 'New at 12:09, so the row now says 4, the time becomes 12:09 and the unread dot comes on.',
+      seq: m('12:09', 0, 'new', 'new') + m('12:05') + m('12:05') + m('12:03'), res: NRr('12:09', true, 4) },
+    { t: '4 &middot; An unrelated email arrives first, then another matching one', why: 'The second Payment edited is only next to Delia\'s email, not to the group, so it is its own row. The group of 3 does not change.',
+      seq: m('12:11', 0, 'new', 'new') + o('12:10') + m('12:05') + m('12:05') + m('12:03'), res: NRr('12:11', true) + DEL('12:10', true) + NRr('12:05', false, 3) },
+    { t: '5 &middot; Delete the email in between: the halves join', why: 'Nothing is stored. After deleting the invoice from case 2, the next time the list is drawn the three are next to each other.',
+      seq: m('12:05') + pill('12:04', 'Delia Marsh: Invoice 20481', 'ghost') .replace('class="p ghost"', 'class="p" style="opacity:.4;text-decoration:line-through"') + m('12:03') + m('12:02'), res: NRr('12:05', true, 3) },
+    { t: '6 &middot; Same address, a different subject or a reply', why: '&ldquo;Re: Payment edited&rdquo; counts as the same subject. &ldquo;Payment edited again&rdquo; does not.',
+      seq: m('12:05').replace('Payment edited', 'Re: PAYMENT  edited') + m('12:04') + pill('12:03', 'no.reply: Payment edited again') + m('12:02'), res: NRr('12:05', true, 2) + drow('no.reply', 'Payment edited again', '12:03', 0, false, PINK) + NRr('12:02', false) }
+  ];
+  document.getElementById('edgeGrid').innerHTML = edges.map(function (e) {
+    return '<div class="edge"><h3>' + e.t + '</h3><div class="why">' + e.why + '</div><div class="lab">In the list, in order</div><div class="seq">' + e.seq + '</div><div class="lab">The list shows</div>' + res(e.res) + '</div>';
+  }).join('');
+
+  /* ---------- theme ---------- */
+  var btn = document.getElementById('mk-theme');
+  function sync() { btn.textContent = h.dataset.theme === 'dark' ? 'Light' : 'Dark'; btn.setAttribute('aria-pressed', h.dataset.theme === 'dark'); }
+  btn.onclick = function () { var t = h.dataset.theme === 'dark' ? 'light' : 'dark'; h.dataset.theme = t; try { localStorage.setItem('bb-theme', t); } catch (e) {} sync(); };
+  sync();
+  drawA(); drawB();
+
+  /* ---------- solo mode: only the gallery frame (used in the theme pictures) ---------- */
+  if (solo) {
+    var f = document.getElementById('galframe');
+    document.body.innerHTML = ''; document.body.style.cssText = 'padding:0;margin:0;background:var(--page)';
+    f.style.cssText = 'height:100vh;width:100%;border:0;border-radius:0;box-shadow:none';
+    document.body.appendChild(f);
+  }
+})();
+</script>
+</body>
+</html>

@@ -392,6 +392,49 @@ mod tests {
     }
 
     #[test]
+    fn a_similar_emails_group_row_acts_on_every_member_and_undo_puts_each_back_as_it_was() {
+        use serde_json::json;
+        let _s = crate::settings::CacheScope::new();
+        mail::install_mailboxes("acc", "acc", vec![
+            json!({"id": "in", "role": "inbox", "name": "Inbox", "totalEmails": 4, "unreadEmails": 1}),
+            json!({"id": "tr", "role": "trash", "name": "Trash", "totalEmails": 0, "unreadEmails": 0})]);
+        let load = mail::start_list(json!({"inMailbox": "in"}));
+        assert!(load.collapse, "conversations are on");
+        let pay = |id: &str, minute: u32, keywords: Value| json!({"id": id, "threadId": format!("t-{id}"),
+            "from": [{"email": "no.reply@pay.example.net"}], "subject": "Payment edited",
+            "receivedAt": format!("2024-06-15T12:{minute:02}:00Z"), "mailboxIds": {"in": true}, "keywords": keywords});
+        let emails = vec![
+            pay("g1", 9, json!({})),
+            pay("g2", 8, json!({"$seen": true, "$flagged": true})),
+            pay("g3", 7, json!({"$seen": true})),
+            json!({"id": "o", "threadId": "t-o", "from": [{"email": "delia@example.org"}], "subject": "Invoice",
+                "receivedAt": "2024-06-15T12:06:00Z", "mailboxIds": {"in": true}, "keywords": {"$seen": true}}),
+        ];
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 4, ..Default::default() });
+        let rows = mail::list_rows();
+        assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.similar_count())).collect::<Vec<_>>(), [("g1", Some(3)), ("o", None)]);
+        // the row is what the list's keys and buttons take, as a conversation row: all its members
+        let ids = mail::action_ids(&["g1".to_string()]);
+        assert_eq!(ids, ["g1", "g2", "g3"]);
+        let p = run_confirmed(&ids, "delete", "in", "g1", &["g1".to_string()]);
+        assert_eq!(mail::list_ids(), ["o"], "the whole group went, the neighbour stayed");
+        let u = p.undo.expect("a delete to Trash can be undone");
+        assert_eq!(u.text, "3 messages moved to Trash");
+        assert_eq!(u.ids(), ["g1", "g2", "g3"]);
+        assert!(mail::restore_rows(u.generation, &u.rows));
+        undo_counts(&u.deltas);
+        assert_eq!(mail::list_ids(), ["g1", "g2", "g3", "o"], "back where they were");
+        assert_eq!(mail::list_rows()[0].similar_count(), Some(3), "and folded again");
+        // each member keeps its own flags: the read mark reaches all three, its undo only the unread one
+        let ids = mail::action_ids(&["g1".to_string()]);
+        let u = run_resolved(&ids, &mail::resolve_row_toggle(&["g1".to_string()], "read"), "in", "", &ids).undo.unwrap();
+        assert!(ids.iter().all(|id| mail::email(id).unwrap()["keywords"]["$seen"] == true));
+        assert_eq!(crate::undo::keyword_undo(&u), vec![("unread".to_string(), vec!["g1".to_string()])]);
+        assert_eq!(mail::email("g2").unwrap()["keywords"]["$flagged"], true, "the star stays on its own message");
+        mail::forget_list();
+    }
+
+    #[test]
     fn a_star_undone_unstars_only_what_it_starred_and_a_delete_for_good_has_no_undo() {
         use serde_json::json;
         mail::install_mailboxes("acc", "acc", vec![json!({"id": "tr", "role": "trash", "name": "Trash"}), json!({"id": "in", "role": "inbox", "name": "Inbox"})]);

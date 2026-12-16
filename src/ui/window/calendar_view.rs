@@ -597,7 +597,12 @@ impl Shell {
     /// "Create event…" on the open message (Bulwark 1.22.0 #1579): the calendar opens on a new
     /// event filled in from it; nothing is saved until Save.
     pub(super) fn create_event_from_message(&mut self) {
-        let Some(m) = self.rx.msg.clone() else { return };
+        let Some(m) = self.rx.msg.as_deref().cloned() else { return };
+        self.create_event_from(m);
+    }
+
+    /// "Create event…" from message `m` (the open one, or a card of its conversation).
+    pub(super) fn create_event_from(&mut self, m: Value) {
         if self.cal.modal() {
             self.status = "Save or close the event you\u{2019}re editing first.".as_warning();
             return;

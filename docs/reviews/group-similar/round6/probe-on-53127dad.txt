@@ -1,0 +1,26 @@
+FAIL keymenu_card
+AssertionError: ('ok archive a0-inbox-m6 ok', 'archive a0-inbox-m6 ok')
+FAIL keymenu_group
+AssertionError: ('a0-inbox-m7', {'$seen': True, '$label:pink': True})
+FAIL sender_filter
+AssertionError: filter saved (demo): mark as read from ana@example.net
+FAIL sender_block
+AssertionError: Block ana@example.net?
+FAIL sender_contact
+AssertionError: filter="" rows=16 sel=Some("demo-ct-0") group=None editing=true detail=Some("Ada Fernwood") dupes=0 note=None
+FAIL scroll_ring
+AssertionError: the ring goes with its card out of view
+FAIL group_answers_newest
+AssertionError: ('02:21', '02:19', '\n---------- Forwarded message ----------\nFrom: no.reply@pay.example.net\nDate: Mon 14 Dec 2026, 02:19\nSubject: Payment edited\n\n')
+FAIL undo_unread
+AssertionError: {'$label:pink': True, '$seen': True}
+FAIL undo_unread_conversation
+AssertionError: {'viewport': [667.0, 85.0, 613.0, 715.0], 'cards': [{'id': 'a0-inbox-m4', 'open': True, 'folded': False, 'unread': False, 'draft': False, 'main': False, 'body': 'page', 'screen': [144.0, 219.0], 'details': [False, [891.666015625, 186.0]], 'visible_unread': False, 'page': {'h': 66.0, 
+FAIL undo_unread_unified
+AssertionError: {'$label:pink': True, '$seen': True}
+FAIL source_keeps_view
+AssertionError: All 3
+FAIL summary_counts_emails
+AssertionError: None
+FAIL demo_undo_card
+AssertionError: {'viewport': [667.0, 85.0, 613.0, 715.0], 'cards': [{'id': 'a0-inbox-m4', 'open': False, 'folded': False, 'unread': False, 'draft': False, 'main': False, 'body': None, 'screen': [144.0, 194.0], 'details': [False, None], 'visible_unread': False, 'page': None}, {'id': 'a0-inbox-m3', 'o

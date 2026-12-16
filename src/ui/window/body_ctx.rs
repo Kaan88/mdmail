@@ -302,24 +302,45 @@ impl Shell {
         // a held key repeats: the menu opens once (consist's key-repeat rule)
         let shift_f10 = super::is_shift_f10(k) && !k.repeat;
         if !shift_f10 || !self.reader_shown() || self.focus.focused() != Some(Fid::Reader) || self.modal_open() { return false; }
-        // the key came from a card's page: that page's menu
-        if let Some(id) = self.body.key_card.clone() {
+        // the key came from a card's page: that page's menu, while the card shows
+        if let Some(id) = self.body.key_card.clone().filter(|id| self.reader.card_id_in_view(id)) {
             let page = BodyPage::Card(id);
             if self.body_page_slot(&page).is_none() { return false; }
             self.body_page_js(&page, "window.__bb.menuKey()");
             return true;
         }
-        // a card drawn as text with the keyboard (its text last pressed in, or the ring on it):
-        // its menu at its caret; the ring on a card with a page: that page's menu
-        let text_card = self.reader.sel_card.clone().filter(|id| self.card_is_here(id))
-            .or_else(|| self.ring_card().map(|(_, id)| id));
-        if let Some(id) = text_card {
+        // a press in a card's text that is still the reader's latest gesture, the card expanded
+        // and its text in view (`Reader::text_card`): that text's menu at its caret. Only the text
+        // menu: a stale or hidden text never opens its card's own menu; it gives way to the ring
+        // and then to the reader's scope below, as the toolbar's
+        if let Some(id) = self.reader.text_card().map(String::from).filter(|id| self.card_is_here(id)) {
             if let Some(at) = self.reader.card_caret_point(&id) {
                 self.body_text_menu_of(cx, BodyPage::Card(id), at, true);
                 return true;
             }
-            let page = BodyPage::Card(id);
+        }
+        // the ring on a card (in view, `ring_card`): its text's menu at its caret, its page's menu
+        if let Some((_, id)) = self.ring_card() {
+            if let Some(at) = self.reader.card_caret_point(&id).filter(|_| self.reader.card_text_in_view(&id)) {
+                self.body_text_menu_of(cx, BodyPage::Card(id), at, true);
+                return true;
+            }
+            let page = BodyPage::Card(id.clone());
             if self.body_page_slot(&page).is_some() { self.body_page_js(&page, "window.__bb.menuKey()"); return true; }
+            // the ring on a card with no text and no page (a collapsed card): that card's own menu,
+            // as a right-click on its header opens it; never the open message's
+            if let Some(i) = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)) {
+                let at = self.reader.card_screen(i).map(|(_, head)| (self.reader.view_rect().x + 40.0, head));
+                self.card_menu_at(cx, i, at);
+                return true;
+            }
+        }
+        // a similar-emails group's whole scope ("All N", no card ringed): the group's menu, as its
+        // toolbar's More, never the open message's
+        if let Some(scope @ super::reading::ReaderScope::Group { .. }) = self.reader_scope() {
+            let at = self.reader.view_rect();
+            self.more_menu(cx, (at.x + 40.0, at.y + 40.0), scope);
+            return true;
         }
         if self.reader.html {
             if self.body_page_slot(&BodyPage::Reader).is_none() { return false; }
