@@ -936,16 +936,14 @@ fn a_long_title_word_wraps_and_the_account_chooser_scrolls_with_the_header() {
         paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
         let now = page.account_heading.chooser;
         let rows = page.form.body_rect();
-        // (the messages give positions only: the chooser shows an account's address)
-        let (top_before, top_now) = (chooser.y, now.y);
+        // (no value of the chooser in the messages: it is an account's control)
         assert!(now == Rect::default() || (now.y == chooser.y - 30.0 && now.bottom() <= rows.y),
-            "{w}x{h}: the chooser moved with the header from y {top_before} to {top_now}, clear of the rows at {}", rows.y);
+            "{w}x{h}: the chooser moved with the header, clear of the rows");
         // scrolled further, it is gone and takes no press under the rows
         page.wheel(body.cx(), body.cy(), 400.0);
         paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
         let now = page.account_heading.chooser;
-        let bottom = now.bottom();
-        assert!(now == Rect::default() || bottom <= page.form.body_rect().y, "{w}x{h}: the chooser (bottom {bottom}) stays out of the rows");
+        assert!(now == Rect::default() || now.bottom() <= page.form.body_rect().y, "{w}x{h}: the chooser stays out of the rows");
     }
     assert!(checked > 0, "a window with the chooser beside a header that scrolls away");
 }
