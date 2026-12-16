@@ -12,7 +12,7 @@ header { display: flex; align-items: center; gap: 12px; }
 h1 { font-size: var(--text-display); font-weight: 600; margin: 0; flex: 1; }
 h2 { font-size: var(--text-title); font-weight: 600; margin: 30px 0 10px; }
 .lede { color: var(--muted); margin: 6px 0 20px; max-width: 760px; }
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 10px; }
 .card { background: var(--card-fill); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; text-decoration: none; color: var(--text); }
 .card:hover { border-color: var(--accent); }
 .card b { font-size: var(--sizes-text-menu); }
@@ -45,6 +45,26 @@ Each screen is clickable: the bar at the top says what to try. The <a href="inde
   <a class="card" href="rd-settings-contacts.html"><b>Contacts</b><span>Address books with default, rename and delete; sort and grouping with a live preview; vCard import and export. New: contact categories.</span></a>
 </div>
 
+<h2 id="round-3">Round 3</h2>
+<p class="lede">The remaining Settings pages use a left-aligned column and one outlined card per section. Each includes a source inventory. Use the sidebar switch to reveal advanced controls.</p>
+<div class="cards">
+  <a class="card" href="rd-settings-privacy-security.html"><b>Privacy &amp; security</b><span>Remote content, trusted senders, receipts and sender pictures.</span></a>
+  <a class="card" href="rd-settings-notifications.html"><b>Notifications</b><span>Do not disturb, mail and calendar alerts, sound and system previews.</span></a>
+  <a class="card" href="rd-settings-general.html"><b>General</b><span>Date and time formats, and the first day of the week.</span></a>
+  <a class="card" href="rd-settings-desktop-app.html"><b>Desktop app</b><span>Startup, tray behaviour, and mail and calendar link registration.</span></a>
+  <a class="card" href="rd-settings-appearance.html"><b>Appearance</b><span>Theme, accent, density, layout, sidebar and menu shadow.</span></a>
+  <a class="card" href="rd-settings-accessibility.html"><b>Accessibility</b><span>Text, reading, motion, shortcuts, confirmation and reset.</span></a>
+  <a class="card" href="rd-settings-message-list.html"><b>Message list</b><span>Display, hover actions, deletion, retention and search.</span></a>
+  <a class="card" href="rd-settings-reading.html"><b>Reading</b><span>Opening messages, attachments, download filenames and the optional Servo engine.</span></a>
+  <a class="card" href="rd-settings-composing.html"><b>Composing</b><span>Templates, proofreading, replies, signatures and sending checks.</span></a>
+  <a class="card" href="rd-settings-recover-deleted-items.html"><b>Recover deleted items</b><span>Archived items, restore and archive access states.</span></a>
+  <a class="card" href="rd-settings-files.html"><b>Files</b><span>View, sorting, icons, thumbnails and hidden files.</span></a>
+  <a class="card" href="rd-settings-ai-assistant.html"><b>AI Assistant</b><span>The existing tabs and connection list/detail layout in outlined boxes.</span></a>
+  <a class="card" href="rd-settings-backup-sync.html"><b>Backup &amp; sync</b><span>Device sync, passphrases, settings backups and mail export.</span></a>
+  <a class="card" href="rd-settings-troubleshooting.html"><b>Troubleshooting</b><span>Refresh cached data, retry saving settings and reset.</span></a>
+  <a class="card" href="rd-settings-about-updates.html"><b>About &amp; updates</b><span>Version and update actions for Windows, macOS and Linux.</span></a>
+</div>
+
 <h2>Fixloop proposals, for approval (2026-12-13)</h2>
 <p class="lede">Larger changes the whole-app review suggested. Nothing here is built until you choose. Each page shows today's app first, then the proposal to try, then "Decisions for you" with a recommendation and "What stays the same".</p>
 <div class="cards">
@@ -59,7 +79,7 @@ Each screen is clickable: the bar at the top says what to try. The <a href="inde
   <a class="card" href="fx-settings-storage-statement.html"><b>9 · Settings: where settings are stored</b><span>One line per page against today's notes on the rows that differ. This reverses your earlier choice (notes only on rows stored elsewhere), so it is drawn side by side for comparison; we recommend keeping today's way.</span></a>
 </div>
 
-<h2>Rules the redesign follows</h2>
+<h2>Rules used in rounds 1 and 2</h2>
 <div class="box"><ul>
   <li><b>One centred column</b> about 720 px wide, so rows read across without the eye travelling.</li>
   <li><b>A section</b> is a heading and one line saying what it's for. Its main action (New app password, New filter, Add account) sits on the heading's right, not as a full-width row.</li>

@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Recover deleted items · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="recovery" data-title="Recover deleted items">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Recover deleted items</h1>
+          <p>Restore items your mail server still has after permanent deletion.</p>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Recoverable items live in your mail server’s archive.</span></p>
+          <label class="r3-state">Archive example
+          <select data-state="Archive example">
+            <option value="Items available" selected>Items available</option>
+            <option value="Empty">Empty</option>
+            <option value="Browser sign-in">Browser sign-in</option>
+            <option value="Signed out">Signed out</option>
+            <option value="Unsupported server">Unsupported server</option>
+            <option value="Licence required">Licence required</option>
+            <option value="Server error">Server error</option>
+          </select>
+          </label>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-archive" aria-hidden="true"></i>Recoverable items</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row" data-when="Archive example=Items available|Empty|Browser sign-in|Unsupported server|Licence required|Server error">
+              <div class="l">
+                <b>Account</b>
+              </div>
+              <div class="c">
+                <select aria-label="Account" >
+                  <option value="robin@example.test" selected>robin@example.test</option>
+                  <option value="work@example.test">work@example.test</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Archive example=Items available">
+              <div class="l">
+                <b>Project handover</b><span>Message · Ellis Morgan · Deleted 15 Dec, 09:40</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-restore-item>Restore</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Archive example=Items available">
+              <div class="l">
+                <b>Design review</b><span>Event · Starts 17 Dec, 14:00 · Deleted 14 Dec, 17:05</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-restore-item>Restore</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Archive example=Items available">
+              <div class="l">
+                <b>Sam Rivera</b><span>Contact · Deleted 14 Dec, 12:18</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-restore-item>Restore</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Archive example=Items available" data-older-row hidden>
+              <div class="l">
+                <b>Draft budget.csv</b><span>File · Deleted 13 Dec, 15:22</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-restore-item data-older>Restore</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Archive example=Items available" data-older-row hidden>
+              <div class="l">
+                <b>Route receipts</b><span>Filter script · Deleted 12 Dec, 11:05</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-restore-item data-older>Restore</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Archive example=Items available">
+              <div class="l">
+                <b>Older items</b><span>There are more deleted items in the archive.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-load-older>Load more</button>
+              </div>
+            </div>
+            <div class="rd-row r3-empty" data-restored-empty hidden>
+              Nothing to recover. There are no recoverable items in the server’s archive.
+            </div>
+            <div class="rd-row r3-empty" data-when="Archive example=Empty">
+              Nothing to recover. There are no recoverable items in the server’s archive.
+            </div>
+            <div class="rd-row" data-when="Archive example=Browser sign-in">
+              <div class="l">
+                <b>Not available with this sign-in</b><span>Use your password or an app password to open this server’s archive.</span>
+              </div>
+              <div class="c">
+                <a class="btn std sm" href="rd-sign-in.html">Sign in again…</a>
+              </div>
+            </div>
+            <div class="rd-row r3-empty" data-when="Archive example=Signed out">
+              Sign in to check for recoverable items.
+            </div>
+            <div class="rd-row r3-empty" data-when="Archive example=Unsupported server">
+              This server does not keep deleted items for recovery.
+            </div>
+            <div class="rd-row r3-empty" data-when="Archive example=Licence required">
+              Recovering deleted items requires a Stalwart Enterprise licence.
+            </div>
+            <div class="rd-row r3-empty" data-when="Archive example=Server error">
+              Could not load from the server.
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>4 controls and actions</span></summary>
+          <p>src/server_settings.rs, src/ui/settings_page.rs and src/ui/window/settings_view.rs</p>
+          <ol>
+            <li>Select account (when multiple accounts are signed in)</li>
+            <li>Restore an archived message, event, contact, file or filter script</li>
+            <li>Load more</li>
+            <li>Sign in again with a password or app password</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>The merged app omits a settings-storage line on this action-only page. This mockup uses its top line to identify where the recoverable items live. Restore requests are per item.</li>
+          </ul>
+        </details>
+      </div>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>General · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="general" data-title="General">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>General</h1>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-clock" aria-hidden="true"></i>Dates &amp; times</h2>
+              <p>mdmail uses English and follows your device’s time zone.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Date format</b><span>How dates are shown in the email list</span>
+              </div>
+              <div class="c">
+                <select aria-label="Date format" data-key="dateFormat">
+                  <option value="smart" selected>Smart</option>
+                  <option value="relative">Relative</option>
+                  <option value="full">Always full date</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Date format region</b><span>How numeric dates are ordered (day, month, year)</span>
+              </div>
+              <div class="c">
+                <select aria-label="Date format region" data-key="dateLocale">
+                  <option value="auto" selected>Automatic</option>
+                  <option value="iso">ISO 8601</option>
+                  <option value="en-GB">Day/Month/Year</option>
+                  <option value="en-US">Month/Day/Year</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Time format</b><span>Choose between 12-hour or 24-hour clock</span>
+              </div>
+              <div class="c">
+                <select aria-label="Time format" data-key="timeFormat">
+                  <option value="12h">12-hour</option>
+                  <option value="24h" selected>24-hour</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>First day of week</b><span>First day of the week in calendars</span>
+              </div>
+              <div class="c">
+                <select aria-label="First day of week" data-key="firstDayOfWeek">
+                  <option value="1" selected>Monday</option>
+                  <option value="6">Saturday</option>
+                  <option value="0">Sunday</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>4 controls and actions</span></summary>
+          <p>src/settings.rs and ui/settings-schema.json</p>
+          <ol>
+            <li>Date format</li>
+            <li>Date format region</li>
+            <li>Time format</li>
+            <li>First day of week</li>
+          </ol>
+        </details>
+      </div>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Notifications · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="notifications" data-title="Notifications">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Notifications</h1>
+          <p>Choose the mail and calendar alerts you receive.</p>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-snooze" aria-hidden="true"></i>Do not disturb</h2>
+              <span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Kept on this computer.</span>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Pause notifications</b><span>Pause new mail and calendar alerts, sounds and attention requests until you turn this off.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Pause notifications" data-key="doNotDisturb">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-mail" aria-hidden="true"></i>New mail</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Email notifications</b><span>Show notifications when new emails arrive</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Email notifications" checked data-key="emailNotificationsEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Inbox only</b><span>Only notify for mail that lands in the Inbox; skip mail a filter files into another folder</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Inbox only" data-key="pushNotifyInboxOnly" data-dependency="emailNotificationsEnabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Sound for new mail</b><span>Play an audio alert when new emails arrive</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Sound for new mail" checked data-key="emailNotificationSound" data-dependency="emailNotificationsEnabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Unread count on the taskbar icon</b><span>So you see new mail while you work in another app.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Unread count on the taskbar icon" checked data-key="faviconUnreadBadge">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Count unread mail in all accounts</b><span>The number on the taskbar icon and in the tray adds up the inboxes of every signed-in account.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Count unread mail in all accounts" checked data-key="unreadBadgeAllAccounts" data-dependency="faviconUnreadBadge=on">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-calendar" aria-hidden="true"></i>Calendar notifications</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Event notifications</b><span>Show alerts for upcoming calendar events</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Event notifications" checked data-key="calendarNotificationsEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Sound for reminders</b><span>Play an audio alert for calendar reminders</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Sound for reminders" checked data-key="calendarNotificationSound" data-dependency="calendarNotificationsEnabled=on">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-bell" aria-hidden="true"></i>Sound</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Notification sound</b><span>Choose the tone for new mail and calendar reminders.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Notification sound" data-key="notificationSoundChoice">
+                  <option value="Beep">Beep</option>
+                  <option value="Cheerful">Cheerful</option>
+                  <option value="Involved" selected>Involved</option>
+                  <option value="Swift Gesture">Swift Gesture</option>
+                  <option value="Relax">Relax</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-monitor" aria-hidden="true"></i>On this computer</h2>
+              <span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Kept on this computer.</span>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Show system notifications</b><span>Turning off operating system alerts also silences their sounds on this computer.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show system notifications" checked data-key="desktop.notificationsEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Show the message in notifications</b><span>Show the sender, subject and first lines, or the event title. These details may appear on your lock screen.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show the message in notifications" checked data-key="desktop.notificationPreview" data-dependency="desktop.notificationsEnabled=on">
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>11 controls and actions</span></summary>
+          <p>src/settings.rs, src/notify.rs and src/ui/settings_page/catalog.rs</p>
+          <ol>
+            <li>Pause notifications</li>
+            <li>Email notifications</li>
+            <li>Inbox only</li>
+            <li>Sound for new mail</li>
+            <li>Unread count on the taskbar icon</li>
+            <li>Count unread mail in all accounts</li>
+            <li>Event notifications</li>
+            <li>Sound for reminders</li>
+            <li>Notification sound</li>
+            <li>Show system notifications</li>
+            <li>Show the message in notifications</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>The tone selector has five choices. Tone playback is part of operating system alerts.</li>
+          </ul>
+        </details>
+      </div>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

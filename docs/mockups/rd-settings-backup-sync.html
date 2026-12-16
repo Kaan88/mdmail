@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Backup &amp; sync · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="backup" data-title="Backup &amp; sync">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Backup &amp; sync</h1>
+          <p>Share settings between devices or save a copy yourself.</p>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+          <label class="r3-state">Sync example
+          <select data-state="Sync example">
+            <option value="Files sync" selected>Files sync</option>
+            <option value="Inbox settings sync">Inbox settings sync</option>
+            <option value="Sync off">Sync off</option>
+            <option value="Synced file missing">Synced file missing</option>
+            <option value="Session without credential store">Session without credential store</option>
+          </select>
+          </label>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-cloud" aria-hidden="true"></i>Device sync</h2>
+              <p>Use Stalwart Files to share settings and history between mdmail installations.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row" data-when="Sync example=Files sync|Inbox settings sync|Sync off|Synced file missing">
+              <div class="l">
+                <b>Sync between devices</b><span>Share supported settings and history through Stalwart Files.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Sync between devices" checked data-key="deviceSync.enabled">
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Files sync">
+              <div class="l">
+                <b>Device sync status</b><span>Last synced today at 09:28.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="sync-status">View details…</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Synced file missing">
+              <div class="l">
+                <b>Device sync status</b><span>The synced file is missing from Files.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="sync-status">View details…</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Inbox settings sync|Sync off|Session without credential store">
+              <div class="l">
+                <b>Settings sync</b><span>Share preferences through the account’s Inbox metadata until you move to Files.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Settings sync" checked data-key="settingsSyncDisabled">
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Files sync|Inbox settings sync|Sync off|Synced file missing">
+              <div class="l">
+                <b>Sync account</b><span>The synced file lives in this account’s personal Files.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Sync account" data-key="deviceSync.account" data-dependency="deviceSync.enabled=on">
+                  <option value="Choose an account">Choose an account</option>
+                  <option value="robin@example.test" selected>robin@example.test</option>
+                  <option value="work@example.test">work@example.test</option>
+                  <option value="No account available">No account available</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Synced file missing">
+              <div class="l">
+                <b>Upload again</b><span>Recreate the missing synced file using this device’s settings.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="sync-reupload">Upload again…</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Files sync|Inbox settings sync|Sync off|Synced file missing">
+              <div class="l">
+                <b>Sync now</b><span>Check the selected account’s Files for changes.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-dependency="deviceSync.enabled=on" data-say="Settings are up to date.">Sync now</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Files sync|Inbox settings sync|Sync off|Synced file missing" data-key-sync>
+              <div class="l">
+                <b>Sync passphrase</b><span>Enter your current passphrase or use at least 12 characters to create one.</span>
+              </div>
+              <div class="c">
+                <input class="r3-field" aria-label="Sync passphrase" type="password" value="" data-key="deviceSync.passphrase" data-dependency="deviceSync.enabled=on" >
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Files sync|Inbox settings sync|Sync off|Synced file missing" data-key-sync>
+              <div class="l">
+                <b>Set or enter passphrase</b><span>Remember the passphrase in this device’s secret store.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-dependency="deviceSync.enabled=on" data-sync-password="unlock">Set or unlock</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Sync example=Files sync|Inbox settings sync|Sync off|Synced file missing" data-key-sync>
+              <div class="l">
+                <b>Change passphrase</b><span>Unlock first, then enter the new passphrase above.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-dependency="deviceSync.enabled=on" data-sync-password="change">Change</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec" data-when="Sync example=Files sync|Synced file missing">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-monitor" aria-hidden="true"></i>Devices</h2>
+              <p>Last sync reported by each installation.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>This computer</b>
+              </div>
+              <div class="c">
+                <span class="r3-value">Today, 09:28</span>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Laptop</b>
+              </div>
+              <div class="c">
+                <span class="r3-value">Yesterday, 18:42</span>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec" data-when="Sync example=Files sync|Inbox settings sync|Sync off|Synced file missing" data-adv>
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-monitor" aria-hidden="true"></i>This device only<span class="tag-adv">Advanced</span></h2>
+              <p>Pause sending and receiving for individual sections.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Preferences</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Preferences" data-key="deviceSync.only.preferences" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Mail and Files preferences</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Mail and Files preferences" data-key="deviceSync.only.mail" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Calendar preferences</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Calendar preferences" data-key="deviceSync.only.calendar" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Assistant providers and preferences</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Assistant providers and preferences" data-key="deviceSync.only.assistant" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Assistant memory and recent chats</b><span>Only recent chats sync (about 1 MiB). Older chats stay on this device.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Assistant memory and recent chats" data-key="deviceSync.only.history" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Search history</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Search history" data-key="deviceSync.only.search" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Compose style</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Compose style" data-key="deviceSync.only.compose" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>AI API keys</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="AI API keys" data-key="deviceSync.only.keys" data-dependency="deviceSync.enabled=on">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-download" aria-hidden="true"></i>Backup</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Export settings</b><span>Save a JSON file containing your settings. API keys are excluded.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="A JSON save dialog would open.">Export…</button>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Import settings</b><span>Apply settings from a JSON file. Each imported setting replaces its matching entry.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="import-settings">Import…</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-archive" aria-hidden="true"></i>Mail files</h2>
+              <p>Exports go into a new Mail export folder inside the destination you choose.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Save all mail as EML files</b><span>Create a folder for each mail folder and an .eml for each message.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-export-format="EML" data-open="mail-export">Save…</button>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Save all mail as MBOX files</b><span>Create an .mbox file for every mail folder with messages.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-export-format="MBOX" data-open="mail-export">Save…</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>27 controls and actions</span></summary>
+          <p>src/settings.rs, src/device_sync/local.rs, src/ui/settings_page.rs and src/ui/window/settings_view.rs and src/ui/window/mail_transfer.rs</p>
+          <ol>
+            <li>Sync between devices</li>
+            <li>Open device sync status</li>
+            <li>Close device sync status</li>
+            <li>Settings sync via Inbox (before migration)</li>
+            <li>Sync account</li>
+            <li>Upload again (missing Files document)</li>
+            <li>Confirm upload again</li>
+            <li>Cancel upload again</li>
+            <li>Sync now</li>
+            <li>Sync passphrase</li>
+            <li>Set or unlock passphrase</li>
+            <li>Change passphrase</li>
+            <li>This device only: Preferences</li>
+            <li>This device only: Mail and Files preferences</li>
+            <li>This device only: Calendar preferences</li>
+            <li>This device only: Assistant providers and preferences</li>
+            <li>This device only: Assistant memory and recent chats</li>
+            <li>This device only: Search history</li>
+            <li>This device only: Compose style</li>
+            <li>This device only: AI API keys</li>
+            <li>Export settings JSON</li>
+            <li>Import settings JSON</li>
+            <li>Continue to file picker</li>
+            <li>Cancel import</li>
+            <li>Save all mail as EML files</li>
+            <li>Save all mail as MBOX files</li>
+            <li>Cancel mail export while it is running</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>The Devices list is read-only. Passphrase controls are hidden when AI API keys are excluded from Files sync. The “Session without credential store” preview retains Inbox sync and backup actions.</li>
+          </ul>
+        </details>
+      </div>
+      <dialog id="sync-status" aria-labelledby="sync-status-title" >
+        <h2 id="sync-status-title">Device sync status</h2>
+        <p data-sync-status>Saved on this computer and synced through the selected account’s Stalwart Files. Last sync today at 09:28.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Done</button>
+        </div>
+      </dialog>
+      <dialog id="sync-reupload" aria-labelledby="sync-reupload-title" >
+        <h2 id="sync-reupload-title">Upload sync settings again?</h2>
+        <p>This device’s settings become the new copy. Your other devices receive it on their next sync.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn accent sm" type="button" data-close data-say="Synced file uploaded in this preview." >Upload again</button>
+        </div>
+      </dialog>
+      <dialog id="import-settings" aria-labelledby="import-settings-title" >
+        <h2 id="import-settings-title">Import settings?</h2>
+        <p>Settings in the JSON file replace matching settings on this device.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn accent sm" type="button" data-close data-say="A JSON file picker would open." >Choose file…</button>
+        </div>
+      </dialog>
+      <dialog id="mail-export" aria-labelledby="mail-export-title" >
+        <h2 id="mail-export-title">Exporting mail</h2>
+        <p data-export-progress></p>
+        <progress aria-label="Export progress" value="18" max="50"></progress>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close data-say="Export cancelled in this preview." >Cancel export</button>
+        </div>
+      </dialog>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

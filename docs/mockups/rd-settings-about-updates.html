@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>About &amp; updates · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="about" data-title="About &amp; updates">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>About &amp; updates</h1>
+          <p>Version and update settings for mdmail.</p>
+          <p class="r3-storage"><i class="ic ic-monitor" aria-hidden="true"></i><span>Kept on this computer.</span></p>
+          <label class="r3-state">Update example
+          <select data-state="Update example">
+            <option value="Windows · current" selected>Windows · current</option>
+            <option value="Windows · download available">Windows · download available</option>
+            <option value="Windows · ready to install">Windows · ready to install</option>
+            <option value="Windows · install approved">Windows · install approved</option>
+            <option value="macOS / Linux · package available">macOS / Linux · package available</option>
+            <option value="macOS / Linux · manual download">macOS / Linux · manual download</option>
+            <option value="macOS / Linux · installed">macOS / Linux · installed</option>
+            <option value="macOS / Linux · checking">macOS / Linux · checking</option>
+            <option value="macOS / Linux · installing">macOS / Linux · installing</option>
+            <option value="Another profile">Another profile</option>
+          </select>
+          </label>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-info" aria-hidden="true"></i>About</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>mdmail</b><span>Mail, calendar and contacts for Stalwart.</span>
+              </div>
+              <div class="c">
+                <span class="r3-value">Version 0.2.1</span>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-reload" aria-hidden="true"></i>Updates</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row" data-when="Update example=Windows · current">
+              <div class="l">
+                <b>Updates</b><span>You’re up to date.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Checked for updates. mdmail is up to date.">Check now</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Update example=Windows · download available|macOS / Linux · manual download">
+              <div class="l">
+                <b>Updates</b><span>A new version is available.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="The download page would open.">Download</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Update example=Windows · ready to install|Windows · install approved">
+              <div class="l">
+                <b>Updates</b><span>The update is downloaded and ready to install.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="mdmail would restart to install the update.">Restart to update</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Update example=Windows · ready to install">
+              <div class="l">
+                <b>Install on next start</b>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-install-later>Install next time</button>
+              </div>
+            </div>
+            <div class="rd-row r3-empty" data-when="Update example=Windows · install approved">
+              The update will install the next time you start mdmail.
+            </div>
+            <div class="rd-row" data-when="Update example=macOS / Linux · package available">
+              <div class="l">
+                <b>Updates</b><span>A package is available for this installation.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="The update would install.">Install update</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Update example=macOS / Linux · installed">
+              <div class="l">
+                <b>Updates</b><span>A new version is installed.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="mdmail would restart.">Restart</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Update example=macOS / Linux · checking">
+              <div class="l">
+                <b>Updates</b><span>Checking for a newer version.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" disabled>Checking…</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Update example=macOS / Linux · installing">
+              <div class="l">
+                <b>Updates</b><span>Preparing the update.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" disabled>Installing…</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Update example=Windows · current|Windows · download available|Windows · ready to install|Windows · install approved|macOS / Linux · package available|macOS / Linux · manual download|macOS / Linux · installed|macOS / Linux · checking|macOS / Linux · installing">
+              <div class="l">
+                <b>Check for updates automatically</b><span>Check in the background every few hours. Installation requires your approval.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Check for updates automatically" checked data-key="desktop.autoUpdate">
+              </div>
+            </div>
+            <div class="rd-row r3-empty" data-when="Update example=Another profile">
+              The default profile checks for and installs updates.
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>7 controls and actions</span></summary>
+          <p>src/desktop.rs, src/updater/desktop.rs and src/ui/window/settings_view.rs</p>
+          <ol>
+            <li>Check for updates automatically</li>
+            <li>Check now</li>
+            <li>Download</li>
+            <li>Restart to update (Windows)</li>
+            <li>Install next time (Windows)</li>
+            <li>Install update (macOS or Linux package)</li>
+            <li>Restart after install (macOS or Linux package)</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>The current version and updater status are read-only. Windows can download in the background. Non-default profiles show an explanation because updates are handled by the default profile.</li>
+          </ul>
+        </details>
+      </div>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

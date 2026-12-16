@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Reading · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="reading" data-title="Reading">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Reading</h1>
+          <p>Choose how messages open, display and save to files.</p>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-mail" aria-hidden="true"></i>Opening messages</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Mark as read</b><span>When to mark emails as read when opened</span>
+              </div>
+              <div class="c">
+                <select aria-label="Mark as read" data-key="markAsReadDelay">
+                  <option value="0" selected>Instantly</option>
+                  <option value="3000">After 3 seconds</option>
+                  <option value="5000">After 5 seconds</option>
+                  <option value="-1">Never</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Mark as read after replying or forwarding</b><span>A message you reply to or forward is marked as read, also when messages are never marked as read on opening.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Mark as read after replying or forwarding" checked data-key="markReadOnReply">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Return to list after delete, archive, move or mark unread</b><span>After deleting, archiving, moving, reporting as spam or marking the open message unread, go back to the message list instead of opening the next message.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Return to list after delete, archive, move or mark unread" checked data-key="returnToListAfterAction">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-eye" aria-hidden="true"></i>Message display</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Message spacing</b><span>Padding around the message body in the reader</span>
+              </div>
+              <div class="c">
+                <select aria-label="Message spacing" data-key="messageSpacing">
+                  <option value="auto" selected>Auto (recommended)</option>
+                  <option value="always">Always add spacing</option>
+                  <option value="edge">Edge to edge</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Always show emails in light mode</b><span>Render email content in light mode even when the app is in dark mode, avoiding dark mode conversion issues</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Always show emails in light mode" data-key="emailAlwaysLightMode">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-clip" aria-hidden="true"></i>Attachments</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Attachment click action</b><span>Choose whether clicking a file attachment previews it or downloads it immediately</span>
+              </div>
+              <div class="c">
+                <select aria-label="Attachment click action" data-key="mailAttachmentAction">
+                  <option value="preview" selected>Preview when possible</option>
+                  <option value="download">Download immediately</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Show image previews in attachments</b><span>Render image attachments as thumbnail cards instead of generic file icons</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show image previews in attachments" checked data-key="attachmentImagePreviewsEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Hide inline images from attachments</b><span>Images embedded in the message body are not listed as separate attachments</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Hide inline images from attachments" checked data-key="hideInlineImageAttachments">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-download" aria-hidden="true"></i>Downloads</h2>
+              <p>Set filename rules for saving messages and attachments, and what happens after exporting a message.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Spaces in file names</b><span>Replace spaces in the resulting filename with another character.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Spaces in file names" data-key="filenameSpaceReplacement">
+                  <option value="keep" selected>Keep spaces</option>
+                  <option value="underscore">Replace with _</option>
+                  <option value="dash">Replace with -</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Lowercase</b><span>Force the entire filename to lowercase.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Lowercase" data-key="filenameLowercase">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Strip diacritics</b><span>Convert accented letters to their ASCII equivalents (ä → a, é → e). Useful for tools that mangle Unicode filenames.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Strip diacritics" data-key="filenameStripDiacritics">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Collapse repeated separators</b><span>Collapse runs of spaces, underscores, or dashes to a single character.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Collapse repeated separators" checked data-key="filenameCollapseSeparators">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>After export</b><span>Choose what happens to messages after a successful export.</span>
+              </div>
+              <div class="c">
+                <select aria-label="After export" data-key="postExportAction">
+                  <option value="keep" selected>Keep in mailbox</option>
+                  <option value="archive">Move to archive</option>
+                  <option value="trash">Move to trash</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec" data-adv>
+          <header>
+            <div class="t">
+              <h2>Message engine<span class="tag-adv">Advanced</span></h2>
+              <p>Available in builds with Servo. Restart mdmail after changing the engine.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Message engine</b><span>System uses WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux. On Windows, a running screen reader uses the system engine.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <select aria-label="Message engine" data-key="desktop.messageEngine">
+                  <option value="System (default)">System (default)</option>
+                  <option value="Servo (experimental)">Servo (experimental)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>14 controls and actions</span></summary>
+          <p>src/settings.rs, ui/settings-schema.json and src/ui/settings_page/catalog.rs</p>
+          <ol>
+            <li>Mark as read</li>
+            <li>Mark as read after replying or forwarding</li>
+            <li>Return to list after delete, archive, move or mark unread</li>
+            <li>Message spacing</li>
+            <li>Always show emails in light mode</li>
+            <li>Attachment click action</li>
+            <li>Show image previews in attachments</li>
+            <li>Hide inline images from attachments</li>
+            <li>Spaces in file names</li>
+            <li>Lowercase</li>
+            <li>Strip diacritics</li>
+            <li>Collapse repeated separators</li>
+            <li>After export</li>
+            <li>Message engine (Servo builds)</li>
+          </ol>
+        </details>
+      </div>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

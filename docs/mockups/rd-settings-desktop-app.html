@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Desktop app · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="desktop" data-title="Desktop app">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Desktop app</h1>
+          <p>Control how mdmail starts and handles links on this computer.</p>
+          <p class="r3-storage"><i class="ic ic-monitor" aria-hidden="true"></i><span>Kept on this computer.</span></p>
+          <label class="r3-state">Registration example
+          <select data-state="Registration example">
+            <option value="Windows · unregistered" selected>Windows · unregistered</option>
+            <option value="Windows · registered">Windows · registered</option>
+            <option value="macOS · unregistered">macOS · unregistered</option>
+            <option value="macOS · registered">macOS · registered</option>
+            <option value="Linux · unregistered">Linux · unregistered</option>
+            <option value="Linux · registered">Linux · registered</option>
+          </select>
+          </label>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-monitor" aria-hidden="true"></i>Starting and closing</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Start when you sign in to your computer</b><span>Open mdmail automatically when you sign in.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Start when you sign in to your computer" data-key="desktop.startAtLogin">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Start in the tray</b><span>Use the tray icon to open the window after sign-in.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Start in the tray" data-key="desktop.startMinimized" data-dependency="desktop.startAtLogin=on">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Keep running in the tray when closed</b><span>Keep receiving mail and reminders after closing the window.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Keep running in the tray when closed" checked data-key="desktop.closeToTray">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-link" aria-hidden="true"></i>Mail links and files</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>How links open</b><span>Choose which account to use for email and calendar links.</span>
+              </div>
+              <div class="c">
+                <select aria-label="How links open" data-key="protocolOpenMode">
+                  <option value="In the current account">In the current account</option>
+                  <option value="Ask before opening">Ask before opening</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Windows · unregistered">
+              <div class="l">
+                <b>Use mdmail for mailto: links</b><span>Choose mdmail in Windows Default apps.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Default apps would open.">Set as default</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=macOS · unregistered|Linux · unregistered">
+              <div class="l">
+                <b>Use mdmail for mailto: links</b><span>Sets the system’s default mail handler.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Default mail handler selected in this preview.">Set as default</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Windows · registered|macOS · registered|Linux · registered">
+              <div class="l">
+                <b>mailto: links</b>
+              </div>
+              <div class="c">
+                <span class="r3-value">Open in mdmail</span>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Windows · registered|macOS · registered|Linux · registered">
+              <div class="l">
+                <b>Stop handling mailto: links</b><span>Remove mdmail’s registration for this account.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Mail link registration removed in this preview.">Remove</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Windows · unregistered|Linux · unregistered">
+              <div class="l">
+                <b>Open calendar links in mdmail</b><span>Register a handler for webcal links and .ics files.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Calendar handler registered in this preview.">Register</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=macOS · unregistered">
+              <div class="l">
+                <b>Use mdmail for calendar links and iCalendar files</b><span>Set the system default for webcal links and .ics files.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Default calendar handler selected in this preview.">Set as default</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Windows · registered">
+              <div class="l">
+                <b>Open calendar links in mdmail</b><span>Choose mdmail Calendar in your system defaults.</span>
+              </div>
+              <div class="c">
+                <span class="r3-value">Registered</span>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=macOS · registered">
+              <div class="l">
+                <b>Calendar links and iCalendar files</b>
+              </div>
+              <div class="c">
+                <span class="r3-value">Open in mdmail</span>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Linux · registered">
+              <div class="l">
+                <b>Open calendar links in mdmail</b>
+              </div>
+              <div class="c">
+                <span class="r3-value">Registered</span>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Windows · registered">
+              <div class="l">
+                <b>Calendar default apps</b>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Windows Default apps would open.">Open Windows settings</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Registration example=Windows · registered|Linux · registered">
+              <div class="l">
+                <b>Remove calendar link registration</b>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Calendar link registration removed in this preview.">Remove</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>9 controls and actions</span></summary>
+          <p>src/settings.rs and src/desktop.rs</p>
+          <ol>
+            <li>Start when you sign in</li>
+            <li>Start in the tray</li>
+            <li>Keep running in the tray when closed</li>
+            <li>How links open</li>
+            <li>Set mdmail as default for mailto: links</li>
+            <li>Remove mailto: registration</li>
+            <li>Register or set the default for webcal and iCalendar files</li>
+            <li>Open Windows calendar default apps</li>
+            <li>Remove calendar link registration</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>When the app is the default, the current association appears as a value. Windows exposes a separate action for calendar defaults after registration. macOS sets the default directly. The example picker is part of the mockup.</li>
+          </ul>
+        </details>
+      </div>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

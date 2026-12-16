@@ -1,0 +1,1128 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AI Assistant · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="ai" data-title="AI Assistant">
+    <template id="page">
+      <div class="rd-col r3-wide">
+        <header class="rd-head">
+          <h1>AI Assistant</h1>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+        </header>
+        <div class="r3-ai-tabs" role="tablist" aria-label="AI Assistant">
+          <button class="r3-tab" type="button" id="ai-tab-0" role="tab" data-ai-tab="0" aria-controls="ai-panel-0" aria-selected="true" tabindex="0">Connections</button><button class="r3-tab" type="button" id="ai-tab-1" role="tab" data-ai-tab="1" aria-controls="ai-panel-1" aria-selected="false" tabindex="-1">Assistant</button><button class="r3-tab" type="button" id="ai-tab-2" role="tab" data-ai-tab="2" aria-controls="ai-panel-2" aria-selected="false" tabindex="-1">Memory &amp; history</button>
+        </div>
+        <div role="tabpanel" id="ai-panel-0" aria-labelledby="ai-tab-0">
+          <div class="r3-ai-split">
+            <section class="rd-sec">
+              <header>
+                <div class="t">
+                  <h2>Connections</h2>
+                  <p>The starred connection is the default.</p>
+                </div>
+              </header>
+              <div class="set-card rd-rows">
+                <button type="button" class="r3-connection" data-connection="openai" aria-pressed="true"><strong>OpenAI</strong><span class="r3-star" aria-label="Default connection">★</span><span class="muted">OpenAI-compatible · gpt-4o-mini</span></button>
+                <button type="button" class="r3-connection" data-connection="anthropic" aria-pressed="false"><strong>Anthropic</strong><span class="r3-star" aria-label="Default connection" hidden>★</span><span class="muted">Messages API · claude-sonnet-5-5</span></button>
+                <button type="button" class="r3-connection" data-connection="claude" aria-pressed="false"><strong>Claude Code</strong><span class="r3-star" aria-label="Default connection" hidden>★</span><span class="muted">Claude on this computer</span></button>
+                <div class="rd-row">
+                  <button class="btn std sm" type="button" data-ai-add>Add connection</button>
+                </div>
+              </div>
+            </section>
+            <div class="r3-ai-details">
+              <div class="r3-connection-detail" id="conn-openai" data-connection-detail data-kind-choice="openai">
+                <section class="rd-sec">
+                  <header>
+                    <div class="t">
+                      <h2><i class="ic ic-gear" aria-hidden="true"></i>OpenAI</h2>
+                    </div>
+                  </header>
+                  <div class="set-card rd-rows">
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Name</b><span>Shown in the list and the assistant’s Service menu.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Connection name" type="text" value="OpenAI" data-connection-name>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Type</b>
+                      </div>
+                      <div class="c">
+                        <select aria-label="Connection type" data-connection-kind>
+                          <option value="openai" selected>OpenAI-compatible</option>
+                          <option value="anthropic">Anthropic</option>
+                          <option value="claude">Claude on this computer</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai">
+                      <div class="l">
+                        <b>Preset</b><span>Choose a preset to fill the address. Ollama and LM Studio can run without a key.</span>
+                      </div>
+                      <div class="c">
+                        <select aria-label="API preset" data-api-preset>
+                          <option value="OpenAI" selected>OpenAI</option>
+                          <option value="OpenRouter">OpenRouter</option>
+                          <option value="Ollama">Ollama</option>
+                          <option value="LM Studio">LM Studio</option>
+                          <option value="Groq">Groq</option>
+                          <option value="Mistral">Mistral</option>
+                          <option value="Custom">Custom</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>API address</b><span>Include /v1 for a Chat Completions service. Anthropic uses the Messages API.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API address" type="url" value="https://api.openai.com/v1" data-api-address>
+                      </div>
+                    </div>
+                    <div class="rd-row r3-stack" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>API key</b><span>Stored in the operating system’s secret store. Ctrl+Shift+U shows or hides the key.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API key" type="password" value="sample-key" data-api-key autocomplete="off"><button class="btn std sm" type="button" data-secret>Show</button><button class="btn std sm" type="button" data-say="Connection test finished in this preview.">Test connection</button>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>Model</b><span>Enter a model provided by this service.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API model" type="text" value="gpt-4o-mini" data-api-model>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Use Claude on this computer</b><span>Use the locally installed Claude Code app and its login.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-switch" type="checkbox" role="switch" aria-label="Use Claude on this computer" checked >
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Model</b><span>Enter a model Claude Code accepts or choose a suggestion.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Claude model" type="text" value="default" list="claude-models">
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Path to claude.exe</b><span>Optional. Leave blank to find Claude Code automatically.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Path to Claude Code" type="text" value="" >
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Claude Code connection</b>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-open="test-claude">Test</button>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Default connection</b><span>Used unless you select another service in the assistant.</span>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-ai-default disabled>Default ★</button>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Remove connection</b><span>Its key is deleted from this computer when you save.</span>
+                      </div>
+                      <div class="c">
+                        <button class="btn danger sm" type="button" data-ai-remove>Remove</button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+                <section class="rd-sec" data-ai-kind="anthropic|claude">
+                  <header>
+                    <div class="t">
+                      <h2>Models in the panel’s menu</h2>
+                      <p>Use the checkboxes to control which models appear. If none are selected, the default stays available.</p>
+                    </div>
+                  </header>
+                  <div class="set-card rd-rows">
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Anthropic model list</b>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-say="The model list would refresh.">Get the list from Anthropic</button>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Claude Code default</b><span>default</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Claude Code default in the panel menu" checked>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+              <div class="r3-connection-detail" id="conn-anthropic" data-connection-detail data-kind-choice="anthropic" hidden>
+                <section class="rd-sec">
+                  <header>
+                    <div class="t">
+                      <h2><i class="ic ic-gear" aria-hidden="true"></i>Anthropic</h2>
+                    </div>
+                  </header>
+                  <div class="set-card rd-rows">
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Name</b><span>Shown in the list and the assistant’s Service menu.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Connection name" type="text" value="Anthropic" data-connection-name>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Type</b>
+                      </div>
+                      <div class="c">
+                        <select aria-label="Connection type" data-connection-kind>
+                          <option value="openai">OpenAI-compatible</option>
+                          <option value="anthropic" selected>Anthropic</option>
+                          <option value="claude">Claude on this computer</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai">
+                      <div class="l">
+                        <b>Preset</b><span>Choose a preset to fill the address. Ollama and LM Studio can run without a key.</span>
+                      </div>
+                      <div class="c">
+                        <select aria-label="API preset" data-api-preset>
+                          <option value="OpenAI">OpenAI</option>
+                          <option value="OpenRouter">OpenRouter</option>
+                          <option value="Ollama">Ollama</option>
+                          <option value="LM Studio">LM Studio</option>
+                          <option value="Groq">Groq</option>
+                          <option value="Mistral">Mistral</option>
+                          <option value="Custom" selected>Custom</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>API address</b><span>Include /v1 for a Chat Completions service. Anthropic uses the Messages API.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API address" type="url" value="https://api.anthropic.com" data-api-address>
+                      </div>
+                    </div>
+                    <div class="rd-row r3-stack" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>API key</b><span>Stored in the operating system’s secret store. Ctrl+Shift+U shows or hides the key.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API key" type="password" value="sample-key" data-api-key autocomplete="off"><button class="btn std sm" type="button" data-secret>Show</button><button class="btn std sm" type="button" data-say="Connection test finished in this preview.">Test connection</button>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>Model</b><span>Enter a model provided by this service.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API model" type="text" value="claude-sonnet-5-5" data-api-model>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Use Claude on this computer</b><span>Use the locally installed Claude Code app and its login.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-switch" type="checkbox" role="switch" aria-label="Use Claude on this computer" checked >
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Model</b><span>Enter a model Claude Code accepts or choose a suggestion.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Claude model" type="text" value="default" list="claude-models">
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Path to claude.exe</b><span>Optional. Leave blank to find Claude Code automatically.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Path to Claude Code" type="text" value="" >
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Claude Code connection</b>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-open="test-claude">Test</button>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Default connection</b><span>Used unless you select another service in the assistant.</span>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-ai-default>Make default</button>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Remove connection</b><span>Its key is deleted from this computer when you save.</span>
+                      </div>
+                      <div class="c">
+                        <button class="btn danger sm" type="button" data-ai-remove>Remove</button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+                <section class="rd-sec" data-ai-kind="anthropic|claude">
+                  <header>
+                    <div class="t">
+                      <h2>Models in the panel’s menu</h2>
+                      <p>Use the checkboxes to control which models appear. If none are selected, the default stays available.</p>
+                    </div>
+                  </header>
+                  <div class="set-card rd-rows">
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Anthropic model list</b>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-say="The model list would refresh.">Get the list from Anthropic</button>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Claude Code default</b><span>default</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Claude Code default in the panel menu" checked>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+              <div class="r3-connection-detail" id="conn-claude" data-connection-detail data-kind-choice="claude" hidden>
+                <section class="rd-sec">
+                  <header>
+                    <div class="t">
+                      <h2><i class="ic ic-gear" aria-hidden="true"></i>Claude Code</h2>
+                    </div>
+                  </header>
+                  <div class="set-card rd-rows">
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Name</b><span>Shown in the list and the assistant’s Service menu.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Connection name" type="text" value="Claude Code" data-connection-name>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Type</b>
+                      </div>
+                      <div class="c">
+                        <select aria-label="Connection type" data-connection-kind>
+                          <option value="openai">OpenAI-compatible</option>
+                          <option value="anthropic">Anthropic</option>
+                          <option value="claude" selected>Claude on this computer</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai">
+                      <div class="l">
+                        <b>Preset</b><span>Choose a preset to fill the address. Ollama and LM Studio can run without a key.</span>
+                      </div>
+                      <div class="c">
+                        <select aria-label="API preset" data-api-preset>
+                          <option value="OpenAI">OpenAI</option>
+                          <option value="OpenRouter">OpenRouter</option>
+                          <option value="Ollama">Ollama</option>
+                          <option value="LM Studio">LM Studio</option>
+                          <option value="Groq">Groq</option>
+                          <option value="Mistral">Mistral</option>
+                          <option value="Custom" selected>Custom</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>API address</b><span>Include /v1 for a Chat Completions service. Anthropic uses the Messages API.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API address" type="url" value="" data-api-address>
+                      </div>
+                    </div>
+                    <div class="rd-row r3-stack" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>API key</b><span>Stored in the operating system’s secret store. Ctrl+Shift+U shows or hides the key.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API key" type="password" value="sample-key" data-api-key autocomplete="off"><button class="btn std sm" type="button" data-secret>Show</button><button class="btn std sm" type="button" data-say="Connection test finished in this preview.">Test connection</button>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="openai|anthropic">
+                      <div class="l">
+                        <b>Model</b><span>Enter a model provided by this service.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="API model" type="text" value="" data-api-model>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Use Claude on this computer</b><span>Use the locally installed Claude Code app and its login.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-switch" type="checkbox" role="switch" aria-label="Use Claude on this computer" checked >
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Model</b><span>Enter a model Claude Code accepts or choose a suggestion.</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Claude model" type="text" value="default" list="claude-models">
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Path to claude.exe</b><span>Optional. Leave blank to find Claude Code automatically.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                      </div>
+                      <div class="c">
+                        <input class="r3-field" aria-label="Path to Claude Code" type="text" value="" >
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Claude Code connection</b>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-open="test-claude">Test</button>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Default connection</b><span>Used unless you select another service in the assistant.</span>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-ai-default>Make default</button>
+                      </div>
+                    </div>
+                    <div class="rd-row">
+                      <div class="l">
+                        <b>Remove connection</b><span>Its key is deleted from this computer when you save.</span>
+                      </div>
+                      <div class="c">
+                        <button class="btn danger sm" type="button" data-ai-remove>Remove</button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+                <section class="rd-sec" data-ai-kind="anthropic|claude">
+                  <header>
+                    <div class="t">
+                      <h2>Models in the panel’s menu</h2>
+                      <p>Use the checkboxes to control which models appear. If none are selected, the default stays available.</p>
+                    </div>
+                  </header>
+                  <div class="set-card rd-rows">
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Anthropic model list</b>
+                      </div>
+                      <div class="c">
+                        <button class="btn std sm" type="button" data-say="The model list would refresh.">Get the list from Anthropic</button>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="anthropic">
+                      <div class="l">
+                        <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                      </div>
+                    </div>
+                    <div class="rd-row" data-ai-kind="claude">
+                      <div class="l">
+                        <b>Claude Code default</b><span>default</span>
+                      </div>
+                      <div class="c">
+                        <input type="checkbox" aria-label="Show Claude Code default in the panel menu" checked>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+              <template id="new-connection">
+                <div class="r3-connection-detail" id="conn-new" data-connection-detail data-kind-choice="openai" hidden>
+                  <section class="rd-sec">
+                    <header>
+                      <div class="t">
+                        <h2><i class="ic ic-gear" aria-hidden="true"></i>New connection</h2>
+                      </div>
+                    </header>
+                    <div class="set-card rd-rows">
+                      <div class="rd-row">
+                        <div class="l">
+                          <b>Name</b><span>Shown in the list and the assistant’s Service menu.</span>
+                        </div>
+                        <div class="c">
+                          <input class="r3-field" aria-label="Connection name" type="text" value="" data-connection-name>
+                        </div>
+                      </div>
+                      <div class="rd-row">
+                        <div class="l">
+                          <b>Type</b>
+                        </div>
+                        <div class="c">
+                          <select aria-label="Connection type" data-connection-kind>
+                            <option value="openai" selected>OpenAI-compatible</option>
+                            <option value="anthropic">Anthropic</option>
+                            <option value="claude">Claude on this computer</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="openai">
+                        <div class="l">
+                          <b>Preset</b><span>Choose a preset to fill the address. Ollama and LM Studio can run without a key.</span>
+                        </div>
+                        <div class="c">
+                          <select aria-label="API preset" data-api-preset>
+                            <option value="OpenAI">OpenAI</option>
+                            <option value="OpenRouter">OpenRouter</option>
+                            <option value="Ollama">Ollama</option>
+                            <option value="LM Studio">LM Studio</option>
+                            <option value="Groq">Groq</option>
+                            <option value="Mistral">Mistral</option>
+                            <option value="Custom" selected>Custom</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="openai|anthropic">
+                        <div class="l">
+                          <b>API address</b><span>Include /v1 for a Chat Completions service. Anthropic uses the Messages API.</span>
+                        </div>
+                        <div class="c">
+                          <input class="r3-field" aria-label="API address" type="url" value="https://api.openai.com/v1" data-api-address>
+                        </div>
+                      </div>
+                      <div class="rd-row r3-stack" data-ai-kind="openai|anthropic">
+                        <div class="l">
+                          <b>API key</b><span>Stored in the operating system’s secret store. Ctrl+Shift+U shows or hides the key.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                        </div>
+                        <div class="c">
+                          <input class="r3-field" aria-label="API key" type="password" value="" data-api-key autocomplete="off"><button class="btn std sm" type="button" data-secret>Show</button><button class="btn std sm" type="button" data-say="Connection test finished in this preview.">Test connection</button>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="openai|anthropic">
+                        <div class="l">
+                          <b>Model</b><span>Enter a model provided by this service.</span>
+                        </div>
+                        <div class="c">
+                          <input class="r3-field" aria-label="API model" type="text" value="gpt-4o-mini" data-api-model>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Use Claude on this computer</b><span>Use the locally installed Claude Code app and its login.</span>
+                        </div>
+                        <div class="c">
+                          <input class="r3-switch" type="checkbox" role="switch" aria-label="Use Claude on this computer" checked >
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Model</b><span>Enter a model Claude Code accepts or choose a suggestion.</span>
+                        </div>
+                        <div class="c">
+                          <input class="r3-field" aria-label="Claude model" type="text" value="default" list="claude-models">
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Path to claude.exe</b><span>Optional. Leave blank to find Claude Code automatically.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+                        </div>
+                        <div class="c">
+                          <input class="r3-field" aria-label="Path to Claude Code" type="text" value="" >
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Claude Code connection</b>
+                        </div>
+                        <div class="c">
+                          <button class="btn std sm" type="button" data-open="test-claude">Test</button>
+                        </div>
+                      </div>
+                      <div class="rd-row">
+                        <div class="l">
+                          <b>Default connection</b><span>Used unless you select another service in the assistant.</span>
+                        </div>
+                        <div class="c">
+                          <button class="btn std sm" type="button" data-ai-default>Make default</button>
+                        </div>
+                      </div>
+                      <div class="rd-row">
+                        <div class="l">
+                          <b>Remove connection</b><span>Its key is deleted from this computer when you save.</span>
+                        </div>
+                        <div class="c">
+                          <button class="btn danger sm" type="button" data-ai-remove>Remove</button>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                  <section class="rd-sec" data-ai-kind="anthropic|claude">
+                    <header>
+                      <div class="t">
+                        <h2>Models in the panel’s menu</h2>
+                        <p>Use the checkboxes to control which models appear. If none are selected, the default stays available.</p>
+                      </div>
+                    </header>
+                    <div class="set-card rd-rows">
+                      <div class="rd-row" data-ai-kind="anthropic">
+                        <div class="l">
+                          <b>Anthropic model list</b>
+                        </div>
+                        <div class="c">
+                          <button class="btn std sm" type="button" data-say="The model list would refresh.">Get the list from Anthropic</button>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="anthropic">
+                        <div class="l">
+                          <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="anthropic">
+                        <div class="l">
+                          <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="anthropic">
+                        <div class="l">
+                          <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="anthropic">
+                        <div class="l">
+                          <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Fable 5.1</b><span>claude-fable-5-1</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Fable 5.1 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Opus 5.5</b><span>claude-opus-5-5</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Opus 5.5 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Sonnet 5.5</b><span>claude-sonnet-5-5</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Sonnet 5.5 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Haiku 5.5</b><span>claude-haiku-5-5</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Haiku 5.5 in the panel menu" checked>
+                        </div>
+                      </div>
+                      <div class="rd-row" data-ai-kind="claude">
+                        <div class="l">
+                          <b>Claude Code default</b><span>default</span>
+                        </div>
+                        <div class="c">
+                          <input type="checkbox" aria-label="Show Claude Code default in the panel menu" checked>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                </div>
+              </template>
+              <div class="r3-empty set-card" data-no-connections hidden>
+                Choose a connection to see its details.
+              </div>
+            </div>
+          </div>
+        </div>
+        <div role="tabpanel" id="ai-panel-1" aria-labelledby="ai-tab-1" hidden>
+          <section class="rd-sec">
+            <header>
+              <div class="t">
+                <h2><i class="ic ic-sparkle" aria-hidden="true"></i>Assistant</h2>
+              </div>
+            </header>
+            <div class="set-card rd-rows">
+              <div class="rd-row">
+                <div class="l">
+                  <b>Instructions for the assistant</b><span>Add your tone, sign-off, language and other guidance to every request.</span>
+                </div>
+                <div class="c">
+                  <button class="btn std sm" type="button" data-open="ai-instructions">Edit instructions…</button>
+                </div>
+              </div>
+              <div class="rd-row">
+                <div class="l">
+                  <b>Thinking effort</b><span>Choose how long supported Claude models can think before answering.</span>
+                </div>
+                <div class="c">
+                  <select aria-label="Thinking effort" data-key="ai.effort">
+                    <option value="Model default">Model default</option>
+                    <option value="Low">Low</option>
+                    <option value="Medium">Medium</option>
+                    <option value="High">High</option>
+                    <option value="Max">Max</option>
+                  </select>
+                </div>
+              </div>
+              <div class="rd-row">
+                <div class="l">
+                  <b>Translate to</b><span>The default language for translation.</span>
+                </div>
+                <div class="c">
+                  <input class="r3-field" aria-label="Translate to" type="text" value="English" data-key="ai.translateTo" >
+                </div>
+              </div>
+              <div class="rd-row">
+                <div class="l">
+                  <b>Let the assistant look things up</b><span>Includes mail, calendar and contacts.</span>
+                </div>
+                <div class="c">
+                  <input class="r3-switch" type="checkbox" role="switch" aria-label="Let the assistant look things up" checked data-key="ai.lookups">
+                </div>
+              </div>
+              <div class="rd-row">
+                <div class="l">
+                  <b>Actions</b><span>Sending and deleting always ask for approval.</span>
+                </div>
+                <div class="c">
+                  <select aria-label="Actions" data-key="ai.actions">
+                    <option value="Off">Off</option>
+                    <option value="Ask first" selected>Ask first</option>
+                    <option value="Automatic">Automatic</option>
+                  </select>
+                </div>
+              </div>
+              <div class="rd-row">
+                <div class="l">
+                  <b>Saved prompts</b><span>Enter one per line as Name: what to ask. Prompts appear in the assistant’s Actions menu.</span>
+                </div>
+                <div class="c">
+                  <button class="btn std sm" type="button" data-open="ai-prompts">Edit prompts…</button>
+                </div>
+              </div>
+              <div class="rd-row">
+                <div class="l">
+                  <b>Show the AI assistant</b><span>Open it from the message menu or with Ctrl+Shift+Y.</span>
+                </div>
+                <div class="c">
+                  <input class="r3-switch" type="checkbox" role="switch" aria-label="Show the AI assistant" checked data-key="ai.visible">
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div role="tabpanel" id="ai-panel-2" aria-labelledby="ai-tab-2" hidden>
+          <section class="rd-sec">
+            <header>
+              <div class="t">
+                <h2><i class="ic ic-cloud" aria-hidden="true"></i>Memory</h2>
+              </div>
+            </header>
+            <div class="set-card rd-rows">
+              <div class="rd-row">
+                <div class="l">
+                  <b>Remember notes for later chats</b><span>Keep notes from chats separately for each account.</span>
+                </div>
+                <div class="c">
+                  <input class="r3-switch" type="checkbox" role="switch" aria-label="Remember notes for later chats" checked data-key="ai.memory">
+                </div>
+              </div>
+              <div class="rd-row">
+                <div class="l">
+                  <b>Sync for this account</b>
+                </div>
+                <div class="c">
+                  <a class="btn std sm" href="rd-settings-backup-sync.html">Device sync</a>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="rd-sec">
+            <header>
+              <div class="t">
+                <h2>Assistant memory</h2>
+                <p>These account notes are sent to your AI provider with later chats.</p>
+              </div>
+            </header>
+            <div class="set-card rd-rows">
+              <div class="rd-row">
+                <div class="l">
+                  <b>Saved note</b><span>Use a concise sign-off for internal messages.</span>
+                </div>
+                <div class="c">
+                  <button class="btn danger sm" type="button" data-ai-delete-note>Delete</button>
+                </div>
+              </div>
+              <div class="rd-row r3-empty" data-ai-note-empty hidden>
+                No saved notes.
+              </div>
+            </div>
+          </section>
+          <section class="rd-sec">
+            <header>
+              <div class="t">
+                <h2><i class="ic ic-clock" aria-hidden="true"></i>Chat history</h2>
+                <p>Saved transcripts for this account.</p>
+              </div>
+            </header>
+            <div class="set-card rd-rows">
+              <div class="rd-row">
+                <div class="l">
+                  <b>Draft a follow-up to the design review</b>
+                </div>
+                <div class="c">
+                  <button class="btn std sm" type="button" data-open="ai-transcript">View transcript</button>
+                </div>
+              </div>
+              <div class="rd-row r3-empty" data-ai-chat-empty hidden>
+                No saved chats.
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="r3-ai-save">
+          <button class="btn accent sm" type="button" data-ai-save>Save</button><span role="status" data-ai-saved></span>
+        </div>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>38 controls and actions</span></summary>
+          <p>src/ui/assistant_settings.rs, src/ui/settings_page.rs, src/ui/settings_page/ai_split.rs and src/ui/window/settings_view.rs</p>
+          <ol>
+            <li>Select Connections, Assistant or Memory &amp; history tab</li>
+            <li>Select a connection to edit</li>
+            <li>Add connection</li>
+            <li>Connection name</li>
+            <li>Connection type</li>
+            <li>OpenAI-compatible preset</li>
+            <li>API address</li>
+            <li>API key</li>
+            <li>Show or hide the API key</li>
+            <li>Test an API connection</li>
+            <li>API model</li>
+            <li>Use Claude on this computer</li>
+            <li>Claude model and suggestions</li>
+            <li>Path to Claude Code</li>
+            <li>Test Claude Code</li>
+            <li>Approve or cancel a Claude executable test</li>
+            <li>Make default</li>
+            <li>Fetch the Anthropic model list</li>
+            <li>Show or hide each model in the panel menu</li>
+            <li>Remove connection</li>
+            <li>Edit instructions</li>
+            <li>Instructions text</li>
+            <li>Apply or cancel the instructions editor</li>
+            <li>Thinking effort</li>
+            <li>Translate to</li>
+            <li>Let the assistant look things up</li>
+            <li>Actions approval mode</li>
+            <li>Edit saved prompts</li>
+            <li>Saved prompts text</li>
+            <li>Apply or cancel the prompts editor</li>
+            <li>Show the AI assistant</li>
+            <li>Remember notes for later chats</li>
+            <li>Open Device sync</li>
+            <li>Delete a saved note</li>
+            <li>View a chat transcript</li>
+            <li>Delete a chat transcript</li>
+            <li>Close a chat transcript</li>
+            <li>Save AI settings</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>Option B is already built: Connections, Assistant and Memory &amp; history tabs, with the connection list beside the selected detail and stacked at narrow widths.</li>
+            <li>Samples show assistant preference sync on and API key sync off. API keys sync only with the appropriate settings and a ready passphrase. Memory gets its own top statement for the active tab.</li>
+            <li>Key and connection feedback appears with the relevant field. Empty notes and chat history appear after deleting the sample entries. The live AI page requires access to the operating system’s secret store.</li>
+          </ul>
+        </details>
+      </div>
+      <datalist id="claude-models">
+        <option value="claude-fable-5-1">Fable 5.1</option>
+        <option value="claude-opus-5-5">Opus 5.5</option>
+        <option value="claude-sonnet-5-5">Sonnet 5.5</option>
+        <option value="claude-haiku-5-5">Haiku 5.5</option>
+        <option value="default">Claude Code default</option>
+      </datalist>
+      <dialog id="ai-instructions" aria-labelledby="ai-instructions-title" >
+        <h2 id="ai-instructions-title">Instructions for the assistant</h2>
+        <label class="r3-form-field"><span>Instructions for the assistant</span><textarea class="r3-field" rows="5" aria-label="Instructions for the assistant" data-ai-lines>Keep internal replies concise.</textarea></label>
+        <p>These instructions are added to every request.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn accent sm" type="button" data-close>Done</button>
+        </div>
+      </dialog>
+      <dialog id="ai-prompts" aria-labelledby="ai-prompts-title" >
+        <h2 id="ai-prompts-title">Saved prompts</h2>
+        <label class="r3-form-field"><span>Saved prompts</span><textarea class="r3-field" rows="5" aria-label="Saved prompts" data-ai-lines>Summarise: Highlight the decisions and next steps.</textarea></label>
+        <p>Use one line per prompt in the form Name: what to ask.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn accent sm" type="button" data-close>Done</button>
+        </div>
+      </dialog>
+      <dialog id="test-claude" aria-labelledby="test-claude-title" >
+        <h2 id="test-claude-title">Allow Claude Code to run?</h2>
+        <p>The app may request approval before running a selected executable.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn accent sm" type="button" data-close data-say="Connection test finished in this preview." >Run executable</button>
+        </div>
+      </dialog>
+      <dialog id="ai-transcript" aria-labelledby="ai-transcript-title" >
+        <h2 id="ai-transcript-title">Chat transcript</h2>
+        <pre>Robin: Draft a follow-up to the design review.
+
+Assistant: Thanks for the review. I’ll send the revised draft on Friday.</pre>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Done</button><button class="btn danger sm" type="button" data-close data-say="Transcript deleted in this preview." data-ai-delete-chat>Delete transcript</button>
+        </div>
+      </dialog>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

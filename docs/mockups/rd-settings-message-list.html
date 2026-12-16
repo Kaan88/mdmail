@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Message list · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="list" data-title="Message list">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Message list</h1>
+          <p>Choose how messages appear, what actions are available and where searches start.</p>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-layout-list" aria-hidden="true"></i>Display</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Group messages by conversation</b><span>Show replies together as one conversation instead of as separate messages.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Group messages by conversation" checked data-key="disableThreading">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Group by date</b><span>Show messages under date headers such as Today, Yesterday and Last week. Only applies while the list is sorted by date.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Group by date" checked data-key="groupListByDate">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Show preview text</b><span>Display inline preview text inside the focused one-line message list</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show preview text" checked data-key="showPreview">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Inbox type</b><span>Show your newest unread messages above the rest of the Inbox.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Inbox type" data-key="mvInboxType">
+                  <option value="default" selected>Default</option>
+                  <option value="unread-first">Unread first</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Unread messages shown</b><span>How many of your newest unread messages the Unread first section shows</span>
+              </div>
+              <div class="c">
+                <select aria-label="Unread messages shown" data-key="mvUnreadSectionSize" data-dependency="mvInboxType=unread-first">
+                  <option value="5">5 messages</option>
+                  <option value="10">10 messages</option>
+                  <option value="15">15 messages</option>
+                  <option value="20">20 messages</option>
+                  <option value="25" selected>25 messages</option>
+                  <option value="50">50 messages</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Tint list rows by tag colour</b><span>Shade each message row with its first tag colour. Disable to keep rows plain; tag dots and chips still show the colour.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Tint list rows by tag colour" data-key="tintListRowsByTag">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Show verification codes</b><span>Offer the code from sign-in and confirmation emails for one-click copying, in the list for a day and in the message</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show verification codes" checked data-key="showVerificationCodes">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Show attachments in the list</b><span>Show attached files under each message, to open them from the list. Compact and extra compact rows show only the paperclip.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show attachments in the list" checked data-key="showAttachmentChips">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Show tags in the list</b><span>Show tag badges next to the sender or subject in the message list</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show tags in the list" checked data-key="showTagChips">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-lightning" aria-hidden="true"></i>Quick actions</h2>
+              <p>Choose the buttons that appear when you point at a message.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Delete</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Delete" checked data-key="hoverAction:delete">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Star</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Star" checked data-key="hoverAction:star">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Mark as read or unread</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Mark as read or unread" checked data-key="hoverAction:markRead">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Archive</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Archive" checked data-key="hoverAction:archive">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Tag</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Tag" data-key="hoverAction:tag">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Spam</b>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Spam" data-key="hoverAction:spam">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Action placement</b>
+              </div>
+              <div class="c">
+                <select aria-label="Action placement" data-key="hoverActionsMode">
+                  <option value="In the row">In the row</option>
+                  <option value="Floating in a corner">Floating in a corner</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Floating corner</b>
+              </div>
+              <div class="c">
+                <select aria-label="Floating corner" data-key="hoverActionsCorner" data-dependency="hoverActionsMode=Floating in a corner">
+                  <option value="Top right">Top right</option>
+                  <option value="Top left">Top left</option>
+                  <option value="Bottom right">Bottom right</option>
+                  <option value="Bottom left">Bottom left</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-archive" aria-hidden="true"></i>Deleting &amp; archiving</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Delete action</b><span>What happens when you delete an email</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <select aria-label="Delete action" data-key="deleteAction">
+                  <option value="trash" selected>Move to Trash</option>
+                  <option value="trash-and-read">Move to Trash and mark as read</option>
+                  <option value="permanent">Delete permanently</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Archive in</b><span>How to organise emails when archiving</span>
+              </div>
+              <div class="c">
+                <select aria-label="Archive in" data-key="archiveMode">
+                  <option value="single" selected>A single folder</option>
+                  <option value="year">A folder per year</option>
+                  <option value="month">A folder per month</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Confirm before deleting several messages</b><span>Ask before moving several selected messages to Trash. Permanent deletion always requires a second Delete.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Confirm before deleting several messages" checked data-key="confirmBulkDelete">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Permanently delete mail in Spam</b><span>Delete messages from Spam permanently instead of moving them to Trash.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Permanently delete mail in Spam" data-key="permanentlyDeleteJunk">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec" data-adv>
+          <header>
+            <div class="t">
+              <h2>Retention<span class="tag-adv">Advanced</span></h2>
+              <p>Your server may have a separate retention policy.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Trash retention (days)</b><span>Delete older messages permanently after you confirm for this account. Leave blank or enter 0 to turn off mdmail’s cleanup.</span>
+              </div>
+              <div class="c">
+                <input class="r3-field" aria-label="Trash retention (days)" type="number" value="" data-key="retentionTrashDays" min="0" max="3650" data-retention="Trash">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Spam retention (days)</b><span>Delete older Spam permanently after you confirm for this account. Leave blank or enter 0 to turn off mdmail’s cleanup.</span>
+              </div>
+              <div class="c">
+                <input class="r3-field" aria-label="Spam retention (days)" type="number" value="" data-key="retentionJunkDays" min="0" max="3650" data-retention="Spam">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-search" aria-hidden="true"></i>Loading &amp; search</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Emails per page</b><span>Number of emails to load at once</span>
+              </div>
+              <div class="c">
+                <select aria-label="Emails per page" data-key="emailsPerPage">
+                  <option value="10">10 emails</option>
+                  <option value="25">25 emails</option>
+                  <option value="50" selected>50 emails</option>
+                  <option value="100">100 emails</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Search in</b><span>Where a new search looks. You can still pick another folder in the search filters.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Search in" data-key="searchDefaultScope">
+                  <option value="all" selected>All folders except Spam and Trash</option>
+                  <option value="folder">The open folder</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Clear search when switching folders</b><span>Clicking a folder (Inbox, Sent, …) clears the active search and browses that folder. When off, the search stays applied and re-runs in the folder you switch to.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Clear search when switching folders" data-key="clearSearchOnFolderChange">
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>28 controls and actions</span></summary>
+          <p>src/settings.rs, ui/settings-schema.json and src/ui/window/folder_menu.rs</p>
+          <ol>
+            <li>Group messages by conversation</li>
+            <li>Group by date</li>
+            <li>Show preview text</li>
+            <li>Inbox type</li>
+            <li>Unread messages shown</li>
+            <li>Tint list rows by tag colour</li>
+            <li>Show verification codes</li>
+            <li>Show attachments in the list</li>
+            <li>Show tags in the list</li>
+            <li>Quick action: Delete</li>
+            <li>Quick action: Star</li>
+            <li>Quick action: Mark as read or unread</li>
+            <li>Quick action: Archive</li>
+            <li>Quick action: Tag</li>
+            <li>Quick action: Spam</li>
+            <li>Action placement</li>
+            <li>Floating corner</li>
+            <li>Delete action</li>
+            <li>Archive in</li>
+            <li>Confirm before deleting several messages</li>
+            <li>Permanently delete mail in Spam</li>
+            <li>Trash retention (days)</li>
+            <li>Spam retention (days)</li>
+            <li>Confirm retention for either folder</li>
+            <li>Cancel retention confirmation</li>
+            <li>Emails per page</li>
+            <li>Search in</li>
+            <li>Clear search when switching folders</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>Floating corner depends on Floating in a corner. Unread messages shown depends on Unread first. Retention requires separate consent per account and folder.</li>
+          </ul>
+        </details>
+      </div>
+      <dialog id="retention" aria-labelledby="retention-title" >
+        <h2 id="retention-title">Turn on automatic cleanup?</h2>
+        <p data-retention-message></p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close data-retention-cancel>Cancel</button><button class="btn accent sm" type="button" data-close data-say="Retention confirmed for this example." data-retention-confirm>Turn on</button>
+        </div>
+      </dialog>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

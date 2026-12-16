@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Accessibility · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="accessibility" data-title="Accessibility">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Accessibility</h1>
+          <p>Set text, motion, keyboard and reading preferences.</p>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-case" aria-hidden="true"></i>Text and reading</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Text size</b><span>Scale app text. Messages use this size unless you set their scale separately.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Text size" data-key="fontSize">
+                  <option value="Small (87%)">Small (87%)</option>
+                  <option value="Normal (100%)" selected>Normal (100%)</option>
+                  <option value="Large (112%)">Large (112%)</option>
+                  <option value="Larger (125%)">Larger (125%)</option>
+                  <option value="Extra large (150%)">Extra large (150%)</option>
+                  <option value="Huge (175%)">Huge (175%)</option>
+                  <option value="Maximum (200%)">Maximum (200%)</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Plain text mail font</b><span>For messages sent without formatting.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Plain text mail font" data-key="plainTextFont">
+                  <option value="sans" selected>Same as the app</option>
+                  <option value="mono">Monospace</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Reading width</b><span>Keeps lines in messages to about 80 characters, so your eyes don&#39;t have to travel as far.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Reading width" data-key="readingWidth">
+                  <option value="full" selected>Full width</option>
+                  <option value="comfortable">About 80 characters</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-eye" aria-hidden="true"></i>Colour and contrast</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Underline links</b><span>Underline message links so they don’t depend on colour.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Underline links" data-key="underlineLinks">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-animation" aria-hidden="true"></i>Motion</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Reduce motion</b><span>Turns off sliding panels, transitions and smooth scrolling, also inside messages. System follows your device.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Reduce motion" data-key="reduceMotion">
+                  <option value="system" selected>System</option>
+                  <option value="on">On</option>
+                  <option value="off">Off</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-keyboard" aria-hidden="true"></i>Keyboard and focus</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Single-key shortcuts</b><span>Shortcuts such as j, k, e and # that use one key. Turn them off if you use speech input or press keys by accident. Shortcuts with Ctrl or Alt keep working.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Single-key shortcuts" checked data-key="singleKeyShortcuts">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2>Pointer and touch</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Actions button on each message</b><span>Shows a button on each row that opens the message&#39;s actions, so you don&#39;t need to hover or right-click.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Actions button on each message" data-key="showRowActionButton">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-mail" aria-hidden="true"></i>Mail</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Show messages as</b><span>Plain text drops a message&#39;s layout, colours and pictures. You can switch each message in the reader.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Show messages as" data-key="mailViewMode">
+                  <option value="html" selected>Formatted</option>
+                  <option value="plain">Plain text</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Message text size</b><span>Override the app’s text size for the text inside messages.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Message text size" data-key="mailTextScale">
+                  <option value="Same as Text size">Same as Text size</option>
+                  <option value="87%">87%</option>
+                  <option value="100%">100%</option>
+                  <option value="112%">112%</option>
+                  <option value="125%">125%</option>
+                  <option value="150%">150%</option>
+                  <option value="175%">175%</option>
+                  <option value="200%">200%</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row" data-adv>
+              <div class="l">
+                <b>Smallest text in messages<span class="tag-adv">Advanced</span></b><span>Enlarges text that a message sets smaller than this.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Smallest text in messages" data-key="mailMinFontSize">
+                  <option value="No minimum">No minimum</option>
+                  <option value="12 px">12 px</option>
+                  <option value="14 px">14 px</option>
+                  <option value="16 px">16 px</option>
+                  <option value="18 px">18 px</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row" data-adv>
+              <div class="l">
+                <b>Use my font and colours in messages<span class="tag-adv">Advanced</span></b><span>Replaces the sender&#39;s font, size and colours with yours. This can change how newsletters look.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Use my font and colours in messages" data-key="mailOverrideStyles">
+                  <option value="never" selected>Never</option>
+                  <option value="high-contrast">With more contrast</option>
+                  <option value="always">Always</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Fit wide messages to the window</b><span>Shrinks messages that are wider than the reading pane instead of scrolling sideways.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Fit wide messages to the window" data-key="mailFitWidth">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-clock" aria-hidden="true"></i>Timing and mistakes</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Notification duration</b><span>Choose how long notices like “Message sent” stay on screen. Problem notices stay at least 12 seconds.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Notification duration" data-key="toastDuration">
+                  <option value="5 seconds">5 seconds</option>
+                  <option value="10 seconds">10 seconds</option>
+                  <option value="20 seconds">20 seconds</option>
+                  <option value="1 minute">1 minute</option>
+                  <option value="Until I close them">Until I close them</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Confirm before sending</b><span>Press Send twice to send a message.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Confirm before sending" data-key="sendConfirmation">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Confirm before deleting</b><span>Asks before a message is deleted, also for single messages.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Confirm before deleting" data-key="confirmDelete">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Confirm before archiving</b><span>Asks before a message is archived.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Confirm before archiving" data-key="confirmArchive">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-bell" aria-hidden="true"></i>Alerts and distractions</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Unread counts</b><span>How folders and the navigation bar show unread mail.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Unread counts" data-key="unreadCountStyle">
+                  <option value="count" selected>Number</option>
+                  <option value="dot">Dot</option>
+                  <option value="hidden">Hidden</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2>Reset</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Reset accessibility settings</b><span>Restore this page’s defaults, including its text sizes and confirmations.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="reset-a11y">Reset…</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>20 controls and actions</span></summary>
+          <p>ui/settings-schema.json, src/settings.rs and src/ui/window/settings_view.rs</p>
+          <ol>
+            <li>Text size</li>
+            <li>Plain text mail font</li>
+            <li>Reading width</li>
+            <li>Underline links</li>
+            <li>Reduce motion</li>
+            <li>Single-key shortcuts</li>
+            <li>Actions button on each message</li>
+            <li>Show messages as</li>
+            <li>Message text size</li>
+            <li>Smallest text in messages</li>
+            <li>Use my font and colours in messages</li>
+            <li>Fit wide messages to the window</li>
+            <li>Notification duration</li>
+            <li>Confirm before sending</li>
+            <li>Confirm before deleting</li>
+            <li>Confirm before archiving</li>
+            <li>Unread counts</li>
+            <li>Reset accessibility settings</li>
+            <li>Confirm reset</li>
+            <li>Cancel reset</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>Reset leaves Do not disturb unchanged. The Keyboard shortcuts informational schema entry has no Settings control.</li>
+          </ul>
+        </details>
+      </div>
+      <dialog id="reset-a11y" aria-labelledby="reset-a11y-title" >
+        <h2 id="reset-a11y-title">Reset accessibility settings?</h2>
+        <p>This restores the defaults for text, reading, motion, shortcuts and confirmations.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn danger sm" type="button" data-close data-say="Accessibility settings reset." data-reset-inputs>Reset</button>
+        </div>
+      </dialog>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>
