@@ -285,7 +285,7 @@ impl Builder {
                 if b.kind != Kind::Code && !self.keep_trailing_space {
                     r.text.truncate(r.text.trim_end_matches([' ', '\t']).len());
                 }
-                if r.text.ends_with('\n') { r.text.pop(); }
+                if b.kind != Kind::Code && r.text.ends_with('\n') { r.text.pop(); }
             }
             b.normalize();
             self.blocks.push(b);
@@ -511,7 +511,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                         if rich { b.ensure(); }
                     }
                     "blockquote" => { b.block_break(); b.flush(); b.quote += 1; }
-                    "pre" => { b.block_break(); b.flush(); b.pre += 1; }
+                    "pre" => { b.block_break(); b.flush(); b.pre += 1; b.ensure(); }
                     "ul" | "ol" => { b.block_break(); if !b.in_cell() { b.flush(); } b.lists.push(n == "ol"); }
                     "li" => {
                         if b.in_cell() { b.block_break(); continue; }
@@ -839,15 +839,10 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                 h.push_str("</blockquote>");
             }
             Kind::Code => {
-                h.push_str("<pre style=\"font-family:Consolas,'Courier New',monospace;font-size:13px;background-color:#f4f4f5;color:#18181b;border:1px solid #e4e4e7;border-radius:6px;padding:12px;margin:8px 0;white-space:pre-wrap\">");
-                let mut first = true;
-                while i < bl.len() && bl[i].kind == Kind::Code {
-                    if !first { h.push('\n'); }
-                    first = false;
-                    h.push_str(&runs_html(&bl[i].runs, true));
-                    i += 1;
-                }
-                h.push_str("</pre>");
+                h.push_str("<pre style=\"font-family:Consolas,'Courier New',monospace;font-size:13px;line-height:1.45;background-color:#f4f4f5;color:#18181b;border:1px solid #e4e4e7;border-radius:6px;padding:12px;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4\"><code>");
+                h.push_str(&runs_html(&b.runs, true));
+                h.push_str("</code></pre>");
+                i += 1;
             }
             Kind::Bullet | Kind::Ordered => {
                 // nested lists from indent levels
@@ -947,8 +942,13 @@ pub(crate) fn restore_draft_whitespace(source: &str, plain: &str, doc: &Doc) -> 
 
 /// The text/plain alternative.
 pub fn to_text(doc: &Doc) -> String {
-    let mut text = text_parts(doc).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n");
-    text.truncate(text.trim_end_matches('\n').len());
+    let mut parts = text_parts(doc);
+    while parts.last().is_some_and(|(i, text)| text.is_empty() && doc.blocks[*i].kind != Kind::Code) {
+        parts.pop();
+    }
+    let trailing_code = parts.last().is_some_and(|(i, _)| doc.blocks[*i].kind == Kind::Code);
+    let mut text = parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n");
+    if !trailing_code { text.truncate(text.trim_end_matches('\n').len()); }
     text
 }
 

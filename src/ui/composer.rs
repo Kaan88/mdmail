@@ -17,6 +17,7 @@ use super::icons;
 use super::metrics::{Colours, Metrics};
 use crate::compose::{self, Fields};
 use crate::recipients::{Sources, Suggestion};
+use crate::rte::model::{ImageData, ImageSize, Kind, Pos, Sel};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb, Wrap};
@@ -218,6 +219,7 @@ impl Fld {
 pub enum Part {
     Field(Fld),
     Body,
+    BodyImage(usize, ImageAction),
     Format(Format),
     From,
     CcBcc,
@@ -280,6 +282,9 @@ pub enum Part {
     FindNext,
     FindClose,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImageAction { Preview, Size(ImageSize), Remove }
 
 /// The suggestion list under a recipient field.
 #[derive(Clone, Debug)]
@@ -1578,6 +1583,45 @@ impl Composer {
         self.format_edit(|editor| command.apply(editor))
     }
 
+    pub(super) fn select_body_image(&mut self, index: usize) -> bool {
+        let Some(rich) = self.rich_body.as_mut() else { return false; };
+        if !rich.select_image(index) { return false; }
+        self.sync_rich_preview();
+        true
+    }
+
+    pub(super) fn select_body_range(&mut self, start: usize, end: usize) -> bool {
+        if start > end || !self.body.text().is_char_boundary(start) || !self.body.text().is_char_boundary(end) {
+            return false;
+        }
+        self.body.select_range(start..end);
+        if let Some(rich) = &mut self.rich_body { rich.select(start..end); }
+        true
+    }
+
+    pub(super) fn edit_body_image(&mut self, index: usize, action: ImageAction) -> bool {
+        let changed = self.format_edit(|editor| {
+            if !matches!(editor.doc.blocks.get(index).map(|b| &b.kind), Some(Kind::Image(_))) { return; }
+            match action {
+                ImageAction::Size(size) => { editor.resize_image(index, size.width(), 0, true); }
+                ImageAction::Remove => editor.edit_text(Sel { anchor: Pos::new(index, 0), focus: Pos::new(index + 1, 0) },
+                    "", crate::rte::editor::EditKind::Other),
+                ImageAction::Preview => {}
+            }
+        });
+        if let Some(rich) = self.rich_body.as_mut().filter(|_| matches!(action, ImageAction::Size(_))) {
+            rich.keep_scroll();
+        }
+        changed
+    }
+
+    pub(super) fn drop_body_images(&mut self, gfx: &mut mdshared_ui::gfx::Gfx, area: Area,
+        at: (f32, f32), images: Vec<ImageData>) -> bool {
+        let Some(rich) = self.rich_body.as_mut() else { return false; };
+        if !rich.place_drop(gfx, area, at) { return false; }
+        self.format_edit(|editor| editor.insert_images(images))
+    }
+
     pub(super) fn open_format_link(&mut self) -> bool {
         let Some(editor) = self.format_editor() else { return false; };
         let start = editor.sel.start();
@@ -2795,6 +2839,13 @@ impl Composer {
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
+        for (part, _) in &self.parts {
+            let Part::BodyImage(index, ImageAction::Preview) = *part else { continue; };
+            if v.contains(part) { continue; }
+            v.push(*part);
+            v.extend(self.parts.iter().filter_map(|(part, _)| matches!(part,
+                Part::BodyImage(i, action) if *i == index && *action != ImageAction::Preview).then_some(*part)));
+        }
         // the formatting toolbar comes after the body, so Tab from Subject goes straight to the text
         if let Some(editor) = self.format_editor() {
             v.extend(Format::BAR.into_iter().filter(|part| part.enabled(editor)).map(Part::Format));
@@ -2829,6 +2880,10 @@ impl Composer {
 
     /// A part's rect from the last frame, or an empty one.
     pub fn parts_rect(&self, part: Part) -> Rect { self.rect(part).unwrap_or_default() }
+
+    pub(super) fn image_parts(&self) -> impl Iterator<Item = (Part, Rect)> + '_ {
+        self.parts.iter().copied().filter(|(part, _)| matches!(part, Part::BodyImage(..)))
+    }
 
     pub fn rect(&self, part: Part) -> Option<Rect> {
         if part == Part::Body { return Some(self.body_rect); }
@@ -3120,6 +3175,7 @@ impl Composer {
     /// The suggestion, while it still belongs to the text, the caret, To and the sender.
     pub fn ghost_shown(&self) -> Option<&crate::smart_compose::Ghost> {
         let g = self.ghost.as_ref()?;
+        if self.rich_body.as_ref().is_some_and(|body| body.editor.focus_block().kind == Kind::Code) { return None; }
         (!self.body_composing() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key())).then_some(g)
     }
 
@@ -4374,6 +4430,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         rich_pill = Some(frame.pill_y);
         if let Some((_, shown)) = &ghost { c.ghost_visible = rich.draw_ghost(p, &frame, shown, pal); }
+        draw_body_images(p, pal, inner, look, &frame, rich.selected_image().filter(|_| focused), &mut c.parts);
         (frame.candidate, (None, None))
     } else {
         let caret = c.body.draw_highlighted(p, body_area, &colors, super::selection::highlight(pal, look.high_contrast), focused, caret_on);
@@ -4640,6 +4697,61 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
     }
     caret_abs
+}
+
+fn draw_body_images(p: &mut Painter, pal: &Palette, view: Rect, look: &Look,
+    frame: &super::composer_rich::Frame, selected: Option<usize>, parts: &mut Vec<(Part, Rect)>) {
+    let clip_rect = mdshared_ui::a11y::clip;
+    let clip = p.clip(view);
+    let active = [look.focus, look.hover].into_iter().flatten().find_map(|part| match part {
+        Part::BodyImage(i, _) => Some(i),
+        _ => None,
+    }).or(selected);
+    for &(i, rect, _) in &frame.images {
+        if let Some(visible) = clip_rect(rect, view) {
+            parts.push((Part::BodyImage(i, ImageAction::Preview), visible));
+        }
+    }
+    if let Some(&(i, rect, size)) = frame.images.iter().find(|(i, rect, _)|
+        Some(*i) == active && clip_rect(*rect, view).is_some()) {
+        mdshared_ui::focus::draw_ring(p, pal, rect, tk::RADIUS_SM);
+        let room = (view.w - 16.0).max(1.0);
+        let w = 195.0f32.min(room);
+        let right = view.right() - 8.0;
+        let beside = rect.right() + 8.0 + w <= right;
+        let x = if beside { rect.right() + 8.0 } else { right - w };
+        let y = (rect.y + if beside { 0.0 } else { 6.0 }).clamp(view.y, (view.bottom() - 34.0).max(view.y));
+        let strip = Rect::new(x, y, w, 34.0);
+        if beside {
+            let bridge = Rect::new(rect.right(), y, 8.0, strip.h);
+            if let Some(hit) = clip_rect(bridge, view) {
+                // The strip stays open as the pointer crosses from the picture.
+                parts.push((Part::BodyImage(i, ImageAction::Preview), hit));
+            }
+        }
+        super::elevation::mid(p, strip, tk::RADIUS, pal.dark);
+        p.frame(strip, tk::RADIUS, pal.popup, pal.popup_line);
+        let sizes = Rect::new(strip.x + 4.0, strip.y + 4.0, (w - 36.0).max(1.0), 26.0);
+        p.rbox(sizes, tk::RADIUS_SM, pal.field);
+        for (j, option) in ImageSize::ALL.into_iter().enumerate() {
+            let width = sizes.w / 3.0;
+            let r = Rect::new(sizes.x + j as f32 * width, sizes.y, width, sizes.h);
+            let part = Part::BodyImage(i, ImageAction::Size(option));
+            let selected = size == Some(option);
+            if selected || look.hover == Some(part) {
+                p.rbox(r, tk::RADIUS_SM, if selected { pal.accent } else { pal.hover });
+            }
+            p.text_center(if selected { Face::Semibold } else { Face::Ui }, tk::TEXT_SMALL, r, option.label(),
+                if selected { pal.on_accent } else { pal.text });
+            if let Some(hit) = clip_rect(r, view) { parts.push((part, hit)); }
+        }
+        let r = Rect::new(strip.right() - 30.0, sizes.y, 26.0, sizes.h);
+        let part = Part::BodyImage(i, ImageAction::Remove);
+        if look.hover == Some(part) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+        p.icon(icons::DELETE, 14.0, r.cx(), r.cy(), if look.hover == Some(part) { pal.danger } else { pal.text });
+        if let Some(hit) = clip_rect(r, view) { parts.push((part, hit)); }
+    }
+    p.restore(clip);
 }
 
 /// Draws a suggestion (`shown`) after the caret of the body whose text area is `inner` at
@@ -5337,6 +5449,52 @@ mod tests {
         assert_eq!(outgoing.inline[0].1.blob_id, "scan-blob");
         let html = outgoing.html.unwrap();
         assert!(html.contains("<strong>Review</strong>") && html.contains("cid:scan"), "{html}");
+    }
+
+    #[test]
+    fn sized_picture_and_code_round_trip_together_with_their_distinct_mime_parts() {
+        use serde_json::json;
+        let _prefs = rich_prefs();
+        let mut draft = json!({
+            "id":"draft", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Above</p><img src=\"cid:banner@test\" alt=\"Banner\"><p>Below</p>"}},
+            "attachments":[
+                {"cid":"banner@test", "blobId":"pixels", "name":"banner.png", "type":"image/png", "size":120},
+                {"blobId":"file", "name":"agenda.pdf", "type":"application/pdf", "size":240}
+            ]
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        let initial = compose::outgoing(&c.saved_form());
+        assert!(initial.html.unwrap().contains("width=\"360\""));
+        assert_eq!(initial.attachments[0].name, "agenda.pdf");
+        let end = c.body.text().len();
+        assert!(c.select_body_range(end, end));
+        assert!(c.apply_format(Format::CodeBlock));
+        assert!(c.insert_body_text("\n  <tag> & value\n\t"));
+        c.body_dirty = true;
+        assert!(c.edit_body_image(1, ImageAction::Size(ImageSize::Full)));
+        c.sync_body();
+        let out = compose::outgoing(&c.saved_form());
+        let html = out.html.unwrap();
+        assert!(html.contains("width=\"680\"") && html.contains("<code>Below\n  &lt;tag&gt; &amp; value\n\t</code>"));
+        assert!(out.text.ends_with("Below\n  <tag> & value\n\t"));
+        assert_eq!(out.inline[0].1.blob_id, "pixels");
+        assert_eq!(out.attachments[0].blob_id, "file");
+        draft["bodyValues"]["h"]["value"] = json!(html);
+        assert!(compose::composer_draft(&draft));
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        assert!(c.rich_body_active());
+        assert!(c.edit_body_image(1, ImageAction::Remove));
+        c.sync_body();
+        assert!(compose::outgoing(&c.saved_form()).inline.is_empty());
+        assert!(c.undo_body());
+        c.body_dirty = true;
+        c.sync_body();
+        let restored = compose::outgoing(&c.saved_form());
+        assert!(restored.html.unwrap().contains("width=\"680\""));
+        assert_eq!(restored.inline[0].1.blob_id, "pixels");
     }
 
     #[test]

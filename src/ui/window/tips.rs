@@ -350,6 +350,7 @@ impl Shell {
             CPartTip::FromFiles => "Attach from Files".into(),
             CPartTip::ImagePrev => "Previous inline image".into(),
             CPartTip::ImageNext => "Next inline image".into(),
+            CPartTip::BodyImage(_, crate::ui::composer::ImageAction::Remove) => "Remove inline image".into(),
             CPartTip::Templates => "Templates".into(),
             CPartTip::Proofread => "Proofread spelling".into(),
             CPartTip::Ai => "AI writing help".into(),

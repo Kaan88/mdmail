@@ -289,34 +289,12 @@ impl Editor {
 
     /// Markdown-style shortcuts applied as you type.
     fn input_rules(&mut self, c: char) {
+        if self.block_input_rule(c) { return; }
         let p = self.sel.focus;
         let blk = &self.doc.blocks[p.b];
+        if blk.kind == Kind::Code { return; }
         let t = blk.text();
         let before = &t[..p.o];
-        // block rules at the start of a paragraph
-        if c == ' ' && blk.kind == Kind::Para {
-            let prefix = &before[..before.len() - 1];
-            let kind = match prefix {
-                "#" => Some(Kind::Heading(1)),
-                "##" => Some(Kind::Heading(2)),
-                "###" => Some(Kind::Heading(3)),
-                "-" | "*" | "+" => Some(Kind::Bullet),
-                ">" => Some(Kind::Quote),
-                "```" => Some(Kind::Code),
-                s if s.len() >= 2 && s.ends_with('.') && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit()) => Some(Kind::Ordered),
-                _ => None,
-            };
-            if let Some(k) = kind {
-                self.push_checkpoint(false);
-                let b = &mut self.doc.blocks[p.b];
-                b.cut(0, p.o);
-                b.kind = k;
-                self.sel = Sel::caret(Pos::new(p.b, 0));
-                self.last = None; // the conversion is its own undo step
-                return;
-            }
-        }
-        if blk.kind == Kind::Code { return; }
         // inline rules: **bold**, *italic*, `code`, ~~strike~~
         let rules: [(&str, Mark); 5] = [("**", Mark::Bold), ("__", Mark::Bold), ("~~", Mark::Strike), ("`", Mark::Code), ("*", Mark::Italic)];
         for (d, mark) in rules {
@@ -342,6 +320,31 @@ impl Editor {
         }
     }
 
+    fn block_input_rule(&mut self, c: char) -> bool {
+        let p = self.sel.focus;
+        let block = &self.doc.blocks[p.b];
+        if c != ' ' || p.o == 0 || block.kind != Kind::Para { return false; }
+        let text = block.text();
+        let kind = match &text[..p.o - 1] {
+            "#" => Kind::Heading(1),
+            "##" => Kind::Heading(2),
+            "###" => Kind::Heading(3),
+            "-" | "*" | "+" => Kind::Bullet,
+            ">" => Kind::Quote,
+            "```" => Kind::Code,
+            s if s.len() >= 2 && s.ends_with('.') && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit()) => Kind::Ordered,
+            _ => return false,
+        };
+        self.push_checkpoint(false);
+        let block = &mut self.doc.blocks[p.b];
+        block.cut(0, p.o);
+        block.kind = kind;
+        self.sel = Sel::caret(Pos::new(p.b, 0));
+        self.stored = None;
+        self.last = None;
+        true
+    }
+
     pub fn enter(&mut self, shift: bool) {
         self.enter_block(shift);
         self.normalize_indent();
@@ -360,16 +363,10 @@ impl Editor {
             return;
         }
         if kind == Kind::Code {
-            let t = self.doc.blocks[p.b].text();
-            // Enter on an empty last line leaves the code block
-            if p.o == t.len() && (t.ends_with('\n') || t.is_empty()) {
-                if !t.is_empty() { self.doc.blocks[p.b].cut(t.len() - 1, t.len()); }
-                if t.is_empty() { self.doc.blocks[p.b].kind = Kind::Para; return; }
-                self.doc.blocks.insert(p.b + 1, Block::new(Kind::Para));
-                self.sel = Sel::caret(Pos::new(p.b + 1, 0));
-                return;
-            }
-            let np = self.doc.insert_text(p, "\n", &Marks::default());
+            let text = self.doc.blocks[p.b].text();
+            let line = text[..p.o].rsplit('\n').next().unwrap_or_default();
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            let np = self.doc.insert_text(p, &format!("\n{}", &line[..indent]), &Marks::default());
             self.sel = Sel::caret(np);
             return;
         }
@@ -752,8 +749,17 @@ impl Editor {
     }
 
     pub fn insert_image(&mut self, img: ImageData) {
+        self.insert_images(vec![img]);
+    }
+
+    pub(crate) fn insert_images(&mut self, images: Vec<ImageData>) {
+        if images.is_empty() { return; }
         self.checkpoint(EditKind::Other);
         self.delete_selection();
+        for image in images { self.insert_image_at_caret(image); }
+    }
+
+    fn insert_image_at_caret(&mut self, img: ImageData) {
         let p = self.sel.focus;
         let at = if self.doc.blocks[p.b].kind.is_cell() {
             // images go after the table
@@ -895,7 +901,8 @@ impl Editor {
     /// Set the display size of the image block `b` (0 = natural). `undo` records one undo step
     /// (the first change of a resize drag); later steps of the same drag pass false.
     pub fn resize_image(&mut self, b: usize, w: u32, h: u32, undo: bool) -> bool {
-        if !matches!(self.doc.blocks.get(b).map(|x| &x.kind), Some(Kind::Image(_))) { return false; }
+        let Some(Kind::Image(image)) = self.doc.blocks.get(b).map(|x| &x.kind) else { return false; };
+        if (image.width, image.height) == (w, h) { return false; }
         if undo { self.checkpoint(EditKind::Other); } else { self.version += 1; }
         if let Some(Kind::Image(img)) = self.doc.blocks.get_mut(b).map(|x| &mut x.kind) { img.width = w; img.height = h; }
         true
@@ -927,6 +934,9 @@ impl Editor {
     /// The history records the real selection, including when a deletion supplies a larger range.
     pub(crate) fn edit_text(&mut self, range: Sel, text: &str, kind: EditKind) {
         self.replace_text_range(range, text, kind, false);
+        if kind == EditKind::Typing && text == " " && !self.plain {
+            self.block_input_rule(' ');
+        }
         self.normalize_indent();
     }
 

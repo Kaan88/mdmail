@@ -73,6 +73,25 @@ pub struct ImageData {
     pub alt: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ImageSize { Small, Medium, Full }
+
+impl ImageSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Full];
+
+    pub fn width(self) -> u32 {
+        match self { Self::Small => 180, Self::Medium => 360, Self::Full => 680 }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self { Self::Small => "Small", Self::Medium => "Medium", Self::Full => "Full" }
+    }
+
+    pub fn from_width(width: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|size| size.width() == width)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Para,
@@ -270,23 +289,24 @@ pub struct Doc {
     pub blocks: Vec<Block>,
 }
 
-/// The rich surface can give every byte of these blocks a layout position. Protected
-/// signatures, forwarded/quoted originals, pictures, code blocks and tables use other paths.
+/// Blocks that can round-trip through the rich composer. Attachments and quoted HTML
+/// are validated separately when opening a draft.
 pub(crate) fn rich_compose_supported(doc: &Doc) -> bool {
-    rich_blocks_supported(doc, false)
+    doc.blocks.iter().filter(|b| matches!(b.kind, Kind::Quoted { .. })).count() <= 1
+        && rich_blocks_supported(doc, false)
 }
 
 /// What the composer's rich body can show and edit: `rich_compose_supported`, plus a signature
 /// made of text blocks (its separator, lines and lists; the flag survives splits and is sent as
-/// it was). Signatures with pictures or tables, quoted originals, code and tables stay on the
-/// plain composer.
+/// it was). Image bindings and quoted originals have their own layout paths.
 pub(crate) fn rich_surface_supported(doc: &Doc) -> bool {
     rich_blocks_supported(doc, true)
 }
 
 fn rich_blocks_supported(doc: &Doc, signatures: bool) -> bool {
     !doc.blocks.is_empty() && doc.blocks.iter().all(|block| {
-        matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote)
+        (matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote | Kind::Code | Kind::Quoted { .. })
+            || matches!(&block.kind, Kind::Image(image) if image.cid.is_some()))
             && (signatures || !block.signature)
             && block.runs.iter().all(|run| !run.text.chars().any(|ch| {
                 matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_control() && !matches!(ch, '\n' | '\t'))

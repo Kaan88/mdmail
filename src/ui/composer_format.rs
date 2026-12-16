@@ -15,6 +15,7 @@ use super::{caret, composer::{Look, Part}, fieldstyle, icons, textin};
 pub enum Format {
     Style,
     Heading(u8),
+    CodeBlock,
     Mark(Mark),
     Bullet,
     Ordered,
@@ -31,6 +32,17 @@ impl Format {
         Self::Mark(Mark::Strike), Self::Mark(Mark::Code), Self::Bullet, Self::Ordered, Self::Outdent,
         Self::Indent, Self::Quote, Self::Link, Self::Clear,
     ];
+    pub const STYLES: [Self; 5] = [Self::Heading(0), Self::Heading(1), Self::Heading(2), Self::Heading(3), Self::CodeBlock];
+
+    pub fn current_style(self, editor: &Editor) -> bool {
+        let kind = match self {
+            Self::Heading(0) => Kind::Para,
+            Self::Heading(n) => Kind::Heading(n),
+            Self::CodeBlock => Kind::Code,
+            _ => return false,
+        };
+        editor.block_is(&kind)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -40,6 +52,7 @@ impl Format {
             Self::Heading(2) => "Heading 2",
             Self::Heading(3) => "Heading 3",
             Self::Heading(_) => "Heading 3",
+            Self::CodeBlock => "Code block",
             Self::Mark(Mark::Bold) => "Bold",
             Self::Mark(Mark::Italic) => "Italic",
             Self::Mark(Mark::Underline) => "Underline",
@@ -61,6 +74,7 @@ impl Format {
             Self::Heading(1) => "Ctrl+Shift+F1",
             Self::Heading(2) => "Ctrl+Shift+F2",
             Self::Heading(3) => "Ctrl+Shift+F3",
+            Self::CodeBlock => "Ctrl+Shift+E",
             Self::Mark(Mark::Bold) => "Ctrl+B",
             Self::Mark(Mark::Italic) => "Ctrl+I",
             Self::Mark(Mark::Underline) => "Ctrl+U",
@@ -98,6 +112,7 @@ impl Format {
             (false, 'i' | 'ı' | 'İ') => Some(Self::Mark(Mark::Italic)),
             (false, 'u') => Some(Self::Mark(Mark::Underline)),
             (false, 'e') => Some(Self::Mark(Mark::Code)),
+            (true, 'e') => Some(Self::CodeBlock),
             (true, 'x') => Some(Self::Mark(Mark::Strike)),
             (false, 'k') => Some(Self::Link),
             (true, 'o') => Some(Self::Ordered),
@@ -112,6 +127,7 @@ impl Format {
             Self::Mark(mark) => editor.toggle_mark(mark),
             Self::Heading(0) => editor.set_block(Kind::Para),
             Self::Heading(n @ 1..=3) if !editor.block_is(&Kind::Heading(n)) => editor.set_block(Kind::Heading(n)),
+            Self::CodeBlock if !editor.block_is(&Kind::Code) => editor.set_block(Kind::Code),
             Self::Bullet => editor.set_block(Kind::Bullet),
             Self::Ordered => editor.set_block(Kind::Ordered),
             Self::Quote => editor.set_block(Kind::Quote),
@@ -150,6 +166,7 @@ impl Format {
 pub fn style_label(editor: &Editor) -> &'static str {
     match &editor.doc.blocks[*editor.block_range().start()].kind {
         Kind::Heading(n) if editor.block_is(&Kind::Heading(*n)) => Format::Heading(*n).label(),
+        Kind::Code if editor.block_is(&Kind::Code) => "Code",
         kind if editor.block_is(kind) => "Body",
         _ => "Mixed",
     }
