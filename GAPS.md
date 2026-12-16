@@ -285,8 +285,8 @@ planned, or delete it:
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
   the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), ~~a meeting card built around the next action~~
   (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`, #79), a Tasks
-  workspace that fits the window, ~~Compose in a window of its own~~ (done: `fx-compose-window`, #91), pictures and code in the body, the smallest
-  compose window, ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and ~~where settings are stored~~ (done: `fx-settings-storage-statement`, #93).
+  workspace that fits the window, ~~Compose in a window of its own~~ (done: `fx-compose-window`, #91), pictures and code in the body,
+  ~~the smallest compose window~~ (done: `fx-compose-compact`), ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and ~~where settings are stored~~ (done: `fx-settings-storage-statement`, #93).
   - Done in 0.16.0 (#80): **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
     when the list keeps 324 px beside the 340 px detail, otherwise a single detail view with Back; in lists narrower
     than 440 px (scaled with text size) the due date chip and High-priority flag move to a second line under the title;
@@ -306,6 +306,9 @@ planned, or delete it:
   their footer in the window, People rows no longer overlap a long address, and the phishing warning shows in full.
 - Done in 0.16.0 (#93): **Where settings are stored** (`docs/mockups/fx-settings-storage-statement.html`).
 - Done in 0.16.0 (#91): **Compose in a window of its own** (`docs/mockups/fx-compose-window.html`).
+- Done in 0.16.0: **The smallest compose window** (`docs/mockups/fx-compose-compact.html`). Below 640 px,
+  the actions and formatting fit on one row each. The recipient fields and file list scroll independently,
+  and the missing-recipient message and full draft save note each have room at 520 × 480.
 
 ## Later (0.16.0 reviews, 2026-12-14)
 

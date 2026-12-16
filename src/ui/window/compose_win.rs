@@ -115,13 +115,7 @@ pub(super) fn popout_chip_note(c: &composer::Composer, uploading: usize) -> (Str
     if c.recovery_failed { return ("Not saved".into(), true); }
     if c.note_error && !c.note.is_empty() { return (c.note.clone(), true); }
     if c.save_error && !c.save_note.is_empty() { return (c.save_note.clone(), true); }
-    if !c.save_note.is_empty() {
-        let short = c.save_note.strip_prefix("Draft saved")
-            .map(|rest| format!("Saved{rest}"))
-            .unwrap_or_else(|| c.save_note.clone());
-        return (short, false);
-    }
-    (String::new(), false)
+    (c.save_note.clone(), false)
 }
 
 /// Tooltip for Put back, matching whether the draft answers a message and whether the main window is closed.
@@ -312,7 +306,7 @@ impl Shell {
             .map(Fid::Comp)
             .unwrap_or(Fid::Comp(CPart::Body));
         let current_focus = match self.focus.focused() {
-            Some(Fid::Comp(CPart::PopOut | CPart::Close)) | None => fallback_focus,
+            Some(Fid::Comp(CPart::PopOut | CPart::Close | CPart::More)) | None => fallback_focus,
             Some(f @ (Fid::Comp(_) | Fid::Files | Fid::Writing(_) | Fid::WritingCard)) => f,
             _ => fallback_focus,
         };
@@ -965,6 +959,7 @@ impl Shell {
             caret_on: focused && self.files.picker.is_none(),
             high_contrast: hc,
             popped_out: true,
+            compact: w < composer::COMPACT_WIDTH,
         };
         let live = matches!(self.session, Session::Live { .. });
         let pending = self.comp.ids_pending.is_some();
@@ -985,15 +980,6 @@ impl Shell {
         } else {
             None
         };
-
-        // Keyboard focus ring for non-text composer stops
-        if ring_vis {
-            if let Some(part) = comp_focus.filter(|p| !matches!(p, CPart::Field(_) | CPart::Body | CPart::Find)) {
-                if let Some(r) = self.composer.as_ref().and_then(|k| k.rect(part)) {
-                    mdshared_ui::focus::draw_ring(p, &pal, r, m.radius);
-                }
-            }
-        }
 
         // ---- composer overlays inside the popped-out window ----
         if self.files.picker.is_some() {
@@ -1046,6 +1032,19 @@ impl Shell {
             pop.title_layout = tl;
             pop.caret = caret;
         }
+    }
+
+    pub(super) fn screenshot_popout(&mut self, cx: &mut Cx<'_, Msg>, path: &str) -> Result<(), String> {
+        let path = crate::ui::shot::check(path)?;
+        let Some(popout) = self.popout.as_ref() else { return Err("no detached composer".into()); };
+        let (w, h) = popout.size;
+        let scale = popout.scale;
+        let (pw, ph) = ((w * scale).round() as u32, (h * scale).round() as u32);
+        let (hc, now) = (cx.high_contrast(), cx.now());
+        let mut bmp = mdshared_text::Bitmap::new(pw, ph);
+        let gfx = cx.gfx().ok_or("no painter available")?;
+        self.draw_popout_frame(&mut Painter::new(&mut bmp, gfx, scale), w, h, hc, now, false);
+        crate::ui::shot::write_png(&path, pw, ph, &bmp.pixels)
     }
 
     /// Tooltip for a point `(x, y)` in the popped-out compose window.
@@ -2422,9 +2421,12 @@ mod tests {
             let from = c.rect(CPart::From).expect("From row laid out");
             assert!(from.y >= TITLE_H - 1.0, "From starts right under window title bar");
             let send = c.rect(CPart::Send).expect("Send button laid out");
-            let discard = c.rect(CPart::Discard).expect("Discard button laid out");
-            assert!(send.bottom() <= h + 0.5 && discard.right() <= w + 0.5);
-            assert!(rects_disjoint(send, discard));
+            let action = if w < composer::COMPACT_WIDTH { CPart::More } else { CPart::Discard };
+            let other = c.rect(action).expect("Footer action laid out");
+            assert!(send.bottom() <= h + 0.5 && other.right() <= w + 0.5);
+            assert!(rects_disjoint(send, other));
+            let save = c.save_rect.expect("Save note laid out");
+            assert!(save.bottom() <= h && rects_disjoint(send, save) && rects_disjoint(other, save));
         }
     }
 
@@ -2477,7 +2479,7 @@ mod tests {
             sh.m = metrics_scaled(text_scale);
             let mut c = sample_reply();
             c.save_note = "Draft saved 10:47".into();
-            assert_eq!(popout_chip_note(&c, 0), ("Saved 10:47".into(), false));
+            assert_eq!(popout_chip_note(&c, 0), ("Draft saved 10:47".into(), false));
             c.busy = Some("Saving\u{2026}");
             assert_eq!(popout_chip_note(&c, 0), ("Saving\u{2026}".into(), false));
             c.busy = None;

@@ -31,6 +31,10 @@ impl Format {
         Self::Mark(Mark::Strike), Self::Mark(Mark::Code), Self::Bullet, Self::Ordered, Self::Outdent,
         Self::Indent, Self::Quote, Self::Link, Self::Clear,
     ];
+    pub const COMPACT: [Self; 6] = [
+        Self::Style, Self::Mark(Mark::Bold), Self::Mark(Mark::Italic), Self::Mark(Mark::Underline),
+        Self::Bullet, Self::Link,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -135,7 +139,7 @@ impl Format {
                 || editor.doc.blocks[editor.block_range()].iter().any(|b| b.kind.is_list() && b.indent > 0)))
     }
 
-    fn active(self, editor: &Editor, marks: &Marks) -> bool {
+    pub(super) fn active(self, editor: &Editor, marks: &Marks) -> bool {
         match self {
             Self::Mark(m) => m.get(marks),
             Self::Bullet => editor.block_is(&Kind::Bullet),
@@ -155,6 +159,13 @@ pub fn style_label(editor: &Editor) -> &'static str {
     }
 }
 
+pub(super) fn bar_height(width: f32) -> f32 {
+    // Width of the style selector, then as many icon buttons as fit on each line.
+    let first = ((width - 24.0 - 108.0) / 32.0).floor().max(0.0) as usize;
+    let next = ((width - 24.0 + 3.0) / 32.0).floor().max(1.0) as usize;
+    38.0 + 32.0 * (Format::BAR.len() - 1).saturating_sub(first).div_ceil(next) as f32
+}
+
 pub fn draw_bar(p: &mut Painter, pal: &Palette, area: Rect, look: &Look, editor: &Editor,
     parts: &mut Vec<(Part, Rect)>) -> f32 {
     let marks = editor.current_marks();
@@ -162,9 +173,12 @@ pub fn draw_bar(p: &mut Painter, pal: &Palette, area: Rect, look: &Look, editor:
     let mut y = area.y + 4.0;
     let left = x;
     let right = area.right() - 12.0;
-    for command in Format::BAR {
-        let w = if command == Format::Style { 108.0 } else { 29.0 };
-        if x + w > right && x > left { x = left; y += 32.0; }
+    let commands = if look.compact { &Format::COMPACT[..] } else { &Format::BAR };
+    for &command in commands {
+        let w = if command == Format::Style {
+            if look.compact { 78.0 } else { 108.0 }
+        } else if look.compact { 27.0 } else { 29.0 };
+        if !look.compact && x + w > right && x > left { x = left; y += 32.0; }
         let r = Rect::new(x, y, w, 29.0);
         let part = Part::Format(command);
         let active = command.active(editor, &marks);
@@ -188,7 +202,7 @@ pub fn draw_bar(p: &mut Painter, pal: &Palette, area: Rect, look: &Look, editor:
     y + 34.0 - area.y
 }
 
-fn glyph(command: Format) -> &'static str {
+pub(super) fn glyph(command: Format) -> &'static str {
     match command {
         Format::Mark(Mark::Bold) => "M5 2.5h4a2.5 2.5 0 0 1 0 5H5m0-5v11h4.5a3 3 0 0 0 0-6H5",
         Format::Mark(Mark::Italic) => "M7 2.5h6m-10 11h6M10 2.5l-4 11",
