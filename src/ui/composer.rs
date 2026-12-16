@@ -9388,7 +9388,63 @@ mod tests {
             let h = o2.html.unwrap();
             assert_eq!(h.matches("<blockquote>older</blockquote>").count(), 1, "{h}");
             assert_eq!(h.matches("wrote:").count(), 1, "{h}");
-            assert!(o2.text.starts_with("Hi there\nOn "), "{}", o2.text);
+            assert!(o2.text.starts_with("Hi there\n\nOn "), "{}", o2.text);
+        }
+    }
+
+    #[test]
+    fn rich_reply_and_forward_drafts_with_code_and_a_cid_picture_pass_the_reopen_gate() {
+        use serde_json::json;
+        let _scopes = rich_prefs();
+        let from = "me@example.com";
+        let code = "fn main() {\n    println!(\"hello\");\n}";
+        for (kind, title, cite, open) in [
+            (compose::ComposeKind::Reply, "Reply", true, false),
+            (compose::ComposeKind::Reply, "Reply", true, true),
+            (compose::ComposeKind::Forward, "Forward", false, true),
+        ] {
+            let opening = compose::start(kind, Some(&reply_msg()), from, &[]);
+            let mut c = Composer::new(title, "m1", &opening);
+            if cite && open { c.toggle_quote(); }
+            let mut image = crate::rte::clipboard_image(arboard::ImageData {
+                width: 1, height: 1, bytes: vec![20, 40, 80, 255].into(),
+            }).unwrap();
+            image.blob_id = Some("uploaded-picture".into());
+            let cid = image.cid.clone().unwrap();
+            assert!(c.format_edit(|editor| {
+                editor.set_block(Kind::Code);
+                editor.insert_text(code);
+                editor.enter(false);
+                editor.enter(false);
+                editor.insert_image(image);
+            }));
+            c.sync_body();
+            let saved = compose::outgoing(&c.saved_form());
+            let mut message = crate::jmap::build_email_object(&saved, &json!({"email": from}), "drafts", true, from).unwrap();
+            // Email/get exposes the MIME parts from the draft as body lists and attachments.
+            let mime = &message["bodyStructure"]["subParts"];
+            let parts = &mime[1]["subParts"];
+            let (text, html, picture) = (mime[0].clone(), parts[0].clone(), parts[1].clone());
+            assert_eq!(picture["cid"], cid);
+            message["textBody"] = json!([text]);
+            message["htmlBody"] = json!([html]);
+            message["attachments"] = json!([picture]);
+            assert!(compose::composer_draft(&message), "{title} draft failed the gate: {:?}", saved.html);
+
+            let (opening, previews) = compose::start_draft(&message);
+            let mut reopened = Composer::new("Draft", "", &opening);
+            assert!(reopened.rich_body_active());
+            assert_eq!(previews[0].0, cid);
+            let doc = reopened.rich_body.as_ref().unwrap().full_doc();
+            assert_eq!(doc.blocks[0].kind, Kind::Code);
+            assert_eq!(doc.blocks[0].text(), code);
+            assert!(matches!(&doc.blocks[1].kind, Kind::Image(img) if img.cid.as_deref() == Some(&cid)));
+            assert!(matches!(doc.blocks[doc.blocks.len() - 2].kind, Kind::Quoted { cite: c, open: o, .. } if (c, o) == (cite, open)));
+            assert_eq!(crate::rte::html::export(&doc), saved.html.as_deref().unwrap());
+            let outgoing = sent(&mut reopened);
+            assert!(outgoing.attachments.is_empty());
+            assert_eq!(outgoing.inline[0].1.blob_id, "uploaded-picture");
+            assert_eq!(outgoing.text, saved.text);
         }
     }
 
