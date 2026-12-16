@@ -2024,6 +2024,25 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
 /// Whether a server page holds typing its Save has not sent ([`unsaved_forms`]).
 pub fn unsaved(cache: &Shared) -> bool { !unsaved_forms(cache).is_empty() }
 
+/// The asked Discard of one form closing (its Save `save`, as [`unsaved_forms`] names it): a
+/// filter, a template or an address closes without its typing. A form being saved is left to its answer.
+pub fn discard_form(cache: &Shared, save: &str) {
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    match save {
+        "server.rule.save" => crate::rule_settings::discard(&mut k),
+        "server.tpl.create" if tpl_unsaved(&k) => {
+            clear_tpl_form(&mut k);
+            if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
+        }
+        "server.ident.save" if !k.id_busy => {
+            k.id_form = None;
+            k.id_gen += 1;
+            if k.confirm_delete.starts_with("ident") { k.confirm_delete.clear(); }
+        }
+        _ => {}
+    }
+}
+
 /// Drops what [`unsaved_forms`] reports (the asked Discard, or an account change). A form being
 /// saved is left to its answer.
 pub fn discard_unsaved(cache: &Shared) {

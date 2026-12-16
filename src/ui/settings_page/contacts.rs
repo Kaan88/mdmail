@@ -48,6 +48,16 @@ impl View {
         }
     }
 
+    /// What the unsaved name is, for the list of drafts a Save or Discard covers.
+    pub(super) fn draft_label(&self) -> Option<&'static str> {
+        self.draft_save()?;
+        Some(match self.editor.as_ref()? {
+            Editor::NewBook => "New address book",
+            Editor::RenameCategory(_) => "Category name",
+            _ => "Address book name",
+        })
+    }
+
     pub(super) fn retain_draft(&mut self) {
         if self.draft_save().is_none() && !self.saving() {
             self.editor = None;
@@ -103,6 +113,8 @@ pub(crate) enum Write {
 pub(crate) enum ActionError {
     Message(String),
     ReplaceEditor,
+    /// Cancel on a changed name: asked about (Save / Discard / Cancel) before it closes.
+    CloseEditor,
 }
 
 impl From<&str> for ActionError {
@@ -418,6 +430,7 @@ impl Page {
         }
         if let Some(editor) = self.contacts_view.editor.take() {
             self.contacts_view.draft.clear();
+            self.return_to_search();
             self.focus_contact_control(editor.anchor());
             true
         } else {
@@ -443,11 +456,7 @@ impl Page {
     fn start_contact_editor(&mut self, editor: Editor, name: String) -> Result<(), ActionError> {
         let same = self.contacts_view.editor.as_ref() == Some(&editor);
         if !same && self.contacts_view.draft_save().is_some() { return Err(ActionError::ReplaceEditor); }
-        if !self.query.is_empty() {
-            self.find.field_mut().set_text("");
-            self.search("");
-            self.find_focus = false;
-        }
+        self.leave_search_for_editor();
         let focus = editor.field().unwrap_or_else(|| CONFIRM.into());
         if !same {
             self.contacts_view.editor = Some(editor);
@@ -464,6 +473,7 @@ impl Page {
             return Ok(None);
         }
         if key == CANCEL {
+            if self.contacts_view.draft_save().is_some() { return Err(ActionError::CloseEditor); }
             self.close_contacts_editor();
             return Ok(None);
         }
@@ -762,7 +772,11 @@ mod tests {
         assert!(
             matches!(page.contacts_action("server.book.create"), Ok(Some(Write::Book(BookChange::Create(name)))) if name == "Friends")
         );
-        page.contacts_action(CANCEL).unwrap();
+        // Cancel on the typed name asks first (Save / Discard / Cancel); its Discard closes it
+        assert!(matches!(page.contacts_action(CANCEL), Err(ActionError::CloseEditor)));
+        assert!(page.contacts_view.draft_save().is_some(), "asking keeps the name");
+        page.discard_editor(&crate::ui::settings_page::InlineEditorTarget::CloseContact);
+        assert!(page.contacts_view.draft_save().is_none());
         let work = index(&page, "bookset:work");
         page.contacts_action("server.book.rename:work").unwrap();
         assert_eq!(index(&page, "server.book.rename:work"), work);

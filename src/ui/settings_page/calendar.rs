@@ -393,9 +393,27 @@ pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
     *rows = out;
 }
 
+/// A search shows New calendar as the one button that opens the page's own editor (with its
+/// Create and Cancel), and a calendar's name as its Edit button: never a second, bare creation
+/// form or a name that saves on its own.
+fn search_results(rows: &mut Vec<SettingRow>) {
+    let mut new_shown = false;
+    rows.retain_mut(|r| {
+        if matches!(r.key.as_str(), "server.cal.newname" | "server.cal.create") {
+            if new_shown { return false; }
+            new_shown = true;
+            *r = button("server.cal.create", "New calendar", "Create a calendar to organise your events.", Action::New.title());
+        } else if let Some(id) = r.key.strip_prefix("server.cal.rename:") {
+            *r = button(&format!("calset:{id}"), &r.label, &r.desc, "Edit");
+        }
+        true
+    });
+}
+
 impl Page {
     pub(super) fn calendar_rows(&mut self, rows: &mut Vec<SettingRow>) {
         if !self.query.is_empty() {
+            search_results(rows);
             return;
         }
         let mut out = Vec::with_capacity(rows.len());
@@ -619,6 +637,16 @@ impl Page {
         self.calendar.saving.is_none() && self.calendar.panel.as_ref().is_some_and(|p| p.draft != p.before)
     }
 
+    /// What the unsaved calendar change is, for the list of drafts a Save or Discard covers.
+    pub(super) fn calendar_draft_label(&self) -> Option<&'static str> {
+        if !self.calendar_draft_dirty() { return None; }
+        Some(match self.calendar.panel.as_ref()?.editor {
+            Editor::New => "New calendar",
+            Editor::Reminders => "Default reminders",
+            _ => "Calendar",
+        })
+    }
+
     pub(super) fn take_calendar_draft(&mut self) -> Draft {
         if !self.calendar_draft_dirty() && self.calendar.saving.is_none() { return Draft::default(); }
         Draft { panel: self.calendar.panel.take(), saving: self.calendar.saving.take(), error: std::mem::take(&mut self.calendar.error) }
@@ -666,11 +694,7 @@ impl Page {
             };
             (cache.sec.epoch, before)
         };
-        if !self.query.is_empty() {
-            self.find.field_mut().set_text("");
-            self.search("");
-            self.find_focus = false;
-        }
+        self.leave_search_for_editor();
         self.calendar.error.clear();
         self.calendar.panel = Some(Panel::new(editor, id, epoch, before));
         self.calendar.focus = Some(editor.focus(id));
@@ -691,6 +715,7 @@ impl Page {
         if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
             self.calendar.error.clear();
+            self.return_to_search();
         }
     }
 
@@ -762,6 +787,11 @@ impl Page {
             return Some(self.calendar_open(Editor::New, ""));
         }
         if key == SAVE {
+            // Cancel on a changed calendar asks as Escape does (Save / Discard / Cancel)
+            if slot == Some(Slot::Pill) && self.calendar_draft_dirty() {
+                self.flush_deferred();
+                return Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar));
+            }
             return Some(if slot == Some(Slot::Pill) { self.calendar_cancel_editor() } else { self.calendar_save() });
         }
         if let Some(group) = key.strip_prefix("calendar.add-alert:").and_then(|s| s.parse::<usize>().ok()) {
@@ -905,6 +935,7 @@ impl Page {
             self.calendar.error = error.clone();
         } else if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
+            self.return_to_search();
         }
     }
 

@@ -91,7 +91,9 @@ pub enum Ask {
     QuitDraft(crate::parked::QuitDraft),
     QuitDiscardDraft(crate::parked::QuitDraft),
     Recovered(Vec<String>),
-    RemoveLogin { login: crate::oauth::LoginId, count: usize },
+    /// Signing out of the shown account (`sign_out`) or removing another saved one: asked first,
+    /// naming it; `count` drafts kept only on this computer are said too.
+    RemoveLogin { login: crate::oauth::LoginId, count: usize, sign_out: bool },
     RemoveOldSignIns,
     /// A saved search (of `login`), by id; `name` is asked about.
     SavedSearchDelete { login: String, id: String, name: String },
@@ -128,7 +130,15 @@ pub enum SettingsLeave {
     Rail(crate::ui::layout::RailItem),
     Close,
     Quit,
+    /// About's Restart to update: the user's quit, asked about like Quit before the update starts.
+    Update,
     Inline { editor: crate::ui::settings_page::InlineEditorTarget, login: Option<String> },
+}
+
+impl SettingsLeave {
+    /// Leaving ends mdmail (a quit, or a restart to update): every unsaved edit is asked about,
+    /// the inline editors' too, since nothing stays in memory after it.
+    pub(super) fn ends_app(&self) -> bool { matches!(self, Self::Quit | Self::Update) }
 }
 
 /// What waits for Settings' writes after Save: leaving, or the account change asked about.
@@ -154,14 +164,14 @@ impl Ask {
         use crate::ui::confirm::Tone::{Careful, Destructive, Plain};
         match self {
             Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
-            | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
+            | Ask::Recovered(_) | Ask::RemoveLogin { sign_out: false, .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
             | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving
             | Ask::QuitDraft(_) | Ask::QuitDiscardDraft(_) => Destructive,
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, archive_label, .. } => if permanent.is_empty() && (action == "archive" || archive_label.is_some()) { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } | Ask::RetryForward { .. } => Plain,
-            Ask::MergeContacts { .. } | Ask::EditableDraftCopy(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
+            Ask::RemoveLogin { sign_out: true, .. } | Ask::MergeContacts { .. } | Ask::EditableDraftCopy(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
             | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } | Ask::MarkRead { .. } => Careful,
         }
@@ -1121,10 +1131,15 @@ impl Shell {
             Ask::LoseSettings { count, .. } => (
                 "Sign out before settings sync?".into(), crate::settings_sync::removal_warning(*count), "Sign out anyway",
             ),
-            Ask::RemoveLogin { login, count } => (
-                format!("Remove {}?", login.user),
-                crate::recovery::removal_warning(*count), "Remove",
-            ),
+            Ask::RemoveLogin { login, count, sign_out: shown } => {
+                // the shown account is signed out of; another saved one is removed
+                let name = self.accounts.iter().find(|a| a.login.key == login.key).map_or(login.user.as_str(), |a| a.email.as_str());
+                let name = if name.is_empty() { login.user.as_str() } else { name };
+                let mut body = String::from(if *shown { "mdmail forgets this account on this computer. Your mail stays on the server." }
+                    else { "mdmail forgets this saved sign-in on this computer. Your mail stays on the server." });
+                if *count > 0 { body = format!("{body}\n{}", crate::recovery::removal_warning(*count)); }
+                if *shown { (format!("Sign out of {name}?"), body, "Sign out") } else { (format!("Remove {name}?"), body, "Remove") }
+            }
             Ask::RemoveOldSignIns => ("Remove old saved sign-ins?".into(),
                 "This removes the previous saved sign-ins from this device. Your current accounts and backed-up data are kept.".into(), "Remove"),
             Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
@@ -1198,10 +1213,11 @@ impl Shell {
             Ask::SaveEditor(EditorKind::Settings) => ("Save your changes to Settings?".into(),
                 if matches!(self.fm.settings_leave, Some((SettingsLeave::Inline { editor: crate::ui::settings_page::InlineEditorTarget::CloseCalendar, .. }, _))) {
                     "Save or discard your changes before closing the calendar editor."
+                } else if matches!(&self.fm.settings_leave, Some((SettingsLeave::Inline { editor, .. }, _)) if editor.closes()) {
+                    "Save or discard your changes before closing this editor."
                 } else if matches!(self.fm.settings_leave, Some((SettingsLeave::Inline { .. }, _))) {
                     "Save or discard your changes before opening another editor."
-                } else if self.fm.settings_leave.is_some() { "Save or discard what you typed before leaving Settings." }
-                else { "Save or discard what you typed in Settings before changing accounts." }.into(), "Save"),
+                } else { return ("Save your changes to Settings?".into(), self.settings_leave_words(), "Save") }.into(), "Save"),
             Ask::SaveEditor(editor) => (
                 match editor { EditorKind::Contact => "Save changes to this contact?", _ => "Save changes to this event?" }.into(),
                 (if self.editor_change_is_close() { "Your changes have not been saved." } else { "Save or discard your changes before changing accounts." }).into(), "Save"),
@@ -1209,6 +1225,20 @@ impl Shell {
                 "Cancel to return to the calendar question.".into(), "Discard"),
             Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
         }
+    }
+
+    /// Leaving Settings (or quitting, restarting to update, changing accounts) with unsaved
+    /// edits: what the question's Save or Discard covers, page by page.
+    fn settings_leave_words(&self) -> String {
+        let why = match &self.fm.settings_leave {
+            Some((SettingsLeave::Update, _)) => "Save or discard what you typed before mdmail restarts to update.",
+            Some(_) => "Save or discard what you typed before leaving Settings.",
+            None => "Save or discard what you typed in Settings before changing accounts.",
+        };
+        let list = self.settings_page.as_ref().map(|p| p.unsaved_list()).unwrap_or_default();
+        if list.is_empty() { return why.into(); }
+        let items: Vec<String> = list.iter().map(|item| format!("\u{2022} {item}")).collect();
+        format!("{why}\n{}", items.join("\n"))
     }
 
     /// The dialog's answer.
@@ -1308,7 +1338,7 @@ impl Shell {
             Ask::QuitWithoutSaving => self.quit_without_saving(cx),
             Ask::QuitDiscardDraft(draft) => self.discard_quit_draft(cx, draft),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
-            Ask::RemoveLogin { login, .. } => self.remove_login_confirmed(cx, &login),
+            Ask::RemoveLogin { login, .. } => self.remove_login_asked(cx, &login),
             Ask::RemoveOldSignIns => self.remove_old_signins(cx),
             Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
             Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
@@ -2160,7 +2190,9 @@ mod careful_tests {
             (Ask::SendWithoutRecovery { gen: 0, key: 0, at: None }, Tone::Careful),
             (Ask::RepeatUnconfirmedSend, Tone::Careful),
             (Ask::Recovered(vec!["d".into()]), Tone::Destructive),
-            (Ask::RemoveLogin { login: login(), count: 0 }, Tone::Destructive),
+            (Ask::RemoveLogin { login: login(), count: 0, sign_out: false }, Tone::Destructive),
+            // signing out removes nothing from the server: Cancel stays the accented default (D8)
+            (Ask::RemoveLogin { login: login(), count: 2, sign_out: true }, Tone::Careful),
             (Ask::RemoveOldSignIns, Tone::Destructive),
             (Ask::LoseSettings { login: login(), count: 1 }, Tone::Careful),
             (Ask::SettingsDelete { key: "k".into(), title: "Delete this rule?".into(), body: "It goes.", epoch: 0, rule_state: None }, Tone::Destructive),

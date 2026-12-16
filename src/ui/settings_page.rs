@@ -40,6 +40,8 @@ mod plain_pages;
 mod small_pages;
 mod security;
 pub(crate) mod vacation;
+#[cfg(test)]
+mod flows_tests;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
@@ -244,15 +246,29 @@ pub enum InlineEditorTarget {
     FolderRole { role: String, target: Option<String> },
     Calendar(calendar::Editor, String),
     CloseCalendar,
+    /// Closing a changed editor (Escape, Cancel, ×): asked about like the calendar's, never dropped.
+    CloseFolder,
+    CloseContact,
+    /// The multi-line editor open on page `.0`.
+    CloseLines(String),
+    /// A server form on page `page` whose own Save is `save` (a filter, a template, an address).
+    CloseForm { page: &'static str, save: &'static str },
 }
 
 impl InlineEditorTarget {
-    pub(super) fn page(&self) -> &'static str {
+    pub(super) fn page(&self) -> &str {
         match self {
-            Self::Contact(_) => settings::page::CONTACTS,
-            Self::Folder(_) | Self::FolderRole { .. } => settings::page::FOLDERS,
+            Self::Contact(_) | Self::CloseContact => settings::page::CONTACTS,
+            Self::Folder(_) | Self::FolderRole { .. } | Self::CloseFolder => settings::page::FOLDERS,
             Self::Calendar(..) | Self::CloseCalendar => settings::page::CALENDAR,
+            Self::CloseLines(tab) => tab,
+            Self::CloseForm { page, .. } => page,
         }
+    }
+
+    /// Whether the question is about closing an editor (not replacing it with another).
+    pub(in crate::ui) fn closes(&self) -> bool {
+        matches!(self, Self::CloseCalendar | Self::CloseFolder | Self::CloseContact | Self::CloseLines(_) | Self::CloseForm { .. })
     }
 }
 
@@ -281,6 +297,9 @@ pub enum Act {
     /// A change on a server-backed page (`server_settings::edit`): the window writes it.
     Server(String, Value),
 }
+
+/// A chat transcript's Delete transcript… (by its id): the window asks before deleting.
+pub const CHAT_DELETE: &str = "chat.delete:";
 
 /// Said when a server row is changed before the page has read the server.
 pub const SERVER_WAIT: &str = "Still reading this page from the server: try again in a moment.";
@@ -401,6 +420,17 @@ struct LinesLayout {
     hint: String,
     hint_rect: Rect,
     hint_stacked: bool,
+}
+
+/// A multi-line text that only fills in its section's form (the reply, an address, a template,
+/// the AI page, a public key): its editor says Done, and the hint names the Save that stores it.
+/// None for an editor whose Save writes (Trusted senders, the filter script).
+fn nested_editor(key: &str) -> Option<&'static str> {
+    Some(if key.starts_with("server.vacation.") || key.starts_with("server.ident.f.") { "Saved with the section's Save" }
+        else if key.starts_with("server.tpl.") { "Saved with the template's Save" }
+        else if key.starts_with("ai.") { "Saved with the page's Save" }
+        else if key == "server.sec.pk.key" { "Added with Add public key" }
+        else { return None })
 }
 
 /// Move only as far as necessary to fit a line or control in the scroll viewport.
@@ -880,6 +910,8 @@ pub struct Page {
     /// Text a field refused (the field model): kept in the field with its error until committed
     /// again or the page changes.
     refused: Vec<commit::Refused>,
+    /// The search an editor was opened from: it shows again when the editor closes.
+    search_return: Option<String>,
 }
 
 impl Page {
@@ -892,7 +924,8 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), ai_tabs_dropdown: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
+            search_return: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -1288,6 +1321,29 @@ impl Page {
         self.has_unsaved_other_than_inline() || INLINE_PAGES.into_iter().any(|tab| self.inline_dirty_on(tab))
     }
 
+    /// What a Save or Discard of all unsaved edits ([`has_unsaved`](Self::has_unsaved)) covers,
+    /// each as "what (page)", in the order of the pages: said in the question before leaving.
+    pub fn unsaved_list(&self) -> Vec<String> {
+        let mut out: Vec<(usize, String)> = vec![];
+        let mut add = |page: &str, what: &str| {
+            let at = self.tabs.iter().position(|t| t.id == page).unwrap_or(usize::MAX);
+            let item = format!("{what} ({})", self.title_of(page));
+            if !out.iter().any(|(_, x)| *x == item) { out.push((at, item)); }
+        };
+        for l in self.lines.iter().filter(|l| l.dirty() && l.saving.is_none()).chain(self.drafts.iter().filter(|d| d.saving.is_none())) {
+            add(&l.tab, &l.label);
+        }
+        if self.ai_dirty() { add(settings::page::AI, "Assistant settings"); }
+        if let Some(cache) = &self.srv {
+            for f in crate::server_settings::unsaved_forms(cache) { add(f.page, f.label); }
+        }
+        if let Some(what) = self.contacts_view.draft_label() { add(settings::page::CONTACTS, what); }
+        if let Some(what) = self.folder_draft_label() { add(settings::page::FOLDERS, what); }
+        if let Some(what) = self.calendar_draft_label() { add(settings::page::CALENDAR, what); }
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, item)| item).collect()
+    }
+
     pub(super) fn has_unsaved_other_than_inline(&self) -> bool {
         self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none())
             || self.drafts.iter().any(|d| d.saving.is_none())
@@ -1326,6 +1382,71 @@ impl Page {
             _ => {}
         }
         self.load();
+    }
+
+    /// Whether the editor a Save / Discard / Cancel question is about still holds unsaved typing.
+    pub(in crate::ui) fn editor_dirty(&self, target: &InlineEditorTarget) -> bool {
+        match target {
+            InlineEditorTarget::CloseLines(_) => self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none()),
+            InlineEditorTarget::CloseForm { save, .. } => self.srv.as_ref()
+                .is_some_and(|c| crate::server_settings::unsaved_forms(c).iter().any(|f| f.save == *save)),
+            _ => self.inline_editor_dirty(),
+        }
+    }
+
+    /// The question's Save: what the editor's own Save does.
+    pub(in crate::ui) fn save_editor(&mut self, target: &InlineEditorTarget) -> Act {
+        match target {
+            InlineEditorTarget::CloseLines(_) => self.close_lines(true),
+            InlineEditorTarget::CloseForm { save, .. } => Act::Button((*save).into()),
+            _ => self.save_inline_editor(),
+        }
+    }
+
+    /// The question's Discard: the editor closes without its typing.
+    pub(in crate::ui) fn discard_editor(&mut self, target: &InlineEditorTarget) {
+        match target {
+            InlineEditorTarget::CloseLines(_) => { self.close_lines(false); }
+            InlineEditorTarget::CloseForm { save, .. } => {
+                if let Some(cache) = &self.srv { crate::server_settings::discard_form(cache, save); }
+                self.load();
+                self.return_to_search();
+            }
+            // closing takes the editor and its typing (the search it came from shows again)
+            InlineEditorTarget::CloseFolder => { self.close_folders_editor(); }
+            InlineEditorTarget::CloseContact => { self.close_contacts_editor(); }
+            _ => self.discard_inline_editor(),
+        }
+    }
+
+    /// Escape, Cancel or × on the multi-line editor: a changed text asks Save / Discard / Cancel
+    /// first; an unchanged one (or a read-only view) closes at once.
+    pub(super) fn cancel_lines(&mut self) -> Act {
+        let Some(l) = self.lines.as_ref() else { return Act::None };
+        if l.dirty() && l.saving.is_none() { return Act::ReplaceInline(InlineEditorTarget::CloseLines(l.tab.clone())); }
+        self.close_lines(false)
+    }
+
+    /// An editor opened from a search result leaves the search (the editor is the page's own,
+    /// shown once); it comes back when the editor closes ([`return_to_search`](Self::return_to_search)).
+    pub(super) fn leave_search_for_editor(&mut self) {
+        if self.query.is_empty() { return; }
+        self.search_return = Some(self.query.clone());
+        self.find.field_mut().set_text("");
+        self.search("");
+        self.find_focus = false;
+    }
+
+    /// The editor opened from a search result closed: the result shows again, unless another
+    /// search was typed meanwhile.
+    pub(super) fn return_to_search(&mut self) {
+        let Some(q) = self.search_return.take() else { return };
+        if !self.query.is_empty() { return; }
+        let tab = self.tab;
+        self.find.field_mut().set_text(&q);
+        self.search(&q);
+        // the result is on the page the editor was on
+        if self.tab != tab && self.shown.contains(&tab) { self.open(tab); }
     }
 
     /// Discards every unsaved edit (the asked Discard, or an account change).
@@ -1849,6 +1970,9 @@ impl Page {
                 let at = rows.iter().position(|r| r.kind == "section" && matches!(r.label.as_str(), "Your addresses" | "Sub-addressing")
                     || r.label == "Could not load from the server").unwrap_or(rows.len());
                 rows.insert(at, row);
+                // Sign out is offered once: here, not again in the shown account's card menu
+                let card = key.key.clone();
+                if let Some(card) = rows.iter_mut().find(|r| r.kind == "account-card" && r.key == card) { card.text.clear(); }
             }
             if let Some(at) = rows.iter().position(|r| r.label == "Could not load from the server") {
                 if let Some(heading) = rows.iter().skip(at + 1).position(|r| r.kind == "section" && r.label == "Your addresses") {
@@ -1912,7 +2036,8 @@ impl Page {
         if self.tab_id() != settings::page::FOLDERS || self.login.clone().unwrap_or_else(crate::mail::view_login) != login {
             return Act::None;
         }
-        if self.row_by_key(settings::page::FOLDERS, &format!("tag.rename:{tag}")).is_none() { return Act::None; }
+        let shown = |key: String| self.row_by_key(settings::page::FOLDERS, &key).is_some();
+        if !shown(format!("tag.rename:{tag}")) && !shown(format!("folders.tag.edit:{tag}")) { return Act::None; }
         if choice == usize::MAX { return Act::Button(format!("tag.delete:{tag}")); }
         let row = row_of("select", format!("tag.colour:{tag}"), "Colour", "", "");
         self.tag_apply(&row, FormValue::Choice(choice))
@@ -1946,6 +2071,7 @@ impl Page {
                 match done {
                     Ok(()) => {
                         crate::tags::save_for(&login, &defs);
+                        self.refused.retain(|x| x.key != r.key);
                         self.load();
                         Act::Applied(r.key.clone())
                     }
@@ -1971,10 +2097,39 @@ impl Page {
         Ok(id)
     }
 
-    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
+    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {
+        let note = self.memory_note(key).ok_or("This note isn't shown any more.")?.to_string();
+        self.delete_memory_note(&note)
+    }
+
+    /// The text of the saved note on row `key` (`memory.delete.N`), while it is shown.
+    pub(super) fn memory_note(&self, key: &str) -> Option<&str> {
+        self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").map(|r| r.text.as_str())
+    }
+
+    /// Deletes the saved note with this text (asked about first: `Ask::SettingsDelete`), when
+    /// it is still one of the shown account's notes on the AI page.
+    pub(super) fn delete_memory_note(&mut self, note: &str) -> Result<(), String> {
+        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
             .ok_or("Assistant memory is unavailable here.")?;
-        let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
-        crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
+        if !self.rows.iter().any(|r| r.kind == "memory-note" && r.text == note) { return Err("This note isn't shown any more.".into()); }
+        crate::assistant::memory::Store::profile().delete(account, note).map_err(|e| e.to_string())?;
+        self.load();
+        Ok(())
+    }
+
+    /// The title a chat transcript is listed under (its first message), while it is listed.
+    pub(super) fn chat_title(&self, id: &str) -> Option<&str> {
+        let key = format!("chat.view.{id}");
+        self.rows.iter().find(|r| r.key == key).map(|r| r.label.as_str())
+    }
+
+    /// Deletes a saved chat (asked about first): its transcript closes if it is open.
+    pub(super) fn delete_chat(&mut self, id: &str) -> Result<(), String> {
+        let login = self.login.clone().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
+            .ok_or("Chat history is unavailable here.")?;
+        crate::assistant::chat_archive::remove(&login, id).map_err(|e| e.to_string())?;
+        if self.lines.as_ref().is_some_and(|l| l.key == format!("chat.view.{id}")) { self.lines = None; }
         self.load();
         Ok(())
     }
@@ -2154,6 +2309,8 @@ impl Page {
         self.stash_lines();
         self.account_heading = AccountHeading::default();
         if i != self.tab {
+            // an editor opened from a search returns to it only from its own page
+            self.search_return = None;
             self.contacts_view.retain_draft();
             self.retain_folder_draft();
             self.vacation_view = Default::default(); self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused();
@@ -2662,15 +2819,8 @@ impl Page {
         }
         let Some(l) = self.lines.take() else { return Act::None };
         if l.key == "deviceSync.status" { return Act::Redraw; }
-        if let Some(id) = l.key.strip_prefix("chat.view.") {
-            if keep {
-                if let Some(login) = &self.login {
-                    if let Err(error) = crate::assistant::chat_archive::remove(login, id) { return Act::Say(error.to_string()); }
-                }
-                self.load();
-            }
-            return Act::Redraw;
-        }
+        // a transcript is only read here: Done closes it (Delete transcript… asks first, `lines_secondary`)
+        if l.key.starts_with("chat.view.") { return Act::Redraw; }
         // read-only text has nothing to save
         if !keep || !l.editable { return Act::Redraw; }
         let t = l.area.text().to_string();
@@ -2739,7 +2889,7 @@ impl Page {
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
-            SetHit::LinesCancel => self.close_lines(false),
+            SetHit::LinesCancel => self.lines_secondary(),
             SetHit::VacationEdit(i) => self.open_lines(i),
             SetHit::Advanced => {
                 self.flush_deferred();
@@ -2756,6 +2906,15 @@ impl Page {
         self.form.press(r.cx(), r.cy(), Mods::default(), 1);
         self.account_heading.focused = true;
         self.kb = true;
+    }
+
+    /// The editor's second button: Cancel (asking first when the text changed), or on a chat
+    /// transcript Delete transcript…, which the window asks about before anything is deleted.
+    fn lines_secondary(&mut self) -> Act {
+        match self.lines.as_ref().and_then(|l| l.key.strip_prefix("chat.view.")) {
+            Some(id) => Act::Button(format!("{CHAT_DELETE}{id}")),
+            None => self.cancel_lines(),
+        }
     }
 
     /// A press while the editor is open: its buttons arm (the text area takes its own presses).
@@ -2806,14 +2965,19 @@ impl Page {
         }
         if let Some(action) = self.filter_key(key, mods, repeat) { return action; }
         if *key == KeyName::Escape && self.folder_cancel_pointer() { return Act::Redraw; }
-        if !repeat && *key == KeyName::Escape && !self.dropdown_open()
-            && self.tab_id() == settings::page::FOLDERS && self.close_folders_editor() { return Act::Redraw; }
+        if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.tab_id() == settings::page::FOLDERS {
+            // a changed folder or tag asks Save / Discard / Cancel; an unchanged one closes
+            if self.folders_view.editor.is_some() { self.flush_deferred(); }
+            if self.folder_draft_save().is_some() { return Act::ReplaceInline(InlineEditorTarget::CloseFolder); }
+            if self.close_folders_editor() { return Act::Redraw; }
+        }
         if let Some(action) = self.calendar_key(key, mods, repeat) { return action; }
         // Escape while a button is held only lets go of it
         if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
-        if self.lines.is_some() {
+        // Ctrl+Page Up / Page Down go on to the page before or after, the editor put aside
+        if self.lines.is_some() && !(mods.ctrl && matches!(key, KeyName::PageUp | KeyName::PageDown)) {
             return match key {
-                KeyName::Escape if !repeat => self.close_lines(false),
+                KeyName::Escape if !repeat => self.cancel_lines(),
                 KeyName::Escape => Act::None,
                 KeyName::Enter if mods.ctrl && !self.lines.as_ref().is_some_and(|l| l.key.starts_with("chat.view.")) => self.close_lines(true),
                 _ => Act::Unused,
@@ -2872,6 +3036,7 @@ impl Page {
             }
         }
         if !repeat && !self.dropdown_open() && self.tab_id() == settings::page::CONTACTS {
+            if *key == KeyName::Escape && self.contacts_view.draft_save().is_some() { return Act::ReplaceInline(InlineEditorTarget::CloseContact); }
             if *key == KeyName::Escape && self.close_contacts_editor() { return Act::Redraw; }
             if *key == KeyName::Enter {
                 if let Some(act) = self.contact_editor_enter() { return act; }
@@ -2979,8 +3144,10 @@ impl Page {
             self.press.arm(hit);
             return Act::Redraw;
         }
-        let vacation_back = self.tab_id() == settings::page::VACATION && hit == Some(SetHit::Back);
-        if self.lines.is_some() && !vacation_back { return self.lines_press(x, y); }
+        // One pane wide, Back leaves any editor as Out of office's does: its text is put aside
+        // for its row (`show_list`), as a sidebar page change puts it aside, never dropped.
+        let back = hit == Some(SetHit::Back);
+        if self.lines.is_some() && !back { return self.lines_press(x, y); }
         if self.in_list() { return Act::None; }
         if matches!(hit, Some(SetHit::VacationEdit(_))) {
             self.press.arm(hit);
@@ -3133,6 +3300,32 @@ impl Page {
 
     pub(super) fn reveal_form_control(&mut self, key: String) { self.security_focus = Some(key); }
 
+    /// AI > Memory's Device sync link: Backup & sync's switch for assistant memory. It is an
+    /// Advanced row: with Advanced settings hidden it is shown as a search shows it (for this
+    /// visit; the Advanced preference is not changed). While sync is off, the switch that turns
+    /// it on is focused instead, with the reason (returned for the status line).
+    pub(super) fn open_memory_sync(&mut self) -> Option<&'static str> {
+        const HISTORY: &str = "deviceSync.only.history";
+        let backup = settings::page::BACKUP;
+        self.find.field_mut().set_text("");
+        self.search("");
+        self.find_focus = false;
+        if !self.open_id(backup) { return Some("Backup & sync is not available here."); }
+        if !self.rows.iter().any(|r| r.key == crate::device_sync::ENABLED && r.on) {
+            if self.row_by_key(backup, crate::device_sync::ENABLED).is_none() { return Some("Sync between devices is not available here."); }
+            self.reveal_form_control(crate::device_sync::ENABLED.into());
+            return Some("Turn on Sync between devices first: assistant memory syncs with it.");
+        }
+        if self.row_by_key(backup, HISTORY).is_none() {
+            let label = crate::device_sync::SECTIONS.iter().find(|(s, _)| *s == "history").map_or("Assistant memory", |(_, l)| *l);
+            self.find.field_mut().set_text(label);
+            self.search(label);
+            if self.tab_id() != backup { self.open_id(backup); }
+        }
+        self.reveal_form_control(HISTORY.into());
+        None
+    }
+
     pub(super) fn set_do_not_disturb(page: Option<&mut Self>, on: bool) {
         const KEY: &str = "doNotDisturb";
         Settings::put(KEY, Some(json!(on)));
@@ -3273,19 +3466,21 @@ impl Page {
         let l = self.lines.as_mut()?;
         let right = x + w;
         let chat = l.key.starts_with("chat.view.");
-        let save = if chat { Some("Delete transcript") } else if !l.editable { None }
+        // Done keeps a nested text for its section's own Save; Save only where it writes
+        let nested = nested_editor(&l.key);
+        let save = if chat { Some("Done") } else if !l.editable { None }
             else if l.saving.is_some() { Some("Saving…") } else if l.key == "server.sieve.text" { Some("Save and activate") }
-            else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") || l.key.starts_with("server.ident.f.") { Some("Done") }
+            else if nested.is_some() { Some("Done") }
             else { Some("Save") };
-        let cancel = if chat || save.is_none() { "Done" } else { "Cancel" };
+        let cancel = if chat { "Delete transcript\u{2026}" } else if save.is_none() { "Done" } else { "Cancel" };
         let sw = save.map_or(0.0, |label| button::width(p, label, button::Kind::Primary).min(w));
         let cw = button::width(p, cancel, button::Kind::Secondary).min(w);
         let pair_w = if save.is_some() { sw + 8.0 + cw } else { cw };
         let stack_buttons = pair_w > w;
         let hint = if chat || save.is_none() { String::new() } else if l.key == "ai.instructions" {
-            format!("{} characters · Ctrl+Enter applies", l.area.text().chars().count())
-        } else if l.key.starts_with("server.vacation.") || l.key.starts_with("server.ident.f.") {
-            "Saved with the section's Save. Ctrl+Enter keeps it, Escape cancels".into()
+            format!("{} characters · {}. Ctrl+Enter keeps it", l.area.text().chars().count(), nested.unwrap_or_default())
+        } else if let Some(parent) = nested {
+            format!("{parent}. Ctrl+Enter keeps it, Escape cancels")
         } else { "Ctrl+Enter applies, Escape cancels".into() };
         let hint_w = (w - pair_w - 14.0).max(0.0);
         let hint_stacked = !hint.is_empty() && p.measure(Face::Ui, text - 2.0, &hint) > hint_w;
@@ -3303,7 +3498,9 @@ impl Page {
         header.layout(page, header_end, frame_y);
         let by = frame.bottom() + gap;
         l.save = if save.is_some() { Rect::new(right - sw, by, sw, button::HEIGHT) } else { Rect::default() };
+        // a transcript's Delete transcript… stays away from Done, at the footer's left
         l.cancel = if stack_buttons { Rect::new(right - cw, by + button::HEIGHT + 4.0, cw, button::HEIGHT) }
+            else if chat { Rect::new(x, by, cw, button::HEIGHT) }
             else { Rect::new(right - pair_w, by, cw, button::HEIGHT) };
         let hint_rect = if hint_stacked { Rect::new(x, by + button_h + 4.0, w, hint_h - 4.0) }
             else { Rect::new(x, by, hint_w, button::HEIGHT) };
@@ -3773,11 +3970,6 @@ impl Page {
         if let Some(key) = self.security_focus.take() {
             if let Some(index) = self.row_by_key(self.tab_id(), &key) {
                 self.form.layout(p, body);
-                if key == "server.rule.keepEditing" {
-                    if let Some(i) = self.row_by_key(self.tab_id(), "server.rule.discard") {
-                        self.form.focus_row(self.control_id(i));
-                    }
-                }
                 self.form.focus_row(self.control_id(index));
             }
         }
@@ -6406,17 +6598,18 @@ mod tests {
         let mut p = Page::new(false, settings::Account::default());
         p.login = Some(login.into());
         assert!(p.open_id("folders"));
-        // Search still exposes the original fields and colour menu.
+        // Search lists each tag with its Edit button (the page's own editor): never a second,
+        // editable copy of the names or of the New tag form (flows H05)
         p.search("folders & tags");
         let at = |p: &Page, k: &str| p.rows.iter().position(|r| r.key == k);
-        // a fresh account starts with the seven colour tags (Bulwark's): the section lists them,
-        // then the new tag's name, colour and Create
-        assert!(at(&p, crate::settings::TAG_NEW_NAME).is_some());
-        assert!(at(&p, crate::settings::TAG_NEW_COLOUR).is_some());
-        assert!(at(&p, crate::settings::TAG_NEW_CREATE).is_some());
+        // a fresh account starts with the seven colour tags (Bulwark's): the section lists them
+        assert!(at(&p, crate::settings::TAG_NEW_NAME).is_none());
+        assert!(at(&p, crate::settings::TAG_NEW_COLOUR).is_none());
+        assert!(at(&p, crate::settings::TAG_NEW_CREATE).is_none());
         let fresh = crate::tags::defs_for(login);
         assert_eq!(fresh.len(), 7);
-        assert!(at(&p, "tag.rename:red").is_some() && at(&p, "tag.rename:pink").is_some());
+        assert!(at(&p, "folders.tag.edit:red").is_some() && at(&p, "folders.tag.edit:pink").is_some());
+        assert!(!p.rows.iter().any(|r| r.key.starts_with("tag.rename:")));
         // a tag, then one nested under it
         p.tag_name = "Work".into();
         p.tag_colour = "teal".into();
@@ -6434,22 +6627,23 @@ mod tests {
         p.tag_name = "Home/Clients".into();
         assert_eq!(p.create_tag().unwrap(), "home/clients");
         for (id, path) in [("work/clients", "Work / Clients"), ("home/clients", "home / Clients")] {
-            let row = &p.rows[at(&p, &format!("tag.rename:{id}")).unwrap()];
-            assert_eq!((&*row.label, &*row.text), (path, "Clients"));
+            let row = &p.rows[at(&p, &format!("folders.tag.edit:{id}")).unwrap()];
+            assert_eq!((&*row.label, &*row.text), (path, "Edit"));
+            assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == id).map(|t| t.label.as_str()), Some("Clients"));
         }
         // a name taken at that level is refused, and the typed name stays for a correction
         p.tag_name = "work/CLIENTS".into();
         assert!(p.create_tag().is_err());
         assert_eq!(p.tag_name, "work/CLIENTS");
         assert_eq!(crate::tags::defs_for(login).len(), 11);
-        // rename and colour through the section's rows (the page saves them at once)
-        let i = at(&p, "tag.rename:work/clients").unwrap();
+        // rename and colour through a tag's rename row (saved at once)
+        let rename = row_of("text", "tag.rename:work/clients".into(), "", "", "");
         // a sibling has that name: said under the field (the field model), which keeps the text
-        assert_eq!(p.apply(p.control_id(i), FormValue::Text("Budget".into())), Act::Redraw);
+        assert_eq!(p.tag_apply(&rename, FormValue::Text("Budget".into())), Act::Redraw);
         assert!(p.field_error("tag.rename:work/clients").is_some());
-        assert_eq!(p.rows[at(&p, "tag.rename:work/clients").unwrap()].text, "Budget");
+        assert_eq!(p.refused_text("tag.rename:work/clients"), Some("Budget"));
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Clients"));
-        assert!(matches!(p.apply(p.control_id(i), FormValue::Text("Customers".into())), Act::Applied(_)));
+        assert!(matches!(p.tag_apply(&rename, FormValue::Text("Customers".into())), Act::Applied(_)));
         assert_eq!(p.field_error("tag.rename:work/clients"), None);
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Customers"));
         assert!(matches!(p.tag_menu_pick(login, "work", 4), Act::Applied(_)));
@@ -6463,8 +6657,8 @@ mod tests {
         crate::tags::remove(&mut defs, "work").unwrap();
         crate::tags::save_for(login, &defs);
         p.load();
-        assert!(at(&p, "tag.rename:work").is_none());
-        assert!(at(&p, "tag.rename:red").is_some(), "the colour tags are still there");
+        assert!(at(&p, "folders.tag.edit:work").is_none());
+        assert!(at(&p, "folders.tag.edit:red").is_some(), "the colour tags are still there");
     }
 
     #[test]
@@ -7084,8 +7278,17 @@ mod tests {
                     }
                     let r = actions[usize::from(done)];
                     let (x, y) = page.form_point(r.cx(), r.cy());
+                    // an earlier size's Save may have stored this very text: then nothing is unsaved
+                    let changed = page.lines.as_ref().unwrap().dirty();
                     page.press(x, y, Mods::default(), 1);
-                    page.release(x, y);
+                    let act = page.release(x, y);
+                    if !done && changed {
+                        // Cancel on typed text reached its button: it asks before dropping the text
+                        let close = InlineEditorTarget::CloseLines(tab.into());
+                        assert_eq!(act, Act::ReplaceInline(close.clone()), "{key}: Cancel did not ask");
+                        assert_eq!(page.lines.as_ref().map(|l| l.area.text()), Some(draft));
+                        page.discard_editor(&close);
+                    }
                     assert!(page.lines.is_none(), "{key} button did not close the editor");
                 }
             }

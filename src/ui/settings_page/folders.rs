@@ -72,6 +72,19 @@ pub(crate) fn parent_choices(boxes: &[Value], moving: Option<&str>) -> Vec<(Stri
     out
 }
 
+/// A search shows the folders and tags with the page's normal editor one press away, never a
+/// second editable copy: a name is an Edit or Rename button (the same editor, with its Save and
+/// Cancel), and New folder and New tag are only their buttons, not another creation form.
+fn search_results(rows: &mut Vec<SettingRow>) {
+    rows.retain(|r| !matches!(r.key.as_str(), settings::TAG_NEW_NAME | settings::TAG_NEW_COLOUR | settings::TAG_NEW_CREATE
+        | NEW_NAME | "server.folder.create"));
+    for r in rows.iter_mut() {
+        let edit = if let Some(id) = r.key.strip_prefix("tag.rename:") { Some((format!("folders.tag.edit:{id}"), "Edit")) }
+            else { r.key.strip_prefix("server.folder.rename:").map(|id| (format!("folders.rename:{id}"), "Rename")) };
+        if let Some((key, text)) = edit { *r = row("button", &key, &r.label, &r.desc, text); }
+    }
+}
+
 pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
     if let Some(roles) = rows.iter().position(|row| row.label == ROLES) { rows.truncate(roles); }
     rows.retain(|row| row.key != SCAN && !row.key.starts_with(ADOPT) && row.key != "folders.scan.status");
@@ -97,6 +110,21 @@ impl Page {
             _ => None,
         }
     }
+
+    /// What the unsaved folder or tag change is, for the list of drafts a Save or Discard covers.
+    pub(super) fn folder_draft_label(&self) -> Option<&'static str> {
+        self.folder_draft_save()?;
+        Some(match self.folders_view.editor.as_ref()? {
+            Editor::NewFolder { .. } => "New folder",
+            Editor::RenameFolder { .. } => "Folder name",
+            Editor::Move { .. } => "Folder move",
+            Editor::NewTag => "New tag",
+            _ => "Tag",
+        })
+    }
+
+    /// The folder or tag editor holds a change its Save would write.
+    pub(crate) fn folder_draft_changed(&self) -> bool { self.folder_draft_save().is_some() }
 
     pub(super) fn retain_folder_draft(&mut self) {
         let view = &mut self.folders_view;
@@ -128,11 +156,7 @@ impl Page {
             _ => false,
         };
         if !same && self.folder_draft_save().is_some() { return false; }
-        if !self.query.is_empty() && !matches!(editor, Editor::Confirm { question: Question::Role { .. }, .. }) {
-            self.find.field_mut().set_text("");
-            self.search("");
-            self.find_focus = false;
-        }
+        if !matches!(editor, Editor::Confirm { question: Question::Role { .. }, .. }) { self.leave_search_for_editor(); }
         if !same {
             if matches!(editor, Editor::NewTag) { self.tag_name.clear(); }
             self.folders_view.original = Some(editor.clone());
@@ -148,6 +172,7 @@ impl Page {
 
     pub(super) fn folders_search_editor(&self, rows: &mut Vec<SettingRow>) {
         if self.query.is_empty() { return; }
+        search_results(rows);
         if let Some(Editor::Confirm { question: Question::Role { role, .. }, .. }) = &self.folders_view.editor {
             let key = format!("folder.role:{role}");
             if let Some(i) = rows.iter().position(|r| r.key == key) {
@@ -205,6 +230,7 @@ impl Page {
         };
         if self.tab_id() == settings::page::FOLDERS { self.pending = None; }
         self.folders_view.hex.clear();
+        self.return_to_search();
         self.load();
         self.focus_folder_control(&return_to);
         true
@@ -799,8 +825,9 @@ mod tests {
             ("scan messages", SCAN), ("standard folder roles", "folder.role:archive"),
             ("move folder", "folders.move:p"), ("new subfolder", "folders.sub:p"),
             ("folder icon", "folder.icon:p"), ("folder subscription", "folder.subscribe:p"),
-            ("folder message count", "folder.counter:p"), ("rename folder", "server.folder.rename:p"),
-            ("delete tag", "tag.rename:red"), ("custom hex", NEW_TAG), ("new folder", "server.folder.create"),
+            // a name opens the page's own editor from the result: no second editable copy (H05)
+            ("folder message count", "folder.counter:p"), ("rename folder", "folders.rename:p"),
+            ("delete tag", "folders.tag.edit:red"), ("custom hex", NEW_TAG), ("new folder", NEW_FOLDER),
         ] {
             page.search(query);
             assert!(page.open_id(settings::page::FOLDERS), "{query}");

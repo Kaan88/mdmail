@@ -147,14 +147,16 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
 
 pub(super) fn card_action(row: &SettingRow, press: Option<ControlPress>) -> Act {
     match press {
-        Some(ControlPress { slot: Slot::More, item: Some(0), .. }) => Act::Button(row.key.clone()),
+        Some(ControlPress { slot: Slot::More, item: Some(0), .. }) if !row.text.is_empty() => Act::Button(row.key.clone()),
         Some(ControlPress { slot: Slot::Button, .. }) => row.options.get(1).cloned().map_or(Act::None, Act::Button),
         _ => Act::None,
     }
 }
 
 pub(super) fn card_controls(row: &SettingRow) -> RowControls {
-    let mut controls = RowControls::new().more_items_full([Item::new((), row.text.clone()).danger()]);
+    // the shown account's Sign out is its own row on the page (once): its card has no menu
+    let mut controls = RowControls::new();
+    if !row.text.is_empty() { controls = controls.more_items_full([Item::new((), row.text.clone()).danger()]); }
     if let Some(button) = row.options.first() { controls = controls.button(button.clone()); }
     controls
 }

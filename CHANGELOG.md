@@ -7,6 +7,11 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings: unsaved work is never dropped without a question. Escape, Cancel or × on a changed editor (Trusted senders, signatures, template bodies, the filter script, folders, tags, address books, calendars, filters, addresses and templates) asks Cancel / Discard / Save with Cancel first, as Calendar did; an unchanged editor closes at once. Restart to update asks about unsaved Settings first, leaving Settings lists each unsaved draft with its page, and in a small window Back and Ctrl+Page Up/Down work with an editor open and keep its text.
+- Settings: Recover deleted items' "Sign in again…" keeps your saved sign-in until the new one works. Sign out and Remove each appear once on Account and ask first, naming the account.
+- Settings: deleting an assistant note or a saved chat asks first, naming it. Done closes a transcript; "Delete transcript…" sits apart from it.
+- Settings: searching for tags or calendars shows them with the page's own Edit and New buttons (no second, editable copy) and returns to the results after the editor closes. AI Assistant's Device sync link reaches its switch even with advanced settings hidden, or the Sync between devices switch when sync is off.
+- Settings: the template body, AI instructions and public key editors say Done and name the Save that stores them.
 - Settings: Backup & sync is redesigned with one white box per section; the "This device only" switches are advanced settings, and the sync status shows the first line of the last sync note with a count of the rest. Passphrases and both confirmations work as before.
 - Settings: Recover deleted items, Troubleshooting and About & updates are redesigned with white boxes; every empty or error state on Recover deleted items is a plain line in its box, and long item names wrap instead of ending in "…".
 - Settings: Appearance, Accessibility and Files are redesigned with one white box per section; Shape, Menu shadow, "Smallest text in messages" and "Use my font and colours in messages" are advanced settings, and Mail layout is a simple choice.

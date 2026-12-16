@@ -698,7 +698,7 @@ impl Shell {
             AccountChange::Add => self.add_account(cx),
             AccountChange::Repair(account) => self.repair_account_row(cx, &account),
             AccountChange::SignOut => self.sign_out(cx),
-            AccountChange::Remove(login) => self.request_remove_login(cx, &login),
+            AccountChange::Remove(login) => self.remove_login_asked(cx, &login),
             AccountChange::CloseEditor => {}
             AccountChange::DuplicateEvent(id, saved) => self.cal_duplicate(&id, saved.as_deref()),
         }
@@ -1413,9 +1413,12 @@ mod tests {
         // the removal asks before its own checks start, and its transition keeps the edits, so a
         // Cancel of the removal (pending synced settings) leaves them as they were
         let view = include_str!("settings_view.rs");
-        let request = view.split("fn request_remove_login").nth(1).unwrap().split("match crate::recovery::unsent_count").next().unwrap();
+        let request = view.split("fn remove_login_asked").nth(1).unwrap().split("self.remove_login_confirmed").next().unwrap();
         let guard = request.find("AccountChange::Remove(login.clone())").expect("the removal asks first");
         assert!(guard < request.find("prepare_account_change").unwrap(), "{request}");
+        // and before that, the Sign out or Remove question itself, which changes nothing
+        let ask = view.split("fn request_remove_login").nth(1).unwrap().split("fn remove_login_asked").next().unwrap();
+        assert!(ask.contains("Ask::RemoveLogin") && !ask.contains("remove_login_confirmed") && !ask.contains("prepare_account_change"), "{ask}");
         let confirmed = view.split("fn remove_login_confirmed").nth(1).unwrap().split("std::thread::spawn").next().unwrap();
         assert!(!confirmed.contains("drop_settings_drafts") && !confirmed.contains("removal_keeps_settings"), "{confirmed}");
     }
