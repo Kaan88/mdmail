@@ -7110,6 +7110,10 @@ impl App for Shell {
         let half = if !cx.anim().animates() || (self.background && !self.caret_blink_bg) { None } else { self.blink };
         super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
+        if f.side.w <= 0.0 && self.tree_bar_at.take().is_some() {
+            // A compact draft covers the old scrollbar's position.
+            self.tree_bar.block(cx);
+        }
         self.ai_hide_unplaced(cx, &f);
         let pal = self.col.pal;
         // an open menu stands where this frame draws it before the motion reads its bounds

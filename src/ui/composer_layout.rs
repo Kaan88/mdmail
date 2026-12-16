@@ -11,14 +11,13 @@ pub(super) struct AttachmentCard {
     size_width: f32,
 }
 
-pub(super) fn attachment_layout(p: &mut Painter, m: &Metrics, width: f32, atts: &[(String, String, String)], compact: bool) -> Vec<AttachmentCard> {
+pub(super) fn attachment_layout(p: &mut Painter, m: &Metrics, width: f32, atts: &[(String, String, String)]) -> Vec<AttachmentCard> {
     let mut row = 0;
     let mut x = 0.0;
-    let limit = if compact { ((width - 6.0) / 2.0).max(150.0).min(width) } else { width };
     atts.iter().map(|(name, size, _)| {
         let size_width = p.measure(Face::Ui, m.text_small, size).ceil();
-        let name_width = p.measure(Face::Ui, m.text_small, name).ceil().min(220.0);
-        let width_of_card = (64.0 + name_width + size_width).min(limit);
+        let name_width = p.measure(Face::Ui, m.text_small, name).ceil();
+        let width_of_card = (64.0 + name_width + size_width).min(width);
         if x + width_of_card > width && x > 0.0 {
             row += 1;
             x = 0.0;
@@ -79,7 +78,7 @@ pub(super) fn draw_format_row(p: &mut Painter, pal: &Palette, m: &Metrics, area:
     let y = area.cy();
     let has_format = c.format_allowed() && c.rich_body.is_some();
     let right = area.right() - 8.0;
-    let start_tools = right - if has_format { 60.0 } else { 30.0 };
+    let mut start_tools = right - if has_format { 60.0 } else { 30.0 };
     let mut left = area.x + 4.0;
     if !look.popped_out {
         let title_w = p.measure(Face::Semibold, m.text, &c.title).ceil();
@@ -91,6 +90,11 @@ pub(super) fn draw_format_row(p: &mut Painter, pal: &Palette, m: &Metrics, area:
     }
     if let Some(rich) = c.rich_body.as_ref().filter(|_| has_format) {
         composer_format::draw_bar(p, pal, Rect::new(left, area.y, start_tools - left, area.h), look, &rich.editor, &mut c.parts);
+        if let Some(link) = c.rect(Part::Format(Format::Link)) {
+            let separator = link.right() + 4.0;
+            p.fill(Rect::new(separator, y - 9.0, 1.0, 18.0), pal.line);
+            start_tools = separator + 5.0;
+        }
     }
     for (i, part) in [Part::Proofread, Part::FormatMore].into_iter().take(if has_format { 2 } else { 1 }).enumerate() {
         let r = Rect::new(start_tools + 30.0 * i as f32, y - 14.0, 28.0, 28.0);
@@ -284,4 +288,29 @@ fn tool(p: &mut Painter, pal: &Palette, parts: &mut Vec<(Part, Rect)>, r: Rect,
     button::draw(p, pal, r, "", button::Kind::Subtle, look);
     p.icon(glyph, 16.0, r.x + r.w.min(ICON_BTN) / 2.0, r.cy(), ink);
     parts.push((part, r));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachment_names_use_the_whole_tray_before_they_truncate() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(520, 480);
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let width = 436.0;
+        let m = Metrics::DEFAULT;
+        let atts = [
+            ("one-venue-confirmation.pdf".into(), "510 KB".into(), "PDF".into()),
+            ("two-venue-confirmation.pdf".into(), "410 KB".into(), "PDF".into()),
+            ("a".repeat(100) + ".pdf", "370 KB".into(), "PDF".into()),
+        ];
+        let cards = attachment_layout(&mut p, &m, width, &atts);
+        let name_width = p.measure(Face::Ui, m.text_small, &atts[0].0).ceil();
+        assert!(cards[0].width > width / 2.0 && cards[0].width < width);
+        assert_eq!(cards[0].width - cards[0].size_width - 64.0, name_width);
+        assert_eq!(cards.iter().map(|card| card.row).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(cards[2].width, width);
+    }
 }

@@ -525,9 +525,9 @@ pub struct Composer {
     /// The header rows' viewport and how far they can scroll, from the last frame.
     pub head_view: Rect,
     pub head_max: f32,
-    /// The focus the rows were last scrolled for, and every header part's place in the rows
-    /// (unscrolled) in the last frame.
+    /// The last focused header control and its position before scrolling.
     head_focus: Option<Part>,
+    head_focus_y: Option<f32>,
     required_rect: Option<Rect>,
     /// What the From row says when there is no identity to show (loading, none, failed).
     pub ids_note: String,
@@ -694,6 +694,7 @@ impl Composer {
             head_view: Rect::default(),
             head_max: 0.0,
             head_focus: None,
+            head_focus_y: None,
             required_rect: None,
             ids_note: "Loading\u{2026}".into(),
             over: None,
@@ -3962,6 +3963,10 @@ const ICON_BTN: f32 = tk::BTN_H;
 /// The body's room (kit `.editor`: 16 above, 20 at the sides).
 const BODY_PAD_Y: f32 = 16.0;
 const BODY_PAD_X: f32 = 20.0;
+const BODY_PAD_BOTTOM: f32 = 4.0;
+const PROOF_STRIP: f32 = 32.0;
+/// Space for a legacy inline image thumbnail and its paging buttons.
+const IMAGE_PREVIEW_MIN: f32 = 38.0;
 /// The "•••" pill (Gmail's, Bulwark's): 24 by 12 drawn, its strip under the body, and the part it
 /// answers to.
 const QUOTE_W: f32 = 24.0;
@@ -3999,9 +4004,6 @@ fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str, hc: bool) {
         super::list::draw_tile(p, cols, r, name, &letters);
     }
 }
-
-/// The body's least height: the header rows scroll before it shrinks further.
-const BODY_MIN: f32 = 60.0;
 
 /// `name` in `w` px: the middle gives way, so the end (the extension) stays.
 fn mid_ellipsis(p: &mut Painter, size: f32, name: &str, w: f32) -> String {
@@ -4099,7 +4101,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     bare.field = pal.page;
     bare.line = pal.page;
     let (x, w) = (area.x, area.w);
-    let field_h = if look.compact { 36.0 } else { ROW_H };
+    let field_h = ROW_H;
     let field_mid = if look.compact { field_h / 2.0 } else { MID };
     // ---- the head: the kind icon, title, optional AI, Pop out, and Close (the draft is kept).
     // When popped out into its own window, the window's title row carries these controls instead.
@@ -4153,28 +4155,52 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let footer = Footer::layout(p, m, area, c, look);
     let format_h = if look.compact { COMPACT_FORMAT_H }
         else if c.format_editor().is_some() { composer_format::bar_height(w) } else { 0.0 };
+    let chip_h = CHIP_H.max((m.text_small * 1.38 + 4.0).ceil());
+    let line_h = LINE_H.max(chip_h + 8.0);
+    let field_min = field_h.max(line_h + 8.0);
+
+    // Reserve three lines of editable text after the controls around the editor. Keep at
+    // least one row in each scrollable area, and reduce the top padding if space is tight.
+    let rows_top = y;
+    let proof_h = if c.proofreading { PROOF_STRIP } else { 0.0 };
+    let strip = if c.quote_pill() { QUOTE_STRIP } else { 0.0 };
+    let failed_images = c.failed_clipboard_images();
+    let failed_h = if failed_images > 0 { tk::BTN_H_SMALL + 8.0 } else { 0.0 };
+    let image_count = if compose::plain_text_only() { 0 } else { c.visible_images().count() };
     let atts = compose::attachment_rows();
-    let tray = attachment_layout(p, m, w - 2.0 * ROW_PAD - 8.0, &atts, look.compact);
+    let tray_pad = if atts.is_empty() { 0.0 } else { 4.0 };
+    let tray_min = if atts.is_empty() { 0.0 } else { ATT_ROW_H + tray_pad };
+    let form_room = footer.top - rows_top - format_h;
+    let text_h = 3.0 * (m.composer_text_size() * BODY_LINE).ceil();
+    let body_bands = proof_h + strip + failed_h + BODY_PAD_BOTTOM;
+    let body_room = form_room - field_min - tray_min;
+    let body_pad = (body_room - text_h - body_bands).clamp(0.0, BODY_PAD_Y);
+    let body_min = text_h + body_bands + body_pad;
+    let preview_min = if image_count > 0 && body_room >= body_min + IMAGE_PREVIEW_MIN { IMAGE_PREVIEW_MIN } else { 0.0 };
+
+    let tray = attachment_layout(p, m, w - 2.0 * ROW_PAD - 8.0, &atts);
     c.att_count = tray.len();
     c.att_rows = tray.iter().map(|file| file.row).collect();
     let total_rows = tray.last().map_or(0, |file| file.row + 1);
-    c.att_visible = total_rows.min(if look.compact { 2 } else { 3 });
-    if let Some(row) = look.focus.filter(|_| look.focus != c.att_focus)
+    // Give the fields two rows before adding a second or third row of attachments.
+    let tray_room = form_room - body_min - preview_min - 2.0 * field_min - tray_pad;
+    let rows = (tray_room / ATT_ROW_H) as usize;
+    let visible = total_rows.min(rows.clamp(1, if look.compact { 2 } else { 3 }));
+    if let Some(row) = look.focus.filter(|_| look.focus != c.att_focus || visible != c.att_visible)
         .and_then(|part| match part { Part::AttRemove(i) => c.att_rows.get(i as usize).copied(), _ => None })
     {
-        c.att_first = c.att_first.clamp((row + 1).saturating_sub(c.att_visible), row);
+        c.att_first = c.att_first.clamp((row + 1).saturating_sub(visible), row);
     }
+    c.att_visible = visible;
     c.att_first = c.att_first.min(total_rows - c.att_visible);
     if c.att_pointer.dragging().is_none() { c.att_offset = c.att_first as f32 * ATT_ROW_H; }
     c.att_focus = look.focus;
-    let tray_h = if atts.is_empty() { 0.0 } else { 4.0 + c.att_visible as f32 * ATT_ROW_H };
+    let tray_h = tray_pad + c.att_visible as f32 * ATT_ROW_H;
     let tray_top = footer.top - tray_h;
     c.att_view = Rect::new(x + ROW_PAD, tray_top + 3.0, w - ROW_PAD - 5.0, c.att_visible as f32 * ATT_ROW_H);
-    // The fields scroll above the fixed formatting row. Reserve room for the editor even
-    // when every recipient field and both attachment rows are full.
-    let rows_top = y;
-    let rows_limit = (tray_top - format_h - BODY_MIN).min(rows_top + if look.compact { 160.0 } else { 240.0 })
-        .max(rows_top + field_h);
+    // The fields scroll above the fixed formatting row.
+    let rows_limit = (tray_top - format_h - body_min - preview_min)
+        .clamp(rows_top + field_min, rows_top + if look.compact { 160.0 } else { 240.0 });
     let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
     let parts_before = c.parts.len();
     let recipient_chips = [Fld::To, Fld::Cc, Fld::Bcc].map(|f| c.chips(f));
@@ -4268,8 +4294,6 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         let (wfill, wline) = warning(pal, look.high_contrast);
         let error_ink = tk::danger_ink(pal);
-        let chip_h = CHIP_H.max((m.text_small * 1.38 + 4.0).ceil());
-        let line_h = if look.compact { 28.0f32.max(chip_h + 4.0) } else { LINE_H.max(chip_h + 8.0) };
         for fld in c.shown_fields() {
             let top = y;
             p.text(Face::Ui, m.text, label_x, top + field_mid, fld.label(), pal.muted, label_w);
@@ -4407,11 +4431,17 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let scroll = c.head_scroll.round();
     let (mut end, mut sugg_anchor, mut required_rect) = draw_rows(p, c, rows_top - scroll);
     c.head_max = (end + scroll - rows_limit).max(0.0);
-    let focus_moved = look.focus != c.head_focus || viewport.h != c.head_view.h || viewport.y != c.head_view.y;
+    let focused = look.focus.and_then(|f| c.parts[parts_before..].iter().find(|(part, _)| *part == f).map(|(_, r)| *r));
+    let focus_y = focused.map(|r| (r.y + scroll).round());
+    // A chip edit can move the input to another line without changing focus. Comparing
+    // positions before scrolling lets the wheel or scrollbar move away from a stationary input.
+    let focus_moved = look.focus != c.head_focus || focus_y != c.head_focus_y
+        || viewport.h < c.head_view.h || viewport.y != c.head_view.y;
     c.head_focus = look.focus;
+    c.head_focus_y = focus_y;
     let mut next = scroll;
     if focus_moved {
-        if let Some(r) = look.focus.and_then(|f| c.parts[parts_before..].iter().find(|(part, _)| *part == f).map(|(_, r)| *r)) {
+        if let Some(r) = focused {
             // Include the line below a bad recipient so the validation message and caret are visible.
             let below = match look.focus {
                 Some(Part::Field(f)) if c.recipient_invalid == Some(f) => 24.0,
@@ -4446,14 +4476,10 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     }
     let y = y + draw_format_row(p, pal, m, Rect::new(x, y, w, format_h), c, look, lk);
     // ---- the body: on the page, no frame and no ring; it never reaches into the tray
-    let image_count = if compose::plain_text_only() { 0 } else { c.visible_images().count() };
-    let image_h = if image_count > 0 { 74.0f32.min((tray_top - y - 38.0).max(0.0)) } else { 0.0 };
-    let failed_images = c.failed_clipboard_images();
-    let failed_h = if failed_images > 0 { tk::BTN_H_SMALL + 8.0 } else { 0.0 };
+    let preview_room = tray_top - y - body_min;
+    let image_h = if image_count > 0 && preview_room >= IMAGE_PREVIEW_MIN { preview_room.min(74.0) } else { 0.0 };
     let body_bottom = tray_top - image_h - failed_h;
     let body_h = (body_bottom - y).max(0.0);
-    // a reply's "•••" pill has a strip of its own under the text (the body never reaches into it)
-    let proof_h = if c.proofreading && body_h >= 50.0 { 32.0 } else { 0.0 };
     if proof_h > 0.0 {
         let n = c.spelling.issues().len();
         let label = match n {
@@ -4474,8 +4500,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         hairline(p, pal, x, y + proof_h - 1.0, w);
     }
-    let strip = if c.quote_pill() && body_h > BODY_PAD_Y + QUOTE_STRIP + 20.0 { QUOTE_STRIP } else { 0.0 };
-    let inner = Rect::new(x + BODY_PAD_X, y + proof_h + BODY_PAD_Y.min(body_h - proof_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - proof_h - BODY_PAD_Y - 4.0 - strip).max(1.0));
+    let inner = Rect::new(x + BODY_PAD_X, y + proof_h + body_pad, (w - 2.0 * BODY_PAD_X).max(1.0),
+        (body_h - proof_h - body_pad - BODY_PAD_BOTTOM - strip).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
     let body_area = Area::new(inner, Face::Ui, m.composer_text_size(), p.scale);
@@ -4534,7 +4560,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let rows: f32 = if c.body.text().len() > 20_000 { 1e4 } else {
             shown.split('\n').map(|l| (p.measure(Face::Ui, m.composer_text_size(), l) / inner.w).ceil().max(1.0)).sum()
         };
-        let low = body_bottom - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
+        let low = body_bottom - BODY_PAD_BOTTOM - strip + (strip - QUOTE_HIT_H) / 2.0;
         let under = rich_pill.map_or(inner.y + rows * line_h, |y| y.max(inner.y)) + 4.0;
         let r = Rect::new(x + BODY_PAD_X - 2.0, under.min(low), QUOTE_HIT_W, QUOTE_HIT_H);
         let lit = hot(Part::Quote) && c.busy.is_none();
@@ -5443,9 +5469,17 @@ mod tests {
                     assert_eq!(c.rect(Part::Close).is_none(), popped_out);
                     assert!(c.rect(Part::Schedule).is_none());
                     assert!(c.rect(Part::More).is_some());
+                    let link = c.rect(Part::Format(Format::Link)).unwrap();
+                    let proof = c.rect(Part::Proofread).unwrap();
+                    assert!(proof.x > link.right() && proof.x - link.right() <= 10.0);
                     let overflow = c.rect(Part::FormatMore).unwrap();
                     assert_eq!(format.cy(), overflow.cy());
                     assert!(c.rect(Part::Format(Format::Clear)).is_none());
+                    if text_scale == 1.0 {
+                        let to = c.rect(Part::Field(Fld::To)).unwrap();
+                        let bcc = c.rect(Part::Field(Fld::Bcc)).unwrap();
+                        assert_eq!(bcc.y - to.y, 40.0);
+                    }
                 } else {
                     assert!(c.rect(Part::Schedule).is_some());
                 }
@@ -5459,6 +5493,68 @@ mod tests {
                 assert!(c.body_rect.h >= 40.0);
             }
         }
+    }
+
+    #[test]
+    fn proofreading_and_folded_quote_leave_three_editor_lines_at_short_window_sizes() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (width, height, x, compact, text_scale, attachment_rows) in [
+            (800, 520, 105.0, false, 1.0, 3),
+            (800, 520, 105.0, false, 1.5, 2),
+            (520, 480, 52.0, true, 1.0, 2),
+            (520, 480, 52.0, true, 1.5, 2),
+        ] {
+            let _scopes = rich_prefs();
+            let mut c = opened_reply(&reply_msg());
+            c.reveal_field(Fld::Bcc);
+            c.proofreading = true;
+            assert!(c.quote_pill() && !c.quote.as_ref().unwrap().open);
+            compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+                blob_id: i.to_string(), name: format!("quarterly-planning-attachment-{i}.pdf"),
+                mime: "application/pdf".into(), size: 410_000,
+            }).collect());
+            let m = Metrics { text_scale, text: Metrics::DEFAULT.text * text_scale,
+                text_small: Metrics::DEFAULT.text_small * text_scale, ..Metrics::DEFAULT };
+            let mut bmp = mdshared_text::Bitmap::new(width, height);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let area = Rect::new(x, 40.0, width as f32 - x, height as f32 - 40.0);
+            let look = Look { compact, focus: Some(Part::Body), ..Default::default() };
+            draw(&mut p, &Colours::new(false), &m, area, &mut c, &look);
+            let editor = c.body_rect;
+            assert!(editor.h >= 3.0 * m.composer_text_size() * BODY_LINE, "{width}x{height}, {text_scale}: {editor:?}");
+            assert!(c.rect(Part::SpellingNext).unwrap().bottom() <= editor.y);
+            assert!(c.rect(Part::Quote).unwrap().bottom() < c.att_view.y);
+            assert!(editor.bottom() < c.att_view.y);
+            assert_eq!(c.att_visible, attachment_rows);
+            assert!(c.head_max > 0.0, "the fields scroll to make room for text");
+        }
+    }
+
+    #[test]
+    fn a_wrapping_recipient_input_reveals_itself_without_undoing_manual_scroll() {
+        let _scopes = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("", "", "Planning"));
+        c.reveal_field(Fld::Bcc);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(52.0, 40.0, 468.0, 440.0);
+        let look = Look { compact: true, focus: Some(Part::Field(Fld::Bcc)), ..Default::default() };
+        let cols = Colours::new(false);
+        draw(&mut p, &cols, &Metrics::DEFAULT, area, &mut c, &look);
+        for i in 0..15 {
+            c.fields[Fld::Bcc as usize].0.field_mut().set_text(&format!("planner-{i}@example.com,"));
+            c.recip_edited(Fld::Bcc, None);
+            draw(&mut p, &cols, &Metrics::DEFAULT, area, &mut c, &look);
+            let input = c.rect(Part::Field(Fld::Bcc)).unwrap();
+            assert!(input.y >= c.head_view.y && input.bottom() <= c.head_view.bottom(), "{input:?}");
+        }
+        assert_eq!(c.chips(Fld::Bcc).len(), 15);
+        assert!(c.head_scroll > 0.0);
+        c.head_scroll = 0.0;
+        draw(&mut p, &cols, &Metrics::DEFAULT, area, &mut c, &look);
+        assert_eq!(c.head_scroll, 0.0);
+        assert!(c.rect(Part::Field(Fld::Bcc)).unwrap().y > c.head_view.bottom());
     }
 
     #[test]
