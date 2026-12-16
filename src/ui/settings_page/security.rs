@@ -160,6 +160,8 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
         }
         let row = page.form.rect_of_row(index);
         if row.bottom() < body.y || row.y > body.bottom() { continue; }
+        // a label too long for its row stands above it (`Page::label_rows`): never again here
+        let stacked = page.wrapped_for_row(data).is_some_and(|l| l.label_rows > 0);
         if sign_in && data.kind == "button" {
             sign_in_badge(p, pal, row, page.form.control_rect(index), data);
         }
@@ -194,10 +196,11 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let control = page.form.control_rect(index);
             fill_around_control(p, row, control, fill);
             let w = (control.x - row.x - 43.0).max(0.0);
-            p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 19.0, row.cy() - 15.0, green);
-            p.text(Face::Semibold, 13.5, row.x + 35.0, row.cy() - 15.0, &data.label, green, w);
-            p.text(Face::Mono, 13.0, row.x + 35.0, row.cy(), &data.text, pal.text, w);
-            p.text(Face::Ui, 11.5, row.x + 35.0, row.cy() + 15.0, &data.desc, pal.muted, w);
+            let (value_y, desc_y) = if stacked { (row.cy() - 8.0, row.cy() + 8.0) } else { (row.cy(), row.cy() + 15.0) };
+            p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 19.0, if stacked { value_y } else { row.cy() - 15.0 }, green);
+            if !stacked { p.text(Face::Semibold, 13.5, row.x + 35.0, row.cy() - 15.0, &data.label, green, w); }
+            p.text(Face::Mono, 13.0, row.x + 35.0, value_y, &data.text, pal.text, w);
+            p.text(Face::Ui, 11.5, row.x + 35.0, desc_y, &data.desc, pal.muted, w);
         } else if credential_panel(&data.key) || matches!(data.key.as_str(), "server.sec.secret.copy" | "server.sec.secret.done") {
             let success = data.key.starts_with("server.sec.secret.");
             let fill = mix(card, if success { green(pal) } else { pal.accent }, if success { 0.13 } else { 0.07 });
@@ -224,10 +227,10 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             }
         } else if data.key == "server.sec.permission-warning" {
             let help = if page.is_wrapped_help(data) { "" } else { &data.desc };
-            note(p, pal, row, &data.label, help, tokens::warn_fill(pal.dark), pal.text);
+            note(p, pal, row, if stacked { "" } else { &data.label }, help, tokens::warn_fill(pal.dark), pal.text);
         } else if data.kind == "value" && data.text.is_empty() && !data.desc.is_empty() && !page.is_wrapped_help(data) {
             note(p, pal, row, &data.label, &data.desc, card, pal.text);
-        } else if data.key.starts_with("server.sec.mailapp.copy:") && row.w >= 480.0 {
+        } else if data.key.starts_with("server.sec.mailapp.copy:") && row.w >= 480.0 && !stacked {
             if let Some((label, value)) = data.label.split_once(": ") {
                 let x = row.x + 14.0;
                 let right = left_of_control(&page.form, index, row);
@@ -242,7 +245,7 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
         } else if data.key.starts_with("server.sec.revoke.") && data.on {
             let w = (left_of_control(&page.form, index, row) - row.x - 8.0).max(0.0);
             let help = if page.is_wrapped_help(data) { "" } else { &data.desc };
-            note(p, pal, Rect::new(row.x, row.y, w, row.h), &data.label, help,
+            note(p, pal, Rect::new(row.x, row.y, w, row.h), if stacked { "" } else { &data.label }, help,
                 mix(card, pal.danger, 0.11), tokens::danger_ink(pal));
         } else if data.key.starts_with("server.masked.open:") && !page.is_wrapped_help(data) {
             // Keep the toolkit's Copy and Edit stops. The bottom line is the list's metadata,

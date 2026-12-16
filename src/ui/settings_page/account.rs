@@ -223,8 +223,8 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
             let tint = if row.on { pal.accent } else { pal.muted };
             p.rbox(avatar, 14.0, mdshared_ui::gfx::mix(fill, tint, 0.18));
             let letters = crate::ui::contacts_page::initials_of(&row.label);
-            let w = p.measure(Face::Semibold, 11.0, &letters);
-            p.text(Face::Semibold, 11.0, avatar.cx() - w / 2.0, avatar.cy(), &letters, tint, avatar.w);
+            let letters_w = p.measure(Face::Semibold, 11.0, &letters);
+            p.text(Face::Semibold, 11.0, avatar.cx() - letters_w / 2.0, avatar.cy(), &letters, tint, avatar.w);
             if extra > 0 {
                 // the name and the caption wrap as `card_text` measured them
                 let (name_line, name, caption_line, _) = card_text(p, row, w);

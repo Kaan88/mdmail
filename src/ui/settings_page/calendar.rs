@@ -393,6 +393,9 @@ pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
     *rows = out;
 }
 
+/// A calendar's Edit button in search results (`search_results`).
+pub(super) const SEARCH_EDIT: &str = "calendar.edit:";
+
 /// A search shows New calendar as the one button that opens the page's own editor (with its
 /// Create and Cancel), and a calendar's name as its Edit button: never a second, bare creation
 /// form or a name that saves on its own.
@@ -404,7 +407,8 @@ fn search_results(rows: &mut Vec<SettingRow>) {
             new_shown = true;
             *r = button("server.cal.create", "New calendar", "Create a calendar to organise your events.", Action::New.title());
         } else if let Some(id) = r.key.strip_prefix("server.cal.rename:") {
-            *r = button(&format!("calset:{id}"), &r.label, &r.desc, "Edit");
+            // its own key: the calendar's heading keeps `calset:<id>` (one key, one row)
+            *r = button(&format!("{SEARCH_EDIT}{id}"), &r.label, &r.desc, "Edit");
         }
         true
     });
@@ -480,6 +484,10 @@ impl Page {
 }
 
 impl View {
+    /// The calendar whose editor is open (for the tests).
+    #[cfg(test)]
+    pub(super) fn panel_id(&self) -> Option<&str> { self.panel.as_ref().map(|p| p.id.as_str()) }
+
     /// How many parts of the cards take a press (for the tests).
     #[cfg(test)]
     pub(super) fn hit_count(&self) -> usize { self.hits.len() }
@@ -826,7 +834,7 @@ impl Page {
         if let Some(id) = key.strip_prefix("server.cal.delete:") {
             return Some(self.calendar_open(Editor::Delete, id));
         }
-        if let Some(id) = key.strip_prefix("calset:") {
+        if let Some(id) = key.strip_prefix("calset:").or_else(|| key.strip_prefix(SEARCH_EDIT)) {
             return Some(self.calendar_open(Editor::Edit, id));
         }
         None
