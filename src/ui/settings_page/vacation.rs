@@ -3,10 +3,11 @@
 use super::*;
 use crate::server_settings::{Cache, VACATION_DRAFT_FIRST, row, sel, vac_current, vac_switch_pending, vacation_draft_dirty};
 use crate::rte::{html, layout, model};
-use mdshared_ui::settings::{INLINE_GROUP_GAP, INLINE_HEADING_GAP};
 
-// Empty form headings reserve vertical space inside the existing scroll viewport.
-const SPACE_HEIGHT: f32 = 19.0 + INLINE_HEADING_GAP + INLINE_GROUP_GAP;
+// Empty in-card note rows reserve vertical space inside the section's white box.
+const SPACE_HEIGHT: f32 = 34.0;
+const PREVIEW_INSET: f32 = 14.0;
+const PREVIEW_TEXT_PAD: f32 = 12.0;
 
 pub(super) const COLUMN: f32 = 720.0;
 const SUBJECT: &str = "server.vacation.subject";
@@ -21,7 +22,8 @@ const PREVIEW: &str = "vacation.replyPreview";
 const PREVIEW_PANEL: &str = "vacation.previewPanel";
 const SPACE: &str = "vacation-space";
 const FORWARD_ON: &str = "server.vacation.forwardEnabled";
-const FORWARD_TO: &str = "server.vacation.forwardTo";
+pub(super) const FORWARD_TO: &str = "server.vacation.forwardTo";
+pub(super) const INVALID_FORWARD: &str = "Enter a valid email address before saving forwarding.";
 const FORWARD_SAVE: &str = "server.vacation.forwardSave";
 const SAVE_MESSAGE: &str = "server.vacation.saveMessage";
 const SAVE_AND_SWITCH: &str = "server.vacation.saveAndSwitch";
@@ -165,9 +167,9 @@ impl Preview {
         p.text(Face::Semibold, size, frame.x + 62.0, frame.y + 16.0, &self.subject, pal.text, (frame.w - 74.0).max(0.0));
         p.fill(Rect::new(frame.x + 12.0, frame.y + 32.0, (frame.w - 24.0).max(0.0), 1.0), pal.line);
         let Some(doc) = &self.doc else { return };
-        let clip = p.clip(frame);
-        let x = frame.x + 12.0;
+        let x = frame.x + PREVIEW_TEXT_PAD;
         let y = frame.y + 41.0;
+        let clip = p.clip(Rect::new(x, y, preview_text_width(frame.w), (frame.bottom() - y).max(0.0)));
         let painted = self.layout.paint(doc, &model::Sel::default(), false, size);
         for b in painted.back.iter().chain(&painted.front) {
             let colour = match b.role {
@@ -186,6 +188,10 @@ impl Preview {
         p.restore(clip);
     }
 }
+
+fn preview_frame_width(column_width: f32) -> f32 { (column_width - 2.0 * PREVIEW_INSET).max(1.0) }
+
+fn preview_text_width(frame_width: f32) -> f32 { (frame_width - 2.0 * PREVIEW_TEXT_PAD).max(1.0) }
 
 fn preview_html(text: &str, html: &str) -> String {
     let allowed = crate::vacation::sanitize_html(html);
@@ -213,7 +219,7 @@ pub(super) fn placeholder(key: &str) -> &'static str {
 
 pub(super) fn form_row(id: u32, row: &SettingRow) -> Option<Row> {
     match row.kind.as_str() {
-        SPACE | "vacation-template" | "vacation-preview" => Some(Row::header("")),
+        SPACE | "vacation-template" | "vacation-preview" => Some(Row::text(NOTE_ID | id, String::new(), String::new())),
         "vacation-forward-save" => None,
         "textarea" if inline_editor(&row.key) => Some(Row::action(id, &row.label, "Edit…")),
         _ => None,
@@ -232,6 +238,10 @@ fn notice(row: &SettingRow) -> bool {
     row.key == STILL_RUNNING || matches!(row.label.as_str(), "Not running yet" | "Could not load from the server" | OFFLINE_NOTICE)
 }
 
+pub(super) fn draws_own_help(row: &SettingRow) -> bool {
+    notice(row) || matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE)
+}
+
 impl Page {
     pub(super) fn vacation_preview_data(&mut self, rows: &[SettingRow]) {
         if self.vacation_view.preview_open && rows.iter().any(|r| r.key == PREVIEW) {
@@ -248,10 +258,11 @@ impl Page {
         for mut row in rows.drain(..) {
             let key = row.key.clone();
             if row.kind == "section" && row.label == "Message" && template_exists {
-                row.kind = "button".into();
-                row.key = TEMPLATE_TOGGLE.into();
-                row.text = if template_open { "Cancel" } else { "Use template…" }.into();
-                if searching { row.text = "Templates".into(); }
+                visible.push(row);
+                let button_text = if searching { "Templates" } else if template_open { "Cancel" } else { "Use template…" };
+                visible.push(super::row_of("button", TEMPLATE_TOGGLE.into(), "Message template",
+                    "Start from a built-in out-of-office message.", button_text));
+                continue;
             }
             if matches!(key.as_str(), TEMPLATE | TEMPLATE_SAMPLE | USE_TEMPLATE) && !template_open { continue; }
             if key == FORWARD_SAVE && !searching {
@@ -333,7 +344,7 @@ impl Page {
         }
         if let Some(i) = self.row_by_key(settings::page::VACATION, PREVIEW_PANEL) {
             let preview = &mut self.vacation_view.preview;
-            preview.layout((self.form_width - 26.0).max(1.0), size);
+            preview.layout(preview_text_width(preview_frame_width(self.form_width)), size);
             let reserve = ((preview.layout.height + 65.0) / SPACE_HEIGHT).ceil().max(2.0) as usize;
             let end = i + 1 + self.rows[i + 1..].iter().take_while(|r| spacing(r, PREVIEW_PANEL)).count();
             if end - i != reserve {
@@ -363,6 +374,20 @@ impl Page {
         self.rows.iter().any(|row| row.kind == "vacation-forward-save")
     }
 
+    fn forward_draft<'a>(&'a self, row: &'a SettingRow) -> Option<&'a str> {
+        let pending = self.pending.as_ref().filter(|draft| draft.key == FORWARD_TO).map(|draft| draft.text.trim());
+        (row.key == FORWARD_TO && (row.on || pending.is_some_and(|text| text != row.text)))
+            .then(|| pending.unwrap_or(&row.text))
+    }
+
+    pub(super) fn vacation_forward_help<'a>(&self, row: &'a SettingRow) -> &'a str {
+        match self.forward_draft(row) {
+            Some(address) if !address.is_empty() && !crate::server_settings::forward_usable(address) => INVALID_FORWARD,
+            Some(_) if !row.on => "Press Save forwarding to apply this address.",
+            _ => &row.desc,
+        }
+    }
+
     pub(super) fn vacation_editor_at(&self, x: f32, y: f32) -> Option<usize> {
         if self.tab_id() != settings::page::VACATION || !self.form.body_rect().contains(x, y) { return None; }
         self.vacation_view.editors.iter().find(|(_, rect)| rect.contains(x, y)).map(|(i, _)| *i)
@@ -374,13 +399,18 @@ impl Page {
                 && self.rows.iter().any(|row| row.key == l.key))
     }
 
+    fn vacation_caption_end(&self, i: usize) -> usize {
+        i + self.wrapped_for_row(&self.rows[i]).map_or(0, |layout| layout.help_rows)
+    }
+
     pub(super) fn vacation_reveal_caret(&mut self, p: &mut Painter, body: Rect, text: f32) {
         let Some(lines) = self.lines.as_ref() else { return };
         let Some(i) = self.row_by_key(settings::page::VACATION, &lines.key) else { return };
-        let extra = self.rows[i + 1..].iter().take_while(|item| spacing(item, &lines.key)).count();
+        let caption = self.vacation_caption_end(i);
+        let extra = self.rows[caption + 1..].iter().take_while(|item| spacing(item, &lines.key)).count();
         self.form.layout(p, body);
-        let Some(row) = self.row_rect_of(i) else { return };
-        let Some(last) = self.row_rect_of(i + extra) else { return };
+        let Some(row) = self.row_rect_of(caption) else { return };
+        let Some(last) = self.row_rect_of(caption + extra) else { return };
         let frame = editor_frame(self.form.column_rect(), row, last.bottom(), true);
         let l = self.lines.as_mut().unwrap();
         let area = l.text_area(p, frame.inset(7.0), text, true);
@@ -392,13 +422,14 @@ impl Page {
 
     pub(super) fn vacation_draw(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, caret_on: bool) {
         let column = self.form.column_rect();
+        let card = card_fill(pal);
         let clip = p.clip(body);
         let mut editor = None;
         let mut editors = Vec::new();
         let unsaved_left = self.rows.iter().enumerate()
             .filter(|(_, row)| matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE))
             .filter_map(|(i, _)| self.form_index(i).map(|index| self.form.control_rect(index).x - 7.0))
-            .fold(column.right(), f32::min);
+            .fold(column.right() - 1.0, f32::min);
         if let Some(lines) = self.lines.as_mut() {
             lines.rect = Rect::default();
             lines.save = Rect::default();
@@ -408,24 +439,26 @@ impl Page {
             if row.kind == SPACE { continue; }
             let Some(r) = self.row_rect_of(i) else { continue };
             let space_key = if notice(row) { &row.label } else { &row.key };
-            let extra = self.rows[i + 1..].iter().take_while(|item| spacing(item, space_key)).count();
-            let bottom = self.row_rect_of(i + extra).map_or(r.bottom(), |r| r.bottom());
+            let caption = if inline_editor(&row.key) { self.vacation_caption_end(i) } else { i };
+            let extra = self.rows[caption + 1..].iter().take_while(|item| spacing(item, space_key)).count();
+            let bottom = self.row_rect_of(caption + extra).map_or(r.bottom(), |r| r.bottom());
             if bottom <= body.y || r.y >= body.bottom() { continue; }
-            if row.kind != "section" {
-                for x in [column.x, column.right() - 9.0] {
-                    p.fill(Rect::new(x, r.y - 1.0, 9.0, bottom - r.y + 2.0), pal.page);
-                }
-            }
             let full = Rect::new(column.x, r.y, column.w, bottom - r.y);
             if row.key == PREVIEW_PANEL {
-                self.vacation_view.preview.draw(p, pal, full.inset(1.0), m.text);
+                p.fill(Rect::new(r.x, r.y, r.w, (bottom - r.y - 1.0).max(0.0)), card);
+                let well = Rect::new(column.x + PREVIEW_INSET, r.y + 4.0, preview_frame_width(column.w), (bottom - r.y - 10.0).max(1.0));
+                self.vacation_view.preview.draw(p, pal, well, m.text);
             } else if row.key == TEMPLATE_SAMPLE {
-                p.frame(full.inset(1.0), 6.0, pal.pane, pal.line);
-                p.text(Face::Semibold, m.text, full.x + 12.0, full.y + 16.0, &row.desc, pal.text, full.w - 24.0);
-                draw_text(p, pal, Rect::new(full.x + 12.0, full.y + 29.0, full.w - 24.0, full.h - 36.0), m.text, &row.text);
+                p.fill(Rect::new(r.x, r.y, r.w, (bottom - r.y - 1.0).max(0.0)), card);
+                let well = Rect::new(column.x + 14.0, r.y + 4.0, (column.w - 28.0).max(1.0), (bottom - r.y - 10.0).max(1.0));
+                p.frame(well, 6.0, pal.pane, pal.line);
+                p.text(Face::Semibold, m.text, well.x + 12.0, well.y + 16.0, &row.desc, pal.text, (well.w - 24.0).max(0.0));
+                draw_text(p, pal, Rect::new(well.x + 12.0, well.y + 29.0, (well.w - 24.0).max(0.0), (well.h - 36.0).max(0.0)), m.text, &row.text);
             } else if inline_editor(&row.key) {
+                let caption_rect = self.row_rect_of(caption).unwrap_or(r);
+                p.fill(Rect::new(r.x, caption_rect.bottom() - 1.0, r.w, (bottom - caption_rect.bottom() - 1.0).max(0.0)), card);
                 let active = self.lines.as_ref().is_some_and(|l| l.key == row.key);
-                let frame = editor_frame(full, r, full.bottom(), active);
+                let frame = editor_frame(full, caption_rect, full.bottom(), active);
                 p.frame(frame, 6.0, pal.field, if active { pal.accent } else { pal.line });
                 if active { editor = Some(frame); }
                 else {
@@ -436,47 +469,46 @@ impl Page {
                     draw_text(p, pal, frame.inset(7.0), m.text, text);
                 }
                 if row.key == HTML {
-                    let x = r.x + 22.0 + p.measure(Face::Ui, 13.0, &row.label);
-                    let tag = Rect::new(x, r.cy() - 16.0, 59.0, 16.0);
+                    let x = r.x + 22.0 + p.measure(Face::Ui, 13.5, &row.label);
+                    let pw = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
+                    let tag = Rect::new(x, r.cy() - if caption == i { 15.5 } else { 8.0 }, pw, 16.0);
                     if tag.right() < r.right() - 78.0 {
                         p.rbox(tag, 4.0, pal.on);
-                        p.text(Face::Semibold, 10.0, tag.x + 6.0, tag.cy(), "Advanced", pal.accent, 49.0);
+                        p.text(Face::Semibold, 10.0, tag.x + 6.0, tag.cy(), "Advanced", pal.accent, pw - 12.0);
                     }
                 }
             } else if matches!(row.key.as_str(), SUBJECT | FORWARD_TO | "server.vacation.fromDate" | "server.vacation.toDate") {
                 if let Some(control) = self.control_rect_of(i, None) {
                     let left = Rect::new(r.x + 11.0, r.y + 3.0, (control.x - r.x - 22.0).max(0.0), r.h - 6.0);
-                    let dirty = row.key == FORWARD_TO && (row.on || self.pending.as_ref().is_some_and(|t| t.key == FORWARD_TO && t.text.trim() != row.text));
+                    let wrapped = self.is_wrapped_help(row);
                     let clip = p.clip(left);
-                    p.fill(left, pal.page);
-                    p.text(Face::Ui, 13.0, left.x + 3.0, left.y + 11.0, &row.label, pal.text, left.w - 6.0);
-                    let mut note = row.desc.as_str();
-                    let address = self.pending.as_ref().filter(|t| t.key == FORWARD_TO).map_or(row.text.as_str(), |t| t.text.trim());
-                    if dirty {
-                        draw_badge(p, Rect::new(left.x + 72.0, left.y + 2.0, 56.0, 17.0), pal.text,
+                    p.fill(left, card);
+                    let label_y = if wrapped { left.cy() } else { left.y + 11.0 };
+                    p.text(Face::Ui, 13.0, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
+                    if self.forward_draft(row).is_some() {
+                        draw_badge(p, Rect::new(left.x + 72.0, label_y - 9.0, 56.0, 17.0), pal.text,
                             super::super::tokens::warn_fill(pal.dark), "Unsaved");
-                        if !row.on { note = "Press Save forwarding to apply this address."; }
-                        if !address.is_empty() && !crate::server_settings::forward_usable(address) {
-                            note = "Enter a valid email address before saving forwarding.";
-                        }
                     }
-                    let muted = if note.starts_with("Enter a valid") { super::super::tokens::danger_ink(pal) } else { pal.muted };
-                    let help = self.scope_help(&row.key, note);
-                    p.paragraph(Face::Ui, 10.5, left.x + 3.0, left.y + 20.0, (left.w - 6.0).max(1.0), help.as_deref().unwrap_or(note), muted);
+                    if !wrapped {
+                        let note = self.vacation_forward_help(row);
+                        let muted = if note == INVALID_FORWARD { super::super::tokens::danger_ink(pal) } else { pal.muted };
+                        let help = self.scope_help(&row.key, note);
+                        p.paragraph(Face::Ui, 10.5, left.x + 3.0, left.y + 20.0, (left.w - 6.0).max(1.0), help.as_deref().unwrap_or(note), muted);
+                    }
                     p.restore(clip);
                 }
             } else if matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) {
                 if let Some(control) = self.control_rect_of(i, None) {
-                    let fill = if row.on { mdshared_ui::gfx::mix(pal.page, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
+                    let fill = if row.on { mdshared_ui::gfx::mix(card, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
                     draw_badge(p, Rect::new(control.x - 55.0, control.cy() - 9.0, 47.0, 18.0),
                         pal.muted, fill, if row.on { "Active" } else { "Off" });
                 }
             } else if matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE) {
                 let panel = Rect::new(full.x + 1.0, full.y, (unsaved_left - full.x - 1.0).max(0.0), full.h);
-                let fill = mdshared_ui::gfx::mix(pal.page, pal.accent, 0.09);
+                let fill = mdshared_ui::gfx::mix(card, pal.accent, 0.09);
                 p.fill(panel, fill);
                 p.fill(Rect::new(panel.x, panel.y, 2.0, panel.h), pal.accent);
-                let tail = Rect::new(panel.right(), full.y, (full.right() - panel.right()).max(0.0), full.h);
+                let tail = Rect::new(panel.right(), full.y, (full.right() - 1.0 - panel.right()).max(0.0), full.h);
                 if let Some(control) = self.control_rect_of(i, None) {
                     let gap = 3.0;
                     let top = (control.y - gap - tail.y).max(0.0);
@@ -485,7 +517,7 @@ impl Page {
                     p.fill(Rect::new(tail.x, end, tail.w, tail.bottom() - end), fill);
                     p.fill(Rect::new(tail.x, tail.y + top, (control.x - gap - tail.x).max(0.0), end - tail.y - top), fill);
                     let x = (control.right() + gap).min(tail.right());
-                    p.fill(Rect::new(x, tail.y + top, tail.right() - x, end - tail.y - top), fill);
+                    p.fill(Rect::new(x, tail.y + top, (tail.right() - x).max(0.0), end - tail.y - top), fill);
                 }
                 if row.key == SAVE_MESSAGE {
                     p.text(Face::Semibold, 13.0, panel.x + 14.0, panel.cy() - 7.0, &row.label, pal.text, panel.w - 24.0);
@@ -496,13 +528,14 @@ impl Page {
                 }
                 p.text(Face::Ui, 11.5, panel.x + 14.0, panel.cy() + 9.0, &row.desc, pal.muted, panel.w - 24.0);
             } else if notice(row) {
-                let right = self.control_rect_of(i, None).filter(|_| row.kind == "button").map_or(full.right(), |r| r.x - 5.0);
-                let box_rect = Rect::new(full.x + 1.0, full.y, (right - full.x - 1.0).max(0.0), full.h);
+                p.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, (bottom - r.bottom() - 1.0).max(0.0)), card);
+                let right = self.control_rect_of(i, None).filter(|_| row.kind == "button").map_or(full.right() - 14.0, |r| r.x - 8.0);
+                let box_rect = Rect::new(full.x + 14.0, full.y + 4.0, (right - full.x - 14.0).max(0.0), (full.h - 8.0).max(0.0));
                 let fill = if row.label == OFFLINE_NOTICE { super::super::tokens::info_fill(pal.dark) }
                     else { super::super::tokens::warn_fill(pal.dark) };
                 p.rbox(box_rect, 5.0, fill);
-                p.text(Face::Semibold, 13.0, box_rect.x + 12.0, box_rect.y + 11.0, &row.label, pal.text, box_rect.w - 24.0);
-                draw_text(p, pal, Rect::new(box_rect.x + 12.0, box_rect.y + 20.0, box_rect.w - 24.0, box_rect.h - 21.0), 11.0, &row.desc);
+                p.text(Face::Semibold, 13.0, box_rect.x + 12.0, box_rect.y + 11.0, &row.label, pal.text, (box_rect.w - 24.0).max(0.0));
+                draw_text(p, pal, Rect::new(box_rect.x + 12.0, box_rect.y + 20.0, (box_rect.w - 24.0).max(0.0), (box_rect.h - 21.0).max(0.0)), 11.0, &row.desc);
             }
         }
         self.vacation_view.editors = editors;
@@ -542,8 +575,8 @@ impl Page {
 }
 
 fn editor_frame(column: Rect, row: Rect, bottom: f32, active: bool) -> Rect {
-    Rect::new(column.x + 1.0, row.bottom() + 1.0, (column.w - 2.0).max(1.0),
-        (bottom - row.bottom() - if active { 37.0 } else { 5.0 }).max(1.0))
+    Rect::new(column.x + 14.0, row.bottom() + 2.0, (column.w - 28.0).max(1.0),
+        (bottom - row.bottom() - if active { 40.0 } else { 10.0 }).max(1.0))
 }
 
 fn draw_text(p: &mut Painter, pal: &Palette, r: Rect, size: f32, text: &str) {
@@ -814,5 +847,49 @@ mod tests {
         preview.update("", "<plain> & text", "");
         assert!(preview.body.contains("&lt;plain&gt; &amp; text"));
         assert_eq!(preview.subject, "Reuses the sender’s subject");
+    }
+
+    #[test]
+    fn narrow_reply_preview_fits_the_frame_and_keeps_the_html_editor_below_its_help() {
+        let _scope = settings::CacheScope::new();
+        let shared = live(true);
+        shared.lock().unwrap().vacation.as_mut().unwrap()["htmlBody"] = json!(concat!(
+            "<p>Thank you for writing. I’m away from my desk this week and will read your message as soon as I return.</p>",
+            "<p>If you need a reply before then, please contact the office. They can help with enquiries, bookings, and changes to existing appointments.</p>",
+        ));
+        let mut page = page(&shared);
+        page.load();
+        page.toggle_vacation_preview();
+        let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
+        let (w, h) = (460, 1800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (theme, dark) in [("light", false), ("dark", true)] {
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            bmp.clear(pal.page);
+            page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal,
+                Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+            let html = page.row_by_key(settings::page::VACATION, HTML).unwrap();
+            assert!(page.is_wrapped_help(&page.rows[html]));
+            let caption = page.row_rect_of(page.vacation_caption_end(html)).unwrap();
+            let (_, editor) = page.vacation_view.editors.iter().find(|(i, _)| *i == html).unwrap();
+            assert!(editor.y >= caption.bottom() && editor.h > 40.0);
+            assert_eq!(page.vacation_editor_at(editor.cx(), editor.cy()), Some(html));
+
+            let preview = &page.vacation_view.preview.layout;
+            let width = page.form.column_rect().w;
+            assert_eq!(preview.width, width - 52.0);
+            let i = page.row_by_key(settings::page::VACATION, PREVIEW_PANEL).unwrap();
+            let extra = page.rows[i + 1..].iter().take_while(|r| spacing(r, PREVIEW_PANEL)).count();
+            let start = page.row_rect_of(i).unwrap().y;
+            let end = page.row_rect_of(i + extra).unwrap().bottom();
+            assert!(preview.height + 55.0 <= end - start, "the last reply line must fit in the preview");
+
+            if let Some(out) = &out {
+                let bottom = page.form.rect_of_row(page.form.rows().len() - 1).bottom();
+                let height = (bottom + 8.0).ceil().min(h as f32) as u32;
+                crate::ui::shot::write_png(&out.join(format!("vacation-preview-{theme}.png")), w, height, &bmp.pixels).unwrap();
+            }
+        }
     }
 }

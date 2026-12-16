@@ -61,6 +61,7 @@ impl View {
                     }
                     "Account" => {
                         row.key = DETAILS.into();
+                        row.desc = "Settings of the selected account.".into();
                         started_signed_in = false;
                     }
                     "Your addresses" => {
@@ -84,12 +85,7 @@ impl View {
                 }
             }
             if row.key == "accounts.add" && started_signed_in && !searching {
-                // Keep the heading's action first in its group and in the Tab order.
-                if let Some(at) = visible.iter().rposition(|r: &SettingRow| r.label == "Signed-in accounts") {
-                    row.label = "Signed-in accounts".into();
-                    row.desc.clone_from(&visible[at].desc);
-                    visible[at] = row;
-                } else { visible.push(row); }
+                visible.push(row);
                 continue;
             }
             if !unified && !searching && (row.key.starts_with("all-mail:")
@@ -133,15 +129,7 @@ impl View {
         }
         if !searching {
             if let Some(i) = visible.iter().position(|r| r.key == DETAILS).filter(|_| !email.is_empty()) {
-                if visible.get(i + 1).is_some_and(|r| r.key == "settings.account") {
-                    // The chooser row draws the heading too, so it only needs one row.
-                    visible.remove(i);
-                    visible[i].label = email.into();
-                    visible[i].desc = "Settings of the selected account.".into();
-                    visible[i].text = email.into();
-                } else {
-                    visible[i].label = email.into();
-                }
+                visible[i].label = email.into();
             }
         }
         *rows = visible;
@@ -173,34 +161,17 @@ pub(super) fn card_controls(row: &SettingRow) -> RowControls {
 
 pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
     let clip = p.clip(body);
-    let column = page.form.column_rect();
+    let fill = card_fill(pal);
     for (i, row) in page.rows.iter().enumerate() {
         let Some(rect) = page.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else { continue; };
-        if row.kind != "section" {
-            for x in [column.x, column.right() - 9.0] {
-                p.fill(Rect::new(x, rect.y - 1.0, 9.0, rect.h + 2.0), pal.page);
-            }
-        }
         if row.kind == "account-card" {
-            let frame = Rect::new(column.x, rect.y + 1.0, column.w, (rect.h - 3.0).max(0.0));
-            for y in [frame.y, frame.bottom() - 8.0] {
-                let edge = p.clip(Rect::new(frame.x, y, frame.w, 8.0));
-                p.frame(frame, 7.0, pal.page, pal.line);
-                p.restore(edge);
-            }
-            for x in [frame.x, frame.right() - 1.0] {
-                p.fill(Rect::new(x, frame.y + 8.0, 1.0, (frame.h - 16.0).max(0.0)), pal.line);
-            }
-            p.fill(Rect::new(column.x, rect.y - 1.0, column.w, 2.0), pal.page);
-            // The form also frames the whole group. Clear its trailing rule below this card.
-            p.fill(Rect::new(column.x, rect.bottom() - 1.0, column.w, 2.0), pal.page);
             // The form's control span starts at whichever action is actually present.
             let right = page.form_index(i).map(|f| page.form.control_rect(f).x).unwrap_or(rect.right());
-            let left = Rect::new(rect.x + 6.0, rect.y + 5.0, (right - rect.x - 14.0).max(0.0), (rect.h - 11.0).max(0.0));
-            p.fill(left, pal.page);
-            let avatar = Rect::new(left.x + 11.0, rect.cy() - 14.0, 28.0, 28.0);
+            let left = Rect::new(rect.x + 2.0, rect.y + 4.0, (right - rect.x - 10.0).max(0.0), (rect.h - 8.0).max(0.0));
+            p.fill(left, fill);
+            let avatar = Rect::new(rect.x + 14.0, rect.cy() - 14.0, 28.0, 28.0);
             let tint = if row.on { pal.accent } else { pal.muted };
-            p.rbox(avatar, 14.0, mdshared_ui::gfx::mix(pal.page, tint, 0.18));
+            p.rbox(avatar, 14.0, mdshared_ui::gfx::mix(fill, tint, 0.18));
             let letters = crate::ui::contacts_page::initials_of(&row.label);
             let w = p.measure(Face::Semibold, 11.0, &letters);
             p.text(Face::Semibold, 11.0, avatar.cx() - w / 2.0, avatar.cy(), &letters, tint, avatar.w);
@@ -208,15 +179,6 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
             let w = (left.right() - x).max(0.0);
             p.text(Face::Semibold, 14.0, x, rect.cy() - 8.0, &row.label, pal.text, w);
             p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);
-        } else if row.key == "accounts.add" && page.query.is_empty()
-            || row.key == "settings.account" && row.desc == "Settings of the selected account." && page.query.is_empty() {
-            let right = page.form_index(i).map(|f| page.form.control_rect(f).x).unwrap_or(rect.right());
-            let left = Rect::new(column.x, rect.y - 1.0, (right - column.x - 8.0).max(0.0), rect.h + 1.0);
-            p.fill(left, pal.page);
-            p.fill(Rect::new(column.x, rect.y - 1.0, column.w, 5.0), pal.page);
-            p.text(Face::Semibold, 16.0, left.x, rect.cy() - 8.0, &row.label, pal.text, left.w);
-            let desc = page.section_desc(row);
-            p.text(Face::Ui, 12.0, left.x, rect.cy() + 9.0, &desc, pal.muted, left.w);
         } else if row.key == ADDRESSES && row.text == "Edit addresses…" {
             if let Some(control) = page.control_rect_of(i, None) {
                 let look = button::Look { focused: page.kb && page.form.focus_id() == Some(page.control_id(i)), ..Default::default() };
@@ -224,13 +186,24 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
             }
         } else if advanced(row) {
             let section = row.kind == "section";
-            let label = if section { p.measure(Face::Semibold, 14.0, &row.label) } else { p.measure(Face::Ui, 13.0, &row.label) };
+            let label = if section { p.measure(Face::Semibold, 14.0, &row.label) } else { p.measure(Face::Ui, 13.5, &row.label) };
             let x = rect.x + if section { 0.0 } else { 14.0 } + label + 8.0;
+            let has_inline_help = !page.is_wrapped_help(row)
+                && (!row.desc.is_empty() || page.scope_notes.contains_key(&row.key));
             let y = if section { rect.y + 1.5 }
-                else { rect.cy() - if row.desc.is_empty() && !page.scope_notes.contains_key(&row.key) { 8.0 } else { 16.0 } };
-            if x + 59.0 < if section { rect.right() } else { rect.cx() } {
-                p.rbox(Rect::new(x, y, 59.0, 16.0), 4.0, pal.on);
-                p.text(Face::Semibold, 10.0, x + 6.0, y + 8.0, "Advanced", pal.accent, 49.0);
+                else { rect.cy() - if !has_inline_help { 8.0 } else { 15.5 } };
+            let pw = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
+            let limit = if section {
+                rect.right()
+            } else if let Some(control) = page.control_rect_of(i, None) {
+                control.x - 8.0
+            } else {
+                let value_width = p.measure(Face::Ui, 13.0, &row.text).ceil().min((rect.w - 80.0).max(0.0));
+                rect.right() - 14.0 - value_width - 8.0
+            };
+            if x + pw <= limit {
+                p.rbox(Rect::new(x, y, pw, 16.0), 4.0, pal.on);
+                p.text(Face::Semibold, 10.0, x + 6.0, y + 8.0, "Advanced", pal.accent, pw - 12.0);
             }
         }
     }
