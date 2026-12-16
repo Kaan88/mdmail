@@ -7934,40 +7934,65 @@ b@x.org
         let _scope = settings::CacheScope::new();
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
         let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let height_of = |page: &Page, key: &str| -> f32 {
+        // (the row's height with its wrapped help rows, the number of those help rows, one help row's height)
+        let height_of = |page: &Page, key: &str| -> (f32, usize, f32) {
             let i = page.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key}"));
-            // the row plus the wrapped help rows that follow it
-            let mut bottom = page.row_rect_of(i).unwrap();
+            let top = page.row_rect_of(i).unwrap();
+            let (mut bottom, mut lines, mut line_h) = (top, 0, 0.0);
             let mut j = i + 1;
             while page.rows.get(j).is_some_and(|r| r.kind == "wrapped-help" && r.text != "section") {
                 bottom = page.row_rect_of(j).unwrap();
+                line_h = bottom.h;
+                lines += 1;
                 j += 1;
             }
-            bottom.bottom() - page.row_rect_of(i).unwrap().y
+            (bottom.bottom() - top.y, lines, line_h)
         };
+        // a larger text size stands in for a platform whose font is wider: both the fitting and the
+        // wrapping cases of every check below are met on some size
+        for font_size in ["medium", "xx-large"] {
+        let mut metrics = Metrics::DEFAULT;
+        metrics.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
         let draw = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx| {
             let pal = super::super::metrics::Colours::new(false).pal;
             let mut bmp = mdshared_text::Bitmap::new(580, 2400);
             bmp.clear(pal.page);
-            page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, Rect::new(0.0, 0.0, 580.0, 2400.0), &Metrics::DEFAULT, false, &mut Animator::new());
+            page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, Rect::new(0.0, 0.0, 580.0, 2400.0), &metrics, false, &mut Animator::new());
         };
-        // two dependent rows whose help takes two lines are as tall as each other: no extra blank under either
+        // how many lines a help wraps to depends on the platform font; what is left over once the
+        // wrapped help rows are taken off (padding and the label line) does not, and is the same
+        // for every row of such a box
+        let overhead = |(height, lines, line_h): (f32, usize, f32)| height - lines as f32 * line_h;
         let mut page = white_boxes_fixture_page(settings::page::NOTIFICATIONS);
         Settings::put(crate::notify::DEVICE_KEY, Some(json!(true)));
         page.load();
         draw(&mut page, &mut gfx);
         let preview = height_of(&page, crate::notify::PREVIEW_KEY);
         let count = height_of(&page, "unreadBadgeAllAccounts");
-        assert!((preview - count).abs() <= 1.0, "preview row {preview} vs count row {count}");
-        // the help of a wrapped row ends within the padding of its box row
-        assert!(preview <= 90.0, "{preview}");
+        assert!(preview.1 > 0 && count.1 > 0, "both helps wrap in this narrow column: {preview:?} {count:?}");
+        assert!((overhead(preview) - overhead(count)).abs() <= 1.0, "preview row {preview:?} vs count row {count:?}");
+        // a row with the same number of help lines is as tall
+        if preview.1 == count.1 { assert!((preview.0 - count.0).abs() <= 1.0, "{preview:?} {count:?}"); }
         let mut page = white_boxes_fixture_page(settings::page::PRIVACY);
         draw(&mut page, &mut gfx);
         let receipt = height_of(&page, "readReceiptResponse");
         let remote = height_of(&page, "externalContentPolicy");
-        assert!(receipt <= remote + 1.0 && receipt <= 80.0, "read-receipt row {receipt}, Remote content {remote}");
         let i = page.rows.iter().position(|r| r.key == "readReceiptResponse").unwrap();
-        assert!(page.wrapped_for_row(&page.rows[i]).is_none_or(|l| l.label_rows == 0 && l.dropdown), "label sits beside the drop-down");
+        let layout = page.wrapped_for_row(&page.rows[i]);
+        assert!(layout.is_none_or(|l| l.dropdown), "the read-receipt choice is a drop-down");
+        // the label is beside the drop-down exactly when it fits there (measured, not assumed)
+        let row = page.row_rect_of(i).unwrap();
+        let control = page.form.control_rect(page.form_index(i).unwrap());
+        let label_w = Painter::new(&mut mdshared_text::Bitmap::new(8, 8), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
+        let side = row.w - control.w - 42.0;
+        let stacked = layout.is_some_and(|l| l.label_rows > 0);
+        if label_w + 2.0 < side { assert!(!stacked, "label {label_w} fits beside the drop-down ({side} px) but is stacked"); }
+        if label_w > side + 2.0 { assert!(stacked, "label {label_w} does not fit ({side} px) but is not stacked"); }
+        if !stacked {
+            // help directly under the label: no taller than Remote content, whose help wraps the same way
+            assert!(overhead(receipt) <= overhead(remote) + 1.0, "read-receipt row {receipt:?}, Remote content {remote:?}");
+        }
+            }
     }
 
     #[test]
