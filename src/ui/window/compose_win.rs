@@ -411,10 +411,75 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Selects the answered message `id` in `self.mlist` without stranding the list in check mode
+    /// or leaving stale `checks_return` state behind (M4d). Returns true if `id` is currently loaded.
+    fn select_answered_row_in_list(&mut self, cx: &mut Cx<'_, Msg>, id: &str) -> bool {
+        self.checks_return = None;
+        if self.mlist.checks() {
+            self.leave_checks(cx);
+        }
+        self.mlist.select_id(id)
+    }
+
+    /// Resolves which sidebar folder to open when restoring an answered message `row_id` whose
+    /// server mailboxes (in its own source JMAP account) are `server_boxes`.
+    /// - Combined/virtual origin folders (All inboxes, All mail, Unread, Starred) are kept intact.
+    /// - Shared-mailbox rows qualify `server_boxes` with their `(login, shared_account)` prefix so
+    ///   they open in the shared sidebar tree rather than colliding with personal folders.
+    /// - Other-login rows (from a combined mailbox) never open a colliding raw mailbox id on the
+    ///   active account.
+    fn resolve_restore_folder(
+        row_id: &str,
+        origin_folder: Option<&str>,
+        server_boxes: &[String],
+        active_login: &str,
+    ) -> Option<String> {
+        if server_boxes.is_empty() { return None; }
+        if let Some(f) = origin_folder.filter(|f| crate::unified::is_folder(f)) {
+            return Some(f.to_string());
+        }
+        match crate::unified::parse_row(row_id) {
+            Some((login, Some(shared_acct), _)) => {
+                let qualified: Vec<String> = server_boxes.iter()
+                    .map(|b| crate::unified::row_id(login, Some(shared_acct), b))
+                    .collect();
+                origin_folder
+                    .filter(|f| qualified.iter().any(|q| q == f))
+                    .map(str::to_owned)
+                    .or_else(|| qualified.into_iter().next())
+            }
+            Some((login, None, _)) if !active_login.is_empty() && login != active_login => {
+                Some(crate::unified::FOLDER_ID.to_string())
+            }
+            Some((_, None, _)) | None => {
+                origin_folder
+                    .filter(|f| server_boxes.iter().any(|b| b == f))
+                    .map(str::to_owned)
+                    .or_else(|| server_boxes.first().cloned())
+            }
+        }
+    }
+
+    /// Queries the source JMAP client for the real server id of a qualified or plain `row_id` (M4c).
+    fn locate_answered_message(
+        source: &jmap::Client,
+        row_id: &str,
+        origin_folder: Option<&str>,
+    ) -> crate::notify::Location {
+        let real = crate::unified::real_id(row_id);
+        let r = crate::notify::MailRef {
+            id: real.to_string(),
+            mailbox: origin_folder.map(|f| crate::unified::real_id(f).to_string()),
+            account: Some(source.login_key().to_string()),
+        };
+        crate::desktop::location(source, &r, true)
+    }
+
     /// Restores the originating folder and answered message when putting back a reply/forward.
-    /// Finds the message by id independently of first-page membership, preserves editor focus,
-    /// checks the draft generation across async fetches, and handles another account or a
-    /// moved/deleted original gracefully.
+    /// Finds the message by qualified row id independently of first-page membership (routing
+    /// shared-mailbox and combined-mailbox lookups through `row_client()` and `unified::real_id()`),
+    /// preserves editor focus, leaves check mode cleanly, checks the draft generation across async
+    /// fetches, and handles another account or a moved/deleted original gracefully.
     fn restore_answered_context(&mut self, cx: &mut Cx<'_, Msg>, draft_gen: u64, origin: &PopoutOrigin) {
         let id = origin.message_id.as_str();
         if id.is_empty() { return; }
@@ -426,21 +491,25 @@ impl Shell {
             }
         }
         if self.reader.guard.current() == Some(id) {
-            if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
-                self.mlist.sel.select_only(row);
+            if self.select_answered_row_in_list(cx, id) {
                 self.comp.restore_answered = None;
             } else if mail::has_more() || mail::list_loading() {
                 self.comp.restore_answered = Some((draft_gen, id.to_string()));
             }
+            // Leaving check mode via `leave_checks()` clears selection while the composer hides
+            // the reader, which closes the reader; keep the answered message open for Put back.
+            if self.reader.guard.current() != Some(id) {
+                self.open_message_with_policy(cx, id, false, false);
+            }
             return;
         }
-        if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
-            self.restore_answered_row_keeping_focus(cx, draft_gen, id, Some(row));
+        if self.mlist.index_of(id).is_some() {
+            self.restore_answered_row_keeping_focus(cx, draft_gen, id);
             return;
         }
-        // Not in the currently loaded rows: locate its current mailbox (cache/demo) or ask the
-        // server asynchronously so messages beyond page 1 or moved to another folder are still
-        // found without declaring them missing.
+        // Not in the currently loaded rows: locate its current mailbox (cache/demo) or ask its
+        // resolved source client asynchronously so messages beyond page 1, in shared mailboxes,
+        // or in combined mailboxes (All inboxes) are found on the right account.
         let in_boxes = |m: &serde_json::Value| -> Option<Vec<String>> {
             m["mailboxIds"].as_object().map(|o| {
                 o.iter().filter(|(_, v)| **v == true).map(|(k, _)| k.clone()).collect()
@@ -460,10 +529,7 @@ impl Shell {
                 self.status = "The original message is no longer available. Draft docked here.".as_info();
             }
             Some(ref boxes) => {
-                let folder = origin.folder.as_ref()
-                    .filter(|f| boxes.iter().any(|b| b == *f))
-                    .cloned()
-                    .or_else(|| boxes.first().cloned());
+                let folder = Self::resolve_restore_folder(id, origin.folder.as_deref(), boxes, &current_login);
                 self.finish_answered_restore_in_folder(cx, draft_gen, id, folder.as_deref());
             }
             None if matches!(self.session, Session::Demo { .. }) => {
@@ -471,18 +537,18 @@ impl Shell {
             }
             None => {
                 if let Session::Live { client, .. } = &self.session {
-                    let c = client.clone();
-                    let r = crate::notify::MailRef {
-                        id: id.to_string(),
-                        mailbox: origin.folder.clone(),
-                        account: (!current_login.is_empty()).then_some(current_login),
+                    let active_client = client.clone();
+                    let Some(source_client) = self.row_client(id) else {
+                        self.status = "The original message's account is no longer connected. Draft docked here.".as_info();
+                        return;
                     };
                     let origin_folder = origin.folder.clone();
                     let id_owned = id.to_string();
+                    let active_login = current_login;
                     std::thread::spawn(move || {
-                        let at = crate::desktop::location(&c, &r, true);
+                        let at = Self::locate_answered_message(&source_client, &id_owned, origin_folder.as_deref());
                         post::hop(move |sh, cx| {
-                            if !sh.is_live(&c) || !sh.composer_in_main()
+                            if !sh.is_live(&active_client) || !sh.composer_in_main()
                                 || sh.composer.as_ref().is_none_or(|k| k.gen != draft_gen)
                             {
                                 return;
@@ -493,10 +559,9 @@ impl Shell {
                                     cx.request_redraw_all();
                                 }
                                 crate::notify::Location::In(boxes) => {
-                                    let folder = origin_folder.as_ref()
-                                        .filter(|f| boxes.iter().any(|b| b == *f))
-                                        .cloned()
-                                        .or_else(|| boxes.first().cloned());
+                                    let folder = Self::resolve_restore_folder(
+                                        &id_owned, origin_folder.as_deref(), &boxes, &active_login,
+                                    );
                                     sh.finish_answered_restore_in_folder(cx, draft_gen, &id_owned, folder.as_deref());
                                 }
                                 crate::notify::Location::Unknown => {
@@ -529,8 +594,7 @@ impl Shell {
                 self.open_folder(cx, folder);
             }
         }
-        let row = self.mlist.rows.iter().position(|r| r.id == id);
-        self.restore_answered_row_keeping_focus(cx, draft_gen, id, row);
+        self.restore_answered_row_keeping_focus(cx, draft_gen, id);
         if let Some(f) = saved_focus {
             self.focus.focus(f);
             if saved_ring { self.focus.key_used(); } else { self.focus.pointer_used(); }
@@ -539,16 +603,16 @@ impl Shell {
     }
 
     /// Opens the answered message `id` in the reader (independent of first-page list membership),
-    /// selects `row` when loaded, or records `comp.restore_answered` so its row is selected when
-    /// the folder fetch or a later page arrives — always keeping the composer's keyboard focus.
-    fn restore_answered_row_keeping_focus(&mut self, cx: &mut Cx<'_, Msg>, draft_gen: u64, id: &str, row: Option<usize>) {
+    /// selects it via `select_answered_row_in_list` (leaving check mode cleanly) when loaded, or
+    /// records `comp.restore_answered` so its row is selected when the folder fetch or a later
+    /// page arrives — always keeping the composer's keyboard focus.
+    fn restore_answered_row_keeping_focus(&mut self, cx: &mut Cx<'_, Msg>, draft_gen: u64, id: &str) {
         if !self.composer_in_main() || self.composer.as_ref().is_none_or(|k| k.gen != draft_gen) {
             return;
         }
         let saved_focus = self.focus.focused();
         let saved_ring = saved_focus.is_some_and(|f| self.focus.ring_visible(f));
-        if let Some(row) = row {
-            self.mlist.sel.select_only(row);
+        if self.select_answered_row_in_list(cx, id) {
             self.comp.restore_answered = None;
             if self.reader.guard.current() != Some(id) {
                 self.open_message_with_policy(cx, id, false, false);
@@ -570,7 +634,7 @@ impl Shell {
 
     /// Called when a folder's first page, delta sync, or next page lands in `self.mlist`:
     /// completes a pending Put-back answered-message restore only for the matching docked draft
-    /// generation and without stealing keyboard focus from the editor.
+    /// generation and without stealing keyboard focus from the editor or stranding check mode.
     pub(super) fn try_finish_composer_answered_restore(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some((draft_gen, id)) = self.comp.restore_answered.clone() else { return };
         if !self.composer_in_main() || self.composer.as_ref().is_none_or(|k| k.gen != draft_gen) {
@@ -579,8 +643,7 @@ impl Shell {
         }
         let saved_focus = self.focus.focused();
         let saved_ring = saved_focus.is_some_and(|f| self.focus.ring_visible(f));
-        if let Some(row) = self.mlist.rows.iter().position(|r| r.id == id) {
-            self.mlist.sel.select_only(row);
+        if self.select_answered_row_in_list(cx, &id) {
             if self.reader.guard.current() != Some(id.as_str()) {
                 self.open_message_with_policy(cx, &id, false, false);
             }
@@ -2589,5 +2652,97 @@ mod tests {
         sh.composer.as_mut().unwrap().busy = None;
         sh.comp.quitting = true;
         assert!(sh.popout_drop_refusal(Some(42)).unwrap().contains("mdmail is closing"));
+    }
+
+    /// M4c: Put-back lookup for a combined-mailbox (All inboxes) reply and a shared-mailbox reply
+    /// resolves the source client via `row_client()`, queries the server with `unified::real_id()`,
+    /// never opens a colliding id in the active account, and preserves virtual/shared folder targets.
+    #[test]
+    fn putback_lookup_routes_combined_and_shared_mailbox_replies_to_their_source() {
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+
+        type CallLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+        let active_calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let active_log = active_calls.clone();
+        let active = Arc::new(jmap::Client::fake(
+            "https://m4c-active.test",
+            "acc-personal",
+            &["urn:ietf:params:jmap:mail"],
+            move |calls| {
+                let acct = calls[0][1]["accountId"].as_str().unwrap_or("").to_string();
+                let ids: Vec<String> = calls[0][1]["ids"].as_array().into_iter().flatten()
+                    .filter_map(|v| v.as_str().map(String::from)).collect();
+                active_log.lock().unwrap().push((acct.clone(), ids.clone()));
+                if acct == "acc-shared-team" && ids == ["m-99"] {
+                    return Ok(vec![json!(["Email/get", {
+                        "list": [{"id": "m-99", "mailboxIds": {"mb-escalated": true}}]
+                    }, "g"])]);
+                }
+                panic!("unexpected active-client lookup: acct={acct} ids={ids:?}");
+            },
+        ));
+
+        let work_calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let work_log = work_calls.clone();
+        let work = Arc::new(jmap::Client::fake(
+            "https://m4c-work.test",
+            "acc-work",
+            &["urn:ietf:params:jmap:mail"],
+            move |calls| {
+                let acct = calls[0][1]["accountId"].as_str().unwrap_or("").to_string();
+                let ids: Vec<String> = calls[0][1]["ids"].as_array().into_iter().flatten()
+                    .filter_map(|v| v.as_str().map(String::from)).collect();
+                work_log.lock().unwrap().push((acct, ids.clone()));
+                assert_eq!(ids, ["m-42"], "must query server with unified::real_id, not qualified row id");
+                Ok(vec![json!(["Email/get", {
+                    "list": [{"id": "m-42", "mailboxIds": {"work-inbox": true}}]
+                }, "g"])])
+            },
+        ));
+
+        let active_key = active.login_key();
+        let work_key = work.login_key();
+
+        let mut sh = Shell::new(false);
+        sh.session = Session::Live { client: active.clone() };
+
+        // 1. Combined-mailbox (All inboxes) reply to a message from another login (`work`).
+        //    Resolve via `reader_actions::route` (what `Shell::row_client` delegates to) without
+        //    mutating the global unified pool across parallel tests.
+        let combined_row = crate::unified::row_id(work_key, None, "m-42");
+        let combined_origin = Some(crate::unified::FOLDER_ID);
+        let source = super::reader_actions::route(&active, active_key, &combined_row, |login| {
+            (login == work_key).then(|| work.clone())
+        }).expect("route resolves second login");
+        assert_eq!(source.login_key(), work_key);
+        let loc = Shell::locate_answered_message(&source, &combined_row, combined_origin);
+        assert_eq!(loc, crate::notify::Location::In(vec!["work-inbox".into()]));
+        assert!(active_calls.lock().unwrap().is_empty(), "active account must not be queried for second login's row");
+        assert_eq!(work_calls.lock().unwrap().as_slice(), &[("acc-work".into(), vec!["m-42".into()])]);
+        let target = Shell::resolve_restore_folder(&combined_row, combined_origin, &["work-inbox".into()], active_key);
+        assert_eq!(target.as_deref(), Some(crate::unified::FOLDER_ID), "combined-mailbox reply restores All inboxes");
+
+        // 2. Shared-mailbox reply under the active login (`acc-shared-team`), moved to `mb-escalated`.
+        let shared_row = crate::unified::row_id(active_key, Some("acc-shared-team"), "m-99");
+        let shared_origin = crate::unified::row_id(active_key, Some("acc-shared-team"), "mb-support");
+        let shared_client = sh.row_client(&shared_row).expect("row_client resolves shared account");
+        assert_eq!(shared_client.account, "acc-shared-team");
+        let shared_loc = Shell::locate_answered_message(&shared_client, &shared_row, Some(&shared_origin));
+        assert_eq!(shared_loc, crate::notify::Location::In(vec!["mb-escalated".into()]));
+        assert_eq!(
+            active_calls.lock().unwrap().as_slice(),
+            &[("acc-shared-team".into(), vec!["m-99".into()])],
+            "shared lookup must target shared accountId with real id"
+        );
+        let shared_target = Shell::resolve_restore_folder(
+            &shared_row, Some(&shared_origin), &["mb-escalated".into()], active_key,
+        );
+        assert_eq!(
+            shared_target,
+            Some(crate::unified::row_id(active_key, Some("acc-shared-team"), "mb-escalated")),
+            "shared-mailbox folder target must stay qualified to the shared account"
+        );
     }
 }

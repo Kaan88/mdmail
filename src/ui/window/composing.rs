@@ -196,8 +196,10 @@ pub(super) fn learn_style_on_exit(s: &Sent) {
     let Some(after) = &s.after else { return };
     if let (Some(c), Some(sent)) = (&after.client, after.sent.as_deref()) {
         if !s.submission.is_empty() {
-            let remaining = s.until.saturating_duration_since(Instant::now()).as_secs() as i64;
-            let release_at = chrono::Utc::now().timestamp() + remaining;
+            let remaining_ms = s.until.saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            let release_at = chrono::Utc::now().timestamp_millis().saturating_add(remaining_ms);
             if crate::schedule::remember_filing(c, &s.submission, sent, release_at, after.filing.clone()).is_ok() {
                 return;
             }
@@ -2824,11 +2826,15 @@ impl Shell {
                 }
                 if self.demo { self.status = Status::new(self.status.kind(), format!("Demo: {}", self.status)); }
                 if let Some(warning) = warning {
-                    // Some recipients were refused: keep the sent line (undo reads it) and surface
-                    // the warning in a visible window rather than exiting silently.
+                    // Some recipients were refused: keep the sent line (undo reads it), cancel
+                    // any pending explicit or automatic quit, and surface the warning visibly.
                     let line = if self.status.ends_with(SENT_LINE) { format!("{warning} {SENT_LINE}") } else { format!("{warning} {}", self.status) };
                     self.status = line.as_warning();
-                    if deferred_auto_quit || self.main_closed_while_popout || self.desk.hidden {
+                    let was_quitting = self.comp.quitting;
+                    if was_quitting {
+                        self.stop_quit();
+                    }
+                    if was_quitting || deferred_auto_quit || self.main_closed_while_popout || self.desk.hidden {
                         deferred_auto_quit = false;
                         self.main_closed_while_popout = false;
                         self.show_main(cx);
@@ -4264,12 +4270,20 @@ mod after_send_tests {
         };
 
         learn_style_on_exit(&sent);
-        // Simulate restart after the undo delay has elapsed: reconcile_filing must find the
-        // persisted record and apply the Email/set filing update.
-        let future = chrono::Utc::now().timestamp() + 60;
-        let (changed, err) = crate::schedule::reconcile_filing(&client, future);
+        // S1a: persisted deadline is in milliseconds (matching scheduled_filing_tick).
+        // Before the 10 s deadline elapses, reconcile_filing must leave the record pending.
+        let before_deadline = chrono::Utc::now().timestamp_millis() + 1_000;
+        let (changed_early, err_early) = crate::schedule::reconcile_filing(&client, before_deadline);
+        assert!(err_early.is_none(), "early reconcile_filing error: {err_early:?}");
+        assert!(!changed_early, "reconcile_filing must not fire before the ms deadline");
+        assert!(!filed_by_reconcile.load(Ordering::SeqCst), "Email/set must not run before deadline");
+
+        // After the deadline has elapsed, reconcile_filing must find the persisted record and
+        // apply the Email/set filing update.
+        let after_deadline = chrono::Utc::now().timestamp_millis() + 60_000;
+        let (changed, err) = crate::schedule::reconcile_filing(&client, after_deadline);
         assert!(err.is_none(), "reconcile_filing error: {err:?}");
-        assert!(changed, "persisted exit filing must be applied on reconcile");
+        assert!(changed, "persisted exit filing must be applied on reconcile after ms deadline");
         assert!(filed_by_reconcile.load(Ordering::SeqCst), "Email/set filing patch ran");
 
         // Also verify drain_filing waits for an immediate (delay == 0) AfterSend::run worker.

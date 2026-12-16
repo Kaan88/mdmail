@@ -4827,6 +4827,7 @@ impl Shell {
             "folder" if self.tree.folder(rest).is_some() => { self.open_folder(cx, rest); "ok".into() }
             "folder" => format!("no folder {rest}"),
             "close-window" if self.demo && crate::automation::enabled() => { self.close_window(cx); "ok".into() }
+            "quit-request" if self.demo && crate::automation::enabled() => { self.quit_asking(cx); "ok".into() }
             "drop-reader" if self.demo && crate::automation::enabled() => {
                 let fr = self.frame(cx);
                 let at = Some((fr.reader.cx(), fr.reader.cy()));
@@ -5009,6 +5010,7 @@ impl Shell {
             "list_visible": self.mlist.visible_rows().first().zip(self.mlist.visible_rows().last()).map(|(a, b)| [*a, *b]),
             "list_headings": self.mlist.headings().iter().map(|(h, n)| json!([h, n])).collect::<Vec<_>>(),
             "selected": self.mlist.sel.iter().map(|i| self.mlist.rows.get(i).map(|r| r.id.clone()).unwrap_or_default()).collect::<Vec<_>>(),
+            "checks": self.mlist.checks(),
             "unread_selected": self.mlist.single().map(|m| m.unread),
             "pane": if self.pane_off { "off" } else { "right" },
             "listOnly": self.list_only(),

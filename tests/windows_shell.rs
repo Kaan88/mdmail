@@ -925,3 +925,67 @@ fn popout_detached_send_partial_delivery_warning_reopens_main_window() {
         "partial-delivery warning must be shown on status: {after}"
     );
 }
+
+#[test]
+fn popout_putback_leaves_check_mode_without_moving_checks_to_answered_message() {
+    // M4d: checking another row while a reply is popped out and then putting the reply back must
+    // leave check mode cleanly (never leaving check mode active with the answered message checked).
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    assert!(command(&mut test.io, "tool reply").starts_with("ok"));
+    test.send("composer focus-part body");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    // Check DELIA in the main list while the reply is popped out.
+    test.avatar(DELIA);
+    let checked = test.state("shell");
+    assert_eq!(checked["checks"], true, "checking DELIA enters check mode: {checked}");
+    assert_eq!(checked["selected"], json!([DELIA]));
+
+    // Put back: check mode must exit cleanly and selection must return to HANA without checks.
+    assert_eq!(command(&mut test.io, "composer putback"), "ok");
+    let after = test.state("shell");
+    assert_eq!(after["checks"], false, "put-back must exit check mode instead of moving check to HANA: {after}");
+    assert_eq!(after["selected"], json!([HANA]));
+    assert_eq!(after["reader_id"], HANA);
+    assert_eq!(composer_state(&mut test.io)["focus"], "Comp(Body)", "focus stays in docked reply");
+}
+
+#[test]
+fn popout_send_partial_delivery_warning_cancels_pending_explicit_quit() {
+    // S2a: if an explicit Quit is pending while a detached send is queued behind autosave and the
+    // send finishes with a partial-delivery warning, the pending quit must be cancelled so the
+    // warning is displayed in a visible window rather than exiting via quit_when_done().
+    let (mut demo, mut io) = start_demo(None);
+    assert_eq!(command(&mut io, "composer new"), "ok");
+    assert_eq!(command(&mut io, "composer set to ada@example.com"), "ok");
+    assert_eq!(command(&mut io, "composer set subject Quit warning test"), "ok");
+    assert_eq!(command(&mut io, "composer set body Hello"), "ok");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+
+    // Queue a send behind an in-flight autosave, arm a partial-delivery warning, and trigger Quit.
+    assert_eq!(command(&mut io, "composer autosave-hold"), "ok");
+    assert_eq!(command(&mut io, "composer popout-key Ctrl+Enter"), "ok");
+    let queued = composer_state(&mut io);
+    assert_eq!(queued["open"], true, "send must be queued behind autosave: {queued}");
+    assert!(queued["busy"].is_string(), "queued send sets busy: {queued}");
+    assert_eq!(
+        command(&mut io, "composer send-warning Some recipients were refused: bad@example.com."),
+        "ok"
+    );
+    assert_eq!(command(&mut io, "quit-request"), "ok");
+    let after_quit = composer_state(&mut io);
+    assert_eq!(after_quit["open"], true, "quit must wait for queued send: {after_quit}");
+
+    // Finish autosave so the queued send completes with the partial-delivery warning while quitting.
+    assert_eq!(command(&mut io, "composer autosave-finish"), "ok");
+    assert!(demo.0.try_wait().unwrap().is_none(), "pending explicit quit must be cancelled on delivery warning");
+    let desk: Value = serde_json::from_str(&command(&mut io, "desk")).unwrap();
+    assert_eq!(desk["hidden"], false, "main window must be visible to show delivery warning: {desk}");
+    let after = composer_state(&mut io);
+    assert_eq!(after["open"], false);
+    assert!(
+        after["status"].as_str().unwrap_or("").contains("Some recipients were refused: bad@example.com."),
+        "partial-delivery warning must stay visible: {after}"
+    );
+}
