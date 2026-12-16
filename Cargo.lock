@@ -2641,7 +2641,7 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=025115840dfb3050946cc5b34efef3e86595a197#025115840dfb3050946cc5b34efef3e86595a197"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=227f3b1dfaa0b693a0a993e49856e46ff80a7629#227f3b1dfaa0b693a0a993e49856e46ff80a7629"
 dependencies = [
  "libc",
  "notify",
@@ -2651,7 +2651,7 @@ dependencies = [
 [[package]]
 name = "mdshared-highlight"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=025115840dfb3050946cc5b34efef3e86595a197#025115840dfb3050946cc5b34efef3e86595a197"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=227f3b1dfaa0b693a0a993e49856e46ff80a7629#227f3b1dfaa0b693a0a993e49856e46ff80a7629"
 dependencies = [
  "syntect",
 ]
@@ -2659,7 +2659,7 @@ dependencies = [
 [[package]]
 name = "mdshared-md-core"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=025115840dfb3050946cc5b34efef3e86595a197#025115840dfb3050946cc5b34efef3e86595a197"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=227f3b1dfaa0b693a0a993e49856e46ff80a7629#227f3b1dfaa0b693a0a993e49856e46ff80a7629"
 dependencies = [
  "mdshared-app",
  "memchr",
@@ -2671,12 +2671,12 @@ dependencies = [
 [[package]]
 name = "mdshared-md-engine-proto"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=025115840dfb3050946cc5b34efef3e86595a197#025115840dfb3050946cc5b34efef3e86595a197"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=227f3b1dfaa0b693a0a993e49856e46ff80a7629#227f3b1dfaa0b693a0a993e49856e46ff80a7629"
 
 [[package]]
 name = "mdshared-md-render"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=025115840dfb3050946cc5b34efef3e86595a197#025115840dfb3050946cc5b34efef3e86595a197"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=227f3b1dfaa0b693a0a993e49856e46ff80a7629#227f3b1dfaa0b693a0a993e49856e46ff80a7629"
 dependencies = [
  "gif",
  "image-webp",
@@ -2692,7 +2692,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=025115840dfb3050946cc5b34efef3e86595a197#025115840dfb3050946cc5b34efef3e86595a197"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=227f3b1dfaa0b693a0a993e49856e46ff80a7629#227f3b1dfaa0b693a0a993e49856e46ff80a7629"
 dependencies = [
  "parley",
  "png 0.18.1",
@@ -2706,7 +2706,7 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=025115840dfb3050946cc5b34efef3e86595a197#025115840dfb3050946cc5b34efef3e86595a197"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=227f3b1dfaa0b693a0a993e49856e46ff80a7629#227f3b1dfaa0b693a0a993e49856e46ff80a7629"
 dependencies = [
  "accesskit",
  "accesskit_winit",
