@@ -741,8 +741,8 @@ impl Page {
         p.text(Face::Semibold, text, name_x, cy, &rule.label, ink, (right - name_x - 4.0).max(0.0));
         if let Some(summary) = &rule.filter_summary {
             let left = (nx - 1.0).min(rect.x + rect.w * 0.23);
-            for (label, spans, cy) in [("If", &summary.conditions, head.bottom() + 7.0), ("Then", &summary.actions, head.bottom() + 29.0)] {
-                let line = Rect::new(left, cy - 10.0, (rect.right() - 10.0 - left).max(0.0), 20.0);
+            for (label, spans, cy) in [("If", &summary.conditions, head.bottom() + 1.0), ("Then", &summary.actions, head.bottom() + 20.0)] {
+                let line = Rect::new(left, cy - 9.0, (rect.right() - 10.0 - left).max(0.0), 18.0);
                 if summary_line(p, pal, label, spans, line, small, ink) && !dragging {
                     let full = spans.iter().map(SummarySpan::text).collect::<String>();
                     self.filters.summary_tips.push((i, label, line, format!("{label} {full}")));
@@ -752,7 +752,7 @@ impl Page {
         // The shadow analysis describes the committed order. Keep its space in the preview
         // and restore the warning when the server's order is known.
         if !rule.text.is_empty() && !pending {
-            let top = if rule.filter_summary.is_some() { head.bottom() + 42.0 } else { head.bottom() + 2.0 };
+            let top = if rule.filter_summary.is_some() { head.bottom() + 40.0 } else { head.bottom() + 2.0 };
             let note = Rect::new(rect.x + 10.0, top, (rect.w - 20.0).max(0.0), (card.warning_bottom + card.offset - top - 8.0).clamp(18.0, 24.0));
             p.frame(note, tokens::RADIUS, pal.warn_bg, mix(pal.warn, pal.warn_bg, 0.52));
             p.icon(icons::WARN, 14.0, note.x + 12.0, note.cy(), pal.warn);
@@ -765,7 +765,7 @@ impl Page {
         }
         if self.filters.confirming(&rule.key) {
             let mut right = rect.right() - 10.0;
-            let cy = tail.cy().min(rect.bottom() - 16.0);
+            let cy = tail.cy().min(rect.bottom() - 19.0);
             for (action, kind) in [(Action::ConfirmDelete, button::Kind::Destructive), (Action::CancelDelete, button::Kind::Secondary)] {
                 let w = (p.measure(Face::Ui, small, action.title()) + 24.0).max(60.0);
                 let r = Rect::new(right - w, cy - 13.0, w, 26.0);

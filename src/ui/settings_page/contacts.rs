@@ -1,6 +1,5 @@
 //! Contacts settings use the same form for row actions, keyboard navigation and search.
-use super::{card_fill, Act, Form, Page, RowControls, SettingRow, Slot, row_of};
-use mdshared_ui::gfx::Face;
+use super::{Act, Form, Page, RowControls, SettingRow, Slot, row_of};
 use crate::contacts::{
     FAVOURITE,
     categories::{self, Change},
@@ -579,20 +578,12 @@ impl Page {
 
     pub(super) fn draw_contacts_accents(&self, p: &mut Painter, pal: &Palette, body: Rect) {
         let clip = p.clip(body);
-        let fill = card_fill(pal);
         for (i, row) in self.rows.iter().enumerate() {
             let Some(rect) = self.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else {
                 continue;
             };
             if row.key == CONFIRM {
                 p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
-            } else if row.key == "contacts.orderPreview" {
-                let inner = Rect::new(rect.x + 2.0, rect.y + 2.0, (rect.w - 4.0).max(0.0), (rect.h - 4.0).max(0.0));
-                p.fill(inner, fill);
-                let x = rect.x + 14.0;
-                let w = (rect.w - 28.0).max(0.0);
-                p.text(Face::Ui, 13.0, x, rect.cy() - 7.0, &row.label, pal.text, w);
-                p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);
             }
         }
         p.restore(clip);

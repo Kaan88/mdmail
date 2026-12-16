@@ -1131,6 +1131,9 @@ impl Page {
         let line_gap = calendar_line_gap(p, text, small);
         let clip = p.clip(body);
         for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
+            if self.wrapped_for_row(row).is_some_and(|layout| layout.label_rows > 0) {
+                continue;
+            }
             let Some(rect) = self.row_rect_of(i) else {
                 continue;
             };
@@ -1139,24 +1142,28 @@ impl Page {
             }
             let left = rect.x + 14.0;
             let right = self.control_rect_of(i, None).map_or(rect.right(), |r| r.x) - 8.0;
-            let width = p.measure(Face::Semibold, small, "Advanced") + 12.0;
-            let label_x = left + p.measure(Face::Ui, text, &row.label) + 8.0;
-            let label_y = rect.cy() - if row.desc.is_empty() { 0.0 } else { 8.0 };
+            let badge_size = 10.0;
+            let width = p.measure(Face::Semibold, badge_size, "Advanced").ceil() + 12.0;
+            let label_x = left + p.measure(Face::Ui, 13.5, &row.label) + 8.0;
+            let has_inline_help = !self.is_wrapped_help(row)
+                && (!row.desc.is_empty() || self.scope_notes.contains_key(&row.key));
+            let label_y = rect.cy() - if has_inline_help { 7.5 } else { 0.0 };
             if right - left < width {
                 continue;
             }
             let (tag_x, tag_y) = if label_x + width <= right {
                 (label_x, label_y)
             } else {
-                let y = rect.cy() + 10.0;
-                p.fill(Rect::new(left, y - 8.0, right - left, 16.0), card);
-                let help_x = left + width + 6.0;
-                p.text(Face::Ui, small, help_x, y, &row.desc, pal.muted, (right - help_x).max(0.0));
-                (left, y)
+                let help = self.wrapped_help(row);
+                let x = right - width;
+                if !has_inline_help || left + p.measure(Face::Ui, 11.5, &help) + 8.0 > x {
+                    continue;
+                }
+                (x, rect.cy() + 9.0)
             };
             let tag = Rect::new(tag_x, tag_y - 8.0, width, 16.0);
             p.rbox(tag, 4.0, pal.on);
-            p.text(Face::Semibold, small, tag.x + 6.0, tag_y, "Advanced", pal.accent, tag.w - 12.0);
+            p.text(Face::Semibold, badge_size, tag.x + 6.0, tag_y, "Advanced", pal.accent, tag.w - 12.0);
         }
         if !self.calendar_mode() {
             p.restore(clip);

@@ -106,9 +106,9 @@ fn left_of_control(form: &Form, index: usize, row: Rect) -> f32 {
 
 fn note(p: &mut Painter, pal: &Palette, row: Rect, title: &str, help: &str, fill: Rgb, ink: Rgb) {
     p.fill(row, fill);
-    let (x, w) = (row.x + 12.0, (row.w - 24.0).max(0.0));
-    p.text(Face::Semibold, 13.0, x, row.cy() - 7.0, title, ink, w);
-    p.text(Face::Ui, 12.0, x, row.cy() + 8.0, help, pal.muted, w);
+    let (x, w) = (row.x + 14.0, (row.w - 28.0).max(0.0));
+    p.text(Face::Semibold, 13.0, x, row.cy() - if help.is_empty() { 0.0 } else { 7.0 }, title, ink, w);
+    if !help.is_empty() { p.text(Face::Ui, 11.5, x, row.cy() + 8.0, help, pal.muted, w); }
 }
 
 fn fill_around_control(p: &mut Painter, row: Rect, control: Rect, fill: Rgb) {
@@ -167,10 +167,11 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let advanced = data.label == "Your own sign-in client";
             let icon = icon(&data.label);
             if !advanced && icon.is_none() { continue; }
+            let wrapped = page.is_wrapped_help(data);
             let right = row.right();
             let x = row.x;
             let w = (right - x).max(0.0);
-            p.fill(row, pal.page);
+            p.fill(Rect::new(row.x, row.y, row.w, if wrapped { 20.0 } else { row.h }), pal.page);
             let y = row.y + 9.5;
             let label_x = if let Some(icon) = icon {
                 p.icon(icon, 16.0, x + 8.0, y, pal.muted);
@@ -184,7 +185,7 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
                 p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
             }
             let desc = page.section_desc(data);
-            if !desc.is_empty() {
+            if !desc.is_empty() && !wrapped {
                 p.text(Face::Ui, 12.0, x, y + 18.0, &desc, pal.muted, w);
             }
         } else if data.key == "server.sec.shown" {
@@ -206,9 +207,9 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let w = (control.x - x - 7.0).max(0.0);
             let id = page.control_id(i);
             if matches!(data.kind.as_str(), "text" | "password") {
-                p.text(Face::Semibold, 13.0, x, row.cy() - 8.0, &data.label, pal.text, w);
-                let help = page.scope_help(&data.key, &data.desc);
-                p.text(Face::Ui, 11.5, x, row.cy() + 8.0, help.as_deref().unwrap_or(&data.desc), pal.muted, w);
+                let help = if page.is_wrapped_help(data) { String::new() } else { page.wrapped_help(data) };
+                p.text(Face::Semibold, 13.0, x, row.cy() - if help.is_empty() { 0.0 } else { 8.0 }, &data.label, pal.text, w);
+                if !help.is_empty() { p.text(Face::Ui, 11.5, x, row.cy() + 8.0, &help, pal.muted, w); }
             } else if is_create(&data.key) || data.key == "server.sec.secret.done" {
                 let disabled = page.form.disabled_reason(id).is_some();
                 if let Some(reason) = page.form.disabled_reason(id) {
@@ -219,8 +220,9 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
                 });
             }
         } else if data.key == "server.sec.permission-warning" {
-            note(p, pal, row, &data.label, &data.desc, tokens::warn_fill(pal.dark), pal.text);
-        } else if data.kind == "value" && data.text.is_empty() && !data.desc.is_empty() {
+            let help = if page.is_wrapped_help(data) { "" } else { &data.desc };
+            note(p, pal, row, &data.label, help, tokens::warn_fill(pal.dark), pal.text);
+        } else if data.kind == "value" && data.text.is_empty() && !data.desc.is_empty() && !page.is_wrapped_help(data) {
             note(p, pal, row, &data.label, &data.desc, card, pal.text);
         } else if data.key.starts_with("server.sec.mailapp.copy:") && row.w >= 480.0 {
             if let Some((label, value)) = data.label.split_once(": ") {
@@ -236,7 +238,8 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             }
         } else if data.key.starts_with("server.sec.revoke.") && data.on {
             let w = (left_of_control(&page.form, index, row) - row.x - 8.0).max(0.0);
-            note(p, pal, Rect::new(row.x, row.y, w, row.h), &data.label, &data.desc,
+            let help = if page.is_wrapped_help(data) { "" } else { &data.desc };
+            note(p, pal, Rect::new(row.x, row.y, w, row.h), &data.label, help,
                 mix(card, pal.danger, 0.11), tokens::danger_ink(pal));
         } else if data.key.starts_with("server.masked.open:") {
             // Keep the toolkit's Copy and Edit stops. The bottom line is the list's metadata.

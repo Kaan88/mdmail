@@ -7,6 +7,7 @@ use serde_json::Value;
 
 pub(super) const COLUMN: f32 = 720.0;
 pub(crate) const FOLDERS_HEADING: &str = "folders.your-folders";
+pub(crate) const TAGS_HEADING: &str = "folders.email-tags";
 pub(crate) const NEW_FOLDER: &str = "folders.new";
 pub(crate) const NEW_TAG: &str = "folders.tag.new";
 pub(crate) const CANCEL: &str = "folders.cancel";
@@ -260,7 +261,7 @@ impl Page {
         out
     }
 
-    pub(super) fn prepare_folder_rows(&self, source: Vec<SettingRow>, appearance_note: Option<&str>) -> Vec<SettingRow> {
+    pub(super) fn prepare_folder_rows(&self, source: Vec<SettingRow>, appearance_note: Option<&str>, tag_note: Option<&str>) -> Vec<SettingRow> {
         if !self.query.is_empty() { return source; }
         let boxes = self.folder_boxes();
         let cache = self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
@@ -333,7 +334,11 @@ impl Page {
         let login = self.login.clone().unwrap_or_else(crate::mail::view_login);
         let defs = tags::defs_for(&login);
         let tags_len = defs.len();
-        out.push(row("section", "", &format!("Email tags  ·  {tags_len}"), "Manage the tags saved with your messages.", ""));
+        let tag_help = match tag_note {
+            Some(note) => format!("Manage the tags saved with your messages. {note}"),
+            None => "Manage the tags saved with your messages.".into(),
+        };
+        out.push(row("section", TAGS_HEADING, &format!("Email tags  ·  {tags_len}"), &tag_help, ""));
         out.push(row("button", NEW_TAG, "Create a tag", "Add a coloured tag for organising messages.", "New tag"));
         out.extend(get("nestedTags"));
         if matches!(editor, Some(Editor::NewTag)) { self.folder_editor_rows(&mut out); }
@@ -573,11 +578,12 @@ impl Page {
                     }
                 }
                 let max = (end - label_x).max(0.0);
-                let help = (row.kind != FOLDER_CARD).then(|| self.scope_help(&row.key, &row.desc)).flatten();
-                let help = help.as_deref().unwrap_or(&row.desc);
+                let help = row.desc.as_str();
                 let top = if help.is_empty() { left.cy() } else { left.cy() - 8.0 };
                 p.text(Face::Semibold, 13.0, label_x, top, &row.label, pal.text, max);
-                p.text(Face::Ui, 12.0, label_x, left.cy() + 9.0, help, pal.muted, max);
+                if !help.is_empty() {
+                    p.text(Face::Ui, 12.0, label_x, left.cy() + 9.0, help, pal.muted, max);
+                }
                 if row.kind == FOLDER_CARD {
                     let mut x = label_x + p.measure(Face::Semibold, 13.0, &row.label) + 6.0;
                     for chip in [&row.options[1], &row.options[2]] {

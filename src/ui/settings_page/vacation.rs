@@ -20,7 +20,8 @@ const PREVIEW: &str = "vacation.replyPreview";
 const PREVIEW_PANEL: &str = "vacation.previewPanel";
 const SPACE: &str = "vacation-space";
 const FORWARD_ON: &str = "server.vacation.forwardEnabled";
-const FORWARD_TO: &str = "server.vacation.forwardTo";
+pub(super) const FORWARD_TO: &str = "server.vacation.forwardTo";
+pub(super) const INVALID_FORWARD: &str = "Enter a valid email address before saving forwarding.";
 const FORWARD_SAVE: &str = "server.vacation.forwardSave";
 const SAVE_MESSAGE: &str = "server.vacation.saveMessage";
 const SAVE_AND_SWITCH: &str = "server.vacation.saveAndSwitch";
@@ -231,6 +232,10 @@ fn notice(row: &SettingRow) -> bool {
     row.key == STILL_RUNNING || matches!(row.label.as_str(), "Not running yet" | "Could not load from the server" | OFFLINE_NOTICE)
 }
 
+pub(super) fn draws_own_help(row: &SettingRow) -> bool {
+    notice(row) || matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE)
+}
+
 impl Page {
     pub(super) fn vacation_preview_data(&mut self, rows: &[SettingRow]) {
         if self.vacation_view.preview_open && rows.iter().any(|r| r.key == PREVIEW) {
@@ -363,6 +368,20 @@ impl Page {
         self.rows.iter().any(|row| row.kind == "vacation-forward-save")
     }
 
+    fn forward_draft<'a>(&'a self, row: &'a SettingRow) -> Option<&'a str> {
+        let pending = self.pending.as_ref().filter(|draft| draft.key == FORWARD_TO).map(|draft| draft.text.trim());
+        (row.key == FORWARD_TO && (row.on || pending.is_some_and(|text| text != row.text)))
+            .then(|| pending.unwrap_or(&row.text))
+    }
+
+    pub(super) fn vacation_forward_help<'a>(&self, row: &'a SettingRow) -> &'a str {
+        match self.forward_draft(row) {
+            Some(address) if !address.is_empty() && !crate::server_settings::forward_usable(address) => INVALID_FORWARD,
+            Some(_) if !row.on => "Press Save forwarding to apply this address.",
+            _ => &row.desc,
+        }
+    }
+
     pub(super) fn vacation_editor_at(&self, x: f32, y: f32) -> Option<usize> {
         if self.tab_id() != settings::page::VACATION || !self.form.body_rect().contains(x, y) { return None; }
         self.vacation_view.editors.iter().find(|(_, rect)| rect.contains(x, y)).map(|(i, _)| *i)
@@ -437,33 +456,32 @@ impl Page {
                     draw_text(p, pal, frame.inset(7.0), m.text, text);
                 }
                 if row.key == HTML {
-                    let x = r.x + 22.0 + p.measure(Face::Ui, 13.0, &row.label);
-                    let tag = Rect::new(x, r.cy() - 16.0, 59.0, 16.0);
+                    let x = r.x + 22.0 + p.measure(Face::Ui, 13.5, &row.label);
+                    let pw = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
+                    let tag = Rect::new(x, r.cy() - 15.5, pw, 16.0);
                     if tag.right() < r.right() - 78.0 {
                         p.rbox(tag, 4.0, pal.on);
-                        p.text(Face::Semibold, 10.0, tag.x + 6.0, tag.cy(), "Advanced", pal.accent, 49.0);
+                        p.text(Face::Semibold, 10.0, tag.x + 6.0, tag.cy(), "Advanced", pal.accent, pw - 12.0);
                     }
                 }
             } else if matches!(row.key.as_str(), SUBJECT | FORWARD_TO | "server.vacation.fromDate" | "server.vacation.toDate") {
                 if let Some(control) = self.control_rect_of(i, None) {
                     let left = Rect::new(r.x + 11.0, r.y + 3.0, (control.x - r.x - 22.0).max(0.0), r.h - 6.0);
-                    let dirty = row.key == FORWARD_TO && (row.on || self.pending.as_ref().is_some_and(|t| t.key == FORWARD_TO && t.text.trim() != row.text));
+                    let wrapped = self.is_wrapped_help(row);
                     let clip = p.clip(left);
                     p.fill(left, card);
-                    p.text(Face::Ui, 13.0, left.x + 3.0, left.y + 11.0, &row.label, pal.text, left.w - 6.0);
-                    let mut note = row.desc.as_str();
-                    let address = self.pending.as_ref().filter(|t| t.key == FORWARD_TO).map_or(row.text.as_str(), |t| t.text.trim());
-                    if dirty {
-                        draw_badge(p, Rect::new(left.x + 72.0, left.y + 2.0, 56.0, 17.0), pal.text,
+                    let label_y = if wrapped { left.cy() } else { left.y + 11.0 };
+                    p.text(Face::Ui, 13.0, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
+                    if self.forward_draft(row).is_some() {
+                        draw_badge(p, Rect::new(left.x + 72.0, label_y - 9.0, 56.0, 17.0), pal.text,
                             super::super::tokens::warn_fill(pal.dark), "Unsaved");
-                        if !row.on { note = "Press Save forwarding to apply this address."; }
-                        if !address.is_empty() && !crate::server_settings::forward_usable(address) {
-                            note = "Enter a valid email address before saving forwarding.";
-                        }
                     }
-                    let muted = if note.starts_with("Enter a valid") { super::super::tokens::danger_ink(pal) } else { pal.muted };
-                    let help = self.scope_help(&row.key, note);
-                    p.paragraph(Face::Ui, 10.5, left.x + 3.0, left.y + 20.0, (left.w - 6.0).max(1.0), help.as_deref().unwrap_or(note), muted);
+                    if !wrapped {
+                        let note = self.vacation_forward_help(row);
+                        let muted = if note == INVALID_FORWARD { super::super::tokens::danger_ink(pal) } else { pal.muted };
+                        let help = self.scope_help(&row.key, note);
+                        p.paragraph(Face::Ui, 10.5, left.x + 3.0, left.y + 20.0, (left.w - 6.0).max(1.0), help.as_deref().unwrap_or(note), muted);
+                    }
                     p.restore(clip);
                 }
             } else if matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) {

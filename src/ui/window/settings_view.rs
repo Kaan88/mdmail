@@ -2493,7 +2493,8 @@ mod tests {
         // the reply's subject typed, the keyboard still in it, then a search for another page
         let mut shell = shell_on_the_reply();
         let page = shell.settings_page.as_mut().unwrap();
-        let id = page.row_by_key(settings::page::VACATION, "server.vacation.subject").expect("the subject") as u32;
+        let subject = page.row_by_key(settings::page::VACATION, "server.vacation.subject").expect("the subject");
+        let id = page.control_id(subject);
         let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
@@ -2565,7 +2566,7 @@ mod tests {
         assert!(page.open_id("addresses"));
         let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
         page.rows[i].options.push(crate::server_settings::IDENT_ARMED.into());
-        page.form.show_with_controls(i as u32, mdshared_ui::settings::RowControls::new().more_items_full([
+        page.form.show_with_controls(page.control_id(i), mdshared_ui::settings::RowControls::new().more_items_full([
             Item::new((), "Set as primary").into(), Item::new((), "Click again to delete").danger()
         ]));
         let mut bmp = mdshared_text::Bitmap::new(1280, 1200);
