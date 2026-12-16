@@ -2032,14 +2032,14 @@ fn settings_restart_to_update_waits_for_a_write_then_asks_about_a_new_draft() {
 }
 
 /// A press on a Settings control once its page has read its data (a slow runner reads the
-/// demo's filters later) and the control is drawn: scrolled towards it only while it exists
-/// and is off screen.
+/// demo's filters later) and the control is drawn. The window scrolls an off-screen control
+/// into view itself ("not in view"); a blind scroll before the page's first frame would carry
+/// a control at the top (Filters' New rule) out of view for good.
 fn press_drawn(io: &mut BufReader<TcpStream>, key: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let last = command(io, &format!("settings press {key}"));
         if last.starts_with("ok") { return; }
-        if last.contains("not drawn") { command(io, "settings scroll 200"); }
         assert!(Instant::now() < deadline, "timed out pressing {key}: {last}");
         std::thread::sleep(Duration::from_millis(80));
     }
