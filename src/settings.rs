@@ -1709,6 +1709,9 @@ impl Settings {
                     ];
                     let at = out.iter().position(|r| r.kind == "section" && r.label == "Sender pictures").unwrap_or(out.len());
                     out.splice(at..at, receipts);
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "avatars.refresh") {
+                        r.desc = "Clear the picture cache and reload pictures allowed by your settings.".into();
+                    }
                     // the Advanced Spam row sits before the refresh button
                     if let (Some(refresh), Some(junk)) = (out.iter().position(|r| r.key == "avatars.refresh"), out.iter().position(|r| r.key == "showAvatarsInJunk")) {
                         if junk > refresh { let r = out.remove(junk); out.insert(refresh, r); }

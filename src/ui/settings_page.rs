@@ -1177,7 +1177,7 @@ impl Page {
         };
         if id == settings::page::FOLDERS { self.folders_search_editor(&mut rows); }
         for row in &mut rows {
-            if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| id != settings::page::ACCOUNT || self.disabled.contains(&row.key)) {
+            if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| !(id == settings::page::ACCOUNT || plain_pages::handles(&id)) || self.disabled.contains(&row.key)) {
                 row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
             }
         }
@@ -1517,9 +1517,11 @@ impl Page {
     }
 
     fn scope_help(&self, key: &str, description: &str) -> Option<String> {
+        let saved_note = (key == crate::trustbook::TEXT_KEY).then(|| self.scope_notes.get(key)).flatten().map(|_| "Saved with your account when address book sync is on");
         let note = self.scope_notes.get(key)
             .or_else(|| key.strip_prefix("folders.tag.edit:").and_then(|id| self.scope_notes.get(&format!("tag.rename:{id}"))))?
             .note();
+        let note = saved_note.unwrap_or(note);
         Some(if description.is_empty() { format!("{note}.") }
             else if description.starts_with(ai::KEY_REENTRY) { format!("{description} {note}.") }
             else { format!("{note}. {description}") })
@@ -2104,11 +2106,6 @@ impl Page {
             }
         }
         if self.tab_id() == settings::page::CALENDAR { self.calendar_decorate(); }
-        if let Some(i) = self.rows.iter().position(|row| row.key == "readReceiptResponse") {
-            let id = self.control_id(i);
-            if self.wrapped_for("readReceiptResponse").is_some_and(|layout| layout.dropdown) { self.form.show_as_dropdown(id); }
-            else { self.form.show_as_segments(id); }
-        }
         for layout in self.wrapped.iter().filter(|layout| layout.above_control && layout.dropdown) {
             if let Some(i) = self.row_by_key(settings::page::AI, &layout.key) { self.form.show_as_dropdown(self.control_id(i)); }
         }
@@ -3615,7 +3612,7 @@ impl Page {
             let para_h = p.paragraph_height(Face::Ui, m.text_small, stmt_text_w, &stmt.text);
             (line_h, para_h.max(stmt_icon))
         });
-        let stmt_y = sub_bottom + 6.0;
+        let stmt_y = sub_bottom + if sub.is_empty() { -3.0 } else { 6.0 };
         let unscrolled_top = match stmt_layout {
             Some((_, h)) => (stmt_y + h + 8.0).max(base_top),
             None => base_top,
@@ -3974,8 +3971,6 @@ impl Page {
             }
             let above_control = match self.tab_id() {
                 settings::page::ACCOUNT if key == "subAddressDelimiter" => false,
-                settings::page::PRIVACY if key == "readReceiptResponse" => false,
-                settings::page::NOTIFICATIONS if key == crate::notify::PREVIEW_KEY => false,
                 settings::page::AI if matches!(key, ai::MEMORY_SYNC | ai::ACTION_MODE) => true,
                 settings::page::CALENDAR if row.kind == "calendar-heading" => {
                     let available = (width - 8.0).max(1.0);
@@ -7874,6 +7869,47 @@ b@x.org
         assert!(form_row(1, trusted) == Some(Row::action(1, "Trusted senders", "Edit list\u{2026}").help(lines_preview(&trusted.text, &trusted.desc))));
         let book = page.rows.iter().find(|r| r.key == crate::trustbook::SETTING_KEY).unwrap();
         assert!(book.desc.starts_with("Use the account\u{2019}s Trusted Senders address book"), "{}", book.desc);
+    }
+
+    #[test]
+    fn plain_pages_wrapped_help_rows_have_even_spacing_and_the_read_receipt_choice_stays_on_one_line() {
+        let _scope = settings::CacheScope::new();
+        Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let height_of = |page: &Page, key: &str| -> f32 {
+            let i = page.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key}"));
+            // the row plus the wrapped help rows that follow it
+            let mut bottom = page.row_rect_of(i).unwrap();
+            let mut j = i + 1;
+            while page.rows.get(j).is_some_and(|r| r.kind == "wrapped-help" && r.text != "section") {
+                bottom = page.row_rect_of(j).unwrap();
+                j += 1;
+            }
+            bottom.bottom() - page.row_rect_of(i).unwrap().y
+        };
+        let draw = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx| {
+            let pal = super::super::metrics::Colours::new(false).pal;
+            let mut bmp = mdshared_text::Bitmap::new(580, 2400);
+            bmp.clear(pal.page);
+            page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, Rect::new(0.0, 0.0, 580.0, 2400.0), &Metrics::DEFAULT, false, &mut Animator::new());
+        };
+        // two dependent rows whose help takes two lines are as tall as each other: no extra blank under either
+        let mut page = white_boxes_fixture_page(settings::page::NOTIFICATIONS);
+        Settings::put(crate::notify::DEVICE_KEY, Some(json!(true)));
+        page.load();
+        draw(&mut page, &mut gfx);
+        let preview = height_of(&page, crate::notify::PREVIEW_KEY);
+        let count = height_of(&page, "unreadBadgeAllAccounts");
+        assert!((preview - count).abs() <= 1.0, "preview row {preview} vs count row {count}");
+        // the help of a wrapped row ends within the padding of its box row
+        assert!(preview <= 90.0, "{preview}");
+        let mut page = white_boxes_fixture_page(settings::page::PRIVACY);
+        draw(&mut page, &mut gfx);
+        let receipt = height_of(&page, "readReceiptResponse");
+        let remote = height_of(&page, "externalContentPolicy");
+        assert!(receipt <= remote + 1.0 && receipt <= 80.0, "read-receipt row {receipt}, Remote content {remote}");
+        let i = page.rows.iter().position(|r| r.key == "readReceiptResponse").unwrap();
+        assert!(page.wrapped_for_row(&page.rows[i]).is_none_or(|l| l.label_rows == 0 && l.dropdown), "label sits beside the drop-down");
     }
 
     #[test]
