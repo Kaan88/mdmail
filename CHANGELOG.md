@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings: Appearance, Accessibility and Files are redesigned with one white box per section; Shape, Menu shadow, "Smallest text in messages" and "Use my font and colours in messages" are advanced settings, and Mail layout is a simple choice.
+- Settings: AI Assistant keeps its tabs and connection list in the new look: plain tabs, connections in one box, and help that wraps instead of being cut off. The Memory tab says where memory is kept once.
 - Settings: Message list and Reading are redesigned: each section sits in one white box with its icon, Trash and Spam retention have their own Retention section, and Retention and Message engine are advanced settings. Choices show as buttons while they fit and as drop-downs in a narrow window.
 - Settings: Composing is redesigned: templates, writing, proofreading, replying, signatures and sending checks each sit in one white box; Default reply mode, Received address matching and Signature position are drop-downs; Received address matching and Signature delimiter are advanced settings. Section headings on the redesigned pages no longer lose their icons or shift while a menu is open.
 - Settings: Privacy & security, Notifications, General and Desktop app are redesigned like the other new pages: each section sits in one white box, long help wraps, Remote content and read-receipt answers are drop-downs, and "Show sender pictures in Spam" is an advanced setting.
