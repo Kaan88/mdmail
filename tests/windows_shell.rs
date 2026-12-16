@@ -1541,6 +1541,8 @@ fn start_live_app(scratch: &Path) -> (Demo, BufReader<TcpStream>) {
         .env("MDMAIL_PROFILE", format!("test-live-{}-{port}", std::process::id()))
         .env("MDMAIL_AUTOMATION", "1")
         .env("MDMAIL_AUTOMATION_PORT", port.to_string())
+        // the app's secrets stay in memory: a test run never fills the real Credential Manager
+        .env("MDMAIL_TEST_MEMORY_SECRETS", "1")
         .env("APPDATA", scratch)
         .env("LOCALAPPDATA", scratch)
         .env("MDMAIL_SHOTS_DIR", scratch)
