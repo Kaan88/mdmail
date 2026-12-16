@@ -182,7 +182,7 @@ impl Shell {
                             (true, Some(message)) if sh.composer.is_none() => {
                                 // an account change in progress says so itself
                                 if sh.draft_open_blocked(cx) { return; }
-                                sh.compose_draft(cx, &message);
+                                sh.compose_draft_from(cx, Some(&row), &message);
                                 sh.status = if sh.composer.is_some() {
                                     Status::success("Send cancelled. Edit the message, then send or schedule it again.")
                                 } else {

@@ -1309,7 +1309,7 @@ impl Shell {
 
     pub(super) fn message_is_draft(&self, id: &str) -> bool {
         if !self.draft_is_ours(id) { return false; }
-        match self.rx.msg.as_deref().filter(|m| m["id"] == id) {
+        match self.rx.msg.as_deref().filter(|m| self.rx.shown_row.as_deref() == Some(id) || m["id"] == id) {
             Some(message) => activates_draft(OpenMode::Activate, message),
             None => mail::email(id).is_some_and(|m| m["keywords"]["$draft"] == true),
         }
@@ -1334,7 +1334,7 @@ impl Shell {
                 && self.composer.is_none() && self.view == RailItem::Mail
                 && self.draft_is_ours(id) => {
                 self.reader_closed();
-                self.compose_draft(cx, &m);
+                self.compose_draft_from(cx, Some(id), &m);
                 return cx.request_redraw_all();
             }
             Ok((m, thread, prepared)) => {
@@ -2155,7 +2155,10 @@ impl Shell {
         if kind == Kind::Forward {
             return self.card_answer_id(cx, kind, id);
         }
-        let m = self.rx.msg.as_deref().filter(|m| m["id"] == id.as_str()).cloned().or_else(|| mail::email(id));
+        let m = self.rx.msg.as_deref()
+            .filter(|m| self.rx.shown_row.as_deref() == Some(id.as_str()) || m["id"] == id.as_str())
+            .cloned()
+            .or_else(|| mail::email(id));
         let Some(m) = m else { self.status = "Open a message to answer it.".as_info(); return; };
         self.compose_answer(cx, kind, id, &m);
     }

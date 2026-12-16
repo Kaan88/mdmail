@@ -95,17 +95,17 @@ impl Shell {
         if self.editor_write_pending() || self.fm.rename.is_some() {
             return Some("Finish editing first, then drop the files again.");
         }
-        if self.composer_modal() {
+        if self.composer_in_main() && self.composer_modal() {
             return Some("Answer the message question first, then drop the files again.");
         }
-        if self.composer.as_ref().is_some_and(|k| k.busy.is_some() || k.sending.is_some()) {
+        if self.composer_in_main() && self.composer.as_ref().is_some_and(|k| k.busy.is_some() || k.sending.is_some()) {
             return Some("Wait until the composer is ready, then drop the files again.");
         }
         let pops = self.popups();
-        if self.menu.is_some() || pops.field_menu {
+        if self.menu_in_main() || pops.field_menu {
             return Some("Close the open menu first, then drop the files again.");
         }
-        if pops.menu.is_some() || self.ai_settings_popover_open() || self.composer.as_ref().is_some_and(|k| k.writing.is_some()) {
+        if pops.menu.is_some() || self.ai_settings_popover_open() || (self.composer_in_main() && self.composer.as_ref().is_some_and(|k| k.writing.is_some())) {
             return Some("Close the open popover first, then drop the files again.");
         }
         if pops.modal {
@@ -136,7 +136,10 @@ impl Shell {
         }
         if self.file_drop.refusal.take().is_some() { cx.request_redraw_all(); }
         let frame = self.frame(cx);
-        let composer = self.composer.as_ref().filter(|_| at.is_none() || self.view == RailItem::Mail).map(|_| self.comp_area(&frame));
+        let composer = self.composer_in_main()
+            .then_some(())
+            .filter(|_| at.is_none() || self.view == RailItem::Mail)
+            .map(|_| self.comp_area(&frame));
         let parked = self.parked_drop_hits().filter(|_| self.dock_shown());
         let target = destination(self.view, at, composer, parked, self.files.page.as_ref());
         let mut paths = if matches!(target, Destination::Composer | Destination::Parked(_) | Destination::NewMessage) {
@@ -170,7 +173,10 @@ impl Shell {
             Destination::NewMessage => {
                 // Refuse a batch with no regular files before opening a blank draft.
                 if let Err(error) = check_new_attachments(&paths) { self.status = format!("Not attached: {error}").as_warning(); }
-                else {
+                else if self.composer_popped_out() {
+                    self.status = "Drop files onto the compose window to attach them to the open draft.".as_info();
+                    self.raise_popout_window(cx);
+                } else {
                     self.compose_new(cx, "", "", "", "", "");
                     self.compose_attach_paths(cx, None, paths);
                 }
@@ -191,6 +197,60 @@ impl Shell {
             Destination::Guide => self.status = GUIDE.as_info(),
         }
         cx.request_redraw_all();
+        None
+    }
+
+    /// Refusal check for files dropped onto the detached compose window.
+    pub(super) fn popout_drop_refusal(&self, expected_gen: Option<u64>) -> Option<&'static str> {
+        if self.account_transition_active() {
+            return Some("Wait for the account change to finish, then drop the files again.");
+        }
+        if self.signed_out() || !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) {
+            return Some("Sign in first, then drop the files again.");
+        }
+        if self.comp.quitting {
+            return Some("mdmail is closing. Reopen it before dropping files.");
+        }
+        if !self.composer_popped_out() {
+            return Some("The compose window is no longer open.");
+        }
+        let Some(k) = self.composer.as_ref() else {
+            return Some("The draft is no longer open.");
+        };
+        if expected_gen.is_some_and(|g| k.gen != g) {
+            return Some("That draft changed. Drop the files again.");
+        }
+        if self.composer_modal() || self.ask_in_popout() || self.picker_in_popout() {
+            return Some("Answer the message question first, then drop the files again.");
+        }
+        if k.busy.is_some() || k.sending.is_some() {
+            return Some("Wait until the composer is ready, then drop the files again.");
+        }
+        if self.menu_in_popout() || k.any_menu_open() {
+            return Some("Close the open menu first, then drop the files again.");
+        }
+        if k.writing.is_some() {
+            return Some("Close the open popover first, then drop the files again.");
+        }
+        None
+    }
+
+    /// Validated file-drop entry point for the detached compose window.
+    pub(super) fn popout_files_dropped(&mut self, cx: &mut Cx<'_, Msg>, expected_gen: Option<u64>, paths: Vec<PathBuf>) -> Option<&'static str> {
+        if paths.is_empty() { return None; }
+        if let Some(note) = self.popout_drop_refusal(expected_gen) {
+            if let Some(k) = self.composer.as_mut() {
+                k.note = note.into();
+                k.note_error = true;
+            }
+            self.mark_popout_dirty();
+            self.paint_popout_now(cx);
+            cx.request_redraw_all();
+            return Some(note);
+        }
+        self.compose_attach_paths(cx, None, paths);
+        self.mark_popout_dirty();
+        self.paint_popout_now(cx);
         None
     }
 

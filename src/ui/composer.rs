@@ -364,6 +364,11 @@ fn unique_template_chips(chips: &str) -> Vec<crate::recipients::Recipient> {
 }
 
 /// The composer's state on screen.
+/// Whether composing in a separate OS window is supported on this platform.
+pub const fn popout_supported() -> bool {
+    cfg!(windows)
+}
+
 pub struct Composer {
     /// The answered message's attachments could not be carried into the account that sends
     /// (a reply or forward of another account's message), and why: Send asks "Send without the
@@ -397,8 +402,13 @@ pub struct Composer {
     pub ghost_taken: Option<(usize, u64)>,
     /// "New message", "Reply", "Reply all", "Forward", "Draft".
     pub title: String,
-    /// The message it answers or forwards (empty for a new one).
+    /// The message it answers or forwards (empty for a new one; raw server id used for
+    /// sending, threading, drafts, and filing).
     pub of: String,
+    /// The qualified source row id (`unified::row_id` for shared/combined mailboxes, or the raw id
+    /// for a normal personal row) of the message this composer answers or forwards, kept separately
+    /// from `of` so Put back routes to the originating account/mailbox without altering `of`.
+    pub source_row_id: Option<String>,
     pub fields: [(FramedField, FieldInput); 4],
     pub show_cc: bool,
     pub body: TextArea,
@@ -460,6 +470,9 @@ pub struct Composer {
     /// The last save of it went out before the identities were read (no From): the server put
     /// its own pick on that copy, so settling the identity later is a change still to be saved.
     pub saved_without_from: bool,
+    /// The last editable part focused in this composer (Field, Body, Find, or From override),
+    /// restored across Pop out / Put back so clicking Pop out doesn't strand keyboard focus.
+    pub last_editable_focus: Option<Part>,
     /// The autosave generation it opened in (late answers for another composer are dropped).
     pub gen: u64,
     /// The committed recipients of To, Cc and Bcc (a comma list, groups in RFC 5322 group
@@ -595,6 +608,7 @@ impl Composer {
             ghost_taken: None,
             title: title.to_string(),
             of: of.to_string(),
+            source_row_id: None,
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
             fields,
             body,
@@ -635,6 +649,7 @@ impl Composer {
             from_id: String::new(),
             from_note: None,
             saved_without_from: false,
+            last_editable_focus: None,
             gen: 0,
             recip: [crate::chips::commit("", &o.to), crate::chips::commit("", &o.cc), crate::chips::commit("", &o.bcc)],
             armed: None,
@@ -680,6 +695,14 @@ impl Composer {
         composer.sync_rich_preview();
         compose::sync_attachment_tray(composer.form().plain);
         composer
+    }
+
+    /// Row id to restore when putting a detached composer back into the main window: prefers the
+    /// qualified `source_row_id` (preserving shared/combined-mailbox routing), falling back to `of`.
+    pub fn restore_row_id(&self) -> Option<&str> {
+        self.source_row_id.as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!self.of.is_empty()).then_some(self.of.as_str()))
     }
 
     /// What is typed in a field (for a recipient field: not a chip yet).
@@ -2743,11 +2766,25 @@ impl Composer {
         Fld::ALL.into_iter().filter(|f| self.show_cc || !matches!(f, Fld::Cc | Fld::Bcc)).collect()
     }
 
-    /// The focus stops, in tab order.
-    pub fn stops(&self) -> Vec<Part> {
-        let mut v = vec![Part::Close];
-        if self.inline.is_some() { v.push(Part::PopOut); }
-        if self.writing_enabled { v.push(Part::Ai); }
+        /// The focus stops, in tab order.
+    pub fn stops(&self) -> Vec<Part> { self.stops_for(false) }
+
+    /// Records `part` as the last editable focus target if it accepts text input.
+    pub fn remember_editable_focus(&mut self, part: Part) {
+        if matches!(part, Part::Field(_) | Part::Body | Part::Find | Part::OverName | Part::OverAddr) {
+            self.last_editable_focus = Some(part);
+        }
+    }
+
+    /// The focus stops, in tab order (`popped_out`: the draft is in its own window, whose title
+    /// row owns Close, Put back and AI).
+    pub fn stops_for(&self, popped_out: bool) -> Vec<Part> {
+        let mut v = Vec::new();
+        if !popped_out {
+            v.push(Part::Close);
+            if popout_supported() { v.push(Part::PopOut); }
+            if self.writing_enabled { v.push(Part::Ai); }
+        }
         if self.over.is_some() {
             if !self.sub_address_edit { v.push(Part::OverName); }
             v.extend([Part::OverAddr, Part::OverDone, Part::OverCancel]);
@@ -3718,6 +3755,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
 }
 
 /// How it is drawn this frame.
+#[derive(Default)]
 pub struct Look {
     pub focus: Option<Part>,
     pub ring: bool,
@@ -3725,6 +3763,8 @@ pub struct Look {
     pub pressed: Option<Part>,
     pub caret_on: bool,
     pub high_contrast: bool,
+    /// The composer is open in its own top-level window (no inline header card or inner title bar).
+    pub popped_out: bool,
 }
 
 /// The label column of a form row (kit `.cfield > .k`).
@@ -3857,17 +3897,29 @@ fn file_tile(badge: &str) -> (Rgb, &'static str) {
     }
 }
 
+/// The glyph matching a draft's kind (tab, composer header, dock chip).
+pub fn title_glyph(title: &str, of: &str) -> &'static str {
+    match title {
+        "Reply all" => icons::REPLY_ALL,
+        "Forward" => icons::FWD,
+        "Reply" => icons::REPLY,
+        _ if !of.is_empty() => icons::REPLY,
+        _ => icons::EDIT,
+    }
+}
+
 /// The inline reply's compact header over the card (kit: 10 px above and below a 24 px avatar).
 const INLINE_HEAD_H: f32 = 45.0;
-/// Glyphs the icon set lacks (16 grid): pop out to the full pane, the priority flag.
-const POP_OUT: &str = "M9.5 2.5h4v4M13.5 2.5L9 7M6.5 13.5h-4v-4M2.5 13.5L7 9";
+/// Glyphs the icon set lacks (16 grid): templates, priority flag.
 const TEMPLATE_ICON: &str = "M8 1l1.5 4.5L14 7l-4.5 1.5L8 13 6.5 8.5 2 7l4.5-1.5L8 1zM13 10v5m-2.5-2.5h5";
 const FLAG: &str = "M3.5 14V2.5M3.5 3h8l-2 3 2 3h-8";
 
 /// Draws the composer in `area`: all of it, or (an inline reply) the message's compact header and
-/// the form as a card under it (`docs/mockups/compose-inline.html`).
+/// the form as a card under it (`docs/mockups/compose-inline.html`). When `look.popped_out` is
+/// true, draws the form edge-to-edge inside the draft's own window while keeping `c.inline` intact
+/// for Put back.
 pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
-    let Some(h) = c.inline.clone() else { return draw_form(p, cols, m, area, c, look) };
+    let Some(h) = c.inline.clone().filter(|_| !look.popped_out) else { return draw_form(p, cols, m, area, c, look) };
     let pal = &cols.pal;
     p.fill(area, pal.page);
     let bar = Rect::new(area.x, area.y, area.w, INLINE_HEAD_H);
@@ -3913,30 +3965,51 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     bare.field = pal.page;
     bare.line = pal.page;
     let (x, w) = (area.x, area.w.max(200.0));
-    // ---- the head: the pencil, what it is, and the way out (the draft is kept)
+    // ---- the head: the kind icon, title, optional AI, Pop out, and Close (the draft is kept).
+    // When popped out into its own window, the window's title row carries these controls instead.
     let mut y = area.y;
-    let head_glyph = match (c.inline.is_some(), c.title.as_str()) { (false, _) => icons::EDIT, (_, "Reply all") => icons::REPLY_ALL, (_, "Forward") => icons::FWD, _ => icons::REPLY };
-    p.icon(head_glyph, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
-    p.text(Face::Semibold, m.text, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
-    let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
-    button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
-    p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
-    c.parts.push((Part::Close, cr));
-    if c.inline.is_some() {
-        // write in the full pane (kit: the expand button left of the close)
-        let pr = Rect::new(cr.x - 4.0 - ICON_BTN, cr.y, ICON_BTN, ICON_BTN);
-        button::draw(p, pal, pr, "", button::Kind::Subtle, lk(Part::PopOut));
-        p.icon(POP_OUT, 16.0, pr.cx(), pr.cy(), pal.text);
-        c.parts.push((Part::PopOut, pr));
+    if !look.popped_out {
+        let head_glyph = title_glyph(&c.title, &c.of);
+        let head_ink = if c.inline.is_some() { pal.muted } else { pal.accent };
+        p.icon(head_glyph, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, head_ink);
+        let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
+        button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
+        p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
+        c.parts.push((Part::Close, cr));
+        // Pop out: subtle small labeled button (icon + "Pop out"), falling back to icon-only on
+        // very tight widths so the title and AI button never collide at 520 px / 150% text.
+        // Only shown on platforms that support a separate compose window.
+        let title_x = x + 16.0 + 16.0 + 8.0;
+        let mut right_edge = cr.x - 4.0;
+        if popout_supported() {
+            let pop_label = "Pop out";
+            let pop_tw = p.measure(Face::Ui, m.text_small, pop_label).ceil();
+            let pop_full_w = 8.0 + 14.0 + 6.0 + pop_tw + 10.0;
+            let ai_w = if c.writing_enabled { 44.0 + 4.0 } else { 0.0 };
+            let show_pop_label = cr.x - 4.0 - pop_full_w - ai_w - title_x >= 80.0;
+            let pop_w = if show_pop_label { pop_full_w } else { ICON_BTN };
+            let pr = Rect::new(cr.x - 4.0 - pop_w, cr.y, pop_w, ICON_BTN);
+            let pop_ink = if busy { pal.faint } else { pal.text };
+            button::draw(p, pal, pr, "", button::Kind::Subtle, lk(Part::PopOut));
+            if show_pop_label {
+                p.icon(icons::EXTERNAL, 14.0, pr.x + 8.0 + 7.0, pr.cy(), pop_ink);
+                p.text(Face::Ui, m.text_small, pr.x + 8.0 + 14.0 + 6.0, pr.cy(), pop_label, pop_ink, pop_tw + 1.0);
+            } else {
+                p.icon(icons::EXTERNAL, 15.0, pr.cx(), pr.cy(), pop_ink);
+            }
+            c.parts.push((Part::PopOut, pr));
+            right_edge = pr.x - 4.0;
+        }
+        if c.writing_enabled {
+            let rect = Rect::new(right_edge - 44.0, cr.y, 44.0, cr.h);
+            button::draw(p, pal, rect, "AI", button::Kind::Subtle, lk(Part::Ai));
+            c.parts.push((Part::Ai, rect));
+            right_edge = rect.x - 4.0;
+        }
+        p.text(Face::Semibold, m.text, title_x, y + HEAD_H / 2.0, &c.title, pal.text, (right_edge - title_x - 4.0).max(0.0));
+        y += HEAD_H;
+        hairline(p, pal, x, y - 1.0, w);
     }
-    if c.writing_enabled {
-        let right = cr.x - if c.inline.is_some() { ICON_BTN + 8.0 } else { 4.0 };
-        let rect = Rect::new(right - 44.0, cr.y, 44.0, cr.h);
-        button::draw(p, pal, rect, "AI", button::Kind::Subtle, lk(Part::Ai));
-        c.parts.push((Part::Ai, rect));
-    }
-    y += HEAD_H;
-    hairline(p, pal, x, y - 1.0, w);
     let label_x = x + ROW_PAD;
     let label_w = LABEL_W.max(p.measure(Face::Ui, m.text, "Subject").ceil());
     let x0 = label_x + label_w + 8.0;
@@ -4655,7 +4728,7 @@ mod tests {
     }
 
     fn review_look(focus: Part) -> Look {
-        Look { focus: Some(focus), ring: false, hover: None, pressed: None, caret_on: false, high_contrast: false }
+        Look { focus: Some(focus), ..Default::default() }
     }
 
     fn review_suggestions(c: &mut Composer) {
@@ -8865,9 +8938,19 @@ mod tests {
         assert!(o.html.is_none(), "plainTextMode sends text only, inline too");
         assert!(o.text.contains("Thanks") && o.text.contains("> older"));
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
-        // the inline reply has the pop out right after Close in the tab order
-        assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
-        assert!(!opened_reply(&reply_msg()).stops().contains(&Part::PopOut));
+        // Both an inline reply and a full composer offer Pop out right after Close in tab order
+        // where separate compose windows are supported (Windows); elsewhere Pop out is omitted.
+        // Once popped out into its own window, the window title row owns Close and Pop out / Put back.
+        if popout_supported() {
+            assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
+            assert_eq!(opened_reply(&reply_msg()).stops()[..2], [Part::Close, Part::PopOut]);
+        } else {
+            assert_eq!(c.stops()[0], Part::Close);
+            assert!(!c.stops().contains(&Part::PopOut));
+            assert!(!opened_reply(&reply_msg()).stops().contains(&Part::PopOut));
+        }
+        assert!(!c.stops_for(true).contains(&Part::PopOut));
+        assert!(!c.stops_for(true).contains(&Part::Close));
     }
 
     /// "Request read receipts by default" and "Request delivery notifications by default" start the

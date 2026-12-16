@@ -995,12 +995,72 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// The picker's rect, over the composer.
-    fn picker_rect(&self, f: &Frame) -> Rect {
-        let c = f.content;
+    /// The picker's rect, over `c`.
+    pub(super) fn picker_rect_in(&self, c: Rect) -> Rect {
         let w = (c.w - 48.0).clamp(0.0, 760.0);
         let h = (c.h - 48.0).clamp(0.0, 560.0);
         Rect::new((c.cx() - w / 2.0).round(), (c.cy() - h / 2.0).round(), w, h)
+    }
+
+    /// The picker's rect, over the composer.
+    fn picker_rect(&self, f: &Frame) -> Rect { self.picker_rect_in(f.content) }
+
+    /// Events for the Attach from Files picker inside a popped-out compose window.
+    pub(super) fn files_picker_event_in(&mut self, cx: &mut Cx<'_, Msg>, content: Rect, event: &Event) -> bool {
+        if self.composer.is_none() { self.files.picker = None; }
+        let area = self.picker_rect_in(content);
+        let Some(page) = self.files.picker.as_mut() else { return false };
+        if crate::ui::textin::before(cx, page, true, event) { cx.request_redraw_all(); return true; }
+        let act = match *event {
+            Event::PointerMove { x, y } => {
+                let _ = page.pointer_move_redraw(x, y);
+                let mine = area.contains(x, y) || content.contains(x, y);
+                if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }
+                return mine;
+            }
+            Event::Press { x, y, button: Button::Left, clicks } if area.contains(x, y) => {
+                self.status.clear();
+                self.focus.focus(Fid::Files);
+                self.focus.pointer_used();
+                let at = crate::ui::textin::Fields::text_at(&*page, x, y);
+                let a = page.press(x, y, clicks.min(3) as u8, cx.mods());
+                crate::ui::textin::after_press(cx, page, at, true, event);
+                a
+            }
+            Event::Press { x, y, button: Button::Right, .. } if area.contains(x, y) && crate::ui::textin::Fields::text_at(&*page, x, y).is_some() => {
+                self.focus.focus(Fid::Files);
+                self.focus.pointer_used();
+                let at = crate::ui::textin::Fields::text_at(&*page, x, y);
+                crate::ui::textin::after_press(cx, page, at, true, event);
+                Act::Redraw
+            }
+            Event::Press { x, y, .. } if content.contains(x, y) && !area.contains(x, y) => Act::Cancel,
+            Event::Press { x, y, .. } if area.contains(x, y) => return true,
+            Event::Release { x, y, button: Button::Left } => {
+                let a = page.release(x, y);
+                if a == Act::None && !area.contains(x, y) { return false; }
+                a
+            }
+            Event::PressLost { .. } | Event::Focus(false) => { page.cancel_drag(); return false; }
+            Event::Wheel { dy, .. } if area.contains(self.pointer.0, self.pointer.1) => {
+                if !page.details_cover(self.pointer.0, self.pointer.1) { let _ = page.wheel(-dy); }
+                return true;
+            }
+            Event::Key(ref k) => {
+                let Some(name) = k.name.clone() else { return false };
+                if matches!(name, KeyName::F(6)) { return false; }
+                if k.repeat && matches!(name, KeyName::Delete | KeyName::Enter | KeyName::Space) { return true; }
+                page.key(&name, k.mods, k.text.as_deref())
+            }
+            Event::Text(ref t) => {
+                let Some(c) = t.chars().next() else { return true };
+                page.key(&KeyName::Char(c), Mods::default(), Some(t))
+            }
+            _ => return false,
+        };
+        if act == Act::Unused { return true; }
+        self.files_act(cx, act);
+        true
     }
 
     /// The Files view's and the picker's events; false for what is not theirs.
@@ -1008,7 +1068,7 @@ impl Shell {
         // the picker goes with the composer it was opened for
         if self.composer.is_none() { self.files.picker = None; }
         let f = self.frame(cx);
-        let (area, picker) = if self.files.picker.is_some() && self.view == RailItem::Mail && self.composer.is_some() {
+        let (area, picker) = if self.files.picker.is_some() && self.view == RailItem::Mail && self.composer_in_main() {
             (self.picker_rect(&f), true)
         } else if self.view == RailItem::Files && self.files.page.is_some() {
             // the sidebar is the page's too (folded, the strip's unfold button stays the shell's)
@@ -1361,10 +1421,15 @@ impl Shell {
 
     /// The picker over the composer.
     pub(super) fn draw_files_picker(&mut self, p: &mut Painter, f: &Frame, focused: bool) {
+        self.draw_files_picker_in(p, f.content, focused);
+    }
+
+    /// The picker over `content` (main window content or popped-out composer body).
+    pub(super) fn draw_files_picker_in(&mut self, p: &mut Painter, content: Rect, focused: bool) {
         let pal = self.col.pal;
         let m = self.m;
-        let r = self.picker_rect(f);
-        p.fill_a(f.content, [0, 0, 0], 0.35);
+        let r = self.picker_rect_in(content);
+        p.fill_a(content, [0, 0, 0], 0.35);
         crate::ui::elevation::high(p, r, 10.0, pal.dark);
         let clip = p.clip(r);
         if let Some(page) = self.files.picker.as_mut() { page.draw_pick(p, &pal, r, m.text, m.text_small, focused); }

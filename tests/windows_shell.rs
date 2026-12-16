@@ -625,3 +625,997 @@ fn sg9_sg10_compact_sidebar_user_folder_click_and_keyboard_traversal() {
     test.send("key Enter");
     assert_eq!(test.state("shell")["folded"], true, "Enter explicitly activates and folds compact sidebar");
 }
+
+fn composer_state(io: &mut BufReader<TcpStream>) -> Value {
+    let raw = command(io, "composer state");
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("composer state not json ({e}): {raw}"))
+}
+
+#[test]
+fn popout_detached_send_button_works_outside_main_reader_rect() {
+    let mut test = PointerDemo::start();
+    // Shrink the main window so its reader rect does NOT cover the 640x640 detached window's Send button.
+    test.send("resize 520 480");
+    test.repaint();
+    test.send("composer new");
+    test.send("composer set to ada@example.com");
+    test.send("composer set subject Detached send test");
+    test.send("composer set body Hello from detached window");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    let st = composer_state(&mut test.io);
+    assert_eq!(st["popout"], true);
+    let send = st["send_rect"].as_object().expect("detached Send button laid out");
+    let sx = send["x"].as_f64().unwrap() + send["w"].as_f64().unwrap() * 0.5;
+    let sy = send["y"].as_f64().unwrap() + send["h"].as_f64().unwrap() * 0.5;
+    assert!(sy > 480.0, "detached Send button ({sy}) must sit outside main window height (480)");
+
+    assert_eq!(command(&mut test.io, &format!("composer popout-click {sx:.1} {sy:.1}")), "ok");
+    // Sending closes the composer (demo mode completes send immediately).
+    let after = composer_state(&mut test.io);
+    assert_eq!(after["open"], false, "detached Send button must send and close composer: {after}");
+    assert_eq!(after["status"], "Demo: Message sent.");
+}
+
+#[test]
+fn popout_close_refused_during_queued_send_and_scheduled_send_behind_autosave() {
+    for scheduled in [false, true] {
+        let mut test = PointerDemo::start();
+        test.send("composer new");
+        test.send("composer set to ada@example.com");
+        test.send("composer set subject Queued send guard");
+        test.send("composer set body Important message");
+        assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+        // Hold an in-flight autosave, then trigger Send (Ctrl+Enter) or Schedule behind it.
+        assert_eq!(command(&mut test.io, "composer autosave-hold"), "ok");
+        let expected_at = if scheduled {
+            let reply = command(&mut test.io, "composer queue-schedule 1893456000000");
+            assert_eq!(reply, "ok 1893456000000");
+            Some(1_893_456_000_000_i64)
+        } else {
+            assert_eq!(command(&mut test.io, "composer popout-key Ctrl+Enter"), "ok");
+            None
+        };
+        let st = composer_state(&mut test.io);
+        assert!(st["busy"].is_string(), "queued send/schedule sets busy state: {st}");
+
+        // Attempt to close the detached window while send/schedule is queued behind autosave:
+        // must be refused so Queued::Send / Queued::Schedule is not overwritten by Queued::Save(true).
+        assert_eq!(command(&mut test.io, "composer popout-close"), "ok");
+        let after_close = composer_state(&mut test.io);
+        assert_eq!(after_close["popout"], true, "close during queued send must not close popout");
+        assert!(after_close["busy"].is_string(), "queued send busy state preserved");
+
+        // Now finish the held autosave: the queued Send / Schedule must run and produce exactly
+        // one accepted outgoing message with the expected contents and scheduled time (T1).
+        assert_eq!(command(&mut test.io, "composer autosave-finish"), "ok");
+        let done = composer_state(&mut test.io);
+        assert_eq!(
+            done["open"],
+            false,
+            "queued send (scheduled={scheduled}) must still execute after autosave finishes: {done}"
+        );
+        let outbox: Value = serde_json::from_str(&command(&mut test.io, "composer outbox")).unwrap();
+        let accepted = outbox["accepted"].as_array().expect("accepted array");
+        assert_eq!(accepted.len(), 1, "expected exactly one accepted send (scheduled={scheduled}): {outbox}");
+        assert_eq!(outbox["drafts"], 0, "close must not have converted the send into a draft save: {outbox}");
+        assert_eq!(accepted[0]["to"], "ada@example.com");
+        assert_eq!(accepted[0]["subject"], "Queued send guard");
+        assert!(
+            accepted[0]["text"].as_str().unwrap_or("").contains("Important message"),
+            "outgoing body must match: {outbox}"
+        );
+        let sent_line = outbox["sent"][0].as_str().unwrap_or("");
+        if let Some(at) = expected_at {
+            assert_eq!(accepted[0]["send_at"], at, "scheduled timestamp must be preserved: {outbox}");
+            assert!(sent_line.contains(&format!("at={at}")), "sent summary missing scheduled time: {sent_line}");
+        } else {
+            assert!(accepted[0]["send_at"].is_null(), "immediate send must have no send_at: {outbox}");
+            assert!(sent_line.contains("at=0"), "immediate send must record at=0: {sent_line}");
+        }
+    }
+}
+
+#[test]
+fn popout_and_putback_preserve_focus_selection_undo_and_restore_origin_folder() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    test.send("tool reply");
+    test.send("composer focus-part body");
+    test.send("composer set body Hi Hana, twenty minutes works.");
+    test.send("composer insert-body  Let us confirm.");
+    let body_now = composer_state(&mut test.io)["body"].as_str().unwrap().to_string();
+    let start = body_now.find("twenty minutes").expect("target text in body");
+    let end = start + "twenty minutes".len();
+    test.send(&format!("composer select-body {start} {end}"));
+    assert_eq!(composer_state(&mut test.io)["selected_text"], "twenty minutes");
+
+    // Simulate clicking the docked Pop out button (which leaves main-window focus on CPart::PopOut).
+    test.send("composer focus-part popout");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    let st = composer_state(&mut test.io);
+    assert_eq!(st["popout"], true);
+    assert_eq!(st["popout_focus"], "Shell(Comp(Body))", "Pop out must restore last editable focus, not CPart::PopOut");
+    assert_eq!(st["selected_text"], "twenty minutes", "selection survives real pop_out_composer");
+
+    // Browse to another folder in the main window while the reply is popped out.
+    test.send("folder a0-projects");
+    assert_eq!(test.state("shell")["folder"], "a0-projects");
+
+    // Real put_back_composer must restore originating folder + answered message, focus, selection, and undo.
+    assert_eq!(command(&mut test.io, "composer putback"), "ok");
+    let after = composer_state(&mut test.io);
+    assert_eq!(after["popout"], false);
+    assert_eq!(after["focus"], "Comp(Body)", "Put back restores editable focus");
+    assert_eq!(after["selected_text"], "twenty minutes", "selection survives real put_back_composer");
+    assert_eq!(test.state("shell")["reader_id"], HANA, "Put back restores answered message context");
+
+    // Ctrl+Z still reverts the pre-move edit after both transitions.
+    test.send("key Ctrl+z");
+    let body_after_undo = composer_state(&mut test.io)["body"].as_str().unwrap_or("").to_string();
+    assert!(!body_after_undo.contains("Let us confirm."), "undo reverted pre-move edit: {body_after_undo:?}");
+}
+
+#[test]
+fn popout_autosave_runs_while_main_window_is_hidden() {
+    let mut test = PointerDemo::start();
+    test.send("composer new");
+    test.send("composer focus-part body");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    // Close the main window while the detached compose window stays open.
+    test.send("close-window");
+    let st = composer_state(&mut test.io);
+    assert_eq!(st["popout"], true);
+    assert_eq!(st["main_closed"], true, "main window closed while draft stays open");
+    let outbox_before: Value = serde_json::from_str(&command(&mut test.io, "composer outbox")).unwrap();
+    assert_eq!(outbox_before["drafts"], 0, "fresh untouched draft should not be saved yet");
+
+    // T2: edit the detached draft through real popout input while the main window is hidden, then
+    // wait for the real Timer::Autosave debounce (QUIET = 2s, TICK = 500ms) to save it.
+    assert_eq!(command(&mut test.io, "composer popout-text Hidden main timer save"), "ok");
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut saved = composer_state(&mut test.io);
+    let mut outbox = outbox_before;
+    while Instant::now() < deadline {
+        saved = composer_state(&mut test.io);
+        outbox = serde_json::from_str(&command(&mut test.io, "composer outbox")).unwrap();
+        if outbox["drafts"].as_u64().unwrap_or(0) >= 1 && saved["draft_saved"] == true {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    assert!(
+        outbox["drafts"].as_u64().unwrap_or(0) >= 1 && saved["draft_saved"] == true,
+        "timer-driven autosave did not save while main window was hidden: state={saved} outbox={outbox}"
+    );
+    assert!(
+        saved["save_note"].as_str().unwrap_or("").starts_with("Draft saved"),
+        "timer-driven autosave must update save_note: {saved}"
+    );
+    assert_eq!(saved["main_closed"], true, "main window stays hidden during detached autosave");
+}
+
+#[test]
+fn popout_failed_native_creation_keeps_composer_docked() {
+    let (_demo, mut io) = start_demo_with_options(None, "mockups", &[
+        ("MDMAIL_TEST_FAIL_POPOUT_NATIVE", "1"),
+    ]);
+    assert!(command(&mut io, "composer new").starts_with("ok"));
+    let reply = command(&mut io, "composer popout");
+    assert!(reply.starts_with("error "), "failed native creation must report error: {reply}");
+    let st = composer_state(&mut io);
+    assert_eq!(st["popout"], false, "composer must stay docked when native creation fails");
+}
+
+#[test]
+fn popout_tab_accepts_recipient_suggestion_and_drop_routing_isolates_windows() {
+    let mut test = PointerDemo::start();
+    test.send("composer new");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    // M5: typing a prefix in To opens suggestions; Down highlights the first match and Tab in the
+    // detached window must accept it into a chip instead of jumping focus away.
+    test.send("composer focus-part to");
+    test.send("composer type to ha");
+    assert_eq!(command(&mut test.io, "composer popout-key Down"), "ok");
+    let before_tab = composer_state(&mut test.io);
+    assert_eq!(before_tab["sugg_open"], true, "recipient suggestion popup open: {before_tab}");
+    assert_eq!(before_tab["highlight"], 1, "Down advances highlight to second suggestion: {before_tab}");
+    assert_eq!(before_tab["to_chips"], 0);
+
+    assert_eq!(command(&mut test.io, "composer popout-key Tab"), "ok");
+    let after_tab = composer_state(&mut test.io);
+    assert_eq!(after_tab["to_chips"], 1, "Tab must accept the recipient suggestion in detached window: {after_tab}");
+    assert_eq!(after_tab["popout_focus"], "Shell(Comp(Field(To)))", "focus stays in To after accepting suggestion");
+
+    // With no suggestion open, Tab advances focus to the next stop.
+    assert_eq!(command(&mut test.io, "composer popout-key Tab"), "ok");
+    let after_next_tab = composer_state(&mut test.io);
+    assert_ne!(after_next_tab["popout_focus"], "Shell(Comp(Field(To)))", "Tab traverses focus when no suggestion is open");
+
+    // M7: detached drop refuses wrong generation, accepts valid generation, and main window reader
+    // drop does NOT attach to the detached draft.
+    let gen = after_next_tab["gen"].as_u64().unwrap();
+    let sample = "docs/mockups/assets/team-offsite.ics";
+    let wrong_gen = command(&mut test.io, &format!("composer popout-drop-gen {} {sample}", gen + 99));
+    assert!(wrong_gen.starts_with("refused:"), "mismatched draft generation must be refused: {wrong_gen}");
+    assert_eq!(composer_state(&mut test.io)["att_count"], 0);
+
+    let ok_drop = command(&mut test.io, &format!("composer popout-drop {sample}"));
+    assert_eq!(ok_drop, "ok");
+    assert_eq!(composer_state(&mut test.io)["att_count"], 1, "valid detached drop attaches file");
+
+    // Dropping onto the main window's reader while the draft is popped out must NOT attach to the
+    // detached draft (att_count stays 1, does not become 2).
+    assert_eq!(command(&mut test.io, &format!("drop-reader {sample}")), "ok");
+    assert_eq!(composer_state(&mut test.io)["att_count"], 1, "main-window reader drop must not attach to detached draft");
+}
+
+#[test]
+fn popout_putback_restores_message_beyond_first_page_without_stealing_focus() {
+    // M4a + M4b: demo=1 has 1,800 Inbox messages (page size 50), so a0-inbox-m60 is beyond the
+    // cached first page. Put back must still restore it by id without declaring it missing and
+    // must keep keyboard focus in the editor when page 2 arrives and selects its row.
+    let (_demo, mut io) = start_demo_with_data(None, "1");
+    // Load page 2 of Inbox so a0-inbox-m60 is reachable, open it, reply, pop out.
+    assert!(command(&mut io, "scroll-list 5000").starts_with("ok "));
+    assert_eq!(command(&mut io, "open a0-inbox-m60"), "ok a0-inbox-m60");
+    assert!(command(&mut io, "tool reply").starts_with("ok"));
+    assert_eq!(command(&mut io, "composer focus-part body"), "ok");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+
+    // Browse to another folder while detached, then Put back: Inbox's cached page 1 (0..50) loads
+    // synchronously without a0-inbox-m60.
+    assert_eq!(command(&mut io, "folder a0-projects"), "ok");
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+
+    let comp = composer_state(&mut io);
+    assert_eq!(comp["popout"], false);
+    assert_eq!(comp["focus"], "Comp(Body)", "Put back keeps focus in composer body");
+    let shell: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+    let reader: Value = serde_json::from_str(&command(&mut io, "reader")).unwrap();
+    assert_eq!(shell["folder"], "a0-inbox", "Put back restored Inbox folder");
+    assert_eq!(reader["id"], "a0-inbox-m60", "answered message beyond first page restored by id: {reader}");
+    let status = shell["status"].as_str().unwrap_or("");
+    assert!(
+        !status.contains("could not be found") && !status.contains("no longer available"),
+        "existing page-2 message must not be declared missing: {status:?}"
+    );
+
+    // When page 2 is loaded, the pending composer restore selects a0-inbox-m60 in the list while
+    // leaving keyboard focus in the composer body (M4b).
+    assert!(command(&mut io, "scroll-list 5000").starts_with("ok "));
+    let after_page: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+    let comp_after = composer_state(&mut io);
+    assert_eq!(after_page["selected"], json!(["a0-inbox-m60"]), "row selected once its page lands: {after_page}");
+    assert_eq!(comp_after["focus"], "Comp(Body)", "loading page must not steal focus from editor: {comp_after}");
+}
+
+#[test]
+fn popout_detached_send_partial_delivery_warning_reopens_main_window() {
+    // S2: with close-to-tray off and the main window closed, sending a detached draft that yields
+    // a partial-delivery warning must reopen the main window to show the warning instead of exiting.
+    let (mut demo, mut io) = start_demo(None);
+    assert_eq!(command(&mut io, "close-to-tray off"), "ok");
+    assert_eq!(command(&mut io, "composer new"), "ok");
+    assert_eq!(command(&mut io, "composer set to ada@example.com"), "ok");
+    assert_eq!(command(&mut io, "composer set subject Partial warning test"), "ok");
+    assert_eq!(command(&mut io, "composer set body Hello"), "ok");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+
+    assert_eq!(command(&mut io, "close-window"), "ok");
+    assert_eq!(composer_state(&mut io)["main_closed"], true);
+    assert_eq!(
+        command(&mut io, "composer send-warning Some recipients were refused: bad@example.com."),
+        "ok"
+    );
+    assert_eq!(command(&mut io, "composer popout-key Ctrl+Enter"), "ok");
+
+    // Process stays alive, main window is visible again, and the warning is on the status bar.
+    assert!(demo.0.try_wait().unwrap().is_none(), "app must not auto-exit and drop a partial-delivery warning");
+    let desk: Value = serde_json::from_str(&command(&mut io, "desk")).unwrap();
+    assert_eq!(desk["hidden"], false, "main window must reopen to display delivery warning: {desk}");
+    let after = composer_state(&mut io);
+    assert_eq!(after["open"], false);
+    assert!(
+        after["status"].as_str().unwrap_or("").contains("Some recipients were refused: bad@example.com."),
+        "partial-delivery warning must be shown on status: {after}"
+    );
+}
+
+#[test]
+fn popout_putback_leaves_check_mode_without_moving_checks_to_answered_message() {
+    // M4d: checking another row while a reply is popped out and then putting the reply back must
+    // leave check mode cleanly (never leaving check mode active with the answered message checked).
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    assert!(command(&mut test.io, "tool reply").starts_with("ok"));
+    test.send("composer focus-part body");
+    assert_eq!(command(&mut test.io, "composer popout"), "ok");
+
+    // Check DELIA in the main list while the reply is popped out.
+    test.avatar(DELIA);
+    let checked = test.state("shell");
+    assert_eq!(checked["checks"], true, "checking DELIA enters check mode: {checked}");
+    assert_eq!(checked["selected"], json!([DELIA]));
+
+    // Put back: check mode must exit cleanly and selection must return to HANA without checks.
+    assert_eq!(command(&mut test.io, "composer putback"), "ok");
+    let after = test.state("shell");
+    assert_eq!(after["checks"], false, "put-back must exit check mode instead of moving check to HANA: {after}");
+    assert_eq!(after["selected"], json!([HANA]));
+    assert_eq!(after["reader_id"], HANA);
+    assert_eq!(composer_state(&mut test.io)["focus"], "Comp(Body)", "focus stays in docked reply");
+}
+
+#[test]
+fn popout_send_partial_delivery_warning_cancels_pending_explicit_quit() {
+    // S2a: if an explicit Quit is pending while a detached send is queued behind autosave and the
+    // send finishes with a partial-delivery warning, the pending quit must be cancelled so the
+    // warning is displayed in a visible window rather than exiting via quit_when_done().
+    let (mut demo, mut io) = start_demo(None);
+    assert_eq!(command(&mut io, "composer new"), "ok");
+    assert_eq!(command(&mut io, "composer set to ada@example.com"), "ok");
+    assert_eq!(command(&mut io, "composer set subject Quit warning test"), "ok");
+    assert_eq!(command(&mut io, "composer set body Hello"), "ok");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+
+    // Queue a send behind an in-flight autosave, arm a partial-delivery warning, and trigger Quit.
+    assert_eq!(command(&mut io, "composer autosave-hold"), "ok");
+    assert_eq!(command(&mut io, "composer popout-key Ctrl+Enter"), "ok");
+    let queued = composer_state(&mut io);
+    assert_eq!(queued["open"], true, "send must be queued behind autosave: {queued}");
+    assert!(queued["busy"].is_string(), "queued send sets busy: {queued}");
+    assert_eq!(
+        command(&mut io, "composer send-warning Some recipients were refused: bad@example.com."),
+        "ok"
+    );
+    assert_eq!(command(&mut io, "quit-request"), "ok");
+    let after_quit = composer_state(&mut io);
+    assert_eq!(after_quit["open"], true, "quit must wait for queued send: {after_quit}");
+
+    // Finish autosave so the queued send completes with the partial-delivery warning while quitting.
+    assert_eq!(command(&mut io, "composer autosave-finish"), "ok");
+    assert!(demo.0.try_wait().unwrap().is_none(), "pending explicit quit must be cancelled on delivery warning");
+    let desk: Value = serde_json::from_str(&command(&mut io, "desk")).unwrap();
+    assert_eq!(desk["hidden"], false, "main window must be visible to show delivery warning: {desk}");
+    let after = composer_state(&mut io);
+    assert_eq!(after["open"], false);
+    assert!(
+        after["status"].as_str().unwrap_or("").contains("Some recipients were refused: bad@example.com."),
+        "partial-delivery warning must stay visible: {after}"
+    );
+}
+
+struct MockJmapServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockJmapServer {
+    fn start(
+        username: &'static str,
+        primary_account: &'static str,
+        shared_account: Option<(&'static str, &'static str)>,
+        mailboxes: Vec<(String, Value)>,
+        emails: Vec<(String, Value)>,
+    ) -> Self {
+        use std::io::Read;
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mut accounts = serde_json::Map::new();
+            accounts.insert(primary_account.to_string(), json!({
+                "name": username,
+                "isPersonal": true,
+                "isReadOnly": false,
+                "accountCapabilities": {
+                    "urn:ietf:params:jmap:mail": {},
+                    "urn:ietf:params:jmap:submission": {}
+                }
+            }));
+            if let Some((shared_id, shared_name)) = shared_account {
+                accounts.insert(shared_id.to_string(), json!({
+                    "name": shared_name,
+                    "isPersonal": false,
+                    "isReadOnly": false,
+                    "accountCapabilities": {
+                        "urn:ietf:params:jmap:mail": {}
+                    }
+                }));
+            }
+            let session_json = json!({
+                "capabilities": {
+                    "urn:ietf:params:jmap:core": {
+                        "maxSizeUpload": 50000000,
+                        "maxConcurrentUpload": 4,
+                        "maxSizeRequest": 10000000,
+                        "maxConcurrentRequests": 4,
+                        "maxCallsInRequest": 32,
+                        "maxObjectsInGet": 500,
+                        "maxObjectsInSet": 500,
+                        "collationAlgorithms": []
+                    },
+                    "urn:ietf:params:jmap:mail": {},
+                    "urn:ietf:params:jmap:submission": {}
+                },
+                "accounts": accounts,
+                "primaryAccounts": {
+                    "urn:ietf:params:jmap:mail": primary_account,
+                    "urn:ietf:params:jmap:submission": primary_account
+                },
+                "username": username,
+                "apiUrl": format!("http://127.0.0.1:{port}/jmap"),
+                "downloadUrl": format!("http://127.0.0.1:{port}/download/{{accountId}}/{{blobId}}/{{name}}"),
+                "uploadUrl": format!("http://127.0.0.1:{port}/upload/{{accountId}}/"),
+                "eventSourceUrl": format!("http://127.0.0.1:{port}/events"),
+                "state": "s0"
+            });
+
+            fn matches_filter(email: &Value, filter: &Value) -> bool {
+                if filter.is_null() { return true; }
+                if let Some(op) = filter["operator"].as_str() {
+                    let conds = filter["conditions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    return match op {
+                        "AND" => conds.iter().all(|c| matches_filter(email, c)),
+                        "OR" => conds.iter().any(|c| matches_filter(email, c)),
+                        "NOT" => !conds.iter().any(|c| matches_filter(email, c)),
+                        _ => true,
+                    };
+                }
+                if let Some(mb) = filter["inMailbox"].as_str() {
+                    if email["mailboxIds"][mb] != true { return false; }
+                }
+                if let Some(not_mb) = filter["inMailboxOtherThan"].as_array() {
+                    let excluded: Vec<&str> = not_mb.iter().filter_map(Value::as_str).collect();
+                    let in_other = email["mailboxIds"].as_object().is_some_and(|o| {
+                        o.iter().any(|(k, v)| *v == true && !excluded.contains(&k.as_str()))
+                    });
+                    if !in_other { return false; }
+                }
+                if let Some(kw) = filter["hasKeyword"].as_str() {
+                    if email["keywords"][kw] != true { return false; }
+                }
+                if let Some(hdr) = filter["header"].as_array() {
+                    if hdr.len() >= 2 && hdr[0].as_str().is_some_and(|h| h.eq_ignore_ascii_case("Message-ID")) {
+                        let want = hdr[1].as_str().unwrap_or("").trim().trim_start_matches('<').trim_end_matches('>');
+                        let hit = email["messageId"].as_array().is_some_and(|ids| {
+                            ids.iter().filter_map(Value::as_str)
+                                .any(|v| v.trim().trim_start_matches('<').trim_end_matches('>') == want)
+                        });
+                        if !hit { return false; }
+                    }
+                }
+                true
+            }
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(n) = stream.read(&mut chunk) {
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let head = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in head.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if buf.len() >= end + content_len { break; }
+                            }
+                        }
+                        let Some(end) = header_end else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]);
+                        let req_line = head.lines().next().unwrap_or("");
+                        let mut req_parts = req_line.split_whitespace();
+                        let method = req_parts.next().unwrap_or("");
+                        let path = req_parts.next().unwrap_or("");
+                        let body_bytes = &buf[end..buf.len().min(end + content_len)];
+
+                        let (status, resp_body) = if path == "/events" {
+                            ("404 Not Found", String::new())
+                        } else if method == "GET" && (path.contains("jmap") || path == "/") {
+                            ("200 OK", session_json.to_string())
+                        } else if method == "POST" && path == "/jmap" {
+                            let req: Value = serde_json::from_slice(body_bytes).unwrap_or_default();
+                            let calls = req["methodCalls"].as_array().cloned().unwrap_or_default();
+                            let mut responses: Vec<Value> = Vec::new();
+                            let mut query_ids: std::collections::HashMap<String, Vec<String>> = Default::default();
+                            let mut thread_email_ids: std::collections::HashMap<String, Vec<String>> = Default::default();
+
+                            for call in calls {
+                                let name = call[0].as_str().unwrap_or("");
+                                let args = &call[1];
+                                let cid = call[2].as_str().unwrap_or("0");
+                                let acct = args["accountId"].as_str().unwrap_or(primary_account);
+
+                                let res = match name {
+                                    "Mailbox/get" => {
+                                        let list: Vec<Value> = mailboxes.iter()
+                                            .filter(|(a, _)| a == acct)
+                                            .map(|(_, m)| m.clone())
+                                            .collect();
+                                        json!([name, {"accountId": acct, "state": "m1", "list": list, "notFound": []}, cid])
+                                    }
+                                    "Identity/get" => {
+                                        json!([name, {"accountId": acct, "state": "i1", "list": [{
+                                            "id": format!("id-{acct}"),
+                                            "name": username,
+                                            "email": username,
+                                            "textSignature": "",
+                                            "htmlSignature": ""
+                                        }], "notFound": []}, cid])
+                                    }
+                                    "Email/query" => {
+                                        let filter = &args["filter"];
+                                        let ids: Vec<String> = emails.iter()
+                                            .filter(|(a, m)| a == acct && matches_filter(m, filter))
+                                            .filter_map(|(_, m)| m["id"].as_str().map(String::from))
+                                            .collect();
+                                        query_ids.insert(cid.to_string(), ids.clone());
+                                        json!([name, {
+                                            "accountId": acct,
+                                            "queryState": "q1",
+                                            "canCalculateChanges": false,
+                                            "position": 0,
+                                            "ids": ids,
+                                            "total": ids.len()
+                                        }, cid])
+                                    }
+                                    "Thread/get" => {
+                                        let requested: Vec<String> = if let Some(arr) = args["ids"].as_array() {
+                                            arr.iter().filter_map(Value::as_str).map(String::from).collect()
+                                        } else if let Some(ref_of) = args["#ids"]["resultOf"].as_str() {
+                                            query_ids.get(ref_of).cloned().unwrap_or_default().into_iter().filter_map(|eid| {
+                                                emails.iter().find(|(a, m)| a == acct && m["id"] == eid)
+                                                    .and_then(|(_, m)| m["threadId"].as_str().map(String::from))
+                                            }).collect()
+                                        } else {
+                                            vec![]
+                                        };
+                                        let mut list = Vec::new();
+                                        let mut all_eids = Vec::new();
+                                        for tid in requested {
+                                            let eids: Vec<String> = emails.iter()
+                                                .filter(|(a, m)| a == acct && m["threadId"] == tid)
+                                                .filter_map(|(_, m)| m["id"].as_str().map(String::from))
+                                                .collect();
+                                            all_eids.extend(eids.clone());
+                                            list.push(json!({"id": tid, "emailIds": eids}));
+                                        }
+                                        thread_email_ids.insert(cid.to_string(), all_eids);
+                                        json!([name, {"accountId": acct, "state": "t1", "list": list, "notFound": []}, cid])
+                                    }
+                                    "Email/get" => {
+                                        let ids: Vec<String> = if let Some(arr) = args["ids"].as_array() {
+                                            arr.iter().filter_map(Value::as_str).map(String::from).collect()
+                                        } else if let Some(ref_of) = args["#ids"]["resultOf"].as_str() {
+                                            let path = args["#ids"]["path"].as_str().unwrap_or("");
+                                            if path.contains("emailIds") {
+                                                thread_email_ids.get(ref_of).cloned().unwrap_or_default()
+                                            } else {
+                                                query_ids.get(ref_of).cloned().unwrap_or_default()
+                                            }
+                                        } else {
+                                            emails.iter().filter(|(a, _)| a == acct)
+                                                .filter_map(|(_, m)| m["id"].as_str().map(String::from))
+                                                .collect()
+                                        };
+                                        let mut list = Vec::new();
+                                        let mut not_found = Vec::new();
+                                        for id in ids {
+                                            if let Some((_, m)) = emails.iter().find(|(a, m)| a == acct && m["id"] == id) {
+                                                list.push(m.clone());
+                                            } else {
+                                                not_found.push(id);
+                                            }
+                                        }
+                                        json!([name, {"accountId": acct, "state": "e1", "list": list, "notFound": not_found}, cid])
+                                    }
+                                    "Email/set" => {
+                                        json!([name, {"accountId": acct, "oldState": "e1", "newState": "e2", "created": {}, "updated": {}, "destroyed": []}, cid])
+                                    }
+                                    _ => {
+                                        json!([name, {"accountId": acct, "state": "s0", "list": [], "notFound": []}, cid])
+                                    }
+                                };
+                                responses.push(res);
+                            }
+                            ("200 OK", json!({"methodResponses": responses, "sessionState": "s0"}).to_string())
+                        } else {
+                            ("200 OK", "{}".to_string())
+                        };
+
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(), resp_body
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { port, stop, handle: Some(handle) }
+    }
+
+    fn url(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
+}
+
+impl Drop for MockJmapServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() { let _ = h.join(); }
+    }
+}
+
+fn start_live_app(scratch: &Path) -> (Demo, BufReader<TcpStream>) {
+    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let mut app = Command::new(env!("CARGO_BIN_EXE_mdmail"));
+    app
+        .env("MDMAIL_PROFILE", format!("test-live-{}-{port}", std::process::id()))
+        .env("MDMAIL_AUTOMATION", "1")
+        .env("MDMAIL_AUTOMATION_PORT", port.to_string())
+        .env("APPDATA", scratch)
+        .env("LOCALAPPDATA", scratch)
+        .env("MDMAIL_SHOTS_DIR", scratch)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(0x08000000);
+    let mut demo = Demo(app.spawn().unwrap(), None);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut io = loop {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            break BufReader::new(stream);
+        }
+        assert!(demo.0.try_wait().unwrap().is_none(), "live app quit during startup");
+        assert!(Instant::now() < deadline, "live app automation port never opened");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let reply = command(&mut io, "desk");
+        if reply.starts_with('{') { break; }
+        assert!(Instant::now() < ready_deadline, "live app never became ready: {reply:?}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    (demo, io)
+}
+
+fn mock_email(id: &str, mailbox: &str, subject: &str, from: &str, body: &str, msg_id: &str) -> Value {
+    json!({
+        "id": id,
+        "blobId": format!("blob-{id}"),
+        "threadId": format!("t-{id}-{mailbox}"),
+        "mailboxIds": { mailbox: true },
+        "keywords": {"$seen": true},
+        "size": body.len() + 200,
+        "receivedAt": "2026-12-10T10:00:00Z",
+        "messageId": [msg_id],
+        "from": [{"name": from, "email": from}],
+        "to": [{"name": "Alice", "email": "alice@example.test"}],
+        "cc": [],
+        "replyTo": [],
+        "subject": subject,
+        "sentAt": "2026-12-10T10:00:00Z",
+        "hasAttachment": false,
+        "preview": body,
+        "textBody": [{"partId": "t", "type": "text/plain"}],
+        "htmlBody": [],
+        "attachments": [],
+        "bodyValues": {"t": {"value": body, "isEncodingProblem": false, "isTruncated": false}}
+    })
+}
+
+fn mock_draft(id: &str, mailbox: &str, subject: &str, from: &str, body: &str, msg_id: &str, in_reply_to: Option<&str>) -> Value {
+    let mut m = mock_email(id, mailbox, subject, from, body, msg_id);
+    m["keywords"]["$draft"] = json!(true);
+    if let Some(irt) = in_reply_to {
+        m["inReplyTo"] = json!([irt]);
+        m["references"] = json!([irt]);
+    }
+    m
+}
+
+fn wait_until<T>(timeout: Duration, desc: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(v) = f() { return v; }
+        assert!(Instant::now() < deadline, "timed out waiting for {desc}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn popout_putback_preserves_shared_and_all_inboxes_source_with_colliding_raw_ids() {
+    // M4c production-path regression test:
+    // Both personal ("acc-personal"), shared ("acc-shared-team"), and second-login ("acc-work")
+    // accounts contain a message with the exact same raw JMAP id "m-same".
+    // Starting Forward (shared mailbox, async body fetch path) and Reply (All inboxes) the way the
+    // app does, popping out, browsing to the colliding personal "m-same", and putting back must
+    // keep `c.of == "m-same"` while restoring the originating account and message.
+    let alice_server = MockJmapServer::start(
+        "alice@example.test",
+        "acc-personal",
+        Some(("acc-shared-team", "Team Support")),
+        vec![
+            ("acc-personal".into(), json!({"id": "mb-inbox", "name": "Inbox", "role": "inbox", "totalEmails": 1, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+            ("acc-personal".into(), json!({"id": "mb-drafts", "name": "Drafts", "role": "drafts", "totalEmails": 2, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+            ("acc-personal".into(), json!({"id": "mb-sent", "name": "Sent", "role": "sent", "totalEmails": 0, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+            ("acc-shared-team".into(), json!({"id": "mb-shared", "name": "Team Support", "role": null, "totalEmails": 1, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+        ],
+        vec![
+            ("acc-personal".into(), mock_email("m-same", "mb-inbox", "Personal colliding message", "personal@example.test", "PERSONAL_COLLIDING_BODY", "personal-same@example.test")),
+            ("acc-personal".into(), mock_draft("d-reply", "mb-drafts", "Re: Personal colliding message", "alice@example.test", "Draft reply body", "draft-reply@example.test", Some("personal-same@example.test"))),
+            ("acc-personal".into(), mock_draft("d-plain", "mb-drafts", "Standalone draft", "alice@example.test", "Plain draft body", "draft-plain@example.test", None)),
+            ("acc-shared-team".into(), mock_email("m-same", "mb-shared", "Shared team message", "team@example.test", "SHARED_TEAM_BODY", "shared-same@example.test")),
+        ],
+    );
+    let work_server = MockJmapServer::start(
+        "work@example.test",
+        "acc-work",
+        None,
+        vec![
+            ("acc-work".into(), json!({"id": "mb-work-inbox", "name": "Inbox", "role": "inbox", "totalEmails": 1, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+        ],
+        vec![
+            ("acc-work".into(), mock_email("m-same", "mb-work-inbox", "Work All-Inboxes message", "work@example.test", "WORK_ALL_INBOXES_BODY", "work-same@example.test")),
+        ],
+    );
+
+    let scratch = Scratch::new("m4c-live");
+    let (_app, mut io) = start_live_app(&scratch.0);
+
+    // Sign in as alice@example.test through the real live sign-in path.
+    assert_eq!(command(&mut io, &format!("live-signin {} alice@example.test pw", alice_server.url())), "ok");
+    wait_until(Duration::from_secs(10), "live session", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).ok()?;
+        (sh["session"] == "live").then_some(())
+    });
+
+    // Discover shared mailboxes on alice's session, pool work@example.test, and enable All inboxes.
+    let shared_folders: Value = serde_json::from_str(&command(&mut io, "load-shared")).unwrap();
+    let shared_folder = shared_folders.as_array().unwrap().iter()
+        .filter_map(Value::as_str)
+        .find(|id| id.contains("acc-shared-team") && id.ends_with("mb-shared"))
+        .unwrap_or_else(|| panic!("missing shared folder: {shared_folders}"))
+        .to_string();
+
+    let pool_reply = command(&mut io, &format!("live-pool {} work@example.test pw", work_server.url()));
+    let work_key = pool_reply.strip_prefix("ok ").unwrap_or_else(|| panic!("live-pool failed: {pool_reply}")).to_string();
+    assert_eq!(command(&mut io, "enable-unified"), "ok");
+
+    // --- 1. Shared-mailbox Forward (async body fetch path) with colliding raw id "m-same" ---
+    // Turn the reading pane off while selecting so Forward must take the async `email_full` path
+    // without a concurrent selection-open timer changing `reader.guard.current()` mid-fetch.
+    assert_eq!(command(&mut io, "pane off"), "pane off");
+    assert_eq!(command(&mut io, &format!("folder {shared_folder}")), "ok");
+    let shared_row = wait_until(Duration::from_secs(10), "shared mailbox row", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter()
+            .filter_map(|r| r["id"].as_str())
+            .find(|id| id.contains("acc-shared-team") && id.ends_with("m-same"))
+            .map(str::to_owned)
+    });
+    let sel_reply = command(&mut io, &format!("select {shared_row}"));
+    assert!(sel_reply.starts_with("ok "), "select {shared_row:?} failed: {sel_reply}; rows={}", command(&mut io, "list-rows"));
+    assert_eq!(command(&mut io, "key f"), "ok");
+
+    let fwd = wait_until(Duration::from_secs(10), "shared forward composer", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["title"] == "Forward").then_some(st)
+    });
+    assert_eq!(fwd["of"], "m-same", "c.of must keep raw server id for sending/threading/drafts: {fwd}");
+    assert_eq!(fwd["source_row_id"], shared_row, "source_row_id must preserve qualified shared row: {fwd}");
+    assert_eq!(fwd["subject"], "Fwd: Shared team message", "forward must use shared message, not colliding personal: {fwd}");
+    let fwd_outgoing: Value = serde_json::from_str(&command(&mut io, "composer outgoing")).unwrap();
+    assert!(
+        fwd_outgoing["text"].as_str().unwrap_or("").contains("SHARED_TEAM_BODY"),
+        "forward outgoing text must come from shared account, not personal: {fwd_outgoing}"
+    );
+    assert_eq!(command(&mut io, "pane right"), "pane right");
+
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-inbox"), "ok");
+    wait_until(Duration::from_secs(10), "personal inbox m-same", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "m-same").then_some(())
+    });
+    assert_eq!(command(&mut io, "open m-same"), "ok m-same");
+    wait_until(Duration::from_secs(10), "personal colliding reader", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["reader"] == "ready" && sh["reader_id"] == "m-same" && sh["reader_account"] == "acc-personal").then_some(())
+    });
+
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let restored_shared = loop {
+        let last_sh = command(&mut io, "shell");
+        let sh: Value = serde_json::from_str(&last_sh).unwrap();
+        if sh["open_folder"] == shared_folder && sh["reader"] == "ready" && sh["reader_id"] == shared_row {
+            break sh;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for put-back to shared message: last_sh={last_sh} comp={}", command(&mut io, "composer state"));
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    assert_eq!(restored_shared["reader_account"], "acc-shared-team", "must open shared account: {restored_shared}");
+    assert_eq!(restored_shared["reader_subject"], "Shared team message", "must open shared message, not colliding personal: {restored_shared}");
+    assert!(
+        restored_shared["reader_body"].as_str().unwrap_or("").contains("SHARED_TEAM_BODY"),
+        "reader body must be shared message: {restored_shared}"
+    );
+    assert!(
+        !restored_shared["status"].as_str().unwrap_or("").contains("no longer available"),
+        "must not report shared message missing: {restored_shared}"
+    );
+
+    // Discard the clean forward composer before the next scenario.
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "composer closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+
+    // --- 2. All inboxes Reply to second-login row with colliding raw id "m-same" ---
+    assert_eq!(command(&mut io, "folder __unified"), "ok");
+    let work_row = wait_until(Duration::from_secs(10), "All inboxes work row", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter()
+            .filter_map(|r| r["id"].as_str())
+            .find(|id| id.starts_with(&work_key) && id.ends_with("m-same"))
+            .map(str::to_owned)
+    });
+    assert_eq!(command(&mut io, &format!("open {work_row}")), format!("ok {work_row}"));
+    wait_until(Duration::from_secs(10), "work message open in reader", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["reader"] == "ready" && sh["reader_id"] == work_row && sh["reader_account"] == "acc-work").then_some(())
+    });
+
+    assert!(command(&mut io, "tool reply").starts_with("ok"));
+    let reply = wait_until(Duration::from_secs(10), "All inboxes reply composer", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["title"] == "Reply").then_some(st)
+    });
+    assert_eq!(reply["of"], "m-same", "c.of must stay raw server id: {reply}");
+    assert_eq!(reply["source_row_id"], work_row, "source_row_id must preserve qualified All-inboxes row: {reply}");
+
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-inbox"), "ok");
+    wait_until(Duration::from_secs(10), "personal inbox m-same", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "m-same").then_some(())
+    });
+    assert_eq!(command(&mut io, "open m-same"), "ok m-same");
+    wait_until(Duration::from_secs(10), "personal colliding reader", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["reader"] == "ready" && sh["reader_id"] == "m-same" && sh["reader_account"] == "acc-personal").then_some(())
+    });
+
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let restored_work = wait_until(Duration::from_secs(10), "put-back to All inboxes work message", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["folder"] == "__unified" && sh["reader"] == "ready" && sh["reader_id"] == work_row).then_some(sh)
+    });
+    assert_eq!(restored_work["reader_account"], "acc-work", "must open work account: {restored_work}");
+    assert_eq!(restored_work["reader_subject"], "Work All-Inboxes message", "must open work message, not colliding personal: {restored_work}");
+    assert!(
+        restored_work["reader_body"].as_str().unwrap_or("").contains("WORK_ALL_INBOXES_BODY"),
+        "reader body must be work message: {restored_work}"
+    );
+    assert!(
+        !restored_work["status"].as_str().unwrap_or("").contains("no longer available"),
+        "must not report work message missing: {restored_work}"
+    );
+
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "composer closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+
+    // --- 2b. All inboxes Reply from the list (reader closed) to the active login's row ---
+    // The list's copy carries the qualified row id; the composer must answer the server id.
+    assert_eq!(command(&mut io, "pane off"), "pane off");
+    assert_eq!(command(&mut io, "folder __unified"), "ok");
+    let own_row = wait_until(Duration::from_secs(10), "All inboxes personal row", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter()
+            .filter_map(|r| r["id"].as_str())
+            .find(|id| id.ends_with("m-same") && !id.starts_with(&work_key) && !id.contains("acc-shared-team"))
+            .map(str::to_owned)
+    });
+    let sel_reply = command(&mut io, &format!("select {own_row}"));
+    assert!(sel_reply.starts_with("ok "), "select {own_row:?} failed: {sel_reply}");
+    assert_eq!(command(&mut io, "key r"), "ok");
+    let list_reply = wait_until(Duration::from_secs(10), "list reply composer", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["title"] == "Reply").then_some(st)
+    });
+    assert_eq!(list_reply["of"], "m-same", "c.of must be the server id: {list_reply}");
+    assert_eq!(list_reply["source_row_id"], own_row, "source_row_id keeps the list row: {list_reply}");
+    let list_out: Value = serde_json::from_str(&command(&mut io, "composer outgoing")).unwrap();
+    assert_eq!(list_out["answering"], "m-same", "the answered flag must name the server id: {list_out}");
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "list reply closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+    assert_eq!(command(&mut io, "pane right"), "pane right");
+
+    // --- 3. Reopened drafts: reply draft resolves source_row_id; plain draft behaves as before ---
+    assert_eq!(command(&mut io, "folder mb-drafts"), "ok");
+    wait_until(Duration::from_secs(10), "drafts loaded", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "d-reply").then_some(())
+    });
+    assert_eq!(command(&mut io, "open d-reply"), "ok d-reply");
+    let reply_draft = wait_until(Duration::from_secs(10), "reopened reply draft source_row_id", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["source_row_id"] == "m-same").then_some(st)
+    });
+    assert_eq!(reply_draft["of"], "", "reopened draft keeps c.of empty as before");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-sent"), "ok");
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let restored_draft_orig = wait_until(Duration::from_secs(10), "reopened reply draft put-back", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["folder"] == "mb-inbox" && sh["reader"] == "ready" && sh["reader_id"] == "m-same").then_some(sh)
+    });
+    assert_eq!(restored_draft_orig["reader_account"], "acc-personal");
+    assert_eq!(restored_draft_orig["reader_subject"], "Personal colliding message");
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "reply draft closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+
+    // Plain draft with no source id behaves as now (Put back stays in current folder without error).
+    assert_eq!(command(&mut io, "folder mb-drafts"), "ok");
+    wait_until(Duration::from_secs(10), "plain draft loaded", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "d-plain").then_some(())
+    });
+    assert_eq!(command(&mut io, "open d-plain"), "ok d-plain");
+    let plain_draft = wait_until(Duration::from_secs(10), "plain draft open", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true).then_some(st)
+    });
+    assert_eq!(plain_draft["of"], "");
+    assert!(plain_draft["source_row_id"].is_null());
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-sent"), "ok");
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let after_plain = composer_state(&mut io);
+    assert_eq!(after_plain["popout"], false);
+    let sh_plain: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+    assert_eq!(sh_plain["folder"], "mb-sent");
+    assert!(
+        !sh_plain["status"].as_str().unwrap_or("").contains("no longer available"),
+        "plain draft put-back must not report missing message: {sh_plain}"
+    );
+}

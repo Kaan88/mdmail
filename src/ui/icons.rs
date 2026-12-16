@@ -212,8 +212,10 @@ pub const WARN: &str = "M8 2.2l6.2 10.9a.6 .6 0 0 1-.5 .9H2.3a.6 .6 0 0 1-.5-.9z
 pub const PLAY: &str = "M4.5 3l8.5 5-8.5 5z";
 /// docs/mockups/icons.css (`ic-pin-map`)
 pub const PIN_MAP: &str = "M8 14.5s4.5-4.3 4.5-8a4.5 4.5 0 0 0-9 0c0 3.7 4.5 8 4.5 8zM6.5 6.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0z";
-/// docs/mockups/icons.css (`ic-external`)
+/// docs/mockups/icons.css (`ic-external`): open draft in a window of its own.
 pub const EXTERNAL: &str = "M7 3H3.5a.5 .5 0 0 0-.5 .5v9a.5 .5 0 0 0 .5 .5h9a.5 .5 0 0 0 .5-.5V9M9.6 2.5h3.9v3.9M13.5 2.5l-6 6";
+/// docs/mockups/icons.css (`ic-back-to-window`): put draft back in the main window.
+pub const BACK_TO_WINDOW: &str = "M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5";
 /// docs/mockups/icons.css (`ic-copy`)
 pub const COPY: &str = "M6 5.5h7.5a.5 .5 0 0 1 .5 .5v8a.5 .5 0 0 1-.5 .5H6a.5 .5 0 0 1-.5-.5V6a.5 .5 0 0 1 .5-.5zM3.5 10.5H2.5a.5 .5 0 0 1-.5-.5V2a.5 .5 0 0 1 .5-.5H10a.5 .5 0 0 1 .5 .5v1.5";
 /// docs/mockups/icons.css (`ic-duplicate-line`)

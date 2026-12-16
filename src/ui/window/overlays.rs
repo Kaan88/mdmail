@@ -722,8 +722,8 @@ impl Shell {
     // ---------------- the keys every app shares ----------------
 
     /// Where the keyboard is, as `shortcuts::resolve` names it.
-    fn key_place(&self) -> keys::Place {
-        if self.view == RailItem::Mail && self.composer.is_some() { return keys::Place::Composer; }
+    pub(super) fn key_place(&self) -> keys::Place {
+        if self.view == RailItem::Mail && self.composer_in_main() { return keys::Place::Composer; }
         match self.view {
             RailItem::Calendar => keys::Place::Calendar,
             RailItem::Contacts => keys::Place::Contacts,
