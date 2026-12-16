@@ -323,6 +323,13 @@ planned, or delete it:
 - Settings flows phase 1: opening another masked address while a description is typed still replaces the description without asking (it has no Save of its own to offer); compact Back and Ctrl+Page Up/Down put an open editor's text aside (as a sidebar page change does) rather than asking, and leaving Settings asks with the list.
 - General (#109): at 520x480 the Date format help drops under the controls (shared layout).
 
+## Later (0.18, group similar emails #120 follow-ups, 2026-12-16)
+
+- Reader read marks: after an explicit unread, a collapse and a reopen within the same reading, a card that was auto-marked read before can stay unread (the `attempted` set in thread_web.rs survives when `kept_unread` is cleared); groups and ordinary conversations alike. Opening the conversation again restores normal marking.
+- Reader text menu: a wheel scroll inside visible selected text drops the selection's keyboard menu (Copy); Shift+Right brings it back.
+- Reader text (pre-existing): Shift+Right from an empty caret does not start a selection.
+- CodeQL: main has open "hard-coded cryptographic value" alerts on the live Stalwart test logins (calendar_view.rs, contacts_view.rs) and demo fixtures, "cleartext logging" on device_sync/worker.rs, and "non-https URL" on reader.rs post_form; triage (fix or dismiss with a reason) so PRs stop showing them as new when lines move.
+
 ## Later (0.16.0 merges #83, #105, #107, 2026-12-16)
 
 - Servo (#83 review): SMEM-25 a "no free context" error on Linux is kept as a permanent web error; SMEM-26 quarantined contexts that were shared for a moment stay quarantined (at most 8); SMEM-27 a parked main message loses Ctrl+C (layers.rs, webview.rs); SMEM-28 the macOS memory sampler returns 0.

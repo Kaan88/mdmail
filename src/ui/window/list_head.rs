@@ -491,7 +491,8 @@ impl Shell {
 
     /// The selection bar button's name for `ids`, as it flips with them (see [`SelAct::label_for`]).
     pub(super) fn sel_label(&self, a: SelAct, ids: &[String]) -> &'static str {
-        let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
+        // each row as a whole: a conversation's or a similar-emails group's messages (`row_view`)
+        let unread = ids.iter().filter_map(|i| mail::row_view(i)).any(|m| crate::thread_rows::unread(&m));
         let junk = self.acting_role(ids) == "junk";
         if a == SelAct::Archive {
             if let Some((_, label)) = self.archive_slot(ids, self.mail_action_folder(), true) { return label; }
@@ -513,7 +514,7 @@ impl Shell {
             SelAct::Archive => Cmd::Mail(reading::SLOT.into()),
             SelAct::Delete => Cmd::Mail("delete".into()),
             SelAct::Read => {
-                let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
+                let unread = ids.iter().filter_map(|i| mail::row_view(i)).any(|m| crate::thread_rows::unread(&m));
                 Cmd::Mail(if unread { "read!" } else { "unread!" }.into())
             }
             SelAct::Spam => {

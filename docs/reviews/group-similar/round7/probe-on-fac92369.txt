@@ -1,0 +1,52 @@
+FAIL resize_ring
+Traceback (most recent call last):
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 994, in <module>
+    scenario(run)
+    ~~~~~~~~^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 867, in resize_ring
+    wait_for(lambda: r.keywords(M6), lambda k: k.get("$flagged") is True, timeout=5)
+    ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\catchup_probe.py", line 19, in wait_for
+    raise AssertionError(value)
+AssertionError: {'$label:pink': True, '$seen': True}
+
+FAIL undo_singleton
+Traceback (most recent call last):
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 994, in <module>
+    scenario(run)
+    ~~~~~~~~^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 904, in undo_singleton
+    assert r.keywords(M7).get("$seen") is not True, r.keywords(M7)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: {'$label:pink': True, '$seen': True}
+
+FAIL source_banner_close
+Traceback (most recent call last):
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 994, in <module>
+    scenario(run)
+    ~~~~~~~~^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 932, in source_banner_close
+    assert r.reader()["scope"] == "This message", r.reader()["scope"]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: All 3
+
+FAIL summary_mixed
+Traceback (most recent call last):
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 994, in <module>
+    scenario(run)
+    ~~~~~~~~^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 946, in summary_mixed
+    assert s.get("reader_emails") == 6, s.get("reader_emails")
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 4
+
+FAIL list_menu_newest
+Traceback (most recent call last):
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 994, in <module>
+    scenario(run)
+    ~~~~~~~~^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 957, in list_menu_newest
+    assert menu[:3] == ["Reply to newest", "Reply all to newest", "Forward newest"], menu
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['Reply', 'Reply all', 'Forward', 'Mark as read', 'Star', 'Pin', 'Move to…', 'Tag', 'Archive', 'Report spam', 'Delete', 'Find emails from no.reply@pay.example.net', 'Copy to']
+

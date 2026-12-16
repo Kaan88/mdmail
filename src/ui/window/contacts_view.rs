@@ -667,7 +667,9 @@ impl Shell {
         let act = match sub {
             "open" => Act::None,
             "state" => {
-                return format!("filter={:?} rows={} sel={:?} group={:?} editing={} detail={:?} dupes={} note={:?}", page.filter(), page.rows.len(), page.sel, page.group, page.editing(), page.detail_name(), page.dupe_count(), page.note);
+                // the editor's fields as typed or filled (a contact started from a message's sender)
+                let inputs: Vec<String> = match &page.mode { cp::Mode::Edit(ed) => ed.inputs.iter().map(|i| i.f.text().to_string()).collect(), _ => Vec::new() };
+                return format!("filter={:?} rows={} sel={:?} group={:?} editing={} detail={:?} dupes={} note={:?} inputs={inputs:?}", page.filter(), page.rows.len(), page.sel, page.group, page.editing(), page.detail_name(), page.dupe_count(), page.note);
             }
             "import-review" if self.demo => return match &page.mode {
                 cp::Mode::Import(review) => format!("{} {}", review.plan.summary, review.destination()

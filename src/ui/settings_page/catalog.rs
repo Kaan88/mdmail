@@ -239,6 +239,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "desktop.autoUpdate" => &[BW_UPDATES, BW_VERSION],
         "doNotDisturb" => &[BW_QUIET_HOURS, BW_DO_NOT_DISTURB],
         "disableThreading" => &[BW_THREADS],
+        crate::similar::KEY => &["Group similar emails", "Same sender", "Notifications", "Fold", "Stack", "Gmail"],
         crate::trust::POLICY_KEY => &["Privacy", "Privacy & security", BW_REMOTE_CONTENT, BW_BLOCK_IMAGES],
         "mailLayout" => &[BW_READING_PANE],
         "firstDayOfWeek" => &[BW_WEEK_START],
@@ -310,6 +311,8 @@ pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
         "calendarNotificationSound" => ("calendarNotificationsEnabled", "Available when event notifications are on."),
         PREVIEW_KEY => (DEVICE_KEY, "Available when system notifications are on."),
         "mvUnreadSectionSize" => ("mvInboxType", "Available when Inbox type is Unread first."),
+        // a group is drawn from the rows conversation grouping made (the approved mockup)
+        crate::similar::KEY => ("disableThreading", "Available when Group messages by conversation is on."),
         "hoverActionsCorner" => ("hoverActionsMode", "Available when actions float in a corner."),
         "accentCustom" => ("accent", "Available when you choose a custom accent colour."),
         // the Files view draws no icon to colour while its icons are off (`files_page::row_icon`)
@@ -1071,6 +1074,7 @@ mod tests {
             ("unreadCountStyle", true),
             // Message list
             ("disableThreading", true),
+            (crate::similar::KEY, true),
             ("groupListByDate", true),
             ("showPreview", true),
             ("mvInboxType", true),

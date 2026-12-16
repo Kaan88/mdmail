@@ -21,7 +21,12 @@ impl Shell {
     /// Whether the open message can be saved as a template: the demo, or a connected login whose
     /// server keeps metadata.
     pub(super) fn can_save_template(&self) -> bool {
-        self.demo || self.rx.shown_row.as_deref().and_then(|row| self.row_client(row)).is_some_and(|c| crate::templates::supported(&c))
+        self.rx.shown_row.as_deref().is_some_and(|row| self.can_save_template_of(row))
+    }
+
+    /// Templates can be saved through message `row`'s own account.
+    pub(super) fn can_save_template_of(&self, row: &str) -> bool {
+        self.demo || self.row_client(row).is_some_and(|c| crate::templates::supported(&c))
     }
 
     pub(super) fn tpl_modal(&self) -> bool { self.tpl.is_some() }
@@ -31,8 +36,16 @@ impl Shell {
 
     /// "Save as template…" on the open message: asks for the name.
     pub(super) fn save_message_as_template(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(m) = self.rx.msg.clone() else { return };
-        let row = self.rx.shown_row.clone().unwrap_or_default();
+        let Some(row) = self.rx.shown_row.clone() else { return };
+        self.save_message_as_template_of(cx, &row);
+    }
+
+    /// "Save as template…" on message `row`: the open message, or a loaded card of its conversation.
+    pub(super) fn save_message_as_template_of(&mut self, cx: &mut Cx<'_, Msg>, row: &str) {
+        let open = self.rx.shown_row.as_deref() == Some(row);
+        let m = if open { self.rx.msg.clone() } else { self.reader.cards.get(row).and_then(|b| b.msg.clone()) };
+        let Some(m) = m else { return };
+        let row = row.to_string();
         let client = self.row_client(&row);
         if matches!(self.session, Session::Live { .. }) && client.is_none() {
             self.status = "That account is not connected.".as_warning();
