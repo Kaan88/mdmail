@@ -838,10 +838,14 @@ pub struct Reader {
     pub covered_cards: Vec<String>,
     /// The card whose text is being selected (None: the open message's).
     pub sel_card: Option<String>,
-    /// A press in `sel_card`'s text is the reader's latest gesture (no keyboard ring set since):
-    /// only then is that card the keyboard menu's target (`text_card`). Its text stays selected
-    /// (Ctrl+C copies it) either way.
-    pub sel_gesture: bool,
+    /// The reader's gesture count: every pointer press and wheel in the window, every key, a ring
+    /// shown, another message opened, its source shown or closed counts one (`bump_gesture`).
+    /// Monotonic: "the latest gesture" is true by construction, never a flag each path clears.
+    gesture: u64,
+    /// The gesture count of the press in `sel_card`'s text (or a keyboard change of its
+    /// selection): that card is the keyboard menu's target only while this is still the latest
+    /// (`text_card`). Its text stays selected (Ctrl+C copies it) either way.
+    sel_stamp: Option<u64>,
     /// A card that came in (a reply sent, a message arrived): it is brought into view.
     pub reveal_new: Option<String>,
     /// Where the scroll glides to (the window's animator moves it there), and where it was
@@ -925,7 +929,8 @@ impl Reader {
             card_stills: false,
             covered_cards: Vec::new(),
             sel_card: None,
-            sel_gesture: false,
+            gesture: 0,
+            sel_stamp: None,
             reveal_new: None,
             scroll_goal: None,
             checks_scroll: None,
@@ -982,6 +987,7 @@ impl Reader {
         self.card_slots.clear();
         self.card_stills = false;
         self.sel_card = None;
+        self.bump_gesture();
         self.reveal_new = None;
         self.scroll_goal = None;
         self.checks_scroll = None;
@@ -1273,7 +1279,9 @@ impl Reader {
                 if b.lines.is_empty() { return false; }
                 b.text.press(&b.lines, cx - r.x, cy - r.y, mods, clicks.min(3) as u8);
                 self.sel_card = Some(id);
-                self.sel_gesture = true;
+                // this press is the latest gesture
+                self.bump_gesture();
+                self.sel_stamp = Some(self.gesture);
                 self.selecting = true;
                 return true;
             }
@@ -1481,8 +1489,28 @@ impl Reader {
     /// wins) and the card is in view. A caret or selection in a card scrolled away, or one older
     /// than the ring, is no target: the menu goes by the ring, else the reader's scope.
     pub fn text_card(&self) -> Option<&str> {
-        let id = self.sel_card.as_deref().filter(|_| self.sel_gesture && !self.kb_focus)?;
-        self.card_id_in_view(id).then_some(id)
+        let id = self.sel_card.as_deref().filter(|_| self.sel_stamp == Some(self.gesture) && !self.kb_focus)?;
+        self.card_text_in_view(id).then_some(id)
+    }
+
+    /// A gesture happened (a press, a wheel, a key, a ring, another message, the source): any
+    /// earlier press in a card's text is no longer the latest (`text_card`).
+    pub fn bump_gesture(&mut self) { self.gesture = self.gesture.wrapping_add(1); }
+
+    /// The keyboard changed the selection in `sel_card`'s text (Shift+arrows, Ctrl+A): that text
+    /// is the latest gesture again.
+    pub fn restamp_selection(&mut self) {
+        if self.sel_card.is_some() { self.sel_stamp = Some(self.gesture); }
+    }
+
+    /// Card `id` is expanded with its text drawn, and some of that text shows in the view (a
+    /// collapsed card's header alone is not enough).
+    pub fn card_text_in_view(&self, id: &str) -> bool {
+        let Some(i) = self.conv.as_ref().and_then(|c| c.index_of(id)) else { return false };
+        if !self.conv.as_ref().is_some_and(|c| c.is_open(i)) || self.cards.get(id).map_or(true, |b| b.lines.is_empty()) { return false; }
+        let Some(r) = self.geo.card_bodies.iter().find(|(k, _)| k == id).map(|(_, r)| *r) else { return false };
+        let start = self.scroll.offset().1 as f32;
+        r.h > 0.0 && r.bottom() > start && r.y < start + self.geo.view.h
     }
 
     // ---------------- the conversation ----------------
@@ -4395,35 +4423,48 @@ mod tests {
         assert!(!rd.kb_focus, "the toolbar must not act on a card that cannot be seen");
     }
 
-    /// Round 8: a press in a card's text makes it the keyboard menu's target only while that press
-    /// is the latest gesture and the card shows; the text itself stays selected.
+    /// Rounds 8 and 9: a press in a card's text makes it the keyboard menu's target only while that
+    /// press is still the reader's latest gesture (the gesture count), the card is expanded and its
+    /// text shows; the text itself stays selected.
     #[test]
-    fn a_cards_text_is_the_menus_target_only_while_newest_and_in_view() {
+    fn a_cards_text_is_the_menus_target_only_while_newest_expanded_and_in_view() {
         let mut rd = Reader::new();
         let cards = (0..3).map(|i| tv::Card { id: i.to_string(), received: i.to_string(), ..Default::default() }).collect();
         rd.conv = Some(tv::Conv::new(cards, "2"));
+        rd.conv.as_mut().unwrap().open_quiet(0, true);
+        let mut body = CardBody::loading(Head::default());
+        body.lines.push(Line { range: 0..0, y: 0.0, height: 20.0, stops: vec![0.0], edges: vec![true] });
+        rd.cards.insert("0".into(), body);
         rd.geo.view = Rect::new(100.0, 80.0, 350.0, 200.0);
         rd.scroll.set_view((350.0, 200.0));
         rd.scroll.set_content((350.0, 1200.0));
         rd.geo.cards = vec![(0, 0.0, 30.0, 160.0), (1, 168.0, 198.0, 600.0), (2, 608.0, 640.0, 1200.0)];
-        // a plain click in card 0's text: it is the target
-        rd.sel_card = Some("0".into());
-        rd.sel_gesture = true;
+        rd.geo.card_bodies = vec![("0".into(), Rect::new(10.0, 40.0, 300.0, 110.0))];
+        // a click in card 0's text (as `press` records it): the latest gesture, so the target
+        let press = |rd: &mut Reader| { rd.sel_card = Some("0".into()); rd.bump_gesture(); rd.sel_stamp = Some(rd.gesture); };
+        press(&mut rd);
         assert_eq!(rd.text_card(), Some("0"));
-        // scrolled away (End): no target, though the text is still selected (Ctrl+C copies it)
+        // any later gesture (a header click, an expand or collapse, a wheel, a key): stale for good
+        rd.bump_gesture();
+        assert_eq!(rd.text_card(), None, "an older click is never the target again");
+        assert_eq!(rd.sel_card.as_deref(), Some("0"), "its text stays selected for Ctrl+C");
+        // Shift+arrows in that text: the latest gesture again
+        rd.restamp_selection();
+        assert_eq!(rd.text_card(), Some("0"));
+        // the card collapsed (its header still shows): no target
+        rd.conv.as_mut().unwrap().open_quiet(0, false);
+        assert!(rd.card_id_in_view("0"));
+        assert_eq!(rd.text_card(), None, "a collapsed card's header is not its text");
+        rd.conv.as_mut().unwrap().open_quiet(0, true);
+        assert_eq!(rd.text_card(), Some("0"));
+        // its text scrolled away: no target
         rd.scroll.set_offset((0.0, 1000.0));
         assert_eq!(rd.text_card(), None);
-        assert_eq!(rd.sel_card.as_deref(), Some("0"));
-        // back in view, then a keyboard ring (N): the ring is newer and wins
         rd.scroll.set_offset((0.0, 0.0));
-        assert_eq!(rd.text_card(), Some("0"));
+        // a keyboard ring: the ring is newer and wins
         rd.conv.as_mut().unwrap().focus = 1;
         rd.kb_focus = true;
         assert_eq!(rd.text_card(), None, "a ring set after the click wins");
-        // the ring gone again (a wheel): the older click does not come back as the target
-        rd.sel_gesture = false;
-        rd.kb_focus = false;
-        assert_eq!(rd.text_card(), None);
     }
 
     #[test]

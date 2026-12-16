@@ -1083,11 +1083,84 @@ def more_tab_then_p(r):
 ROUND8 = [text_menu_scrolled, text_click_then_ring, more_tab_then_p]
 
 
+# ---------------- round 9 ----------------
+
+def header_point(r, i):
+    """A point on card `i`'s header line (its sender), on screen."""
+    conv = r.reader()["conv"]
+    x0, y0, w, h = conv["viewport"]
+    top, head = conv["cards"][i]["screen"]
+    return x0 + w * 0.55, (top + head) / 2
+
+
+def collapse_then_open(r, text_click):
+    """At 450×480 with plain text: expand m8, (click once in its text,) collapse m8 by its header,
+    expand m7 by its header. "All 3", and Shift+F10 is the group's menu: its Delete moves nothing
+    by itself and asks about all three; confirmed, all three go."""
+    r.start((450, 480))
+    plain_thread(r, "native", [(id, f"distinct-{k}", f"2026-11-0{k + 1}T10:00:00Z", "Payment edited", "no.reply",
+                                "no.reply@pay.example.net", 8 - k, True) for k, id in enumerate((M8, M7, M6))])
+    r.send(f"select {GROUP}")
+    r.send("key Enter")
+    r.stack(3)
+    ring_to(r, 0)
+    r.send("key Enter")
+    r.send("key Home")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["conv"]["cards"][0]["open"], r.reader()["conv"]["cards"][0]
+    if text_click:
+        x, y = text_point(r, 0)
+        r.send(f"click {x} {y}")
+    # (each click a moment after the last: never read as a double click)
+    time.sleep(0.8)
+    x, y = header_point(r, 0)
+    r.send(f"click {x} {y}")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    wait_for(lambda: r.reader()["conv"]["cards"], lambda c: not c[0]["open"], timeout=5)
+    time.sleep(0.8)
+    x, y = header_point(r, 1)
+    r.send(f"click {x} {y}")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    cards = wait_for(lambda: r.reader()["conv"]["cards"], lambda c: c[1]["open"] and not c[0]["open"], timeout=5)
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    assert not json.loads(r.send("thread ring"))["on"]
+    r.send("key Shift+F10")
+    menu = wait_for(lambda: r.reader()["menu"], lambda m: m, timeout=5)
+    r.shot("menu-click" if text_click else "menu-control")
+    assert "Pin" in menu and "Select all" not in menu, menu
+    res = r.send("menu-pick Delete")
+    assert res.startswith("ok"), res
+    time.sleep(0.5)
+    gone = [id for id in (M6, M7, M8) if r.send(f"keywords {id}").startswith("no message")]
+    assert gone == [], (res, gone)
+    # the three-message question is up: confirmed, it moves the whole group, m6, m7 and m8
+    r.shot("question-click" if text_click else "question-control")
+    answer = r.send("fask yes")
+    assert answer.startswith("ok"), answer
+    time.sleep(0.5)
+    gone = [id for id in (M6, M7, M8) if r.send(f"keywords {id}").startswith("no message")]
+    assert gone == [M6, M7, M8], (answer, gone)
+
+
+def collapse_then_open_after_text_click(r):
+    """Round 9 High: an earlier click in m8's text no longer makes m8 the keyboard menu's target
+    once m8 is collapsed and m7 opened by their headers."""
+    collapse_then_open(r, True)
+
+
+def collapse_then_open_control(r):
+    """Round 9 High (control): the same pixels without the earlier click: the group's menu."""
+    collapse_then_open(r, False)
+
+
+ROUND9 = [collapse_then_open_after_text_click, collapse_then_open_control]
+
+
 ROUND6 = [keymenu_card, keymenu_group, sender_filter, sender_block, sender_contact, scroll_ring, group_answers_newest,
           undo_unread, undo_unread_conversation, undo_unread_unified, source_keeps_view, summary_counts_emails, demo_undo_card]
 
 
-SCENARIOS = ROUND8 + ROUND7 + ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
+SCENARIOS = ROUND9 + ROUND8 + ROUND7 + ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
              selection_bar_hold, conversation_ring, restore_key, palette_star_label, card_files,
              forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
              ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]

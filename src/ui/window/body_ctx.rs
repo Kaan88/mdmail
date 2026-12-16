@@ -309,14 +309,19 @@ impl Shell {
             self.body_page_js(&page, "window.__bb.menuKey()");
             return true;
         }
-        // a card drawn as text with the keyboard (its text last pressed in, or the ring on it):
-        // its menu at its caret; the ring on a card with a page: that page's menu. Only a card
-        // in view, and a press in its text only while no ring was set since (`Reader::text_card`):
-        // else the reader's scope below, as the toolbar's
-        let text_card = self.reader.text_card().map(String::from).filter(|id| self.card_is_here(id))
-            .or_else(|| self.ring_card().map(|(_, id)| id));
-        if let Some(id) = text_card {
+        // a press in a card's text that is still the reader's latest gesture, the card expanded
+        // and its text in view (`Reader::text_card`): that text's menu at its caret. Only the text
+        // menu: a stale or hidden text never opens its card's own menu; it gives way to the ring
+        // and then to the reader's scope below, as the toolbar's
+        if let Some(id) = self.reader.text_card().map(String::from).filter(|id| self.card_is_here(id)) {
             if let Some(at) = self.reader.card_caret_point(&id) {
+                self.body_text_menu_of(cx, BodyPage::Card(id), at, true);
+                return true;
+            }
+        }
+        // the ring on a card (in view, `ring_card`): its text's menu at its caret, its page's menu
+        if let Some((_, id)) = self.ring_card() {
+            if let Some(at) = self.reader.card_caret_point(&id).filter(|_| self.reader.card_text_in_view(&id)) {
                 self.body_text_menu_of(cx, BodyPage::Card(id), at, true);
                 return true;
             }

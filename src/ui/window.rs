@@ -3950,6 +3950,9 @@ impl Shell {
         // Shift+F10 (or the Menu key) on the list: the cursor row's menu, as a right click there
         if self.list_menu_key(cx, &k) { return; }
         let Some(name) = k.name.clone() else { return };
+        // every key (not a modifier alone, not Ctrl+C) is a newer gesture than a press in a card's
+        // text (`Reader::text_card`); a key that changes that text's selection stamps it again
+        if !(k.mods.ctrl && matches!(name, KeyName::Char('c' | 'C'))) { self.reader.bump_gesture(); }
         if name == KeyName::Escape && matches!(self.session, Session::SignIn(_)) && self.view == RailItem::Settings {
             return self.close_offline_accounts(cx);
         }
@@ -4268,10 +4271,15 @@ impl Shell {
         if self.focus.is_focused(Fid::ReaderDetails) { self.move_layout_focus(Fid::Reader); }
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
-            if matches!(name, KeyName::Char('a' | 'A')) { cx.request_redraw_all(); }
+            // Ctrl+A in a card's text: that text is the latest gesture again
+            if matches!(name, KeyName::Char('a' | 'A')) { self.reader.restamp_selection(); cx.request_redraw_all(); }
             return;
         }
-        if self.focus.focused() == Some(Fid::Reader) && self.reader.refine_selection(name, mods) { return cx.request_redraw_all(); }
+        if self.focus.focused() == Some(Fid::Reader) && self.reader.refine_selection(name, mods) {
+            // Shift+arrows in a card's text: that text is the latest gesture again
+            self.reader.restamp_selection();
+            return cx.request_redraw_all();
+        }
         // a conversation's keys: the next / previous card, expand or collapse, all (`window/thread_web.rs`)
         if self.conv_key(cx, name, mods) { return; }
         // the action keys answer or act on the card the ring is on
@@ -4592,8 +4600,8 @@ impl Shell {
         self.declare_focus(&frame);
         if self.focus.is_focused(Fid::Assistant) && !self.ai_has_keyboard() { self.ai_focus_pane(cx); }
         self.sx_after(cx);
-        // (as in the draw: a ring set by this event is newer than a press in a card's text)
-        if self.reader.kb_focus { self.reader.sel_gesture = false; }
+        // (a ring shown after this event is newer than a press in a card's text)
+        if self.reader.kb_focus { self.reader.bump_gesture(); }
         self.sync_many(cx);
         // an open similar-emails group follows the list (whatever changed it: a local action, an
         // undo, a sync, a page, the switch)
@@ -5904,9 +5912,9 @@ impl Shell {
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
             // how far each card of a conversation is open (`window/thread_web.rs`)
-            // a keyboard ring was set after the last press in a card's text: the ring is the newer
-            // gesture, and that text no longer the keyboard menu's target (`Reader::text_card`)
-            if self.reader.kb_focus { self.reader.sel_gesture = false; }
+            // a keyboard ring shows: it is newer than any press in a card's text, which is no longer
+            // the keyboard menu's target (`Reader::text_card`)
+            if self.reader.kb_focus { self.reader.bump_gesture(); }
             // the keyboard left the reader: the ring goes (the action keys are the open message's)
             if !self.focus.is_focused(Fid::Reader) { self.reader.kb_focus = false; }
             self.conv_motion(anim);
@@ -6309,6 +6317,10 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // a pointer press or a wheel anywhere is a newer gesture than an earlier press in a card's
+        // text (a header click, an expand or collapse, the toolbar, a scroll); a press in a card's
+        // text stamps itself after this (`Reader::press`)
+        if matches!(event, Event::Press { .. } | Event::Wheel { .. }) { self.reader.bump_gesture(); }
         // a new window size: the ring's card is checked against the next layout
         if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.rx.ring_layout_check = true; }
         #[cfg(windows)]

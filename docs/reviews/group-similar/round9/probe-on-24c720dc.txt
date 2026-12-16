@@ -1,0 +1,14 @@
+FAIL collapse_then_open_after_text_click
+Traceback (most recent call last):
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1185, in <module>
+    scenario(run)
+    ~~~~~~~~^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1148, in collapse_then_open_after_text_click
+    collapse_then_open(r, True)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "C:\Users\kaank\Desktop\barbican\.claude\worktrees\group-similar\tools\mockshot\group_similar_scope_probe.py", line 1130, in collapse_then_open
+    assert "Pin" in menu and "Select all" not in menu, menu
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['Reply', 'Reply all', 'Forward', 'Mark as unread', 'Star', 'Move to…', 'Archive', 'Report spam', 'Delete', 'Expand all', 'Collapse all', 'Copy to']
+
+ok   collapse_then_open_control
