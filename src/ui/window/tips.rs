@@ -226,14 +226,14 @@ impl Shell {
             }
             RailItem::Mail => {
                 // the Attach from Files picker over the composer
-                if let Some(page) = self.files.picker.as_ref().filter(|_| self.composer.is_some()) {
+                if let Some(page) = self.files.picker.as_ref().filter(|_| self.composer_in_main()) {
                     if let Some((k, t, r)) = page.tip_at(x, y) { return over(format!("pick:{k}"), t, r); }
                 }
             }
             _ => {}
         }
         // the composer hit-tests its own parts (its events come before the shell's)
-        if self.view == RailItem::Mail && self.files.picker.is_none() {
+        if self.view == RailItem::Mail && self.files.picker.is_none() && self.composer_in_main() {
             if let Some(k) = self.composer.as_ref() {
                 if let Some(p) = k.part_at(x, y) {
                     let r = k.rect(p)?;
@@ -365,7 +365,7 @@ impl Shell {
             CPartTip::Schedule => "Send later".into(),
             CPartTip::Send => tip::keyed("Send", Cmd::Send),
             CPartTip::Quote => k.quote_tip().into(),
-            CPartTip::PopOut => "Open in the full composer".into(),
+            CPartTip::PopOut => "Open this draft in a window of its own".into(),
             CPartTip::AttRemove(_) => "Remove the attachment".into(),
             CPartTip::Chip(f, i) if k.chip_address != Some((f, i as usize)) => k.chips(f).get(i as usize)?.full.clone(),
             CPartTip::ChipX(..) => "Remove".into(),

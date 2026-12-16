@@ -138,6 +138,12 @@ pub enum AfterSave { Leave(SettingsLeave), Account }
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice { self.tone().default_choice() }
 
+    /// Whether this confirmation question belongs to the active composer (and therefore draws in
+    /// the popped-out compose window while the draft is popped out).
+    pub(super) fn is_composer(&self) -> bool {
+        matches!(self, Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend)
+    }
+
     /// The cancel button's words: "Cancel" unless that would read like the action.
     pub(super) fn cancel_label(&self) -> &'static str { if matches!(self, Ask::CancelSend { .. }) { "Keep scheduled" } else { "Cancel" } }
 
@@ -1344,10 +1350,14 @@ impl Shell {
     }
 
     fn draw_folder_ask(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        if self.ask_in_popout() { return; }
+        let (w, h) = cx.size();
+        self.draw_folder_ask_in(p, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
+    }
+
+    pub(super) fn draw_folder_ask_in(&mut self, p: &mut Painter, win: Rect, _hc: bool) {
         use crate::ui::confirm;
         self.fm.ask_hits.clear();
-        let (w, h) = cx.size();
-        let win = Rect::new(0.0, 0.0, w, h);
         let key = crate::ui::kit::key("folder-ask");
         let Some(a) = self.fm.ask.clone() else {
             let _ = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, None, Default::default());
@@ -1991,7 +2001,8 @@ impl Shell {
                 let area = self.side_parts(self.frame(cx).side).tree;
                 let rows: Vec<Value> = self.tree.outline.visible().iter().enumerate().filter_map(|(i, r)| {
                     let rect = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
-                    Some(json!({"i": i, "key": format!("{:?}", r.id), "label": self.tree.label(&r.id), "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
+                    let folder = match &r.id { Key::Folder(id) => Some(id.as_str()), _ => None };
+                    Some(json!({"i": i, "key": format!("{:?}", r.id), "folder": folder, "label": self.tree.label(&r.id), "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
                 }).collect();
                 Value::Array(rows).to_string()
             }

@@ -10,6 +10,7 @@
 //! notifications, reminders and server notices are in `system` (window/system.rs).
 mod centre;
 mod assistant_panel;
+mod compose_win;
 mod composing;
 mod dock;
 pub(super) mod file_drop;
@@ -417,8 +418,14 @@ pub struct Shell {
     /// The reader's HTML view (made on the first HTML message) and the reader's U5 state.
     web: Option<super::webview::MailWeb>,
     rx: reading::Rx,
-    /// The composer (U6), in the content area while it is open.
+    /// The composer (U6), in the content area while it is open (or in `popout` when detached).
     composer: Option<super::composer::Composer>,
+    /// Popped-out composer window state (`window/compose_win.rs`, `fx-compose-window.html`).
+    popout: Option<compose_win::PopoutState>,
+    /// True while `self.menu` was opened from the popped-out composer window.
+    menu_popout: bool,
+    /// True when the user closed the main window while a popped-out draft stayed open.
+    main_closed_while_popout: bool,
     /// The settings view (U8), while it is or was last open.
     settings_page: Option<super::settings_page::Page>,
     /// The Files view and the composer's Files picker (v21).
@@ -786,6 +793,9 @@ impl Shell {
             web: None,
             rx: reading::Rx::default(),
             composer: None,
+            popout: None,
+            menu_popout: false,
+            main_closed_while_popout: false,
             settings_page: None,
             files: Default::default(),
             cal: Default::default(),
@@ -906,7 +916,7 @@ impl Shell {
     /// Whether the reader is drawn.
     fn reader_shown(&self) -> bool {
         self.has_folders() && self.view == RailItem::Mail && (!self.list_only() || self.reading)
-            && self.composer.is_none() && !(self.searching.is_some() && self.list_flags().0)
+            && !self.composer_in_main() && !(self.searching.is_some() && self.list_flags().0)
             && !self.ai_compact_approval_open()
     }
 
@@ -1027,7 +1037,7 @@ impl Shell {
                 self.menu = None;
                 self.head_menu = None;
             }
-            if self.list_only() && !was_single && self.composer.is_none() {
+            if self.list_only() && !was_single && !self.composer_in_main() {
                 if self.should_keep_reader_on_narrow() {
                     self.reading = true;
                 } else {
@@ -1035,7 +1045,7 @@ impl Shell {
                 }
                 // If staying in the list, the WebView parks with the hidden pane while keeping the
                 // opened message and the assistant's context until the user actually navigates.
-            } else if !self.list_only() && was_single && !was_reading && self.composer.is_none() {
+            } else if !self.list_only() && was_single && !was_reading && !self.composer_in_main() {
                 self.selection_changed_for(cx, OpenMode::LayoutPreview);
             }
             let next = responsive_focus(before, !self.list_only() || self.reading, self.reading, self.folded() && !was_folded);
@@ -1393,6 +1403,7 @@ impl Shell {
         if self.status.action().is_some() { self.status.clear(); }
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
+        self.close_popout_host();
         if let Some(mut c) = self.composer.take() {
             c.cancel_body_ime(cx);
             crate::compose::reset();
@@ -1976,7 +1987,10 @@ impl Shell {
         }
         if let Some(a) = self.accounts.get_mut(self.active) { a.unread = inbox; }
         // a folder that went away handed the selection to another: show that one's list
-        if self.open.is_some() { self.follow_selection(cx); }
+        // (a shared mailbox is not a node in `self.tree`, so never yank it back to a personal folder)
+        if self.open.as_deref().is_some_and(|id| !crate::shared_mail::is_shared(id)) {
+            self.follow_selection(cx);
+        }
         cx.set_title(&mail::window_title());
         self.update_badge(cx);
         cx.request_redraw_all();
@@ -2114,6 +2128,7 @@ impl Shell {
         crate::search_ui::highlight_query(self.search_text().unwrap_or_default());
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
+        self.comp.restore_answered = None;
         self.checks_return = None;
         self.mlist.replace(Vec::new());
         if self.reader.guard.current().is_none() { self.ai_context_changed(cx); }
@@ -2134,6 +2149,7 @@ impl Shell {
         self.want_search_snippets();
         self.sched_list_read();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
+        self.try_finish_composer_answered_restore(cx);
         if self.fm.mark_read_after_search.take() == Some(mail::list_generation()) && !self.search_pending() {
             self.mark_all_read(cx);
         }
@@ -2147,9 +2163,14 @@ impl Shell {
         self.mlist.rebuild(mail::list_rows());
         self.want_search_snippets();
         self.sched_list_read();
+        self.try_finish_composer_answered_restore(cx);
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
-            if mail::email(&id).is_none() && !self.reading { self.close_reader(cx); }
+            if mail::email(&id).is_none() && !self.reading
+                && self.comp.restore_answered.as_ref().is_none_or(|(_, rid)| rid != &id)
+            {
+                self.close_reader(cx);
+            }
         }
         cx.request_redraw_all();
     }
@@ -2187,6 +2208,7 @@ impl Shell {
                 // the rows are taken, not copied; the ones there keep their places
                 if !self.mlist.append_with(|rows| mail::append_rows(rows, start)) { self.mlist.rebuild(mail::list_rows()); }
                 self.want_search_snippets();
+                self.try_finish_composer_answered_restore(cx);
                 cx.request_redraw_all();
             }
             mail::MoreLanded::Rebuild => self.list_changed(cx),
@@ -2864,7 +2886,7 @@ impl Shell {
     }
 
     fn reader_can_go_back(&self) -> bool {
-        full_reader_back(self.view, self.reading, self.composer.is_some())
+        full_reader_back(self.view, self.reading, self.composer_in_main())
     }
 
     fn tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
@@ -3363,11 +3385,12 @@ impl Shell {
 
     /// The popups open now (`popup`): they own the pointer.
     fn popups(&self) -> Popups {
-        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
+        let field_menu = if self.signed_out() { self.signin.fields.iter().any(|(_, i)| i.menu_open()) } else { self.search_input.menu_open() || self.sx.panel_menu_open() || (self.view == RailItem::Mail && self.composer_in_main() && self.composer.as_ref().is_some_and(|k| k.any_menu_open())) || self.text_menu_open() };
+        let main_menu = self.menu_in_main().then(|| self.menu.as_ref()).flatten();
         Popups {
-            modal: self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner).is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
+            modal: main_menu.and_then(winmenu::WinMenu::picker_owner).is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.non_reader_modal(),
             field_menu,
-            menu: self.menu.as_ref().map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
+            menu: main_menu.map(|m| m.bounds()).or_else(|| self.sx.rect()).or_else(|| self.ov.centre.as_ref().map(|_| self.centre_rect_now())),
         }
     }
 
@@ -3479,7 +3502,11 @@ impl Shell {
     /// under it sees it.
     fn menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.menu_filter_event(cx, event) { return true; }
-        let owned = self.popups().owns(event);
+        let owned = if self.menu_in_popout() {
+            Popups { modal: false, field_menu: false, menu: self.menu.as_ref().map(|m| m.bounds()) }.owns(event)
+        } else {
+            self.popups().owns(event)
+        };
         let Some(m) = self.menu.as_mut() else { return false };
         match *event {
             Event::PointerMove { x, y } => {
@@ -3620,7 +3647,7 @@ impl Shell {
                 self.set_view(cx, i);
                 self.status.clear();
                 self.compact_side_open = false;
-                if i == RailItem::Mail && self.composer.is_none() { self.selection_changed(cx); }
+                if i == RailItem::Mail && !self.composer_in_main() { self.selection_changed(cx); }
                 if let Some(notice) = notice { self.status = notice; }
             }
             Target::Rail(_) => {}
@@ -3898,7 +3925,7 @@ impl Shell {
             KeyName::Char('/') if plain && focused != Some(Fid::Search) && self.frame(cx).search.is_some()
                 && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::FocusSearch => { self.focus.focus(Fid::Search); self.focus.key_used(); }
             // Bulwark's "c": a new message
-            KeyName::Char('c') if plain && !k.repeat && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail
+            KeyName::Char('c') if plain && !k.repeat && focused != Some(Fid::Search) && self.has_folders() && !self.composer_in_main() && self.view == RailItem::Mail
                 && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::Compose => {
                 self.compose_new(cx, "", "", "", "", "");
             }
@@ -4309,20 +4336,20 @@ impl Shell {
 
     /// The search field's first refusal of an event; true when it took it.
     /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
-    fn non_reader_modal(&self) -> bool { self.fm.ask.is_some() || self.modal_beside_ask() }
+    fn non_reader_modal(&self) -> bool { (self.fm.ask.is_some() && !self.ask_in_popout()) || self.modal_beside_ask() }
 
     /// The dialogs whose coming and going the window's popup fade plays: all but the sidebar's
     /// question, which comes and goes with its own presence (`ui::dialog`).
     pub(super) fn slot_modal(&self) -> bool {
-        self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner).is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.modal_beside_ask()
+        (self.menu_in_main() && self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner).is_some()) || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.modal_beside_ask()
     }
 
     fn modal_beside_ask(&self) -> bool {
         self.ov.modal() || self.admin_modal() || self.sched_modal() || self.tpl_modal()
-            || self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner) == Some(winmenu::PickerOwner::Other)
+            || (self.menu_in_main() && self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner) == Some(winmenu::PickerOwner::Other))
     }
 
-    fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() || self.sched_modal() || self.tpl_modal() }
+    fn modal_open(&self) -> bool { self.popups().modal || (self.composer_in_main() && self.composer_modal()) || self.sched_modal() || self.tpl_modal() }
 
     /// The composer's send warnings dialog is up: it takes every key and press first
     /// (`warn_event`), and the title row's search, the menus, the list, the reader, the sidebar
@@ -4476,6 +4503,10 @@ impl Shell {
         // a key moved the keyboard: the control it is on shows its tip after the delay
         if std::mem::take(&mut self.tips.after_key) { self.tip_for_focus(cx); }
         self.tip_timer(cx);
+        if self.composer_popped_out() {
+            self.paint_popout_now(cx);
+            self.arm_popout_tick(cx);
+        }
         self.apply_timers(cx);
         // never on the password or the code: an input method must not see (or keep) a secret
         self.sync_ime(cx);
@@ -4497,23 +4528,26 @@ impl Shell {
             self.ime = None;
             return;
         }
-        let rich = self.composer.as_ref().is_some_and(|c| c.rich_body_active());
-        let rich_has_input = self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
-            && cx.focused() && self.view == RailItem::Mail && self.menu.is_none()
+        let rich = self.composer_in_main() && self.composer.as_ref().is_some_and(|c| c.rich_body_active());
+        let rich_has_input = self.composer_in_main()
+            && self.focus.focused() == Some(Fid::Comp(super::composer::Part::Body))
+            && cx.focused() && self.view == RailItem::Mail && !self.menu_in_main()
             && !self.ai_has_keyboard()
             && self.composer.as_ref().is_some_and(|c| c.writing.is_none() && c.busy.is_none() && c.link_dialog.is_none());
-        if let Some(c) = self.composer.as_mut() {
-            if rich_has_input { c.flush_body_ime(cx); } else { c.cancel_body_ime(cx); }
-        }
-        if let Some(link) = self.composer.as_ref().and_then(|c| c.link_dialog.as_ref()).filter(|_| self.view == RailItem::Mail) {
-            self.ime = None;
-            cx.set_ime_focus(if cx.focused() { link.ime_rect() } else { None });
-            return;
-        }
-        if let Some(popup) = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail) {
-            self.ime = None;
-            cx.set_ime_focus(if cx.focused() { popup.ime_rect() } else { None });
-            return;
+        if self.composer_in_main() {
+            if let Some(c) = self.composer.as_mut() {
+                if rich_has_input { c.flush_body_ime(cx); } else { c.cancel_body_ime(cx); }
+            }
+            if let Some(link) = self.composer.as_ref().and_then(|c| c.link_dialog.as_ref()).filter(|_| self.view == RailItem::Mail) {
+                self.ime = None;
+                cx.set_ime_focus(if cx.focused() { link.ime_rect() } else { None });
+                return;
+            }
+            if let Some(popup) = self.composer.as_ref().and_then(|c| c.writing.as_ref()).filter(|_| self.view == RailItem::Mail) {
+                self.ime = None;
+                cx.set_ime_focus(if cx.focused() { popup.ime_rect() } else { None });
+                return;
+            }
         }
         if self.ai_has_keyboard() {
             self.ime = None;
@@ -4793,8 +4827,95 @@ impl Shell {
                 }
                 _ => "usage: resize W H".into(),
             },
-            "folder" if self.tree.folder(rest).is_some() => { self.open_folder(cx, rest); "ok".into() }
+            "folder" if self.tree.folder(rest).is_some()
+                || (!self.demo && crate::automation::enabled() && crate::shared_mail::is_shared(rest)) => {
+                self.open_folder(cx, rest);
+                "ok".into()
+            }
             "folder" => format!("no folder {rest}"),
+            "load-shared" if !self.demo && crate::automation::enabled() => {
+                let Session::Live { client } = &self.session else { return Some("error not live".into()); };
+                let client = client.clone();
+                let reply = reply.clone();
+                std::thread::spawn(move || {
+                    match crate::shared_mail::fetch(&client, false) {
+                        Ok(accounts) => {
+                            let login = client.login_key().to_owned();
+                            let owner = client.state_key();
+                            let folders: Vec<String> = accounts.iter().flat_map(|a| {
+                                let acct = a.id.clone();
+                                let login = login.clone();
+                                a.boxes.iter().filter_map(move |b| {
+                                    Some(crate::unified::row_id(&login, Some(&acct), b["id"].as_str()?))
+                                })
+                            }).collect();
+                            post::hop(move |_sh, _cx| {
+                                crate::shared_mail::install(owner, login, accounts);
+                                let _ = reply.send(serde_json::json!(folders).to_string());
+                            });
+                        }
+                        Err(e) => { let _ = reply.send(format!("error {e}")); }
+                    }
+                });
+                return None;
+            }
+            "live-signin" if !self.demo && crate::automation::enabled() => {
+                let mut parts = rest.split_whitespace();
+                let (Some(server), Some(user), Some(pass)) = (parts.next(), parts.next(), parts.next()) else {
+                    return Some("usage: live-signin http://127.0.0.1:PORT USER PASS".into());
+                };
+                if !server.starts_with("http://127.0.0.1:") {
+                    return Some("error live-signin only allows loopback http://127.0.0.1:PORT".into());
+                }
+                self.sign_in(cx, Attempt::Form {
+                    server: server.to_string(),
+                    user: user.to_string(),
+                    pass: pass.to_string(),
+                    remember: false,
+                });
+                "ok".into()
+            }
+            "live-pool" if !self.demo && crate::automation::enabled() => {
+                let mut parts = rest.split_whitespace();
+                let (Some(server), Some(user), Some(pass)) = (parts.next(), parts.next(), parts.next()) else {
+                    return Some("usage: live-pool http://127.0.0.1:PORT USER PASS".into());
+                };
+                if !server.starts_with("http://127.0.0.1:") {
+                    return Some("error live-pool only allows loopback http://127.0.0.1:PORT".into());
+                }
+                let reply = reply.clone();
+                let (server, user, pass) = (server.to_string(), user.to_string(), pass.to_string());
+                std::thread::spawn(move || {
+                    let out = match crate::jmap::Client::connect(&server, &user, &pass) {
+                        Ok(mut client) => {
+                            let id = client.login_descriptor(&server, &user).new();
+                            let key = id.key.clone();
+                            client.bind_login(id, false);
+                            crate::unified::add_pooled(Arc::new(client));
+                            format!("ok {key}")
+                        }
+                        Err(e) => format!("error {e}"),
+                    };
+                    let _ = reply.send(out);
+                });
+                return None;
+            }
+            "enable-unified" if !self.demo && crate::automation::enabled() => {
+                settings::Settings::put("enableUnifiedMailbox", Some(Value::Bool(true)));
+                settings::Settings::put("unifiedCrossAccount", Some(Value::Bool(true)));
+                self.folders_changed(cx);
+                "ok".into()
+            }
+            "close-window" if self.demo && crate::automation::enabled() => { self.close_window(cx); "ok".into() }
+            "quit-request" if self.demo && crate::automation::enabled() => { self.quit_asking(cx); "ok".into() }
+            "drop-reader" if self.demo && crate::automation::enabled() => {
+                let fr = self.frame(cx);
+                let at = Some((fr.reader.cx(), fr.reader.cy()));
+                match self.files_dropped(cx, file_drop::DropSource::Host, at, vec![std::path::PathBuf::from(rest.trim())]) {
+                    None => "ok".into(),
+                    Some(note) => format!("refused: {note}"),
+                }
+            }
             "account" if rest == "manage" => { self.menu_chose(cx, Pick::Acct(Acct::Manage)); "ok".into() }
             "account" => match rest.parse::<usize>() {
                 Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); "ok".into() }
@@ -4942,7 +5063,7 @@ impl Shell {
             // the tooltip showing (`window/tips.rs`) and the parked drafts (`window/dock.rs`)
             "tip": self.tips.model.shown().map(|o| o.text.clone()),
             "parked": self.dock.slots.iter().map(|s| json!({"subject": s.comp.text(super::composer::Fld::Subject), "inline": s.comp.inline.is_some(), "save": format!("{:?}", s.save), "attachments": s.state.attachment_count(), "from": s.comp.from_addr, "fromId": s.comp.from_id, "draft": s.state.draft_id()})).collect::<Vec<_>>(),
-            "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
+            "composer": self.composer.as_ref().map(|k| json!({"title": k.title, "subject": k.text(super::composer::Fld::Subject), "inline": k.inline.is_some(), "popout": self.composer_popped_out(), "fromIndex": k.from_index, "from": crate::compose::from_list().get(k.from_index).cloned(), "fromChosen": k.from_chosen, "fromNote": k.from_note, "attachments": crate::compose::attachment_rows().len(), "note": k.note, "autosave": crate::autosave::describe(crate::compose::content_key(&k.saved_form())), "gen": k.gen, "autosave_gen": crate::autosave::gen(), "recovery": k.recovery})),
             "recovery_written": self.dock_rec_debug(),
             "recovered": self.dock.recovered.len(),
             "accounts": self.accounts.iter().map(|a| json!({"name": a.name, "email": a.email, "loginId": a.login.key, "unread": a.unread, "needs_attention": a.needs_attention})).collect::<Vec<_>>(),
@@ -4963,12 +5084,14 @@ impl Shell {
         });
         // the list and the reader (U4b): a second object, the macro's recursion has a limit
         let more = json!({
+            "open_folder": self.open,
             "searching": self.search_text(),
             "list_rows": self.mlist.rows.len(),
             "list_scroll": self.mlist.scroll(),
             "list_visible": self.mlist.visible_rows().first().zip(self.mlist.visible_rows().last()).map(|(a, b)| [*a, *b]),
             "list_headings": self.mlist.headings().iter().map(|(h, n)| json!([h, n])).collect::<Vec<_>>(),
             "selected": self.mlist.sel.iter().map(|i| self.mlist.rows.get(i).map(|r| r.id.clone()).unwrap_or_default()).collect::<Vec<_>>(),
+            "checks": self.mlist.checks(),
             "unread_selected": self.mlist.single().map(|m| m.unread),
             "pane": if self.pane_off { "off" } else { "right" },
             "listOnly": self.list_only(),
@@ -4981,7 +5104,9 @@ impl Shell {
                 rp::Shown::Ready => "ready".into(), rp::Shown::Failed(e) => format!("failed: {e}"),
             },
             "reader_id": self.reader.guard.current(),
+            "reader_account": self.reader.guard.current().and_then(|id| self.row_client(id)).map(|c| c.account.clone()),
             "reader_subject": self.reader.head.as_ref().map(|h| h.subject.clone()),
+            "reader_body": self.reader.body.text(),
             "reader_html": self.reader.from_html,
             "reader_attachments": self.reader.atts.len(),
             "reader_chars": self.reader.body.text().len(),
@@ -5041,16 +5166,16 @@ impl Shell {
         let has_folders = self.has_folders();
         let (list, reader) = (self.list_shown(), self.reader_shown());
         // an inline reply leaves the list, the folders and the search out of the focus order
-        let inline = self.view == RailItem::Mail && self.composer.is_some() && !self.comp_full();
+        let inline = self.view == RailItem::Mail && self.composer_in_main() && !self.comp_full();
         let keep = |id: Fid| !(inline && composing::inline_skips(id));
         let has_search = frame.search.is_some() && keep(Fid::Search);
         let sign = if self.signed_out() { self.signin.stops() } else { Vec::new() };
-        let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
+        let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail && self.composer_in_main()).map(|k| k.stops()).unwrap_or_default();
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let head_stops = if list { self.head_stops() } else { Vec::new() };
         let empty_action = list && self.list_flags().0
             && if self.searching.is_some() { !mail::showing_unified() } else { self.empty_btn.is_some() };
-        let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer.is_some() && self.files.picker.is_some()));
+        let files_on = !self.signed_out() && ((self.view == RailItem::Files && self.files.page.is_some()) || (self.view == RailItem::Mail && self.composer_in_main() && self.files.picker.is_some()));
         let files_side = ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on()) && !self.signed_out() && !folded;
         let cal_on = self.cal_on();
         let contacts_on = self.contacts_owns_side();
@@ -5605,8 +5730,8 @@ impl Shell {
         }
         // the composer's caret shows in the automation's background window too (as the search
         // box's does), for its shots; the pages keep the window's own focus
-        if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused || self.background, hc); }
-        if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
+        if self.composer_in_main() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused || self.background, hc); }
+        if self.composer_in_main() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
         // a failed load with no rows to show: the bar and the error pane, never an empty state
         if self.conn_pane() { return self.draw_conn_pane(p, f); }
         let (client, owner) = match &self.session {
@@ -6269,7 +6394,7 @@ impl App for Shell {
         let assistant_key = matches!(event, Event::Key(_)) && self.focus.is_focused(Fid::Assistant);
         let escape = matches!(event, Event::Key(ref k) if k.name == Some(KeyName::Escape));
         if let Event::Key(k) = &event {
-            if escape && self.menu.as_ref().is_some_and(|menu| menu.folder_level().is_none()) {
+            if escape && self.menu_in_main() && self.menu.as_ref().is_some_and(|menu| menu.folder_level().is_none()) {
                 if !self.menu_filter_event(cx, &event) { self.menu_key(cx, k); }
                 self.after(cx);
                 return;
@@ -6285,12 +6410,12 @@ impl App for Shell {
                 return;
             }
         }
-        if self.folder_picker_event(cx, &event) { self.after(cx); return; }
-        if self.writing_event(cx, &event) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
+        if self.menu_in_main() && self.folder_picker_event(cx, &event) { self.after(cx); return; }
+        if (self.composer_in_main() && self.writing_event(cx, &event)) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
         if self.sched_event(cx, &event) || self.tpl_event(cx, &event) { self.after(cx); return; }
-        if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
+        if self.fm.ask.is_some() && !self.ask_in_popout() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
         if self.files_overlay_event(cx, &event) { self.after(cx); return; }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
         if self.page_tools_key(cx, &event) { self.after(cx); return; }
@@ -6300,7 +6425,7 @@ impl App for Shell {
             return;
         }
         // the notification centre, a popover: its card has the pointer, Escape closes it
-        if self.menu.is_none() && self.centre_event(cx, &event) {
+        if !self.menu_in_main() && self.centre_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -6309,23 +6434,23 @@ impl App for Shell {
             return;
         }
         // the sidebar's confirm dialog and rename field, and mail carried onto the sidebar
-        if self.menu.is_none() && self.folder_ui_event(cx, &event) {
+        if !self.menu_in_main() && !self.ask_in_popout() && self.folder_ui_event(cx, &event) {
             self.after(cx);
             return;
         }
         // the composer's send warnings dialog is modal: every key and press is its, wherever the
         // keyboard was and whatever view is shown; what it leaves (a resize, the theme, closing
         // the window) goes past every other handler to the window's own below
-        let composer_modal = self.composer_modal();
+        let composer_modal = self.composer_in_main() && self.composer_modal();
         if composer_modal && self.warn_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && self.transfer_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && self.transfer_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if !composer_modal && self.menu_event(cx, &event) {
+        if !composer_modal && self.menu_in_main() && self.menu_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -6337,19 +6462,19 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && self.view == RailItem::Mail
+        if !self.menu_in_main() && !composer_modal && self.view == RailItem::Mail && self.composer_in_main()
             && self.composer_body_menu_event(cx, &event)
         {
             self.after(cx);
             return;
         }
         // the parked drafts' chips at the foot of the mail view
-        if self.menu.is_none() && !composer_modal && !self.modal_open() && self.dock_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && !self.modal_open() && self.dock_event(cx, &event) {
             self.after(cx);
             return;
         }
         // a press or key for the list, the folders or the search beside a composer parks it first
-        if self.menu.is_none() && !composer_modal && self.inline_guard(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && self.inline_guard(cx, &event) {
             self.after(cx);
             return;
         }
@@ -6359,53 +6484,53 @@ impl App for Shell {
             return;
         }
         // the search's dropdown and Filters panel
-        if self.menu.is_none() && !self.modal_open() && self.sx_event(cx, &event) {
+        if !self.menu_in_main() && !self.modal_open() && self.sx_event(cx, &event) {
             self.after(cx);
             return;
         }
         // The window's popups have had first refusal. Assistant keys stay with the panel
         // even if its geometry is stale. Other chords still precede ordinary fields.
         if let Event::Key(k) = &event {
-            let taken = if self.menu.is_some() {
+            let taken = if self.menu_in_main() {
                 self.menu_key(cx, k);
                 true
             } else if assistant_key {
                 self.ai_event(cx, &event)
             } else {
-                self.composer_format_key(cx, k) || self.chord_key(cx, k)
+                (self.composer_in_main() && self.composer_format_key(cx, k)) || self.chord_key(cx, k)
             };
             if taken { self.after(cx); return; }
         }
         // a dialog up (the window's or the composer's) has the keyboard: the title row's search does not
-        if self.menu.is_none() && !self.modal_open() && self.search_event(cx, &event) {
+        if !self.menu_in_main() && !self.modal_open() && self.search_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.admin_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && !self.signed_out() && self.admin_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.files_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && !self.signed_out() && self.files_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.calendar_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && !self.signed_out() && self.calendar_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.contacts_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && !self.signed_out() && self.contacts_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.settings_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && !self.signed_out() && self.settings_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && !self.signed_out() && self.view == RailItem::Mail && self.composer_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && !self.signed_out() && self.view == RailItem::Mail && self.composer_in_main() && self.composer_event(cx, &event) {
             self.after(cx);
             return;
         }
-        if self.menu.is_none() && !composer_modal && self.signed_out() && self.signin_event(cx, &event) {
+        if !self.menu_in_main() && !composer_modal && self.signed_out() && self.signin_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -6777,7 +6902,8 @@ impl App for Shell {
                 let (field, input) = &mut k.fields[fld as usize];
                 if field.on_timer(cx, input, r, name).taken() { return self.after(cx); }
             }
-            let area = k.body_area(&self.m, cx.scale());
+            let scale = self.popout.as_ref().map(|p| p.scale).unwrap_or_else(|| cx.scale());
+            let area = k.body_area(&self.m, scale);
             if k.body.on_timer(cx, area, name).taken() { return self.after(cx); }
         }
         // the pages' text boxes, the palette's query, the notes (`window/textboxes.rs`)
@@ -6847,6 +6973,7 @@ impl App for Shell {
             Some(Timer::SendWait) => self.send_wait_tick(cx),
             Some(Timer::ScheduledFiling) => self.scheduled_filing_tick(cx),
             Some(Timer::QuitWait) => self.quit_wait_tick(cx),
+            Some(Timer::PopoutTick) => self.popout_tick(cx),
             // U6+ the others
             Some(_) | None => {}
         }
@@ -6868,6 +6995,8 @@ impl App for Shell {
                 crate::instance::Request::ShowWindow => self.show_main(cx),
             },
             Msg::SenderPictures => { if crate::avatars::take_arrived() { cx.request_redraw_all(); } }
+            Msg::PopoutEvents => self.drain_popout_events(cx),
+            Msg::PopoutDraw => self.paint_popout_now(cx),
             Msg::Quit => self.quit(cx),
         }
         self.after(cx);
@@ -6931,7 +7060,9 @@ impl App for Shell {
         self.update_card_page_intents(self.page_embedding(cx));
         let (w, h) = layout::client_size(cx);
         // the menu's rectangle before the pages are placed: only those it meets are parked
-        if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
+        if self.menu_in_main() {
+            if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
+        }
         #[cfg(target_os = "macos")]
         self.prepare_mac_web_cover(p, w, h);
         self.web_before_draw(cx, p, w, h);
@@ -6951,7 +7082,9 @@ impl App for Shell {
         let pal = self.col.pal;
         // an open menu stands where this frame draws it before the motion reads its bounds
         #[cfg(not(target_os = "macos"))]
-        if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
+        if self.menu_in_main() {
+            if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
+        }
         // the kit's frame: every control's hover and press motion (`ui::kit`)
         kit::begin_frame(cx.now(), cx.anim().animates(), cx.high_contrast());
         // what changed since the last frame is saved to blend from, before this one draws
@@ -7058,45 +7191,52 @@ impl App for Shell {
         self.draw_overlays(cx, p);
         // the tag ticks as the messages have them now (a reopened Tag submenu included)
         self.sync_tag_rows();
-        self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
+        if self.composer_in_main() { self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h)); }
         if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); }
         self.sync_ime(cx);
         if self.sx.panel.is_some() { self.draw_search_pop(cx, p, &f); }
         // the window's menu comes and goes with the kit's motion: entering from this frame's pixels
         // under it, the same over native content and over an HTML message's still (`kit::menu`)
         let menu_k = kit::key("window-menu");
-        if let Some(m) = self.menu.as_mut() {
-            // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
-            // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
-            let area = Rect::new(0.0, 0.0, w, h);
-            m.place(p, area, Self::menu_look(), cx.high_contrast());
-            // a menu that replaced another (a right click on another row while one was open)
-            // enters afresh; the same menu filtered, or pushed up from the window's foot, does not
-            let at = m.identity();
-            if self.fx.menu_at.is_some_and(|a| a != at) { kit::menu::restart(menu_k); }
-            self.fx.menu_at = Some(at);
-            let t = kit::menu::presence(menu_k, true, m.presence_bounds());
-            m.draw_motion(p, &pal, area, Self::menu_look(), cx.high_contrast(), t, menu_k);
-            self.fx.menu_leaving = Some(kit::menu::Leaving { levels: m.levels() });
-            if let winmenu::WinMenu::Tree(cascade, _) = m {
-                self.folder_picker_input.after_draw(cx, cascade, p, &pal, area);
+        if self.menu_in_main() {
+            if let Some(m) = self.menu.as_mut() {
+                // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
+                // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
+                let area = Rect::new(0.0, 0.0, w, h);
+                m.place(p, area, Self::menu_look(), cx.high_contrast());
+                // a menu that replaced another (a right click on another row while one was open)
+                // enters afresh; the same menu filtered, or pushed up from the window's foot, does not
+                let at = m.identity();
+                if self.fx.menu_at.is_some_and(|a| a != at) { kit::menu::restart(menu_k); }
+                self.fx.menu_at = Some(at);
+                let t = kit::menu::presence(menu_k, true, m.presence_bounds());
+                m.draw_motion(p, &pal, area, Self::menu_look(), cx.high_contrast(), t, menu_k);
+                self.fx.menu_leaving = Some(kit::menu::Leaving { levels: m.levels() });
+                if let winmenu::WinMenu::Tree(cascade, _) = m {
+                    self.folder_picker_input.after_draw(cx, cascade, p, &pal, area);
+                }
+                self.menu_filter_input.draw_menu(p, &pal, area);
             }
-            self.menu_filter_input.draw_menu(p, &pal, area);
         }
-        if self.menu.is_none() {
+        if !self.menu_in_main() {
             self.fx.menu_at = None;
             if let Some(leaving) = self.fx.menu_leaving.as_mut() {
                 let t = kit::menu::presence(menu_k, false, leaving.bounds());
                 if t > 0.0 { leaving.draw(p, &pal, Rect::new(0.0, 0.0, w, h), t); } else { self.fx.menu_leaving = None; }
             }
         }
-        if self.menu.is_none() && self.sx.panel.is_none() { self.draw_search_pop(cx, p, &f); }
+        if !self.menu_in_main() && self.sx.panel.is_none() { self.draw_search_pop(cx, p, &f); }
         else { self.sx.geo = None; }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
-        if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
+        if self.composer_in_main() {
+            if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
+        }
         self.draw_sched(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
         self.draw_tpl(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
-        if self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
+        if self.composer_in_main() && self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
+        if self.composer_popped_out() && self.popout.as_ref().is_some_and(|p| p.dirty) {
+            let _ = cx.proxy().send(Msg::PopoutDraw);
+        }
         self.draw_text_menus(p, w, h);
         let faded_popup = self.motion_end(cx, p, &f);
         if let Some(surface) = self.ai_surface(&f) {

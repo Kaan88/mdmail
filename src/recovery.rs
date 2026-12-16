@@ -43,6 +43,8 @@ pub struct Entry {
     /// "Reply", "New message", ... and the message it answers (empty for a new one).
     pub title: String,
     pub of: String,
+    /// Qualified source row id (`unified::row_id`) of the answered/forwarded message for Put back.
+    pub source_row_id: Option<String>,
     /// The sending identity's address and its place in the identity list, and a typed sender.
     pub from: String,
     pub from_index: usize,
@@ -89,6 +91,7 @@ impl Entry {
     pub fn from_outgoing(id: &str, account: &str, title: &str, of: &str, from_index: usize, o: &Outgoing) -> Entry {
         Entry {
             id: id.into(), account: account.into(), reassigned: false, title: title.into(), of: of.into(),
+            source_row_id: None,
             rich_origin: o.rich_compose.unwrap_or_else(crate::compose::rich_editor_enabled),
             incomplete_shape: false,
             forward_cid_attachments: o.forward_cid_attachments.clone(),
@@ -403,7 +406,7 @@ impl Entry {
             "id": self.id, "account": self.account, "reassigned": self.reassigned, "richOrigin": self.rich_origin,
             "incompleteShape": self.incomplete_shape, "forwardCidAttachments": self.forward_cid_attachments,
             "unavailable": self.unavailable, "missingFiles": self.missing_files,
-            "title": self.title, "of": self.of,
+            "title": self.title, "of": self.of, "sourceRowId": self.source_row_id,
             "from": self.from, "fromIndex": self.from_index, "fromId": self.from_id,
             "fromOverride": self.from_override.as_ref().map(|(n, e)| json!([n, e])),
             "subAddress": self.sub_address, "readReceipt": self.read_receipt, "requestDsn": self.request_dsn, "keywords": self.keywords, "assistantOrigins": self.assistant_origins,
@@ -473,7 +476,9 @@ impl Entry {
             rich_origin: partial,
             incomplete_shape: partial && !recovery_shape_valid(v),
             forward_cid_attachments: if partial { list("forwardCidAttachments") } else { Vec::new() },
-            title: s("title"), of: s("of"), from: s("from"),
+            title: s("title"), of: s("of"),
+            source_row_id: v["sourceRowId"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            from: s("from"),
             from_index: v["fromIndex"].as_u64().unwrap_or(0) as usize,
             from_id: s("fromId"),
             from_override: v["fromOverride"].as_array().and_then(|a| Some((a.first()?.as_str()?.to_string(), a.get(1)?.as_str()?.to_string()))),
@@ -527,6 +532,17 @@ fn pr69_5_local_recovery_restores_failed_image_bytes_and_error() {
     assert_eq!(image_back.bytes, image.bytes);
     assert_eq!(restored.local_image_failures().collect::<Vec<_>>(), [(cid.as_str(), "Upload refused")]);
     assert!(restored.to_outgoing().missing_files.is_empty());
+}
+
+#[test]
+fn recovery_entry_round_trips_source_row_id_without_altering_of() {
+    let out = Outgoing::default();
+    let shared_row = crate::unified::row_id("alice-login", Some("acc-shared-team"), "m-same");
+    let mut entry = Entry::from_outgoing("rec-source-row", "alice-login", "Forward", "m-same", 0, &out);
+    entry.source_row_id = Some(shared_row.clone());
+    let restored = Entry::from_json(&entry.to_json()).unwrap();
+    assert_eq!(restored.of, "m-same");
+    assert_eq!(restored.source_row_id.as_deref(), Some(shared_row.as_str()));
 }
 
 fn recovery_shape_valid(v: &Value) -> bool {

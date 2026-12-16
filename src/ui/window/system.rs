@@ -94,9 +94,21 @@ impl Shell {
     // ---------------- the tray and the window ----------------
 
     /// The window's close button (and the system's close): to the tray, or quit.
+    /// While a draft is open in its own window, closing the main window hides only the main window
+    /// so the draft stays open and keeps saving; when the draft window closes too, mdmail hides to
+    /// the tray or quits as configured (`fx-compose-window.html`).
     pub(super) fn close_window(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.ai.open { self.ai_hide(cx); }
         self.save_layout(cx);
+        if self.composer_popped_out() {
+            self.main_closed_while_popout = true;
+            self.desk.hidden = true;
+            self.desk.note("main window closed while draft window stays open");
+            if !self.desk.inert { self.rx.cards.clear_read_visibility(); cx.hide_window(); }
+            self.mark_popout_dirty();
+            self.paint_popout_now(cx);
+            return;
+        }
         let setting = self.desk.close_override.unwrap_or_else(|| desktop::Prefs::load().close_to_tray);
         if !desk::hides_on_close(setting, self.desk.available()) { return self.quit_asking(cx); }
         self.desk.hidden = true;
@@ -108,6 +120,7 @@ impl Shell {
 
     /// Shows the window and brings it forward (never a test's background window).
     pub(super) fn show_main(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.main_closed_while_popout = false;
         self.desk.hidden = false;
         self.desk.note("show window");
         if cx.hidden() { cx.show_window(); }
@@ -117,6 +130,7 @@ impl Shell {
         if !self.background { cx.window().focus_window(); }
         // the window's taskbar button may be a new one: the overlay again, once it is there
         self.timers.arm(Timer::Badge, cx.now());
+        self.mark_popout_dirty();
         cx.request_redraw_all();
     }
 

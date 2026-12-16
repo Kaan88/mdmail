@@ -12,6 +12,206 @@ use mdshared_ui::host::Cx;
 use mdshared_ui::splitter::{Axis, Hold, Side, Splitter};
 use serde_json::{json, Value};
 
+/// Default and smallest size of the popped-out composer window, logical px.
+pub const COMPOSE_DEFAULT: (f32, f32) = (640.0, 640.0);
+pub const COMPOSE_MIN: (f32, f32) = super::MIN_SIZE;
+
+/// Remembered position and size of the popped-out composer window (logical px).
+/// When `monitor` is `Some`, `(x, y)` is relative to that monitor's work area origin at that
+/// monitor's DPI scale; when `None` (legacy saved state), `(x, y)` is desktop-origin logical px.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComposeWindow {
+    pub monitor: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub w: f32,
+    pub h: f32,
+    pub maximized: bool,
+}
+
+impl ComposeWindow {
+    fn from_json(v: &Value) -> Option<Self> {
+        let x = v["x"].as_i64()? as i32;
+        let y = v["y"].as_i64()? as i32;
+        let w = v["w"].as_f64()? as f32;
+        let h = v["h"].as_f64()? as f32;
+        if !w.is_finite() || !h.is_finite() { return None; }
+        let monitor = v["monitor"].as_str()
+            .filter(|s| !s.is_empty() && s.len() < 256)
+            .map(String::from);
+        Some(Self {
+            monitor,
+            x, y,
+            w: w.clamp(COMPOSE_MIN.0, 8192.0).round(),
+            h: h.clamp(COMPOSE_MIN.1, 8192.0).round(),
+            maximized: v["maximized"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut obj = json!({ "x": self.x, "y": self.y, "w": self.w.round(), "h": self.h.round(), "maximized": self.maximized });
+        if let Some(m) = &self.monitor { obj["monitor"] = json!(m); }
+        obj
+    }
+}
+
+/// One monitor's work area in physical desktop pixels, with its identity and DPI scale factor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonitorWork {
+    pub id: String,
+    /// Work area in physical desktop pixels `(left, top, width, height)`.
+    pub work_phys: Rect,
+    pub scale: f32,
+}
+
+/// Resolved physical desktop placement and logical state for creating the popped-out compose window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedCompose {
+    pub phys_x: i32,
+    pub phys_y: i32,
+    pub phys_w: i32,
+    pub phys_h: i32,
+    pub scale: f32,
+    pub logical: ComposeWindow,
+}
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+fn dist_sq_to_rect(px: f32, py: f32, r: Rect) -> f32 {
+    let cx = px.clamp(r.x, r.right());
+    let cy = py.clamp(r.y, r.bottom());
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy
+}
+
+/// Resolves a compose window's physical desktop rect and target scale from saved monitor-relative
+/// placement (or first-time beside-main placement) across a multi-monitor, mixed-DPI desktop.
+/// If the saved monitor is still present, restores on that monitor at its own scale; otherwise
+/// falls back to the nearest work area with off-screen clamping.
+pub fn resolve_compose_placement(
+    saved: Option<&ComposeWindow>,
+    main_phys: Rect,
+    main_monitor: Option<&str>,
+    monitors: &[MonitorWork],
+) -> ResolvedCompose {
+    let fallback = MonitorWork {
+        id: "primary".into(),
+        work_phys: Rect::new(0.0, 0.0, (main_phys.w + 700.0).max(1920.0), (main_phys.h + 200.0).max(1080.0)),
+        scale: 1.0,
+    };
+    let pick_for_main = || -> &MonitorWork {
+        if let Some(id) = main_monitor {
+            if let Some(m) = monitors.iter().find(|m| m.id == id) { return m; }
+        }
+        let cx = main_phys.x + main_phys.w * 0.5;
+        let cy = main_phys.y + main_phys.h * 0.5;
+        monitors.iter()
+            .min_by(|a, b| dist_sq_to_rect(cx, cy, a.work_phys)
+                .total_cmp(&dist_sq_to_rect(cx, cy, b.work_phys)))
+            .unwrap_or(&fallback)
+    };
+    let resolve_on = |mon: &MonitorWork, rel_x: f32, rel_y: f32, w: f32, h: f32, maximized: bool| -> ResolvedCompose {
+        let s = sanitize_scale(mon.scale);
+        let work_w = (mon.work_phys.w / s).max(1.0);
+        let work_h = (mon.work_phys.h / s).max(1.0);
+        let min_w = COMPOSE_MIN.0.min(work_w);
+        let min_h = COMPOSE_MIN.1.min(work_h);
+        let w = w.clamp(min_w, work_w.max(min_w)).round();
+        let h = h.clamp(min_h, work_h.max(min_h)).round();
+        let rx = rel_x.clamp(0.0, (work_w - w).max(0.0)).round();
+        let ry = rel_y.clamp(0.0, (work_h - h).max(0.0)).round();
+        ResolvedCompose {
+            phys_x: (mon.work_phys.x + rx * s).round() as i32,
+            phys_y: (mon.work_phys.y + ry * s).round() as i32,
+            phys_w: (w * s).round().max(1.0) as i32,
+            phys_h: (h * s).round().max(1.0) as i32,
+            scale: s,
+            logical: ComposeWindow {
+                monitor: Some(mon.id.clone()),
+                x: rx as i32,
+                y: ry as i32,
+                w,
+                h,
+                maximized,
+            },
+        }
+    };
+
+    if let Some(s) = saved {
+        if let Some(ref saved_id) = s.monitor {
+            if let Some(mon) = monitors.iter().find(|m| m.id == *saved_id) {
+                return resolve_on(mon, s.x as f32, s.y as f32, s.w, s.h, s.maximized);
+            }
+            // Saved monitor is no longer attached: restore on the active/nearest work area,
+            // preserving the relative offset clamped inside its bounds.
+            let mon = pick_for_main();
+            return resolve_on(mon, s.x as f32, s.y as f32, s.w, s.h, s.maximized);
+        }
+        // Legacy saved placement without monitor identity: treat (x, y) as desktop logical px and
+        // pick the monitor whose logical work area is closest.
+        let mon = monitors.iter().min_by(|a, b| {
+            let sa = sanitize_scale(a.scale);
+            let sb = sanitize_scale(b.scale);
+            let ra = Rect::new(a.work_phys.x / sa, a.work_phys.y / sa, a.work_phys.w / sa, a.work_phys.h / sa);
+            let rb = Rect::new(b.work_phys.x / sb, b.work_phys.y / sb, b.work_phys.w / sb, b.work_phys.h / sb);
+            dist_sq_to_rect(s.x as f32, s.y as f32, ra)
+                .total_cmp(&dist_sq_to_rect(s.x as f32, s.y as f32, rb))
+        }).unwrap_or_else(pick_for_main);
+        let ms = sanitize_scale(mon.scale);
+        let rel_x = s.x as f32 - mon.work_phys.x / ms;
+        let rel_y = s.y as f32 - mon.work_phys.y / ms;
+        return resolve_on(mon, rel_x, rel_y, s.w, s.h, s.maximized);
+    }
+
+    // First-time pop-out: place beside the main window on its monitor's work area.
+    let mon = pick_for_main();
+    let s = sanitize_scale(mon.scale);
+    let work_w = (mon.work_phys.w / s).max(1.0);
+    let work_h = (mon.work_phys.h / s).max(1.0);
+    let main_rel = Rect::new(
+        (main_phys.x - mon.work_phys.x) / s,
+        (main_phys.y - mon.work_phys.y) / s,
+        main_phys.w / s,
+        main_phys.h / s,
+    );
+    let beside = place_compose_beside(main_rel, Rect::new(0.0, 0.0, work_w, work_h));
+    resolve_on(mon, beside.x as f32, beside.y as f32, beside.w, beside.h, false)
+}
+
+/// First-time placement of the popped-out composer window: beside `main` (right first, then left,
+/// else offset inside `work`), sized to [`COMPOSE_DEFAULT`] clamped to `work`.
+pub fn place_compose_beside(main: Rect, work: Rect) -> ComposeWindow {
+    let w = COMPOSE_DEFAULT.0.min(work.w.max(COMPOSE_MIN.0)).max(COMPOSE_MIN.0.min(work.w));
+    let h = COMPOSE_DEFAULT.1.min(work.h.max(COMPOSE_MIN.1)).max(COMPOSE_MIN.1.min(work.h));
+    let gap = 12.0;
+    let right_x = main.right() + gap;
+    let left_x = main.x - gap - w;
+    let x = if right_x + w <= work.right() {
+        right_x
+    } else if left_x >= work.x {
+        left_x
+    } else {
+        (main.right() - w + 24.0).clamp(work.x, (work.right() - w).max(work.x))
+    };
+    let y = main.y.clamp(work.y, (work.bottom() - h).max(work.y));
+    ComposeWindow { monitor: None, x: x.round() as i32, y: y.round() as i32, w: w.round(), h: h.round(), maximized: false }
+}
+
+/// Restores a remembered compose window placement, keeping at least [`COMPOSE_MIN`] and fitting
+/// the window inside `work`.
+pub fn clamp_compose_placement(saved: &ComposeWindow, work: Rect) -> ComposeWindow {
+    let min_w = COMPOSE_MIN.0.min(work.w);
+    let min_h = COMPOSE_MIN.1.min(work.h);
+    let w = saved.w.clamp(min_w, work.w.max(min_w)).round();
+    let h = saved.h.clamp(min_h, work.h.max(min_h)).round();
+    let x = (saved.x as f32).clamp(work.x, (work.right() - w).max(work.x)).round() as i32;
+    let y = (saved.y as f32).clamp(work.y, (work.bottom() - h).max(work.y)).round() as i32;
+    ComposeWindow { monitor: saved.monitor.clone(), x, y, w, h, maximized: saved.maximized }
+}
+
 /// What `shell.json` holds. A field that is missing or unreadable is the default.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Saved {
@@ -19,6 +219,7 @@ pub struct Saved {
     pub sidebar: Option<String>,
     pub list: Option<String>,
     pub assistant_width: Option<f32>,
+    pub compose_window: Option<ComposeWindow>,
 }
 
 impl Saved {
@@ -29,6 +230,7 @@ impl Saved {
         Saved {
             window: line("window"), sidebar: line("sidebar"), list: line("list"),
             assistant_width: v["assistantWidth"].as_f64().map(|w| assistant_width(w as f32)),
+            compose_window: ComposeWindow::from_json(&v["composeWindow"]),
         }
     }
 
@@ -38,6 +240,7 @@ impl Saved {
             if let Some(x) = x { v[k] = json!(x); }
         }
         if let Some(w) = self.assistant_width { v["assistantWidth"] = json!(assistant_width(w)); }
+        if let Some(cw) = &self.compose_window { v["composeWindow"] = cw.to_json(); }
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
 }
@@ -628,7 +831,7 @@ mod tests {
 
     #[test]
     fn saved_sizes_round_trip_and_bad_ones_are_dropped() {
-        let s = Saved { window: Some("w".into()), sidebar: Some("a:240;a".into()), list: None, assistant_width: None };
+        let s = Saved { window: Some("w".into()), sidebar: Some("a:240;a".into()), list: None, assistant_width: None, compose_window: None };
         assert_eq!(Saved::parse(&s.to_json()), s);
         assert_eq!(Saved::parse("not json"), Saved::default());
         assert_eq!(Saved::parse(r#"{"sidebar": 5, "list": ""}"#), Saved::default());

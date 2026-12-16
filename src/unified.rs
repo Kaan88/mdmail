@@ -158,6 +158,14 @@ pub fn set_active(c: Arc<Client>) {
     if let Some(w) = WATCHING.lock().unwrap().as_mut() { w.remove(user); }
 }
 
+/// Register an already-connected secondary client in the pool without changing `ACTIVE`.
+pub(crate) fn add_pooled(c: Arc<Client>) {
+    let user = c.login_key().to_owned();
+    if user.is_empty() { return; }
+    with_rejections(|r| r.clear(&user));
+    POOL.lock().unwrap().get_or_insert_with(HashMap::new).insert(user, c);
+}
+
 pub fn active_user() -> String { ACTIVE.lock().unwrap().clone() }
 
 /// The server turned this remembered login down (it must sign in again): marked so, or its
@@ -420,6 +428,16 @@ pub(crate) fn users() -> Vec<String> {
     let active = active_user();
     if !cross_account() { return if active.is_empty() { vec![] } else { vec![active] }; }
     let mut all: Vec<String> = crate::oauth::login_keys();
+    if crate::automation::enabled() {
+        let mut pooled: Vec<String> = POOL.lock().unwrap().as_ref().into_iter().flatten()
+            .filter(|(_, c)| !c.is_rejected())
+            .map(|(k, _)| k.clone())
+            .collect();
+        pooled.sort();
+        for key in pooled {
+            if !all.contains(&key) { all.push(key); }
+        }
+    }
     if !active.is_empty() {
         all.retain(|user| user != &active);
         all.insert(0, active);
