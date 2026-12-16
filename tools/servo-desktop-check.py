@@ -399,9 +399,10 @@ class DesktopSession:
     def reader(self) -> dict:
         return json.loads(self.send("reader"))
 
-    def wait_revealed(self, timeout: float = 12.0, min_seq: int = 1):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+    def wait_revealed(self, timeout: float = 12.0, min_seq: int = 1, started_at: float | None = None):
+        t0 = started_at if started_at is not None else time.time()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
             w = self.reader().get("web", {})
             seq = w.get("seq") or 0
             rev = w.get("revealed") or 0
@@ -832,6 +833,23 @@ def make_bench_fixtures(out: Path, n_cards: int = 15, n_msgs: int = 30):
     return thread_path, msg_paths
 
 
+def verify_bench_engine(engine_label: str, lay: dict, stage: str):
+    """S12: refuse benchmark runs whose active engine does not match the requested engine."""
+    servo_state = lay.get("servo")
+    if engine_label == "servo":
+        if servo_state != "running" or not lay.get("reader_layered"):
+            raise RuntimeError(
+                f"bench refused ({engine_label} @ {stage}): expected servo='running' and reader_layered=True, "
+                f"got servo={servo_state!r} reader_layered={lay.get('reader_layered')!r} mode={lay.get('mode')!r}"
+            )
+    elif engine_label == "webview2":
+        if servo_state not in (None, "never tried"):
+            raise RuntimeError(
+                f"bench refused ({engine_label} @ {stage}): expected WebView2 (servo=None or 'never tried'), "
+                f"got servo={servo_state!r} mode={lay.get('mode')!r}"
+            )
+
+
 def run_bench_once(exe: Path, out: Path, engine_label: str, run_idx: int, env_overrides: dict, theme: str, thread_path: Path, msg_paths: list[Path], idle_secs: int) -> dict:
     sess = DesktopSession(exe, out, f"bench-{engine_label}-r{run_idx}", "mockups-html", env_overrides, theme, capture=False)
     try:
@@ -839,10 +857,12 @@ def run_bench_once(exe: Path, out: Path, engine_label: str, run_idx: int, env_ov
         time.sleep(1.0)
         s1 = sample_tree_memory(sess.proc.pid)
 
-        # Stage 2: first HTML message revealed (cold)
+        # Stage 2: first HTML message revealed (cold) — S11: start timer before sending `open`
+        t_cold = time.time()
         sess.send("open 2")
-        cold_s, w = sess.wait_revealed(timeout=20.0)
+        cold_s, w = sess.wait_revealed(timeout=20.0, started_at=t_cold)
         lay = w.get("layers") or {}
+        verify_bench_engine(engine_label, lay, "2_first_html")
         time.sleep(0.5)
         s2 = sample_tree_memory(sess.proc.pid)
         cold_ms = round(cold_s * 1000.0, 1) if cold_s is not None else None
@@ -865,8 +885,11 @@ def run_bench_once(exe: Path, out: Path, engine_label: str, run_idx: int, env_ov
             sess.send(f"reader-pref body-from {mp}")
             prev_seq = (sess.reader().get("web") or {}).get("seq") or 0
             row = 1 + (i % 5)
+            t_warm = time.time()
             sess.send(f"open {row}")
-            dt, _ = sess.wait_revealed(timeout=12.0, min_seq=prev_seq + 1)
+            dt, w_msg = sess.wait_revealed(timeout=12.0, min_seq=prev_seq + 1, started_at=t_warm)
+            if i == len(msg_paths) - 1:
+                verify_bench_engine(engine_label, w_msg.get("layers") or {}, "4_after_30_msgs")
             if dt is not None:
                 warm_times.append(dt * 1000.0)
             if i % 5 == 4:
@@ -886,6 +909,9 @@ def run_bench_once(exe: Path, out: Path, engine_label: str, run_idx: int, env_ov
         while time.time() < deadline:
             time.sleep(min(2.0, max(0.1, deadline - time.time())))
         s5 = sample_tree_memory(sess.proc.pid)
+        lay_end = (sess.reader().get("web") or {}).get("layers") or {}
+        if engine_label == "servo" and lay_end.get("servo") != "running":
+            raise RuntimeError(f"bench refused ({engine_label} @ 5_idle_after_60s): servo={lay_end.get('servo')!r}")
 
         row_data = {
             "engine": engine_label,

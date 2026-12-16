@@ -68,6 +68,7 @@ pub struct ServoWeb {
     shell_token: Rc<RefCell<String>>,
     /// Generation counter for shell loads (initial load = 1; rotated-token reloads increment).
     shell_gen: Rc<Cell<u64>>,
+    card: bool,
     /// Per-generation watchdog that trips if the active shell fails to post `"shell"` in time.
     shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>>,
     /// Cleared on drop so an already-queued watchdog callback from a retired view is ignored.
@@ -122,6 +123,8 @@ impl ServoWeb {
         cx: &mut Cx<'_, Msg>,
         ipc: servo::Ipc,
         navigation: servo::Navigation,
+        tag: u32,
+        reader_gen: u64,
     ) -> Result<ServoWeb, servo::StartError> {
         let can = cx.layer_capabilities();
         if !can.embedding || !can.pixels {
@@ -157,6 +160,10 @@ impl ServoWeb {
                     ipc("", b);
                 }
             }
+            Event::Capacity => {
+                if let Some(w) = watchdog_cb.borrow().as_ref() { w.mark_ready(); }
+                crate::ui::post::hop(move |sh, cx| sh.servo_capacity(cx, tag, reader_gen));
+            }
             Event::Frame => heard.present(),
             Event::Cursor(n) => {
                 let c = servo::cursor(n);
@@ -189,7 +196,7 @@ impl ServoWeb {
         screen.view.set(view.id());
         arm_shell_watchdog(&shell_watchdog, 1, &shell_gen, &alive);
         view.set_remote(false);
-        view.load(&crate::mailview::gtk_shell_html(&token));
+        view.load(&crate::mailview::servo_shell_html(&token, tag != 0));
         let layer = cx
             .create_layer()
             .map_err(|e| servo::StartError::Failed(format!("layer: {e}")))?;
@@ -198,6 +205,7 @@ impl ServoWeb {
             screen,
             shell_token,
             shell_gen,
+            card: tag != 0,
             shell_watchdog,
             alive,
             layer: Cell::new(Some(layer)),
@@ -270,7 +278,8 @@ impl ServoWeb {
                 arm_shell_watchdog(&self.shell_watchdog, next_gen, &self.shell_gen, &self.alive);
                 self.remote_open.set(true);
                 self.view.set_remote(true);
-                self.view.load(&crate::mailview::gtk_shell_html(&new_token));
+                if let Some(px) = *self.screen.pixels.borrow() { let _ = px.write(1, 1, 4, &[0; 4], None); }
+                self.view.load(&crate::mailview::servo_shell_html(&new_token, self.card));
                 true
             }
         }
@@ -325,7 +334,7 @@ impl ServoWeb {
                 let _ = cx.hide_layer(layer);
                 self.slot.set(None);
                 let s = cx.scale();
-                let (w, h) = ((slot.w * s).round() as i32, (slot.h * s).round() as i32);
+                let (w, h) = ((slot.w * s).round() as i32, (slot.h.min(900.0) * s).round() as i32);
                 if w > 0 && h > 0 {
                     self.size_to((0, 0, w, h), s);
                 }
@@ -513,7 +522,7 @@ impl ServoPage {
             allow
         });
 
-        let view = ServoWeb::create(cx, ipc, navigation)?;
+        let view = ServoWeb::create(cx, ipc, navigation, tag, reader_gen)?;
         let mut page = Self {
             view,
             tag,

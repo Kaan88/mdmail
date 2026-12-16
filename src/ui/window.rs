@@ -6842,6 +6842,8 @@ impl App for Shell {
         // layers (Windows): the screen reader's check (S9)
         #[cfg(windows)]
         if self.layers_timer(cx, name) { return; }
+        #[cfg(feature = "servo-reader")]
+        if self.servo_idle_fired(cx, name) { return; }
         if self.scrollbars_timer(cx, name) { return; }
         if name == "centre-bar" { self.centre_bar_timer(cx, name); return; }
         if name == "files-preview-bar" { self.files_preview_bar_timer(cx, name); return; }

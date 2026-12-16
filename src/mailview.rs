@@ -23,7 +23,7 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0;
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false,reportSelection=false;
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e,f){tipKey=true;try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
@@ -95,7 +95,12 @@ if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'aux
 addL.call(d,'wheel',wh,{passive:false,capture:true});
 addL.call(d,'scroll',function(){tipHide();p();if(conv||cur!==f)return;try{var st=gST.call(gDE.call(d));if(f._exp!=null&&Math.abs(st-f._exp)<2){f._exp=null;return}f._exp=null;noteEng(f);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&!conv)f._anch=capAnch(d)})}}catch(x){}},true);
 addL.call(d,'load',p,true);
-addL.call(d,'selectionchange',function(){p();try{var s=gSel.call(gView.call(d));if(s&&!gCol.call(s))noteEng(f)}catch(x){}});
+function selection(){try{var s=gSel.call(gView.call(d)),on=!!(s&&!gCol.call(s));if(on)noteEng(f);
+if(reportSelection&&cur===f&&on!==selOn){selOn=on;post('sel:'+f._s+':'+(on?1:0))}}catch(x){}}
+addL.call(d,'selectionchange',function(){p();selection()});
+// Servo can finish a drag or a keyboard selection without dispatching selectionchange.
+if(reportSelection){var afterInput=function(){requestAnimationFrame(selection)};
+addL.call(d,'mouseup',afterInput,true);addL.call(d,'keyup',afterInput,true)}
 addL.call(gView.call(d),'resize',function(){p();checkW(f)});
 // the body's own right-click menu (ui/body_menu.rs JS)
  var at=window.__bb&&window.__bb.menuAttach;if(at)at(d);
@@ -255,7 +260,7 @@ sTC=Object.getOwnPropertyDescriptor(Node.prototype,'textContent').set,gNV=Object
 gConn=Object.getOwnPropertyDescriptor(Node.prototype,'isConnected').get,gOD=Object.getOwnPropertyDescriptor(Node.prototype,'ownerDocument').get,
 mkTW=DP.createTreeWalker,twNext=TreeWalker.prototype.nextNode,
 mkRng=DP.createRange,rSS=Range.prototype.setStart,rSE=Range.prototype.setEnd,rGCR=Range.prototype.getClientRects,rGBR=Range.prototype.getBoundingClientRect,
-gSel=Window.prototype.getSelection,gCol=Object.getOwnPropertyDescriptor(Selection.prototype,'isCollapsed').get;
+gSel=window.getSelection,gCol=Object.getOwnPropertyDescriptor(Selection.prototype,'isCollapsed').get;
 // tell the app the user scrolled, clicked, selected or focused the message (throttled)
 function noteEng(f){if(!f||cur!==f)return;var now=Date.now();if(now-(f._et||0)>150){f._et=now;post('engaged:'+f._s)}}
 // reading place anchor: the first character whose line starts at or below the top of the view,
@@ -328,7 +333,7 @@ function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setPropert
 // under it), so nothing of it shows while the next one lays out or fades in. The next one fades
 // in from the page's own ground, never over the message before (fix/reader-open-flash); the
 // same message shown again puts it back (`over`).
-function away(bg){codeClear();tipHide();if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}
+function away(bg){codeClear();tipHide();selOn=false;if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}
 window.__bb={
  linkCheck:function(on){linkCheck=on},
  show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}away(bg);
@@ -343,7 +348,7 @@ requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 f._exp=null;f._anch=null;f._keepAnch=0;try{f._w=f.contentWindow.innerWidth}catch(e){f._w=0}
 if(f._keep&&cur){try{var kst=gST.call(gDE.call(cur.contentDocument));f._exp=kst;sST.call(gDE.call(f.contentDocument),kst)}catch(e){}}
-tipHide();var old=cur;cur=f;ov(f);codeBuild();
+tipHide();selOn=false;var old=cur;cur=f;ov(f);codeBuild();
 if(fade){f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own
@@ -373,7 +378,7 @@ v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;codeClear();tipHide();if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
+blank:function(bg){seq++;codeClear();tipHide();selOn=false;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes
@@ -448,6 +453,12 @@ const PLAIN_POST: &str = "function post(m){try{window.ipc.postMessage(m)}catch(e
 pub(crate) fn gtk_shell_html(nonce: &str) -> String {
     let js = SHELL_JS.replacen("card=false", "card=true", 1);
     shell_page(&stamp_post(&js, nonce), &stamp_post(crate::ui::body_menu::JS, nonce))
+}
+
+#[cfg(feature = "servo-reader")]
+pub(crate) fn servo_shell_html(nonce: &str, card: bool) -> String {
+    let html = gtk_shell_html(nonce);
+    if card { html.replacen("reportSelection=false", "reportSelection=true", 1) } else { html }
 }
 
 /// WebKitGTK's wry IPC callback reports the top-level URL even for senders in a frame, so the
@@ -1082,7 +1093,7 @@ pub(crate) mod tests {
             "addL.call(d,'focusout',function(){tipHide()},true)",
             "addL.call(d,'scroll',function(){tipHide();",
             "function away(bg){codeClear();tipHide();",
-            "tipHide();var old=cur;",
+            "tipHide();selOn=false;var old=cur;",
             "blank:function(bg){seq++;codeClear();tipHide();",
             "park:function(){codeClear();tipHide();",
             "at:function(y,keep){tipHide();",
@@ -1287,7 +1298,7 @@ setTimeout(function(){{
         // before its own frame is made, so nothing of the one before shows while it lays out or
         // fades in; the same message shown again (`over`, `keep`) puts it back under the new frame
         assert!(js.contains("show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}away(bg);\nvar f=document.createElement('iframe')"));
-        assert!(js.contains("function away(bg){codeClear();tipHide();if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}"));
+        assert!(js.contains("function away(bg){codeClear();tipHide();selOn=false;if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}"));
         assert!(js.contains("keep:function(){if(nxt)nxt._keep=1;window.__bb.over()}"));
         assert!(js.contains("over:function(){if(!cur)return;cur.style.visibility='visible';document.documentElement.style.background=cur._bg;codeBuild()}"));
         // another message opening: a page still laying out goes too (its late `ready` reveals nothing)

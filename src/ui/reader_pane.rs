@@ -458,6 +458,9 @@ pub struct CardBody {
     /// The page's height once its shell measured it (CSS px), and whether it is on screen.
     pub page_h: Option<f32>,
     pub page_shown: bool,
+    /// True while a Servo card view was evicted off-screen and retains its measured `page_h`
+    /// placeholder until it scrolls back in. Cleared on collapse, release, or WebView2 fallback.
+    pub page_suspended: bool,
     /// The page's remote content is blocked: the card offers "Show images".
     pub images_blocked: bool,
     /// The whole message (answers, the menu, attachments, the page).
@@ -472,7 +475,7 @@ impl CardBody {
         CardBody {
             state: Shown::Loading, head, atts: Vec::new(), text: SelectableText::new(), lines: Vec::new(), lines_for: None,
             quote_full: String::new(), quote_at: None, quote_open: false, html: false, page_h: None, page_shown: false,
-            images_blocked: false, msg: None, still: None,
+            page_suspended: false, images_blocked: false, msg: None, still: None,
         }
     }
 
@@ -494,7 +497,18 @@ impl CardBody {
         self.html = false;
         self.page_h = None;
         self.page_shown = false;
+        self.page_suspended = false;
         self.images_blocked = false;
+        self.still = None;
+    }
+
+    /// Evicts a live Servo page view while keeping its measured HTML height (`page_h`) and
+    /// blocked-image banner state so an off-screen card keeps its exact height and does not shift
+    /// the scroll position when recreated on scroll-in.
+    pub fn suspend_page(&mut self) {
+        self.html = false;
+        self.page_shown = false;
+        self.page_suspended = self.page_h.is_some();
         self.still = None;
     }
 
@@ -1438,6 +1452,27 @@ impl Reader {
         Some((self.geo.view.y + top - oy, self.geo.view.y + head - oy))
     }
 
+    /// Expanded cards whose last laid-out bounds intersect the reader viewport (plus `margin`
+    /// logical px above and below). Returns `None` before the first layout pass.
+    pub fn near_viewport_cards(&self, margin: f32) -> Option<std::collections::HashSet<String>> {
+        let conv = self.conv.as_ref()?;
+        if self.geo.cards.is_empty() || self.geo.view.h <= 0.0 || self.geo.view.w <= 0.0 {
+            return None;
+        }
+        let start = self.scroll.offset().1 as f32 - margin.max(0.0);
+        let end = self.scroll.offset().1 as f32 + self.geo.view.h + margin.max(0.0);
+        let mut out = std::collections::HashSet::new();
+        for &(i, top, _, bottom) in &self.geo.cards {
+            if bottom <= start || top >= end || !conv.is_open(i) || conv.is_folded(i) || self.frac(i) <= 0.0 {
+                continue;
+            }
+            if let Some(card) = conv.cards.get(i) {
+                out.insert(card.id.clone());
+            }
+        }
+        Some(out)
+    }
+
     /// Unread messages whose expanded card has loaded and intersects the current viewport.
     pub fn visible_unread_cards(&self) -> impl Iterator<Item = &str> {
         let start = self.scroll.offset().1 as f32;
@@ -1487,6 +1522,11 @@ impl Reader {
     pub fn first_visible(&self) -> Option<(usize, f32)> {
         let oy = self.scroll.offset().1 as f32;
         self.geo.cards.iter().find(|(_, _, _, bottom)| *bottom > oy).map(|&(i, top, ..)| (i, top - oy))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_card_geometry(&mut self, cards: Vec<(usize, f32, f32, f32)>) {
+        self.geo.cards = cards;
     }
 
     /// The ids of the expanded cards other than the open message's.
@@ -3035,16 +3075,17 @@ fn card_layout(p: &mut Painter, cols: &Colours, m: &Metrics, b: &CardBody, g: &C
     } else { (Vec::new(), 0.0) };
     let head_h = 15.0 + meta_h.max(32.0) + 6.0;
     let mut y = head_h + details_h + 4.0;
-    let images_y = (ready && b.html && b.images_blocked).then(|| { let v = y; y += 30.0 + 8.0; v });
+    let html_box = b.html || b.page_suspended;
+    let images_y = (ready && html_box && b.images_blocked).then(|| { let v = y; y += 30.0 + 8.0; v });
     let body_y = y;
     let body_h = match &b.state {
-        Shown::Ready if b.html => b.page_h.map(|h| (h + 1.0).clamp(24.0, PAGE_MAX)).unwrap_or(120.0),
+        Shown::Ready if html_box => b.page_h.map(|h| (h + 1.0).clamp(24.0, PAGE_MAX)).unwrap_or(120.0),
         Shown::Ready if !b.text.text().is_empty() => p.paragraph_height(Face::Ui, m.text_body, bw, b.text.text()),
         Shown::Loading => 3.0 * p.paragraph_height(Face::Ui, m.text_body, bw, "Ag"),
         _ => 22.0,
     };
     y += body_h;
-    let pill_y = (ready && !b.html && b.quote_at.is_some()).then(|| { let v = y + 8.0; y += 28.0; v });
+    let pill_y = (ready && !html_box && b.quote_at.is_some()).then(|| { let v = y + 8.0; y += 28.0; v });
     let cols_n = ((bw + 12.0) / (m.att_w + 12.0)).floor().max(1.0) as usize;
     let att_y = (!b.atts.is_empty()).then(|| { let v = y + 10.0; y += 10.0 + 30.0 + b.atts.len().div_ceil(cols_n) as f32 * (m.att_h + 10.0); v });
     CardLayout { head_h, meta_h, details, images_y, body_y, body_h, pill_y, att_y, cols_n, full: y + 15.0 }
@@ -3186,8 +3227,9 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
         rd.geo.parts.push((Part::CardImages(i as u16), to_screen(lr)));
     }
     let body_r = Rect::new(tx, r.y + l.body_y, g.bw, l.body_h);
+    let html_box = b.html || b.page_suspended;
     match &b.state {
-        Shown::Ready if b.html => {
+        Shown::Ready if html_box => {
             let slot = Rect::new(tx - WEB_MARGIN, body_r.y, g.bw + WEB_MARGIN, body_r.h);
             p.fill(slot, card_fill(&pal));
             if !b.page_shown || !still {
@@ -3196,7 +3238,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
                 super::skeleton::body(p, &pal, tx, body_r.y + 2.0, g.bw, line, rd.skeleton.unwrap_or(0.5));
                 p.restore(sk);
             }
-            if still {
+            if b.html && still {
                 // on screen: cut to the view and to the card, the page scrolled to the part that shows
                 let sr = to_screen(slot);
                 let cr = to_screen(r);

@@ -119,6 +119,7 @@ pub enum Event<'a> {
     Loaded(u64),
     /// The page's process is gone; the view shows nothing more.
     Crashed(&'a str),
+    Capacity,
     /// A script's result as JSON (empty when it failed), by its token.
     Script(u64, &'a str),
     /// A warning or error the page logged.
@@ -463,6 +464,7 @@ enum Cmd {
 
 /// Events produced on the `"servo-engine"` thread and drained on the UI thread.
 enum DeliveredEvent {
+    Capacity { handle: u64 },
     Message {
         handle: u64,
         text: String,
@@ -568,9 +570,36 @@ impl<C> WakeQueue<C> {
     }
 }
 
+// The UI invalidates immediately. Until the worker has crossed every queued load/hide
+// boundary, even an in-progress readback belongs to a superseded frame.
+#[derive(Default)]
+struct FrameSlot {
+    pending: usize,
+    frame: Option<Arc<FrameBuf>>,
+}
+
+impl FrameSlot {
+    fn invalidate(&mut self) {
+        self.frame = None;
+        self.pending += 1;
+    }
+
+    fn publish(&mut self, frame: Arc<FrameBuf>) {
+        if self.pending == 0 {
+            self.frame = Some(frame);
+        }
+    }
+}
+
+static AT_CAPACITY: AtomicBool = AtomicBool::new(false);
+
+pub fn at_capacity() -> bool {
+    AT_CAPACITY.load(Ordering::Acquire)
+}
+
 struct WorkerState {
     queue: WakeQueue<Cmd>,
-    frames: Mutex<HashMap<u64, Arc<FrameBuf>>>,
+    frames: Mutex<HashMap<u64, FrameSlot>>,
 }
 
 impl WorkerState {
@@ -582,6 +611,9 @@ impl WorkerState {
     }
 
     fn send(&self, cmd: Cmd) {
+        if let Cmd::Load { handle, .. } | Cmd::SetVisible { handle, visible: false } = &cmd {
+            self.frames.lock().unwrap().entry(*handle).or_default().invalidate();
+        }
         self.queue.push(cmd);
     }
 
@@ -897,7 +929,7 @@ unsafe extern "C" fn bridge_event(
                         height: raw.height,
                         stride: raw.stride,
                     });
-                    bridge.worker.frames.lock().unwrap().insert(handle, buf);
+                    bridge.worker.frames.lock().unwrap().entry(handle).or_default().publish(buf);
                 }
             }
             DeliveredEvent::Frame { handle }
@@ -938,10 +970,8 @@ fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: A
                     // SAFETY: engine thread.
                     let eid = unsafe { (api.view_new)(width, height, scale) };
                     if eid == 0 {
-                        push_ui_event(DeliveredEvent::Crashed {
-                            handle,
-                            reason: "Servo could not make a view".into(),
-                        });
+                        AT_CAPACITY.store(true, Ordering::Release);
+                        push_ui_event(DeliveredEvent::Capacity { handle });
                     } else {
                         handle_to_eid.insert(handle, eid);
                         bridge.eid_to_handle.lock().unwrap().insert(eid, handle);
@@ -953,6 +983,7 @@ fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: A
                         bridge.eid_to_handle.lock().unwrap().remove(&eid);
                         // SAFETY: engine thread.
                         unsafe { (api.view_drop)(eid) };
+                        AT_CAPACITY.store(false, Ordering::Release);
                     }
                 }
                 Cmd::Load { handle, html } => {
@@ -965,7 +996,11 @@ fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: A
                                 reason: "Servo could not load the shell".into(),
                             });
                         }
+                        // The next frame call ends the ABI buffer lifetime.
+                        let mut discarded = abi::Frame::EMPTY;
+                        unsafe { (api.frame)(eid, &mut discarded) };
                     }
+                    worker.frames.lock().unwrap().entry(handle).or_default().pending -= 1;
                 }
                 Cmd::SetRemote { handle, allow } => {
                     if let Some(&eid) = handle_to_eid.get(&handle) {
@@ -1051,6 +1086,14 @@ fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: A
                     if let Some(&eid) = handle_to_eid.get(&handle) {
                         // SAFETY: engine thread.
                         unsafe { (api.set_visible)(eid, visible) };
+                        if !visible {
+                            // SAFETY: on the engine thread, after hiding the view.
+                            let mut discarded = abi::Frame::EMPTY;
+                            unsafe { (api.frame)(eid, &mut discarded) };
+                        }
+                    }
+                    if !visible {
+                        worker.frames.lock().unwrap().entry(handle).or_default().pending -= 1;
                     }
                 }
             }
@@ -1204,6 +1247,7 @@ pub fn drain_events() {
             DeliveredEvent::Frame { handle } => (*handle, Event::Frame),
             DeliveredEvent::Cursor { handle, value } => (*handle, Event::Cursor(*value)),
             DeliveredEvent::Loaded { handle, serial } => (*handle, Event::Loaded(*serial)),
+            DeliveredEvent::Capacity { handle } => (*handle, Event::Capacity),
             DeliveredEvent::Crashed { handle, reason } => (*handle, Event::Crashed(reason)),
             DeliveredEvent::Script {
                 handle,
@@ -1294,7 +1338,7 @@ pub fn frame_of(handle: u64) -> Option<Arc<FrameBuf>> {
     let InitCheck::Ready(client) = begin_engine_init_if_started() else {
         return None;
     };
-    let frame = client.worker.frames.lock().unwrap().get(&handle).cloned();
+    let frame = client.worker.frames.lock().unwrap().get(&handle).and_then(|slot| slot.frame.clone());
     frame
 }
 
@@ -1744,6 +1788,22 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    #[test]
+    fn queued_hide_and_replacement_reject_late_readback() {
+        let mut slot = FrameSlot::default();
+        let frame = Arc::new(FrameBuf { pixels: vec![0; 4], width: 1, height: 1, stride: 4 });
+        slot.publish(frame.clone());
+        slot.invalidate();
+        slot.invalidate();
+        assert!(slot.frame.is_none());
+        slot.pending -= 1;
+        slot.publish(frame.clone());
+        assert!(slot.frame.is_none());
+        slot.pending -= 1;
+        slot.publish(frame);
+        assert!(slot.frame.is_some());
+    }
+
     /// Spins until `until` holds or the time runs out.
     fn spin_until(limit: Duration, mut until: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
@@ -2142,7 +2202,7 @@ mod tests {
             _ => {}
         })
         .expect("the engine starts");
-        view.load(&crate::mailview::gtk_shell_html(&token));
+        view.load(&crate::mailview::servo_shell_html(&token, true));
         assert!(
             spin_until(Duration::from_secs(30), || heard
                 .borrow()
@@ -2208,7 +2268,7 @@ mod tests {
         let dark = || {
             view.frame().map_or(0, |f| {
                 f.pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>().0.iter()
                     .filter(|p| p[0] < 100 && p[1] < 100 && p[2] < 100)
                     .count()
             })
@@ -2315,6 +2375,28 @@ mod tests {
             got.contains("Hello from Servo"),
             "a drag selects the text: {got:?}"
         );
+        assert!(spin_until(Duration::from_secs(5), || heard.borrow().iter().any(|m| m == "sel:1:1")),
+            "the Servo card reports the selection: {:?}", heard.borrow());
+        // Keep the selected owner offscreen while all seven remaining contexts are
+        // occupied. A rejected ninth view must not stop the worker or break Copy.
+        view.set_visible(false);
+        assert!(view.frame().is_none());
+        let full = Rc::new(Cell::new(false));
+        let mut others = Vec::new();
+        for _ in 0..8 {
+            let flag = full.clone();
+            others.push(View::new(16, 16, 1.0, move |ev| match ev {
+                Event::Capacity => flag.set(true),
+                Event::Crashed(why) => panic!("capacity reported as crash: {why}"),
+                _ => {}
+            }).unwrap());
+        }
+        assert!(spin_until(Duration::from_secs(10), || full.get()));
+        token += 1;
+        assert_eq!(selected(token), got);
+        drop(others);
+        view.set_visible(true);
+        assert!(spin_until(Duration::from_secs(10), || view.frame().is_some()));
         // a click clears it; Ctrl+A in the message selects the message
         view.pointer(
             abi::POINTER_DOWN,
@@ -2335,6 +2417,8 @@ mod tests {
             }),
             "a click clears the selection"
         );
+        assert!(spin_until(Duration::from_secs(5), || heard.borrow().iter().any(|m| m == "sel:1:0")),
+            "clearing the selection releases the card: {:?}", heard.borrow());
         view.focus(true);
         let (key, code) =
             dom_key(Some(&mdshared_ui::keys::KeyName::Char('a')), Some("\u{1}")).unwrap();

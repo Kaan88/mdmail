@@ -21,6 +21,18 @@ use std::collections::HashMap;
 /// The most card pages alive at once (an expanded card past that shows its text).
 pub(super) const POOL_MAX: usize = 6;
 
+/// Cap on live Servo card views at once: Servo views are recreated on scroll-in and destroyed
+/// when cards scroll away or the conversation closes, keeping memory bounded on long threads.
+const SERVO_POOL_MAX: usize = 3;
+
+/// Hard upper bound on simultaneous Servo card views: matches the engine's `MAX_CONTEXTS = 8`
+/// minus 1 slot reserved for the main reader view so cards past the cap stay on fallback
+/// text/placeholder instead of triggering WebView2 fallback.
+const SERVO_CARD_HARD_MAX: usize = 7;
+
+/// Extra vertical viewport margin (logical px) when deciding which cards get live Servo views.
+const SERVO_VIEWPORT_MARGIN: f32 = 200.0;
+
 /// How long a conversation is open before a spare card page is made.
 const SPARE_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -33,6 +45,92 @@ fn plan_card_pages<'a>(mut ready: Vec<String>, owners: impl Iterator<Item = &'a 
     ready.sort_by_key(|id| !owners.contains(id.as_str()));
     ready.truncate(capacity);
     ready
+}
+
+/// Servo card plan: ranks candidates strictly by priority:
+///   0. protected existing owners (active DOM/text selection, keyboard/pointer focus, open menu),
+///   1. cards actually intersecting the viewport (`viewport`),
+///   2. focused / selected cards (`focused`),
+///   3. overscan cards near the viewport (`overscan`).
+///
+/// Within each tier, existing owners stay ahead of new allocations to avoid churn.
+///
+/// When more than `base_capacity` ready cards actually intersect the viewport (or are protected
+/// owners) and `can_grow` is true, the cap rises up to `hard_max` (`SERVO_CARD_HARD_MAX`, leaving
+/// additional visible cards on fallback text until a slot frees) and returns to `base_capacity` once they leave. Before the first layout pass (`viewport`
+/// is `None`), falls back to protected owners -> focused -> existing owners -> conversation order.
+#[allow(clippy::too_many_arguments)]
+fn plan_servo_card_pages<'a>(
+    ready: Vec<String>,
+    owners: impl Iterator<Item = &'a str>,
+    viewport: Option<&HashSet<String>>,
+    overscan: Option<&HashSet<String>>,
+    focused: &HashSet<String>,
+    protected: &HashSet<String>,
+    base_capacity: usize,
+    hard_max: usize,
+    can_grow: bool,
+) -> Vec<String> {
+    let owners: HashSet<&str> = owners.collect();
+    let is_owner = |id: &str| owners.contains(id);
+    let is_protected_owner = |id: &str| is_owner(id) && protected.contains(id);
+    match viewport {
+        Some(in_view) => {
+            let mut candidates: Vec<String> = ready
+                .into_iter()
+                .filter(|id| {
+                    in_view.contains(id)
+                        || is_protected_owner(id)
+                        || focused.contains(id)
+                        || overscan.is_some_and(|o| o.contains(id))
+                })
+                .collect();
+            let must_keep = candidates
+                .iter()
+                .filter(|id| in_view.contains(id.as_str()) || is_protected_owner(id))
+                .count();
+            candidates.sort_by_key(|id| {
+                let tier = if is_protected_owner(id) {
+                    0u8
+                } else if in_view.contains(id) {
+                    1
+                } else if focused.contains(id) {
+                    2
+                } else {
+                    3
+                };
+                (tier, !is_owner(id))
+            });
+            let cap = if can_grow { base_capacity.max(must_keep).min(hard_max) } else { base_capacity.min(hard_max) };
+            candidates.truncate(cap);
+            candidates
+        }
+        None => {
+            let must_keep = ready.iter().filter(|id| is_protected_owner(id)).count();
+            let mut candidates = ready;
+            candidates.sort_by_key(|id| {
+                let tier = if is_protected_owner(id) {
+                    0u8
+                } else if focused.contains(id) {
+                    1
+                } else if is_owner(id) {
+                    2
+                } else {
+                    3
+                };
+                (tier, !is_owner(id))
+            });
+            let cap = if can_grow { base_capacity.max(must_keep).min(hard_max) } else { base_capacity.min(hard_max) };
+            candidates.truncate(cap);
+            candidates
+        }
+    }
+}
+
+/// Pure predicate for whether Servo card pooling/eviction should apply: requires Servo pages
+/// enabled, composition layers wanted, and no fallback to WebView2 on the main or card views.
+fn servo_cards_enabled(servo_pages: bool, layers_wanted: bool, main_non_servo: bool, all_cards_non_servo: bool) -> bool {
+    servo_pages && layers_wanted && !main_non_servo && !all_cards_non_servo
 }
 
 struct CardPreview {
@@ -51,6 +149,7 @@ impl CardPreview {
 fn card_input_current(event: &WebEvent, input_show: u64, live_show: Option<u64>) -> bool {
     let show = match event {
         WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::Key { .. } => input_show,
+        WebEvent::Selection(seq, _) => *seq,
         WebEvent::Body(hit) => hit.seq,
         _ => return true,
     };
@@ -71,6 +170,8 @@ pub(super) struct CardWeb {
     place: Option<Place>,
     /// The page colour it was shown on (a theme change shows it again).
     bg: String,
+    /// Whether the card's DOM currently holds a non-empty text selection (`WebEvent::Selection`).
+    has_selection: bool,
 }
 
 impl CardWeb {
@@ -80,6 +181,7 @@ impl CardWeb {
         self.owner = None;
         self.web.blank(bg);
         self.at = 0.0;
+        self.has_selection = false;
         self.restoring = false;
     }
 }
@@ -153,6 +255,7 @@ impl MainPage {
 #[derive(Default)]
 pub struct Pool {
     webs: Vec<CardWeb>,
+    planned: Vec<String>,
     next_tag: u32,
     error: Option<String>,
     /// Each loaded card's body as prepared on the fetch thread (the page is made from it).
@@ -965,10 +1068,9 @@ impl Shell {
     /// Whether HTML pages can be embedded in this window: either through native child windows
     /// or through composition layers when Servo is selected (e.g. Linux native Wayland).
     pub(super) fn page_embedding(&self, cx: &Cx<'_, Msg>) -> bool {
-        if cx.child_window_capabilities().embedding { return true; }
         #[cfg(all(not(windows), feature = "servo-reader"))]
         if webview::servo_pages() && cx.layer_capabilities().embedding { return true; }
-        false
+        cx.child_window_capabilities().embedding
     }
 
     fn card_landed(&mut self, cx: &mut Cx<'_, Msg>, id: &str, res: Result<(Arc<Value>, crate::Prepared), String>, hide_inline: bool, client: Option<&jmap::Client>) {
@@ -1063,6 +1165,9 @@ impl Shell {
                 cx.request_redraw_all();
             }
             WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { self.engage_reader(); cx.request_redraw_all(); } }
+            WebEvent::Selection(n, on) => {
+                if n == w.seq && w.owner.is_some() { w.has_selection = on; }
+            }
             WebEvent::Preview(n, res) => {
                 let Some(request) = self.rx.cards.shots.remove(&(tag, n)) else { return };
                 if request.matches(w.owner.as_deref(), w.seq) {
@@ -1128,27 +1233,151 @@ impl Shell {
         self.rx.cards.webs.iter().find(|w| w.web.has_keyboard()).map(|w| (w.tag, w.owner.clone()))
     }
 
+    /// Whether conversation cards are actually running on Servo (not when layers are off or when
+    /// views fell back to WebView2).
+    fn servo_cards_active(&self) -> bool {
+        #[cfg(feature = "servo-reader")]
+        {
+            #[cfg(windows)]
+            let layers = webview::win_layer::wanted();
+            #[cfg(not(windows))]
+            let layers = webview::servo_ready();
+            let main_non_servo = self.web.as_ref().is_some_and(|w| !w.is_servo());
+            let all_cards_non_servo = !self.rx.cards.webs.is_empty() && self.rx.cards.webs.iter().all(|w| !w.web.is_servo());
+            servo_cards_enabled(webview::servo_pages(), layers, main_non_servo && self.rx.cards.webs.is_empty(), all_cards_non_servo)
+        }
+        #[cfg(not(feature = "servo-reader"))]
+        {
+            false
+        }
+    }
+
+    /// Focused/selected cards (priority tier) and protected existing owners (never evicted while
+    /// active DOM/text selection, keyboard/pointer interaction, or body menu is active on them).
+    /// Passive search highlights (`search_ui::body_terms()`) are not protected here: scrolling
+    /// through matching cards keeps live views bounded and highlights reapply on recreate.
+    fn servo_card_signals(&self) -> (HashSet<String>, HashSet<String>) {
+        let mut focused = HashSet::new();
+        let mut protected = HashSet::new();
+        if let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(c.focus)).map(|k| k.id.clone()) {
+            focused.insert(id);
+        }
+        if let Some(id) = self.reader.sel_card.clone() {
+            focused.insert(id.clone());
+            protected.insert(id);
+        }
+        for w in &self.rx.cards.webs {
+            if w.has_selection {
+                if let Some(id) = w.owner.as_ref() {
+                    focused.insert(id.clone());
+                    protected.insert(id.clone());
+                }
+            }
+        }
+        if let Some((_, Some(id))) = self.card_with_keyboard() {
+            focused.insert(id.clone());
+            protected.insert(id);
+        }
+        #[cfg(any(windows, feature = "servo-reader"))]
+        if let Some(tag) = self.card_pointer_held() {
+            if let Some(id) = self.rx.cards.webs.iter().find(|w| w.tag == tag).and_then(|w| w.owner.clone()) {
+                focused.insert(id.clone());
+                protected.insert(id);
+            }
+        }
+        if let Some((crate::ui::body_menu::BodyPage::Card(id), _)) = &self.body.open {
+            focused.insert(id.clone());
+            protected.insert(id.clone());
+        }
+        (focused, protected)
+    }
+
     /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
     /// for promotion when one of its owners closes.
-    fn planned_card_pages(&self, open: &[String], embedding: bool) -> Vec<String> {
-        let ready = open.iter().filter(|&id| {
-            self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready)
+    fn planned_card_pages(&self, open: &[String], embedding: bool, servo: bool) -> Vec<String> {
+        // Other text widgets may retain a range after selection ownership moves.
+        let active = self.reader.sel_card.as_deref();
+        let ready: Vec<String> = open.iter().filter(|&id| {
+            self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready
+                && (!servo || b.html || active != Some(id.as_str()) || !b.text.has_selection()))
                 && self.rx.cards.prepared.get(id).is_some_and(|p| p.html.is_some())
         }).cloned().collect();
-        let capacity = if self.cards_web_ok(embedding) { POOL_MAX } else { self.rx.cards.webs.len() };
-        plan_card_pages(ready, self.rx.cards.webs.iter().filter_map(|w| w.owner.as_deref()), capacity)
+        let can_grow = self.cards_web_ok(embedding);
+        #[cfg(feature = "servo-reader")]
+        let can_grow = can_grow && !(webview::servo_pages() && webview::servo::at_capacity());
+        let max_pool = if servo { SERVO_POOL_MAX } else { POOL_MAX };
+        let capacity = if can_grow { max_pool } else { self.rx.cards.webs.len().min(if servo { SERVO_CARD_HARD_MAX } else { max_pool }) };
+        let owners = self.rx.cards.webs.iter().filter_map(|w| w.owner.as_deref());
+        if servo {
+            let viewport = self.reader.near_viewport_cards(0.0);
+            let overscan = self.reader.near_viewport_cards(SERVO_VIEWPORT_MARGIN);
+            let (focused, protected) = self.servo_card_signals();
+            plan_servo_card_pages(
+                ready,
+                owners,
+                viewport.as_ref(),
+                overscan.as_ref(),
+                &focused,
+                &protected,
+                capacity,
+                SERVO_CARD_HARD_MAX,
+                can_grow,
+            )
+        } else {
+            plan_card_pages(ready, owners, capacity)
+        }
     }
 
     /// Set the render path before painting, including for cached bodies and pages that are
     /// still being created. The allocator consumes this same plan after drawing.
     pub(super) fn update_card_page_intents(&mut self, embedding: bool) {
         let open = self.reader.other_open();
-        let planned = self.planned_card_pages(&open, embedding);
+        let web_ok = self.cards_web_ok(embedding);
+        let servo = self.servo_cards_active();
+        let planned = self.planned_card_pages(&open, embedding, servo);
+        let viewport = if servo { self.reader.near_viewport_cards(0.0) } else { None };
+        self.apply_card_plan(&open, planned, servo && web_ok, viewport.as_ref());
+    }
+
+    fn apply_card_plan(&mut self, open: &[String], planned: Vec<String>, servo: bool, viewport: Option<&HashSet<String>>) {
+        let evicting = servo && open.iter().any(|id| !planned.contains(id)
+            && self.reader.cards.get(id).is_some_and(|b| b.html || (b.page_suspended && viewport.is_some_and(|v| v.contains(id)))));
+        if evicting && self.reader.anchor.is_none() && self.reader.scroll_goal.is_none() && !self.reader.open_scroll {
+            self.reader.anchor = self.reader.first_visible();
+        }
         for id in open {
-            if let Some(body) = self.reader.cards.get_mut(&id) {
-                body.html = planned.contains(&id);
+            let Some(body) = self.reader.cards.get_mut(id) else { continue };
+            if planned.contains(id) {
+                body.html = true;
+                body.page_suspended = false;
+            } else if servo && viewport.is_some_and(|v| !v.contains(id)) && body.page_h.is_some() {
+                body.suspend_page();
+            } else {
+                body.release_page();
             }
         }
+        self.rx.cards.planned = planned;
+    }
+
+    #[cfg(feature = "servo-reader")]
+    pub(crate) fn servo_capacity(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, reader_gen: u64) {
+        if tag == 0 {
+            if self.rx.web_gen != reader_gen || !self.web.as_ref().is_some_and(MailWeb::is_servo) { return; }
+            if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.web_gen = webview::next_reader_gen();
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+            self.reader.html = false;
+            self.reader_resume_html(cx);
+        } else if let Some(i) = self.rx.cards.webs.iter().position(|w| w.tag == tag) {
+            let w = self.rx.cards.webs.remove(i);
+            if let Some(b) = w.owner.as_ref().and_then(|id| self.reader.cards.get_mut(id)) { b.release_page(); }
+            self.rx.cards.shots.retain(|&(t, _), _| t != tag);
+            w.web.forget(cx);
+        }
+        cx.request_redraw_all();
     }
 
     #[cfg(any(target_os = "macos", all(target_os = "linux", any(feature = "linux-web", feature = "servo-reader"))))]
@@ -1162,7 +1391,9 @@ impl Shell {
 
     fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
         let embedding = self.page_embedding(cx);
-        let want = self.planned_card_pages(&self.reader.other_open(), embedding);
+        let want = std::mem::take(&mut self.rx.cards.planned);
+        let open = self.reader.other_open();
+        let servo_active = self.servo_cards_active();
         let bg = crate::mailview::reader_bg();
         let prefs = settings::snapshot();
         let mut layout_changed = false;
@@ -1178,23 +1409,32 @@ impl Shell {
                     w.web.set_background(&bg);
                     w.seq = w.web.reshow(&html, script, &page_bg);
                     w.bg = bg.clone();
+                    w.has_selection = false;
                     if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; }
                     continue;
                 }
             }
             let keep = wanted && w.bg == bg;
             if !keep && w.owner.is_some() {
-                if let Some(b) = w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o)) { b.release_page(); }
+                if let Some(owner) = w.owner.as_ref() {
+                    if !open.contains(owner) {
+                        if let Some(b) = self.reader.cards.get_mut(owner) { b.release_page(); }
+                    }
+                }
                 w.release(&bg);
                 layout_changed = true;
             }
         }
+        // Retire the old card layer and shell before assigning a new owner. Drop is queued
+        // before ViewNew so the worker can reuse the context without reusing the old pixels.
+        self.reap_idle_servo_cards(cx);
+        let max_pool = if servo_active { want.len().clamp(SERVO_POOL_MAX, SERVO_CARD_HARD_MAX) } else { POOL_MAX };
         for id in want {
             if self.rx.cards.webs.iter().any(|w| w.owner.as_deref() == Some(id.as_str())) { continue; }
             let free = self.rx.cards.webs.iter().position(|w| w.owner.is_none());
             let at = match free {
                 Some(k) => k,
-                None if self.rx.cards.webs.len() < POOL_MAX && self.cards_web_ok(embedding) => match self.new_card_web(cx) {
+                None if self.rx.cards.webs.len() < max_pool && self.cards_web_ok(embedding) => match self.new_card_web(cx) {
                     Some(k) => k,
                     None => {
                         if self.rx.cards.error.is_some() {
@@ -1217,10 +1457,37 @@ impl Shell {
             w.owner = Some(id.clone());
             w.bg = bg.clone();
             w.at = 0.0;
-            if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; }
+            w.has_selection = false;
+            if let Some(b) = self.reader.cards.get_mut(&id) {
+                b.images_blocked = blocked;
+                b.page_suspended = false;
+            }
+            layout_changed = true;
+        }
+        // The new geometry can bring a suspended card into view even without a scroll.
+        if servo_active && self.reader.near_viewport_cards(0.0).is_some_and(|visible|
+            visible.iter().any(|id| self.reader.cards.get(id).is_some_and(|b| b.page_suspended))) {
             layout_changed = true;
         }
         if layout_changed { cx.request_redraw_all(); }
+    }
+
+    /// Destroys every unowned Servo card view (WebView2 keeps its warm pool; Servo recreates
+    /// cheaply on the shared engine when a card opens or scrolls back into view).
+    fn reap_idle_servo_cards(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(any(windows, feature = "servo-reader"))]
+        {
+            if !self.rx.cards.webs.iter().any(|w| w.owner.is_none() && w.web.is_servo()) { return; }
+            let (keep, gone): (Vec<CardWeb>, Vec<CardWeb>) =
+                std::mem::take(&mut self.rx.cards.webs).into_iter().partition(|w| w.owner.is_some() || !w.web.is_servo());
+            self.rx.cards.webs = keep;
+            for w in gone {
+                self.rx.cards.shots.retain(|&(tag, _), _| tag != w.tag);
+                w.web.forget(cx);
+            }
+        }
+        #[cfg(not(any(windows, feature = "servo-reader")))]
+        let _ = cx;
     }
 
     /// A new card page (hidden until a card takes it); None when WebView2 refused (the cards
@@ -1250,7 +1517,7 @@ impl Shell {
 
     pub(super) fn install_card_web(&mut self, tag: u32, mut web: MailWeb) -> usize {
         web.conv(true);
-        self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, restoring: false, place: None, bg: String::new() });
+        self.rx.cards.webs.push(CardWeb { web, tag, owner: None, shell: false, seq: 0, at: 0.0, has_selection: false, restoring: false, place: None, bg: String::new() });
         self.rx.cards.webs.len() - 1
     }
 
@@ -1261,6 +1528,8 @@ impl Shell {
     /// shell loaded): a card expanded then shows its page as fast as the reader's own (making a
     /// WebView2 is most of a cold card's time).
     fn spare_card_web(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Servo creates a view quickly from its context pool; never pre-allocate an idle spare.
+        if self.servo_cards_active() { return; }
         let c = &self.rx.cards;
         if c.moving || c.error.is_some() || c.webs.len() >= POOL_MAX || c.webs.iter().any(|w| w.owner.is_none()) { return; }
         if !self.reader.is_ready() || !self.cards_web_ok(self.page_embedding(cx)) { return; }
@@ -1300,8 +1569,13 @@ impl Shell {
             if let Some((top, keep)) = at { w.at(top, keep); }
         }
         if on && conv { self.card_pages(cx); self.spare_card_web(cx); }
-        // no conversation: the pages are blanked and freed (nothing of theirs keeps running)
-        if !conv { self.release_card_pages(); }
+        // no conversation (or reader not shown): blank and free card pages, and destroy idle Servo card views
+        if !conv {
+            self.release_card_pages();
+            self.reap_idle_servo_cards(cx);
+        } else if !on {
+            self.reap_idle_servo_cards(cx);
+        }
         for w in self.rx.cards.webs.iter_mut() {
             let slot = if on { w.owner.as_ref().and_then(|o| self.reader.card_slots.iter().find(|s| &s.id == o)) } else { None };
             let place = match (slot, &w.owner) {
@@ -1379,6 +1653,12 @@ impl Shell {
     pub(super) fn card_webs(&self) -> impl Iterator<Item = &MailWeb> { self.rx.cards.webs.iter().map(|w| &w.web) }
 
     #[cfg(feature = "servo-reader")]
+    pub(super) fn selected_servo_card(&self) -> Option<u32> {
+        self.rx.cards.webs.iter().find(|w| w.has_selection && w.web.servo_has_keyboard()
+            && w.place == Some(Place::Parked)).map(|w| w.tag)
+    }
+
+    #[cfg(feature = "servo-reader")]
     pub(super) fn tagged_card_webs(&self) -> impl Iterator<Item = (u32, &MailWeb)> { self.rx.cards.webs.iter().map(|w| (w.tag, &w.web)) }
 
     /// Layers were turned off: the layered card pages go (the cards make windowed ones).
@@ -1406,7 +1686,7 @@ impl Shell {
         true
     }
 
-    /// Every card page blanked and freed.
+    /// Every card page blanked and freed, including any off-screen Servo-suspended placeholders.
     pub(super) fn release_card_pages(&mut self) {
         let bg = crate::mailview::reader_bg();
         for w in self.rx.cards.webs.iter_mut() {
@@ -1415,6 +1695,20 @@ impl Shell {
                 w.release(&bg);
             }
         }
+        self.clear_suspended_card_pages();
+    }
+
+    /// Clears Servo-suspended placeholder state (`page_suspended` / `page_h`) on all cards so
+    /// cards falling back to WebView2 or plain text never stay stuck as permanent skeletons.
+    pub(super) fn clear_suspended_card_pages(&mut self) -> bool {
+        let mut any = false;
+        for b in self.reader.cards.values_mut() {
+            if b.page_suspended {
+                b.release_page();
+                any = true;
+            }
+        }
+        any
     }
 
     /// The card pages a popup now meets: each newly covered one takes its still first (as the open
@@ -1680,6 +1974,319 @@ mod tests {
         assert!(plan_card_pages(ready(), ["a", "b", "c", "d", "e"].into_iter(), POOL_MAX).contains(&"new".into()));
         assert!(!plan_card_pages(ready(), ["a", "b", "c", "d", "e", "f"].into_iter(), POOL_MAX).contains(&"new".into()));
         assert!(plan_card_pages(ready(), std::iter::empty(), 0).is_empty());
+    }
+
+    #[test]
+    fn servo_card_plan_ranks_viewport_focused_overscan_and_respects_hard_cap() {
+        let ready = || ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"].map(String::from).to_vec();
+        let set = |xs: &[&str]| -> HashSet<String> { xs.iter().map(|s| (*s).to_string()).collect() };
+        let empty = HashSet::new();
+
+        // Viewport intersecting cards rank strictly ahead of focused, which ranks ahead of overscan.
+        let planned = plan_servo_card_pages(
+            ready(),
+            ["c0", "c4"].into_iter(), // c0 offscreen, c4 in overscan
+            Some(&set(&["c2"])),       // viewport
+            Some(&set(&["c2", "c3", "c4"])),
+            &set(&["c1"]),             // focused
+            &empty,
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert_eq!(planned, vec!["c2".to_string(), "c1".to_string(), "c4".to_string()]);
+
+        // More than SERVO_POOL_MAX (3) cards intersecting the viewport raises the cap while visible.
+        let five_visible = set(&["c0", "c1", "c2", "c3", "c4"]);
+        let planned_many = plan_servo_card_pages(
+            ready(),
+            ["c5"].into_iter(),
+            Some(&five_visible),
+            Some(&set(&["c0", "c1", "c2", "c3", "c4", "c5"])),
+            &empty,
+            &empty,
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert_eq!(planned_many.len(), 5, "all 5 visible cards keep HTML views");
+        assert!(!planned_many.contains(&"c5".into()), "non-visible card evicted when over cap");
+
+        // Reserve the protected owner, then allocate the remaining six slots to visible cards.
+        let nine_visible = set(&["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"]);
+        let planned_hard = plan_servo_card_pages(
+            ready(),
+            ["c9"].into_iter(),
+            Some(&nine_visible),
+            Some(&nine_visible),
+            &empty,
+            &set(&["c9"]),
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert_eq!(planned_hard.len(), SERVO_CARD_HARD_MAX, "never exceeds SERVO_CARD_HARD_MAX");
+        assert_eq!(planned_hard[0], "c9");
+        assert!(planned_hard[1..].iter().all(|id| nine_visible.contains(id)));
+
+        // Scrolling so only 2 cards remain visible shrinks back to SERVO_POOL_MAX.
+        let two_visible = set(&["c0", "c1"]);
+        let planned_back = plan_servo_card_pages(
+            ready(),
+            ["c0", "c1", "c2", "c3", "c4"].into_iter(),
+            Some(&two_visible),
+            Some(&set(&["c0", "c1", "c2"])),
+            &empty,
+            &empty,
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert_eq!(planned_back, vec!["c0".to_string(), "c1".to_string(), "c2".to_string()]);
+
+        // SMEM-15: Protected existing owner (active DOM selection) is never evicted when scrolled away.
+        let planned_protected = plan_servo_card_pages(
+            ready(),
+            ["c0", "c3"].into_iter(),
+            Some(&set(&["c3", "c4", "c5"])),
+            Some(&set(&["c3", "c4", "c5"])),
+            &empty,
+            &set(&["c0"]),
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert!(planned_protected.contains(&"c0".into()), "protected card with active selection kept");
+        assert!(planned_protected.contains(&"c3".into()) && planned_protected.contains(&"c4".into()) && planned_protected.contains(&"c5".into()));
+
+        // Before first layout pass (viewport = None), caps at SERVO_POOL_MAX with focused first.
+        let initial = plan_servo_card_pages(
+            ready(),
+            std::iter::empty(),
+            None,
+            None,
+            &set(&["c5"]),
+            &empty,
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert_eq!(initial.len(), SERVO_POOL_MAX);
+        assert_eq!(initial[0], "c5");
+    }
+
+    #[test]
+    fn scrolling_many_search_matching_cards_keeps_live_count_bounded() {
+        // SMEM-11: passive search highlights must not protect every visited card or grow the cap.
+        crate::search_ui::highlight_query("common");
+        let mut shell = Shell::new(true);
+        let messages: Vec<Value> = (0..15)
+            .map(|i| json!({"id": format!("c{i}"), "preview": "common term"}))
+            .collect();
+        let (cards, main) = cards_of("c0", &messages);
+        let mut conv = Conv::new(cards, &main);
+        conv.expand_all();
+        shell.reader.conv = Some(conv);
+        for i in 1..15 {
+            let id = format!("c{i}");
+            let mut body = CardBody::loading(Head::default());
+            body.landed(Arc::new(json!({"id": id, "textBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "common term here"}}})), &[], true);
+            shell.reader.cards.insert(id.clone(), body);
+            shell.rx.cards.prepared.insert(id, crate::Prepared {
+                html: Some("<p>common term here</p>".into()), text: "common term here".into(), remote: false, sanitized: String::new(),
+            });
+        }
+        let ready: Vec<String> = (1..15).map(|i| format!("c{i}")).collect();
+        let mut live_owners: Vec<String> = Vec::new();
+        for start in 1..=12 {
+            let in_view: HashSet<String> = [format!("c{start}"), format!("c{}", start + 1)].into_iter().collect();
+            let overscan: HashSet<String> = [format!("c{start}"), format!("c{}", start + 1), format!("c{}", start + 2)].into_iter().collect();
+            let (focused, protected) = shell.servo_card_signals();
+            assert!(protected.is_empty(), "passive search matches must not populate protected set");
+            let planned = plan_servo_card_pages(
+                ready.clone(),
+                live_owners.iter().map(String::as_str),
+                Some(&in_view),
+                Some(&overscan),
+                &focused,
+                &protected,
+                SERVO_POOL_MAX,
+                SERVO_CARD_HARD_MAX,
+                true,
+            );
+            assert!(planned.len() <= SERVO_POOL_MAX, "live Servo cards stay bounded while scrolling matching thread (got {})", planned.len());
+            live_owners = planned;
+        }
+        crate::search_ui::highlight_query("");
+    }
+
+    #[test]
+    fn fallback_selection_transfer_promotes_the_previous_owner() {
+        let mut shell = Shell::new(true);
+        let open = ["a".to_string(), "b".to_string()];
+        for id in &open {
+            let mut body = CardBody::loading(Head::default());
+            body.landed(Arc::new(json!({"id": id, "preview": "Fallback text"})), &[], true);
+            shell.reader.cards.insert(id.clone(), body);
+            shell.rx.cards.prepared.insert(id.clone(), crate::Prepared {
+                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: String::new(),
+            });
+        }
+        shell.reader.sel_card = Some("a".into());
+        shell.reader.selection_text().select_all();
+        assert_eq!(shell.planned_card_pages(&open, true, true), ["b"]);
+
+        shell.reader.sel_card = Some("b".into());
+        shell.reader.selection_text().select_all();
+        assert!(shell.reader.cards["a"].text.has_selection());
+        let (_, protected) = shell.servo_card_signals();
+        assert!(!protected.contains("a") && protected.contains("b"));
+        let plan = shell.planned_card_pages(&open, true, true);
+        shell.apply_card_plan(&open, plan, true, None);
+        assert!(shell.reader.cards["a"].html && !shell.reader.cards["b"].html);
+        assert_eq!(shell.reader.selection_text().selected_text(), "Fallback text");
+
+        shell.reader.sel_card = None;
+        assert_eq!(shell.planned_card_pages(&open, true, true), open);
+    }
+
+    #[test]
+    fn selected_owner_displaces_visible_overflow_before_layout() {
+        let mut shell = Shell::new(true);
+        let open: Vec<_> = (0..10).map(|i| format!("c{i}")).collect();
+        let visible: HashSet<_> = open[2..].iter().cloned().collect();
+        let selected = HashSet::from([open[0].clone()]);
+        let plan = plan_servo_card_pages(open.clone(), ["c0", "c1"].into_iter(),
+            Some(&visible), None, &selected, &selected, SERVO_POOL_MAX, SERVO_CARD_HARD_MAX, true);
+        assert_eq!(plan.len(), SERVO_CARD_HARD_MAX);
+        assert_eq!(plan[0], "c0");
+        for id in &open {
+            let mut body = CardBody::loading(Head::default());
+            body.landed(Arc::new(json!({"id": id, "preview": "Fallback text"})), &[], true);
+            body.html = true;
+            body.page_h = Some(4200.0);
+            body.images_blocked = true;
+            shell.reader.cards.insert(id.clone(), body);
+        }
+        shell.reader.set_test_card_geometry(vec![(1, -4220.0, 0.0, -20.0), (2, -20.0, 0.0, 80.0)]);
+        shell.reader.open_scroll = false;
+        shell.apply_card_plan(&open, plan, true, Some(&visible));
+        assert_eq!(shell.reader.anchor, Some((2, -20.0)));
+        let image = &shell.reader.cards["c1"];
+        assert!(image.page_suspended && image.images_blocked && !image.html);
+        assert_eq!(image.page_h, Some(4200.0));
+        for id in ["c8", "c9"] {
+            let overflow = &shell.reader.cards[id];
+            assert!(!overflow.html && !overflow.page_suspended && overflow.page_h.is_none());
+            shell.reader.card_select_all(id);
+            assert!(shell.reader.card_selected_text(id).contains("Fallback text"));
+        }
+    }
+
+    #[test]
+    fn servo_eviction_preserves_measured_height_and_clears_suspended_on_webview2_fallback() {
+        // SMEM-6: suspend_page keeps page_h and marks page_suspended while clearing live state.
+        let mut b = CardBody::loading(Head::default());
+        b.html = true;
+        b.page_h = Some(512.0);
+        b.page_shown = true;
+        b.images_blocked = true;
+        b.suspend_page();
+        assert!(!b.html && !b.page_shown && b.page_suspended);
+        assert_eq!(b.page_h, Some(512.0), "measured HTML height survives eviction");
+        assert!(b.images_blocked, "blocked-image strip height survives eviction");
+
+        // SMEM-13: on Servo -> WebView2 fallback, suspended cards beyond POOL_MAX clear
+        // `page_suspended` and `page_h` so they render fallback text, never permanent skeletons.
+        let mut shell = Shell::new(true);
+        let messages: Vec<Value> = (0..9).map(|i| json!({"id": format!("c{i}")})).collect();
+        let (cards, main) = cards_of("c0", &messages);
+        let mut conv = Conv::new(cards, &main);
+        conv.expand_all();
+        shell.reader.conv = Some(conv);
+        for i in 1..9 {
+            let id = format!("c{i}");
+            let mut body = CardBody::loading(Head::default());
+            body.landed(Arc::new(json!({"id": id, "preview": "Fallback text"})), &[], true);
+            body.page_h = Some(480.0);
+            body.suspend_page();
+            assert!(body.page_suspended);
+            shell.reader.cards.insert(id.clone(), body);
+            shell.rx.cards.prepared.insert(id, crate::Prepared {
+                html: Some("<p>HTML</p>".into()), text: "Fallback text".into(), remote: false, sanitized: String::new(),
+            });
+        }
+        // In test builds without Servo active, update_card_page_intents runs the WebView2 fallback
+        // plan (POOL_MAX = 6): cards c1..c6 get HTML, c7..c8 must clear suspended state.
+        shell.update_card_page_intents(true);
+        for i in 1..=6 {
+            let body = &shell.reader.cards[&format!("c{i}")];
+            assert!(body.html && !body.page_suspended, "planned card c{i} promotes to active HTML");
+        }
+        for i in 7..9 {
+            let body = &shell.reader.cards[&format!("c{i}")];
+            assert!(!body.html && !body.page_suspended && body.page_h.is_none(), "unplanned card c{i} clears suspended state for plain-text fallback");
+        }
+        // And explicit fallback cleanup (`clear_suspended_card_pages`) clears any remaining suspended cards.
+        shell.reader.cards.get_mut("c7").unwrap().page_h = Some(300.0);
+        shell.reader.cards.get_mut("c7").unwrap().suspend_page();
+        assert!(shell.clear_suspended_card_pages());
+        assert!(!shell.reader.cards["c7"].page_suspended && shell.reader.cards["c7"].page_h.is_none());
+
+        // SMEM-9: Servo cap applies only when Servo + layers are active and not fallen back.
+        assert!(servo_cards_enabled(true, true, false, false));
+        assert!(!servo_cards_enabled(false, true, false, false), "Servo disabled");
+        assert!(!servo_cards_enabled(true, false, false, false), "layers off");
+        assert!(!servo_cards_enabled(true, true, true, false), "main reader fell back to WebView2");
+        assert!(!servo_cards_enabled(true, true, false, true), "cards fell back to WebView2");
+
+        // SMEM-15: WebEvent::Selection validates show serial like other card inputs.
+        assert!(card_input_current(&WebEvent::Selection(7, true), 0, Some(7)));
+        assert!(!card_input_current(&WebEvent::Selection(6, true), 0, Some(7)));
+        assert!(!card_input_current(&WebEvent::Selection(0, true), 0, Some(0)));
+    }
+
+    #[test]
+    fn servo_dom_selection_protects_card_from_eviction_until_cleared() {
+        // SMEM-15: non-empty DOM selection (`sel:seq:1`) protects an off-screen owner from
+        // eviction; clearing the selection (`sel:seq:0`) allows normal eviction.
+        let ready = || ["c0", "c1", "c2", "c3", "c4"].map(String::from).to_vec();
+        let set = |xs: &[&str]| -> HashSet<String> { xs.iter().map(|s| (*s).to_string()).collect() };
+        let empty = HashSet::new();
+
+        let (show, sel_on) = webview::parse_selection("5:1").unwrap();
+        assert!(card_input_current(&WebEvent::Selection(show, sel_on), 0, Some(5)));
+        let mut protected = HashSet::new();
+        if sel_on { protected.insert("c0".to_string()); }
+        let kept = plan_servo_card_pages(
+            ready(),
+            ["c0", "c2", "c3"].into_iter(),
+            Some(&set(&["c2", "c3", "c4"])),
+            Some(&set(&["c2", "c3", "c4"])),
+            &protected,
+            &protected,
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert!(kept.contains(&"c0".into()), "card with non-empty DOM selection stays live off-screen");
+
+        let (show, sel_on) = webview::parse_selection("5:0").unwrap();
+        assert!(card_input_current(&WebEvent::Selection(show, sel_on), 0, Some(5)));
+        if !sel_on { protected.remove("c0"); }
+        let evicted = plan_servo_card_pages(
+            ready(),
+            ["c0", "c2", "c3"].into_iter(),
+            Some(&set(&["c2", "c3", "c4"])),
+            Some(&set(&["c2", "c3", "c4"])),
+            &empty,
+            &protected,
+            SERVO_POOL_MAX,
+            SERVO_CARD_HARD_MAX,
+            true,
+        );
+        assert!(!evicted.contains(&"c0".into()), "card is evicted once DOM selection clears");
+        assert_eq!(evicted.len(), SERVO_POOL_MAX);
     }
 
     #[cfg(windows)]

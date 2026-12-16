@@ -683,7 +683,7 @@ impl Shell {
         // initializing off-thread, warm it up and let WebView2 start asynchronously (SL-09).
         #[cfg(feature = "servo-reader")]
         if webview::servo_pages() {
-            if webview::servo_ready() { return false; }
+            if webview::servo_ready() && !webview::servo::at_capacity() { return false; }
             webview::servo::warm_up();
         }
         let can = cx.layer_capabilities();
@@ -859,7 +859,7 @@ impl Shell {
             }
             // a conversation's page passes the wheel on: the pane scrolls
             WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { self.engage_reader(); cx.request_redraw_all(); } }
-            WebEvent::Height(..) => {}
+            WebEvent::Height(..) | WebEvent::Selection(..) => {}
             WebEvent::Preview(n, res) => {
                 let Some((want, purpose)) = self.rx.preview else { return };
                 if want != n { return; }
@@ -1297,6 +1297,8 @@ impl Shell {
         }
         w.place(cx, slot.unwrap_or_default(), place);
         self.rx.place = Some(place);
+        #[cfg(feature = "servo-reader")]
+        self.update_servo_idle_timer(cx, place == Place::Hidden);
         #[cfg(target_os = "macos")]
         if self.background && self.demo {
             if !self.search_input.menu_open() {

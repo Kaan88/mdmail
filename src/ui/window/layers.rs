@@ -42,6 +42,9 @@ pub(super) struct PagePointer {
     /// The screen reader's timer is armed (Windows only).
     #[cfg(windows)]
     reader_timer: bool,
+    /// Idle timer armed to release a hidden main Servo view when no HTML message is shown.
+    #[cfg(feature = "servo-reader")]
+    servo_idle_timer: bool,
 }
 
 /// How often the system's screen reader flag is read while the pages are layers (S9).
@@ -49,6 +52,12 @@ pub(super) struct PagePointer {
 const SCREEN_READER_TIMER: &str = "layers-screen-reader";
 #[cfg(windows)]
 const SCREEN_READER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a hidden Servo reader view stays warm before being dropped to reclaim memory.
+#[cfg(feature = "servo-reader")]
+const SERVO_IDLE_TIMER: &str = "servo-idle-release";
+#[cfg(feature = "servo-reader")]
+const SERVO_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Default, Debug)]
 pub(super) struct LayerFrames { last: Option<u64>, committed: u64, whole: u64 }
@@ -197,11 +206,12 @@ impl Shell {
         if self.rx.web_key_replay || !webview::servo_pages() { return false; }
         let over = self.popups().any() || self.modal_open();
         match event {
-            Event::Key(k) => self
-                .keyed_servo()
-                .filter(|_| self.route_key_for_servo(k, over, true).is_some())
-                .is_some_and(|w| w.servo_key(k)),
-            Event::Text(t) if self.servo_key_intercepts(over) => self.keyed_servo().is_some_and(|w| w.servo_text(t)),
+            Event::Key(k) => self.servo_key_target(
+                k, over, self.keyed_servo(), self.web.as_ref().is_some_and(MailWeb::servo_has_keyboard),
+                self.selected_servo_card(),
+            ).and_then(|page| self.page_web(page)).is_some_and(|w| w.servo_key(k)),
+            Event::Text(t) if self.servo_key_intercepts(over) => self.keyed_servo()
+                .and_then(|page| self.page_web(page)).is_some_and(|w| w.servo_text(t)),
             Event::Press { .. } => {
                 let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
                 let at = if webview::layers_active() { self.page_at(cx, point.0, point.1) } else { None };
@@ -293,6 +303,9 @@ impl Shell {
             any = true;
         }
         if self.card_webs().any(MailWeb::is_servo) { any |= self.release_layered_cards(cx); }
+        // Clear any off-screen Servo-suspended placeholders so cards beyond WebView2's POOL_MAX
+        // render fallback text instead of staying as permanent skeletons (SMEM-13).
+        any |= self.clear_suspended_card_pages();
         if any {
             self.rx.page_ptr = PagePointer::default();
             self.status = status::Status::warning("The Servo message engine stopped, so messages use the system engine until mdmail restarts.");
@@ -302,8 +315,36 @@ impl Shell {
 
     /// The shown Servo page that has the keyboard.
     #[cfg(feature = "servo-reader")]
-    fn keyed_servo(&self) -> Option<&MailWeb> {
-        self.shown_pages().into_iter().filter_map(|(r, _)| self.page_web(r)).find(|w| w.servo_has_keyboard())
+    fn keyed_servo(&self) -> Option<PageRef> {
+        self.shown_pages().into_iter().map(|(r, _)| r)
+            .find(|&r| self.page_web(r).is_some_and(MailWeb::servo_has_keyboard))
+    }
+
+    /// Scrolling a conversation parks secondary cards but hides the main page. Both can
+    /// retain keyboard focus and a DOM selection. Only Copy can reach them offscreen.
+    #[cfg(feature = "servo-reader")]
+    fn servo_key_target(
+        &self, key: &KeyPress, over: bool, shown: Option<PageRef>, main_keyed: bool, selected_card: Option<u32>,
+    ) -> Option<PageRef> {
+        let focused = shown.is_some() || main_keyed || selected_card.is_some();
+        let action = self.route_key_for_servo(key, over, focused)?;
+        if shown.is_some() || !matches!(action, webview::servo::ServoKeyAction::Copy) { return shown; }
+        let conv = self.reader.conv.as_ref()?;
+        if self.signing_out || !self.reader_shown() { return None; }
+        if main_keyed && self.rx.place == Some(webview::Place::Hidden) && self.rx.shell_ready
+            && self.reader.html && self.reader.is_ready() && conv.is_open(conv.main) && !conv.is_folded(conv.main)
+        {
+            return Some(PageRef::Reader);
+        }
+        selected_card.map(PageRef::Card)
+    }
+
+    /// The card page tag currently holding a pointer press (e.g. while dragging a selection).
+    pub(super) fn card_pointer_held(&self) -> Option<u32> {
+        match self.rx.page_ptr.route.held() {
+            Some(PageRef::Card(tag)) => Some(tag),
+            _ => None,
+        }
     }
 
     /// For the automation's `reader` probe: whether the pages are layers, the pages shown and
@@ -493,6 +534,48 @@ impl Shell {
         true
     }
 
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn servo_idle_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name != SERVO_IDLE_TIMER { return false; }
+        if std::mem::take(&mut self.rx.page_ptr.servo_idle_timer) {
+            self.release_idle_servo_reader(cx);
+        }
+        true
+    }
+
+    /// Arms or cancels the idle release timer for a hidden main Servo view (plain-text view or
+    /// another rail view): keeps warm reveals instant during active reading while reclaiming
+    /// memory after [`SERVO_IDLE_AFTER`] of idle.
+    #[cfg(feature = "servo-reader")]
+    pub(super) fn update_servo_idle_timer(&mut self, cx: &mut Cx<'_, Msg>, hidden: bool) {
+        let should_arm = hidden && self.web.as_ref().is_some_and(MailWeb::is_servo)
+            && !self.reader.html && self.reader.conv.is_none();
+        if should_arm {
+            if !self.rx.page_ptr.servo_idle_timer {
+                self.rx.page_ptr.servo_idle_timer = true;
+                cx.timer_at(SERVO_IDLE_TIMER, cx.now() + SERVO_IDLE_AFTER);
+            }
+        } else {
+            self.rx.page_ptr.servo_idle_timer = false;
+        }
+    }
+
+    #[cfg(feature = "servo-reader")]
+    fn release_idle_servo_reader(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.reader.html || self.reader.conv.is_some() || self.rx.place != Some(webview::Place::Hidden) {
+            return;
+        }
+        if self.web.as_ref().is_some_and(MailWeb::is_servo) {
+            if let Some(w) = self.web.take() { w.forget(cx); }
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+            self.rx.web_gen = webview::next_reader_gen();
+            self.rx.cards.main_page_replaced();
+        }
+    }
+
     /// Armed only while a page shows in a window that is on screen: with no page shown (another
     /// view, nothing open) or the window minimised or in the tray it stops, and the next frame
     /// that shows a page arms it again. (A focus coming back reads the flag at once: `event`.)
@@ -550,6 +633,45 @@ mod tests {
         assert!(web_event_accepts_gen(5, 0), "untagged synthetic/automation event accepted");
         assert!(!web_event_accepts_gen(5, 4), "stale retired reader generation dropped");
         assert!(!web_event_accepts_gen(5, 6), "mismatched future generation dropped");
+    }
+
+    #[cfg(feature = "servo-reader")]
+    #[test]
+    fn copy_follows_focus_across_the_conversation_viewport() {
+        use super::{PageRef, Session, Shell, webview};
+        use crate::ui::{reader_pane::Shown, thread_view::Conv, window::thread_web::cards_of};
+        use mdshared_ui::{host::KeyPress, keys::{KeyName, Mods}};
+        use serde_json::json;
+
+        let mut shell = Shell::new(true);
+        shell.session = Session::Demo { account: 0 };
+        shell.reading = true;
+        let (cards, main) = cards_of("a", &[json!({"id":"a"}), json!({"id":"b"})]);
+        shell.reader.conv = Some(Conv::new(cards, &main));
+        shell.reader.shown = Shown::Ready;
+        shell.reader.html = true;
+        shell.rx.shell_ready = true;
+        shell.rx.place = Some(webview::Place::Hidden);
+        let key = |ctrl| KeyPress {
+            name: Some(KeyName::Char('c')), mods: Mods { ctrl, ..Mods::default() }, text: None, repeat: false,
+        };
+        let copy = key(true);
+        let ordinary = key(false);
+        // Supply the focus and placement observations normally read from native views.
+        for (main, card, page) in [(true, None, PageRef::Reader), (false, Some(7), PageRef::Card(7))] {
+            assert_eq!(shell.servo_key_target(&copy, false, None, main, card), Some(page));
+            assert_eq!(shell.servo_key_target(&ordinary, false, None, main, card), None);
+            assert_eq!(shell.servo_key_target(&ordinary, false, Some(page), main, card), Some(page));
+            assert_eq!(shell.servo_key_target(&copy, true, None, main, card), None);
+            shell.run_with_web_key_replay(|sh| assert_eq!(sh.servo_key_target(&copy, false, None, main, card), None));
+        }
+        assert_eq!(shell.servo_key_target(&copy, false, None, false, None), None);
+        shell.signing_out = true;
+        assert_eq!(shell.servo_key_target(&copy, false, None, true, None), None);
+        shell.signing_out = false;
+        shell.reader.conv = None;
+        assert_eq!(shell.servo_key_target(&copy, false, None, true, None), None);
+        assert_eq!(shell.servo_key_target(&copy, false, None, false, Some(7)), None);
     }
 
     /// SL-01/SM-01 regression: a shortcut pressed while a Servo page has keyboard focus

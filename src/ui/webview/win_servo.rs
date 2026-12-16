@@ -101,6 +101,18 @@ impl Chain {
         }
     }
 
+    /// Shrinks the swap chain backbuffers to 1x1 while the layer is hidden or parked so DXGI
+    /// releases the full-size surfaces until the page shows again.
+    fn shrink(&mut self) {
+        if self.size == (1, 1) { return; }
+        // SAFETY: COM call on a live swap chain with no buffer reference held.
+        unsafe {
+            if self.chain.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
+                self.size = (1, 1);
+            }
+        }
+    }
+
     /// Takes the swap chain off the visual (the layer goes, or the host made its layers again).
     fn detach(self) {
         // SAFETY: a COM call on a live visual; it only lets go of the content.
@@ -113,13 +125,21 @@ struct Screen {
     view: Cell<u64>,
     chain: RefCell<Option<Chain>>,
     cursor: Cell<Cursor>,
+    /// True while the layer is shown on screen; while hidden/parked we do not grow the swap chain.
+    shown: Cell<bool>,
 }
 
 impl Screen {
     /// The page's newest frame onto the layer.
     fn present(&self) {
+        if !self.shown.get() { return; }
         let Some(f) = servo::frame_of(self.view.get()) else { return };
         if let Some(chain) = self.chain.borrow_mut().as_mut() { let _ = chain.show(&f); }
+    }
+
+    fn shrink(&self) {
+        self.shown.set(false);
+        if let Some(chain) = self.chain.borrow_mut().as_mut() { chain.shrink(); }
     }
 }
 
@@ -131,6 +151,7 @@ pub struct ServoWeb {
     shell_token: Rc<RefCell<String>>,
     /// Generation counter for shell loads (initial load = 1; rotated-token reloads increment).
     shell_gen: Rc<Cell<u64>>,
+    card: bool,
     /// Per-generation watchdog that trips if the active shell fails to post `"shell"` in time.
     shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>>,
     /// Cleared on drop so an already-queued watchdog callback from a retired view is ignored.
@@ -182,7 +203,7 @@ impl ServoWeb {
     /// Starts the engine (once, off the UI thread), makes the page with the reader's shell and
     /// its layer. Returns [`servo::StartError::Starting`] without blocking if the engine is
     /// still initializing off-thread so the caller stays on WebView2 until ready.
-    pub fn create(cx: &mut Cx<'_, Msg>, ipc: win_layer::Ipc, navigation: win_layer::Navigation) -> Result<ServoWeb, servo::StartError> {
+    pub fn create(cx: &mut Cx<'_, Msg>, ipc: win_layer::Ipc, navigation: win_layer::Navigation, tag: u32, reader_gen: u64) -> Result<ServoWeb, servo::StartError> {
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system {
             return Err(servo::StartError::Failed("the window's layers take no system visual".into()));
@@ -192,7 +213,7 @@ impl ServoWeb {
         let shell_gen = Rc::new(Cell::new(1u64));
         let shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>> = Rc::new(RefCell::new(None));
         let alive = Arc::new(AtomicBool::new(true));
-        let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default) });
+        let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default), shown: Cell::new(true) });
         let heard = screen.clone();
         let ipc_token = shell_token.clone();
         let watchdog_cb = shell_watchdog.clone();
@@ -208,6 +229,10 @@ impl ServoWeb {
                     }
                     ipc("", b);
                 }
+            }
+            Event::Capacity => {
+                if let Some(w) = watchdog_cb.borrow().as_ref() { w.mark_ready(); }
+                crate::ui::post::hop(move |sh, cx| sh.servo_capacity(cx, tag, reader_gen));
             }
             Event::Frame => heard.present(),
             Event::Cursor(n) => {
@@ -235,13 +260,14 @@ impl ServoWeb {
         screen.view.set(view.id());
         arm_shell_watchdog(&shell_watchdog, 1, &shell_gen, &alive);
         view.set_remote(false);
-        view.load(&crate::mailview::gtk_shell_html(&token));
+        view.load(&crate::mailview::servo_shell_html(&token, tag != 0));
         let layer = cx.create_layer().map_err(|e| servo::StartError::Failed(format!("layer: {e}")))?;
         let web = ServoWeb {
             view,
             screen,
             shell_token,
             shell_gen,
+            card: tag != 0,
             shell_watchdog,
             alive,
             layer: Cell::new(Some(layer)),
@@ -313,7 +339,8 @@ impl ServoWeb {
                 arm_shell_watchdog(&self.shell_watchdog, next_gen, &self.shell_gen, &self.alive);
                 self.remote_open.set(true);
                 self.view.set_remote(true);
-                self.view.load(&crate::mailview::gtk_shell_html(&new_token));
+                if let Some(chain) = self.screen.chain.borrow_mut().as_mut() { chain.shrink(); }
+                self.view.load(&crate::mailview::servo_shell_html(&new_token, self.card));
                 true
             }
         }
@@ -329,7 +356,10 @@ impl ServoWeb {
     }
 
     fn set_visible(&self, on: bool) {
-        if self.visible.replace(on) != on { self.view.set_visible(on); }
+        if self.visible.replace(on) != on {
+            self.view.set_visible(on);
+
+        }
     }
 
     /// During the window's draw: the page in `slot` (logical px) over `ground`, sized to it. False
@@ -348,6 +378,10 @@ impl ServoWeb {
         self.dev.set(d);
         self.size_to(d, cx.scale());
         self.set_visible(true);
+        let was_shown = self.screen.shown.replace(true);
+        if !was_shown {
+            self.screen.present();
+        }
         true
     }
 
@@ -365,15 +399,18 @@ impl ServoWeb {
             super::Place::Parked => {
                 let _ = cx.hide_layer(layer);
                 self.slot.set(None);
-                // alive at the slot's size, unseen (a card off screen keeps its height)
+                self.screen.shrink();
+                // alive at a bounded height while off screen (a card measuring its initial height
+                // stays unthrottled without allocating a multi-thousand-pixel framebuffer)
                 let s = cx.scale();
-                let (w, h) = ((slot.w * s).round() as i32, (slot.h * s).round() as i32);
+                let (w, h) = ((slot.w * s).round() as i32, (slot.h.min(900.0) * s).round() as i32);
                 if w > 0 && h > 0 { self.size_to((0, 0, w, h), s); }
                 self.set_visible(true);
             }
             super::Place::Hidden => {
                 let _ = cx.hide_layer(layer);
                 self.slot.set(None);
+                self.screen.shrink();
                 self.set_visible(false);
             }
         }
@@ -385,6 +422,7 @@ impl ServoWeb {
     pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
         if let Some(layer) = self.layer_id() { let _ = cx.hide_layer(layer); }
         self.slot.set(None);
+        self.screen.shown.set(false);
         self.set_visible(true);
         self.put_now.set(false);
         self.refused.set(false);

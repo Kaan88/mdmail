@@ -620,7 +620,7 @@ impl MailWeb {
 
     fn build(cx: &mut Cx<'_, Msg>, tag: u32, file_kind: Option<bool>) -> Result<Self, String> {
         #[cfg(feature = "servo-reader")]
-        if file_kind.is_none() && super::servo::wanted() {
+        if file_kind.is_none() && super::servo::wanted() && !super::servo::at_capacity() {
             if super::servo::is_ready() {
                 match super::linux_servo::ServoPage::create(cx, tag) {
                     Ok(page) => return Ok(Self { engine: Engine::Servo(Box::new(page)) }),
