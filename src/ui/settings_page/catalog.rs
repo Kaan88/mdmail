@@ -191,7 +191,9 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "contacts.import" => &["vCard", "VCF"],
         "contacts.export" => &["vCard", "VCF"],
         "emailNotificationSound" | "calendarNotificationSound" => &["Audio", "Beep", "Chime", "Sounds"],
-        "signatureSeparatorEnabled" => &["RFC", "dashes", "separator"],
+        // Replying held the signature rows before Signatures was split off (round 3)
+        "signatureSeparatorEnabled" => &["RFC", "dashes", "separator", "Replying"],
+        "signatureReplyForwardEnabled" | "signaturePosition" => &["Replying"],
         "placeholderWarningEnabled" => &["TODO", "TBD", WARNINGS],
         "singleKeyShortcuts" => &["Ctrl", "Alt", "hotkeys"],
         "sendDelaySeconds" => &["Undo", WARNINGS],
@@ -239,7 +241,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "firstDayOfWeek" => &[BW_WEEK_START],
         // what empties Trash by itself; Delete action only says what deleting a message does
         "retentionTrashDays" => &[BW_EMPTY_TRASH],
-        "signatureNewMailEnabled" => &[BW_SIGNATURE],
+        "signatureNewMailEnabled" => &[BW_SIGNATURE, "Replying"],
         // wave 3: Bulwark's own words for these rows, so a search with either finds them
         "markReadOnReply" => &["Mark read after reply", "Read after forwarding"],
         "archiveAfterReply" => &["Archive after reply", "Archive when replied", "Auto archive"],
