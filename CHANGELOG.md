@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-16
+
+Compose in a window of its own with pictures and code in the body, Servo as an optional message engine, white section boxes on the redesigned Settings pages, a meeting card built around the next step, and layouts that fit small windows.
+
 - Windows: messages can now be drawn by Servo, the independent web engine written in Rust, built into mdmail. Turn it on in Settings > Reading > Message engine; the system engine stays the default, and mdmail goes back to it by itself if Servo can't start or stops. The installer is about 120 MB larger because it carries the engine.
 - Linux and macOS: Servo can draw messages too, chosen the same way in Settings > Reading > Message engine, with the system engine as the default and the fallback. mdmail stops Servo in an orderly way when you quit.
 - Calendar: the event card puts the next step first: Join meeting and Copy link for online meetings, the room with Open in a map and Copy address for in-person ones. Accept, Maybe and Decline sit on the card with Undo, along with who organised it and who is coming; Edit, Duplicate and Delete move to a quiet row at the foot.
