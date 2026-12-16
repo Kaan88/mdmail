@@ -37,6 +37,7 @@ mod list_reading;
 pub(crate) mod folders;
 mod look_pages;
 mod plain_pages;
+mod small_pages;
 mod security;
 pub(crate) mod vacation;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
@@ -620,15 +621,15 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::COMPOSING => "Set up writing, replies and checks before sending.",
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
         settings::page::VACATION => "Set an automatic reply and forward mail while you’re away.",
-        settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
+        settings::page::RECOVERY => "Restore items your mail server still has after permanent deletion.",
         settings::page::FOLDERS => "Manage your folders, sidebar appearance, and the tags saved with your messages.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
         settings::page::CONTACTS => "Address books, contact order, and vCard import and export.",
         settings::page::FILES => "Set the default view for browsing your Files.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
         settings::page::BACKUP => "Share settings between devices or save a copy yourself.",
-        settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
-        settings::page::ABOUT => "The version you run, and updates.",
+        settings::page::TROUBLESHOOTING => "",
+        settings::page::ABOUT => "Version and update settings for mdmail.",
         _ => "",
     }
 }
@@ -1178,7 +1179,7 @@ impl Page {
         }
         // a page this session lacks, opened by a search hit or a link, says so first
         if let Some(reason) = self.hidden_reason(&id).filter(|_| !self.accounts_only) {
-            rows.insert(0, crate::server_settings::unavailable_note(reason));
+            small_pages::unavailable(&id, reason, &mut rows);
         }
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
         let editor_changed = is_editor(&self.rows) != is_editor(&rows);
@@ -3912,6 +3913,7 @@ impl Page {
             || list_reading::handles(self.tab_id())
             || self.tab_id() == settings::page::AI
             || backup::handles(self.tab_id())
+            || small_pages::handles(self.tab_id())
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -4075,7 +4077,8 @@ impl Page {
             });
         }
         let help = self.wrapped_help(row);
-        if help.is_empty() { return None; }
+        let label_rows = small_pages::label_rows(self, p, row, rect, self.form.control_rect(fi));
+        if help.is_empty() && label_rows == 0 { return None; }
         let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
         let control = self.form.control_rect(fi);
         let right = if control.w > 0.0 {
@@ -4085,11 +4088,11 @@ impl Page {
             (rect.w - pad) - value.min((rect.w - pad - left - 52.0).max(0.0))
         };
         let inline_width = (right - left - 12.0).max(40.0);
-        if p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width { return None; }
+        if p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width && label_rows == 0 { return None; }
         let width = (rect.w - left - pad).max(1.0);
         let height = p.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE, width, &help, mdshared_ui::gfx::Wrap::Anywhere);
-        let (help_rows, pad_help) = boxed_help_rows(height);
-        Some(WrappedSetting { key, label_rows: 0, help_rows, pad_help,
+        let (help_rows, pad_help) = if p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width { (0, false) } else { boxed_help_rows(height) };
+        Some(WrappedSetting { key, label_rows, help_rows, pad_help,
             dropdown: false, above_control: false, wrap_choice: false })
     }
 
@@ -4275,7 +4278,7 @@ impl Page {
                 } else { pad };
                 (rect.x + left, rect.y + WRAPPED_HELP_TOP, (rect.w - left - pad).max(1.0))
             } else if in_card {
-                (rect.x + 14.0, rect.y + 4.0, (rect.w - 28.0).max(1.0))
+                (rect.x + 14.0, rect.y + 4.0 + small_pages::label_nudge(self.tab_id(), row), (rect.w - 28.0).max(1.0))
             } else {
                 (rect.x + 10.0, rect.y + 3.0, (rect.w - 20.0).max(1.0))
             };
@@ -5834,12 +5837,13 @@ mod tests {
             "Create, rename, move and delete folders. Click a folder icon to change it.");
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
 
-        // L14: Recovery with listed restore buttons keeps no page statement (restore actions do not decide it).
+        // L14: Recovery with listed restore buttons keeps no storage statement (restore actions do not decide it):
+        // its line says which data it acts on.
         assert!(page.open_id(settings::page::RECOVERY));
         page.server_ready = true;
         page.load();
         assert!(page.rows.iter().any(|r| r.key == "server.restore:r1"));
-        assert_eq!(page.storage_statement, None);
+        assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()), Some("Recoverable items live in your mail server\u{2019}s archive."));
 
         // L14: Password & sign-in with listed app-password / open / start action buttons does not invent or flip a statement.
         assert!(page.open_id(settings::page::SECURITY));
@@ -7748,7 +7752,8 @@ b@x.org
         { let srv = p.srv.clone().unwrap(); let mut k = srv.lock().unwrap(); k.account = "a".into(); k.archive_unlicensed = Some("a".into()); }
         p.load();
         assert!(listed(&p).iter().any(|s| s == page::RECOVERY));
-        assert_eq!(p.rows[0].label, "Not available on this server");
+        // Recover says it in its own box: the one section, then the reason as a plain line
+        assert_eq!((p.rows[0].label.as_str(), p.rows[1].label.as_str()), ("Recoverable items", crate::server_settings::UNLICENSED));
         assert!(p.open_id(page::GENERAL));
         assert!(!listed(&p).iter().any(|s| s == page::RECOVERY));
         // another account's answer does not hide it here
@@ -7757,7 +7762,7 @@ b@x.org
         assert!(p.hidden_reason(page::RECOVERY).is_none());
     }
 
-    fn white_boxes_fixture_page(tab_id: &str) -> Page {
+    pub(super) fn white_boxes_fixture_page(tab_id: &str) -> Page {
         let mut page = Page::new(tab_id == settings::page::AI, settings::Account {
             email: "mail@kweb.ovh".into(),
             username: "mail@kweb.ovh".into(),
@@ -8012,7 +8017,7 @@ b@x.org
         [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]
     }
 
-    fn rect_has_rgb(bmp: &mdshared_text::Bitmap, w: u32, h: u32, r: Rect, target: [u8; 3], tol: u8) -> bool {
+    pub(super) fn rect_has_rgb(bmp: &mdshared_text::Bitmap, w: u32, h: u32, r: Rect, target: [u8; 3], tol: u8) -> bool {
         let x0 = (r.x.floor().max(0.0) as i32).min(w as i32);
         let x1 = (r.right().ceil().max(0.0) as i32).min(w as i32);
         let y0 = (r.y.floor().max(0.0) as i32).min(h as i32);

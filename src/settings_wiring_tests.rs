@@ -546,7 +546,8 @@ fn the_pages_are_few_and_none_is_empty() {
     for id in &ids {
         assert!(p.open_id(id), "{id}");
         let settings = p.rows.iter().filter(|r| r.kind != "section").count();
-        let notes = p.rows.iter().filter(|r| r.kind == "section" && !r.desc.is_empty()).count();
+        // a note is a heading with a line, or a plain line in the page's box (Recover deleted items)
+        let notes = p.rows.iter().filter(|r| (r.kind == "section" && !r.desc.is_empty()) || (r.kind == "value" && r.text.is_empty() && r.desc.is_empty())).count();
         assert!(settings >= 3 || notes > 0, "{id} shows almost nothing: {:?}", p.rows.iter().map(|r| &r.label).collect::<Vec<_>>());
         assert!(!p.rows.iter().any(|r| r.label == "Loading…"), "{id} says Loading… without a server");
         assert!(!p.title.is_empty(), "{id} has a title");
@@ -569,8 +570,8 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     assert_eq!(ids.len(), current.len());
     for id in current { assert!(ids.contains(&id), "{id} is a page"); }
     for id in &ids {
-        // General's approved mockup has no line under its title
-        assert!(*id == page::GENERAL || !subtitle(id).is_empty(), "{id} has a subtitle");
+        // General's and Troubleshooting's approved mockups have no line under their title (Troubleshooting says which data it acts on instead)
+        assert!(matches!(*id, page::GENERAL | page::TROUBLESHOOTING) || !subtitle(id).is_empty(), "{id} has a subtitle");
         assert!(*id == page::GENERAL || tab_icon(id) != crate::ui::icons::GEAR, "{id} has its own icon");
     }
     // the target ids that are not pages yet still open their page as aliases
