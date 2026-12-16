@@ -7976,8 +7976,9 @@ b@x.org
         let count = height_of(&page, "unreadBadgeAllAccounts");
         assert!(preview.1 > 0 && count.1 > 0, "both helps wrap in this narrow column: {preview:?} {count:?}");
         assert!((overhead(preview) - overhead(count)).abs() <= 1.0, "preview row {preview:?} vs count row {count:?}");
-        // a row with the same number of help lines is as tall
-        if preview.1 == count.1 { assert!((preview.0 - count.0).abs() <= 1.0, "{preview:?} {count:?}"); }
+        // a row with the same help rows is as tall (one help row holds one or two short lines and is
+        // padded taller for two, so the help rows' height must match too, not only their number)
+        if preview.1 == count.1 && (preview.2 - count.2).abs() <= 1.0 { assert!((preview.0 - count.0).abs() <= 1.0, "{preview:?} {count:?}"); }
         let mut page = white_boxes_fixture_page(settings::page::PRIVACY);
         draw(&mut page, &mut gfx);
         let receipt = height_of(&page, "readReceiptResponse");
