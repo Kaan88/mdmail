@@ -419,6 +419,12 @@ pub fn insert_image_bytes(bytes: Vec<u8>, mime: &str, name: &str) -> Result<Stri
     Ok(cid)
 }
 
+pub(crate) fn dropped_image(bytes: Vec<u8>, name: &str) -> Option<ImageData> {
+    let mime = image::guess_format(&bytes).ok()?.to_mime_type();
+    let (pixels, w, h) = decode_image(&bytes)?;
+    Some(cid_image(bytes, mime, name, pixels, w, h))
+}
+
 pub(crate) fn clipboard_image(image: arboard::ImageData<'_>) -> Option<ImageData> {
     use image::ImageEncoder;
     let (w, h) = (u32::try_from(image.width).ok()?, u32::try_from(image.height).ok()?);
@@ -445,8 +451,8 @@ pub(crate) fn clipboard_encoded_image(source: &ImageData) -> Option<ImageData> {
 fn cid_image(bytes: impl Into<Arc<Vec<u8>>>, mime: &str, name: &str, im: Raster, w: u32, h: u32) -> ImageData {
     let bytes = bytes.into();
     let cid = new_cid();
-    // large images are shown at most 600 px wide (the sent file keeps full resolution)
-    let (dw, dh) = if w > 600 { (600, (h as f32 * 600.0 / w as f32) as u32) } else { (0, 0) };
+    // Size belongs to the HTML. The original image bytes travel in the MIME part.
+    let (dw, dh) = (model::ImageSize::Medium.width(), 0);
     let img = ImageData { src: String::new(), cid: Some(cid), blob_id: None, mime: mime.into(), name: name.into(), size: bytes.len(), width: dw, height: dh, bytes: Some(bytes), alt: name.into() };
     cache_image(&img, (im, w, h));
     img

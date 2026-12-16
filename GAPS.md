@@ -117,7 +117,7 @@ planned, or delete it:
 
 ## Owner todos (2026-12-16)
 
-- **White boxes on the redesigned Settings pages** (owner: in 0.16.0). The redesigned pages read better, but the boxes of
+- Done in 0.16.0: **White boxes on the redesigned Settings pages.** The redesigned pages read better, but the boxes of
   the older pages, such as Appearance, look better: each section's rows sit in one white, rounded,
   outlined box, with dividers across its full width. On Account and Password & sign-in most sections
   are bare rows between lines on the page background, and the boxes that exist are not white. Use the
@@ -285,8 +285,9 @@ planned, or delete it:
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
   the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), ~~a meeting card built around the next action~~
   (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`, #79), a Tasks
-  workspace that fits the window, ~~Compose in a window of its own~~ (done: `fx-compose-window`, #91), pictures and code in the body,
-  ~~the smallest compose window~~ (done: `fx-compose-compact`), ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and ~~where settings are stored~~ (done: `fx-settings-storage-statement`, #93).
+  workspace that fits the window, ~~Compose in a window of its own~~ (done: `fx-compose-window`, #91),
+  ~~pictures and code in the body~~ (done: `fx-compose-rich-body`, #106), ~~the smallest compose window~~ (done: `fx-compose-compact`, #105),
+  ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and ~~where settings are stored~~ (done: `fx-settings-storage-statement`, #93).
   - Done in 0.16.0 (#80): **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
     when the list keeps 324 px beside the 340 px detail, otherwise a single detail view with Back; in lists narrower
     than 440 px (scaled with text size) the due date chip and High-priority flag move to a second line under the title;
@@ -309,6 +310,11 @@ planned, or delete it:
 - Done in 0.16.0: **The smallest compose window** (`docs/mockups/fx-compose-compact.html`). Below 640 px,
   the actions and formatting fit on one row each. The recipient fields and file list scroll independently,
   and the missing-recipient message and full draft save note each have room at 520 × 480.
+
+## Later (white boxes review #104, 2026-12-16)
+
+- Settings: opening a folder's ⋯ menu can briefly hide wrapped descriptions further down the page, outside the menu (choice dropdowns are fixed).
+- Filters: a long If/Then summary is cut off on one line; the tooltip has the full text. Could wrap to two lines.
 
 ## Later (0.16.0 reviews, 2026-12-14)
 

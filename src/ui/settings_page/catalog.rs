@@ -556,6 +556,21 @@ impl<'a> Scopes<'a> {
         })
     }
 
+    /// One-sentence note for the Email tags section description naming where tag names and
+    /// colours are stored, or `None` when the page statement already covers them.
+    pub(super) fn tag_definitions_note(&self, page_scope: Option<Scope>) -> Option<&'static str> {
+        let synced = self.preference(crate::tags::KEY);
+        let scope = if synced { Scope::SyncedAccount } else { Scope::DeviceAccount };
+        if page_scope == Some(scope) || (synced && page_scope == Some(Scope::Synced)) {
+            return None;
+        }
+        Some(if synced {
+            "Tag names and colours are synced across your devices."
+        } else {
+            "Tag names and colours are kept only on this computer."
+        })
+    }
+
     /// Splits differing storage notes into whole-section notes (keyed by stable [`section_id`],
     /// when every scoped row in a section shares one scope that differs from `page_scope`) and
     /// per-row notes (for mixed sections).
@@ -652,13 +667,14 @@ pub(super) fn section_id(page_id: &str, row: &SettingRow) -> String {
         return "contacts.address-books".into();
     }
     if page_id == settings::page::FOLDERS {
-        if row.key == super::folders::NEW_FOLDER
+        if row.key == super::folders::FOLDERS_HEADING
             || row.label == "Your folders"
             || row.label.starts_with("Your folders  ·  ")
         {
             return "folders.your-folders".into();
         }
-        if row.key == super::folders::NEW_TAG
+        if row.key == super::folders::TAGS_HEADING
+            || row.key == super::folders::NEW_TAG
             || row.label == "Email tags"
             || row.label.starts_with("Email tags  ·  ")
         {

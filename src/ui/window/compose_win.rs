@@ -838,6 +838,14 @@ impl Shell {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn resize_popout_for_automation(&mut self, cx: &mut Cx<'_, Msg>, w: u32, h: u32) -> bool {
+        let Some(p) = self.popout.as_ref() else { return false; };
+        let ok = p.native.as_ref().is_some_and(|native| native.resize(w, h, p.scale));
+        self.drain_popout_events(cx);
+        ok
+    }
+
     /// Draws the complete popped-out compose window (title bar + tab + subject + AI + Put back +
     /// caption buttons + composer body + composer overlays/menus/tooltips + flash ring) into `p`.
     /// Pure over `Painter`: used both by the live OS window and by layout/rendering tests.
@@ -1034,6 +1042,7 @@ impl Shell {
         }
     }
 
+    /// Render a fresh detached frame at its current logical size and device scale.
     pub(super) fn screenshot_popout(&mut self, cx: &mut Cx<'_, Msg>, path: &str) -> Result<(), String> {
         let path = crate::ui::shot::check(path)?;
         let Some(popout) = self.popout.as_ref() else { return Err("no detached composer".into()); };
@@ -1133,9 +1142,7 @@ impl Shell {
                 return;
             }
             Event::FilesDropped(drop) => {
-                self.compose_attach_paths(cx, None, drop.paths.clone());
-                self.mark_popout_dirty();
-                self.paint_popout_now(cx);
+                self.popout_files_dropped(cx, None, drop.at, drop.paths.clone());
                 return;
             }
             _ => {}
@@ -1333,7 +1340,7 @@ impl Shell {
 
     /// Runs `f` with `Shell`'s pointer, hover, pressed and focus temporarily bound to the popout
     /// window, restoring the main window's own state afterwards so neither window clobbers the other.
-    fn run_in_popout_context<R>(&mut self, cx: &mut Cx<'_, Msg>, f: impl FnOnce(&mut Shell, &mut Cx<'_, Msg>) -> R) -> R {
+    pub(super) fn run_in_popout_context<R>(&mut self, cx: &mut Cx<'_, Msg>, f: impl FnOnce(&mut Shell, &mut Cx<'_, Msg>) -> R) -> R {
         let saved_pointer = self.pointer;
         let saved_hover = self.hover;
         let saved_pressed = self.pressed;
@@ -1425,8 +1432,8 @@ impl Shell {
             for ev in win32::drain_events() {
                 match ev {
                     win32::WinMsg::Event(e) => self.popout_event(cx, e),
-                    win32::WinMsg::FilesDropped { gen, paths } => {
-                        self.popout_files_dropped(cx, Some(gen), paths);
+                    win32::WinMsg::FilesDropped { gen, at, paths } => {
+                        self.popout_files_dropped(cx, Some(gen), at, paths);
                     }
                     win32::WinMsg::State { maximized, minimized, placement } => {
                         if let Some(p) = self.popout.as_mut() {
@@ -1491,7 +1498,7 @@ pub(super) mod win32 {
     };
     #[cfg(not(test))]
     use windows::Win32::UI::Shell::DragAcceptFiles;
-    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -1514,7 +1521,7 @@ pub(super) mod win32 {
 
     pub(super) enum WinMsg {
         Event(Event),
-        FilesDropped { gen: u64, paths: Vec<PathBuf> },
+        FilesDropped { gen: u64, at: Option<(f32, f32)>, paths: Vec<PathBuf> },
         State { maximized: bool, minimized: bool, placement: Option<ComposeWindow> },
     }
 
@@ -1714,6 +1721,11 @@ pub(super) mod win32 {
 
         pub(super) fn set_dark(&mut self, dark: bool) {
             unsafe { set_dark_hwnd(self.hwnd, dark); }
+        }
+
+        pub(super) fn resize(&self, w: u32, h: u32, scale: f32) -> bool {
+            let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
+            unsafe { SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
         }
 
         pub(super) fn set_max_button(&mut self, rect: Option<Rect>, scale: f32) {
@@ -2247,6 +2259,8 @@ pub(super) mod win32 {
             }
             WM_DROPFILES => {
                 let hdrop = HDROP(wparam.0 as *mut _);
+                let mut point = POINT::default();
+                let in_client = DragQueryPoint(hdrop, &mut point).as_bool();
                 let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
                 let mut paths = Vec::with_capacity(count as usize);
                 for i in 0..count {
@@ -2261,8 +2275,9 @@ pub(super) mod win32 {
                 }
                 DragFinish(hdrop);
                 if !paths.is_empty() {
-                    let gen = ACTIVE.with(|slot| slot.borrow().as_ref().map(|s| s.draft_gen).unwrap_or(0));
-                    push_msg(WinMsg::FilesDropped { gen, paths });
+                    let (gen, scale) = ACTIVE.with(|slot| slot.borrow().as_ref().map(|s| (s.draft_gen, s.scale)).unwrap_or((0, 1.0)));
+                    let at = in_client.then_some((point.x as f32 / scale, point.y as f32 / scale));
+                    push_msg(WinMsg::FilesDropped { gen, at, paths });
                 }
                 return LRESULT(0);
             }

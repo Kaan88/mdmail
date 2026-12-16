@@ -1509,6 +1509,11 @@ impl Shell {
                 Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } => k.quote_pill() && k.parts_rect(CPart::Quote).contains(x, y),
                 _ => false,
             };
+            let on_image_control = match *event {
+                Event::Press { x, y, button: Button::Left, .. } => matches!(k.part_at(x, y), Some(CPart::BodyImage(..))),
+                Event::Release { button: Button::Left, .. } => matches!(self.pressed, Some(Target::Comp(CPart::BodyImage(..)))),
+                _ => false,
+            };
             // Preserve the selected occurrence when identical labels belong to different images.
             let typed = match event {
                 Event::Text(text) => Some(text.as_str()),
@@ -1543,7 +1548,7 @@ impl Shell {
             let body_edit = if opening && !on_pill && !k.body_composing() {
                 k.configure_body_menu(pointer.and_then(|at| cx.gfx().map(|gfx| (gfx, area, at))));
                 k.body_event(cx, area, on_body, event, true)
-            } else if keyboard || pointer.is_some() || on_pill {
+            } else if keyboard || pointer.is_some() || on_pill || on_image_control {
                 AreaOutcome::Unused
             } else if on_body && k.marker_text_input(event) {
                 AreaOutcome::Edited
@@ -1776,7 +1781,8 @@ impl Shell {
         }
         let Some(c) = self.composer.as_ref().filter(|c| !c.body_composing() && c.busy.is_none()) else { return false; };
         let Some(editor) = c.format_editor() else { return false; };
-        let Some(command) = Format::enabled_shortcut(key, editor, !c.visible_ghost()) else { return false; };
+        let Some(mut command) = Format::enabled_shortcut(key, editor, !c.visible_ghost()) else { return false; };
+        if command == Format::CodeBlock && command.current_style(editor) { command = Format::Heading(0); }
         if !key.repeat { self.composer_act(cx, CPart::Format(command)); }
         true
     }
@@ -1849,12 +1855,12 @@ impl Shell {
                 if !command.enabled(editor) { return; }
                 if command == Format::Style {
                     let Some(r) = c.rect(part) else { return };
-                    let items: Vec<_> = (0..=3).map(|n| {
-                        let style = Format::Heading(n);
-                        let kind = if n == 0 { crate::rte::model::Kind::Para } else { crate::rte::model::Kind::Heading(n) };
-                        Item::new(Pick::ComposeFormat(style), style.label()).hint(style.hint()).radio(editor.block_is(&kind))
+                    let items: Vec<_> = Format::STYLES.into_iter().map(|style| {
+                        let item = Item::new(Pick::ComposeFormat(style), style.label()).hint(style.hint());
+                        let item = if style == Format::CodeBlock { item.sep() } else { item };
+                        item.radio(style.current_style(editor))
                     }).collect();
-                    let mut menu = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(184.0);
+                    let mut menu = Menu::new_marked(items, r.x, r.bottom(), false).around(r).min_width(236.0);
                     menu.set_high_contrast(cx.high_contrast());
                     self.menu = Some(menu.into());
                     c.seal_body_edit();
@@ -1873,6 +1879,18 @@ impl Shell {
             CPart::SpellingPrev | CPart::SpellingNext => {
                 if let Some(k) = self.composer.as_mut() { k.spelling_step(part == CPart::SpellingNext); }
                 self.focus.focus(Fid::Comp(CPart::Body));
+            }
+            CPart::BodyImage(index, action) => {
+                use composer::ImageAction;
+                let Some(k) = self.composer.as_mut() else { return; };
+                k.cancel_body_ime(cx);
+                match action {
+                    ImageAction::Preview => { k.select_body_image(index); }
+                    _ => { k.edit_body_image(index, action); }
+                }
+                if !matches!(action, ImageAction::Size(_)) {
+                    self.focus.focus(Fid::Comp(CPart::Body));
+                }
             }
             CPart::ImagePrev | CPart::ImageNext => if let Some(k) = self.composer.as_mut() {
                 k.step_inline_image(part == CPart::ImageNext);
@@ -3729,9 +3747,27 @@ impl Shell {
                     state["layout"] = k.layout_state();
                     state["layout"]["folder_strip_width"] = self.frame(cx).side.w.into();
                     state["layout"]["popout_size"] = serde_json::json!(self.popout.as_ref().map(|p| p.size));
-                    state["layout"]["menu_rows"] = serde_json::json!(self.menu.as_ref().map(|menu| {
-                        menu.root().items.iter().map(|item| &item.label).collect::<Vec<_>>()
-                    }));
+                    let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h});
+                    state["body_rect"] = state["layout"]["body"].clone();
+                    state["style_rect"] = serde_json::json!(k.rect(CPart::Format(Format::Style)).map(rect));
+                    state["image_controls"] = serde_json::json!(k.image_parts().filter_map(|(part, r)| {
+                        use composer::ImageAction;
+                        let CPart::BodyImage(i, action) = part else { return None; };
+                        let action = match action {
+                            ImageAction::Preview => "Picture",
+                            ImageAction::Size(size) => size.label(),
+                            ImageAction::Remove => "Remove",
+                        };
+                        Some(serde_json::json!({"block": i, "action": action, "rect": rect(r)}))
+                    }).collect::<Vec<_>>());
+                    if let Some(menu) = self.menu.as_ref().map(|menu| menu.root()) {
+                        state["layout"]["menu_rows"] = serde_json::json!(menu.items.iter().map(|item| &item.label).collect::<Vec<_>>());
+                        state["style_menu"] = serde_json::json!(menu.items.iter().enumerate()
+                            .filter(|(_, item)| matches!(item.id, Pick::ComposeFormat(_)))
+                            .map(|(i, item)| serde_json::json!({
+                                "label": item.label, "checked": item.checked, "rect": rect(menu.row_rect(i)),
+                            })).collect::<Vec<_>>());
+                    }
                 }
                 state.to_string()
             }
@@ -3773,33 +3809,18 @@ impl Shell {
             "popout-screenshot" if self.demo && crate::automation::enabled() => {
                 self.screenshot_popout(cx, arg).map_or_else(|err| format!("error {err}"), |()| "ok".into())
             }
+            #[cfg(windows)]
+            "popout-resize" if self.demo && crate::automation::enabled() && self.composer_popped_out() => {
+                let Some((w, h)) = arg.split_once(' ').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))) else {
+                    return "usage: composer popout-resize W H".into();
+                };
+                if !(520..=1920).contains(&w) || !(480..=1080).contains(&h) { return "error invalid compose size".into(); }
+                if self.resize_popout_for_automation(cx, w, h) { "ok".into() } else { "error resize compose window".into() }
+            }
             "popout-key" if self.demo && crate::automation::enabled() => {
-                let mut mods = Mods::default();
-                let mut key_str = arg.trim();
-                while let Some((m, rest)) = key_str.split_once('+') {
-                    match m.to_ascii_lowercase().as_str() {
-                        "ctrl" => mods.ctrl = true,
-                        "shift" => mods.shift = true,
-                        "alt" => mods.alt = true,
-                        _ => break,
-                    }
-                    key_str = rest;
-                }
-                let name = match key_str {
-                    "Tab" => Some(KeyName::Tab),
-                    "Enter" => Some(KeyName::Enter),
-                    "Escape" => Some(KeyName::Escape),
-                    "Space" => Some(KeyName::Space),
-                    "Down" => Some(KeyName::Down),
-                    "Up" => Some(KeyName::Up),
-                    s if s.chars().count() == 1 => Some(KeyName::Char(s.chars().next().unwrap())),
-                    _ => None,
-                };
-                let text = match key_str {
-                    s if s.chars().count() == 1 && !mods.ctrl && !mods.alt => Some(s.to_string()),
-                    _ => None,
-                };
-                self.popout_event(cx, Event::Key(KeyPress { name, mods, text, repeat: false }));
+                let Some(chord) = mdshared_ui::keys::parse(arg) else { return "error unknown key".into(); };
+                let text = match chord.key { KeyName::Char(c) => Some(c.to_string()), _ => None };
+                self.popout_event(cx, Event::Key(KeyPress { name: Some(chord.key), mods: chord.mods, text, repeat: false }));
                 "ok".into()
             }
             "popout-close" if self.demo && crate::automation::enabled() => {
@@ -3808,15 +3829,24 @@ impl Shell {
             }
             "popout-drop" if self.demo && crate::automation::enabled() => {
                 let gen = self.composer.as_ref().map(|k| k.gen);
-                match self.popout_files_dropped(cx, gen, vec![PathBuf::from(arg.trim())]) {
+                match self.popout_files_dropped(cx, gen, None, vec![PathBuf::from(arg.trim())]) {
                     None => "ok".into(),
                     Some(note) => format!("refused: {note}"),
                 }
             }
+            "popout-drop-at" if self.demo && crate::automation::enabled() => {
+                let mut args = arg.splitn(3, ' ');
+                let (Some(x), Some(y), Some(path)) = (args.next().and_then(|n| n.parse::<f32>().ok()),
+                    args.next().and_then(|n| n.parse::<f32>().ok()), args.next()) else {
+                    return "usage: composer popout-drop-at X Y PATH".into();
+                };
+                let gen = self.composer.as_ref().map(|k| k.gen);
+                self.popout_files_dropped(cx, gen, Some((x, y)), vec![PathBuf::from(path)]).map_or("ok", |s| s).into()
+            }
             "popout-drop-gen" if self.demo && crate::automation::enabled() => {
                 let Some((g, p)) = arg.split_once(' ') else { return "usage: composer popout-drop-gen <gen> <path>".into() };
                 let Ok(gen) = g.parse::<u64>() else { return "bad gen".into() };
-                match self.popout_files_dropped(cx, Some(gen), vec![PathBuf::from(p.trim())]) {
+                match self.popout_files_dropped(cx, Some(gen), None, vec![PathBuf::from(p.trim())]) {
                     None => "ok".into(),
                     Some(note) => format!("refused: {note}"),
                 }
@@ -3825,7 +3855,10 @@ impl Shell {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 let Some((a, b)) = arg.split_once(' ') else { return "usage: composer select-body <start> <end>".into() };
                 let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) else { return "bad range".into() };
-                k.body.select_range(s..e);
+                if !k.select_body_range(s, e) { return "error invalid body range".into(); }
+                self.mark_popout_dirty();
+                self.paint_popout_now(cx);
+                cx.request_redraw_all();
                 "ok".into()
             }
             "insert-body" if self.demo && crate::automation::enabled() => {
@@ -4088,19 +4121,6 @@ impl Shell {
                 let identity = serde_json::json!({"email": sender});
                 jmap::build_email_object(&out, &identity, "drafts", true, &sender)
                     .map(|draft| draft.to_string()).unwrap_or_else(|err| format!("error draft-wire: {err}"))
-            }
-            "select-body" if self.demo => {
-                let Some((start, end)) = arg.split_once(' ').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))) else {
-                    return "usage: composer select-body START END".into();
-                };
-                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
-                if k.rich_body_active() || start > end || !k.body.text().is_char_boundary(start) || !k.body.text().is_char_boundary(end) {
-                    return "error select-body: invalid textarea range".into();
-                }
-                k.body.select_range(start..end);
-                self.focus.focus(Fid::Comp(CPart::Body));
-                cx.request_redraw_all();
-                "ok".into()
             }
             "discard" => { self.composer_act(cx, CPart::Discard); "ok".into() }
             "remove-file" if self.demo => match arg.parse::<u16>() {

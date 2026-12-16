@@ -17,6 +17,7 @@ use super::icons;
 use super::metrics::{Colours, Metrics};
 use crate::compose::{self, Fields};
 use crate::recipients::{Sources, Suggestion};
+use crate::rte::model::{ImageData, ImageSize, Kind, Pos, Sel};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb, Wrap};
@@ -222,6 +223,7 @@ impl Fld {
 pub enum Part {
     Field(Fld),
     Body,
+    BodyImage(usize, ImageAction),
     Format(Format),
     From,
     CcBcc,
@@ -285,6 +287,9 @@ pub enum Part {
     FindNext,
     FindClose,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImageAction { Preview, Size(ImageSize), Remove }
 
 /// The suggestion list under a recipient field.
 #[derive(Clone, Debug)]
@@ -1639,6 +1644,45 @@ impl Composer {
         self.format_edit(|editor| command.apply(editor))
     }
 
+    pub(super) fn select_body_image(&mut self, index: usize) -> bool {
+        let Some(rich) = self.rich_body.as_mut() else { return false; };
+        if !rich.select_image(index) { return false; }
+        self.sync_rich_preview();
+        true
+    }
+
+    pub(super) fn select_body_range(&mut self, start: usize, end: usize) -> bool {
+        if start > end || !self.body.text().is_char_boundary(start) || !self.body.text().is_char_boundary(end) {
+            return false;
+        }
+        self.body.select_range(start..end);
+        if let Some(rich) = &mut self.rich_body { rich.select(start..end); }
+        true
+    }
+
+    pub(super) fn edit_body_image(&mut self, index: usize, action: ImageAction) -> bool {
+        let changed = self.format_edit(|editor| {
+            if !matches!(editor.doc.blocks.get(index).map(|b| &b.kind), Some(Kind::Image(_))) { return; }
+            match action {
+                ImageAction::Size(size) => { editor.resize_image(index, size.width(), 0, true); }
+                ImageAction::Remove => editor.edit_text(Sel { anchor: Pos::new(index, 0), focus: Pos::new(index + 1, 0) },
+                    "", crate::rte::editor::EditKind::Other),
+                ImageAction::Preview => {}
+            }
+        });
+        if let Some(rich) = self.rich_body.as_mut().filter(|_| matches!(action, ImageAction::Size(_))) {
+            rich.keep_scroll();
+        }
+        changed
+    }
+
+    pub(super) fn drop_body_images(&mut self, gfx: &mut mdshared_ui::gfx::Gfx, area: Area,
+        at: (f32, f32), images: Vec<ImageData>) -> bool {
+        let Some(rich) = self.rich_body.as_mut() else { return false; };
+        if !rich.place_drop(gfx, area, at) { return false; }
+        self.format_edit(|editor| editor.insert_images(images))
+    }
+
     pub(super) fn open_format_link(&mut self) -> bool {
         let Some(editor) = self.format_editor() else { return false; };
         let start = editor.sel.start();
@@ -2879,6 +2923,13 @@ impl Composer {
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
+        for (part, _) in &self.parts {
+            let Part::BodyImage(index, ImageAction::Preview) = *part else { continue; };
+            if v.contains(part) { continue; }
+            v.push(*part);
+            v.extend(self.parts.iter().filter_map(|(part, _)| matches!(part,
+                Part::BodyImage(i, action) if *i == index && *action != ImageAction::Preview).then_some(*part)));
+        }
         // the formatting toolbar comes after the body, so Tab from Subject goes straight to the text
         if let Some(editor) = self.format_editor() {
             let bar = if self.compact { &Format::COMPACT[..] } else { &Format::BAR };
@@ -2942,6 +2993,10 @@ impl Composer {
 
     /// A part's rect from the last frame, or an empty one.
     pub fn parts_rect(&self, part: Part) -> Rect { self.rect(part).unwrap_or_default() }
+
+    pub(super) fn image_parts(&self) -> impl Iterator<Item = (Part, Rect)> + '_ {
+        self.parts.iter().copied().filter(|(part, _)| matches!(part, Part::BodyImage(..)))
+    }
 
     pub fn rect(&self, part: Part) -> Option<Rect> {
         if part == Part::Body { return Some(self.body_rect); }
@@ -3235,6 +3290,7 @@ impl Composer {
     /// The suggestion, while it still belongs to the text, the caret, To and the sender.
     pub fn ghost_shown(&self) -> Option<&crate::smart_compose::Ghost> {
         let g = self.ghost.as_ref()?;
+        if self.rich_body.as_ref().is_some_and(|body| body.editor.focus_block().kind == Kind::Code) { return None; }
         (!self.body_composing() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key())).then_some(g)
     }
 
@@ -4179,6 +4235,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let preview_min = if image_count > 0 && body_room >= body_min + IMAGE_PREVIEW_MIN { IMAGE_PREVIEW_MIN } else { 0.0 };
 
     let tray = attachment_layout(p, m, w - 2.0 * ROW_PAD - 8.0, &atts);
+    let focused_file = match look.focus { Some(Part::AttRemove(i)) => Some(i as usize), _ => None };
+    let previous_row = focused_file.and_then(|i| c.att_rows.get(i).copied());
     c.att_count = tray.len();
     c.att_rows = tray.iter().map(|file| file.row).collect();
     let total_rows = tray.last().map_or(0, |file| file.row + 1);
@@ -4186,8 +4244,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let tray_room = form_room - body_min - preview_min - 2.0 * field_min - tray_pad;
     let rows = (tray_room / ATT_ROW_H) as usize;
     let visible = total_rows.min(rows.clamp(1, if look.compact { 2 } else { 3 }));
-    if let Some(row) = look.focus.filter(|_| look.focus != c.att_focus || visible != c.att_visible)
-        .and_then(|part| match part { Part::AttRemove(i) => c.att_rows.get(i as usize).copied(), _ => None })
+    if let Some(row) = focused_file.and_then(|i| c.att_rows.get(i).copied())
+        .filter(|&row| look.focus != c.att_focus || visible != c.att_visible || Some(row) != previous_row)
     {
         c.att_first = c.att_first.clamp((row + 1).saturating_sub(visible), row);
     }
@@ -4504,7 +4562,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         (body_h - proof_h - body_pad - BODY_PAD_BOTTOM - strip).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
-    let body_area = Area::new(inner, Face::Ui, m.composer_text_size(), p.scale);
+    let body_area = c.body_area(m, p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret_on = super::caret::on(look.caret_on && focused, inner);
@@ -4528,6 +4586,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         rich_pill = Some(frame.pill_y);
         if let Some((_, shown)) = &ghost { c.ghost_visible = rich.draw_ghost(p, &frame, shown, pal); }
+        draw_body_images(p, pal, inner, look, &frame, rich.selected_image().filter(|_| focused), &mut c.parts);
         (frame.candidate, (None, None))
     } else {
         let caret = c.body.draw_highlighted(p, body_area, &colors, super::selection::highlight(pal, look.high_contrast), focused, caret_on);
@@ -4676,6 +4735,61 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
     }
     caret_abs
+}
+
+fn draw_body_images(p: &mut Painter, pal: &Palette, view: Rect, look: &Look,
+    frame: &super::composer_rich::Frame, selected: Option<usize>, parts: &mut Vec<(Part, Rect)>) {
+    let clip_rect = mdshared_ui::a11y::clip;
+    let clip = p.clip(view);
+    let active = [look.focus, look.hover].into_iter().flatten().find_map(|part| match part {
+        Part::BodyImage(i, _) => Some(i),
+        _ => None,
+    }).or(selected);
+    for &(i, rect, _) in &frame.images {
+        if let Some(visible) = clip_rect(rect, view) {
+            parts.push((Part::BodyImage(i, ImageAction::Preview), visible));
+        }
+    }
+    if let Some(&(i, rect, size)) = frame.images.iter().find(|(i, rect, _)|
+        Some(*i) == active && clip_rect(*rect, view).is_some()) {
+        mdshared_ui::focus::draw_ring(p, pal, rect, tk::RADIUS_SM);
+        let room = (view.w - 16.0).max(1.0);
+        let w = 195.0f32.min(room);
+        let right = view.right() - 8.0;
+        let beside = rect.right() + 8.0 + w <= right;
+        let x = if beside { rect.right() + 8.0 } else { right - w };
+        let y = (rect.y + if beside { 0.0 } else { 6.0 }).clamp(view.y, (view.bottom() - 34.0).max(view.y));
+        let strip = Rect::new(x, y, w, 34.0);
+        if beside {
+            let bridge = Rect::new(rect.right(), y, 8.0, strip.h);
+            if let Some(hit) = clip_rect(bridge, view) {
+                // The strip stays open as the pointer crosses from the picture.
+                parts.push((Part::BodyImage(i, ImageAction::Preview), hit));
+            }
+        }
+        super::elevation::mid(p, strip, tk::RADIUS, pal.dark);
+        p.frame(strip, tk::RADIUS, pal.popup, pal.popup_line);
+        let sizes = Rect::new(strip.x + 4.0, strip.y + 4.0, (w - 36.0).max(1.0), 26.0);
+        p.rbox(sizes, tk::RADIUS_SM, pal.field);
+        for (j, option) in ImageSize::ALL.into_iter().enumerate() {
+            let width = sizes.w / 3.0;
+            let r = Rect::new(sizes.x + j as f32 * width, sizes.y, width, sizes.h);
+            let part = Part::BodyImage(i, ImageAction::Size(option));
+            let selected = size == Some(option);
+            if selected || look.hover == Some(part) {
+                p.rbox(r, tk::RADIUS_SM, if selected { pal.accent } else { pal.hover });
+            }
+            p.text_center(if selected { Face::Semibold } else { Face::Ui }, tk::TEXT_SMALL, r, option.label(),
+                if selected { pal.on_accent } else { pal.text });
+            if let Some(hit) = clip_rect(r, view) { parts.push((part, hit)); }
+        }
+        let r = Rect::new(strip.right() - 30.0, sizes.y, 26.0, sizes.h);
+        let part = Part::BodyImage(i, ImageAction::Remove);
+        if look.hover == Some(part) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+        p.icon(icons::DELETE, 14.0, r.cx(), r.cy(), if look.hover == Some(part) { pal.danger } else { pal.text });
+        if let Some(hit) = clip_rect(r, view) { parts.push((part, hit)); }
+    }
+    p.restore(clip);
 }
 
 /// Draws a suggestion (`shown`) after the caret of the body whose text area is `inner` at
@@ -5377,6 +5491,52 @@ mod tests {
     }
 
     #[test]
+    fn sized_picture_and_code_round_trip_together_with_their_distinct_mime_parts() {
+        use serde_json::json;
+        let _prefs = rich_prefs();
+        let mut draft = json!({
+            "id":"draft", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Above</p><img src=\"cid:banner@test\" alt=\"Banner\"><p>Below</p>"}},
+            "attachments":[
+                {"cid":"banner@test", "blobId":"pixels", "name":"banner.png", "type":"image/png", "size":120},
+                {"blobId":"file", "name":"agenda.pdf", "type":"application/pdf", "size":240}
+            ]
+        });
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        let initial = compose::outgoing(&c.saved_form());
+        assert!(initial.html.unwrap().contains("width=\"360\""));
+        assert_eq!(initial.attachments[0].name, "agenda.pdf");
+        let end = c.body.text().len();
+        assert!(c.select_body_range(end, end));
+        assert!(c.apply_format(Format::CodeBlock));
+        assert!(c.insert_body_text("\n  <tag> & value\n\t"));
+        c.body_dirty = true;
+        assert!(c.edit_body_image(1, ImageAction::Size(ImageSize::Full)));
+        c.sync_body();
+        let out = compose::outgoing(&c.saved_form());
+        let html = out.html.unwrap();
+        assert!(html.contains("width=\"680\"") && html.contains("<code>Below\n  &lt;tag&gt; &amp; value\n\t</code>"));
+        assert!(out.text.ends_with("Below\n  <tag> & value\n\t"));
+        assert_eq!(out.inline[0].1.blob_id, "pixels");
+        assert_eq!(out.attachments[0].blob_id, "file");
+        draft["bodyValues"]["h"]["value"] = json!(html);
+        assert!(compose::composer_draft(&draft));
+        let (opening, _) = compose::start_draft(&draft);
+        let mut c = Composer::new("Draft", "", &opening);
+        assert!(c.rich_body_active());
+        assert!(c.edit_body_image(1, ImageAction::Remove));
+        c.sync_body();
+        assert!(compose::outgoing(&c.saved_form()).inline.is_empty());
+        assert!(c.undo_body());
+        c.body_dirty = true;
+        c.sync_body();
+        let restored = compose::outgoing(&c.saved_form());
+        assert!(restored.html.unwrap().contains("width=\"680\""));
+        assert_eq!(restored.inline[0].1.blob_id, "pixels");
+    }
+
+    #[test]
     fn pr69_8_scrolling_the_tray_moves_focus_off_a_hidden_remove_button() {
         compose::reset();
         compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
@@ -5426,6 +5586,30 @@ mod tests {
         let last = c.rect(Part::AttRemove(9)).unwrap();
         assert_eq!(c.part_at(last.cx(), last.cy()), Some(Part::AttRemove(9)));
         assert_eq!(c.att_view, view);
+    }
+
+    #[test]
+    fn attachment_focus_follows_the_file_when_resize_rewraps_the_tray() {
+        compose::reset();
+        compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+            blob_id: i.to_string(), name: format!("quarterly-planning-attachment-{i}.pdf"),
+            mime: "application/pdf".into(), size: 410_000,
+        }).collect());
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        let part = Part::AttRemove(9);
+        let look = Look { compact: true, popped_out: true, focus: Some(part), ..Default::default() };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(800, 480);
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let colors = Colours::new(false);
+        draw(&mut p, &colors, &Metrics::DEFAULT, Rect::new(0.0, 0.0, 800.0, 440.0), &mut c, &look);
+        let (wide_row, visible) = (c.att_rows[9], c.att_visible);
+        assert!(c.rect(part).is_some());
+        draw(&mut p, &colors, &Metrics::DEFAULT, Rect::new(0.0, 0.0, 520.0, 440.0), &mut c, &look);
+        assert_eq!(c.att_visible, visible);
+        assert!(c.att_rows[9] > wide_row);
+        let remove = c.rect(part).expect("the focused file stays in view after wrapping");
+        assert_eq!(c.part_at(remove.cx(), remove.cy()), Some(part));
     }
 
     #[test]
@@ -9394,7 +9578,63 @@ mod tests {
             let h = o2.html.unwrap();
             assert_eq!(h.matches("<blockquote>older</blockquote>").count(), 1, "{h}");
             assert_eq!(h.matches("wrote:").count(), 1, "{h}");
-            assert!(o2.text.starts_with("Hi there\nOn "), "{}", o2.text);
+            assert!(o2.text.starts_with("Hi there\n\nOn "), "{}", o2.text);
+        }
+    }
+
+    #[test]
+    fn rich_reply_and_forward_drafts_with_code_and_a_cid_picture_pass_the_reopen_gate() {
+        use serde_json::json;
+        let _scopes = rich_prefs();
+        let from = "me@example.com";
+        let code = "fn main() {\n    println!(\"hello\");\n}";
+        for (kind, title, cite, open) in [
+            (compose::ComposeKind::Reply, "Reply", true, false),
+            (compose::ComposeKind::Reply, "Reply", true, true),
+            (compose::ComposeKind::Forward, "Forward", false, true),
+        ] {
+            let opening = compose::start(kind, Some(&reply_msg()), from, &[]);
+            let mut c = Composer::new(title, "m1", &opening);
+            if cite && open { c.toggle_quote(); }
+            let mut image = crate::rte::clipboard_image(arboard::ImageData {
+                width: 1, height: 1, bytes: vec![20, 40, 80, 255].into(),
+            }).unwrap();
+            image.blob_id = Some("uploaded-picture".into());
+            let cid = image.cid.clone().unwrap();
+            assert!(c.format_edit(|editor| {
+                editor.set_block(Kind::Code);
+                editor.insert_text(code);
+                editor.enter(false);
+                editor.enter(false);
+                editor.insert_image(image);
+            }));
+            c.sync_body();
+            let saved = compose::outgoing(&c.saved_form());
+            let mut message = crate::jmap::build_email_object(&saved, &json!({"email": from}), "drafts", true, from).unwrap();
+            // Email/get exposes the MIME parts from the draft as body lists and attachments.
+            let mime = &message["bodyStructure"]["subParts"];
+            let parts = &mime[1]["subParts"];
+            let (text, html, picture) = (mime[0].clone(), parts[0].clone(), parts[1].clone());
+            assert_eq!(picture["cid"], cid);
+            message["textBody"] = json!([text]);
+            message["htmlBody"] = json!([html]);
+            message["attachments"] = json!([picture]);
+            assert!(compose::composer_draft(&message), "{title} draft failed the gate: {:?}", saved.html);
+
+            let (opening, previews) = compose::start_draft(&message);
+            let mut reopened = Composer::new("Draft", "", &opening);
+            assert!(reopened.rich_body_active());
+            assert_eq!(previews[0].0, cid);
+            let doc = reopened.rich_body.as_ref().unwrap().full_doc();
+            assert_eq!(doc.blocks[0].kind, Kind::Code);
+            assert_eq!(doc.blocks[0].text(), code);
+            assert!(matches!(&doc.blocks[1].kind, Kind::Image(img) if img.cid.as_deref() == Some(&cid)));
+            assert!(matches!(doc.blocks[doc.blocks.len() - 2].kind, Kind::Quoted { cite: c, open: o, .. } if (c, o) == (cite, open)));
+            assert_eq!(crate::rte::html::export(&doc), saved.html.as_deref().unwrap());
+            let outgoing = sent(&mut reopened);
+            assert!(outgoing.attachments.is_empty());
+            assert_eq!(outgoing.inline[0].1.blob_id, "uploaded-picture");
+            assert_eq!(outgoing.text, saved.text);
         }
     }
 
