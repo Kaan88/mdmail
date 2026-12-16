@@ -27,6 +27,10 @@ use mdshared_ui::theme::Palette;
 use super::composer_rich::RichBody;
 use super::composer_format::{self, Format, LinkDialog};
 
+#[path = "composer_layout.rs"]
+mod chrome_layout;
+use chrome_layout::{attachment_layout, draw_attachment_tray, draw_format_row, Footer};
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum SpellAction { Replace(String), Add, Ignore }
 
@@ -223,10 +227,11 @@ pub enum Part {
     Format(Format),
     From,
     CcBcc,
-    /// The "Bcc" link beside "Cc": the two rows, the keyboard in Bcc.
+    /// The "Bcc" link beside "Cc": reveal and focus the Bcc row.
     BccLink,
-    /// "+N more" (or "Show fewer") at the end of the attachment tray.
-    AttMore,
+    More,
+    FormatMore,
+    Status,
     /// "Override" at the right of From: a name and an address of its own.
     Override,
     /// The override editor: its name and address fields, Done, Cancel.
@@ -343,6 +348,7 @@ pub(super) struct TemplateState {
     recip: [String; 3],
     subject: String,
     show_cc: bool,
+    show_bcc: bool,
     sender: TemplateSender,
     html: bool,
     history: Option<TemplateBodyStep>,
@@ -416,6 +422,7 @@ pub struct Composer {
     pub source_row_id: Option<String>,
     pub fields: [(FramedField, FieldInput); 4],
     pub show_cc: bool,
+    pub show_bcc: bool,
     pub body: TextArea,
     // A plain projection remains available to find, spelling, and existing compose commands.
     // With this opt-in surface, only the RTE editor mutates the document or owns undo.
@@ -503,12 +510,19 @@ pub struct Composer {
     /// [`DISCARD_ARM`] discards (the note asks for it).
     pub discard_armed: Option<(std::time::Instant, u64)>,
     /// The attachment tray shows every card ("+N more" pressed).
-    pub atts_open: bool,
+    compact: bool,
     att_first: usize,
     att_visible: usize,
     att_count: usize,
+    att_rows: Vec<usize>,
+    att_wheel: f32,
+    att_offset: f32,
+    att_pointer: mdshared_ui::scroll::BarPointer,
+    head_pointer: mdshared_ui::scroll::BarPointer,
     att_view: Rect,
     att_focus: Option<Part>,
+    pub(super) footer_top: f32,
+    pub(super) save_rect: Option<Rect>,
     /// A recipient selected with the pointer shows its full mailbox.
     pub chip_address: Option<(Fld, usize)>,
     /// How far the header rows are scrolled (a short window keeps the body's least height).
@@ -516,10 +530,10 @@ pub struct Composer {
     /// The header rows' viewport and how far they can scroll, from the last frame.
     pub head_view: Rect,
     pub head_max: f32,
-    /// The focus the rows were last scrolled for, and every header part's place in the rows
-    /// (unscrolled) in the last frame.
+    /// The last focused header control and its position before scrolling.
     head_focus: Option<Part>,
-    head_rects: Vec<(Part, Rect)>,
+    head_focus_y: Option<f32>,
+    required_rect: Option<Rect>,
     /// What the From row says when there is no identity to show (loading, none, failed).
     pub ids_note: String,
     /// The sender override being edited: name, address.
@@ -614,7 +628,8 @@ impl Composer {
             title: title.to_string(),
             of: of.to_string(),
             source_row_id: None,
-            show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
+            show_cc: !o.cc.is_empty(),
+            show_bcc: !o.bcc.is_empty(),
             fields,
             body,
             rich_body,
@@ -666,18 +681,26 @@ impl Composer {
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
-            atts_open: false,
+            compact: false,
             att_first: 0,
             att_visible: 0,
             att_count: 0,
+            att_rows: Vec::new(),
+            att_wheel: 0.0,
+            att_offset: 0.0,
+            att_pointer: Default::default(),
+            head_pointer: Default::default(),
             att_view: Rect::default(),
             att_focus: None,
+            footer_top: 0.0,
+            save_rect: None,
             chip_address: None,
             head_scroll: 0.0,
             head_view: Rect::default(),
             head_max: 0.0,
             head_focus: None,
-            head_rects: Vec::new(),
+            head_focus_y: None,
+            required_rect: None,
             ids_note: "Loading\u{2026}".into(),
             over: None,
             sub_address_edit: false,
@@ -835,8 +858,8 @@ impl Composer {
 
     pub(super) fn attachment_focus_after_scroll(&self, focused: Part) -> Part {
         if let Part::AttRemove(i) = focused {
-            if self.atts_open && !(self.att_first..self.att_first + self.att_visible).contains(&(i as usize)) {
-                return Part::AttMore;
+            if !self.att_rows.get(i as usize).is_some_and(|row| (self.att_first..self.att_first + self.att_visible).contains(row)) {
+                return Part::Attach;
             }
         }
         focused
@@ -854,11 +877,45 @@ impl Composer {
             if (s.first == 0 && s.wheel_y < 0.0) || (s.first == max && s.wheel_y > 0.0) { s.wheel_y = 0.0; }
             return true;
         }
-        if self.atts_open && self.att_view.w > 0.0 && self.att_view.contains(x, y) {
-            self.att_first = scroll_rows(self.att_first, self.att_count, self.att_visible, dy, ATT_ROW_H);
+        if self.att_view.h > 0.0 && self.att_view.contains(x, y) {
+            self.att_wheel -= dy;
+            let rows = (self.att_wheel / ATT_ROW_H) as isize;
+            self.att_wheel -= rows as f32 * ATT_ROW_H;
+            let max = self.attachment_rows() - self.att_visible;
+            self.att_first = self.att_first.saturating_add_signed(rows).min(max);
+            if (self.att_first == 0 && self.att_wheel < 0.0) || (self.att_first == max && self.att_wheel > 0.0) {
+                self.att_wheel = 0.0;
+            }
             return true;
         }
         false
+    }
+
+    fn attachment_rows(&self) -> usize {
+        self.att_rows.last().map_or(0, |row| row + 1)
+    }
+
+    fn attachment_bar(&self) -> Option<(Rect, Rect)> {
+        mdshared_ui::scroll::scrollbar(self.att_view, self.attachment_rows() as f32 * ATT_ROW_H,
+            self.att_view.h, self.att_offset)
+    }
+
+    fn head_bar(&self) -> Option<(Rect, Rect)> {
+        mdshared_ui::scroll::scrollbar(self.head_view, self.head_view.h + self.head_max, self.head_view.h, self.head_scroll)
+    }
+
+    pub(super) fn form_scrollbar_event(&mut self, event: &mdshared_ui::host::Event) -> mdshared_ui::scroll::BarOutcome {
+        let rows = self.attachment_rows() as f32 * ATT_ROW_H;
+        if self.att_pointer.dragging().is_none() { self.att_offset = self.att_first as f32 * ATT_ROW_H; }
+        let att_bar = self.attachment_bar();
+        let outcome = scroll_bar_event(&mut self.att_pointer, event, att_bar, rows, self.att_view.h, &mut self.att_offset);
+        if outcome.over {
+            self.att_first = (self.att_offset / ATT_ROW_H).round() as usize;
+            return outcome;
+        }
+        let head_bar = self.head_bar();
+        scroll_bar_event(&mut self.head_pointer, event, head_bar, self.head_view.h + self.head_max,
+            self.head_view.h, &mut self.head_scroll)
     }
 
     /// Suggestion `i` taken into its field.
@@ -1004,6 +1061,7 @@ impl Composer {
             recip: self.recip.clone(),
             subject: self.input(Fld::Subject).to_string(),
             show_cc: self.show_cc,
+            show_bcc: self.show_bcc,
             sender: self.template_sender(),
             html: self.template_html,
             history: self.template_body_step(false),
@@ -1099,7 +1157,10 @@ impl Composer {
                 *chips = crate::recipients::format_list(&current);
             }
             if self.show_cc == from.show_cc {
-                self.show_cc = to.show_cc || [Fld::Cc, Fld::Bcc].into_iter().any(|field| !self.text(field).is_empty());
+                self.show_cc = to.show_cc || !self.text(Fld::Cc).is_empty();
+            }
+            if self.show_bcc == from.show_bcc {
+                self.show_bcc = to.show_bcc || !self.text(Fld::Bcc).is_empty();
             }
         }
         if retract_recipients && from.sender != to.sender && self.template_sender() == from.sender {
@@ -2807,10 +2868,32 @@ impl Composer {
 
     /// The fields shown, in tab order.
     pub fn shown_fields(&self) -> Vec<Fld> {
-        Fld::ALL.into_iter().filter(|f| self.show_cc || !matches!(f, Fld::Cc | Fld::Bcc)).collect()
+        Fld::ALL.into_iter().filter(|&field| self.field_shown(field)).collect()
     }
 
-        /// The focus stops, in tab order.
+    fn field_shown(&self, field: Fld) -> bool {
+        match field {
+            Fld::Cc => self.show_cc,
+            Fld::Bcc => self.show_bcc,
+            _ => true,
+        }
+    }
+
+    pub(super) fn reveal_field(&mut self, field: Fld) {
+        match field {
+            Fld::Cc => self.show_cc = true,
+            Fld::Bcc => self.show_bcc = true,
+            _ => return,
+        }
+        self.head_focus = None;
+    }
+
+    pub(super) fn reveal_recipient_error(&mut self, field: Fld) {
+        self.reveal_field(field);
+        self.head_focus = None;
+    }
+
+    /// The focus stops, in tab order.
     pub fn stops(&self) -> Vec<Part> { self.stops_for(false) }
 
     /// Records `part` as the last editable focus target if it accepts text input.
@@ -2824,7 +2907,7 @@ impl Composer {
     /// row owns Close, Put back and AI).
     pub fn stops_for(&self, popped_out: bool) -> Vec<Part> {
         let mut v = Vec::new();
-        if !popped_out {
+        if !popped_out && !self.compact {
             v.push(Part::Close);
             if popout_supported() { v.push(Part::PopOut); }
             if self.writing_enabled { v.push(Part::Ai); }
@@ -2835,7 +2918,8 @@ impl Composer {
         }
         else { v.extend([Part::From, Part::Override]); }
         v.push(Part::Field(Fld::To));
-        if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
+        if !self.field_shown(Fld::Cc) { v.push(Part::CcBcc); }
+        if !self.field_shown(Fld::Bcc) { v.push(Part::BccLink); }
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
         v.push(Part::Body);
@@ -2848,20 +2932,24 @@ impl Composer {
         }
         // the formatting toolbar comes after the body, so Tab from Subject goes straight to the text
         if let Some(editor) = self.format_editor() {
-            v.extend(Format::BAR.into_iter().filter(|part| part.enabled(editor)).map(Part::Format));
+            let bar = if self.compact { &Format::COMPACT[..] } else { &Format::BAR };
+            v.extend(bar.iter().copied().filter(|part| part.enabled(editor)).map(Part::Format));
         }
+        if self.compact && self.rect(Part::Proofread).is_some() { v.push(Part::Proofread); }
+        if self.rect(Part::FormatMore).is_some() { v.push(Part::FormatMore); }
         if self.quote_pill() { v.push(Part::Quote); }
         if self.proofreading { v.extend([Part::SpellingPrev, Part::SpellingNext]); }
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext | Part::ImageRetry | Part::ImageRemoveFailed)).map(|(p, _)| *p));
-        if self.atts_open {
-            v.extend((0..self.att_count as u16).map(Part::AttRemove));
-            v.push(Part::AttMore);
-        } else {
-            v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
+        v.extend((0..self.att_count as u16).map(Part::AttRemove));
+        v.push(Part::Send);
+        if self.rect(Part::More).is_some() { v.extend([Part::Attach, Part::More]); }
+        else {
+            v.extend([Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority, Part::Options]);
+            if self.offers_file_in() { v.push(Part::FileIn); }
+            if !self.compact { v.push(Part::Proofread); }
+            v.push(Part::Discard);
         }
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority, Part::Options]);
-        if self.offers_file_in() { v.push(Part::FileIn); }
-        v.extend([Part::Proofread, Part::Discard]);
+        if self.compact && !popped_out { v.push(Part::Close); }
         v
     }
 
@@ -2875,7 +2963,32 @@ impl Composer {
         self.parts.iter().rev()
             .filter(|(p, _)| !modal || warning_part(*p))
             .filter(|(p, _)| !matches!(p, Part::Sugg(_)))
+            .filter(|(p, _)| !Self::head_part(*p) || self.head_view.contains(x, y))
             .find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+    }
+
+    fn head_part(part: Part) -> bool {
+        matches!(part, Part::Field(_) | Part::From | Part::Override | Part::OverName | Part::OverAddr |
+            Part::OverDone | Part::OverCancel | Part::CcBcc | Part::BccLink |
+            Part::Chip(..) | Part::ChipX(..) | Part::Find | Part::FindClose | Part::FindPrev | Part::FindNext)
+    }
+
+    pub(super) fn field_event_rect(&self, part: Part, event: &mdshared_ui::host::Event) -> Option<Rect> {
+        if matches!(*event, mdshared_ui::host::Event::Press { x, y, .. } if !self.head_view.contains(x, y)) {
+            return None;
+        }
+        self.rect(part)
+    }
+
+    pub(super) fn layout_state(&self) -> serde_json::Value {
+        let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h});
+        serde_json::json!({
+            "compact": self.compact, "recipient_view": rect(self.head_view), "recipient_scroll": self.head_scroll,
+            "recipient_message": self.required_rect.map(rect), "attachment_view": rect(self.att_view),
+            "save_note": self.save_rect.map(rect), "body": rect(self.body_rect),
+            "controls": self.parts.iter().map(|(part, r)| (format!("{part:?}"), rect(*r)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        })
     }
 
     /// A part's rect from the last frame, or an empty one.
@@ -3052,6 +3165,8 @@ impl Composer {
     pub fn priority_label(&self) -> &'static str {
         match self.priority { 1.. => "High", ..=-1 => "Low", 0 => "" }
     }
+
+    pub(super) fn footer_status(&self) -> &str { chrome_layout::status(self).0 }
 
     /// The inline reply becomes the full composer (same message, same state).
     pub fn pop_out(&mut self) { self.inline = None; }
@@ -3819,6 +3934,7 @@ pub struct Look {
     pub pressed: Option<Part>,
     pub caret_on: bool,
     pub high_contrast: bool,
+    pub compact: bool,
     /// The composer is open in its own top-level window (no inline header card or inner title bar).
     pub popped_out: bool,
 }
@@ -3847,15 +3963,33 @@ const ROW_H: f32 = 40.0;
 /// The middle of a form row's content (the row is 40 px with its hairline in the last).
 const MID: f32 = 19.5;
 const FOOT_H: f32 = 56.0;
+const COMPACT_FOOT_H: f32 = 49.0;
+const COMPACT_FORMAT_H: f32 = 37.0;
+pub(super) const COMPACT_WIDTH: f32 = 640.0;
 /// The room at the sides of a form row and the footer (kit `.cfield`, `.compose-foot`).
 const ROW_PAD: f32 = 12.0;
-const ATT_ROW_H: f32 = 38.0;
+const ATT_ROW_H: f32 = 34.0;
 const SUGG_ROW_H: f32 = 40.0;
 const SUGG_PAD: f32 = 4.0;
 
-fn scroll_rows(first: usize, len: usize, visible: usize, dy: f32, row_h: f32) -> usize {
-    let delta = (-dy / row_h).abs().ceil().copysign(-dy) as isize;
-    first.saturating_add_signed(delta).min(len.saturating_sub(visible))
+fn scroll_bar_event(pointer: &mut mdshared_ui::scroll::BarPointer, event: &mdshared_ui::host::Event,
+    bar: Option<(Rect, Rect)>, content: f32, height: f32, offset: &mut f32) -> mdshared_ui::scroll::BarOutcome
+{
+    use mdshared_ui::{host::{Button, Event}, viewport::Viewport};
+    let bars = (bar, None);
+    let mut view = Viewport::new((0.0, f64::from(content)), (0.0, f64::from(height)));
+    view.offset.1 = f64::from(*offset);
+    let outcome = match *event {
+        Event::PointerMove { x, y } => pointer.pointer_move(&mut view, bars, x, y),
+        Event::Press { x, y, button: Button::Left, .. } =>
+            pointer.press(&mut view, bars, x, y, std::time::Instant::now()),
+        Event::Release { x, y, button: Button::Left } => pointer.release(bars, x, y),
+        Event::PointerLeave => { pointer.leave(); Default::default() }
+        Event::PressLost { .. } | Event::Focus(false) => { pointer.cancel(); Default::default() }
+        _ => Default::default(),
+    };
+    *offset = view.offset.1 as f32;
+    outcome
 }
 
 fn suggestion_view(area: Rect, anchor: Rect, count: usize) -> Option<(Rect, usize)> {
@@ -3885,6 +4019,10 @@ const ICON_BTN: f32 = tk::BTN_H;
 /// The body's room (kit `.editor`: 16 above, 20 at the sides).
 const BODY_PAD_Y: f32 = 16.0;
 const BODY_PAD_X: f32 = 20.0;
+const BODY_PAD_BOTTOM: f32 = 4.0;
+const PROOF_STRIP: f32 = 32.0;
+/// Space for a legacy inline image thumbnail and its paging buttons.
+const IMAGE_PREVIEW_MIN: f32 = 38.0;
 /// The "•••" pill (Gmail's, Bulwark's): 24 by 12 drawn, its strip under the body, and the part it
 /// answers to.
 const QUOTE_W: f32 = 24.0;
@@ -3922,9 +4060,6 @@ fn avatar(p: &mut Painter, cols: &Colours, r: Rect, name: &str, hc: bool) {
         super::list::draw_tile(p, cols, r, name, &letters);
     }
 }
-
-/// The body's least height: the header rows scroll before it shrinks further.
-const BODY_MIN: f32 = 60.0;
 
 /// `name` in `w` px: the middle gives way, so the end (the extension) stays.
 fn mid_ellipsis(p: &mut Painter, size: f32, name: &str, w: f32) -> String {
@@ -3967,7 +4102,7 @@ pub fn title_glyph(title: &str, of: &str) -> &'static str {
 /// The inline reply's compact header over the card (kit: 10 px above and below a 24 px avatar).
 const INLINE_HEAD_H: f32 = 45.0;
 /// Glyphs the icon set lacks (16 grid): templates, priority flag.
-const TEMPLATE_ICON: &str = "M8 1l1.5 4.5L14 7l-4.5 1.5L8 13 6.5 8.5 2 7l4.5-1.5L8 1zM13 10v5m-2.5-2.5h5";
+pub(super) const TEMPLATE_ICON: &str = "M8 1l1.5 4.5L14 7l-4.5 1.5L8 13 6.5 8.5 2 7l4.5-1.5L8 1zM13 10v5m-2.5-2.5h5";
 const FLAG: &str = "M3.5 14V2.5M3.5 3h8l-2 3 2 3h-8";
 
 /// Draws the composer in `area`: all of it, or (an inline reply) the message's compact header and
@@ -3975,7 +4110,7 @@ const FLAG: &str = "M3.5 14V2.5M3.5 3h8l-2 3 2 3h-8";
 /// true, draws the form edge-to-edge inside the draft's own window while keeping `c.inline` intact
 /// for Put back.
 pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Composer, look: &Look) -> Option<Rect> {
-    let Some(h) = c.inline.clone().filter(|_| !look.popped_out) else { return draw_form(p, cols, m, area, c, look) };
+    let Some(h) = c.inline.clone().filter(|_| !look.popped_out && !look.compact) else { return draw_form(p, cols, m, area, c, look) };
     let pal = &cols.pal;
     p.fill(area, pal.page);
     let bar = Rect::new(area.x, area.y, area.w, INLINE_HEAD_H);
@@ -4008,6 +4143,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     p.fill(area, pal.page);
     c.parts.clear();
     c.high_contrast = look.high_contrast;
+    c.compact = look.compact;
     let hot = |part: Part| look.hover == Some(part);
     let busy = c.busy.is_some();
     let lk = |part: Part| button::Look {
@@ -4020,11 +4156,13 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let mut bare = *pal;
     bare.field = pal.page;
     bare.line = pal.page;
-    let (x, w) = (area.x, area.w.max(200.0));
+    let (x, w) = (area.x, area.w);
+    let field_h = ROW_H;
+    let field_mid = if look.compact { field_h / 2.0 } else { MID };
     // ---- the head: the kind icon, title, optional AI, Pop out, and Close (the draft is kept).
     // When popped out into its own window, the window's title row carries these controls instead.
     let mut y = area.y;
-    if !look.popped_out {
+    if !look.popped_out && !look.compact {
         let head_glyph = title_glyph(&c.title, &c.of);
         let head_ink = if c.inline.is_some() { pal.muted } else { pal.accent };
         p.icon(head_glyph, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, head_ink);
@@ -4070,318 +4208,336 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let label_w = LABEL_W.max(p.measure(Face::Ui, m.text, "Subject").ceil());
     let x0 = label_x + label_w + 8.0;
     let right = x + w - ROW_PAD;
-    // ---- the attachment tray's layout first (the rows and the body share what is left)
-    let foot_top = area.bottom() - FOOT_H;
-    let atts = compose::attachment_rows();
-    c.att_count = atts.len();
-    if atts.is_empty() { c.atts_open = false; }
-    let room = foot_top - y - BODY_MIN - ROW_H;
-    let max_lines = ((room / ATT_ROW_H).floor() as i32).clamp(1, 3);
-    let more_w = p.measure(Face::Ui, m.text_small, "Show fewer") + 16.0;
-    let mut cards: Vec<(usize, f32, f32, f32, f32)> = Vec::new(); // (index, x, line, width, name width)
-    let mut hidden = 0usize;
-    if c.atts_open {
-        c.att_visible = atts.len().min((((room - 54.0) / ATT_ROW_H) as usize).max(1));
-        if look.focus != c.att_focus {
-            if let Some(Part::AttRemove(i)) = look.focus {
-                let i = i as usize;
-                c.att_first = c.att_first.clamp((i + 1).saturating_sub(c.att_visible), i);
-            }
-        }
-        c.att_first = c.att_first.min(atts.len() - c.att_visible);
-        for (line, (i, (name, ..))) in atts.iter().enumerate().skip(c.att_first).take(c.att_visible).enumerate() {
-            let cw = right - x - ROW_PAD - 7.0;
-            let nw = p.measure(Face::Ui, m.text, name).min(cw - 85.0 - p.measure(Face::Ui, m.text_small, &atts[i].1));
-            cards.push((i, x + ROW_PAD, line as f32, cw, nw));
-        }
-    } else {
-        c.att_first = 0;
-        c.att_visible = 0;
-        let (mut ax, mut line) = (x + ROW_PAD, 0i32);
-        for (i, (name, size, _)) in atts.iter().enumerate() {
-            let nw = p.measure(Face::Ui, m.text, name).min(220.0);
-            let sw = p.measure(Face::Ui, m.text_small, size);
-            let cw = (85.0 + nw + sw).min(right - x - ROW_PAD - more_w - 6.0);
-            if ax + cw > right && ax > x + ROW_PAD { line += 1; ax = x + ROW_PAD; }
-            let last = line == max_lines - 1;
-            let rest = i + 1 < atts.len();
-            if line >= max_lines || (last && rest && ax + cw + 6.0 + more_w > right && ax > x + ROW_PAD) {
-                hidden = atts.len() - i;
-                break;
-            }
-            cards.push((i, ax, line as f32, cw, nw));
-            ax += cw + 6.0;
-        }
-    }
-    c.att_focus = look.focus;
-    let lines = cards.iter().map(|c| c.2 as i32 + 1).max().unwrap_or(0);
-    let tray_h = if atts.is_empty() { 0.0 } else { 11.0 + (lines as f32 + if c.atts_open { 1.0 } else { 0.0 }) * ATT_ROW_H };
-    let tray_top = foot_top - tray_h;
-    c.att_view = if c.atts_open { Rect::new(x + ROW_PAD, tray_top + 9.0, right - x - ROW_PAD, lines as f32 * ATT_ROW_H) } else { Rect::default() };
-    // ---- the header rows: scrolled (wheel, or the keyboard's place) when the window is too
-    // short for them and the body's least height
-    let rows_top = y;
-    let rows_limit = (tray_top - BODY_MIN).max(rows_top + ROW_H);
-    // the keyboard came to a row scrolled out of view: it scrolls in (once per move, so the
-    // wheel can still scroll away from it); the rows' places are the last frame's
-    if look.focus != c.head_focus {
-        c.head_focus = look.focus;
-        if let Some(r) = look.focus.and_then(|f| c.head_rects.iter().find(|(p, _)| *p == f).map(|(_, r)| *r)) {
-            let (top, bottom) = (r.y - 4.0 - c.head_scroll, r.bottom() + 4.0 - c.head_scroll);
-            let view = c.head_view;
-            if top < view.y { c.head_scroll -= view.y - top; }
-            else if bottom > view.bottom() && view.h > 0.0 { c.head_scroll += bottom - view.bottom(); }
-        }
-    }
-    c.head_scroll = c.head_scroll.clamp(0.0, c.head_max);
-    y -= c.head_scroll.round();
-    let parts_before = c.parts.len();
-    let rows_clip = p.clip(Rect::new(x, rows_top, w, rows_limit - rows_top));
-    // ---- From: the identity, the From menu (identities, masked addresses, another sender) and
-    // "Override"; or, while overriding, a name and an address of its own
-    if c.over.is_some() {
-        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "From", pal.muted, label_w);
-        let dw = button::width(p, "Done", button::Kind::Primary);
-        let cw = button::width(p, "Cancel", button::Kind::Subtle);
-        let br = right - dw - 6.0 - cw;
-        let nw = ((br - 12.0 - x0) * 0.4).clamp(80.0, 220.0);
-        let nr = Rect::new(x0 - 8.0, y + 4.0, nw, ROW_H - 8.0);
-        let ax = if c.sub_address_edit { x0 - 8.0 } else { nr.right() + 8.0 };
-        let ar = Rect::new(ax, y + 4.0, (br - 12.0 - ax).max(80.0), ROW_H - 8.0);
-        let over_err = c.over_error.clone();
-        if let Some(ov) = c.over.as_mut() {
-            for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
-                if c.sub_address_edit && part == Part::OverName { continue; }
-                let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
-                let caret = look.caret_on && fl.focused;
-                super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, crate::ui::caret::on(caret, r));
-                c.parts.push((part, r));
-            }
-        }
-        let dr = Rect::new(right - dw - 6.0 - cw, y + (ROW_H - button::HEIGHT) / 2.0, dw, button::HEIGHT);
-        button::draw(p, pal, dr, "Done", button::Kind::Primary, lk(Part::OverDone));
-        c.parts.push((Part::OverDone, dr));
-        let xr = Rect::new(dr.right() + 6.0, dr.y, cw, button::HEIGHT);
-        button::draw(p, pal, xr, "Cancel", button::Kind::Subtle, lk(Part::OverCancel));
-        c.parts.push((Part::OverCancel, xr));
-        y += ROW_H;
-        if let Some(e) = over_err {
-            // what is wrong with the address, under the row
-            p.text(Face::Ui, m.text_small, x0, y + 8.0, &e, pal.danger, right - x0);
-            y += 18.0;
-        } else if c.sub_address_edit {
-            let tag = c.over.as_ref().map(|ov| ov[1].0.text()).unwrap_or_default();
-            let preview = crate::subaddr::preview(&compose::from_address(c.from_index as i32), tag);
-            let (recent, suggested) = crate::subaddr::offered(&c.text(Fld::To));
-            let hint = if tag.is_empty() {
-                let hints: Vec<_> = suggested.iter().chain(&recent).take(3).map(String::as_str).collect();
-                if hints.is_empty() { crate::subaddr::help_text() } else { format!("Suggested tags: {}", hints.join(", ")) }
-            } else { preview };
-            p.text(Face::Ui, m.text_small, x0, y + 8.0, &hint, pal.muted, right - x0);
-            y += 18.0;
-        }
-        hairline(p, pal, x, y - 1.0, w);
-    } else {
-        // a sender of its own (a catch-all reply, a draft's From, a masked address) wins
-        let label = match &c.from_override {
-            Some((n, e)) if n.trim().is_empty() => e.clone(),
-            Some((n, e)) => format!("{n} <{e}>"),
-            None => compose::shown_from(c.from_index),
-        };
-        p.text(Face::Ui, m.text, label_x, y + MID, "From", pal.muted, label_w);
-        let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
-        let orr = Rect::new(right - ow + 6.0, y + 6.0, ow, ROW_H - 12.0);
-        if hot(Part::Override) { p.rbox(orr, m.radius, pal.hover); }
-        p.text_center(Face::Ui, m.text_small, orr, "Override", pal.accent);
-        c.parts.push((Part::Override, orr));
-        let tw = p.measure(Face::Ui, m.text, &label).min((orr.x - 8.0 - x0 - 60.0).max(0.0));
-        let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 29.0 + 32.0).min(orr.x - 8.0 - x0), ROW_H - 12.0);
-        if hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
-        if label.is_empty() {
-            // the identities are still being read
-            p.text(Face::Ui, m.text, x0, y + ROW_H / 2.0, &c.ids_note, pal.muted, right - x0);
-        } else {
-            // kit: a 1 px (transparent) border, the 16 px avatar, 12 px to the text
-            avatar(p, cols, Rect::new(x0 + 1.0, y + MID - 8.0, 16.0, 16.0), &label, look.high_contrast);
-            p.text(Face::Ui, m.text, x0 + 1.0 + 16.0 + 12.0, y + MID, &label, pal.text, tw);
-            p.icon(icons::DOWN, 12.0, x0 + 1.0 + 16.0 + 12.0 + tw + 14.0, y + MID, pal.muted);
-            // the identity a draft was written from is gone: the row says it sends from this one
-            if let Some(n) = &c.from_note {
-                let nx = x0 + 1.0 + 16.0 + 12.0 + tw + 30.0;
-                p.text(Face::Ui, m.text_small, nx, y + MID, n, pal.danger, (orr.x - 8.0 - nx).max(0.0));
-            }
-        }
-        c.parts.push((Part::From, fr));
-        y += ROW_H;
-        hairline(p, pal, x, y - 1.0, w);
-    }
-    // ---- the form: chips, then the field for what is typed
-    let mut sugg_anchor: Option<Rect> = None;
-    let recipient_chips = [Fld::To, Fld::Cc, Fld::Bcc].map(|f| c.chips(f));
-    let mut chip_names = std::collections::HashMap::<String, Vec<&str>>::new();
-    for chip in recipient_chips.iter().flatten().filter(|c| c.kind == 0 && c.full != c.label) {
-        chip_names.entry(chip.label.to_lowercase()).or_default().push(&chip.full);
-    }
-    let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
-    let (wfill, wline) = warning(pal, look.high_contrast);
+    let footer = Footer::layout(p, m, area, c, look);
+    let format_h = if look.compact { COMPACT_FORMAT_H }
+        else if c.format_editor().is_some() { composer_format::bar_height(w) } else { 0.0 };
     let chip_h = CHIP_H.max((m.text_small * 1.38 + 4.0).ceil());
     let line_h = LINE_H.max(chip_h + 8.0);
-    for fld in c.shown_fields() {
-        let top = y;
-        p.text(Face::Ui, m.text, label_x, top + MID, fld.label(), pal.muted, label_w);
-        let mut fr_right = right;
-        if fld == Fld::To && !c.show_cc {
-            // "Cc" and "Bcc": each opens the two rows, the keyboard going to its own
-            let mut lx = right;
-            for (part, label) in [(Part::BccLink, "Bcc"), (Part::CcBcc, "Cc")] {
-                let lw = p.measure(Face::Ui, m.text_small, label) + 12.0;
-                lx -= lw;
-                let lr = Rect::new(lx + 6.0, top + 6.0, lw, ROW_H - 12.0);
-                if hot(part) { p.rbox(lr, m.radius, pal.hover); }
-                p.text_center(Face::Ui, m.text_small, lr, label, pal.accent);
-                c.parts.push((part, lr));
-                lx -= 2.0;
-            }
-            fr_right = lx - 8.0;
-        }
-        let (cl, cr) = (x0, fr_right);
-        let mut ly = top + 4.0;
-        let mut cx = cl;
-        let mut placed = Vec::new();
-        if fld != Fld::Subject {
-            for (i, chip) in recipient_chips[fld as usize].iter().enumerate() {
-                let names = chip_names.get(&chip.label.to_lowercase()).into_iter().flatten().copied()
-                    .filter(|full| *full != chip.full);
-                let label = chip_label(chip, names);
-                let tw = p.measure(Face::Ui, m.text_small, &label).min(220.0);
-                // Reserve the remove button's width even while it is hidden.
-                let open = hot(Part::Chip(fld, i as u16)) || hot(Part::ChipX(fld, i as u16)) || chip.selected;
-                let cw = (35.0 + tw + CHIP_REMOVE_W).min(cr - cl);
-                if cx + cw > cr && cx > cl { cx = cl; ly += line_h; }
-                placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), label, open));
-                cx += cw + 4.0;
-            }
-            if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += line_h; }
-        }
-        // no chip on its line: the field's text lines up with the From line's
-        let fx = if cx == cl { x0 - 8.0 } else { cx };
-        let r = Rect::new(fx, ly + 1.0, (cr - fx).max(INPUT_MIN.min(cr - cl)), line_h - 2.0);
-        let row_h = (ly + line_h + 4.0 - top).max(ROW_H);
-        let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: look.high_contrast, disabled: c.busy.is_some(), ..field::Look::default() };
-        let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
-        // the input's rect first (what `rect` finds), then the row: a press between the chips
-        // or beside them is the input's (`part_at` takes the last that holds the point)
-        c.parts.push((Part::Field(fld), r));
-        c.parts.push((Part::Field(fld), rowr));
-        for (i, r, label, open) in placed {
-            let chip = &recipient_chips[fld as usize][i];
-            let ext = c.external(chip);
-            let (bg, edge) = match () {
-                _ if chip.selected => (pal.on, pal.accent),
-                _ if chip.kind == 2 => (pal.hover, pal.danger),
-                _ if ext => (wfill, wline),
-                _ if chip.kind == 1 => (pal.hover, pal.accent),
-                _ => (if hot(Part::Chip(fld, i as u16)) { pal.press } else { pal.hover }, pal.line),
-            };
-            p.frame(r, chip_h / 2.0, bg, edge);
-            avatar(p, cols, Rect::new(r.x + 4.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
-            let ink = if chip.kind == 2 { pal.danger } else { pal.text };
-            let room = (r.w - 35.0 - CHIP_REMOVE_W).max(0.0);
-            let label = mid_ellipsis(p, m.text_small, &label, room);
-            p.text(Face::Ui, m.text_small, r.x + 26.0, r.cy(), &label, ink, room);
-            c.parts.push((Part::Chip(fld, i as u16), r));
-            if open {
-                let xr = Rect::new(r.right() - CHIP_REMOVE_W - 3.0, r.cy() - 9.0, CHIP_REMOVE_W, CHIP_REMOVE_W);
-                if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, tk::RADIUS_TILE, pal.press); }
-                p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
-                c.parts.push((Part::ChipX(fld, i as u16), xr));
-            }
-        }
-        let caret = look.caret_on && fl.focused;
-        // the field's own underline edge (toolkit): drawn on a rect that ends at the row's
-        // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
-        // underline are invisible (the rows have no box)
-        let dr = Rect::new(r.x, ly - 2.0, r.w, line_h + 5.0);
-        super::fieldstyle::draw_on(p, &bare, pal, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
-        if !fl.focused || fl.disabled {
-            p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
-        }
-        y = top + row_h;
-        if let Some(error) = c.recipient_error(fld) {
-            y += p.paragraph(Face::Ui, m.text_small, x0, y, right - x0, &error, pal.danger) + 4.0;
-        }
-        hairline(p, pal, x, y - 1.0, w);
-        if c.sugg.as_ref().is_some_and(|s| s.fld == fld) {
-            let top = (ly - 4.0).max(rows_top);
-            let bottom = y.min(rows_limit);
-            if bottom > top { sugg_anchor = Some(Rect::new(x0, top, cr - x0, bottom - top)); }
-        }
-    }
-    if c.copy_notice {
-        p.text(Face::Ui, m.text_small, label_x, y + 12.0, "Some formatting and embedded content may be missing.", pal.muted, right - label_x);
-        y += 26.0;
-        hairline(p, pal, x, y - 1.0, w);
-    }
-    // ---- the find bar (Ctrl+F), a row of its own
-    if c.find.is_some() {
-        let fr = Rect::new(x0 - 8.0, y + 4.0, 260.0f32.min(w - 240.0).max(120.0), 32.0);
-        p.text(Face::Ui, m.text, label_x, y + ROW_H / 2.0, "Find", pal.muted, label_w);
-        let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
-        let caret = look.caret_on && fl.focused;
-        if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, crate::ui::caret::on(caret, fr)); }
-        c.parts.push((Part::Find, fr));
-        let label = c.find_label();
-        let lw = p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, 90.0);
-        let mut bx = fr.right() + 10.0 + lw.max(60.0) + 8.0;
-        for (part, icon) in [(Part::FindPrev, icons::UP), (Part::FindNext, icons::DOWN), (Part::FindClose, icons::CROSS)] {
-            let br = Rect::new(bx, fr.y + 2.0, tk::BTN_H_SMALL, tk::BTN_H_SMALL);
-            if hot(part) { p.rbox(br, m.radius, pal.hover); }
-            p.icon(icon, 12.0, br.cx(), br.cy(), pal.text);
-            c.parts.push((part, br));
-            bx += 32.0;
-        }
-        y += ROW_H;
-        hairline(p, pal, x, y - 1.0, w);
-    }
-    if c.format_allowed() {
-        if let Some(rich) = c.rich_body.as_ref() {
-            y += composer_format::draw_bar(p, pal, Rect::new(x, y, w, ROW_H), look, &rich.editor, &mut c.parts);
-            hairline(p, pal, x, y - 1.0, w);
-        }
-    }
-    p.restore(rows_clip);
-    let rows_end = y + c.head_scroll.round();
-    c.head_max = (rows_end - rows_limit).max(0.0);
-    c.head_view = Rect::new(x, rows_top, w, rows_limit - rows_top);
-    // a part scrolled out of the viewport takes no press
-    let view = c.head_view;
-    // every header part where it is in the rows, scrolled out or not (the next frame's
-    // scroll-into-view reads them)
-    let sc = c.head_scroll.round();
-    c.head_rects = c.parts[parts_before..].iter().map(|(p, r)| (*p, Rect::new(r.x, r.y + sc, r.w, r.h))).collect();
-    let mut i = parts_before;
-    while i < c.parts.len() {
-        let r = c.parts[i].1;
-        // the keyboard's part stays (its keys still need it), scrolled out or not
-        let out = r.bottom() <= view.y + 1.0 || r.y >= view.bottom() - 1.0;
-        if out && look.focus != Some(c.parts[i].0) { c.parts.remove(i); } else { i += 1; }
-    }
-    if c.head_max > 0.0 {
-        // a thin thumb at the right edge says the rows scroll
-        let th = (view.h * view.h / (view.h + c.head_max)).max(16.0);
-        let ty = view.y + (view.h - th) * (c.head_scroll / c.head_max);
-        p.rbox(Rect::new(view.right() - 4.0, ty, 2.0, th), tk::RADIUS_HAIR, pal.faint);
-    }
-    let y = y.min(rows_limit).max(rows_top);
-    // ---- the body: on the page, no frame and no ring; it never reaches into the tray
-    let image_count = if compose::plain_text_only() { 0 } else { c.visible_images().count() };
-    let image_h = if image_count > 0 { 74.0f32.min((tray_top - y - 38.0).max(0.0)) } else { 0.0 };
+    let field_min = field_h.max(line_h + 8.0);
+
+    // Reserve three lines of editable text after the controls around the editor. Keep at
+    // least one row in each scrollable area, and reduce the top padding if space is tight.
+    let rows_top = y;
+    let proof_h = if c.proofreading { PROOF_STRIP } else { 0.0 };
+    let strip = if c.quote_pill() { QUOTE_STRIP } else { 0.0 };
     let failed_images = c.failed_clipboard_images();
     let failed_h = if failed_images > 0 { tk::BTN_H_SMALL + 8.0 } else { 0.0 };
+    let image_count = if compose::plain_text_only() { 0 } else { c.visible_images().count() };
+    let atts = compose::attachment_rows();
+    let tray_pad = if atts.is_empty() { 0.0 } else { 4.0 };
+    let tray_min = if atts.is_empty() { 0.0 } else { ATT_ROW_H + tray_pad };
+    let form_room = footer.top - rows_top - format_h;
+    let text_h = 3.0 * (m.composer_text_size() * BODY_LINE).ceil();
+    let body_bands = proof_h + strip + failed_h + BODY_PAD_BOTTOM;
+    let body_room = form_room - field_min - tray_min;
+    let body_pad = (body_room - text_h - body_bands).clamp(0.0, BODY_PAD_Y);
+    let body_min = text_h + body_bands + body_pad;
+    let preview_min = if image_count > 0 && body_room >= body_min + IMAGE_PREVIEW_MIN { IMAGE_PREVIEW_MIN } else { 0.0 };
+
+    let tray = attachment_layout(p, m, w - 2.0 * ROW_PAD - 8.0, &atts);
+    let focused_file = match look.focus { Some(Part::AttRemove(i)) => Some(i as usize), _ => None };
+    let previous_row = focused_file.and_then(|i| c.att_rows.get(i).copied());
+    c.att_count = tray.len();
+    c.att_rows = tray.iter().map(|file| file.row).collect();
+    let total_rows = tray.last().map_or(0, |file| file.row + 1);
+    // Give the fields two rows before adding a second or third row of attachments.
+    let tray_room = form_room - body_min - preview_min - 2.0 * field_min - tray_pad;
+    let rows = (tray_room / ATT_ROW_H) as usize;
+    let visible = total_rows.min(rows.clamp(1, if look.compact { 2 } else { 3 }));
+    if let Some(row) = focused_file.and_then(|i| c.att_rows.get(i).copied())
+        .filter(|&row| look.focus != c.att_focus || visible != c.att_visible || Some(row) != previous_row)
+    {
+        c.att_first = c.att_first.clamp((row + 1).saturating_sub(visible), row);
+    }
+    c.att_visible = visible;
+    c.att_first = c.att_first.min(total_rows - c.att_visible);
+    if c.att_pointer.dragging().is_none() { c.att_offset = c.att_first as f32 * ATT_ROW_H; }
+    c.att_focus = look.focus;
+    let tray_h = tray_pad + c.att_visible as f32 * ATT_ROW_H;
+    let tray_top = footer.top - tray_h;
+    c.att_view = Rect::new(x + ROW_PAD, tray_top + 3.0, w - ROW_PAD - 5.0, c.att_visible as f32 * ATT_ROW_H);
+    // The fields scroll above the fixed formatting row.
+    let rows_limit = (tray_top - format_h - body_min - preview_min)
+        .clamp(rows_top + field_min, rows_top + if look.compact { 160.0 } else { 240.0 });
+    let strong = super::fieldstyle::strong(look.ring, look.high_contrast);
+    let parts_before = c.parts.len();
+    let recipient_chips = [Fld::To, Fld::Cc, Fld::Bcc].map(|f| c.chips(f));
+    let draw_rows = |p: &mut Painter, c: &mut Composer, mut y: f32| {
+        let right = right - 6.0;
+        // ---- From: the identity, the From menu (identities, masked addresses, another sender) and
+        // "Override"; or, while overriding, a name and an address of its own
+        if c.over.is_some() {
+            p.text(Face::Ui, m.text, label_x, y + field_h / 2.0, "From", pal.muted, label_w);
+            let dw = button::width(p, "Done", button::Kind::Primary);
+            let cw = button::width(p, "Cancel", button::Kind::Subtle);
+            let br = right - dw - 6.0 - cw;
+            let nw = ((br - 12.0 - x0) * 0.4).clamp(56.0, 220.0);
+            let nr = Rect::new(x0 - 8.0, y + 4.0, nw, field_h - 8.0);
+            let ax = if c.sub_address_edit { x0 - 8.0 } else { nr.right() + 8.0 };
+            let ar = Rect::new(ax, y + 4.0, (br - 12.0 - ax).max(80.0), field_h - 8.0);
+            let over_err = c.over_error.clone();
+            if let Some(ov) = c.over.as_mut() {
+                for (i, (part, r)) in [(Part::OverName, nr), (Part::OverAddr, ar)].into_iter().enumerate() {
+                    if c.sub_address_edit && part == Part::OverName { continue; }
+                    let fl = field::Look { focused: look.focus == Some(part), high_contrast: look.high_contrast, ..field::Look::default() };
+                    let caret = look.caret_on && fl.focused;
+                    super::fieldstyle::draw(p, pal, r, &mut ov[i].0, fl, look.ring, crate::ui::caret::on(caret, r));
+                    c.parts.push((part, r));
+                }
+            }
+            let dr = Rect::new(right - dw - 6.0 - cw, y + (field_h - button::HEIGHT) / 2.0, dw, button::HEIGHT);
+            button::draw(p, pal, dr, "Done", button::Kind::Primary, lk(Part::OverDone));
+            c.parts.push((Part::OverDone, dr));
+            let xr = Rect::new(dr.right() + 6.0, dr.y, cw, button::HEIGHT);
+            button::draw(p, pal, xr, "Cancel", button::Kind::Subtle, lk(Part::OverCancel));
+            c.parts.push((Part::OverCancel, xr));
+            y += field_h;
+            if let Some(e) = over_err {
+                // what is wrong with the address, under the row
+                p.text(Face::Ui, m.text_small, x0, y + 8.0, &e, pal.danger, right - x0);
+                y += 18.0;
+            } else if c.sub_address_edit {
+                let tag = c.over.as_ref().map(|ov| ov[1].0.text()).unwrap_or_default();
+                let preview = crate::subaddr::preview(&compose::from_address(c.from_index as i32), tag);
+                let (recent, suggested) = crate::subaddr::offered(&c.text(Fld::To));
+                let hint = if tag.is_empty() {
+                    let hints: Vec<_> = suggested.iter().chain(&recent).take(3).map(String::as_str).collect();
+                    if hints.is_empty() { crate::subaddr::help_text() } else { format!("Suggested tags: {}", hints.join(", ")) }
+                } else { preview };
+                p.text(Face::Ui, m.text_small, x0, y + 8.0, &hint, pal.muted, right - x0);
+                y += 18.0;
+            }
+            hairline(p, pal, x, y - 1.0, w);
+        } else {
+            // a sender of its own (a catch-all reply, a draft's From, a masked address) wins
+            let label = match &c.from_override {
+                Some((n, e)) if n.trim().is_empty() => e.clone(),
+                Some((n, e)) => format!("{n} <{e}>"),
+                None => compose::shown_from(c.from_index),
+            };
+            p.text(Face::Ui, m.text, label_x, y + field_mid, "From", pal.muted, label_w);
+            let ow = p.measure(Face::Ui, m.text_small, "Override") + 12.0;
+            let orr = Rect::new(right - ow + 6.0, y + 6.0, ow, field_h - 12.0);
+            if hot(Part::Override) { p.rbox(orr, m.radius, pal.hover); }
+            p.text_center(Face::Ui, m.text_small, orr, "Override", pal.accent);
+            c.parts.push((Part::Override, orr));
+            let reserve = c.from_note.as_ref().map_or(0.0, |note| p.measure(Face::Ui, m.text_small, note).min(100.0));
+            let tw = p.measure(Face::Ui, m.text, &label).min((orr.x - 8.0 - x0 - 60.0 - reserve).max(0.0));
+            let fr = Rect::new(x0 - 4.0, y + 6.0, (tw + 29.0 + 32.0).min(orr.x - 8.0 - x0), field_h - 12.0);
+            if hot(Part::From) { p.rbox(fr, m.radius, pal.hover); }
+            if label.is_empty() {
+                // the identities are still being read
+                p.text(Face::Ui, m.text, x0, y + field_h / 2.0, &c.ids_note, pal.muted, right - x0);
+            } else {
+                // kit: a 1 px (transparent) border, the 16 px avatar, 12 px to the text
+                avatar(p, cols, Rect::new(x0 + 1.0, y + field_mid - 8.0, 16.0, 16.0), &label, look.high_contrast);
+                p.text(Face::Ui, m.text, x0 + 1.0 + 16.0 + 12.0, y + field_mid, &label, pal.text, tw);
+                p.icon(icons::DOWN, 12.0, x0 + 1.0 + 16.0 + 12.0 + tw + 14.0, y + field_mid, pal.muted);
+                // the identity a draft was written from is gone: the row says it sends from this one
+                if let Some(n) = &c.from_note {
+                    let nx = x0 + 1.0 + 16.0 + 12.0 + tw + 30.0;
+                    p.text(Face::Ui, m.text_small, nx, y + field_mid, n, pal.danger, (orr.x - 8.0 - nx).max(0.0));
+                }
+            }
+            c.parts.push((Part::From, fr));
+            y += field_h;
+            hairline(p, pal, x, y - 1.0, w);
+        }
+        // ---- the form: chips, then the field for what is typed
+        let mut sugg_anchor = None;
+        let mut required_rect = None;
+        let mut chip_names = std::collections::HashMap::<String, Vec<&str>>::new();
+        for chip in recipient_chips.iter().flatten().filter(|c| c.kind == 0 && c.full != c.label) {
+            chip_names.entry(chip.label.to_lowercase()).or_default().push(&chip.full);
+        }
+        let (wfill, wline) = warning(pal, look.high_contrast);
+        let error_ink = tk::danger_ink(pal);
+        for fld in c.shown_fields() {
+            let top = y;
+            p.text(Face::Ui, m.text, label_x, top + field_mid, fld.label(), pal.muted, label_w);
+            let mut fr_right = right;
+            if fld == Fld::To {
+                let mut lx = right;
+                for (field, part) in [(Fld::Bcc, Part::BccLink), (Fld::Cc, Part::CcBcc)] {
+                    if c.field_shown(field) { continue; }
+                    let label = field.label();
+                    let lw = p.measure(Face::Ui, m.text_small, label) + 12.0;
+                    lx -= lw;
+                    let lr = Rect::new(lx + 6.0, top + 6.0, lw, field_h - 12.0);
+                    if hot(part) { p.rbox(lr, m.radius, pal.hover); }
+                    p.text_center(Face::Ui, m.text_small, lr, label, pal.accent);
+                    c.parts.push((part, lr));
+                    lx -= 2.0;
+                }
+                if lx < right { fr_right = lx - 8.0; }
+            }
+            let required = fld == Fld::To && c.recipient_required && c.recipient_error(fld).is_some();
+            if required {
+                let error = compose::RECIPIENT_REQUIRED;
+                let width = p.measure(Face::Ui, m.text_small, error).ceil();
+                let left = fr_right - width - 20.0;
+                p.icon(icons::WARN, 13.0, left + 7.0, top + field_mid, error_ink);
+                p.text(Face::Ui, m.text_small, left + 18.0, top + field_mid, error, error_ink, width + 1.0);
+                fr_right = left - 6.0;
+                required_rect = Some(Rect::new(left, top, width + 18.0, field_h));
+            }
+            let (cl, cr) = (x0, fr_right);
+            let mut ly = top + 4.0;
+            let mut cx = cl;
+            let mut placed = Vec::new();
+            if fld != Fld::Subject {
+                for (i, chip) in recipient_chips[fld as usize].iter().enumerate() {
+                    let names = chip_names.get(&chip.label.to_lowercase()).into_iter().flatten().copied()
+                        .filter(|full| *full != chip.full);
+                    let label = chip_label(chip, names);
+                    let tw = p.measure(Face::Ui, m.text_small, &label).min(220.0);
+                    // Reserve the remove button's width even while it is hidden.
+                    let open = hot(Part::Chip(fld, i as u16)) || hot(Part::ChipX(fld, i as u16)) || chip.selected;
+                    let cw = (35.0 + tw + CHIP_REMOVE_W).min(cr - cl);
+                    if cx + cw > cr && cx > cl { cx = cl; ly += line_h; }
+                    placed.push((i, Rect::new(cx, ly + (line_h - chip_h) / 2.0, cw, chip_h), label, open));
+                    cx += cw + 4.0;
+                }
+                if cx + INPUT_MIN > cr && cx > cl { cx = cl; ly += line_h; }
+            }
+            // no chip on its line: the field's text lines up with the From line's
+            let fx = if cx == cl { x0 - 8.0 } else { cx };
+            let r = Rect::new(fx, ly + 1.0, (cr - fx).max(16.0), line_h - 2.0);
+            let row_h = (ly + line_h + 4.0 - top).max(field_h);
+            let fl = field::Look { focused: look.focus == Some(Part::Field(fld)), high_contrast: look.high_contrast, disabled: c.busy.is_some(), ..field::Look::default() };
+            let rowr = Rect::new(x0 - 8.0, top, cr - x0 + 8.0, row_h);
+            // the input's rect first (what `rect` finds), then the row: a press between the chips
+            // or beside them is the input's (`part_at` takes the last that holds the point)
+            c.parts.push((Part::Field(fld), r));
+            c.parts.push((Part::Field(fld), rowr));
+            for (i, r, label, open) in placed {
+                let chip = &recipient_chips[fld as usize][i];
+                let ext = c.external(chip);
+                let (bg, edge) = match () {
+                    _ if chip.selected => (pal.on, pal.accent),
+                    _ if chip.kind == 2 => (pal.hover, pal.danger),
+                    _ if ext => (wfill, wline),
+                    _ if chip.kind == 1 => (pal.hover, pal.accent),
+                    _ => (if hot(Part::Chip(fld, i as u16)) { pal.press } else { pal.hover }, pal.line),
+                };
+                p.frame(r, chip_h / 2.0, bg, edge);
+                avatar(p, cols, Rect::new(r.x + 4.0, r.cy() - 8.0, 16.0, 16.0), &chip.label, look.high_contrast);
+                let ink = if chip.kind == 2 { pal.danger } else { pal.text };
+                let room = (r.w - 35.0 - CHIP_REMOVE_W).max(0.0);
+                let label = mid_ellipsis(p, m.text_small, &label, room);
+                p.text(Face::Ui, m.text_small, r.x + 26.0, r.cy(), &label, ink, room);
+                c.parts.push((Part::Chip(fld, i as u16), r));
+                if open {
+                    let xr = Rect::new(r.right() - CHIP_REMOVE_W - 3.0, r.cy() - 9.0, CHIP_REMOVE_W, CHIP_REMOVE_W);
+                    if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, tk::RADIUS_TILE, pal.press); }
+                    p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
+                    c.parts.push((Part::ChipX(fld, i as u16), xr));
+                }
+            }
+            let caret = look.caret_on && fl.focused;
+            // the field's own underline edge (toolkit): drawn on a rect that ends at the row's
+            // hairline, so the keyboard's mark sits on it; at rest the page-coloured frame and
+            // underline are invisible (the rows have no box)
+            let dr = Rect::new(r.x, ly - 2.0, r.w, line_h + 5.0);
+            super::fieldstyle::draw_on(p, &bare, pal, dr, &mut c.fields[fld as usize].0, fl, crate::ui::caret::on(caret, dr));
+            if required && fl.focused {
+                p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - 2.0, (dr.w - 2.0 * field::RADIUS).max(0.0), 2.0), error_ink);
+            } else if !fl.focused || fl.disabled {
+                p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
+            }
+            y = top + row_h;
+            if let Some(error) = c.recipient_error(fld).filter(|_| !required) {
+                y += p.paragraph(Face::Ui, m.text_small, x0, y, right - x0, &error, error_ink) + 4.0;
+            }
+            hairline(p, pal, x, y - 1.0, w);
+            if c.sugg.as_ref().is_some_and(|s| s.fld == fld) {
+                let top = (ly - 4.0).max(rows_top);
+                let bottom = y.min(rows_limit);
+                if bottom > top { sugg_anchor = Some(Rect::new(x0, top, cr - x0, bottom - top)); }
+            }
+        }
+        if c.copy_notice {
+            p.text(Face::Ui, m.text_small, label_x, y + 12.0, "Some formatting and embedded content may be missing.", pal.muted, right - label_x);
+            y += 26.0;
+            hairline(p, pal, x, y - 1.0, w);
+        }
+        // ---- the find bar (Ctrl+F), a row of its own
+        if c.find.is_some() {
+            let fr = Rect::new(x0 - 8.0, y + 4.0, 260.0f32.min(right - x0 - 190.0).max(80.0), 28.0);
+            p.text(Face::Ui, m.text, label_x, y + field_h / 2.0, "Find", pal.muted, label_w);
+            let fl = field::Look { focused: look.focus == Some(Part::Find), high_contrast: look.high_contrast, ..field::Look::default() };
+            let caret = look.caret_on && fl.focused;
+            if let Some((ff, _)) = c.find.as_mut() { super::fieldstyle::draw(p, pal, fr, ff, fl, look.ring, crate::ui::caret::on(caret, fr)); }
+            c.parts.push((Part::Find, fr));
+            let label = c.find_label();
+            p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, (right - fr.right() - 116.0).max(0.0));
+            let mut bx = right - 96.0;
+            for (part, icon) in [(Part::FindPrev, icons::UP), (Part::FindNext, icons::DOWN), (Part::FindClose, icons::CROSS)] {
+                let br = Rect::new(bx, fr.y + 2.0, tk::BTN_H_SMALL, tk::BTN_H_SMALL);
+                if hot(part) { p.rbox(br, m.radius, pal.hover); }
+                p.icon(icon, 12.0, br.cx(), br.cy(), pal.text);
+                c.parts.push((part, br));
+                bx += 32.0;
+            }
+            y += field_h;
+            hairline(p, pal, x, y - 1.0, w);
+        }
+        (y, sugg_anchor, required_rect)
+    };
+    let viewport = Rect::new(x, rows_top, w, rows_limit - rows_top);
+    let clip = p.clip(viewport);
+    let scroll = c.head_scroll.round();
+    let (mut end, mut sugg_anchor, mut required_rect) = draw_rows(p, c, rows_top - scroll);
+    c.head_max = (end + scroll - rows_limit).max(0.0);
+    let focused = look.focus.and_then(|f| c.parts[parts_before..].iter().find(|(part, _)| *part == f).map(|(_, r)| *r));
+    let focus_y = focused.map(|r| (r.y + scroll).round());
+    // A chip edit can move the input to another line without changing focus. Comparing
+    // positions before scrolling lets the wheel or scrollbar move away from a stationary input.
+    let focus_moved = look.focus != c.head_focus || focus_y != c.head_focus_y
+        || viewport.h < c.head_view.h || viewport.y != c.head_view.y;
+    c.head_focus = look.focus;
+    c.head_focus_y = focus_y;
+    let mut next = scroll;
+    if focus_moved {
+        if let Some(r) = focused {
+            // Include the line below a bad recipient so the validation message and caret are visible.
+            let below = match look.focus {
+                Some(Part::Field(f)) if c.recipient_invalid == Some(f) => 24.0,
+                _ => 4.0,
+            };
+            if r.y - 4.0 < rows_top { next -= rows_top - (r.y - 4.0); }
+            else if r.bottom() + below > rows_limit { next += r.bottom() + below - rows_limit; }
+        }
+    }
+    c.head_scroll = if next == scroll { c.head_scroll } else { next };
+    c.head_scroll = c.head_scroll.clamp(0.0, c.head_max);
+    if c.head_scroll.round() != scroll {
+        c.parts.truncate(parts_before);
+        p.fill(viewport, pal.page);
+        (end, sugg_anchor, required_rect) = draw_rows(p, c, rows_top - c.head_scroll.round());
+    }
+    p.restore(clip);
+    let y = end.clamp(rows_top, rows_limit);
+    c.head_view = Rect::new(x, rows_top, w, y - rows_top);
+    c.required_rect = required_rect.filter(|r| r.y >= rows_top && r.bottom() <= rows_limit);
+    let mut i = parts_before;
+    while i < c.parts.len() {
+        let (part, r) = c.parts[i];
+        if (r.bottom() <= rows_top || r.y >= y) && look.focus != Some(part) {
+            c.parts.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some((track, thumb)) = c.head_bar() {
+        mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, c.head_pointer.active().0);
+    }
+    let y = y + draw_format_row(p, pal, m, Rect::new(x, y, w, format_h), c, look, lk);
+    // ---- the body: on the page, no frame and no ring; it never reaches into the tray
+    let preview_room = tray_top - y - body_min;
+    let image_h = if image_count > 0 && preview_room >= IMAGE_PREVIEW_MIN { preview_room.min(74.0) } else { 0.0 };
     let body_bottom = tray_top - image_h - failed_h;
     let body_h = (body_bottom - y).max(0.0);
-    // a reply's "•••" pill has a strip of its own under the text (the body never reaches into it)
-    let proof_h = if c.proofreading && body_h >= 50.0 { 32.0 } else { 0.0 };
     if proof_h > 0.0 {
         let n = c.spelling.issues().len();
         let label = match n {
@@ -4402,11 +4558,11 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         hairline(p, pal, x, y + proof_h - 1.0, w);
     }
-    let strip = if c.quote_pill() && body_h > BODY_PAD_Y + QUOTE_STRIP + 20.0 { QUOTE_STRIP } else { 0.0 };
-    let inner = Rect::new(x + BODY_PAD_X, y + proof_h + BODY_PAD_Y.min(body_h - proof_h), (w - 2.0 * BODY_PAD_X).max(1.0), (body_h - proof_h - BODY_PAD_Y - 4.0 - strip).max(1.0));
+    let inner = Rect::new(x + BODY_PAD_X, y + proof_h + body_pad, (w - 2.0 * BODY_PAD_X).max(1.0),
+        (body_h - proof_h - body_pad - BODY_PAD_BOTTOM - strip).max(1.0));
     c.body_rect = inner;
     let colors = AreaColors::from_palette(pal);
-    let body_area = Area::new(inner, Face::Ui, m.composer_text_size(), p.scale);
+    let body_area = c.body_area(m, p.scale);
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret_on = super::caret::on(look.caret_on && focused, inner);
@@ -4463,7 +4619,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let rows: f32 = if c.body.text().len() > 20_000 { 1e4 } else {
             shown.split('\n').map(|l| (p.measure(Face::Ui, m.composer_text_size(), l) / inner.w).ceil().max(1.0)).sum()
         };
-        let low = body_bottom - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
+        let low = body_bottom - BODY_PAD_BOTTOM - strip + (strip - QUOTE_HIT_H) / 2.0;
         let under = rich_pill.map_or(inner.y + rows * line_h, |y| y.max(inner.y)) + 4.0;
         let r = Rect::new(x + BODY_PAD_X - 2.0, under.min(low), QUOTE_HIT_W, QUOTE_HIT_H);
         let lit = hot(Part::Quote) && c.busy.is_none();
@@ -4519,130 +4675,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             else { format!("{failed_images} inline image uploads failed") };
         p.text(Face::Ui, m.text_small, x + ROW_PAD, top + failed_h / 2.0, &label, pal.danger, (edge - x - ROW_PAD).max(0.0));
     }
-    if !atts.is_empty() {
-        hairline(p, pal, x, tray_top, w);
-        let card = cols.card_fill();
-        for &(i, ax, line, cw, nw) in &cards {
-            let (name, size, badge) = &atts[i];
-            let r = Rect::new(ax, tray_top + 9.0 + line * ATT_ROW_H, cw, 32.0);
-            p.frame(r, tk::RADIUS_CARD, card, pal.line);
-            let (tile, glyph) = file_tile(badge);
-            let tr = Rect::new(r.x + 5.0, r.y + 4.0, 24.0, 24.0);
-            let (tile, gink) = if look.high_contrast { (pal.accent, pal.on_accent) } else { (tile, tk::INK_WHITE) };
-            p.rbox(tr, tk::RADIUS_SM, tile);
-            p.icon(glyph, 14.0, tr.cx(), tr.cy(), gink);
-            let nw = nw.min((r.w - 85.0).max(0.0));
-            let shown = mid_ellipsis(p, m.text, name, nw);
-            p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), &shown, pal.text, nw + 1.0);
-            p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, (r.right() - 39.0 - (tr.right() + 16.0 + nw)).max(0.0));
-            let xr = Rect::new(r.right() - 30.0, r.y + 6.0, 20.0, 20.0);
-            if hot(Part::AttRemove(i as u16)) { p.rbox(xr, tk::RADIUS_SM, pal.hover); }
-            p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
-            c.parts.push((Part::AttRemove(i as u16), xr));
-        }
-        if c.atts_open { list_thumb(p, pal, c.att_view, c.att_first, c.att_visible, atts.len()); }
-        if hidden > 0 || c.atts_open {
-            let (label, lx, ly) = if c.atts_open {
-                ("Show fewer".to_string(), c.att_view.x, c.att_view.bottom())
-            } else {
-                let &(_, ax, line, cw, _) = cards.last().unwrap();
-                (format!("+{hidden} more"), ax + cw + 6.0, tray_top + 9.0 + line * ATT_ROW_H)
-            };
-            let mr = Rect::new(lx, ly, p.measure(Face::Ui, m.text_small, &label) + 16.0, 32.0);
-            if hot(Part::AttMore) { p.rbox(mr, m.radius, pal.hover); }
-            p.text_center(Face::Ui, m.text_small, mr, &label, pal.accent);
-            c.parts.push((Part::AttMore, mr));
-        }
-    }
-    hairline(p, pal, x, foot_top, w);
-    // the footer is the hairline and 55 px: its controls are centred in those
-    let by = (foot_top + 1.0 + (FOOT_H - 1.0 - button::HEIGHT) / 2.0).round();
-    // Send, joined to the schedule caret (Bulwark's split Send button)
-    let send_label = c.busy.unwrap_or("Send");
-    let tw = p.measure(Face::Semibold, m.text, send_label);
-    let sr = Rect::new(x + ROW_PAD, by, SEND_W, button::HEIGHT);
-    // the two halves are one split button: rounded on the outer corners only (the toolkit's
-    // `button::Corners`, K-mail), a 1 px gap between them (kit `.splitbtn`)
-    button::draw_corners(p, pal, sr, "", button::Kind::Primary, lk(Part::Send), button::Corners::LEFT);
-    let ink = if c.busy.is_some() { pal.faint } else { pal.on_accent };
-    if c.busy.is_none() {
-        let group = button::LEADING_ICON + button::LEADING_GAP + tw;
-        let gx = sr.cx() - group / 2.0;
-        p.icon(icons::SEND, button::LEADING_ICON, gx + button::LEADING_ICON / 2.0, sr.cy(), ink);
-        p.text(Face::Semibold, m.text, gx + button::LEADING_ICON + button::LEADING_GAP, sr.cy(), send_label, ink, tw + 1.0);
-    } else {
-        // the busy label in Send's own 96 px (the footer does not shift)
-        let room = sr.w - 12.0;
-        p.text(Face::Semibold, m.text, sr.cx() - tw.min(room) / 2.0, sr.cy(), send_label, ink, room);
-    }
-    c.parts.push((Part::Send, sr));
-    let dr = Rect::new(sr.right() + 1.0, by, CARET_W, button::HEIGHT);
-    button::draw_corners(p, pal, dr, "", button::Kind::Primary, lk(Part::Schedule), button::Corners::RIGHT);
-    p.icon(icons::DOWN, 12.0, dr.cx(), dr.cy(), ink);
-    c.parts.push((Part::Schedule, dr));
-    // Attach, Attach from Files: subtle icon buttons
-    let tool_ink = if c.busy.is_some() { pal.faint } else { pal.text };
-    let mut bx = dr.right() + 8.0 + 8.0;
-    for (part, glyph) in [(Part::Attach, icons::CLIP), (Part::FromFiles, icons::FOLDER), (Part::Templates, TEMPLATE_ICON)] {
-        let r = Rect::new(bx, by, ICON_BTN, ICON_BTN);
-        button::draw(p, pal, r, "", button::Kind::Subtle, lk(part));
-        p.icon(glyph, 16.0, r.cx(), r.cy(), tool_ink);
-        c.parts.push((part, r));
-        bx += ICON_BTN + 4.0;
-    }
-    // Priority (G-077): a flag, and what it is set to when it is not Normal
-    {
-        let label = c.priority_label();
-        let lw = if label.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text, label) + 6.0 };
-        let r = Rect::new(bx, by, ICON_BTN + lw, ICON_BTN);
-        button::draw(p, pal, r, "", button::Kind::Subtle, lk(Part::Priority));
-        let ink = if c.priority == 0 { tool_ink } else { pal.accent };
-        p.icon(FLAG, 16.0, r.x + ICON_BTN / 2.0, r.cy(), ink);
-        if lw > 0.0 { p.text(Face::Ui, m.text, r.x + ICON_BTN - 2.0, r.cy(), label, ink, lw); }
-        c.parts.push((Part::Priority, r));
-        bx += r.w + 4.0;
-    }
-    // Options (Bulwark composer-options-menu): lit while a receipt or delivery notification is asked for
-    {
-        let r = Rect::new(bx, by, ICON_BTN, ICON_BTN);
-        button::draw(p, pal, r, "", button::Kind::Subtle, lk(Part::Options));
-        p.icon(icons::SLIDERS, 16.0, r.cx(), r.cy(), if c.read_receipt || c.request_dsn { pal.accent } else { tool_ink });
-        c.parts.push((Part::Options, r));
-        bx += r.w + 4.0;
-    }
-    // File in folder (Bulwark composer-file-in-menu): the folder's name once one is picked
-    if c.offers_file_in() {
-        let label = c.file_in.as_ref().map(|(_, name)| name.clone()).unwrap_or_default();
-        let lw = if label.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text, &label).min(140.0) + 6.0 };
-        let r = Rect::new(bx, by, ICON_BTN + lw, ICON_BTN);
-        button::draw(p, pal, r, "", button::Kind::Subtle, lk(Part::FileIn));
-        let ink = if c.file_in.is_none() { tool_ink } else { pal.accent };
-        p.icon(icons::MOVE_TO, 16.0, r.x + ICON_BTN / 2.0, r.cy(), ink);
-        if lw > 0.0 { p.text(Face::Ui, m.text, r.x + ICON_BTN - 2.0, r.cy(), &label, ink, lw); }
-        c.parts.push((Part::FileIn, r));
-        bx += r.w + 4.0;
-    }
-    let proof = Rect::new(bx, by, ICON_BTN, ICON_BTN);
-    button::draw(p, pal, proof, "", button::Kind::Subtle, lk(Part::Proofread));
-    p.icon("M1.5 10l3-7 3 7M2.7 7.5h3.6M7.5 11l2 2 5-5", 16.0, proof.cx(), proof.cy(),
-        if c.proofreading { pal.accent } else { tool_ink });
-    c.parts.push((Part::Proofread, proof));
-    bx += proof.w + 4.0;
-    // the bin (Discard) at the right, the note ("Draft saved 10:44", a warning) before it
-    let dbr = Rect::new(right - ICON_BTN, by, ICON_BTN, ICON_BTN);
-    button::draw(p, pal, dbr, "", button::Kind::Subtle, lk(Part::Discard));
-    p.icon(icons::DELETE, 16.0, dbr.cx(), dbr.cy(), tool_ink);
-    c.parts.push((Part::Discard, dbr));
-    let action_error = c.note_error && !c.note.is_empty();
-    let note = if c.recovery_failed { crate::recovery::WRITE_FAILED }
-        else if action_error { &c.note }
-        else { c.missing.as_deref().unwrap_or(if c.note.is_empty() { &c.save_note } else { &c.note }) };
-    if !note.is_empty() && c.warn.is_none() {
-        let ink = if action_error || c.recovery_failed || c.missing.is_some() || (c.note.is_empty() && c.save_error) { pal.danger } else { pal.muted };
-        let room = (dbr.x - 8.0 - bx - 8.0).max(0.0);
-        let nw = p.measure(Face::Ui, m.text_small, note).min(room);
-        p.text(Face::Ui, m.text_small, dbr.x - 8.0 - nw, dbr.cy(), note, ink, room);
-    }
+    draw_attachment_tray(p, cols, m, Rect::new(x, tray_top, w, tray_h), &atts, &tray, c, look);
+    footer.draw(p, pal, m, c, lk);
     // ---- the suggestions, over the body
     let popup = sugg_anchor.and_then(|anchor| suggestion_view(area, anchor, c.sugg.as_ref()?.list.len()));
     if let Some((lr, visible)) = popup {
@@ -4692,8 +4726,12 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     });
     // the keyboard's place on the buttons
     if look.ring {
-        if let Some(r) = look.focus.filter(|f| !matches!(f, Part::Field(_) | Part::Body | Part::Find)).and_then(|f| c.rect(f)) {
-            mdshared_ui::focus::draw_ring(p, pal, r, m.radius);
+        if let Some(focus) = look.focus.filter(|f| !matches!(f, Part::Field(_) | Part::Body | Part::Find)) {
+            if let Some(r) = c.rect(focus) {
+                let clip = Composer::head_part(focus).then(|| p.clip(c.head_view));
+                mdshared_ui::focus::draw_ring(p, pal, r, m.radius);
+                if let Some(clip) = clip { p.restore(clip); }
+            }
         }
     }
     caret_abs
@@ -4845,6 +4883,7 @@ mod tests {
 
     fn review_suggestions(c: &mut Composer) {
         c.show_cc = true;
+        c.show_bcc = true;
         c.sugg = Some(Sugg {
             fld: Fld::Bcc, query: "a".into(), moved: Some(0),
             list: (0..10).map(|i| Suggestion { name: format!("Address {i}"), email: format!("a{i}@example.com"), group: None }).collect(),
@@ -5505,12 +5544,11 @@ mod tests {
             mime: "application/pdf".into(), size: 410_000,
         }).collect());
         let mut c = Composer::new("New message", "", &opening("", "", ""));
-        c.atts_open = true;
         let focus = Part::AttRemove(9);
         draw_review_composer(&mut c, &review_look(focus));
         let last = c.rect(focus).unwrap();
         assert!(c.scroll_list(last.cx(), last.cy(), 800.0));
-        assert_eq!(c.attachment_focus_after_scroll(focus), Part::AttMore);
+        assert_eq!(c.attachment_focus_after_scroll(focus), Part::Attach);
     }
 
     #[test]
@@ -5531,24 +5569,176 @@ mod tests {
     }
 
     #[test]
-    fn comp10_expanded_attachment_tray_keeps_the_disclosure_in_view() {
+    fn attachment_tray_scrolls_to_the_last_file_without_changing_height() {
         compose::reset();
         compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
             blob_id: i.to_string(), name: format!("attachment-number-{i}-agenda.pdf"),
             mime: "application/pdf".into(), size: 410_000,
         }).collect());
         let mut c = Composer::new("New message", "", &opening("", "", ""));
-        c.atts_open = true;
-        draw_review_composer(&mut c, &review_look(Part::AttMore));
-        let more = c.rect(Part::AttMore).unwrap();
+        draw_review_composer(&mut c, &review_look(Part::Body));
+        let view = c.att_view;
         let last_visible = c.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_))).last().unwrap().1;
-        assert!(more.y >= last_visible.bottom(), "{more:?} overlaps the file row {last_visible:?}");
+        assert!(view.bottom() >= last_visible.bottom());
         assert_eq!(c.stops().into_iter().filter(|p| matches!(p, Part::AttRemove(_))).count(), 10);
         assert!(c.scroll_list(last_visible.cx(), last_visible.cy(), -800.0));
-        draw_review_composer(&mut c, &review_look(Part::AttMore));
+        draw_review_composer(&mut c, &review_look(Part::Body));
         let last = c.rect(Part::AttRemove(9)).unwrap();
         assert_eq!(c.part_at(last.cx(), last.cy()), Some(Part::AttRemove(9)));
-        assert_eq!(c.rect(Part::AttMore), Some(more));
+        assert_eq!(c.att_view, view);
+    }
+
+    #[test]
+    fn attachment_focus_follows_the_file_when_resize_rewraps_the_tray() {
+        compose::reset();
+        compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+            blob_id: i.to_string(), name: format!("quarterly-planning-attachment-{i}.pdf"),
+            mime: "application/pdf".into(), size: 410_000,
+        }).collect());
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        let part = Part::AttRemove(9);
+        let look = Look { compact: true, popped_out: true, focus: Some(part), ..Default::default() };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bitmap = mdshared_text::Bitmap::new(800, 480);
+        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let colors = Colours::new(false);
+        draw(&mut p, &colors, &Metrics::DEFAULT, Rect::new(0.0, 0.0, 800.0, 440.0), &mut c, &look);
+        let (wide_row, visible) = (c.att_rows[9], c.att_visible);
+        assert!(c.rect(part).is_some());
+        draw(&mut p, &colors, &Metrics::DEFAULT, Rect::new(0.0, 0.0, 520.0, 440.0), &mut c, &look);
+        assert_eq!(c.att_visible, visible);
+        assert!(c.att_rows[9] > wide_row);
+        let remove = c.rect(part).expect("the focused file stays in view after wrapping");
+        assert_eq!(c.part_at(remove.cx(), remove.cy()), Some(part));
+    }
+
+    #[test]
+    fn compact_layout_reserves_room_for_fields_editor_and_full_save_note() {
+        let (_feature, _prefs) = rich_prefs();
+        compose::reset();
+        compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+            blob_id: i.to_string(), name: format!("quarterly-planning-attachment-{i}.pdf"),
+            mime: "application/pdf".into(), size: 410_000,
+        }).collect());
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for dark in [false, true] {
+            for (width, height, compact, popped_out, text_scale) in [
+                (468.0, 440.0, true, false, 1.0), (468.0, 440.0, true, false, 1.5),
+                (520.0, 440.0, true, true, 1.5), (696.0, 530.0, false, false, 1.0),
+                (980.0, 760.0, false, false, 1.0),
+            ] {
+                let cols = Colours::new(dark);
+                let m = Metrics { text_scale, text: Metrics::DEFAULT.text * text_scale,
+                    text_small: Metrics::DEFAULT.text_small * text_scale, ..Metrics::DEFAULT };
+                let mut c = Composer::new("Reply all", "", &opening("", "", "Q3 planning"));
+                c.show_bcc = true;
+                c.save_note = "Draft saved 10:44".into();
+                c.recipient_required = true;
+                let mut bmp = mdshared_text::Bitmap::new(width as u32, height as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let area = Rect::new(0.0, 0.0, width, height);
+                let mut look = Look { compact, popped_out, focus: Some(Part::Field(Fld::To)), ..Default::default() };
+                draw(&mut p, &cols, &m, area, &mut c, &look);
+                let send = c.rect(Part::Send).unwrap();
+                let save = c.save_rect.unwrap();
+                assert!(save.w >= p.measure(Face::Ui, m.text_small, &c.save_note));
+                assert!(save.y >= send.bottom() || save.bottom() <= send.y || save.x > send.right());
+                assert!(save.right() <= width && save.bottom() <= height);
+                assert!(c.required_rect.unwrap().x > c.rect(Part::Field(Fld::To)).unwrap().right());
+                assert!(c.body_rect.h >= 40.0);
+                assert_eq!(c.att_visible, if compact { 2 } else { 3 });
+                let format = c.rect(Part::Format(Format::Style)).unwrap();
+                assert!(format.y >= c.head_view.bottom() && format.bottom() <= c.body_rect.y);
+                if compact {
+                    assert_eq!(c.rect(Part::Close).is_none(), popped_out);
+                    assert!(c.rect(Part::Schedule).is_none());
+                    assert!(c.rect(Part::More).is_some());
+                    let link = c.rect(Part::Format(Format::Link)).unwrap();
+                    let proof = c.rect(Part::Proofread).unwrap();
+                    assert!(proof.x > link.right() && proof.x - link.right() <= 10.0);
+                    let overflow = c.rect(Part::FormatMore).unwrap();
+                    assert_eq!(format.cy(), overflow.cy());
+                    assert!(c.rect(Part::Format(Format::Clear)).is_none());
+                    if text_scale == 1.0 {
+                        let to = c.rect(Part::Field(Fld::To)).unwrap();
+                        let bcc = c.rect(Part::Field(Fld::Bcc)).unwrap();
+                        assert_eq!(bcc.y - to.y, 40.0);
+                    }
+                } else {
+                    assert!(c.rect(Part::Schedule).is_some());
+                }
+                c.set_text(Fld::To, &(0..25).map(|i| format!("planner-{i}@example.com")).collect::<Vec<_>>().join(", "));
+                c.reveal_field(Fld::Cc);
+                look.focus = Some(Part::Field(Fld::Cc));
+                draw(&mut p, &cols, &m, area, &mut c, &look);
+                assert!(c.head_scroll > 0.0);
+                let cc = c.rect(Part::Field(Fld::Cc)).unwrap();
+                assert!(c.head_view.contains(cc.cx(), cc.cy()));
+                assert!(c.body_rect.h >= 40.0);
+            }
+        }
+    }
+
+    #[test]
+    fn proofreading_and_folded_quote_leave_three_editor_lines_at_short_window_sizes() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (width, height, x, compact, text_scale, attachment_rows) in [
+            (800, 520, 105.0, false, 1.0, 3),
+            (800, 520, 105.0, false, 1.5, 2),
+            (520, 480, 52.0, true, 1.0, 2),
+            (520, 480, 52.0, true, 1.5, 2),
+        ] {
+            let _scopes = rich_prefs();
+            let mut c = opened_reply(&reply_msg());
+            c.reveal_field(Fld::Bcc);
+            c.proofreading = true;
+            assert!(c.quote_pill() && !c.quote.as_ref().unwrap().open);
+            compose::add_attachments((0..10).map(|i| crate::jmap::Attachment {
+                blob_id: i.to_string(), name: format!("quarterly-planning-attachment-{i}.pdf"),
+                mime: "application/pdf".into(), size: 410_000,
+            }).collect());
+            let m = Metrics { text_scale, text: Metrics::DEFAULT.text * text_scale,
+                text_small: Metrics::DEFAULT.text_small * text_scale, ..Metrics::DEFAULT };
+            let mut bmp = mdshared_text::Bitmap::new(width, height);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            let area = Rect::new(x, 40.0, width as f32 - x, height as f32 - 40.0);
+            let look = Look { compact, focus: Some(Part::Body), ..Default::default() };
+            draw(&mut p, &Colours::new(false), &m, area, &mut c, &look);
+            let editor = c.body_rect;
+            assert!(editor.h >= 3.0 * m.composer_text_size() * BODY_LINE, "{width}x{height}, {text_scale}: {editor:?}");
+            assert!(c.rect(Part::SpellingNext).unwrap().bottom() <= editor.y);
+            assert!(c.rect(Part::Quote).unwrap().bottom() < c.att_view.y);
+            assert!(editor.bottom() < c.att_view.y);
+            assert_eq!(c.att_visible, attachment_rows);
+            assert!(c.head_max > 0.0, "the fields scroll to make room for text");
+        }
+    }
+
+    #[test]
+    fn a_wrapping_recipient_input_reveals_itself_without_undoing_manual_scroll() {
+        let _scopes = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("", "", "Planning"));
+        c.reveal_field(Fld::Bcc);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(52.0, 40.0, 468.0, 440.0);
+        let look = Look { compact: true, focus: Some(Part::Field(Fld::Bcc)), ..Default::default() };
+        let cols = Colours::new(false);
+        draw(&mut p, &cols, &Metrics::DEFAULT, area, &mut c, &look);
+        for i in 0..15 {
+            c.fields[Fld::Bcc as usize].0.field_mut().set_text(&format!("planner-{i}@example.com,"));
+            c.recip_edited(Fld::Bcc, None);
+            draw(&mut p, &cols, &Metrics::DEFAULT, area, &mut c, &look);
+            let input = c.rect(Part::Field(Fld::Bcc)).unwrap();
+            assert!(input.y >= c.head_view.y && input.bottom() <= c.head_view.bottom(), "{input:?}");
+        }
+        assert_eq!(c.chips(Fld::Bcc).len(), 15);
+        assert!(c.head_scroll > 0.0);
+        c.head_scroll = 0.0;
+        draw(&mut p, &cols, &Metrics::DEFAULT, area, &mut c, &look);
+        assert_eq!(c.head_scroll, 0.0);
+        assert!(c.rect(Part::Field(Fld::Bcc)).unwrap().y > c.head_view.bottom());
     }
 
     #[test]
@@ -8531,7 +8721,7 @@ mod tests {
         let c = Composer::new("Reply all", "m1", &opening("a@example.org", "b@example.org", "Re: x"));
         assert!(c.format_editor().is_some(), "the rich body has its toolbar");
         assert!(c.show_cc);
-        assert_eq!(c.shown_fields(), Fld::ALL.to_vec());
+        assert_eq!(c.shown_fields(), [Fld::To, Fld::Cc, Fld::Subject]);
         let stops = c.stops();
         assert!(!stops.contains(&Part::CcBcc));
         let subject = stops.iter().position(|p| *p == Part::Field(Fld::Subject)).unwrap();

@@ -1181,7 +1181,8 @@ impl Shell {
                 let hint_w = p.measure(Face::Ui, m.text_small, hint).ceil();
                 let avail = (area.right() - 12.0 - x).max(0.0);
                 let lw = p.measure(Face::Ui, m.text, &label);
-                let nw = if note_str.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &note_str).min(120.0) + 8.0 };
+                let note_max = if note_err { 120.0 } else { 220.0 };
+                let nw = if note_str.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &note_str).ceil().min(note_max) + 9.0 };
                 let natural_chip_w = (12.0 + 16.0 + 8.0 + lw + nw + 4.0 + CHIP_X + 4.0).min(360.0);
                 let show_hint = avail >= natural_chip_w + 10.0 + hint_w + 10.0 + pb_w;
                 let reserved = 10.0 + pb_w + if show_hint { 10.0 + hint_w } else { 0.0 };
@@ -1194,13 +1195,13 @@ impl Shell {
                     let glyph = composer::title_glyph(&c.title, &c.of);
                     p.icon(glyph, 14.0, chip.x + 12.0 + 7.0, cy, pal.muted);
                     let tx = chip.x + 12.0 + 16.0 + 8.0;
-                    let show_note = !note_str.is_empty() && chip.right() - CHIP_X - 8.0 - tx > nw + 44.0;
+                    let show_note = !note_str.is_empty() && chip.right() - CHIP_X - 8.0 - tx >= nw + 24.0;
                     let used_nw = if show_note { nw } else { 0.0 };
                     let room = (chip.right() - CHIP_X - 8.0 - used_nw - tx).max(0.0);
-                    let drawn = p.text(Face::Ui, m.text, tx, cy, &label, pal.text, room);
+                    p.text(Face::Ui, m.text, tx, cy, &label, pal.text, room);
                     if show_note {
-                        let ink = if note_err { pal.danger } else { pal.muted };
-                        p.text(Face::Ui, m.text_small, tx + drawn + 8.0, cy, &note_str, ink, used_nw);
+                        let ink = if note_err { tk::danger_ink(&pal) } else { pal.muted };
+                        p.text(Face::Ui, m.text_small, tx + room + 8.0, cy, &note_str, ink, used_nw - 8.0);
                     }
                     let xr = Rect::new(chip.right() - CHIP_X - 4.0, cy - CHIP_X / 2.0, CHIP_X, CHIP_X);
                     if self.dock.hover == Some(DockHit::PopoutClose) { p.rbox(xr, CHIP_X / 2.0, mix(pal.hover, pal.text, 0.08)); }
@@ -1290,8 +1291,7 @@ impl Shell {
     pub(super) fn composer_footer_top(&self) -> Option<f32> {
         if !self.composer_in_main() { return None; }
         let k = self.composer.as_ref()?;
-        [composer::Part::Send, composer::Part::Schedule, composer::Part::Attach, composer::Part::FromFiles, composer::Part::Priority, composer::Part::Options, composer::Part::Discard]
-            .iter().filter_map(|p| k.rect(*p)).map(|r| r.y).reduce(f32::min)
+        k.rect(composer::Part::Send).map(|_| k.footer_top)
     }
 }
 

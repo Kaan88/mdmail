@@ -199,7 +199,12 @@ impl Shell {
         if f.rail.contains(x, y) {
             let unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
             return self.rail_items(f.rail).into_iter().find(|(_, r)| r.contains(x, y))
-                .and_then(|(i, r)| over(format!("{BESIDE}rail:{i:?}"), tip::rail(i, unread), r));
+                .and_then(|(i, r)| {
+                    let text = if i == RailItem::Mail && self.compact_composer(f.title.w) {
+                        "Open the mail folder list".into()
+                    } else { tip::rail(i, unread) };
+                    over(format!("{BESIDE}rail:{i:?}"), text, r)
+                });
         }
         if let Some(Target::ToastClose(k)) = self.toast_at(x, y) {
             return self.toasts_close_rect(k).and_then(|r| over(format!("toast:{k}"), "Dismiss".into(), r));
@@ -352,6 +357,9 @@ impl Shell {
             CPartTip::ImageNext => "Next inline image".into(),
             CPartTip::BodyImage(_, crate::ui::composer::ImageAction::Remove) => "Remove inline image".into(),
             CPartTip::Templates => "Templates".into(),
+            CPartTip::More => "More compose actions".into(),
+            CPartTip::FormatMore => "More formatting".into(),
+            CPartTip::Status => k.footer_status().into(),
             CPartTip::Proofread => "Proofread spelling".into(),
             CPartTip::Ai => "AI writing help".into(),
             CPartTip::Format(command) if command.hint().is_empty() => command.label().into(),
@@ -367,7 +375,7 @@ impl Shell {
             CPartTip::Send => tip::keyed("Send", Cmd::Send),
             CPartTip::Quote => k.quote_tip().into(),
             CPartTip::PopOut => "Open this draft in a window of its own".into(),
-            CPartTip::AttRemove(_) => "Remove the attachment".into(),
+            CPartTip::AttRemove(i) => format!("Remove {}", crate::compose::attachment_rows().get(i as usize)?.0),
             CPartTip::Chip(f, i) if k.chip_address != Some((f, i as usize)) => k.chips(f).get(i as usize)?.full.clone(),
             CPartTip::ChipX(..) => "Remove".into(),
             CPartTip::FindPrev => "Previous match".into(),

@@ -308,6 +308,8 @@ pub enum Pick {
     Do(Cmd),
     From(usize),
     ComposeFormat(crate::ui::composer_format::Format),
+    ComposeAction(crate::ui::composer::Part),
+    ComposePriority(i8),
     WritingChoice(crate::ui::composer_writing::Choice, usize),
     File(crate::ui::files_page::Tool),
     FilePreview(u64, super::files_view::PreviewAction),

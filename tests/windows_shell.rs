@@ -631,6 +631,124 @@ fn composer_state(io: &mut BufReader<TcpStream>) -> Value {
     serde_json::from_str(&raw).unwrap_or_else(|e| panic!("composer state not json ({e}): {raw}"))
 }
 
+fn center(rect: &Value) -> (f64, f64) {
+    let value = |key: &str| rect[key].as_f64().unwrap_or_else(|| panic!("missing {key} in {rect}"));
+    (value("x") + value("w") / 2.0, value("y") + value("h") / 2.0)
+}
+
+fn click_composer_control(test: &mut PointerDemo, part: &str, detached: bool) {
+    let state = composer_state(&mut test.io);
+    let rect = &state["layout"]["controls"][part];
+    assert!(!rect.is_null(), "missing {part}: {state}");
+    let (x, y) = center(rect);
+    let click = if detached { "composer popout-click" } else { "click" };
+    test.send(&format!("{click} {x} {y}"));
+}
+
+#[test]
+fn compact_composer_keeps_validation_files_and_actions_available_across_resize() {
+    let mut test = PointerDemo::start();
+    test.send("resize 520 480");
+    test.send("composer new");
+    test.send("composer set subject Quarterly planning");
+    test.send("composer set body Meeting confirmed.");
+    test.send("key Ctrl+Shift+B");
+    for i in 0..10 { test.send(&format!("composer attachdemo planning-agenda-{i}.pdf 410")); }
+    test.send("composer save");
+    test.repaint();
+    click_composer_control(&mut test, "Send", false);
+    test.repaint();
+    let small = composer_state(&mut test.io);
+    let layout = &small["layout"];
+    assert_eq!(layout["compact"], true);
+    assert_eq!(layout["folder_strip_width"], 0.0);
+    assert_eq!(small["focus"], "Comp(Field(To))");
+    assert_eq!(small["recipient_error"], "Add at least one recipient.");
+    assert!(!layout["recipient_message"].is_null() && !layout["save_note"].is_null(), "{small}");
+    assert!(layout["controls"]["Field(Cc)"].is_null() && !layout["controls"]["Field(Bcc)"].is_null());
+    assert!(layout["controls"]["Schedule"].is_null() && !layout["controls"]["Close"].is_null());
+    let body = layout["body"].clone();
+    let (x, y) = center(&layout["attachment_view"]);
+    test.send(&format!("wheel {x} {y} 0 -800"));
+    test.repaint();
+    click_composer_control(&mut test, "AttRemove(9)", false);
+    test.repaint();
+    assert_eq!(composer_state(&mut test.io)["att_count"], 9);
+    assert_eq!(composer_state(&mut test.io)["layout"]["body"], body);
+
+    click_composer_control(&mut test, "More", false);
+    test.repaint();
+    let before = composer_state(&mut test.io);
+    for label in ["Send later", "Request read receipt", "Delivery notification", "Templates", "Pop out", "Proofread spelling", "High priority", "Low priority", "Attach from Files", "Discard the draft"] {
+        assert!(before["layout"]["menu_rows"].as_array().unwrap().contains(&json!(label)), "{label}: {before}");
+    }
+    test.send("key Down");
+    test.send("key Down");
+    test.send("key Enter");
+    if test.state("shell")["menu"] == true { test.send("key Escape"); }
+    assert_eq!(composer_state(&mut test.io)["delivery"]["read_receipt"], true);
+    click_composer_control(&mut test, "FormatMore", false);
+    test.send("key Down");
+    test.send("key Enter");
+    assert_eq!(composer_state(&mut test.io)["formatting"]["strike"], true);
+    test.send("resize 800 570");
+    test.repaint();
+    let wide = composer_state(&mut test.io);
+    assert_eq!(wide["layout"]["compact"], false);
+    assert!(wide["layout"]["folder_strip_width"].as_f64().unwrap() > 0.0);
+    assert!(!wide["layout"]["controls"]["Options"].is_null());
+    assert_eq!(wide["delivery"]["read_receipt"], true);
+    assert_eq!(wide["recipient_error"], "Add at least one recipient.");
+    assert_eq!(wide["att_count"], 9);
+    test.send("composer focus-part to");
+    test.send("type Ada");
+    assert!(composer_state(&mut test.io)["recipient_error"].is_null());
+
+    test.send("resize 520 480");
+    test.repaint();
+    test.send("click 26 70");
+    assert_eq!(test.state("shell")["menu"], true, "the rail Mail icon opens the folder menu");
+    test.send("key Escape");
+    click_composer_control(&mut test, "Close", false);
+    test.repaint();
+    assert_eq!(composer_state(&mut test.io)["open"], false);
+}
+
+#[test]
+fn detached_compact_composer_at_minimum_size_keeps_send_note_and_more() {
+    let scratch = Scratch::new("compact-detached");
+    let profile = "test-compact-detached";
+    let config = scratch.0.join("mdmail").join("profiles").join(profile);
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("shell.json"), r#"{"composeWindow":{"x":20,"y":20,"w":520,"h":480}}"#).unwrap();
+    let (app, io) = start_demo_with_options(Some(&scratch.0), "mockups", &[("MDMAIL_PROFILE", profile)]);
+    let mut test = PointerDemo { _app: app, io, scratch };
+    test.send("composer new");
+    test.send("composer set subject Detached draft");
+    test.send("composer set body Meeting confirmed.");
+    test.send("composer save");
+    test.send("composer popout");
+    let shot = format!("composer popout-screenshot {}", test.scratch.0.join("popout.png").display());
+    test.send(&shot);
+    click_composer_control(&mut test, "Send", true);
+    test.send(&shot);
+    let state = composer_state(&mut test.io);
+    let layout = &state["layout"];
+    assert_eq!(layout["popout_size"], json!([520.0, 480.0]));
+    assert_eq!(layout["compact"], true);
+    assert_eq!(state["popout_focus"], "Shell(Comp(Field(To)))");
+    assert!(!layout["recipient_message"].is_null() && !layout["save_note"].is_null(), "{state}");
+    assert!(layout["controls"]["Close"].is_null() && layout["controls"]["PopOut"].is_null());
+    click_composer_control(&mut test, "More", true);
+    test.send(&shot);
+    let menu = composer_state(&mut test.io);
+    let labels = menu["layout"]["menu_rows"].as_array().unwrap();
+    assert!(labels.contains(&json!("Send later")) && !labels.contains(&json!("Pop out")));
+    test.send("composer popout-key Down");
+    test.send("composer popout-key Enter");
+    assert_eq!(composer_state(&mut test.io)["dialog"], "Schedule send");
+}
+
 #[test]
 fn rich_body_controls_follow_the_draft_into_a_minimum_size_popout() {
     let mut test = PointerDemo::start();
@@ -708,6 +826,66 @@ fn rich_body_controls_follow_the_draft_into_a_minimum_size_popout() {
     assert_eq!(sent["inline"].as_array().unwrap().len(), 2);
     assert!(sent["html"].as_str().unwrap().contains("width=\"680\""));
     assert!(sent["text"].as_str().unwrap().contains("    return;"));
+}
+
+#[test]
+fn compact_popout_style_and_inline_image_editing_work_with_attachments() {
+    let mut test = PointerDemo::start();
+    test.send("composer inline-draft-demo");
+    for i in 0..6 { test.send(&format!("composer attachdemo quarterly-planning-attachment-{i}.pdf 410")); }
+    test.send("composer popout");
+    test.send("composer popout-resize 520 480");
+    test.send("composer popout-key Ctrl+Home");
+    let state = test.state("composer state");
+    assert_eq!(state["layout"]["popout_size"], json!([520.0, 480.0]));
+    assert_eq!(state["layout"]["compact"], true);
+    assert_eq!(state["att_count"], 6);
+    assert!(state["layout"]["attachment_view"]["h"].as_f64().unwrap() > 0.0);
+
+    click_composer_control(&mut test, "Format(Style)", true);
+    let state = test.state("composer state");
+    let menu = state["style_menu"].as_array().unwrap();
+    assert_eq!(menu.iter().map(|item| item["label"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["Body", "Heading 1", "Heading 2", "Heading 3", "Code block"]);
+    assert_eq!(menu[0]["checked"], true);
+    let (x, y) = center(&menu[4]["rect"]);
+    test.send(&format!("composer popout-click {x} {y}"));
+    assert_eq!(test.state("composer state")["formatting"]["style"], "Code");
+    assert!(test.state("composer outgoing")["html"].as_str().unwrap().contains("<pre "));
+
+    click_composer_control(&mut test, "Format(Style)", true);
+    assert_eq!(test.state("composer state")["style_menu"][4]["checked"], true);
+    test.send("composer popout-key Escape");
+    test.send("composer focus-part body");
+    test.send("composer popout-key Ctrl+Shift+E");
+    assert_eq!(test.state("composer state")["formatting"]["style"], "Body");
+    test.send("composer popout-key Ctrl+Shift+E");
+    assert_eq!(test.state("composer state")["formatting"]["style"], "Code");
+
+    for action in ["Picture", "Small", "Remove"] {
+        let state = test.state("composer state");
+        let control = state["image_controls"].as_array().unwrap().iter()
+            .find(|control| control["action"] == action)
+            .unwrap_or_else(|| panic!("missing {action}: {state}"));
+        let rect = &control["rect"];
+        let body = &state["layout"]["body"];
+        let n = |r: &Value, dim: &str| r[dim].as_f64().unwrap();
+        assert!(n(rect, "x") >= n(body, "x") && n(rect, "y") >= n(body, "y"));
+        assert!(n(rect, "x") + n(rect, "w") <= n(body, "x") + n(body, "w") + 0.01);
+        assert!(n(rect, "y") + n(rect, "h") <= n(body, "y") + n(body, "h") + 0.01);
+        let (x, y) = center(rect);
+        test.send(&format!("composer popout-click {x} {y}"));
+        if action == "Small" {
+            assert!(test.state("composer outgoing")["html"].as_str().unwrap().contains("width=\"180\""));
+        }
+    }
+    assert_eq!(test.state("composer outgoing")["inline"], 0);
+    test.send("composer popout-key Ctrl+Z");
+    let outgoing = test.state("composer outgoing");
+    let html = outgoing["html"].as_str().unwrap();
+    assert_eq!(outgoing["inline"], 1);
+    assert!(html.contains("width=\"180\"") && html.contains("<pre "));
+    assert_eq!(test.state("composer state")["att_count"], 6);
 }
 
 #[test]

@@ -843,11 +843,23 @@ impl Shell {
     fn layout_frame(&self, w: f32, h: f32, metrics: &Metrics) -> Frame {
         let auto_fold = self.auto_sidebar().then_some(!self.compact_side_open);
         let mut frame = layout::frame(w, h, metrics, &self.side, &self.list, auto_fold);
+        if self.compact_composer(w) {
+            frame.side = Rect::default();
+            frame.side_grip = Rect::default();
+            let body = layout::body(w, h, metrics);
+            frame.content = Rect::new(body.x, frame.content.y, body.w, frame.content.h);
+            (frame.list, frame.list_grip, frame.reader) = self.list.rects(frame.content, Axis::Horizontal);
+            frame.search = layout::search_rect(w, metrics, body.x);
+        }
         if self.view == RailItem::Calendar {
             let anchor = layout::frame_search_anchor(metrics, &self.side, frame.content.x, auto_fold);
             frame.search = layout::calendar_search_rect(w, metrics, anchor);
         }
         frame
+    }
+
+    fn compact_composer(&self, width: f32) -> bool {
+        width < super::composer::COMPACT_WIDTH && self.view == RailItem::Mail && self.composer_in_main()
     }
 
     fn assistant_other_min(&self) -> f32 {
@@ -3161,7 +3173,7 @@ impl Shell {
         if mail && !pane && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
-        if !self.auto_sidebar() && self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
+        if f.side.w > 0.0 && !self.auto_sidebar() && self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
         if mail && !pane && !self.list_only() && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
         if let Some(bar) = self.reader_drawer_bar(&f).filter(|bar| !pane && bar.contains(x, y)) {
             if rp::assistant_drawer_rect(bar).contains(x, y) { return Some(Target::AssistantDrawer); }
@@ -3633,6 +3645,12 @@ impl Shell {
                 let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
+            Target::Rail(RailItem::Mail) if self.compact_composer(self.frame(cx).title.w) => {
+                let frame = self.frame(cx);
+                if let Some((_, r)) = self.rail_items(frame.rail).into_iter().find(|(item, _)| *item == RailItem::Mail) {
+                    self.open_folder_menu(cx, Rect::new(r.right(), r.y, 0.0, 0.0));
+                }
+            }
             Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle_drawer(cx),
             Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle_drawer(cx),
             Target::AssistantDrawer => {},
@@ -3772,14 +3790,16 @@ impl Shell {
         self.drop_hover(cx);
         let a = match a {
             Pick::Acct(a) => a,
-            Pick::NavFolder(id) => { if !id.is_empty() { self.open_folder(cx, &id); } return; }
-            Pick::NavTag(id) => { if !id.is_empty() { self.open_tag(cx, &id); } return; }
+            Pick::NavFolder(id) => { if !id.is_empty() && self.park_for_compact_navigation(cx) { self.open_folder(cx, &id); } return; }
+            Pick::NavTag(id) => { if !id.is_empty() && self.park_for_compact_navigation(cx) { self.open_tag(cx, &id); } return; }
             Pick::OpenAccountMenu(anchor) => { self.open_menu(anchor, cx.size().1, cx.high_contrast()); return; }
             Pick::Do(c) => return self.mail_cmd(cx, c),
             Pick::SearchChip(term) => return self.remove_search_term(cx, term),
             Pick::ClearSearchFilters => return self.chip_removed(cx, list_head::HeadPart::ClearAll),
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
+            Pick::ComposeAction(part) => return self.composer_act(cx, part),
+            Pick::ComposePriority(priority) => return self.set_compose_priority(cx, priority),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
             Pick::File(t) => return self.files_tool(cx, t),
             Pick::FilePreview(seq, action) => return self.files_preview_menu_chose(cx, seq, action),
@@ -3830,6 +3850,10 @@ impl Shell {
             }
         }
         cx.request_redraw_all();
+    }
+
+    fn park_for_compact_navigation(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        !self.compact_composer(self.frame(cx).title.w) || self.park(cx)
     }
 
     /// Keys for the open account menu.
@@ -5212,7 +5236,7 @@ impl Shell {
         // the settings view's page list and the Files view's own sidebar (drawn and handled by
         // the page, one stop for the whole page) take the side pane: the head, Compose and the
         // tree are not there
-        if has_folders && !(settings_on && !folded) && !files_side {
+        if has_folders && frame.side.w > 0.0 && !(settings_on && !folded) && !files_side {
             if !folded && self.show_head { f.add_in_group(Fid::GSide, Fid::Head); }
             f.add_in_group(Fid::GSide, Fid::Compose);
             if keep(Fid::Tree) { f.add_in_group(Fid::GSide, Fid::Tree); }
@@ -5446,7 +5470,12 @@ impl Shell {
             }
             // muted, the selected one in the text colour (the kit's .rail-btn, .rail-btn.on)
             p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), if on { pal.text } else { pal.muted });
-            if it == RailItem::Mail { self.small_badge(p, r, inbox_unread, true, false); }
+            if it == RailItem::Mail {
+                self.small_badge(p, r, inbox_unread, true, false);
+                if self.compact_composer(f.title.w) {
+                    p.icon(icons::DOWN, 9.0, r.cx(), r.bottom() - 6.0, pal.accent);
+                }
+            }
             // the kit's .rail-btn .dot: 7 px in the accent, ringed with the title colour, 9 in from the corner
             if (it == RailItem::Notifications && self.bell_unread() > 0)
                 || (it == RailItem::Assistant && self.ai_rail_dot(f)) {
@@ -5730,7 +5759,10 @@ impl Shell {
         }
         // the composer's caret shows in the automation's background window too (as the search
         // box's does), for its shots; the pages keep the window's own focus
-        if self.composer_in_main() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused || self.background, hc); }
+        if self.composer_in_main() {
+            let area = self.comp_area(f);
+            self.comp_caret = self.draw_composer(p, area, focused || self.background, hc, self.compact_composer(f.title.w));
+        }
         if self.composer_in_main() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
         // a failed load with no rows to show: the bar and the error pane, never an empty state
         if self.conn_pane() { return self.draw_conn_pane(p, f); }
@@ -7078,6 +7110,10 @@ impl App for Shell {
         let half = if !cx.anim().animates() || (self.background && !self.caret_blink_bg) { None } else { self.blink };
         super::caret::begin(cx.now(), half, typing, Rect::new(0.0, 0.0, w, h));
         let f = self.frame(cx);
+        if f.side.w <= 0.0 && self.tree_bar_at.take().is_some() {
+            // A compact draft covers the old scrollbar's position.
+            self.tree_bar.block(cx);
+        }
         self.ai_hide_unplaced(cx, &f);
         let pal = self.col.pal;
         // an open menu stands where this frame draws it before the motion reads its bounds
@@ -7107,7 +7143,7 @@ impl App for Shell {
             signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
         } else {
             if meets(damage, f.rail) { self.draw_rail(p, &f); }
-            if meets(damage, f.side) || meets(damage, f.side_grip) {
+            if f.side.w > 0.0 && (meets(damage, f.side) || meets(damage, f.side_grip)) {
                 self.draw_sidebar(cx.anim(), p, &f);
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
                 if self.auto_sidebar() {

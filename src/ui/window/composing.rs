@@ -1400,6 +1400,21 @@ impl Shell {
         }
         let busy = self.composer.as_ref().is_some_and(|c| c.busy.is_some());
         if self.composer.as_ref().is_some_and(composer::modal_open) { return self.warn_event(cx, event); }
+        let c = self.composer.as_mut().unwrap();
+        let scroll = if matches!(event, Event::Press { x, y, .. } | Event::PointerMove { x, y } if c.over_suggestions(*x, *y)) {
+            Default::default()
+        } else { c.form_scrollbar_event(event) };
+        if scroll.changed || scroll.scrolled { cx.request_redraw(content); }
+        if scroll.over {
+            self.pressed = None;
+            self.hover = None;
+            if let Some(part) = focused {
+                let next = c.attachment_focus_after_scroll(part);
+                if next != part { self.focus.focus(Fid::Comp(next)); }
+            }
+            cx.request_redraw(content);
+            return true;
+        }
         if let Event::Wheel { dy, .. } = *event {
             let c = self.composer.as_mut().unwrap();
             let (x, y) = self.pointer;
@@ -1442,7 +1457,7 @@ impl Shell {
             let src = self.comp.rcpt.clone();
             let k = self.composer.as_mut().unwrap();
             for fld in k.shown_fields() {
-                let Some(r) = k.rect(CPart::Field(fld)) else { continue };
+                let Some(r) = k.field_event_rect(CPart::Field(fld), event) else { continue };
                 let (field, input) = &mut k.fields[fld as usize];
                 let out = field.on_event_pass(cx, input, r, focused == Some(CPart::Field(fld)), event);
                 match out {
@@ -1464,7 +1479,7 @@ impl Shell {
                     _ => {}
                 }
             }
-            let over_rects = [k.parts_rect(CPart::OverName), k.parts_rect(CPart::OverAddr)];
+            let over_rects = [CPart::OverName, CPart::OverAddr].map(|part| k.field_event_rect(part, event).unwrap_or_default());
             if let Some(ov) = k.over.as_mut() {
                 for (i, part) in [CPart::OverName, CPart::OverAddr].into_iter().enumerate() {
                     if k.sub_address_edit && part == CPart::OverName { continue; }
@@ -1479,7 +1494,7 @@ impl Shell {
                 }
             }
             if k.find.is_some() {
-                let r = k.rect(CPart::Find).unwrap_or_default();
+                let r = k.field_event_rect(CPart::Find, event).unwrap_or_default();
                 let (ff, input) = k.find.as_mut().unwrap();
                 match ff.on_event_pass(cx, input, r, focused == Some(CPart::Find), event) {
                     FieldOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Find)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
@@ -1587,7 +1602,7 @@ impl Shell {
                 // where it is (moving it would commit what is typed before the pick)
                 let to = match part {
                     Some(CPart::Chip(f, _) | CPart::ChipX(f, _)) => Some(CPart::Field(f)),
-                    Some(CPart::SuggPopup | CPart::Sugg(_) | CPart::FindPrev | CPart::FindNext) => None,
+                    Some(CPart::SuggPopup | CPart::Sugg(_) | CPart::FindPrev | CPart::FindNext | CPart::Status) => None,
                     p => p,
                 };
                 if let Some(p) = to { self.focus.focus(Fid::Comp(p)); self.focus.pointer_used(); }
@@ -1599,11 +1614,17 @@ impl Shell {
                 true
             }
             Event::Release { x, y, button: Button::Left } => {
-                let was = self.pressed.take();
+                // The rail and title controls get their own release, even while the
+                // composer is covering the mail pane.
+                let was = match self.pressed {
+                    Some(Target::Comp(part)) => { self.pressed = None; Some(part) }
+                    Some(_) => return false,
+                    None => None,
+                };
                 let part = self.composer.as_ref().and_then(|k| k.part_at(x, y));
-                if let (Some(Target::Comp(p)), Some(q)) = (was, part) { if p == q { self.composer_act(cx, p); } }
+                if let Some(p) = was.filter(|&p| part == Some(p)) { self.composer_act(cx, p); }
                 cx.request_redraw(content);
-                was.is_some_and(|t| matches!(t, Target::Comp(_))) || content.contains(x, y)
+                was.is_some() || content.contains(x, y)
             }
             // other buttons and the wheel over the composer go no further
             Event::Press { x, y, .. } if content.contains(x, y) => true,
@@ -1854,6 +1875,7 @@ impl Shell {
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
             CPart::Proofread => if let Some(k) = self.composer.as_mut() { k.proofreading = !k.proofreading; },
+            CPart::More | CPart::FormatMore => self.composer_more(cx, part),
             CPart::SpellingPrev | CPart::SpellingNext => {
                 if let Some(k) = self.composer.as_mut() { k.spelling_step(part == CPart::SpellingNext); }
                 self.focus.focus(Fid::Comp(CPart::Body));
@@ -1886,10 +1908,10 @@ impl Shell {
             CPart::Options => self.options_menu(cx),
             CPart::FileIn => self.file_in_menu(cx),
             CPart::FromFiles => self.open_file_picker(cx),
-            CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
             CPart::CcBcc | CPart::BccLink => {
-                if let Some(k) = self.composer.as_mut() { k.show_cc = true; }
-                self.focus.focus(Fid::Comp(CPart::Field(if part == CPart::BccLink { Fld::Bcc } else { Fld::Cc })));
+                let field = if part == CPart::BccLink { Fld::Bcc } else { Fld::Cc };
+                if let Some(k) = self.composer.as_mut() { k.reveal_field(field); }
+                self.focus.focus(Fid::Comp(CPart::Field(field)));
             }
             CPart::From => {
                 let items = self.from_menu_items();
@@ -1961,7 +1983,62 @@ impl Shell {
                 if let Some(k) = self.composer.as_mut() { k.close_find(); }
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
-            CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr | CPart::WarnImagePrevious | CPart::WarnImageNext => {}
+            CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr | CPart::WarnImagePrevious | CPart::WarnImageNext | CPart::Status => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    fn composer_more(&mut self, cx: &mut Cx<'_, Msg>, part: CPart) {
+        let Some(k) = self.composer.as_ref() else { return };
+        let Some(anchor) = k.rect(part) else { return };
+        let items = if part == CPart::FormatMore {
+            let Some(editor) = k.format_editor() else { return };
+            let marks = editor.current_marks();
+            Format::BAR.into_iter().filter(|command| !Format::COMPACT.contains(command)).map(|command| {
+                let item = Item::new(Pick::ComposeFormat(command), command.label()).hint(command.hint())
+                    .icon(crate::ui::composer_format::glyph(command));
+                let mut item = if command.active(editor, &marks) { item.checked(true) } else { item };
+                item.enabled = command.enabled(editor);
+                item.into()
+            }).collect()
+        } else {
+            let action = |part, label: &str, glyph| Item::new(Pick::ComposeAction(part), label.to_owned()).icon(glyph);
+            let mut rows: Vec<MarkedItem<Pick>> = vec![action(CPart::Schedule, "Send later", icons::CLOCK).into()];
+            rows.push(Item::new(Pick::ComposeOption(false), "Request read receipt").checked(k.read_receipt).sep().into());
+            if self.compose_offers_dsn() || k.request_dsn {
+                rows.push(Item::new(Pick::ComposeOption(true), "Delivery notification").checked(k.request_dsn).into());
+            }
+            if k.offers_file_in() {
+                rows.push(action(CPart::FileIn, &menu::escape_access(&k.file_in_label()), icons::MOVE_TO).into());
+            }
+            rows.push(action(CPart::Templates, "Templates", composer::TEMPLATE_ICON).sep().into());
+            if k.writing_enabled && !self.composer_popped_out() && k.rect(CPart::Ai).is_none() {
+                rows.push(action(CPart::Ai, "AI writing help", icons::SPARKLE).into());
+            }
+            if composer::popout_supported() && !self.composer_popped_out() && k.rect(CPart::PopOut).is_none() {
+                rows.push(action(CPart::PopOut, "Pop out", icons::EXTERNAL).into());
+            }
+            rows.push(Item::new(Pick::ComposeAction(CPart::Proofread), "Proofread spelling").checked(k.proofreading).into());
+            for (priority, label) in [(1, "High priority"), (-1, "Low priority")] {
+                let checked = k.priority == priority;
+                rows.push(Item::new(Pick::ComposePriority(if checked { 0 } else { priority }), label).checked(checked).into());
+            }
+            rows.push(action(CPart::FromFiles, "Attach from Files", icons::FOLDER).sep().into());
+            rows.push(action(CPart::Discard, "Discard the draft", icons::DELETE).sep().danger());
+            rows
+        };
+        let mut menu = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor).min_width(216.0);
+        if part == CPart::More { menu = menu.above(); }
+        menu.set_high_contrast(cx.high_contrast());
+        self.menu = Some(menu.into());
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn set_compose_priority(&mut self, cx: &mut Cx<'_, Msg>, priority: i8) {
+        if let Some(k) = &mut self.composer {
+            k.priority = priority;
+            k.retain_draft();
+            k.note.clear();
         }
         cx.request_redraw_all();
     }
@@ -1971,7 +2048,7 @@ impl Shell {
     /// "Don't file" once one is picked.
     fn file_in_menu(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(k) = self.composer.as_ref() else { return };
-        let Some(anchor) = k.rect(CPart::FileIn) else { return };
+        let Some(anchor) = k.rect(CPart::FileIn).or_else(|| k.rect(CPart::More)) else { return };
         let chosen = k.file_in.as_ref().map(|(id, _)| id.clone());
         let pick = |folder: Option<String>| Pick::FileIn(folder);
         let boxes = mail::mailboxes();
@@ -1990,20 +2067,23 @@ impl Shell {
     fn options_menu(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(k) = self.composer.as_ref() else { return };
         let Some(anchor) = k.rect(CPart::Options) else { return };
-        let dsn_offered = match &self.session {
-            Session::Live { client, .. } => client.offers_dsn(),
-            Session::Demo { .. } => true,
-            _ => false,
-        };
         let mut items = vec![Item::new(Pick::ComposeOption(false), "Request read receipt").hint("Ask the recipient to confirm they opened it").checked(k.read_receipt)];
         // one already ticked stays visible to untick
-        if dsn_offered || k.request_dsn {
+        if self.compose_offers_dsn() || k.request_dsn {
             items.push(Item::new(Pick::ComposeOption(true), "Delivery notification").hint("Get a report when the server delivers it").checked(k.request_dsn));
         }
         let mut menu = Menu::new_marked(items.into_iter().map(Into::into).collect::<Vec<_>>(), anchor.x, anchor.y, false).around(anchor).above().min_width(260.0);
         menu.set_high_contrast(cx.high_contrast());
         self.menu = Some(menu.into());
         cx.request_redraw_all();
+    }
+
+    fn compose_offers_dsn(&self) -> bool {
+        match &self.session {
+            Session::Live { client, .. } => client.offers_dsn(),
+            Session::Demo { .. } => true,
+            _ => false,
+        }
     }
 
     /// The Options menu's choice.
@@ -2089,7 +2169,7 @@ impl Shell {
                 for (field, addrs) in [(Fld::To, fields.to), (Fld::Cc, fields.cc), (Fld::Bcc, fields.bcc)] {
                     if let Some(addrs) = addrs {
                         k.merge_template_recipients(field, &addrs);
-                        if field != Fld::To { k.show_cc = true; }
+                        k.reveal_field(field);
                     }
                 }
                 if let Some(index) = fields.identity.as_deref().and_then(compose::choose_identity) {
@@ -2294,12 +2374,11 @@ impl Shell {
         if let Some(job) = popup.open_job(entry) { popup.start(job); }
         let (w, h) = self.popout.as_ref().map(|p| p.size).unwrap_or_else(|| cx.size());
         let size = popup.content_size(Rect::new(0.0, 0.0, w, h));
-        let anchor = self.popout.as_ref()
-            .and_then(|p| p.title_layout.ai)
-            .unwrap_or_else(|| c.parts_rect(CPart::Ai));
+        let trigger = if c.rect(CPart::Ai).is_some() || self.popout.is_some() { CPart::Ai } else { CPart::More };
+        let anchor = self.popout.as_ref().and_then(|p| p.title_layout.ai).unwrap_or_else(|| c.parts_rect(trigger));
         self.comp.writing_pop = Some(Popover::new(Flyout::new(anchor, size).align(RootAlign::Right).gap(5.0).padding(13.0)));
         if self.focus.scope() != Some(Fid::WritingCard) {
-            flyout::open_scope_returning(&mut self.focus, Fid::WritingCard, Fid::Comp(CPart::Ai), Some(Fid::Writing(popup.focus())));
+            flyout::open_scope_returning(&mut self.focus, Fid::WritingCard, Fid::Comp(trigger), Some(Fid::Writing(popup.focus())));
         }
         c.writing = Some(popup);
         self.tick_writing(cx);
@@ -2416,7 +2495,7 @@ impl Shell {
     pub(super) fn draw_writing(&mut self, p: &mut Painter, pal: &mdshared_ui::theme::Palette, window: Rect) {
         if self.view != RailItem::Mail { return; }
         if let Some(c) = self.composer.as_mut() {
-            let anchor = c.parts_rect(CPart::Ai);
+            let anchor = c.rect(CPart::Ai).or_else(|| c.rect(CPart::More)).unwrap_or_default();
             if let (Some(popup), Some(pop)) = (c.writing.as_mut(), self.comp.writing_pop.as_mut()) {
                 let flyout = pop.flyout_mut();
                 flyout.set_anchor(anchor);
@@ -2612,7 +2691,7 @@ impl Shell {
                 k.busy = None;
                 k.recipient_required = why == compose::RECIPIENT_REQUIRED;
                 k.recipient_invalid = (!k.recipient_required).then_some(field);
-                if field != Fld::To { k.show_cc = true; }
+                k.reveal_recipient_error(field);
                 k.armed = k.chips(field).iter().position(|chip| chip.kind == 2).map(|i| (field, i));
                 self.focus.focus(Fid::Comp(CPart::Field(field)));
                 if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
@@ -3550,7 +3629,7 @@ impl Shell {
 
     // ---------------- drawing and automation ----------------
 
-    pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool) -> Option<Rect> {
+    pub(super) fn draw_composer(&mut self, p: &mut Painter, area: Rect, focused: bool, hc: bool, compact: bool) -> Option<Rect> {
         let cols = self.col;
         let m = self.m;
         let now = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
@@ -3563,6 +3642,7 @@ impl Shell {
             caret_on: focused && self.files.picker.is_none(),
             high_contrast: hc,
             popped_out: false,
+            compact,
         };
         let live = matches!(self.session, Session::Live { .. });
         let pending = self.comp.ids_pending.is_some();
@@ -3663,25 +3743,31 @@ impl Shell {
                 state["main_closed"] = serde_json::json!(self.main_closed_while_popout);
                 state["send_rect"] = serde_json::json!(k.rect(CPart::Send).map(|r| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})));
                 state["popout_rect"] = serde_json::json!(k.rect(CPart::PopOut).map(|r| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h})));
-                let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h});
-                state["body_rect"] = rect(k.parts_rect(CPart::Body));
-                state["style_rect"] = serde_json::json!(k.rect(CPart::Format(Format::Style)).map(rect));
-                state["image_controls"] = serde_json::json!(k.image_parts().filter_map(|(part, r)| {
-                    use composer::ImageAction;
-                    let CPart::BodyImage(i, action) = part else { return None; };
-                    let action = match action {
-                        ImageAction::Preview => "Picture",
-                        ImageAction::Size(size) => size.label(),
-                        ImageAction::Remove => "Remove",
-                    };
-                    Some(serde_json::json!({"block": i, "action": action, "rect": rect(r)}))
-                }).collect::<Vec<_>>());
-                if let Some(menu) = &self.menu {
-                    state["style_menu"] = serde_json::json!(menu.items.iter().enumerate()
-                        .filter(|(_, item)| matches!(item.id, Pick::ComposeFormat(_)))
-                        .map(|(i, item)| serde_json::json!({
-                            "label": item.label, "checked": item.checked, "rect": rect(menu.row_rect(i)),
-                        })).collect::<Vec<_>>());
+                if self.demo && crate::automation::enabled() {
+                    state["layout"] = k.layout_state();
+                    state["layout"]["folder_strip_width"] = self.frame(cx).side.w.into();
+                    state["layout"]["popout_size"] = serde_json::json!(self.popout.as_ref().map(|p| p.size));
+                    let rect = |r: Rect| serde_json::json!({"x": r.x, "y": r.y, "w": r.w, "h": r.h});
+                    state["body_rect"] = state["layout"]["body"].clone();
+                    state["style_rect"] = serde_json::json!(k.rect(CPart::Format(Format::Style)).map(rect));
+                    state["image_controls"] = serde_json::json!(k.image_parts().filter_map(|(part, r)| {
+                        use composer::ImageAction;
+                        let CPart::BodyImage(i, action) = part else { return None; };
+                        let action = match action {
+                            ImageAction::Preview => "Picture",
+                            ImageAction::Size(size) => size.label(),
+                            ImageAction::Remove => "Remove",
+                        };
+                        Some(serde_json::json!({"block": i, "action": action, "rect": rect(r)}))
+                    }).collect::<Vec<_>>());
+                    if let Some(menu) = self.menu.as_ref().map(|menu| menu.root()) {
+                        state["layout"]["menu_rows"] = serde_json::json!(menu.items.iter().map(|item| &item.label).collect::<Vec<_>>());
+                        state["style_menu"] = serde_json::json!(menu.items.iter().enumerate()
+                            .filter(|(_, item)| matches!(item.id, Pick::ComposeFormat(_)))
+                            .map(|(i, item)| serde_json::json!({
+                                "label": item.label, "checked": item.checked, "rect": rect(menu.row_rect(i)),
+                            })).collect::<Vec<_>>());
+                    }
                 }
                 state.to_string()
             }
@@ -3720,13 +3806,11 @@ impl Shell {
                 self.popout_event(cx, Event::Release { x, y, button: Button::Left });
                 "ok".into()
             }
+            "popout-screenshot" if self.demo && crate::automation::enabled() => {
+                self.screenshot_popout(cx, arg).map_or_else(|err| format!("error {err}"), |()| "ok".into())
+            }
             #[cfg(windows)]
-            "popout-screenshot" if self.demo => match crate::ui::shot::check(arg).and_then(|path| self.popout_screenshot(cx, &path)) {
-                Ok(()) => "ok".into(),
-                Err(error) => format!("error {error}"),
-            },
-            #[cfg(windows)]
-            "popout-resize" if self.demo && self.composer_popped_out() => {
+            "popout-resize" if self.demo && crate::automation::enabled() && self.composer_popped_out() => {
                 let Some((w, h)) = arg.split_once(' ').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))) else {
                     return "usage: composer popout-resize W H".into();
                 };
@@ -3861,7 +3945,7 @@ impl Shell {
                     return "ok".into();
                 }
                 let Some(f) = fld(f) else { return format!("no field {f}") };
-                if matches!(f, Fld::Cc | Fld::Bcc) { k.show_cc = true; }
+                k.reveal_field(f);
                 k.set_text(f, text);
                 cx.request_redraw_all();
                 "ok".into()
@@ -3881,7 +3965,7 @@ impl Shell {
                     return "ok".into();
                 }
                 let Some(f) = fld(f) else { return format!("no field {f}") };
-                if matches!(f, Fld::Cc | Fld::Bcc) { k.show_cc = true; }
+                k.reveal_field(f);
                 k.fields[f as usize].0.field_mut().set_text(text);
                 k.recip_edited(f, src.as_deref());
                 self.focus.focus(Fid::Comp(CPart::Field(f)));
@@ -4220,8 +4304,10 @@ mod tests {
         // what the keys do is what clicking "Cc" and "Bcc" does: show the row, focus its field
         let mut c = Composer::new("New", "", &compose::Opening::default());
         assert!(!c.show_cc);
-        c.show_cc = true;
-        assert!(c.shown_fields().contains(&Fld::Cc) && c.shown_fields().contains(&Fld::Bcc));
+        c.reveal_field(Fld::Cc);
+        assert_eq!(c.shown_fields(), [Fld::To, Fld::Cc, Fld::Subject]);
+        c.reveal_field(Fld::Bcc);
+        assert_eq!(c.shown_fields(), Fld::ALL);
     }
 
     #[test]
