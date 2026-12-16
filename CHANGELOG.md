@@ -16,6 +16,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Mail: the pointer over the message's scrollbar is the arrow again, not the text cursor.
 - Settings: the redesigned pages (Account, Password & sign-in, Folders & tags, Out of office, Calendar, Contacts and Filters) now sit at the same left edge as the other settings pages instead of in a centred column.
 - Smallest window: Attach from Files keeps the file names visible, the search filter buttons stay inside the window, long addresses in People search results no longer run into the name, and the phishing warning is shown in full.
+- Compose: a reply, forward or new message can move into a window of its own and back. Put back returns it under its original message, including one from a shared mailbox or All inboxes.
 - Settings: each page says once, at the top, where its settings are stored: saved with your account, synced to your devices, or kept on this computer. Only settings stored somewhere else carry their own note.
 - Settings in a narrow window or at large text: the Filters heading and its buttons, the date and first-day choices on General, and the Filters reorder hint no longer overlap or get squeezed.
 - Assistant: in a narrow window, an action waiting for your approval opens where the message would, with the account, the full details and its own buttons, instead of being cut off. Back returns to your mail and keeps it waiting.
