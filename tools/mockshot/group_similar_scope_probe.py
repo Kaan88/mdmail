@@ -829,11 +829,147 @@ def demo_undo_card(r):
     assert first in [c["id"] for c in conv["cards"]]
 
 
+def forwarded_times(r):
+    """The quoted body of the composer that opened, and each Payment edited member's time in it."""
+    import re
+    body = wait_for(lambda: json.loads(r.send("composer state")), lambda c: c.get("open") is not False and c.get("body"), timeout=10)["body"]
+    def hhmm(id):
+        h, m = re.search(r"(\d\d)\.(\d\d)\.\d\d", r.send(f"forward-name {id}")).groups()
+        return f"{h}:{m}"
+    return body, {id: hhmm(id) in body for id in (M6, M7, M8)}
+
+
+def resize_ring(r):
+    """Round 7 High 1: a smaller window takes the ringed m7 out of view: the toolbar says All 3,
+    and S stars the whole group and F forwards the newest, never the hidden m7."""
+    r.start((520, 800))
+    r.send(f"select {GROUP}")
+    r.send("key Enter")
+    r.stack(3)
+    wait_for(lambda: json.loads(r.send("thread ring")), lambda g: g["on"])
+    for _ in range(4):
+        if json.loads(r.send("thread ring"))["card"] == 0:
+            break
+        r.send("key Up")
+    r.send("key Enter")
+    r.send("key Down")
+    r.send("key Home")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert json.loads(r.send("thread ring"))["card"] == 1, r.send("thread ring")
+    assert r.reader()["scope"] == "This message", r.reader()["scope"]
+    r.shot("resize-ring-big")
+    r.send("resize 520 480")
+    time.sleep(0.6)
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    r.shot("resize-ring-small")
+    r.send("key s")
+    wait_for(lambda: r.keywords(M6), lambda k: k.get("$flagged") is True, timeout=5)
+    assert all(r.keywords(id).get("$flagged") is True for id in (M6, M7, M8)), [r.keywords(id) for id in (M6, M7, M8)]
+    r.send("key f")
+    body, times = forwarded_times(r)
+    assert times[M6] and not times[M7], (times, body[:300])
+
+
+def undo_singleton(r):
+    """Round 7 Medium 2: archive one of three, mark the older one left unread, archive it (the group
+    breaks to one message), Undo: it comes back one line and still unread."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    for _ in range(4):
+        if json.loads(r.send("thread ring"))["card"] == 0:
+            break
+        r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == 0
+    r.send("key e")
+    wait_for(r.shell, lambda s: [GROUP, 2] in s["list_similar"])
+    r.stack(2)
+    for _ in range(4):
+        if json.loads(r.send("thread ring"))["card"] == 0:
+            break
+        r.send("key Up")
+    ring = json.loads(r.send("thread ring"))
+    assert ring["on"] and ring["card"] == 0, ring
+    r.send("key Ctrl+U")
+    wait_for(lambda: r.keywords(M7), lambda k: k.get("$seen") is not True, timeout=5)
+    r.shot("singleton-unread")
+    r.send("key e")
+    wait_for(r.shell, lambda s: not any(g[0] == GROUP for g in s["list_similar"]))
+    r.send("key Ctrl+Z")
+    wait_for(r.shell, lambda s: [GROUP, 2] in s["list_similar"], timeout=10)
+    r.stack(2)
+    time.sleep(2.0)
+    assert r.keywords(M7).get("$seen") is not True, r.keywords(M7)
+    card = next(c for c in r.reader()["conv"]["cards"] if c["id"] == M7)
+    assert not card["open"], card
+    r.shot("singleton-undone")
+
+
+def source_banner_close(r):
+    """Round 7 Nonblocking 3: View source on the ringed m7, then a click on the banner's Close:
+    "This message" stays and Star takes m7 alone, as Escape and Back to message do."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    assert r.reader()["scope"] == "This message"
+    r.click_tool("More")
+    r.send("menu-pick View source")
+    wait_for(r.reader, lambda v: v["id"] == M7, timeout=10)
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    def close_rect(s):
+        for b in s.get("reader_banners") or []:
+            for a in b["actions"]:
+                if a["id"] == "close" and a["rect"]:
+                    return a["rect"]
+    x, y, w, h = wait_for(lambda: close_rect(r.shell()), lambda c: c, timeout=10)
+    r.send(f"click {x + w / 2} {y + h / 2}")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert not close_rect(r.shell()), "the source banner closed"
+    assert r.reader()["scope"] == "This message", r.reader()["scope"]
+    r.shot("banner-closed")
+    r.click_tool("Star")
+    assert r.keywords(M7).get("$flagged") is True
+    assert r.keywords(M6).get("$flagged") is not True and r.keywords(M8).get("$flagged") is not True
+
+
+def summary_mixed(r):
+    """Round 7 Nonblocking 4: a group of three and an ordinary conversation of three checked: the
+    summary counts 6 emails, as the Delete confirmation does."""
+    r.start()
+    avatar(r, GROUP)
+    avatar(r, "a0-inbox-m3")
+    s = wait_for(r.shell, lambda s: s["reader"] == "2 selected")
+    assert s.get("reader_emails") == 6, s.get("reader_emails")
+    r.shot("summary-6")
+
+
+def list_menu_newest(r):
+    """Round 7 Nonblocking 5: a group row's menu says Reply to newest, Reply all to newest and
+    Forward newest, and Forward newest quotes m6."""
+    r.start()
+    row = next(row for row in json.loads(r.send("list-rows")) if row["id"] == GROUP)
+    r.send(f"rclick {row['x'] + 160} {row['y'] + 27}")
+    menu = wait_for(lambda: r.reader()["menu"], lambda m: m, timeout=5)
+    assert menu[:3] == ["Reply to newest", "Reply all to newest", "Forward newest"], menu
+    r.shot("list-menu-newest")
+    res = r.send("menu-pick Forward newest")
+    assert res.startswith("ok"), res
+    body, times = forwarded_times(r)
+    assert times[M6] and not times[M7] and not times[M8], (times, body[:300])
+
+
+ROUND7 = [resize_ring, undo_singleton, source_banner_close, summary_mixed, list_menu_newest]
+
+
 ROUND6 = [keymenu_card, keymenu_group, sender_filter, sender_block, sender_contact, scroll_ring, group_answers_newest,
           undo_unread, undo_unread_conversation, undo_unread_unified, source_keeps_view, summary_counts_emails, demo_undo_card]
 
 
-SCENARIOS = ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
+SCENARIOS = ROUND7 + ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
              selection_bar_hold, conversation_ring, restore_key, palette_star_label, card_files,
              forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
              ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]

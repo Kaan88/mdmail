@@ -974,6 +974,8 @@ impl Shell {
             return;
         }
         let Some(m) = self.rx.msg.clone().filter(|_| self.reader.is_ready() && self.reader.guard.is_open(id)) else { return };
+        // where the keyboard was: the way back gives it back
+        self.rx.source_ring = Some((id.to_string(), self.reader.kb_focus && self.focus.is_focused(Fid::Reader)));
         let guard = self.reader.guard.clone();
         // the message's own login and account (a unified-inbox row of another login or a shared
         // account), never the active login's account
@@ -1020,6 +1022,14 @@ impl Shell {
 
     pub(super) fn close_reader_source(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if reader::close_source(false).is_none() { return false; }
+        // the one way back for Escape, More's Back to message and the banner's Close: the ring
+        // the source opened with comes back on its card (the banner's press took it away)
+        if let Some((id, true)) = self.rx.source_ring.take() {
+            if self.reader.guard.is_open(&id) && self.reader.conv.is_some() && self.focus_in_reader() {
+                self.reader.kb_focus = true;
+                self.focus.focus(Fid::Reader);
+            }
+        }
         if let Some(m) = self.rx.msg.as_ref() {
             let (text, _) = rp::body_of(m);
             // back to the message where the view was: the cards, the ring and the scroll stay

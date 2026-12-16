@@ -792,6 +792,9 @@ pub struct Mail {
     /// The date group (or unread-first section) header above the row.
     pub header: String,
     pub threads: i32,
+    /// How many emails the row stands for, as its actions take them: a conversation's every
+    /// message, a similar-emails group's every member's (the selection summary counts these).
+    pub emails: usize,
     pub flagged: bool,
     pub pinned: bool,
     pub answered: bool,
@@ -932,6 +935,7 @@ fn mail_row(st: &ListState, m: &Value, t: Option<DateTime<Local>>, header: &str,
         attach: crate::thread_rows::members(m).any(|m| m["hasAttachment"] == true),
         header: header.into(),
         threads: st.threads.get(m["__tkey"].as_str().or(m["threadId"].as_str()).unwrap_or("")).copied().unwrap_or(1) as i32,
+        emails: crate::thread_rows::members(m).count(),
         flagged: crate::thread_rows::any_keyword(m, "$flagged"),
         pinned: crate::thread_rows::any_keyword(m, "$pinned"),
         answered: crate::thread_rows::any_keyword(m, "$answered"),
@@ -1192,6 +1196,7 @@ fn render_runs(st: &ListState, shown: &[&Value], runs: &[std::ops::Range<usize>]
 /// member's tags once, in the order of the newest member that has each.
 fn fold_similar(row: &mut Mail, others: &[Mail]) {
     for o in others {
+        row.emails += o.emails;
         row.unread |= o.unread;
         row.flagged |= o.flagged;
         row.pinned |= o.pinned;

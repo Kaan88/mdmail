@@ -510,9 +510,15 @@ pub struct Rx {
     /// View source on a card: the card opened, its source shows once it has landed, and the
     /// reader comes back as it was (`SourceReturn`).
     pub(super) source_on_open: Option<SourceReturn>,
+    /// The message whose source shows and whether the keyboard's ring was on its conversation's
+    /// card when it opened: every way back (Escape, More's Back to message, the banner's Close)
+    /// gives the ring back (`close_reader_source`), a pointer press on the banner included.
+    pub(super) source_ring: Option<(String, bool)>,
     /// The reader scope a toolbar button's press began in (the press takes the ring away
     /// before the click lands): the click acts in it (`reader_tool`).
     pub(super) press_scope: Option<(Tool, ReaderScope)>,
+    /// The window changed size: the next layout checks the ring's card is still in view.
+    pub(super) ring_layout_check: bool,
     /// The scope the reader's More menu was opened in (`more_menu`): its rows act in it.
     pub(super) menu_scope: Option<ReaderScope>,
     /// The list's loaded length when the folded rows asked for the next page by themselves
@@ -2408,20 +2414,26 @@ impl Shell {
     pub(super) fn reader_scope(&self) -> Option<ReaderScope> {
         let open = self.command_reader_id()?.to_string();
         // (a ring whose card scrolled out of sight is no target: the toolbar never acts on it)
-        let ring = self.reader.kb_focus && self.focus.is_focused(super::Fid::Reader) && self.reader.ring_in_view();
         // the ring on a card, in any conversation: that message (the toolbar acts where the
         // keyboard is). On a folded divider ("2 more messages") there is no one message: a
         // similar-emails group's whole group, labelled so; a conversation's open message
-        if let Some(c) = self.reader.conv.as_ref().filter(|_| ring) {
-            if let crate::ui::thread_view::Entry::Card(i) = c.focus_entry() {
-                if let Some(k) = c.cards.get(i) { return Some(ReaderScope::Card(k.id.clone())); }
-            }
-        }
+        if let Some((_, id)) = self.ring_target() { return Some(ReaderScope::Card(id)); }
         if !self.group_stacked() { return Some(ReaderScope::Open(open)); }
         Some(match mail::similar_row_of(&open) {
             Some((row, n)) => ReaderScope::Group { frozen: mail::freeze(std::slice::from_ref(&row)), row, n },
             None => ReaderScope::Open(open),
         })
+    }
+
+    /// The card the keyboard's ring is on, as a target: the one resolver every reader path asks
+    /// (the toolbar, the keys, the keyboard menu, the palette, the answers). Only while the
+    /// keyboard is in the reader and the card is in view: a ring on a card that a scroll or a
+    /// smaller window took out of sight targets nothing. None on a divider too.
+    pub(super) fn ring_target(&self) -> Option<(usize, String)> {
+        if !self.reader.kb_focus || !self.focus.is_focused(super::Fid::Reader) || !self.reader.ring_in_view() { return None; }
+        let c = self.reader.conv.as_ref()?;
+        let crate::ui::thread_view::Entry::Card(i) = c.focus_entry() else { return None };
+        c.cards.get(i).map(|k| (i, k.id.clone()))
     }
 
     /// A similar-emails group is stacked in the reader: two or more of its cards show.
@@ -2498,9 +2510,13 @@ impl Shell {
         // the mockup's order (kit mail-context-menu): answer / mark / file / delete, Delete in the error ink
         let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         if one {
-            items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R").into());
-            items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into());
-            items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F").into());
+            // a similar-emails group's row answers its newest message, and says so (as the toolbar
+            // and the palette do for "All N")
+            let newest = from_list && mail::similar_row_of(&ids[0]).is_some();
+            let (reply, all, fwd) = if newest { ("&Reply to newest", "Reply &all to newest", "&Forward newest") } else { ("&Reply", "Reply &all", "&Forward") };
+            items.push(Item::new(d(Cmd::Compose(Kind::Reply)), reply).icon(icons::REPLY).hint("R").into());
+            items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), all).icon(icons::REPLY_ALL).hint("Shift+R").into());
+            items.push(Item::new(d(Cmd::Compose(Kind::Forward)), fwd).icon(icons::FWD).hint("F").into());
             // Sent mail: send it again, changed (Bulwark 1.22.2 #1781)
             if self.draft_is_ours(&ids[0]) && edit_as_new_offered(&mail::acting_role(self.open.as_deref().unwrap_or(mail::CONV), ids), &first) {
                 items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());

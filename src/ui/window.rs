@@ -2548,9 +2548,10 @@ impl Shell {
         self.reader.many_emails = self.selected_emails();
     }
 
-    /// The emails the selected rows stand for: a similar-emails group's row counts each message.
+    /// The emails the selected rows stand for, as their actions (and a confirmation) count them: a
+    /// similar-emails group's row each member, a conversation's row each of its messages.
     fn selected_emails(&self) -> usize {
-        self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i)).map(|r| r.similar_count().unwrap_or(1)).sum()
+        self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i)).map(|r| r.emails.max(1)).sum()
     }
 
     /// The list's selection changed: one message opens (with the pane on), several show their
@@ -5905,6 +5906,13 @@ impl Shell {
             if !self.focus.is_focused(Fid::Reader) { self.reader.kb_focus = false; }
             self.conv_motion(anim);
             crate::avatars::paint(crate::avatars::Surface::Reader, || rp::draw(p, &self.col, &m, f.reader, &mut self.reader, &look, &senders));
+            // the window changed size: a ringed card that the new layout put out of view loses
+            // the ring (the resolver already refuses it as a target; this takes the mark away)
+            if std::mem::take(&mut self.rx.ring_layout_check) && self.reader.kb_focus && !self.reader.ring_in_view() {
+                self.reader.kb_focus = false;
+                // drawn again: the toolbar's label and the card follow
+                post::hop(|_, cx| cx.request_redraw_all());
+            }
         }
         if !self.list_only() && !self.comp_full() {
             let hot = matches!(self.hover, Some(Target::ListGrip)) || self.list.dragging();
@@ -6296,6 +6304,8 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // a new window size: the ring's card is checked against the next layout
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.rx.ring_layout_check = true; }
         #[cfg(windows)]
         if matches!(event, Event::CloseRequested) && crate::platform::win::take_outbox_wake() {
             // A worker message must still run when the window is hidden or input is blocked.
@@ -7592,6 +7602,22 @@ mod tests {
         assert_eq!(sh.reader_scope_label().as_deref(), Some("This message"));
         assert!(!sh.reader_tool_state().0, "m7 alone is not starred");
         assert_eq!(sh.palette_mail_target(), Some((false, vec!["m7".to_string()])), "the palette's commands take the ring's card too");
+        // the ring's card out of view (a smaller window, a scroll): it is no target anywhere. The
+        // one resolver refuses it, so the keys (`ring_card`), the keyboard menu, the palette and
+        // the toolbar all take the group, as its label says
+        sh.reader.set_test_view(mdshared_ui::gfx::Rect::new(0.0, 0.0, 400.0, 200.0));
+        sh.reader.set_test_card_geometry(vec![(0, 0.0, 30.0, 60.0), (1, 400.0, 430.0, 600.0), (2, 610.0, 640.0, 700.0)]);
+        assert!(sh.reader.kb_focus && !sh.reader.ring_in_view());
+        assert_eq!(sh.ring_target(), None);
+        assert_eq!(sh.ring_card(), None, "a key never acts on a card that cannot be seen");
+        assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { .. })));
+        assert_eq!(sh.reader_scope_label().as_deref(), Some("All 3"));
+        assert_eq!(sh.palette_mail_target(), Some((false, vec!["m6".to_string(), "m7".to_string(), "m8".to_string()])));
+        // in view again (the window grew back): the card is the target again
+        sh.reader.set_test_card_geometry(vec![(0, 0.0, 30.0, 60.0), (1, 68.0, 98.0, 130.0), (2, 138.0, 170.0, 700.0)]);
+        assert_eq!(sh.ring_card(), Some((1, "m7".to_string())));
+        assert_eq!(sh.reader_scope(), Some(ReaderScope::Card("m7".into())));
+        sh.reader.set_test_card_geometry(Vec::new());
         assert!(sh.focus_in_reader());
         sh.focus.focus(Fid::ReaderTool(Tool::More));
         assert!(sh.focus_in_reader(), "a toolbar button is the reader's: closing it gives the list the keyboard");

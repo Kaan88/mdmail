@@ -1561,6 +1561,11 @@ impl Reader {
         self.geo.cards = cards;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_view(&mut self, view: Rect) {
+        self.geo.view = view;
+    }
+
     /// The ids of the expanded cards other than the open message's.
     pub fn other_open(&self) -> Vec<String> {
         let Some(c) = self.conv.as_ref() else { return Vec::new() };

@@ -290,12 +290,36 @@ pub struct Pool {
     /// Cards that left this conversation while it was shown (deleted, moved out of a group): one
     /// that comes back (Undo) returns as it was, one line, and is not marked read until opened.
     departed: HashSet<String>,
+    /// The reading the departed cards belong to (the open guard's revision and the open message):
+    /// kept while the same message stays open, through a group that broke to one message and
+    /// grew again (an Undo), and forgotten when another message opens.
+    departed_for: Option<(u64, String)>,
     /// The conversation is being fetched again (live), and another refresh was asked meanwhile.
     refreshing: bool,
     refresh_again: bool,
 }
 
 impl Pool {
+    /// The departed cards' memory for reading `session` (`departed_for`): another reading starts
+    /// it afresh, the same one keeps it.
+    fn departed_session(&mut self, session: (u64, String)) {
+        if self.departed_for.as_ref() != Some(&session) {
+            self.departed.clear();
+            self.departed_for = Some(session);
+        }
+    }
+
+    /// A card in `conv` that left while this message was shown and came back (an Undo) returns as
+    /// it was: one line, never expanded for being unread nor marked read until the user opens it,
+    /// and the ring not put on it.
+    fn collapse_returned(&self, conv: &mut Conv) {
+        if self.departed.is_empty() { return; }
+        for i in 0..conv.len() {
+            if i != conv.main && self.departed.contains(&conv.cards[i].id) { conv.open_quiet(i, false); }
+        }
+        if conv.cards.get(conv.focus).is_some_and(|k| self.departed.contains(&k.id)) { conv.focus = conv.main; }
+    }
+
     /// An explicit open (Enter) of a stack shown as a passive preview (its plan `Never`): read
     /// marks run from now, by the setting's delay. Cards already marked stay as they are.
     pub(super) fn wake_read_tracking(&mut self, plan: MarkRead) -> bool {
@@ -405,6 +429,10 @@ impl Shell {
         if let Some(saved) = saved { conv.restore_view(saved); }
         // the list's own message shows its body (a card opened from a ringed one stays open)
         conv.open_quiet(conv.main, true);
+        // the same reading (a group that broke to one message grew again, an Undo): the cards that
+        // left come back as they were, collapsed and unread, never opened (nor read) by themselves
+        self.rx.cards.departed_session((self.reader.guard.revision(), id.to_string()));
+        self.rx.cards.collapse_returned(&mut conv);
         if quiet {
             for i in 0..conv.len() {
                 if i != conv.main && conv.cards[i].away { conv.open_quiet(i, false); }
@@ -433,7 +461,6 @@ impl Shell {
         self.rx.cards.clear_read_visibility();
         self.rx.cards.unseen.clear();
         self.rx.cards.spare_after = None;
-        self.rx.cards.departed.clear();
         // not seen (the window hidden): the cards other than the list's message wait collapsed
         if !restoring && !self.conv_seen(cx) {
             let main = self.reader.conv.as_ref().map(|c| c.main).unwrap_or(0);
@@ -658,10 +685,11 @@ impl Shell {
     /// its More and the palette (`reading::ReaderScope::Card`). A wheel, a press in the reader
     /// (not on the toolbar) or the keyboard leaving the reader takes the ring away.
     pub(super) fn ring_card(&self) -> Option<(usize, String)> {
-        let c = self.reader.conv.as_ref().filter(|_| self.reader.kb_focus)?;
-        let crate::ui::thread_view::Entry::Card(i) = c.focus_entry() else { return None };
-        let k = c.cards.get(i).filter(|k| i != c.main && !k.draft)?;
-        Some((i, k.id.clone()))
+        // the one resolver (`ring_target`: the keyboard in the reader, the card in view), less the
+        // open message's own card and a draft
+        let (i, id) = self.ring_target()?;
+        let c = self.reader.conv.as_ref()?;
+        c.cards.get(i).filter(|k| i != c.main && !k.draft).map(|_| (i, id))
     }
 
     /// A mail key while the ring is on a card: answered or acted on for that message. True: taken.
@@ -980,7 +1008,9 @@ impl Shell {
         let seen = self.conv_seen(cx);
         let Some(c) = self.reader.conv.as_ref() else { return };
         let main = c.main;
-        let others: Vec<Card> = c.cards.iter().enumerate().filter(|(i, _)| *i != main).map(|(_, k)| k.clone()).collect();
+        // (a card that came back is no new mail: it neither grows in nor comes into view)
+        let departed = &self.rx.cards.departed;
+        let others: Vec<Card> = c.cards.iter().enumerate().filter(|(i, k)| *i != main && !departed.contains(&k.id)).map(|(_, k)| k.clone()).collect();
         let anim = cx.anim();
         for k in &others { anim.set(("thread-card", k.id.as_str()), 0.0f32); anim.set(("thread-row", k.id.as_str()), 0.0f32); }
         self.reader.open_scroll = false;
@@ -1026,6 +1056,12 @@ impl Shell {
             // no longer a group: its stack goes, the message shows on its own, then its own
             // conversation comes in if it has one
             self.reader.similar = false;
+            // the members that left are remembered for this reading: one brought back (an Undo)
+            // regrows the stack collapsed and unread (`conv_open`), as in a stack that stayed
+            if let Some(c) = self.reader.conv.as_ref() {
+                let gone = c.cards.iter().enumerate().filter(|&(i, _)| i != c.main).map(|(_, k)| k.id.clone());
+                self.rx.cards.departed.extend(gone);
+            }
             self.release_card_pages();
             self.reader.cards.clear();
             self.reader.conv = None;
@@ -2023,6 +2059,33 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 7: a group member that left (archived, deleted) while its message was read, and came
+    /// back by Undo after the group had broken to one message, regrows the stack collapsed and
+    /// unread: the departed memory outlives the singleton, keyed by the reading.
+    #[test]
+    fn a_member_brought_back_through_a_broken_group_returns_collapsed_and_unread() {
+        let card = |id: &str, at: &str, unread: bool| Card { id: id.into(), received: at.into(), unread, ..Default::default() };
+        let stack = || Conv::new(vec![card("m7", "2024-06-15T11:00:00Z", true), card("m6", "2024-06-15T12:00:00Z", false)], "m6");
+        let mut pool = Pool::default();
+        let reading = (7, "m6".to_string());
+        pool.departed_session(reading.clone());
+        // the group broke to one message (`similar_follow`): its other members are remembered
+        pool.departed.extend(["m7".to_string(), "m8".to_string()]);
+        // Undo: the stack grows again in the same reading (`conv_open`)
+        pool.departed_session(reading.clone());
+        let mut conv = stack();
+        assert!(conv.is_open(0) && conv.focus == 0, "an unread card would open, and take the ring, by itself");
+        pool.collapse_returned(&mut conv);
+        assert!(!conv.is_open(0), "the member that came back is one line, so it is not marked read");
+        assert!(conv.is_open(1) && conv.focus == conv.main);
+        assert!(conv.cards[0].unread);
+        // another reading (the same message opened again) starts the memory afresh
+        pool.departed_session((8, "m6".to_string()));
+        let mut conv = stack();
+        pool.collapse_returned(&mut conv);
+        assert!(conv.is_open(0), "new mail in a new reading opens as ever");
+    }
 
     /// M3: a page made again after a fallback is told its conversation mode and scroll again.
     #[test]
