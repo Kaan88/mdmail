@@ -593,8 +593,11 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
         let at = ml.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key} is on Message list"));
         ml.rows[..at].iter().rev().find(|r| r.kind == "section").map(|r| r.label.to_string()).unwrap_or_default()
     };
-    for key in ["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"] {
+    for key in ["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk"] {
         assert_eq!(section_of(&ml, key), "Deleting & archiving", "{key}");
+    }
+    for key in ["retentionTrashDays", "retentionJunkDays"] {
+        assert_eq!(section_of(&ml, key), "Retention", "{key}");
     }
     for key in ["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"] {
         assert_eq!(section_of(&ml, key), "Loading & search", "{key}");

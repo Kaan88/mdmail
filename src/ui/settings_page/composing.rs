@@ -486,16 +486,27 @@ mod tests {
     }
 
     /// `Page::draw_clear_of_popup`: with a drop-down or a template's menu open, every heading
-    /// clear of the popup keeps its title where it was and its icon, on Composing and on
-    /// Password & sign-in (whose overlay used to vanish with any popup).
+    /// clear of the popup keeps its title where it was and its icon, on Composing, on
+    /// Password & sign-in (whose overlay used to vanish with any popup), and on Message list and
+    /// Reading.
     #[test]
     fn page_overlays_keep_their_place_while_a_popup_is_open() {
         let _scope = settings::CacheScope::new();
         let mut gfx = Gfx::new();
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
-        for (name, opener) in [("composing", "writingLanguage"), ("composing", "server.tpl.edit:t1"), ("security", "test.choice")] {
-            let mut page = if name == "security" { security_page() } else { page() };
+        for (name, opener) in [("composing", "writingLanguage"), ("composing", "server.tpl.edit:t1"), ("security", "test.choice"),
+            (settings::page::MESSAGE_LIST, "searchDefaultScope"), (settings::page::READING, "markAsReadDelay")] {
+            let mut page = match name {
+                "security" => security_page(),
+                "composing" => page(),
+                tab => {
+                    let mut page = Page::new(false, settings::Account { email: "mail@kweb.ovh".into(), ..Default::default() });
+                    assert!(page.open_id(tab));
+                    page.load();
+                    page
+                }
+            };
             let closed = paint(&mut page, &mut gfx, w, h, false);
             let before = headings(&page, &closed, w, &pal);
             let i = page.row_by_key(page.tab_id(), opener).unwrap();
