@@ -311,6 +311,14 @@ planned, or delete it:
   the actions and formatting fit on one row each. The recipient fields and file list scroll independently,
   and the missing-recipient message and full draft save note each have room at 520 × 480.
 
+## Later (0.16.0 merges #83, #105, #107, 2026-12-16)
+
+- Servo (#83 review): SMEM-25 a "no free context" error on Linux is kept as a permanent web error; SMEM-26 quarantined contexts that were shared for a moment stay quarantined (at most 8); SMEM-27 a parked main message loses Ctrl+C (layers.rs, webview.rs); SMEM-28 the macOS memory sampler returns 0.
+- Servo on Linux: glibc keeps about 300 MiB of freed memory until trimmed; consider calling malloc_trim after views close.
+- Servo: the system-font cache still grows slightly over many open/close rounds.
+- Compose (#105): compact attachment cards can take the full width; the mockup puts two on a row.
+- Toolkit (#107): on tiled Linux windows the 8 px inner resize band can still take a press meant for an edge scrollbar; mdmail sets no no-resize areas.
+
 ## Later (white boxes review #104, 2026-12-16)
 
 - Settings: opening a folder's ⋯ menu can briefly hide wrapped descriptions further down the page, outside the menu (choice dropdowns are fixed).

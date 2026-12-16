@@ -19,6 +19,9 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Compose: a reply, forward or new message can move into a window of its own and back. Put back returns it under its original message, including one from a shared mailbox or All inboxes.
 - Settings: on the redesigned pages (Account, Password & sign-in, Folders & tags, Out of office, Calendar, Contacts and Filters) each section sits in one white rounded box, as on Appearance. Long descriptions wrap instead of being cut off, and on Account the buttons say what they do ("Switch account…", "Add a name…") instead of repeating your address.
 - Compose: pasted and dropped pictures appear in the body with Small, Medium, Full and Remove. Choose Code block from the style menu to keep indentation and line breaks in your draft and in the message you send.
+- Compose at the smallest window size (520 × 480): the composer keeps room to write, the recipient you are typing stays in view, and "Draft saved" shows in full.
+- Servo reader: memory no longer grows each time messages are opened and closed on Windows, and graphics memory is given back when a message closes.
+- Windows: the main window can be resized from just outside its left, right and bottom edges, so the edges no longer get in the way of the scrollbars.
 - Settings: each page says once, at the top, where its settings are stored: saved with your account, synced to your devices, or kept on this computer. Only settings stored somewhere else carry their own note.
 - Settings in a narrow window or at large text: the Filters heading and its buttons, the date and first-day choices on General, and the Filters reorder hint no longer overlap or get squeezed.
 - Assistant: in a narrow window, an action waiting for your approval opens where the message would, with the account, the full details and its own buttons, instead of being cut off. Back returns to your mail and keeps it waiting.
