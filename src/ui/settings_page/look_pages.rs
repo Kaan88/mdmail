@@ -21,7 +21,7 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
 }
 
 /// The Advanced pill after each such row's label (or section heading).
-pub(super) fn draw_badges(page: &Page, p: &mut Painter, pal: &Palette, body: Rect, popup: Option<Rect>) {
+pub(super) fn draw_badges(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
     if !matches!(page.tab_id(), settings::page::APPEARANCE | settings::page::ACCESSIBILITY) { return; }
     let clip = p.clip(body);
     for (i, row) in page.rows.iter().enumerate().filter(|(_, r)| advanced(r) && r.key != "menuShadow") {
@@ -38,8 +38,7 @@ pub(super) fn draw_badges(page: &Page, p: &mut Painter, pal: &Palette, body: Rec
             else if above > 0 { rect.right() - 14.0 }
             else { page.control_rect_of(i, None).map_or(rect.right(), |c| c.x) - 8.0 };
         let pill = Rect::new(x, y, width, 16.0);
-        // drawn while a menu is open too (headings keep their pill), but never over the menu
-        if x + width <= limit && !popup.is_some_and(|m| m.x < pill.right() && pill.x < m.right() && m.y < pill.bottom() && pill.y < m.bottom()) {
+        if x + width <= limit {
             p.rbox(pill, 4.0, pal.on);
             p.text(Face::Semibold, 10.0, x + 6.0, y + 8.0, "Advanced", pal.accent, width - 12.0);
         }

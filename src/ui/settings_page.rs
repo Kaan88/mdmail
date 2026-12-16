@@ -3862,8 +3862,7 @@ impl Page {
         if vacation && !self.dropdown_open() { self.vacation_draw(p, pal, body, m, lines_caret); }
         if security { self.draw_clear_of_popup(p, body, |p, area| security::draw_details(self, p, pal, area)); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
-        let popup = if self.dropdown_open() { self.choice_popup_rect(p, body) } else { None };
-        look_pages::draw_badges(self, p, pal, body, popup);
+        self.draw_clear_of_popup(p, body, |p, band| look_pages::draw_badges(self, p, pal, band));
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
         if plain_pages::handles(self.tab_id()) { self.draw_clear_of_popup(p, body, |p, area| plain_pages::draw_advanced_tags(self, p, pal, area)); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
