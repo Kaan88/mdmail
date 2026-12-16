@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Composing · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="composing" data-title="Composing">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Composing</h1>
+          <p>Set up writing, replies and checks before sending.</p>
+          <p class="r3-storage"><i class="ic ic-cloud" aria-hidden="true"></i><span>Saved with your account, synced to your devices.</span></p>
+          <label class="r3-state">Template server
+          <select data-state="Template server">
+            <option value="Available" selected>Available</option>
+            <option value="Empty">Empty</option>
+            <option value="Unavailable">Unavailable</option>
+            <option value="Signed out">Signed out</option>
+          </select>
+          </label>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-mail" aria-hidden="true"></i>Email templates</h2>
+              <p>Reusable messages you can insert from the composer.</p>
+              <span class="r3-scope"><i class="ic ic-cloud" aria-hidden="true"></i>Saved in your account’s Inbox metadata.</span>
+            </div>
+            <div class="act">
+              <span data-when="Template server=Available|Empty"><button class="btn std sm" type="button" data-open="template-editor">New template</button></span>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row" data-when="Template server=Available">
+              <div class="l">
+                <b>Project follow-up</b><span>Work · Follow-up on {{project}}</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="template-editor">Edit…</button><button class="btn std sm" type="button" data-open="delete-template">Delete…</button>
+              </div>
+            </div>
+            <div class="rd-row r3-empty" data-when="Template server=Unavailable">
+              This server keeps no metadata. Templates require Stalwart 1.0 or later.
+            </div>
+            <div class="rd-row r3-empty" data-when="Template server=Empty">
+              No templates yet.
+            </div>
+            <div class="rd-row r3-empty" data-when="Template server=Signed out">
+              Sign in to manage templates.
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-edit" aria-hidden="true"></i>Writing</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Plain text only</b><span>Write and send plain text, including replies, forwards and signatures.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Plain text only" data-key="plainTextMode">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Suggest text as you type</b><span>Suggest greetings, sign-offs and frequently used text. Press Tab to accept a suggestion or Esc to dismiss it. Frequent text and counts are backed up with Device sync.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Suggest text as you type" checked data-key="smartGreetingsEnabled">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-case" aria-hidden="true"></i>Proofreading</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Underline misspelled words</b><span>Use the device’s spell checker in your writing language. Right-click a word for suggestions.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Underline misspelled words" checked data-key="spellCheck">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Writing language</b><span>The language you usually write in. Proofreading and spell check use it.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Writing language" data-key="writingLanguage">
+                  <option value="Use system language">Use system language</option>
+                  <option value="English">English</option>
+                  <option value="German">German</option>
+                  <option value="French">French</option>
+                  <option value="Spanish">Spanish</option>
+                  <option value="Turkish">Turkish</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-undo" aria-hidden="true"></i>Replying</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Default reply mode</b><span>Choose the primary Reply action. Both options remain available in the message menu.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Default reply mode" data-key="defaultReplyMode">
+                  <option value="Reply">Reply</option>
+                  <option value="Reply all">Reply all</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Replies under the message</b><span>Open replies and forwards below the original message.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Replies under the message" checked data-key="replyUnderMessage">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Quick reply</b><span>Show the quick reply box below messages.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Quick reply" checked data-key="quickReplyEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Reply from the address it was sent to</b><span>Reply from the address the mail was sent to. Useful if you have several addresses.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Reply from the address it was sent to" data-key="autoSelectReplyIdentity">
+              </div>
+            </div>
+            <div class="rd-row" data-adv>
+              <div class="l">
+                <b>Received address matching<span class="tag-adv">Advanced</span></b><span>Use configured addresses only, or also use other addresses on your own domains as catch-all aliases.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Received address matching" data-key="replyIdentityMatch" data-dependency="autoSelectReplyIdentity=on">
+                  <option value="exact">Exact address only</option>
+                  <option value="domain" selected>Any address on my domains</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2>Signatures</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Signature on new mail</b><span>Insert the sending address’s signature in new messages. To edit its text, open Your addresses in Account.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Signature on new mail" checked data-key="signatureNewMailEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Signature on replies &amp; forwards</b><span>Automatically append your signature when replying to or forwarding a message. Turn off to send them without one.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Signature on replies &amp; forwards" checked data-key="signatureReplyForwardEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Signature position</b><span>Where to insert your signature in replies and forwards. Above the quoted text reads naturally as a closing for the reply; below keeps the original message contiguous.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Signature position" data-key="signaturePosition" data-dependency="signatureReplyForwardEnabled=on">
+                  <option value="above_quote">Before quoted text</option>
+                  <option value="below_quote" selected>After quoted text</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row" data-adv>
+              <div class="l">
+                <b>Signature delimiter<span class="tag-adv">Advanced</span></b><span>Prefix the signature with the standard &quot;-- &quot; delimiter line (RFC 3676). Turn off if you&#39;d rather flow straight from your message into the signature.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Signature delimiter" checked data-key="signatureSeparatorEnabled" data-dependency="signatureNewMailEnabled|signatureReplyForwardEnabled=on">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-clock" aria-hidden="true"></i>Before sending</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Undo send</b><span>Gives you a few seconds to take a message back after you press Send.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <select aria-label="Undo send" data-key="sendDelaySeconds">
+                  <option value="Off">Off</option>
+                  <option value="5 seconds" selected>5 seconds</option>
+                  <option value="10 seconds">10 seconds</option>
+                  <option value="20 seconds">20 seconds</option>
+                  <option value="30 seconds">30 seconds</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Attachment reminder</b><span>Warn before sending when your message mentions attachments but none are attached</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Attachment reminder" checked data-key="attachmentReminderEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Empty subject warning</b><span>Ask for confirmation before sending a message with no subject.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Empty subject warning" checked data-key="emptySubjectWarningEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Placeholder warning</b><span>Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], template fields left empty, or unfinished text like TODO or TBD.</span><span class="r3-scope"><i class="ic ic-monitor" aria-hidden="true"></i>Only on this computer</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Placeholder warning" checked data-key="placeholderWarningEnabled">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Archive after replying</b><span>When you reply to or forward a message in your Inbox, archive it once your message is sent.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Archive after replying" data-key="archiveAfterReply">
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>34 controls and actions</span></summary>
+          <p>src/settings.rs, src/app.rs, src/server_settings.rs and src/ui/settings_page/catalog.rs</p>
+          <ol>
+            <li>New template</li>
+            <li>Edit template</li>
+            <li>Delete template</li>
+            <li>Confirm template deletion</li>
+            <li>Cancel template deletion</li>
+            <li>Template name</li>
+            <li>Category</li>
+            <li>Subject</li>
+            <li>Rich text (HTML) body</li>
+            <li>Template body with placeholders</li>
+            <li>To</li>
+            <li>Cc</li>
+            <li>Bcc</li>
+            <li>Favourite</li>
+            <li>Save template or save changes</li>
+            <li>Cancel template editing</li>
+            <li>Plain text only</li>
+            <li>Suggest text as you type</li>
+            <li>Underline misspelled words</li>
+            <li>Writing language</li>
+            <li>Default reply mode</li>
+            <li>Replies under the message</li>
+            <li>Quick reply</li>
+            <li>Reply from the address it was sent to</li>
+            <li>Received address matching</li>
+            <li>Signature on new mail</li>
+            <li>Signature on replies &amp; forwards</li>
+            <li>Signature position</li>
+            <li>Signature delimiter</li>
+            <li>Undo send</li>
+            <li>Attachment reminder</li>
+            <li>Empty subject warning</li>
+            <li>Placeholder warning</li>
+            <li>Archive after replying</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>Template placeholders support dates, names, custom fields and default values. The editor shows a save error case. The template server picker shows capability states in this preview.</li>
+          </ul>
+        </details>
+      </div>
+      <dialog id="template-editor" aria-labelledby="template-editor-title" >
+        <h2 id="template-editor-title">New template</h2>
+        <div class="r3-form-grid">
+          <label class="r3-form-field"><span>Name</span><input class="r3-field" aria-label="Name" type="text" value="" data-template-field></label><label class="r3-form-field"><span>Category (optional)</span><input class="r3-field" aria-label="Category (optional)" type="text" value="" data-template-field></label><label class="r3-form-field"><span>Subject</span><input class="r3-field" aria-label="Subject" type="text" value="" data-template-field></label><label class="r3-form-field"><span>Rich text (HTML) body</span><input class="r3-switch" type="checkbox" role="switch" aria-label="Rich text (HTML) body" data-template-field data-template-html></label>
+        </div>
+        <label class="r3-form-field"><span>Body</span><textarea class="r3-field" rows="5" aria-label="Body" data-template-field></textarea></label>
+        <p class="muted">Placeholders: {{recipient_name}}, {{company}}, {{date}}, {{short_date}}, {{day}}, {{month}}, {{year}}, {{day_of_week}}, {{sender_name}}, or your own. Use {{name:default}} to set a default.</p>
+        <div class="r3-form-grid">
+          <label class="r3-form-field"><span>To</span><input class="r3-field" aria-label="To" type="text" value="" data-template-field></label><label class="r3-form-field"><span>Cc</span><input class="r3-field" aria-label="Cc" type="text" value="" data-template-field></label><label class="r3-form-field"><span>Bcc</span><input class="r3-field" aria-label="Bcc" type="text" value="" data-template-field></label><label class="r3-form-field"><span>Favourite</span><input class="r3-switch" type="checkbox" role="switch" aria-label="Favourite" data-template-field></label>
+        </div>
+        <p class="r3-inline-error" data-template-error hidden>Enter a template name.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn accent sm" type="button" data-template-save>Save template</button>
+        </div>
+      </dialog>
+      <dialog id="delete-template" aria-labelledby="delete-template-title" >
+        <h2 id="delete-template-title">Delete this template?</h2>
+        <p>Remove the saved template from this account.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn danger sm" type="button" data-close data-say="Template deleted in this preview." data-template-delete>Delete</button>
+        </div>
+      </dialog>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

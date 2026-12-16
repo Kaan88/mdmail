@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Privacy &amp; security · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="privacy" data-title="Privacy &amp; security">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Privacy &amp; security</h1>
+          <p>Control what messages can load and when mdmail sends receipts.</p>
+          <p class="r3-storage"><i class="ic ic-monitor" aria-hidden="true"></i><span>Kept on this computer.</span></p>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-shield" aria-hidden="true"></i>Images &amp; external content</h2>
+              <p>External images can tell senders when you read their mail.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Remote content</b><span>Choose when messages may load images and other content from the internet.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Remote content" data-key="externalContentPolicy">
+                  <option value="Ask first (blocked until you choose)">Ask first (blocked until you choose)</option>
+                  <option value="Always block (only trusted senders load)">Always block (only trusted senders load)</option>
+                  <option value="Always load">Always load</option>
+                </select>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Trusted senders</b><span>Images from these addresses always load. Edit one address per line.</span><span class="r3-scope"><i class="ic ic-contacts" aria-hidden="true"></i>Saved with your account when address book sync is on.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="trusted">Edit list…</button>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Sync with address book</b><span>Use the account’s Trusted Senders address book. If the server has no address books, the list stays on this computer.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Sync with address book" checked data-key="trustedSendersAddressBook">
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-mail" aria-hidden="true"></i>Read receipts</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Ask for a read receipt</b><span>Ask recipients of new messages to confirm they read them.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Ask for a read receipt" data-key="requestReadReceiptDefault">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Request delivery notifications by default</b><span>Request delivery notifications where the mail server offers them.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Request delivery notifications by default" data-key="requestDsnDefault">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Respond to read-receipt requests</b><span>What to do when an incoming message requests a receipt.</span>
+              </div>
+              <div class="c">
+                <select aria-label="Respond to read-receipt requests" data-key="readReceiptResponse">
+                  <option value="Ask each time">Ask each time</option>
+                  <option value="Always send">Always send</option>
+                  <option value="Never send">Never send</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </section>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-user" aria-hidden="true"></i>Sender pictures</h2>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Show sender logos</b><span>Show company website icons and BIMI logos when Remote content allows it. Looks up the sender&#39;s domain with the icon service and DNS.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show sender logos" data-key="senderFavicons">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Gravatar photos</b><span>Show Gravatar photos when Remote content allows it. Sends a hash of the address to gravatar.com.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Gravatar photos" data-key="gravatarAvatars">
+              </div>
+            </div>
+            <div class="rd-row" data-adv>
+              <div class="l">
+                <b>Show sender pictures in Spam<span class="tag-adv">Advanced</span></b><span>Allow contact photos and enabled web pictures in Spam. Remote content still controls web lookups.</span>
+              </div>
+              <div class="c">
+                <input class="r3-switch" type="checkbox" role="switch" aria-label="Show sender pictures in Spam" data-key="showAvatarsInJunk">
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Refresh sender icons</b><span>Clear the picture cache and reload pictures allowed by your settings.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Sender icons refreshed.">Refresh</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>12 controls and actions</span></summary>
+          <p>src/settings.rs, src/trustbook.rs, src/ui/settings_page.rs and src/ui/window/settings_view.rs</p>
+          <ol>
+            <li>Remote content policy</li>
+            <li>Trusted senders: open editor</li>
+            <li>Trusted senders: save</li>
+            <li>Trusted senders: cancel</li>
+            <li>Sync with address book</li>
+            <li>Ask for a read receipt</li>
+            <li>Request delivery notifications by default</li>
+            <li>Respond to read-receipt requests</li>
+            <li>Show sender logos</li>
+            <li>Gravatar photos</li>
+            <li>Show sender pictures in Spam</li>
+            <li>Refresh sender icons</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>The same editor saves to the address book or to the local list, depending on the switch and server capability. Its save and cancel apply to both paths.</li>
+            <li>Local privacy settings are shown with Files device sync off.</li>
+          </ul>
+        </details>
+      </div>
+      <dialog id="trusted" aria-labelledby="trusted-title" >
+        <h2 id="trusted-title">Trusted senders</h2>
+        <label class="r3-form-field"><span>One address per line</span><textarea class="r3-field" rows="5" aria-label="Trusted senders" >billing@example.test
+updates@example.test</textarea></label>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn accent sm" type="button" data-close data-say="Trusted senders saved." >Save</button>
+        </div>
+      </dialog>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>

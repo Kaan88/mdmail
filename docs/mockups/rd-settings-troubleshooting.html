@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Troubleshooting · mdmail Settings</title>
+    <link rel="stylesheet" href="tokens.css">
+    <link rel="stylesheet" href="icons.css">
+    <link rel="stylesheet" href="kit.css">
+    <link rel="stylesheet" href="rd.css">
+    <link rel="stylesheet" href="rd-settings-r3.css">
+  </head>
+  <body class="round-three" data-kind="settings" data-active="trouble" data-title="Troubleshooting">
+    <template id="page">
+      <div class="rd-col">
+        <header class="rd-head">
+          <h1>Troubleshooting</h1>
+          <p class="r3-storage"><i class="ic ic-monitor" aria-hidden="true"></i><span>These actions work on this computer’s cached data and settings.</span></p>
+          <label class="r3-state">Settings file
+          <select data-state="Settings file">
+            <option value="Working" selected>Working</option>
+            <option value="Write failed">Write failed</option>
+          </select>
+          </label>
+        </header>
+        <section class="rd-sec">
+          <header>
+            <div class="t">
+              <h2><i class="ic ic-lightning" aria-hidden="true"></i>Fix problems</h2>
+              <p>Use these actions if mail, contacts or settings look out of date.</p>
+            </div>
+          </header>
+          <div class="set-card rd-rows">
+            <div class="rd-row">
+              <div class="l">
+                <b>Refresh cached data</b><span>Reload contacts, calendars and folders from the server. You stay signed in.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-say="Cached data refreshed in this preview.">Refresh</button>
+              </div>
+            </div>
+            <div class="rd-row" data-when="Settings file=Write failed">
+              <div class="l">
+                <b>Save settings again</b><span>The last change could not be written to the settings file. Try saving again.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-retry-settings>Save</button>
+              </div>
+            </div>
+            <div class="rd-row">
+              <div class="l">
+                <b>Reset settings</b><span>Restore default settings. Your mail stays on the server.</span>
+              </div>
+              <div class="c">
+                <button class="btn std sm" type="button" data-open="reset-settings">Reset…</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <details class="set-card r3-inventory">
+          <summary>Feature inventory <span>5 controls and actions</span></summary>
+          <p>src/settings.rs and src/ui/window/settings_view.rs</p>
+          <ol>
+            <li>Refresh cached data</li>
+            <li>Save settings again after a write failure</li>
+            <li>Reset settings</li>
+            <li>Confirm reset</li>
+            <li>Cancel reset</li>
+          </ol>
+          <ul class="r3-variants">
+            <li>The merged app omits a storage statement on this action-only page. The mockup identifies the data these tools act on.</li>
+          </ul>
+        </details>
+      </div>
+      <dialog id="reset-settings" aria-labelledby="reset-settings-title" >
+        <h2 id="reset-settings-title">Reset all settings?</h2>
+        <p>This restores the defaults and turns Settings sync back on. Other devices can receive the defaults on their next sync.</p>
+        <div class="r3-actions">
+          <button class="btn std sm" type="button" data-close>Cancel</button><button class="btn danger sm" type="button" data-close data-say="Settings reset in this preview." >Reset</button>
+        </div>
+      </dialog>
+    </template>
+    <script src="rd.js"></script>
+    <script src="rd-settings-r3.js"></script>
+  </body>
+</html>
