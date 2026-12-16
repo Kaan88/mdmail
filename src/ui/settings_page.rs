@@ -29,6 +29,7 @@ mod account;
 mod ai_split;
 pub(in crate::ui) mod calendar;
 mod catalog;
+mod composing;
 pub(crate) mod contacts;
 mod filters;
 pub(crate) mod folders;
@@ -607,7 +608,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
         settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
         settings::page::READING => "Opening messages, attachments and downloads.",
-        settings::page::COMPOSING => "Writing, replying, sending and templates.",
+        settings::page::COMPOSING => "Set up writing, replies and checks before sending.",
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
         settings::page::VACATION => "Set an automatic reply and forward mail while you’re away.",
         settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
@@ -1101,6 +1102,7 @@ impl Page {
         if id == settings::page::CONTACTS {
             rows = self.contacts_rows(rows, &s);
         }
+        if id == settings::page::COMPOSING { composing::prepare_rows(&mut rows, self.srv.is_none()); }
         let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
             self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
         let sync_account = scopes.sync_account_label(self.login.as_deref(), &self.account.email);
@@ -1225,6 +1227,7 @@ impl Page {
                 settings::page::FOLDERS => folders::hide_advanced(&mut rows),
                 settings::page::VACATION => vacation::hide_advanced(&mut rows),
                 settings::page::CALENDAR => calendar::hide_advanced(&mut rows),
+                settings::page::COMPOSING => composing::hide_advanced(&mut rows),
                 _ => {}
             }
         }
@@ -1499,6 +1502,7 @@ impl Page {
             settings::page::VACATION => vacation::COLUMN,
             settings::page::CALENDAR => calendar::COLUMN,
             settings::page::FILTERS => filters::COLUMN,
+            settings::page::COMPOSING => composing::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -2071,6 +2075,8 @@ impl Page {
                     if let Some(controls) = self.folder_controls(row) { c = controls; }
                 } else if self.tab_id() == settings::page::CALENDAR {
                     if let Some(controls) = self.calendar_controls(row) { c = controls; }
+                } else if self.tab_id() == settings::page::COMPOSING {
+                    if let Some(controls) = composing::controls(row) { c = controls; }
                 }
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
@@ -2102,6 +2108,7 @@ impl Page {
             }
         }
         if self.tab_id() == settings::page::CALENDAR { self.calendar_decorate(); }
+        if self.tab_id() == settings::page::COMPOSING { composing::decorate(self); }
         if let Some(i) = self.rows.iter().position(|row| row.key == "readReceiptResponse") {
             let id = self.control_id(i);
             if self.wrapped_for("readReceiptResponse").is_some_and(|layout| layout.dropdown) { self.form.show_as_dropdown(id); }
@@ -2569,6 +2576,7 @@ impl Page {
                 if self.tab_id() == settings::page::CONTACTS && contacts::custom_action(r) {
                     return contacts::action(r, press.map(|p| (p.slot, p.item)));
                 }
+                if let Some(act) = composing::action(r, press) { return act; }
                 match r.kind.as_str() {
                     "textarea" | "details" | "filter-code" => {
                         if r.key == filters::CODE { self.filters.invalidate(false); }
@@ -3860,6 +3868,7 @@ impl Page {
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
         if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
+        if self.tab_id() == settings::page::COMPOSING && !self.dropdown_open() { composing::draw(self, p, pal, body); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, self.window_rect(super::caret::clip(r, body))); }
@@ -3898,7 +3907,8 @@ impl Page {
     fn boxed_page(&self) -> bool {
         matches!(self.tab_id(), settings::page::ACCOUNT | settings::page::SECURITY
             | settings::page::FOLDERS | settings::page::VACATION | settings::page::CALENDAR
-            | settings::page::CONTACTS | settings::page::FILTERS)
+            | settings::page::CONTACTS | settings::page::FILTERS
+            | settings::page::COMPOSING)
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -7803,7 +7813,8 @@ b@x.org
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let (w, h) = (580, 2400);
         for tab in [settings::page::ACCOUNT, settings::page::SECURITY, settings::page::FOLDERS,
-            settings::page::VACATION, settings::page::CALENDAR, settings::page::CONTACTS, settings::page::FILTERS]
+            settings::page::VACATION, settings::page::CALENDAR, settings::page::CONTACTS, settings::page::FILTERS,
+            settings::page::COMPOSING]
         {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 let mut page = white_boxes_fixture_page(tab);
@@ -7937,6 +7948,7 @@ b@x.org
             settings::page::CALENDAR,
             settings::page::CONTACTS,
             settings::page::FILTERS,
+            settings::page::COMPOSING,
         ];
         for &tab in &pages {
             for &(w, h) in &[(1280u32, 800u32), (520u32, 480u32)] {

@@ -632,6 +632,20 @@ fn font_size_choice(v: Option<&Value>) -> &'static str {
 
 fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
 
+/// Settings > Composing's row descriptions, as the approved round 3 page words them. The spell
+/// check and suggestion rows still say what Device sync backs up (reviews 42-05, 42-09).
+fn composing_desc(key: &str) -> Option<String> {
+    Some(match key {
+        "plainTextMode" => "Write and send plain text, including replies, forwards and signatures.".into(),
+        "smartGreetingsEnabled" => "Suggest greetings, sign-offs and frequently used text. Press Tab to accept a suggestion or Esc to dismiss it. Frequent text and counts are backed up with Device sync.".into(),
+        "spellCheck" => format!("Use {} in your writing language. Right-click a word for suggestions. Your dictionary and learned names are backed up with Device sync.", crate::platform::spell_engine_name()),
+        "replyUnderMessage" => "Open replies and forwards below the original message.".into(),
+        "replyIdentityMatch" => "Use configured addresses only, or also use other addresses on your own domains as catch-all aliases.".into(),
+        "signatureNewMailEnabled" => "Insert the sending address\u{2019}s signature in new messages. To edit its text, open Your addresses in Account.".into(),
+        _ => return None,
+    })
+}
+
 /// The Email tags section's new-tag rows (Settings > Folders): the name typed and its colour,
 /// and the button that makes the tag.
 pub const TAG_NEW_NAME: &str = "tag.new.name";
@@ -840,10 +854,11 @@ const READING: [Group; 4] = [
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
     ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
 ];
-const COMPOSING: [Group; 4] = [
+const COMPOSING: [Group; 5] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled"]),
     ("Proofreading", "", &["spellCheck", "writingLanguage"]),
-    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
+    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
+    ("Signatures", "", &["signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "archiveAfterReply"]),
 ];
 const NOTIFICATIONS: [Group; 5] = [
@@ -1631,7 +1646,7 @@ impl Settings {
                     out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
                 }
                 if tab == "composing" {
-                    out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
+                    out.push(sel_pref("defaultReplyMode", "Default reply mode", "Choose the primary Reply action. Both options remain available in the message menu."));
                 }
                 if tab == "notifications" {
                     out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device. Turning it off also silences their sounds here.", self.bool(crate::notify::DEVICE_KEY, true)));
@@ -1724,9 +1739,10 @@ impl Settings {
             }
         }
         if tab == page::COMPOSING {
-            // the signature text is edited with its address, on Account (lane 4)
-            if let Some(r) = out.iter_mut().find(|r| r.key == "signatureNewMailEnabled") {
-                r.desc = format!("{} Edit a signature's text with its sending address in Account > Your addresses.", r.desc).trim().to_string();
+            // the round 3 page's wording (docs/mockups/rd-settings-composing.html); the signature
+            // text is edited with its address, on Account (lane 4)
+            for r in out.iter_mut() {
+                if let Some(desc) = composing_desc(&r.key) { r.desc = desc; }
             }
         }
         out
