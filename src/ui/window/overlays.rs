@@ -241,12 +241,16 @@ impl Shell {
         let from_list = self.mail_commands_use_list();
         let cur = self.targets(from_list);
         let message = super::reading::menu_message(&cur, mail::email, self.rx.msg.as_deref());
-        let flagged = message.as_ref().is_some_and(|m| {
-            if from_list { crate::thread_rows::any_keyword(m, "$flagged") } else { m["keywords"]["$flagged"] == true }
-        });
-        let unread = message.as_ref().is_some_and(|m| {
-            if from_list { crate::thread_rows::unread(m) } else { m["keywords"]["$seen"] != true }
-        });
+        // the labels say what the commands do: the list's first row as a whole (`row_view`), or
+        // the reader's scope (a whole group, the ring's card) as its toolbar reads it
+        let scope = if from_list { None } else { self.reader_scope() };
+        let (flagged, unread) = match &scope {
+            Some(scope) => { let (f, u, _) = self.scope_state(scope); (f, u) }
+            None => {
+                let row = cur.first().and_then(|i| mail::row_view(i));
+                (row.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, "$flagged")), row.as_ref().is_some_and(crate::thread_rows::unread))
+            }
+        };
         let role = self.acting_role(&cur);
         let settings_open = self.view == RailItem::Settings && self.settings_page.is_some();
         let settings_tabs: Vec<(String, String)> = self.settings_page.as_ref()
@@ -534,10 +538,11 @@ impl Shell {
         let from_list = self.mail_commands_use_list();
         match id {
             "mail:expand-all" | "mail:collapse-all" if self.reader_shown() => self.conv_all(cx, id == "mail:expand-all"),
-            "mail:reply" => self.compose(cx, crate::ui::actions::Kind::Reply, from_list),
-            "mail:reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, from_list),
-            "mail:forward" => self.compose(cx, crate::ui::actions::Kind::Forward, from_list),
-            "mail:archive" => self.command_mail_action(cx, if self.mail_action_folder() == mail::SEARCH { super::reading::SLOT } else { "archive" }),
+            "mail:reply" => self.command_compose(cx, crate::ui::actions::Kind::Reply),
+            "mail:reply-all" => self.command_compose(cx, crate::ui::actions::Kind::ReplyAll),
+            "mail:forward" => self.command_compose(cx, crate::ui::actions::Kind::Forward),
+            // the Archive slot, as the reader's button (Restore in Trash, Move to Inbox in Archive)
+            "mail:archive" => self.command_mail_action(cx, if !from_list || self.mail_action_folder() == mail::SEARCH { super::reading::SLOT } else { "archive" }),
             "mail:delete" => self.command_mail_action(cx, "delete"),
             "mail:read" => self.command_mail_action(cx, "read!"),
             "mail:unread" => self.command_mail_action(cx, "unread!"),
@@ -743,6 +748,16 @@ impl Shell {
             RailItem::Admin => keys::Place::Admin,
             RailItem::Settings => keys::Place::Settings,
             _ => keys::Place::Mail,
+        }
+    }
+
+    /// An answer from the palette or a Ctrl chord: the list's row, or the reader's scope's message
+    /// (the ring's card), as the reader's own keys answer (`scope_compose`).
+    fn command_compose(&mut self, cx: &mut Cx<'_, Msg>, kind: crate::ui::actions::Kind) {
+        let from_list = self.mail_commands_use_list();
+        match self.reader_scope().filter(|_| !from_list) {
+            Some(scope) => self.scope_compose(cx, &scope, kind),
+            None => self.compose(cx, kind, from_list),
         }
     }
 

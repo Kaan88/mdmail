@@ -1194,6 +1194,14 @@ impl Reader {
     }
 
     /// The expanded card whose text (a card drawn as text, not in a page) is under a point.
+    /// The conversation card under a point (its header, a collapsed row, its body), by index.
+    pub fn card_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.geo.view.contains(x, y) { return None; }
+        let (_, cy) = self.scroll.to_content(self.geo.view, x, y)?;
+        let cy = cy as f32;
+        self.geo.cards.iter().find(|&&(_, top, _, bottom)| cy >= top && cy < bottom).map(|&(i, ..)| i)
+    }
+
     pub fn card_text_at(&self, x: f32, y: f32) -> Option<String> {
         let (cx, cy) = self.scroll.to_content(self.geo.view, x, y)?;
         let (id, _) = self.geo.card_bodies.iter().find(|(_, r)| r.contains(cx as f32, cy as f32))?;
@@ -4312,6 +4320,21 @@ mod tests {
         assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["5"], "the main message obeys the same viewport rule");
         rd.conv.as_mut().unwrap().open_quiet(5, false);
         assert!(rd.visible_unread_cards().next().is_none());
+    }
+
+    #[test]
+    fn a_point_on_a_card_names_that_card() {
+        let mut rd = Reader::new();
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 300.0);
+        rd.scroll.set_view((350.0, 300.0));
+        rd.scroll.set_content((350.0, 600.0));
+        rd.geo.cards = vec![(0, 0.0, 30.0, 40.0), (1, 48.0, 78.0, 88.0), (2, 96.0, 140.0, 500.0)];
+        assert_eq!(rd.card_at(200.0, 80.0 + 60.0), Some(1), "a collapsed card's row");
+        assert_eq!(rd.card_at(200.0, 80.0 + 100.0), Some(2), "the open card's header");
+        assert_eq!(rd.card_at(200.0, 80.0 + 44.0), None, "the gap between cards");
+        assert_eq!(rd.card_at(50.0, 80.0 + 60.0), None, "outside the reader");
+        rd.scroll.set_offset((0.0, 40.0));
+        assert_eq!(rd.card_at(200.0, 80.0 + 20.0), Some(1), "scrolled: content follows the scroll");
     }
 
     #[test]

@@ -963,6 +963,13 @@ impl Shell {
     }
 
     pub(super) fn reader_source(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        // a card of the conversation (the ring's, from More): it becomes the open message, and its
+        // source shows once it has landed (`message_landed`)
+        if !self.reader.guard.is_open(id) && self.card_is_here(id) {
+            self.rx.source_on_open = Some(id.to_string());
+            self.open_message(cx, id);
+            return;
+        }
         let Some(m) = self.rx.msg.clone().filter(|_| self.reader.is_ready() && self.reader.guard.is_open(id)) else { return };
         let guard = self.reader.guard.clone();
         // the message's own login and account (a unified-inbox row of another login or a shared
@@ -1036,10 +1043,13 @@ impl Shell {
     }
 
     pub(super) fn reader_files(&mut self, cx: &mut Cx<'_, Msg>, id: &str, index: Option<usize>) {
-        let Some(m) = self.rx.msg.as_ref().filter(|_| self.reader.is_ready() && self.reader.guard.is_open(id)) else { return };
+        // the open message, or a card of its conversation (the ring's, from More): its own file
+        let m = if self.reader.guard.is_open(id) { self.rx.msg.as_deref().cloned().filter(|_| self.reader.is_ready()) }
+            else if index.is_none() { self.scope_message(id) } else { None };
+        let Some(m) = m else { return };
         let file = match index {
             Some(i) => self.att_value(i),
-            None => Some(json!({"name": reader::eml_export_name(m), "type": "message/rfc822", "blobId": m["blobId"]})),
+            None => Some(json!({"name": reader::eml_export_name(&m), "type": "message/rfc822", "blobId": m["blobId"]})),
         };
         let Some(file) = file else { return };
         let at = self.pointer;
@@ -1073,7 +1083,7 @@ impl Shell {
     }
 
     pub(super) fn reader_save_file(&mut self, id: &str, file: Value, account: String, draft: bool, parent: Option<String>) {
-        if !self.reader.guard.is_open(id) { return; }
+        if !self.reader.guard.is_open(id) && !self.card_is_here(id) { return; }
         if self.demo { self.status = "Saved to Files (demo).".into(); return; }
         let Session::Live { client, .. } = &self.session else { return };
         // read through the message's own login and account, filed in the active login's Files

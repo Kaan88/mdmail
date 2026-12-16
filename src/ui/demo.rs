@@ -156,9 +156,11 @@ fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn seed(account: usize, mailbox: &str, k: usize, salt: u64) -> u64 {
+/// A fixture hash (not cryptography): the same made-up numbers for message `k` of a folder each
+/// run, one `stream` of them per property (read state, age, the rest).
+fn seed(account: usize, mailbox: &str, k: usize, stream: u64) -> u64 {
     let h = mailbox.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    mix(h ^ mix(account as u64 + 1) ^ mix(k as u64 ^ (salt << 40)))
+    mix(h ^ mix(account as u64 + 1) ^ mix(k as u64 ^ (stream << 40)))
 }
 
 fn pick<'a>(list: &[&'a str], n: u64) -> &'a str { list[(n % list.len() as u64) as usize] }

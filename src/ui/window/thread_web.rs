@@ -648,9 +648,9 @@ impl Shell {
     }
 
     /// The card the keyboard's ring is on, when it is not the list's own message: the action keys
-    /// (r, Shift+R, f, e, #, u, s, !, v, l) act on it while the ring shows; the mouse (toolbar,
-    /// palette) always acts on the open message. A wheel, a press or the keyboard leaving the
-    /// reader takes the ring away.
+    /// (r, Shift+R, f, e, #, u, s, !, v, l) act on it while the ring shows, and so do the toolbar,
+    /// its More and the palette (`reading::ReaderScope::Card`). A wheel, a press in the reader
+    /// (not on the toolbar) or the keyboard leaving the reader takes the ring away.
     pub(super) fn ring_card(&self) -> Option<(usize, String)> {
         let c = self.reader.conv.as_ref().filter(|_| self.reader.kb_focus)?;
         let crate::ui::thread_view::Entry::Card(i) = c.focus_entry() else { return None };
@@ -682,7 +682,10 @@ impl Shell {
             Some(crate::ui::actions::Do::Mail(a)) => {
                 // the card's own menu says Not spam for a message in Junk; so does its `!`
                 let a = mail::spam_action(&a, &mail::message_role(&id)).to_string();
-                self.card_act(cx, vec![id], &a)
+                // E is the card's own Archive slot (Restore in Trash, Move to Inbox in Archive), as
+                // its toolbar button says
+                let a = if a == "archive" { super::reading::SLOT } else { a.as_str() };
+                self.act_scope(cx, super::reading::ReaderScope::Card(id), a);
             }
             None => return false,
         }
@@ -725,9 +728,13 @@ impl Shell {
 
     /// Card `i`'s ⋯ menu: what the message's context menu does, for that message, and the whole
     /// conversation's Expand all / Collapse all.
-    pub(super) fn card_menu(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+    pub(super) fn card_menu(&mut self, cx: &mut Cx<'_, Msg>, i: usize) { self.card_menu_at(cx, i, None) }
+
+    /// Card `i`'s menu, under its ⋯ or at a point (a right-click on the card).
+    pub(super) fn card_menu_at(&mut self, cx: &mut Cx<'_, Msg>, i: usize, at: Option<(f32, f32)>) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|k| k.id.clone()) else { return };
         let r = self.reader.part_rect(rp::Part::CardMore(i as u16)).unwrap_or_default();
+        let at = at.unwrap_or((r.x, r.bottom()));
         let m = self.card_message(&id).unwrap_or_default();
         let unread = m["keywords"]["$seen"].as_bool() != Some(true);
         let flagged = m["keywords"]["$flagged"].as_bool() == Some(true);
@@ -758,7 +765,7 @@ impl Shell {
             ));
         }
         self.set_menu_targets(vec![id], false);
-        self.menu = Some(WinMenu::tree(nodes, (r.x, r.bottom()), 220.0, cx.high_contrast()));
+        self.menu = Some(WinMenu::tree(nodes, at, 220.0, cx.high_contrast()));
         cx.request_redraw_all();
     }
 

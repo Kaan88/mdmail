@@ -36,13 +36,15 @@ def sidebar_confirmation(review):
         review.send(f"rclick {row['x'] + 70} {row['y'] + row['h'] / 2}")
         review.send("menu-pick Mark all as read")
 
+    # the demo's own unread count (it changes with the fixtures), not a number written here
+    unread = json.loads(review.send("shell"))["accounts"][0]["unread"]
     mark_inbox()
     review.send("sleep 0.7")
     review.shot("PR64-36")
     if BEFORE:
         assert ask(review) is None
     else:
-        assert ask(review) == "Mark 23 messages as read?", ask(review)
+        assert ask(review) == f"Mark {unread} messages as read?", (ask(review), unread)
         review.send("fask no")
         mark_inbox()
         review.send("fask yes")

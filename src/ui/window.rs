@@ -937,8 +937,15 @@ impl Shell {
         self.reader.guard.current().filter(|_| self.reader_shown())
     }
 
+    /// Where the mail commands (the palette, the Ctrl chords) act: the list's selection or checks
+    /// when the list is all there is or it has the keyboard; else the reader's scope.
     fn mail_commands_use_list(&self) -> bool {
-        self.list_shown() && !self.reader_shown()
+        self.list_shown() && (!self.reader_shown() || self.list_has_keyboard())
+    }
+
+    /// The keyboard is on the message list (its rows, its head, a row's actions).
+    fn list_has_keyboard(&self) -> bool {
+        matches!(self.focus.focused(), Some(Fid::List | Fid::ListHead(_) | Fid::RowActions))
     }
 
     /// The displayed account keeps its workers through a pending switch. Completion can
@@ -5009,12 +5016,6 @@ impl Shell {
                 Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); "ok".into() }
                 _ => "usage: account N".into(),
             },
-            // menu-pick LABEL: the open menu's row with that label, as a click on it chooses it
-            "menu-pick" if !rest.is_empty() => {
-                let pick = self.menu.as_ref().and_then(|m| m.root().items.iter()
-                    .find(|i| i.label.replace('&', "") == rest.trim() && i.enabled).map(|i| i.id.clone()));
-                match pick { Some(p) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) } None => format!("no item {rest}") }
-            }
             "menu" => {
                 let r = if self.folded() || !self.show_head || rest == "rail" {
                     self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
@@ -6720,6 +6721,12 @@ impl App for Shell {
                 };
                 // a row's button ("Archive all 2") acts on the messages the row stood for at the press
                 self.rx.pressed_frozen = self.rx.pressed_row.as_ref().map(|id| mail::freeze(std::slice::from_ref(id))).unwrap_or_default();
+                // the selection bar's (or the selection summary's) buttons act on the selection as
+                // it was at the press, and its groups as they were
+                self.rx.pressed_sel = match t {
+                    Some(Target::ListHead(HeadPart::Sel(_)) | Target::Part(rp::Part::Sel(_))) => { let ids = self.targets(true); Some((mail::freeze(&ids), ids)) }
+                    _ => None,
+                };
                 self.hover = t;
                 // a press anywhere but the search field takes the keyboard from it
                 if self.focus.is_focused(Fid::Search) && t != Some(Target::Search) { self.focus.blur(); }
@@ -6819,6 +6826,13 @@ impl App for Shell {
                         self.engage_reader();
                         self.body_text_menu(cx, (x, y), false);
                     }
+                    // a card of the conversation other than the open message (its header, a collapsed
+                    // row, its edges): that card's own menu, as its ⋯ opens it
+                    _ if self.reader_shown() && self.reader.card_at(x, y).is_some_and(|i| self.reader.conv.as_ref().is_some_and(|c| c.main != i)) => {
+                        self.focus.focus(Fid::Reader);
+                        self.engage_reader();
+                        if let Some(i) = self.reader.card_at(x, y) { self.card_menu_at(cx, i, Some((x, y))); }
+                    }
                     _ if self.reader_shown() && f.reader.contains(x, y) && self.reader.is_ready() => {
                         self.focus.focus(Fid::Reader);
                         self.engage_reader();
@@ -6849,12 +6863,14 @@ impl App for Shell {
                         if matches!(t, Target::ListRow(_)) { self.open_full(cx); }
                         // the row's group grew, shrank or formed while the button was held
                         else if matches!(t, Target::RowControl(..)) && !mail::frozen_holds(&self.rx.pressed_frozen) { self.group_changed(cx); }
+                        else if self.rx.pressed_sel.as_ref().is_some_and(|(frozen, ids)| self.targets(true) != *ids || !mail::frozen_holds(frozen)) { self.group_changed(cx); }
                         else { self.activate(cx, t); }
                     }
                     cx.request_redraw_all();
                 }
                 self.rx.pressed_row = None;
                 self.rx.pressed_frozen = Default::default();
+                self.rx.pressed_sel = None;
             }
             // the sign-in card scrolls in a window too short for it
             Event::Wheel { dy, .. } if self.signed_out() => {
@@ -7570,7 +7586,13 @@ mod tests {
         assert!(sh.focus_in_reader());
         sh.focus.focus(Fid::ReaderTool(Tool::More));
         assert!(sh.focus_in_reader(), "a toolbar button is the reader's: closing it gives the list the keyboard");
+        // the keyboard on the list: the palette and the chords take the list's rows, not the reader
+        sh.focus.focus(Fid::List);
+        assert!(sh.mail_commands_use_list(), "the list has the keyboard");
         sh.focus.focus(Fid::Reader);
+        assert!(!sh.mail_commands_use_list());
+        // the ring's card's one-message rows serve the card: its own message
+        assert_eq!(sh.scope_message("m7").map(|m| m["id"].clone()), Some(json!("m7")));
         // a pointer press on Archive keeps the ring (scope, label and toolbar stay through the
         // release) and its click acts on m7 alone
         sh.press_began(Target::Tool(Tool::Archive));
@@ -7593,6 +7615,15 @@ mod tests {
         while !matches!(conv.focus_entry(), crate::ui::thread_view::Entry::More { .. }) { assert!(conv.step(false), "a divider above"); }
         sh.reader.conv = Some(conv);
         assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { .. })), "never the open message for a divider");
+        // an ordinary conversation: the ring's card is the scope too (the toolbar acts where the
+        // keyboard is), with no group label
+        sh.reader.similar = false;
+        let (cards, _) = super::thread_web::cards_of("m6", &thread);
+        let mut conv = crate::ui::thread_view::Conv::new(cards, "m6");
+        conv.focus = 0;
+        sh.reader.conv = Some(conv);
+        assert_eq!(sh.reader_scope(), Some(ReaderScope::Card("m8".into())));
+        assert_eq!(sh.reader_scope_label(), None);
         // a group's stack shows all its messages, in Trash too (a tag's view): the stack and the
         // scope are the row's
         let trashed: Vec<_> = thread.iter().map(|m| { let mut m = m.clone(); m["mailboxIds"] = json!({"trash": true}); m }).collect();

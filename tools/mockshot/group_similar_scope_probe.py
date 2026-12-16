@@ -60,7 +60,10 @@ class Run:
         wait_for(self.shell, lambda s: s["list_loaded"] > 0 and s["list_similar"], timeout=25)
 
     def stack(self, n):
-        return wait_for(lambda: self.reader().get("conv"), lambda c: c and len(c["cards"]) == n, timeout=15)
+        wait_for(lambda: self.reader().get("conv"), lambda c: c and len(c["cards"]) == n, timeout=15)
+        # laid out with the next frame (the screenshot makes one): its viewport and card places
+        self.send(f"screenshot {self.work / 'frame.png'}")
+        return wait_for(lambda: self.reader().get("conv"), lambda c: c and len(c["cards"]) == n and c["viewport"][2] > 0, timeout=15)
 
     def tool_at(self, tool):
         # drawn with the next frame: the screenshot makes one
@@ -276,7 +279,8 @@ def forward_card(r):
     assert json.loads(r.send("thread ring"))["card"] == 1
     r.click_tool("More")
     menu = r.reader()["menu"]
-    assert "Forward as attachment" in menu and "View source" not in menu, menu
+    # the card's own one-message rows (round 5: View source and the rest, on the card)
+    assert "Forward as attachment" in menu and "View source" in menu, menu
     r.shot("card-more")
     r.send("menu-pick Forward as attachment")
     names = wait_for(lambda: (r.shell().get("composer") or {}).get("attachment_names"), lambda n: n)
@@ -395,7 +399,183 @@ def divider(r):
     assert all(f"a0-inbox-m{k}" in last for k in range(9, 14)), last
 
 
-SCENARIOS = [forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
+RUN5 = [f"a0-inbox-m{k}" for k in range(9, 14)]
+
+
+def avatar(r, id):
+    row = next(row for row in json.loads(r.send("list-rows")) if row["id"] == id)
+    r.send(f"click {row['x'] + 36} {row['y'] + 27}")
+
+
+def palette(r, query):
+    r.send("key Ctrl+K")
+    r.send(f"type {query}")
+    time.sleep(0.3)
+    r.send("key Enter")
+
+
+def palette_checked(r):
+    """Round 5 High 1: with the list's keyboard on a checked row, the palette and the Ctrl chords
+    take that row (as E does), not the group open in the reader."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    avatar(r, RUN5[0])
+    s = r.shell()
+    assert s["focus"] == "List" and s["checks"], (s["focus"], s["checks"])
+    r.shot("checked-bank-row")
+    r.send("key Ctrl+U")
+    assert all(r.keywords(id).get("$seen") is not True for id in RUN5), "Ctrl+U marked the checked row's five"
+    assert r.keywords(M6).get("$seen") is True, "not the open payments"
+    palette(r, "Archive")
+    last = r.reader()["last"]
+    assert all(id in last for id in RUN5) and M6 not in last, last
+
+
+def compose_card(r, how):
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == 1
+    if how == "palette":
+        palette(r, "Forward")
+    else:
+        r.send(f"key {how}")
+    body = wait_for(lambda: json.loads(r.send("composer state")), lambda c: c.get("open") is not False and c.get("body"), timeout=10)["body"]
+    # the answer quotes m7: its time (from its file name, HH.MM.SS) in the quoted header, not m6's
+    def hhmm(id):
+        import re
+        h, m = re.search(r"(\d\d)\.(\d\d)\.\d\d", r.send(f"forward-name {id}")).groups()
+        return f"{h}:{m}"
+    assert hhmm(M7) in body and hhmm(M6) not in body, (hhmm(M7), hhmm(M6), body[:300])
+    r.shot(f"compose-{how.replace('+', '-').lower()}")
+
+
+def compose_palette_forward(r):
+    """Round 5 High 2: the palette's Forward answers the ring's card (m7, payment 5997219)."""
+    compose_card(r, "palette")
+
+
+def compose_ctrl_r(r):
+    """Round 5 High 2: Ctrl+R replies to the ring's card."""
+    compose_card(r, "Ctrl+R")
+
+
+def compose_ctrl_shift_g(r):
+    """Round 5 High 2: Ctrl+Shift+G forwards the ring's card."""
+    compose_card(r, "Ctrl+Shift+G")
+
+
+def header_right_click(r):
+    """Round 5 High 3: a right-click on a card's header opens that card's menu."""
+    r.start()
+    r.send(f"select {GROUP}")
+    conv = r.stack(3)
+    x0, y0, w, h = conv["viewport"]
+    top, head = conv["cards"][1]["screen"]
+    r.send(f"rclick {x0 + 120} {(top + head) / 2}")
+    menu = r.reader()["menu"]
+    assert menu and "Star" in menu, menu
+    r.shot("header-menu")
+    r.send("menu-pick Star")
+    assert r.keywords(M7).get("$flagged") is True and r.keywords(M6).get("$flagged") is not True
+
+
+def selection_bar_hold(r):
+    """Round 5 High 4: the selection bar's Archive held while a member comes back archives nothing."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("thread act 0 archive")
+    wait_for(r.shell, lambda s: [GROUP, 2] in s["list_similar"])
+    avatar(r, GROUP)
+    assert r.shell()["checks"]
+    r.send("hover 413 62")
+    time.sleep(0.4)
+    r.send("down 413 62")
+    r.send("undo")
+    wait_for(r.shell, lambda s: [GROUP, 3] in s["list_similar"])
+    r.send("up 413 62")
+    assert r.shell()["status"].startswith("The list changed"), r.shell()["status"]
+    assert [GROUP, 3] in r.shell()["list_similar"]
+    r.shot("bar-hold-refused")
+
+
+def conversation_ring(r):
+    """Round 5 Medium 5: in an ordinary conversation the toolbar acts on the ringed card, as the
+    keys do (Star, then More's Forward as attachment)."""
+    conv_row = "a0-inbox-m3"
+    r.start()
+    r.send(f"select {conv_row}")
+    conv = r.stack(3)
+    x0, y0, w, h = conv["viewport"]
+    # the keyboard into the reader, then p twice: the ring on the first card
+    r.send(f"click {x0 + 20} {y0 + 10}")
+    r.send("key p")
+    r.send("key p")
+    ring = json.loads(r.send("thread ring"))
+    assert ring["on"] and ring["card"] == 0, ring
+    card = r.reader()["conv"]["cards"][0]["id"]
+    main = r.reader()["id"]
+    before = {id: r.keywords(id).get("$flagged") is True for id in (card, main)}
+    r.click_tool("Star")
+    after = {id: r.keywords(id).get("$flagged") is True for id in (card, main)}
+    assert after[card] != before[card] and after[main] == before[main], (card, main, before, after)
+    assert json.loads(r.send("thread ring"))["on"], "the ring stays on the card it acted on"
+    r.click_tool("More")
+    r.send("menu-pick Forward as attachment")
+    names = wait_for(lambda: (r.shell().get("composer") or {}).get("attachment_names"), lambda n: n)
+    assert names == [r.send(f"forward-name {card}")], names
+    r.shot("conversation-ring")
+
+
+def restore_key(r):
+    """Round 5 Medium 6: E on the ring's card in Trash restores it, as its button says."""
+    tag_view(r)
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    r.send("key e")
+    last = r.reader()["last"]
+    assert last.startswith("move:") and M7 in last and M6 not in last, last
+
+
+def palette_star_label(r):
+    """Round 5 Medium 7: the palette's Star says Unstar when the group it acts on has a star."""
+    r.start()
+    r.send("act star " + M8)
+    r.send(f"open {GROUP}")
+    r.stack(3)
+    r.send("key Ctrl+K")
+    r.send("type unstar")
+    time.sleep(0.4)
+    r.shot("palette-unstar")
+    r.send("key Enter")
+    for id in (M6, M7, M8):
+        assert r.keywords(id).get("$flagged") is not True, (id, "the label said Unstar and so it did")
+
+
+def card_files(r):
+    """The ring's card's More offers its own one-message rows: Save as .eml and View source of m7."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    r.click_tool("More")
+    menu = r.reader()["menu"]
+    for row in ("View source", "Forward as attachment", "Save as .eml…"):
+        assert row in menu, (row, menu)
+    r.send("menu-pick View source")
+    wait_for(r.reader, lambda v: v["id"] == M7 and "5997219" in (r.shell().get("reader_body") or ""), timeout=10)
+    r.shot("card-source")
+
+
+SCENARIOS = [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
+             selection_bar_hold, conversation_ring, restore_key, palette_star_label, card_files,
+             forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
              ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]
 
 
