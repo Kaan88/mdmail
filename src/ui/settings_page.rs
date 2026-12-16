@@ -7845,8 +7845,13 @@ b@x.org
                     assert_eq!(page.rows[i + 1].kind, "wrapped-help");
                     assert_eq!(page.rows[i + 1].label, page.section_desc(&page.rows[i]));
                     let note = page.rows.iter().find(|r| r.label.starts_with("Your mail server didn't share")).unwrap();
-                    // it takes the wrapping path (never truncated); how many lines it needs depends on the platform font
-                    assert!(page.wrapped_for_row(note).is_some_and(|layout| layout.label_rows >= 1));
+                    // a note too wide for its row wraps instead of being cut off; on a platform whose font fits it
+                    // on one line it needs no wrap layout
+                    let i = page.rows.iter().position(|r| std::ptr::eq(r, note)).unwrap();
+                    let row_w = page.row_rect_of(i).unwrap().w;
+                    let text_w = Painter::new(&mut bmp, &mut gfx, 1.0).measure(Face::Ui, 12.0, &note.label);
+                    assert!(page.wrapped_for_row(note).is_some() || text_w <= row_w,
+                        "{theme}: the note is {text_w} px wide in a {row_w} px row and does not wrap");
                 }
                 if tab == settings::page::FILTERS {
                     let i = page.rows.iter().position(|r| r.label == "No active script").unwrap();
