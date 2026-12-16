@@ -7950,15 +7950,22 @@ b@x.org
                             Rect::new(0.0, 0.0, w as f32, h as f32)
                         };
                         let mut bmp = mdshared_text::Bitmap::new(w, h);
-                        bmp.clear(pal.page);
-                        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, page_rect, &m, false, &mut Animator::new());
+                        let mut paint = |page: &mut Page, bmp: &mut mdshared_text::Bitmap| {
+                            bmp.clear(pal.page);
+                            page.draw_page(&mut Painter::new(bmp, &mut gfx, 1.0), &pal, page_rect, &m, false, &mut Animator::new());
+                        };
+                        paint(&mut page, &mut bmp);
                         let col = page.form.column_rect();
                         let body = page.form.body_rect();
-                        assert!(col.w > 0.0, "{tab} {w}x{h} {font_size} dark={dark}: empty column");
+                        let case = format!("{tab} {w}x{h} {font_size} dark={dark}");
+                        assert!(col.w > 0.0 && body.h > 16.0, "{case}: empty viewport");
+                        assert_eq!(page.form.scroll(), 0.0, "{case}: start at the top of the form");
+                        let mut samples = Vec::new();
 
                         // 1) Collect Form sections (headers and their boxes) and verify alignment, containment,
                         //    non-overlap, uniform section gap, card fill colour, and full-width dividers.
                         let form_rows = page.form.rows();
+                        let source_rows: Vec<_> = page.rows.iter().filter(|r| form_row(0, r).is_some()).collect();
                         let mut header_count = 0usize;
                         let mut prev_card_bottom: Option<f32> = None;
                         let mut saw_card = false;
@@ -7969,10 +7976,10 @@ b@x.org
                             // Skip the trailing scroll-tail header and non-section spacer headers
                             // (such as Filters' inter-card spacers and Calendar's wrapped section desc).
                             if fi + 1 == form_rows.len() { continue; }
-                            let page_row = page.rows.iter().enumerate()
-                                .find(|(idx, _)| page.form_index(*idx) == Some(fi))
-                                .map(|(_, r)| r);
-                            if page_row.is_some_and(|r| r.kind != "section") {
+                            let row = source_rows[fi];
+                            let description = |r: &SettingRow| r.kind.starts_with("wrapped-") && r.text == "section";
+                            if description(row) { continue; }
+                            if row.kind != "section" {
                                 prev_card_bottom = None;
                                 continue;
                             }
@@ -7980,13 +7987,21 @@ b@x.org
                             assert!((hr.x - col.x).abs() <= 1.0,
                                 "{tab} {w}x{h} {font_size} dark={dark}: header {fi} left edge {} != col.x {}", hr.x, col.x);
                             // Check uniform INLINE_GROUP_GAP between the previous section box and this heading.
-                            if let Some(prev_bottom) = prev_card_bottom {
+                            if let Some(prev_bottom) = prev_card_bottom.take() {
                                 let gap = hr.y - prev_bottom;
                                 assert!((gap - mdshared_ui::settings::INLINE_GROUP_GAP).abs() <= 1.5,
                                     "{tab} {w}x{h} {font_size} dark={dark}: section gap before header {fi} is {gap}, expected {}",
                                     mdshared_ui::settings::INLINE_GROUP_GAP);
                             }
-                            let group_box = page.form.group_rect(c);
+                            // Wrapped descriptions are Header rows in the toolkit. The box
+                            // belongs to the last such row, while its heading is still at fi.
+                            let wrapped = source_rows[fi + 1..].iter().take_while(|r| description(r)).count();
+                            let first_row = fi + wrapped + 1;
+                            let group_box = page.form.group_rect(c + wrapped);
+                            if form_rows.get(first_row).is_some_and(|r| !matches!(r, Row::Header(_))) {
+                                assert!(group_box.w > 0.0 && group_box.h > 0.0,
+                                    "{case}: no box under {}", row.label);
+                            }
                             if group_box.w > 0.0 && group_box.h > 0.0 {
                                 saw_card = true;
                                 assert!((group_box.x - col.x).abs() <= 1.0 && (group_box.x - hr.x).abs() <= 1.0,
@@ -7997,41 +8012,41 @@ b@x.org
 
                                 // Verify every row of this group lies inside its section box without overlap.
                                 let mut prev_row_bottom: Option<f32> = None;
+                                let mut paired_control = None;
                                 let mut group_row_count = 0usize;
-                                for (ri, rrow) in form_rows.iter().enumerate().skip(fi + 1) {
+                                for (ri, rrow) in form_rows.iter().enumerate().skip(first_row) {
                                     if matches!(rrow, Row::Header(_)) { break; }
                                     let rr = page.form.rect_of_row(ri);
+                                    let r = source_rows[ri];
                                     assert!(rr.x >= group_box.x - 0.5 && rr.right() <= group_box.right() + 0.5
                                         && rr.y >= group_box.y - 0.5 && rr.bottom() <= group_box.bottom() + 0.5,
                                         "{tab} {w}x{h} {font_size} dark={dark}: row {ri} {rr:?} outside box {group_box:?}");
                                     if let Some(pb) = prev_row_bottom {
                                         assert!(rr.y >= pb - 0.5,
                                             "{tab} {w}x{h} {font_size} dark={dark}: row {ri} overlaps previous ({rr:?} vs bottom {pb})");
-                                        // Check full-width divider pixels when visible in the viewport and not a custom/wrapped row.
+                                        // Sample full-width dividers between ordinary rows.
                                         let div_y = rr.y - 1.0;
-                                        let is_wrapped = page.rows.iter().enumerate()
-                                            .find(|(idx, _)| page.form_index(*idx) == Some(ri))
-                                            .is_some_and(|(_, r)| is_card_wrapped(r) || matches!(r.kind.as_str(), "vacation-space" | "vacation-template" | "vacation-preview"));
-                                        if !is_wrapped && tab != settings::page::CALENDAR && tab != settings::page::FILTERS
-                                            && div_y > body.y + 4.0 && div_y < body.bottom() - 4.0
+                                        let custom = is_card_wrapped(r) || matches!(r.kind.as_str(), "vacation-space" | "vacation-template" | "vacation-preview");
+                                        if !custom && paired_control != Some(ri)
+                                            && !matches!(tab, settings::page::CALENDAR | settings::page::FILTERS)
                                         {
-                                            let left_sample = scale_rect(Rect::new(group_box.x + 3.0, div_y - 1.0, 5.0, 3.0), zoom);
-                                            let right_sample = scale_rect(Rect::new(group_box.right() - 8.0, div_y - 1.0, 5.0, 3.0), zoom);
-                                            assert!(rect_has_rgb(&bmp, w, h, left_sample, pal.line, 8),
-                                                "{tab} {w}x{h} {font_size} dark={dark}: divider missing near left edge of box at row {ri}");
-                                            assert!(rect_has_rgb(&bmp, w, h, right_sample, pal.line, 8),
-                                                "{tab} {w}x{h} {font_size} dark={dark}: divider missing near right edge of box at row {ri}");
+                                            for x in [group_box.x + 3.0, group_box.right() - 8.0] {
+                                                samples.push((Rect::new(x, div_y - 1.0, 5.0, 3.0), pal.line, 8,
+                                                    format!("divider before {} ({ri})", r.label)));
+                                            }
                                         }
+                                    }
+                                    // A wrapped label and its control share a row visually.
+                                    if matches!(r.kind.as_str(), "wrapped-label" | "wrapped-memory" | "wrapped-above") {
+                                        paired_control = Some(ri + r.index.max(1) as usize);
                                     }
                                     prev_row_bottom = Some(rr.bottom());
                                     group_row_count += 1;
                                 }
 
-                                // Sample card fill pixel inside visible top area of the box.
-                                if group_row_count > 0 && group_box.y + 6.0 >= body.y && group_box.y + 10.0 < body.bottom() {
-                                    let sample = scale_rect(Rect::new(group_box.x + 3.0, group_box.y + 3.0, 6.0, 6.0), zoom);
-                                    assert!(rect_has_rgb(&bmp, w, h, sample, card, 6),
-                                        "{tab} {w}x{h} {font_size} dark={dark}: group {c} box does not have card_fill {card:?}");
+                                if group_row_count > 0 {
+                                    let sample = Rect::new(group_box.x + 3.0, group_box.y + 3.0, 6.0, 6.0);
+                                    samples.push((sample, card, 6, format!("box fill under {}", row.label)));
                                 }
                             }
                         }
@@ -8045,19 +8060,11 @@ b@x.org
                                     "calendar {w}x{h} {font_size} dark={dark}: row {cr:?} misaligned with col {col:?}");
                                 if let Some(prev) = previous {
                                     assert!((cr.y - prev.bottom()).abs() <= 0.5, "calendar rows should meet at their divider");
-                                    if cr.y > body.y + 2.0 && cr.y < body.bottom() - 2.0 {
-                                        for x in [cr.x + 2.0, cr.cx(), cr.right() - 5.0] {
-                                            let sample = scale_rect(Rect::new(x, cr.y - 1.0, 3.0, 1.5), zoom);
-                                            assert!(rect_has_rgb(&bmp, w, h, sample, pal.line, 8),
-                                                "calendar {w}x{h} {font_size} dark={dark}: divider missing at {sample:?}");
-                                        }
+                                    for x in [cr.x + 2.0, cr.cx(), cr.right() - 5.0] {
+                                        samples.push((Rect::new(x, cr.y - 1.0, 3.0, 1.5), pal.line, 8, "calendar divider".into()));
                                     }
                                 }
-                                if cr.y + 6.0 >= body.y && cr.bottom() <= body.bottom() {
-                                    let sample = scale_rect(Rect::new(cr.x + 3.0, cr.y + 3.0, 5.0, 5.0), zoom);
-                                    assert!(rect_has_rgb(&bmp, w, h, sample, card, 6),
-                                        "calendar {w}x{h} {font_size} dark={dark}: calendar box missing card_fill {card:?}");
-                                }
+                                samples.push((Rect::new(cr.x + 3.0, cr.y + 3.0, 5.0, 5.0), card, 6, "calendar box fill".into()));
                                 previous = Some(cr);
                             }
                         }
@@ -8070,15 +8077,28 @@ b@x.org
                                 if let Some(prev) = prev_card {
                                     assert!(cr.y >= prev.bottom() - 0.5, "filter cards overlap: {prev:?} vs {cr:?}");
                                 }
-                                if cr.y + 6.0 >= body.y && cr.y + 12.0 <= body.bottom() {
-                                    let sample = scale_rect(Rect::new(cr.x + 3.0, cr.y + 3.0, 5.0, 5.0), zoom);
-                                    assert!(rect_has_rgb(&bmp, w, h, sample, card, 6),
-                                        "filters {w}x{h} {font_size} dark={dark}: standalone card missing card_fill {card:?}");
-                                }
+                                samples.push((Rect::new(cr.x + 3.0, cr.y + 3.0, 5.0, 5.0), card, 6, "filter card fill".into()));
                                 prev_card = Some(cr);
                             }
                         }
-                        assert!(saw_card, "{tab} {w}x{h} {font_size} dark={dark}: no section boxes or cards found");
+                        assert!(saw_card && !samples.is_empty(), "{case}: no section boxes or cards found");
+
+                        // Visit the complete page without changing the viewport width or text
+                        // scale. The overlap lets each sample fit fully inside some frame.
+                        loop {
+                            let scroll = page.form.scroll();
+                            samples.retain(|(rect, colour, tolerance, label)| {
+                                let visible = Rect::new(rect.x, rect.y - scroll, rect.w, rect.h);
+                                if visible.y < body.y || visible.bottom() > body.bottom() { return true; }
+                                let sample = scale_rect(visible, zoom);
+                                assert!(rect_has_rgb(&bmp, w, h, sample, *colour, *tolerance),
+                                    "{case}: missing {label} at {sample:?}, scroll={scroll}");
+                                false
+                            });
+                            if !page.form.wheel(body.cx(), body.cy(), body.h - 16.0) { break; }
+                            paint(&mut page, &mut bmp);
+                        }
+                        assert!(samples.is_empty(), "{case}: scroll missed paint samples {samples:?}");
                     }
                 }
             }
