@@ -153,6 +153,7 @@ pub struct Sent {
     /// What the composer held, to open it again after an undo.
     pub title: String,
     pub of: String,
+    pub source_row_id: Option<String>,
     pub fields: [String; 4],
     body: composer::UndoSendBody,
     omitted_image_recovery: Option<crate::recovery::Entry>,
@@ -467,7 +468,16 @@ impl Shell {
             ComposeKind::New => "New message", ComposeKind::Reply => "Reply",
             ComposeKind::ReplyAll => "Reply all", ComposeKind::Forward => "Forward",
         };
-        self.open_composer(cx, title, original.and_then(|m| m["id"].as_str()).unwrap_or_default(), opening, true);
+        let raw_of = original.and_then(|m| m["id"].as_str()).unwrap_or_default();
+        let source_row = p["rowId"].as_str()
+            .or_else(|| original.and_then(|m| m["__rowId"].as_str()))
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!raw_of.is_empty()).then_some(raw_of))
+            .map(str::to_owned);
+        self.open_composer(cx, title, raw_of, opening, true);
+        if let Some(k) = self.composer.as_mut() {
+            k.source_row_id = source_row;
+        }
         Ok(())
     }
 
@@ -654,6 +664,7 @@ impl Shell {
         };
         self.open_composer(cx, kind.label(), &of, o, true);
         if let Some(k) = self.composer.as_mut() {
+            k.source_row_id = (!id.is_empty()).then(|| id.to_string());
             if inline { k.inline = Some(head); }
             // the people being answered are not flagged as outside on their chips
             if kind != actions::Kind::Forward { k.quiet = [Fld::To, Fld::Cc].iter().flat_map(|f| k.chips(*f)).map(|c| crate::recipients::split_mailbox(&c.full).1).collect(); }
@@ -772,6 +783,10 @@ impl Shell {
     /// its recipients, subject, text, attachments, threading and sender; it is what the server
     /// has, so it counts as saved until edited.
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
+        self.compose_draft_from(cx, m["__rowId"].as_str(), m);
+    }
+
+    pub(super) fn compose_draft_from(&mut self, cx: &mut Cx<'_, Msg>, row: Option<&str>, m: &serde_json::Value) {
         // already open in its own window: bring that window to the front (never open a second copy)
         if self.composer_popped_out()
             && m["id"].as_str().is_some_and(|id| compose::snapshot().draft_id() == Some(id))
@@ -803,7 +818,7 @@ impl Shell {
         };
         let (o, _) = compose::start_draft(m);
         self.open_composer(cx, "Draft", "", o, true);
-        self.resolve_draft_original(m);
+        self.resolve_draft_original(row, m);
         if let Some(k) = self.composer.as_mut() {
             if let Some(scope) = scope {
                 k.recovery = scope;
@@ -816,10 +831,25 @@ impl Shell {
         }
     }
 
-    fn resolve_draft_original(&mut self, m: &Value) {
+    pub(super) fn qualify_draft_original(draft_row: Option<&str>, owner: &jmap::Client, active_login: &str, active_account: &str, original: &str) -> String {
+        if original.is_empty() { return String::new(); }
+        if let Some(row) = draft_row.filter(|r| crate::unified::parse_row(r).is_some()) {
+            return crate::unified::same_source(row, original);
+        }
+        if owner.login_key() != active_login {
+            crate::unified::row_id(owner.login_key(), None, original)
+        } else if owner.account != active_account {
+            crate::unified::row_id(owner.login_key(), Some(&owner.account), original)
+        } else {
+            original.to_string()
+        }
+    }
+
+    fn resolve_draft_original(&mut self, draft_row: Option<&str>, m: &Value) {
         if let (Session::Live { client }, Some(id), Some(gen)) =
             (&self.session, m["id"].as_str(), self.composer.as_ref().map(|k| k.gen)) {
-            let owner = match m["__rowId"].as_str() {
+            let row = draft_row.or_else(|| m["__rowId"].as_str());
+            let owner = match row {
                 Some(row) => self.row_client(row),
                 None => Some(client.in_account(compose::draft_account().as_deref())),
             };
@@ -830,10 +860,19 @@ impl Shell {
                 // in the draft's account, so sending it marks, archives or files that message
                 if let Some(irt) = compose::unresolved_reply() {
                     let draft_account = compose::draft_account();
+                    let active_login = client.login_key().to_string();
+                    let active_account = client.account.clone();
+                    let row_owned = row.map(str::to_owned);
                     std::thread::spawn(move || {
                         if let Ok(Some(original)) = owner.answered_original(&irt) {
+                            let source_row = Self::qualify_draft_original(
+                                row_owned.as_deref(), &owner, &active_login, &active_account, &original,
+                            );
                             post::hop(move |sh, cx| {
-                                if sh.composer.as_ref().is_some_and(|k| k.gen == gen) {
+                                if let Some(k) = sh.composer.as_mut().filter(|k| k.gen == gen) {
+                                    if k.source_row_id.is_none() && !source_row.is_empty() {
+                                        k.source_row_id = Some(source_row);
+                                    }
                                     compose::restore_answering(&irt, draft_account.as_deref(), original);
                                     cx.request_redraw_all();
                                 }
@@ -895,14 +934,22 @@ impl Shell {
                 let message = m.clone();
                 let irt = irt.to_owned();
                 let gen = crate::autosave::gen();
+                let active_login = client.login_key().to_string();
+                let active_account = client.account.clone();
+                let row_owned = m["__rowId"].as_str().map(str::to_owned);
                 std::thread::spawn(move || {
-                    let result = owner.answered_original(&irt);
+                    let result = owner.answered_original(&irt).map(|orig| {
+                        let source_row = orig.as_deref().map(|o| {
+                            Self::qualify_draft_original(row_owned.as_deref(), &owner, &active_login, &active_account, o)
+                        }).filter(|s| !s.is_empty());
+                        (orig, source_row)
+                    });
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&client) || crate::autosave::gen() != gen || sh.composer.is_some() { return; }
                         match result {
-                            Ok(original) => {
+                            Ok((original, source_row)) => {
                                 sh.status.clear();
-                                sh.open_message_copy(cx, &message, true, original);
+                                sh.open_message_copy(cx, &message, true, original, source_row);
                             }
                             Err(error) => sh.status = format!("Could not find the original reply target. Reopen the draft to retry. {error}").as_error(),
                         }
@@ -912,10 +959,10 @@ impl Shell {
                 return cx.request_redraw_all();
             }
         }
-        self.open_message_copy(cx, m, from_draft, None);
+        self.open_message_copy(cx, m, from_draft, None, None);
     }
 
-    fn open_message_copy(&mut self, cx: &mut Cx<'_, Msg>, m: &Value, from_draft: bool, original: Option<String>) {
+    fn open_message_copy(&mut self, cx: &mut Cx<'_, Msg>, m: &Value, from_draft: bool, original: Option<String>, source_row: Option<String>) {
         let simplified = !compose::composer_draft(m);
         let o = if from_draft { compose::start_editable_copy(m) } else { compose::start_as_new(m) };
         if let (Some(original), Some(irt)) = (original, compose::unresolved_reply()) {
@@ -923,6 +970,7 @@ impl Shell {
         }
         self.open_composer(cx, if from_draft { "Editable draft copy" } else { "New message" }, "", o, true);
         if let Some(k) = self.composer.as_mut() {
+            k.source_row_id = source_row;
             k.copy_notice = simplified;
             if from_draft { restore_draft_metadata(k, m); }
         }
@@ -2637,6 +2685,7 @@ impl Shell {
             until: Instant::now(),
             title: k.title.clone(),
             of: k.of.clone(),
+            source_row_id: k.source_row_id.clone(),
             fields: Fld::ALL.map(|f| k.text(f)),
             body,
             omitted_image_recovery: original.is_some().then_some(entry),
@@ -3005,6 +3054,7 @@ impl Shell {
                     entry.id = crate::recovery::new_id();
                     entry.draft_id = draft.as_ref().map(|d| d.id.clone());
                     entry.draft_account = draft.as_ref().map(|d| d.account.clone());
+                    entry.source_row_id = u.source_row_id.clone();
                     u.body.keep_local_images(&mut entry);
                     let failed = crate::recovery::put(entry.clone()).is_err();
                     (entry, failed)
@@ -3029,6 +3079,7 @@ impl Shell {
                 crate::rte::set_doc(u.body.doc.clone());
                 self.open_composer(cx, &u.title, &u.of, o, false);
                 if let Some(k) = self.composer.as_mut() {
+                    k.source_row_id = u.source_row_id;
                     k.retain_draft();
                     k.restore_undo_send_body_state(&u.body);
                     k.from_index = u.from_index;
@@ -3570,6 +3621,7 @@ impl Shell {
                     "writing": k.writing.is_some(),
                     "writing_popover": self.comp.writing_pop.is_some(),
                 });
+                state["source_row_id"] = serde_json::json!(k.source_row_id);
                 state["popout"] = serde_json::json!(self.composer_popped_out());
                 state["popout_focus"] = serde_json::json!(self.popout.as_ref().map(|p| format!("{:?}", p.focus)));
                 state["focus"] = serde_json::json!(self.focus.focused().map(|f| format!("{f:?}")));
@@ -4247,6 +4299,7 @@ mod after_send_tests {
             until: Instant::now() + Duration::from_secs(10),
             title: "Reply".into(),
             of: "orig-s1".into(),
+            source_row_id: None,
             fields: Default::default(),
             body,
             omitted_image_recovery: None,

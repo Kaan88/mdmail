@@ -1987,7 +1987,10 @@ impl Shell {
         }
         if let Some(a) = self.accounts.get_mut(self.active) { a.unread = inbox; }
         // a folder that went away handed the selection to another: show that one's list
-        if self.open.is_some() { self.follow_selection(cx); }
+        // (a shared mailbox is not a node in `self.tree`, so never yank it back to a personal folder)
+        if self.open.as_deref().is_some_and(|id| !crate::shared_mail::is_shared(id)) {
+            self.follow_selection(cx);
+        }
         cx.set_title(&mail::window_title());
         self.update_badge(cx);
         cx.request_redraw_all();
@@ -4824,8 +4827,85 @@ impl Shell {
                 }
                 _ => "usage: resize W H".into(),
             },
-            "folder" if self.tree.folder(rest).is_some() => { self.open_folder(cx, rest); "ok".into() }
+            "folder" if self.tree.folder(rest).is_some()
+                || (!self.demo && crate::automation::enabled() && crate::shared_mail::is_shared(rest)) => {
+                self.open_folder(cx, rest);
+                "ok".into()
+            }
             "folder" => format!("no folder {rest}"),
+            "load-shared" if !self.demo && crate::automation::enabled() => {
+                let Session::Live { client } = &self.session else { return Some("error not live".into()); };
+                let client = client.clone();
+                let reply = reply.clone();
+                std::thread::spawn(move || {
+                    match crate::shared_mail::fetch(&client, false) {
+                        Ok(accounts) => {
+                            let login = client.login_key().to_owned();
+                            let owner = client.state_key();
+                            let folders: Vec<String> = accounts.iter().flat_map(|a| {
+                                let acct = a.id.clone();
+                                let login = login.clone();
+                                a.boxes.iter().filter_map(move |b| {
+                                    Some(crate::unified::row_id(&login, Some(&acct), b["id"].as_str()?))
+                                })
+                            }).collect();
+                            post::hop(move |_sh, _cx| {
+                                crate::shared_mail::install(owner, login, accounts);
+                                let _ = reply.send(serde_json::json!(folders).to_string());
+                            });
+                        }
+                        Err(e) => { let _ = reply.send(format!("error {e}")); }
+                    }
+                });
+                return None;
+            }
+            "live-signin" if !self.demo && crate::automation::enabled() => {
+                let mut parts = rest.split_whitespace();
+                let (Some(server), Some(user), Some(pass)) = (parts.next(), parts.next(), parts.next()) else {
+                    return Some("usage: live-signin http://127.0.0.1:PORT USER PASS".into());
+                };
+                if !server.starts_with("http://127.0.0.1:") {
+                    return Some("error live-signin only allows loopback http://127.0.0.1:PORT".into());
+                }
+                self.sign_in(cx, Attempt::Form {
+                    server: server.to_string(),
+                    user: user.to_string(),
+                    pass: pass.to_string(),
+                    remember: false,
+                });
+                "ok".into()
+            }
+            "live-pool" if !self.demo && crate::automation::enabled() => {
+                let mut parts = rest.split_whitespace();
+                let (Some(server), Some(user), Some(pass)) = (parts.next(), parts.next(), parts.next()) else {
+                    return Some("usage: live-pool http://127.0.0.1:PORT USER PASS".into());
+                };
+                if !server.starts_with("http://127.0.0.1:") {
+                    return Some("error live-pool only allows loopback http://127.0.0.1:PORT".into());
+                }
+                let reply = reply.clone();
+                let (server, user, pass) = (server.to_string(), user.to_string(), pass.to_string());
+                std::thread::spawn(move || {
+                    let out = match crate::jmap::Client::connect(&server, &user, &pass) {
+                        Ok(mut client) => {
+                            let id = client.login_descriptor(&server, &user).new();
+                            let key = id.key.clone();
+                            client.bind_login(id, false);
+                            crate::unified::add_pooled(Arc::new(client));
+                            format!("ok {key}")
+                        }
+                        Err(e) => format!("error {e}"),
+                    };
+                    let _ = reply.send(out);
+                });
+                return None;
+            }
+            "enable-unified" if !self.demo && crate::automation::enabled() => {
+                settings::Settings::put("enableUnifiedMailbox", Some(Value::Bool(true)));
+                settings::Settings::put("unifiedCrossAccount", Some(Value::Bool(true)));
+                self.folders_changed(cx);
+                "ok".into()
+            }
             "close-window" if self.demo && crate::automation::enabled() => { self.close_window(cx); "ok".into() }
             "quit-request" if self.demo && crate::automation::enabled() => { self.quit_asking(cx); "ok".into() }
             "drop-reader" if self.demo && crate::automation::enabled() => {
@@ -5004,6 +5084,7 @@ impl Shell {
         });
         // the list and the reader (U4b): a second object, the macro's recursion has a limit
         let more = json!({
+            "open_folder": self.open,
             "searching": self.search_text(),
             "list_rows": self.mlist.rows.len(),
             "list_scroll": self.mlist.scroll(),
@@ -5023,7 +5104,9 @@ impl Shell {
                 rp::Shown::Ready => "ready".into(), rp::Shown::Failed(e) => format!("failed: {e}"),
             },
             "reader_id": self.reader.guard.current(),
+            "reader_account": self.reader.guard.current().and_then(|id| self.row_client(id)).map(|c| c.account.clone()),
             "reader_subject": self.reader.head.as_ref().map(|h| h.subject.clone()),
+            "reader_body": self.reader.body.text(),
             "reader_html": self.reader.from_html,
             "reader_attachments": self.reader.atts.len(),
             "reader_chars": self.reader.body.text().len(),

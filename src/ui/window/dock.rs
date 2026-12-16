@@ -55,6 +55,7 @@ pub(super) struct Slot {
 impl Slot {
     fn recovery_entry(&self, account: &str) -> crate::recovery::Entry {
         let mut entry = crate::recovery::Entry::from_outgoing(&self.comp.recovery, account, &self.comp.title, &self.comp.of, self.comp.from_index, &self.out);
+        entry.source_row_id = self.comp.source_row_id.clone();
         self.comp.keep_local_images(&mut entry);
         entry
     }
@@ -809,6 +810,7 @@ impl Shell {
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
         let o = compose::outgoing(f);
         let mut entry = crate::recovery::Entry::from_outgoing(&k.recovery, &account, &k.title, &k.of, k.from_index, &o);
+        entry.source_row_id = k.source_row_id.clone();
         k.keep_local_images(&mut entry);
         k.recovery_failed = crate::recovery::put(entry).is_err();
         if !k.recovery_failed {
@@ -941,6 +943,7 @@ impl Shell {
             compose::commit_rich_document(doc);
             let o = compose::Opening { to: e.to.clone(), cc: e.cc.clone(), bcc: e.bcc.clone(), subject: e.subject.clone(), ..Default::default() };
             let mut comp = Composer::new(&e.title, &e.of, &o);
+            comp.source_row_id = e.source_row_id.clone();
             comp.retain_draft();
             comp.restore_local_image_failures(&e);
             comp.recovery = e.id.clone();

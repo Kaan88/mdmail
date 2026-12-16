@@ -989,3 +989,605 @@ fn popout_send_partial_delivery_warning_cancels_pending_explicit_quit() {
         "partial-delivery warning must stay visible: {after}"
     );
 }
+
+struct MockJmapServer {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockJmapServer {
+    fn start(
+        username: &'static str,
+        primary_account: &'static str,
+        shared_account: Option<(&'static str, &'static str)>,
+        mailboxes: Vec<(String, Value)>,
+        emails: Vec<(String, Value)>,
+    ) -> Self {
+        use std::io::Read;
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+
+        let handle = std::thread::spawn(move || {
+            let mut accounts = serde_json::Map::new();
+            accounts.insert(primary_account.to_string(), json!({
+                "name": username,
+                "isPersonal": true,
+                "isReadOnly": false,
+                "accountCapabilities": {
+                    "urn:ietf:params:jmap:mail": {},
+                    "urn:ietf:params:jmap:submission": {}
+                }
+            }));
+            if let Some((shared_id, shared_name)) = shared_account {
+                accounts.insert(shared_id.to_string(), json!({
+                    "name": shared_name,
+                    "isPersonal": false,
+                    "isReadOnly": false,
+                    "accountCapabilities": {
+                        "urn:ietf:params:jmap:mail": {}
+                    }
+                }));
+            }
+            let session_json = json!({
+                "capabilities": {
+                    "urn:ietf:params:jmap:core": {
+                        "maxSizeUpload": 50000000,
+                        "maxConcurrentUpload": 4,
+                        "maxSizeRequest": 10000000,
+                        "maxConcurrentRequests": 4,
+                        "maxCallsInRequest": 32,
+                        "maxObjectsInGet": 500,
+                        "maxObjectsInSet": 500,
+                        "collationAlgorithms": []
+                    },
+                    "urn:ietf:params:jmap:mail": {},
+                    "urn:ietf:params:jmap:submission": {}
+                },
+                "accounts": accounts,
+                "primaryAccounts": {
+                    "urn:ietf:params:jmap:mail": primary_account,
+                    "urn:ietf:params:jmap:submission": primary_account
+                },
+                "username": username,
+                "apiUrl": format!("http://127.0.0.1:{port}/jmap"),
+                "downloadUrl": format!("http://127.0.0.1:{port}/download/{{accountId}}/{{blobId}}/{{name}}"),
+                "uploadUrl": format!("http://127.0.0.1:{port}/upload/{{accountId}}/"),
+                "eventSourceUrl": format!("http://127.0.0.1:{port}/events"),
+                "state": "s0"
+            });
+
+            fn matches_filter(email: &Value, filter: &Value) -> bool {
+                if filter.is_null() { return true; }
+                if let Some(op) = filter["operator"].as_str() {
+                    let conds = filter["conditions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    return match op {
+                        "AND" => conds.iter().all(|c| matches_filter(email, c)),
+                        "OR" => conds.iter().any(|c| matches_filter(email, c)),
+                        "NOT" => !conds.iter().any(|c| matches_filter(email, c)),
+                        _ => true,
+                    };
+                }
+                if let Some(mb) = filter["inMailbox"].as_str() {
+                    if email["mailboxIds"][mb] != true { return false; }
+                }
+                if let Some(not_mb) = filter["inMailboxOtherThan"].as_array() {
+                    let excluded: Vec<&str> = not_mb.iter().filter_map(Value::as_str).collect();
+                    let in_other = email["mailboxIds"].as_object().is_some_and(|o| {
+                        o.iter().any(|(k, v)| *v == true && !excluded.contains(&k.as_str()))
+                    });
+                    if !in_other { return false; }
+                }
+                if let Some(kw) = filter["hasKeyword"].as_str() {
+                    if email["keywords"][kw] != true { return false; }
+                }
+                if let Some(hdr) = filter["header"].as_array() {
+                    if hdr.len() >= 2 && hdr[0].as_str().is_some_and(|h| h.eq_ignore_ascii_case("Message-ID")) {
+                        let want = hdr[1].as_str().unwrap_or("").trim().trim_start_matches('<').trim_end_matches('>');
+                        let hit = email["messageId"].as_array().is_some_and(|ids| {
+                            ids.iter().filter_map(Value::as_str)
+                                .any(|v| v.trim().trim_start_matches('<').trim_end_matches('>') == want)
+                        });
+                        if !hit { return false; }
+                    }
+                }
+                true
+            }
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_len = 0usize;
+                        while let Ok(n) = stream.read(&mut chunk) {
+                            if n == 0 { break; }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let head = String::from_utf8_lossy(&buf[..pos]);
+                                    for line in head.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_len = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if buf.len() >= end + content_len { break; }
+                            }
+                        }
+                        let Some(end) = header_end else { continue };
+                        let head = String::from_utf8_lossy(&buf[..end]);
+                        let req_line = head.lines().next().unwrap_or("");
+                        let mut req_parts = req_line.split_whitespace();
+                        let method = req_parts.next().unwrap_or("");
+                        let path = req_parts.next().unwrap_or("");
+                        let body_bytes = &buf[end..buf.len().min(end + content_len)];
+
+                        let (status, resp_body) = if path == "/events" {
+                            ("404 Not Found", String::new())
+                        } else if method == "GET" && (path.contains("jmap") || path == "/") {
+                            ("200 OK", session_json.to_string())
+                        } else if method == "POST" && path == "/jmap" {
+                            let req: Value = serde_json::from_slice(body_bytes).unwrap_or_default();
+                            let calls = req["methodCalls"].as_array().cloned().unwrap_or_default();
+                            let mut responses: Vec<Value> = Vec::new();
+                            let mut query_ids: std::collections::HashMap<String, Vec<String>> = Default::default();
+                            let mut thread_email_ids: std::collections::HashMap<String, Vec<String>> = Default::default();
+
+                            for call in calls {
+                                let name = call[0].as_str().unwrap_or("");
+                                let args = &call[1];
+                                let cid = call[2].as_str().unwrap_or("0");
+                                let acct = args["accountId"].as_str().unwrap_or(primary_account);
+
+                                let res = match name {
+                                    "Mailbox/get" => {
+                                        let list: Vec<Value> = mailboxes.iter()
+                                            .filter(|(a, _)| a == acct)
+                                            .map(|(_, m)| m.clone())
+                                            .collect();
+                                        json!([name, {"accountId": acct, "state": "m1", "list": list, "notFound": []}, cid])
+                                    }
+                                    "Identity/get" => {
+                                        json!([name, {"accountId": acct, "state": "i1", "list": [{
+                                            "id": format!("id-{acct}"),
+                                            "name": username,
+                                            "email": username,
+                                            "textSignature": "",
+                                            "htmlSignature": ""
+                                        }], "notFound": []}, cid])
+                                    }
+                                    "Email/query" => {
+                                        let filter = &args["filter"];
+                                        let ids: Vec<String> = emails.iter()
+                                            .filter(|(a, m)| a == acct && matches_filter(m, filter))
+                                            .filter_map(|(_, m)| m["id"].as_str().map(String::from))
+                                            .collect();
+                                        query_ids.insert(cid.to_string(), ids.clone());
+                                        json!([name, {
+                                            "accountId": acct,
+                                            "queryState": "q1",
+                                            "canCalculateChanges": false,
+                                            "position": 0,
+                                            "ids": ids,
+                                            "total": ids.len()
+                                        }, cid])
+                                    }
+                                    "Thread/get" => {
+                                        let requested: Vec<String> = if let Some(arr) = args["ids"].as_array() {
+                                            arr.iter().filter_map(Value::as_str).map(String::from).collect()
+                                        } else if let Some(ref_of) = args["#ids"]["resultOf"].as_str() {
+                                            query_ids.get(ref_of).cloned().unwrap_or_default().into_iter().filter_map(|eid| {
+                                                emails.iter().find(|(a, m)| a == acct && m["id"] == eid)
+                                                    .and_then(|(_, m)| m["threadId"].as_str().map(String::from))
+                                            }).collect()
+                                        } else {
+                                            vec![]
+                                        };
+                                        let mut list = Vec::new();
+                                        let mut all_eids = Vec::new();
+                                        for tid in requested {
+                                            let eids: Vec<String> = emails.iter()
+                                                .filter(|(a, m)| a == acct && m["threadId"] == tid)
+                                                .filter_map(|(_, m)| m["id"].as_str().map(String::from))
+                                                .collect();
+                                            all_eids.extend(eids.clone());
+                                            list.push(json!({"id": tid, "emailIds": eids}));
+                                        }
+                                        thread_email_ids.insert(cid.to_string(), all_eids);
+                                        json!([name, {"accountId": acct, "state": "t1", "list": list, "notFound": []}, cid])
+                                    }
+                                    "Email/get" => {
+                                        let ids: Vec<String> = if let Some(arr) = args["ids"].as_array() {
+                                            arr.iter().filter_map(Value::as_str).map(String::from).collect()
+                                        } else if let Some(ref_of) = args["#ids"]["resultOf"].as_str() {
+                                            let path = args["#ids"]["path"].as_str().unwrap_or("");
+                                            if path.contains("emailIds") {
+                                                thread_email_ids.get(ref_of).cloned().unwrap_or_default()
+                                            } else {
+                                                query_ids.get(ref_of).cloned().unwrap_or_default()
+                                            }
+                                        } else {
+                                            emails.iter().filter(|(a, _)| a == acct)
+                                                .filter_map(|(_, m)| m["id"].as_str().map(String::from))
+                                                .collect()
+                                        };
+                                        let mut list = Vec::new();
+                                        let mut not_found = Vec::new();
+                                        for id in ids {
+                                            if let Some((_, m)) = emails.iter().find(|(a, m)| a == acct && m["id"] == id) {
+                                                list.push(m.clone());
+                                            } else {
+                                                not_found.push(id);
+                                            }
+                                        }
+                                        json!([name, {"accountId": acct, "state": "e1", "list": list, "notFound": not_found}, cid])
+                                    }
+                                    "Email/set" => {
+                                        json!([name, {"accountId": acct, "oldState": "e1", "newState": "e2", "created": {}, "updated": {}, "destroyed": []}, cid])
+                                    }
+                                    _ => {
+                                        json!([name, {"accountId": acct, "state": "s0", "list": [], "notFound": []}, cid])
+                                    }
+                                };
+                                responses.push(res);
+                            }
+                            ("200 OK", json!({"methodResponses": responses, "sessionState": "s0"}).to_string())
+                        } else {
+                            ("200 OK", "{}".to_string())
+                        };
+
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(), resp_body
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { port, stop, handle: Some(handle) }
+    }
+
+    fn url(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
+}
+
+impl Drop for MockJmapServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() { let _ = h.join(); }
+    }
+}
+
+fn start_live_app(scratch: &Path) -> (Demo, BufReader<TcpStream>) {
+    let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let mut app = Command::new(env!("CARGO_BIN_EXE_mdmail"));
+    app
+        .env("MDMAIL_PROFILE", format!("test-live-{}-{port}", std::process::id()))
+        .env("MDMAIL_AUTOMATION", "1")
+        .env("MDMAIL_AUTOMATION_PORT", port.to_string())
+        .env("APPDATA", scratch)
+        .env("LOCALAPPDATA", scratch)
+        .env("MDMAIL_SHOTS_DIR", scratch)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(0x08000000);
+    let mut demo = Demo(app.spawn().unwrap(), None);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut io = loop {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            break BufReader::new(stream);
+        }
+        assert!(demo.0.try_wait().unwrap().is_none(), "live app quit during startup");
+        assert!(Instant::now() < deadline, "live app automation port never opened");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let reply = command(&mut io, "desk");
+        if reply.starts_with('{') { break; }
+        assert!(Instant::now() < ready_deadline, "live app never became ready: {reply:?}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    (demo, io)
+}
+
+fn mock_email(id: &str, mailbox: &str, subject: &str, from: &str, body: &str, msg_id: &str) -> Value {
+    json!({
+        "id": id,
+        "blobId": format!("blob-{id}"),
+        "threadId": format!("t-{id}-{mailbox}"),
+        "mailboxIds": { mailbox: true },
+        "keywords": {"$seen": true},
+        "size": body.len() + 200,
+        "receivedAt": "2026-12-10T10:00:00Z",
+        "messageId": [msg_id],
+        "from": [{"name": from, "email": from}],
+        "to": [{"name": "Alice", "email": "alice@example.test"}],
+        "cc": [],
+        "replyTo": [],
+        "subject": subject,
+        "sentAt": "2026-12-10T10:00:00Z",
+        "hasAttachment": false,
+        "preview": body,
+        "textBody": [{"partId": "t", "type": "text/plain"}],
+        "htmlBody": [],
+        "attachments": [],
+        "bodyValues": {"t": {"value": body, "isEncodingProblem": false, "isTruncated": false}}
+    })
+}
+
+fn mock_draft(id: &str, mailbox: &str, subject: &str, from: &str, body: &str, msg_id: &str, in_reply_to: Option<&str>) -> Value {
+    let mut m = mock_email(id, mailbox, subject, from, body, msg_id);
+    m["keywords"]["$draft"] = json!(true);
+    if let Some(irt) = in_reply_to {
+        m["inReplyTo"] = json!([irt]);
+        m["references"] = json!([irt]);
+    }
+    m
+}
+
+fn wait_until<T>(timeout: Duration, desc: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(v) = f() { return v; }
+        assert!(Instant::now() < deadline, "timed out waiting for {desc}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+#[test]
+fn popout_putback_preserves_shared_and_all_inboxes_source_with_colliding_raw_ids() {
+    // M4c production-path regression test:
+    // Both personal ("acc-personal"), shared ("acc-shared-team"), and second-login ("acc-work")
+    // accounts contain a message with the exact same raw JMAP id "m-same".
+    // Starting Forward (shared mailbox, async body fetch path) and Reply (All inboxes) the way the
+    // app does, popping out, browsing to the colliding personal "m-same", and putting back must
+    // keep `c.of == "m-same"` while restoring the originating account and message.
+    let alice_server = MockJmapServer::start(
+        "alice@example.test",
+        "acc-personal",
+        Some(("acc-shared-team", "Team Support")),
+        vec![
+            ("acc-personal".into(), json!({"id": "mb-inbox", "name": "Inbox", "role": "inbox", "totalEmails": 1, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+            ("acc-personal".into(), json!({"id": "mb-drafts", "name": "Drafts", "role": "drafts", "totalEmails": 2, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+            ("acc-personal".into(), json!({"id": "mb-sent", "name": "Sent", "role": "sent", "totalEmails": 0, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+            ("acc-shared-team".into(), json!({"id": "mb-shared", "name": "Team Support", "role": null, "totalEmails": 1, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+        ],
+        vec![
+            ("acc-personal".into(), mock_email("m-same", "mb-inbox", "Personal colliding message", "personal@example.test", "PERSONAL_COLLIDING_BODY", "personal-same@example.test")),
+            ("acc-personal".into(), mock_draft("d-reply", "mb-drafts", "Re: Personal colliding message", "alice@example.test", "Draft reply body", "draft-reply@example.test", Some("personal-same@example.test"))),
+            ("acc-personal".into(), mock_draft("d-plain", "mb-drafts", "Standalone draft", "alice@example.test", "Plain draft body", "draft-plain@example.test", None)),
+            ("acc-shared-team".into(), mock_email("m-same", "mb-shared", "Shared team message", "team@example.test", "SHARED_TEAM_BODY", "shared-same@example.test")),
+        ],
+    );
+    let work_server = MockJmapServer::start(
+        "work@example.test",
+        "acc-work",
+        None,
+        vec![
+            ("acc-work".into(), json!({"id": "mb-work-inbox", "name": "Inbox", "role": "inbox", "totalEmails": 1, "unreadEmails": 0, "myRights": {"mayReadItems": true, "mayAddItems": true}})),
+        ],
+        vec![
+            ("acc-work".into(), mock_email("m-same", "mb-work-inbox", "Work All-Inboxes message", "work@example.test", "WORK_ALL_INBOXES_BODY", "work-same@example.test")),
+        ],
+    );
+
+    let scratch = Scratch::new("m4c-live");
+    let (_app, mut io) = start_live_app(&scratch.0);
+
+    // Sign in as alice@example.test through the real live sign-in path.
+    assert_eq!(command(&mut io, &format!("live-signin {} alice@example.test pw", alice_server.url())), "ok");
+    wait_until(Duration::from_secs(10), "live session", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).ok()?;
+        (sh["session"] == "live").then_some(())
+    });
+
+    // Discover shared mailboxes on alice's session, pool work@example.test, and enable All inboxes.
+    let shared_folders: Value = serde_json::from_str(&command(&mut io, "load-shared")).unwrap();
+    let shared_folder = shared_folders.as_array().unwrap().iter()
+        .filter_map(Value::as_str)
+        .find(|id| id.contains("acc-shared-team") && id.ends_with("mb-shared"))
+        .unwrap_or_else(|| panic!("missing shared folder: {shared_folders}"))
+        .to_string();
+
+    let pool_reply = command(&mut io, &format!("live-pool {} work@example.test pw", work_server.url()));
+    let work_key = pool_reply.strip_prefix("ok ").unwrap_or_else(|| panic!("live-pool failed: {pool_reply}")).to_string();
+    assert_eq!(command(&mut io, "enable-unified"), "ok");
+
+    // --- 1. Shared-mailbox Forward (async body fetch path) with colliding raw id "m-same" ---
+    // Turn the reading pane off while selecting so Forward must take the async `email_full` path
+    // without a concurrent selection-open timer changing `reader.guard.current()` mid-fetch.
+    assert_eq!(command(&mut io, "pane off"), "pane off");
+    assert_eq!(command(&mut io, &format!("folder {shared_folder}")), "ok");
+    let shared_row = wait_until(Duration::from_secs(10), "shared mailbox row", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter()
+            .filter_map(|r| r["id"].as_str())
+            .find(|id| id.contains("acc-shared-team") && id.ends_with("m-same"))
+            .map(str::to_owned)
+    });
+    let sel_reply = command(&mut io, &format!("select {shared_row}"));
+    assert!(sel_reply.starts_with("ok "), "select {shared_row:?} failed: {sel_reply}; rows={}", command(&mut io, "list-rows"));
+    assert_eq!(command(&mut io, "key f"), "ok");
+
+    let fwd = wait_until(Duration::from_secs(10), "shared forward composer", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["title"] == "Forward").then_some(st)
+    });
+    assert_eq!(fwd["of"], "m-same", "c.of must keep raw server id for sending/threading/drafts: {fwd}");
+    assert_eq!(fwd["source_row_id"], shared_row, "source_row_id must preserve qualified shared row: {fwd}");
+    assert_eq!(fwd["subject"], "Fwd: Shared team message", "forward must use shared message, not colliding personal: {fwd}");
+    let fwd_outgoing: Value = serde_json::from_str(&command(&mut io, "composer outgoing")).unwrap();
+    assert!(
+        fwd_outgoing["text"].as_str().unwrap_or("").contains("SHARED_TEAM_BODY"),
+        "forward outgoing text must come from shared account, not personal: {fwd_outgoing}"
+    );
+    assert_eq!(command(&mut io, "pane right"), "pane right");
+
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-inbox"), "ok");
+    wait_until(Duration::from_secs(10), "personal inbox m-same", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "m-same").then_some(())
+    });
+    assert_eq!(command(&mut io, "open m-same"), "ok m-same");
+    wait_until(Duration::from_secs(10), "personal colliding reader", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["reader"] == "ready" && sh["reader_id"] == "m-same" && sh["reader_account"] == "acc-personal").then_some(())
+    });
+
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let restored_shared = loop {
+        let last_sh = command(&mut io, "shell");
+        let sh: Value = serde_json::from_str(&last_sh).unwrap();
+        if sh["open_folder"] == shared_folder && sh["reader"] == "ready" && sh["reader_id"] == shared_row {
+            break sh;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for put-back to shared message: last_sh={last_sh} comp={}", command(&mut io, "composer state"));
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    assert_eq!(restored_shared["reader_account"], "acc-shared-team", "must open shared account: {restored_shared}");
+    assert_eq!(restored_shared["reader_subject"], "Shared team message", "must open shared message, not colliding personal: {restored_shared}");
+    assert!(
+        restored_shared["reader_body"].as_str().unwrap_or("").contains("SHARED_TEAM_BODY"),
+        "reader body must be shared message: {restored_shared}"
+    );
+    assert!(
+        !restored_shared["status"].as_str().unwrap_or("").contains("no longer available"),
+        "must not report shared message missing: {restored_shared}"
+    );
+
+    // Discard the clean forward composer before the next scenario.
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "composer closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+
+    // --- 2. All inboxes Reply to second-login row with colliding raw id "m-same" ---
+    assert_eq!(command(&mut io, "folder __unified"), "ok");
+    let work_row = wait_until(Duration::from_secs(10), "All inboxes work row", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter()
+            .filter_map(|r| r["id"].as_str())
+            .find(|id| id.starts_with(&work_key) && id.ends_with("m-same"))
+            .map(str::to_owned)
+    });
+    assert_eq!(command(&mut io, &format!("open {work_row}")), format!("ok {work_row}"));
+    wait_until(Duration::from_secs(10), "work message open in reader", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["reader"] == "ready" && sh["reader_id"] == work_row && sh["reader_account"] == "acc-work").then_some(())
+    });
+
+    assert!(command(&mut io, "tool reply").starts_with("ok"));
+    let reply = wait_until(Duration::from_secs(10), "All inboxes reply composer", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["title"] == "Reply").then_some(st)
+    });
+    assert_eq!(reply["of"], "m-same", "c.of must stay raw server id: {reply}");
+    assert_eq!(reply["source_row_id"], work_row, "source_row_id must preserve qualified All-inboxes row: {reply}");
+
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-inbox"), "ok");
+    wait_until(Duration::from_secs(10), "personal inbox m-same", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "m-same").then_some(())
+    });
+    assert_eq!(command(&mut io, "open m-same"), "ok m-same");
+    wait_until(Duration::from_secs(10), "personal colliding reader", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["reader"] == "ready" && sh["reader_id"] == "m-same" && sh["reader_account"] == "acc-personal").then_some(())
+    });
+
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let restored_work = wait_until(Duration::from_secs(10), "put-back to All inboxes work message", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["folder"] == "__unified" && sh["reader"] == "ready" && sh["reader_id"] == work_row).then_some(sh)
+    });
+    assert_eq!(restored_work["reader_account"], "acc-work", "must open work account: {restored_work}");
+    assert_eq!(restored_work["reader_subject"], "Work All-Inboxes message", "must open work message, not colliding personal: {restored_work}");
+    assert!(
+        restored_work["reader_body"].as_str().unwrap_or("").contains("WORK_ALL_INBOXES_BODY"),
+        "reader body must be work message: {restored_work}"
+    );
+    assert!(
+        !restored_work["status"].as_str().unwrap_or("").contains("no longer available"),
+        "must not report work message missing: {restored_work}"
+    );
+
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "composer closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+
+    // --- 3. Reopened drafts: reply draft resolves source_row_id; plain draft behaves as before ---
+    assert_eq!(command(&mut io, "folder mb-drafts"), "ok");
+    wait_until(Duration::from_secs(10), "drafts loaded", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "d-reply").then_some(())
+    });
+    assert_eq!(command(&mut io, "open d-reply"), "ok d-reply");
+    let reply_draft = wait_until(Duration::from_secs(10), "reopened reply draft source_row_id", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["source_row_id"] == "m-same").then_some(st)
+    });
+    assert_eq!(reply_draft["of"], "", "reopened draft keeps c.of empty as before");
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-sent"), "ok");
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let restored_draft_orig = wait_until(Duration::from_secs(10), "reopened reply draft put-back", || {
+        let sh: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+        (sh["folder"] == "mb-inbox" && sh["reader"] == "ready" && sh["reader_id"] == "m-same").then_some(sh)
+    });
+    assert_eq!(restored_draft_orig["reader_account"], "acc-personal");
+    assert_eq!(restored_draft_orig["reader_subject"], "Personal colliding message");
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "reply draft closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+
+    // Plain draft with no source id behaves as now (Put back stays in current folder without error).
+    assert_eq!(command(&mut io, "folder mb-drafts"), "ok");
+    wait_until(Duration::from_secs(10), "plain draft loaded", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter().any(|r| r["id"] == "d-plain").then_some(())
+    });
+    assert_eq!(command(&mut io, "open d-plain"), "ok d-plain");
+    let plain_draft = wait_until(Duration::from_secs(10), "plain draft open", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true).then_some(st)
+    });
+    assert_eq!(plain_draft["of"], "");
+    assert!(plain_draft["source_row_id"].is_null());
+    assert_eq!(command(&mut io, "composer popout"), "ok");
+    assert_eq!(command(&mut io, "folder mb-sent"), "ok");
+    assert_eq!(command(&mut io, "composer putback"), "ok");
+    let after_plain = composer_state(&mut io);
+    assert_eq!(after_plain["popout"], false);
+    let sh_plain: Value = serde_json::from_str(&command(&mut io, "shell")).unwrap();
+    assert_eq!(sh_plain["folder"], "mb-sent");
+    assert!(
+        !sh_plain["status"].as_str().unwrap_or("").contains("no longer available"),
+        "plain draft put-back must not report missing message: {sh_plain}"
+    );
+}

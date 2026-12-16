@@ -319,7 +319,11 @@ impl Shell {
         let resolved = self.compute_popout_placement(cx);
         let animate = !self.reduced_motion(cx);
         let (os_title, draft_gen, answered_id) = match self.composer.as_ref() {
-            Some(c) => (window_title(&c.title, &c.text(Fld::Subject)), c.gen, c.of.clone()),
+            Some(c) => (
+                window_title(&c.title, &c.text(Fld::Subject)),
+                c.gen,
+                c.restore_row_id().unwrap_or_default().to_string(),
+            ),
             None => return,
         };
         let login = self.rec_account();
@@ -390,7 +394,12 @@ impl Shell {
             PopoutFocus::Shell(fid) => fid,
             PopoutFocus::PutBack | PopoutFocus::Ai => fallback_focus,
         };
-        let origin = popout.origin.clone();
+        let mut origin = popout.origin.clone();
+        if origin.message_id.is_empty() {
+            if let Some(src) = self.composer.as_ref().and_then(|c| c.restore_row_id()) {
+                origin.message_id = src.to_string();
+            }
+        }
         let draft_gen = popout.draft_gen;
         self.close_popout_host();
         self.menu_popout = false;
@@ -400,11 +409,16 @@ impl Shell {
         }
         self.view = RailItem::Mail;
         self.focus.focus(restored_focus);
-        // Decision 3: if replying/forwarding a message and the user browsed elsewhere, restore the
-        // originating mail context and locate the message so the reply docks under it again.
-        if self.composer.as_ref().is_some_and(|c| c.inline.is_some()) && !origin.message_id.is_empty() {
+        // Decision 3: if replying/forwarding a message (or a reopened reply draft whose original
+        // was resolved) and the user browsed elsewhere, restore the originating mail context and
+        // locate the message so the draft docks under it again.
+        if self.composer.as_ref().is_some_and(|c| c.inline.is_some() || c.source_row_id.is_some())
+            && !origin.message_id.is_empty()
+        {
             self.restore_answered_context(cx, draft_gen, &origin);
-            if self.list_only() { self.reading = true; }
+            if self.composer.as_ref().is_some_and(|c| c.inline.is_some()) && self.list_only() {
+                self.reading = true;
+            }
         }
         self.focus.focus(restored_focus);
         self.timers.cancel(Timer::PopoutTick);
@@ -2743,6 +2757,48 @@ mod tests {
             shared_target,
             Some(crate::unified::row_id(active_key, Some("acc-shared-team"), "mb-escalated")),
             "shared-mailbox folder target must stay qualified to the shared account"
+        );
+    }
+
+    #[test]
+    fn source_row_id_preserved_for_restore_and_recovery_without_mutating_of() {
+        let active = jmap::Client::fake("https://m4c-draft.test", "acc-personal", &["urn:ietf:params:jmap:mail"], |_| Ok(vec![]));
+        let shared = active.scoped("acc-shared-team");
+        let work = jmap::Client::fake("https://m4c-work2.test", "acc-work", &["urn:ietf:params:jmap:mail"], |_| Ok(vec![]));
+        let active_key = active.login_key();
+        let work_key = work.login_key();
+
+        // Composer keeps `of` as the raw server id while `restore_row_id()` prefers qualified `source_row_id`.
+        let mut comp = sample_reply();
+        comp.of = "m-same".into();
+        let shared_row = crate::unified::row_id(active_key, Some("acc-shared-team"), "m-same");
+        comp.source_row_id = Some(shared_row.clone());
+        assert_eq!(comp.of, "m-same", "c.of must stay raw server id");
+        assert_eq!(comp.restore_row_id(), Some(shared_row.as_str()));
+
+        // A draft with no source id falls back to `of` (or None if empty).
+        let mut plain = Composer::new("Draft", "", &crate::compose::Opening::default());
+        assert_eq!(plain.restore_row_id(), None);
+        plain.of = "m-plain".into();
+        assert_eq!(plain.restore_row_id(), Some("m-plain"));
+
+        // `qualify_draft_original` preserves shared-account, cross-login, and personal scoping.
+        assert_eq!(
+            Shell::qualify_draft_original(None, &shared, active_key, "acc-personal", "m-same"),
+            shared_row
+        );
+        assert_eq!(
+            Shell::qualify_draft_original(None, &work, active_key, "acc-personal", "m-same"),
+            crate::unified::row_id(work_key, None, "m-same")
+        );
+        assert_eq!(
+            Shell::qualify_draft_original(None, &active, active_key, "acc-personal", "m-same"),
+            "m-same"
+        );
+        let draft_row = crate::unified::row_id(active_key, Some("acc-shared-team"), "d-1");
+        assert_eq!(
+            Shell::qualify_draft_original(Some(&draft_row), &shared, active_key, "acc-personal", "m-same"),
+            shared_row
         );
     }
 }

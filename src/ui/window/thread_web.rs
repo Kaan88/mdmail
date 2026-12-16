@@ -985,7 +985,7 @@ impl Shell {
                 self.update_card_page_intents(self.page_embedding(cx));
                 if self.rx.cards.draft.as_deref() == Some(id) {
                     self.rx.cards.draft = None;
-                    if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft(cx, &m); }
+                    if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft_from(cx, Some(id), &m); }
                     else { self.status = "This draft opens from the Drafts folder.".as_warning(); }
                 }
                 if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) {

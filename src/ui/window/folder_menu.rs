@@ -2001,7 +2001,8 @@ impl Shell {
                 let area = self.side_parts(self.frame(cx).side).tree;
                 let rows: Vec<Value> = self.tree.outline.visible().iter().enumerate().filter_map(|(i, r)| {
                     let rect = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i)?;
-                    Some(json!({"i": i, "key": format!("{:?}", r.id), "label": self.tree.label(&r.id), "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
+                    let folder = match &r.id { Key::Folder(id) => Some(id.as_str()), _ => None };
+                    Some(json!({"i": i, "key": format!("{:?}", r.id), "folder": folder, "label": self.tree.label(&r.id), "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}))
                 }).collect();
                 Value::Array(rows).to_string()
             }

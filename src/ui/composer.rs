@@ -402,8 +402,13 @@ pub struct Composer {
     pub ghost_taken: Option<(usize, u64)>,
     /// "New message", "Reply", "Reply all", "Forward", "Draft".
     pub title: String,
-    /// The message it answers or forwards (empty for a new one).
+    /// The message it answers or forwards (empty for a new one; raw server id used for
+    /// sending, threading, drafts, and filing).
     pub of: String,
+    /// The qualified source row id (`unified::row_id` for shared/combined mailboxes, or the raw id
+    /// for a normal personal row) of the message this composer answers or forwards, kept separately
+    /// from `of` so Put back routes to the originating account/mailbox without altering `of`.
+    pub source_row_id: Option<String>,
     pub fields: [(FramedField, FieldInput); 4],
     pub show_cc: bool,
     pub body: TextArea,
@@ -603,6 +608,7 @@ impl Composer {
             ghost_taken: None,
             title: title.to_string(),
             of: of.to_string(),
+            source_row_id: None,
             show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
             fields,
             body,
@@ -689,6 +695,14 @@ impl Composer {
         composer.sync_rich_preview();
         compose::sync_attachment_tray(composer.form().plain);
         composer
+    }
+
+    /// Row id to restore when putting a detached composer back into the main window: prefers the
+    /// qualified `source_row_id` (preserving shared/combined-mailbox routing), falling back to `of`.
+    pub fn restore_row_id(&self) -> Option<&str> {
+        self.source_row_id.as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!self.of.is_empty()).then_some(self.of.as_str()))
     }
 
     /// What is typed in a field (for a recipient field: not a chip yet).
