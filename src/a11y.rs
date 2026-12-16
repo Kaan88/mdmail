@@ -26,7 +26,7 @@ pub fn reset_keys() -> Vec<&'static str> {
 }
 
 /// What the reset's confirmation says (Settings > Accessibility > Reset).
-pub const RESET_TEXT: &str = "Every setting on the Accessibility page returns to its default, including Text size and the confirmations before sending, deleting and archiving. Settings that sync go back to their defaults on your other devices too. Do not disturb is not changed.";
+pub const RESET_TEXT: &str = "This restores the defaults for text, reading, motion, shortcuts and confirmations. Settings that sync go back to their defaults on your other devices too. Do not disturb is not changed.";
 
 /// Bulwark FONT_SIZE_SCALE.
 pub fn font_scale(size: &str) -> f32 {

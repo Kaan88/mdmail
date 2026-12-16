@@ -19,7 +19,7 @@ use mdshared_ui::controls::button;
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::settings::{ControlPress, FieldSuffix, Form, LayoutPreview, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue};
+use mdshared_ui::settings::{ControlPress, FieldSuffix, Form, Outcome, Row, RowControls, Slot, Style, ThemeCard, ThemePreview, Value as FormValue};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::toggle::{self, Toggle};
 use mdshared_ui::menu::{Item, MarkedItem, Menu};
@@ -32,6 +32,7 @@ mod catalog;
 pub(crate) mod contacts;
 mod filters;
 pub(crate) mod folders;
+mod look_pages;
 mod security;
 pub(crate) mod vacation;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
@@ -77,7 +78,7 @@ struct WrappedSetting {
 fn quantity_setting(key: &str) -> bool {
     settings::is_retention_key(key) || key.starts_with("calendar.alert:") || matches!(key,
         "dateFormat" | "dateLocale" | "timeFormat" | "firstDayOfWeek"
-        | "fontSize" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
+        | "fontSize" | "mailOverrideStyles" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
         | "mvUnreadSectionSize" | "emailsPerPage" | "markAsReadDelay" | "sendDelaySeconds"
         | "defaultEventLength" | "calendarDayStartHour" | "calendarDayEndHour" | "calendarHoverPreview")
 }
@@ -602,8 +603,8 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
         settings::page::GENERAL => "Dates and times.",
         settings::page::DESKTOP => "Starting and closing, and opening mail and calendar links in mdmail.",
-        settings::page::APPEARANCE => "Customise the look and feel of mdmail.",
-        settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
+        settings::page::APPEARANCE => "Choose the theme, accent and layout of mdmail.",
+        settings::page::ACCESSIBILITY => "Set text, motion, keyboard and reading preferences.",
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
         settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
         settings::page::READING => "Opening messages, attachments and downloads.",
@@ -614,7 +615,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::FOLDERS => "Manage your folders, sidebar appearance, and the tags saved with your messages.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
         settings::page::CONTACTS => "Address books, contact order, and vCard import and export.",
-        settings::page::FILES => "How files show, sort and look.",
+        settings::page::FILES => "Set the default view for browsing your Files.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
         settings::page::BACKUP => "Sync settings between devices and back them up.",
         settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
@@ -1225,6 +1226,7 @@ impl Page {
                 settings::page::FOLDERS => folders::hide_advanced(&mut rows),
                 settings::page::VACATION => vacation::hide_advanced(&mut rows),
                 settings::page::CALENDAR => calendar::hide_advanced(&mut rows),
+                settings::page::APPEARANCE | settings::page::ACCESSIBILITY => look_pages::hide_advanced(&mut rows),
                 _ => {}
             }
         }
@@ -1626,7 +1628,7 @@ impl Page {
             | settings::page::VACATION | settings::page::CALENDAR | settings::page::CONTACTS
             | settings::page::AI | settings::page::NOTIFICATIONS | settings::page::PRIVACY | settings::page::GENERAL
             | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING
-            | settings::page::FILTERS);
+            | settings::page::FILTERS | settings::page::APPEARANCE | settings::page::FILES);
         if !same_page { self.editor_ids.clear(); }
         if stable_fields {
             // A preview can arrive while another field still has local typing. When the
@@ -2119,10 +2121,9 @@ impl Page {
             }
         }
         // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
-        if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && r.key == "density") { self.form.show_as_segments(id as u32); }
+        if let Some(i) = self.rows.iter().position(|r| r.kind == "select" && r.key == "density") { self.form.show_as_segments(self.control_id(i)); }
         self.decorate_ai_tabs();
-        let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
-        if let Some(id) = id_of(&self.rows, "theme") {
+        if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && r.key == "theme").map(|i| self.control_id(i)) {
             // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
             // the pictures show the accent chosen (the brand's own by default)
             let accent = crate::settings::str_pref(crate::settings::ACCENT_KEY, "theme");
@@ -2136,12 +2137,6 @@ impl Page {
             self.form.show_as_theme_cards(id, vec![
                 ThemeCard::split("System", l, d), ThemeCard::new("Light", l), ThemeCard::new("Dark", d),
                 ThemeCard::new("Warm", ThemePreview::of(&colours("warm"))), ThemeCard::new("Cool", ThemePreview::of(&colours("cool"))),
-            ]);
-        }
-        if let Some(id) = id_of(&self.rows, "mailLayout") {
-            self.form.show_as_layouts(id, vec![
-                LayoutPreview::new("Split pane", &[1.0, 1.6, 2.2], Some(2)),
-                LayoutPreview::new("Focused list", &[1.0, 3.8], Some(1)),
             ]);
         }
     }
@@ -3857,6 +3852,8 @@ impl Page {
         if vacation && !self.dropdown_open() { self.vacation_draw(p, pal, body, m, lines_caret); }
         if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
+        let popup = if self.dropdown_open() { self.choice_popup_rect(p, body) } else { None };
+        look_pages::draw_badges(self, p, pal, body, popup);
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
         if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
@@ -3896,7 +3893,8 @@ impl Page {
     }
 
     fn boxed_page(&self) -> bool {
-        matches!(self.tab_id(), settings::page::ACCOUNT | settings::page::SECURITY
+        matches!(self.tab_id(), settings::page::APPEARANCE | settings::page::ACCESSIBILITY | settings::page::FILES
+            | settings::page::ACCOUNT | settings::page::SECURITY
             | settings::page::FOLDERS | settings::page::VACATION | settings::page::CALENDAR
             | settings::page::CONTACTS | settings::page::FILTERS)
     }
@@ -8293,5 +8291,219 @@ b@x.org
         assert_eq!(page.section_desc(tags_hdr),
             "Manage the tags saved with your messages. Tag names and colours are synced across your devices.");
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
+    }
+
+    #[test]
+    fn rd17_appearance_group_render() {
+        let _scope = settings::CacheScope::new();
+        let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for tab in [settings::page::APPEARANCE, settings::page::ACCESSIBILITY, settings::page::FILES] {
+            for (theme, dark) in [("light", false), ("dark", true)] {
+                for (w, h) in [(900u32, 2600u32), (520, 2600)] {
+                    let mut page = white_boxes_fixture_page(tab);
+                    let pal = super::super::metrics::Colours::new(dark).pal;
+                    let mut bmp = mdshared_text::Bitmap::new(w, h);
+                    for _ in 0..2 {
+                        bmp.clear(pal.page);
+                        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal,
+                            Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+                    }
+                    let bottom = page.form.rect_of_row(page.form.rows().len() - 1).bottom();
+                    let height = (bottom + 8.0).ceil().min(h as f32) as u32;
+                    super::super::shot::write_png(&out.join(format!("{tab}-{theme}-{w}.png")), w, height, &bmp.pixels).unwrap();
+                }
+            }
+        }
+    }
+
+    const RD17_PAGES: [&str; 3] = [settings::page::APPEARANCE, settings::page::ACCESSIBILITY, settings::page::FILES];
+
+    #[test]
+    fn rd17_look_pages_box_each_section_and_keep_text_off_the_edges() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for tab in RD17_PAGES {
+            for (w, h) in [(900u32, 2600u32), (520, 2600)] {
+                for dark in [false, true] {
+                    let mut page = white_boxes_fixture_page(tab);
+                    let pal = super::super::metrics::Colours::new(dark).pal;
+                    let mut bmp = mdshared_text::Bitmap::new(w, h);
+                    for _ in 0..2 {
+                        bmp.clear(pal.page);
+                        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal,
+                            Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+                    }
+                    let case = format!("{tab} {w} dark={dark}");
+                    let col = page.form.column_rect();
+                    let mut boxes = 0;
+                    let headers = page.form.rows().iter().filter(|r| matches!(r, Row::Header(_))).count();
+                    for group in 0..headers {
+                        let rect = page.form.group_rect(group);
+                        if rect.w <= 0.0 || rect.h <= 0.0 { continue; }
+                        boxes += 1;
+                        assert!((rect.x - col.x).abs() <= 1.0 && (rect.w - col.w).abs() <= 1.0, "{case}: box {rect:?} not in column {col:?}");
+                        for x in [rect.x + 2.0, rect.right() - 8.0] {
+                            let edge = Rect::new(x, rect.y + 6.0, 6.0, (rect.h - 12.0).max(0.0));
+                            for ink in [pal.text, pal.muted] {
+                                assert!(!rect_has_rgb(&bmp, w, h, edge, ink, 4), "{case}: text at box edge {edge:?}");
+                            }
+                        }
+                    }
+                    // every section of the mockup has its own box (Appearance's theme cards stand on the page)
+                    let sections = page.rows.iter().filter(|r| r.kind == "section").count();
+                    assert!(boxes + usize::from(tab == settings::page::APPEARANCE) >= sections, "{case}: {boxes} boxes for {sections} sections");
+                    // no help is cut short with an ellipsis: a help that does not fit beside its control wraps
+                    for (i, row) in page.rows.iter().enumerate().filter(|(_, r)| matches!(r.kind.as_str(), "toggle" | "select" | "button" | "text")) {
+                        let Some(rect) = page.row_rect_of(i) else { continue };
+                        let control = page.control_rect_of(i, None).map_or(rect.right(), |c| c.x);
+                        let help = page.wrapped_help(row);
+                        let width = Painter::new(&mut bmp, &mut gfx, 1.0).measure(Face::Ui, FORM_HELP_SIZE, &help);
+                        assert!(page.is_wrapped_help(row) || width <= control - rect.x - 26.0 || help.is_empty(),
+                            "{case}: {} help is {width} px beside a control at {control}", row.label);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rd17_advanced_rows_follow_the_sidebar_switch_and_search_finds_them() {
+        let _scope = settings::CacheScope::new();
+        let advanced = [
+            (settings::page::APPEARANCE, "menuShadow", "menu shadow"),
+            (settings::page::ACCESSIBILITY, "mailMinFontSize", "smallest text"),
+            (settings::page::ACCESSIBILITY, "mailOverrideStyles", "my font and colours"),
+        ];
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for shown in [true, false] {
+            Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(shown)));
+            for (tab, key, query) in advanced {
+                let mut page = white_boxes_fixture_page(tab);
+                assert_eq!(page.rows.iter().any(|r| r.key == key), shown, "{tab}/{key} shown={shown}");
+                assert_eq!(page.rows.iter().any(|r| r.kind == "section" && r.label == "Shape"), shown && tab == settings::page::APPEARANCE);
+                // the rest of the page stays
+                assert!(page.rows.iter().any(|r| r.key == "fontSize" || r.key == "density"));
+                page.search(query);
+                assert!(page.rows.iter().any(|r| r.key == key), "{tab}/{key}: search finds it with the switch off");
+            }
+        }
+        Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(true)));
+        // the pill follows the label
+        let (w, h) = (900u32, 2600u32);
+        for tab in [settings::page::APPEARANCE, settings::page::ACCESSIBILITY] {
+            let mut page = white_boxes_fixture_page(tab);
+            let pal = super::super::metrics::Colours::new(false).pal;
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            bmp.clear(pal.page);
+            let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+            page.draw_page(&mut p, &pal, Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+            let spots: Vec<_> = page.rows.iter().enumerate().filter(|(_, r)| look_pages::advanced(r) && r.kind != "section").map(|(i, r)| {
+                (r.label.clone(), page.row_rect_of(i).unwrap(), p.measure(Face::Ui, 13.5, &r.label))
+            }).collect();
+            assert!(!spots.is_empty());
+            for (label, rect, label_w) in spots {
+                let pill = Rect::new(rect.x + 14.0 + label_w + 9.0, rect.y, 12.0, rect.h);
+                assert!(rect_has_rgb(&bmp, w, h, pill, pal.on, 16), "{tab}/{label}: Advanced pill missing");
+            }
+        }
+    }
+
+    #[test]
+    fn rd17_look_pages_keep_every_control_of_the_mockups() {
+        let _scope = settings::CacheScope::new();
+        let keys = |tab: &str| -> Vec<String> {
+            white_boxes_fixture_page(tab).rows.iter().filter(|r| !r.key.is_empty() && !r.kind.starts_with("wrapped-")).map(|r| r.key.clone()).collect()
+        };
+        let appearance = keys(settings::page::APPEARANCE);
+        for key in ["theme", "accent", "accentCustom", "density", "mailLayout", "toolbarPosition", "showToolbarLabels",
+            "colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead", "menuShadow"] {
+            assert!(appearance.iter().any(|k| k == key), "Appearance lost {key}");
+        }
+        let accessibility = keys(settings::page::ACCESSIBILITY);
+        for key in ["fontSize", "plainTextFont", "readingWidth", "underlineLinks", "reduceMotion", "singleKeyShortcuts",
+            "showRowActionButton", "mailViewMode", "mailTextScale", "mailMinFontSize", "mailOverrideStyles", "mailFitWidth",
+            "toastDuration", "sendConfirmation", "confirmDelete", "confirmArchive", "unreadCountStyle", "a11y.reset"] {
+            assert!(accessibility.iter().any(|k| k == key), "Accessibility lost {key}");
+        }
+        let files = keys(settings::page::FILES);
+        for key in ["files:defaultViewMode", "files:defaultSortKey", "files:defaultSortDir", "files:showIcons",
+            "files:coloredIcons", "files:showThumbnails", "files:showHiddenFiles"] {
+            assert!(files.iter().any(|k| k == key), "Files lost {key}");
+        }
+        // Mail layout is a plain two-way choice row now, and the reset button asks first
+        let page = white_boxes_fixture_page(settings::page::APPEARANCE);
+        let layout = page.rows.iter().find(|r| r.key == "mailLayout").unwrap();
+        assert_eq!(layout.options, ["Split pane", "Focused list"]);
+        let page = white_boxes_fixture_page(settings::page::ACCESSIBILITY);
+        assert_eq!(page.rows.iter().find(|r| r.key == "a11y.reset").unwrap().text, "Reset…");
+        assert!(page.rows.iter().find(|r| r.key == "a11y.reset").unwrap().desc.starts_with("Restore this page"));
+    }
+
+    #[test]
+    fn rd17_theme_cards_and_the_accent_colour_row_still_work_on_the_boxed_appearance_page() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut page = white_boxes_fixture_page(settings::page::APPEARANCE);
+        let (w, h) = (900u32, 2000u32);
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let mut bmp = mdshared_text::Bitmap::new(w, h);
+        let mut paint = |page: &mut Page| {
+            bmp.clear(pal.page);
+            page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+        };
+        paint(&mut page);
+        // the cards are a picture picker: Right moves the choice and the page says the theme changed
+        let i = page.rows.iter().position(|r| r.key == "theme").unwrap();
+        assert_eq!(page.rows[i].options, ["System", "Light", "Dark", "Warm", "Cool"]);
+        page.form.focus_row(page.control_id(i));
+        let was = Settings::load().str("theme", "dark");
+        let act = page.key(&KeyName::Right, Mods::default(), None);
+        assert!(matches!(act, Act::Applied(ref k) if k == "theme"), "{act:?}");
+        assert_ne!(Settings::load().str("theme", "dark"), was);
+        // the custom colour field only takes input when Custom colour is chosen
+        let custom = |page: &Page| page.disabled.contains("accentCustom");
+        page.load();
+        assert!(custom(&page));
+        Settings::put(settings::ACCENT_KEY, Some(json!("custom")));
+        page.load();
+        paint(&mut page);
+        assert!(!custom(&page));
+        let hex = page.rows.iter().find(|r| r.key == "accentCustom").unwrap();
+        // every dependent row says when it is available, then its own line
+        assert_eq!(hex.desc, "Available when you choose a custom accent colour. Enter a hex colour such as #0f7b5f.");
+    }
+
+    #[test]
+    fn rd17_look_pages_draw_with_a_drop_down_open_and_keep_their_pills() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (tab, key) in [(settings::page::ACCESSIBILITY, "fontSize"), (settings::page::ACCESSIBILITY, "mailMinFontSize"),
+            (settings::page::APPEARANCE, "accent"), (settings::page::FILES, "files:defaultSortKey")] {
+            let mut page = white_boxes_fixture_page(tab);
+            let (w, h) = (700u32, 2600u32);
+            let pal = super::super::metrics::Colours::new(false).pal;
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            let mut paint = |page: &mut Page, bmp: &mut mdshared_text::Bitmap| {
+                bmp.clear(pal.page);
+                page.draw_page(&mut Painter::new(bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+            };
+            paint(&mut page, &mut bmp);
+            let before = bmp.pixels.clone();
+            let i = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
+            let anchor = page.control_rect_of(i, None).unwrap();
+            page.press(anchor.cx(), anchor.cy(), Mods::default(), 1);
+            page.release(anchor.cx(), anchor.cy());
+            if !page.dropdown_open() { continue; }
+            paint(&mut page, &mut bmp);
+            // every Advanced pill of the closed page is still there while the menu is open, unless the menu covers it
+            for (j, row) in page.rows.iter().enumerate().filter(|(_, r)| look_pages::advanced(r)) {
+                let Some(rect) = page.row_rect_of(j) else { continue };
+                let strip = Rect::new(rect.x, rect.y, 300.0, rect.h);
+                if page.choice_popup_rect(&mut Painter::new(&mut bmp, &mut gfx, 1.0), page.form.body_rect()).is_some_and(|m| m.y < strip.bottom() && strip.y < m.bottom() && m.x < strip.right()) { continue; }
+                let was = rect_has_rgb(&mdshared_text::Bitmap { pixels: before.clone(), ..mdshared_text::Bitmap::new(w, h) }, w, h, strip, pal.on, 16);
+                assert!(!was || rect_has_rgb(&bmp, w, h, strip, pal.on, 16), "{tab}/{}: pill lost while {key} is open", row.label);
+            }
+        }
     }
 }

@@ -599,19 +599,28 @@ pub(crate) fn flag_pref(key: &str) -> bool { bool_pref(key, default_bool(key)) }
 /// Labels and help that say what the row does in mdmail (the extracted text promised more).
 const ROW_TEXT: &[(&str, &str, &str)] = &[
     (crate::calendar::VIEW_MODE_KEY, "Calendar opens in", "The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too."),
+    // the theme cards have no row of their own: the heading says what System does
+    ("theme", "Light or dark", ""),
     ("density", "Density", "Spacing in mail, contacts, files and the calendar agenda."),
-    ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
+    ("showToolbarLabels", "Show toolbar labels", "Show words beside message toolbar buttons where there’s room."),
     ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
     ("plainTextMode", "Plain text only", "Replies and forwards go out as plain text too, with the original as \"> \" lines, and signatures are edited as plain text. New messages are written and sent as plain text, without the formatting toolbar."),
     ("replyUnderMessage", "Replies under the message", "A reply or forward opens in the reading pane below its message, which folds to one line above it. When off, it takes the whole reading pane, like a new message."),
-    ("underlineLinks", "Underline links", "Underlines links in messages, so they don't depend on colour."),
-    ("unreadCountStyle", "Unread counts", "How the folder list shows unread mail."),
-    ("mailTextScale", "Message text size", "Overrides Text size (above) for the text inside messages."),
-    ("fontSize", "Text size", "Size of text in the app. Messages use this size unless you set their scale separately."),
-    ("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident."),
-    ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),
+    ("underlineLinks", "Underline links", "Underline message links so they don’t depend on colour."),
+    ("unreadCountStyle", "Unread counts", "How folders and the navigation bar show unread mail."),
+    ("mailTextScale", "Message text size", "Override the app’s text size for the text inside messages."),
+    ("fontSize", "Text size", "Scale app text. Messages use this size unless you set their scale separately."),
+    ("sendConfirmation", "Confirm before sending", "Press Send twice to send a message."),
+    ("toastDuration", "Notification duration", "Choose how long notices like “Message sent” stay on screen. Problem notices stay at least 12 seconds."),
     ("plainTextFont", "Plain text mail font", "For messages sent without formatting."),
-    ("a11y.reset", "Reset accessibility settings", "Puts every setting on this page back to its default, including Text size and the confirmations. Do not disturb is not changed."),
+    ("a11y.reset", "Reset accessibility settings", "Restore this page’s defaults, including its text sizes and confirmations."),
+    ("files:defaultViewMode", "Show files as", "Choose the layout of the file browser."),
+    ("files:defaultSortKey", "Default sort", "Choose which property determines file order."),
+    ("files:defaultSortDir", "Sort direction", ""),
+    ("files:showIcons", "Show file icons", "Show icons beside files and folders."),
+    ("files:coloredIcons", "Coloured icons", "Use colours for file-type icons."),
+    ("files:showThumbnails", "Show thumbnails", "Use image previews instead of generic icons."),
+    ("files:showHiddenFiles", "Show hidden files", "Show files and folders whose names start with a dot."),
     ("groupListByDate", "Group by date", "Shows messages under date headers such as Today, Yesterday and Last week, while the list is sorted by date."),
     // Bulwark's Email tags > Nested tags (S-nestedTags): mdmail lists the tags in the sidebar
     ("nestedTags", "Show tags as a tree", "Nest tags underneath other tags, as Work/Clients under Work. Parents open and close like folders; one that is not a tag itself is a heading."),
@@ -820,12 +829,12 @@ pub fn page_def(id: &str) -> Option<&'static PageDef> {
 type Group = (&'static str, &'static str, &'static [&'static str]);
 
 const APPEARANCE: [Group; 7] = [
-    ("Light or dark", "", &["theme"]),
-    ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
+    ("Light or dark", "System follows your device’s appearance.", &["theme"]),
+    ("Colour", "", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
     ("Text & motion", "", &["density"]),
     ("Layout", "", &["mailLayout", "toolbarPosition", "showToolbarLabels"]),
     ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
-    ("Shape", "Set menu shadow.", &["menuShadow"]),
+    ("Shape", "", &["menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 4] = [
@@ -1357,7 +1366,7 @@ impl Settings {
             }
             if not_applicable(key) || (homes && home_elsewhere(key, tab)) { continue; }
             match kind {
-                "section" => out.push(row("section", "", label, desc)),
+                "section" => out.push(row("section", "", label, if tab == "files" { "" } else { desc })),
                 // Settings > Files: one synced object (Bulwark filesSettings, src/files_view.rs)
                 "toggle" if key.starts_with("files:") => out.push(toggle(key, label, desc, crate::files_view::row_value(&self.prefs, key) == json!(true))),
                 "select" if key.starts_with("files:") => {
@@ -1396,7 +1405,7 @@ impl Settings {
                     out.push(text("text", key, label, desc, &v));
                 }
                 "text" if !key.is_empty() => out.push(text("text", key, label, desc, &self.str(key, r["default"].as_str().unwrap_or("")))),
-                "button" if !key.is_empty() => out.push(text("button", key, label, desc, r["text"].as_str().unwrap_or("Reset"))),
+                "button" if !key.is_empty() => out.push(text("button", key, label, desc, if key == "a11y.reset" { "Reset…" } else { r["text"].as_str().unwrap_or("Reset") })),
                 // Contacts > Import / Export (Bulwark contact-import-dialog, contact-export)
                 "info" if label == "Import contacts" => out.push(text("button", "contacts.import", label, "Adds the contacts in a vCard (.vcf) file. Contacts whose email address you already have can be skipped.", "Import…")),
                 "info" if label == "Export contacts" => out.push(text("button", "contacts.export", label, "Saves every contact as a vCard 4.0 file, photos included.", "Export…")),
@@ -1626,9 +1635,9 @@ impl Settings {
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {
-                    out.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. System accent follows your device colour."));
-                    out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
-                    out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
+                    out.push(sel_pref(ACCENT_KEY, "Accent colour", "Used for selected rows, buttons and links."));
+                    out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "Enter a hex colour such as #0f7b5f.", &self.str(ACCENT_CUSTOM_KEY, "")));
+                    out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow is under popup menus."));
                 }
                 if tab == "composing" {
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
