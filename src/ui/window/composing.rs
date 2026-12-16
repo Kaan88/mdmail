@@ -3598,7 +3598,7 @@ impl Shell {
 
     #[cfg(unix)]
     pub(crate) fn quit_for_update(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.quit(cx);
+        self.quit_after_update(cx);
     }
 
     /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on

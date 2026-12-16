@@ -319,8 +319,16 @@ planned, or delete it:
 - Appearance (#112): the theme cards sit outside a white box (toolkit row); a stacked dependent label (Custom colour at 520x480) loses its indent and disabled colour; rows whose help wraps at 520 px keep ~10 px extra space; mockup wording dropped "System accent follows your device colour".
 - AI Assistant (#113): connection names and captions in the wide list are still cut with "…"; the API address help no longer says a blank address switches the connection off; in search results "Sync for this account" shows without its storage note.
 - Backup & sync (#114): with Show advanced settings off and "AI API keys: this device only" on, the passphrase rows disappear and the switch that explains why is hidden; in a real 520x480 window at Normal text the Sync account always uses the "address on its own line + Change" layout; its 520x480 tests draw a 520 px page, not the real window's narrower column.
-- Recover deleted items (#115): a wrapped item name sits about 45 px above its Restore button (the button row keeps an empty label line); "Sign in again…" no longer says it signs out first; the 520x480 test draws a page, not the real window.
+- Recover deleted items (#115): a wrapped item name sits about 45 px above its Restore button (the button row keeps an empty label line); the 520x480 test draws a page, not the real window. ("Sign in again…" now repairs the sign-in instead of signing out first.)
+- Settings flows phase 1: compact Back and Ctrl+Page Up/Down put an open editor's text aside (as a sidebar page change does) rather than asking, and leaving Settings asks with the list.
 - General (#109): at 520x480 the Date format help drops under the controls (shared layout).
+
+## Later (0.18, group similar emails #120 follow-ups, 2026-12-16)
+
+- Reader read marks: after an explicit unread, a collapse and a reopen within the same reading, a card that was auto-marked read before can stay unread (the `attempted` set in thread_web.rs survives when `kept_unread` is cleared); groups and ordinary conversations alike. Opening the conversation again restores normal marking.
+- Reader text menu: a wheel scroll inside visible selected text drops the selection's keyboard menu (Copy); Shift+Right brings it back.
+- Reader text (pre-existing): Shift+Right from an empty caret does not start a selection.
+- CodeQL: main has open "hard-coded cryptographic value" alerts on the live Stalwart test logins (calendar_view.rs, contacts_view.rs) and demo fixtures, "cleartext logging" on device_sync/worker.rs, and "non-https URL" on reader.rs post_form; triage (fix or dismiss with a reason) so PRs stop showing them as new when lines move.
 
 ## Later (0.16.0 merges #83, #105, #107, 2026-12-16)
 

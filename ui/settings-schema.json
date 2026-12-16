@@ -907,6 +907,13 @@
     },
     {
      "kind": "toggle",
+     "label": "Also group similar emails from the same sender",
+     "desc": "Emails with the same sender and the same subject that sit next to each other in the list show as one row, for example a run of “Payment edited” notices. Only while the list is sorted by date.",
+     "key": "groupSimilarEmails",
+     "default": true
+    },
+    {
+     "kind": "toggle",
      "label": "Group by date",
      "desc": "Show messages under date headers such as Today, Yesterday and Last week. Only applies while the list is sorted by date.",
      "key": "groupListByDate",

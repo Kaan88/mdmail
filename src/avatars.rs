@@ -767,7 +767,7 @@ fn demo_download(kind: &str, key: &str) -> Result<(Meta, Vec<u8>), Miss> {
     use crate::ui::demo_senders as demo;
     match kind {
         "bimi" if key == demo::BRAND => {
-            let roots = crate::bimi::split_pem(include_str!("bimi_fixtures/root.pem")).map_err(|_| Miss::Definitive)?;
+            let roots = crate::bimi::split_pem(include_str!("bimi_fixtures/root.crt")).map_err(|_| Miss::Definitive)?;
             // Pin the fixture's verification time so the demo remains deterministic.
             bimi(&demo::Bimi, key, &roots, 1_800_000_000)
         }

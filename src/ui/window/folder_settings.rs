@@ -10,7 +10,12 @@ impl Shell {
         let split = key.split_once(':');
         match key {
             rd::CANCEL => {
-                self.settings_page.as_mut().unwrap().close_folders_editor();
+                // a changed folder or tag asks Save / Discard / Cancel first, as Escape does
+                if page.folder_draft_changed() {
+                    self.ask_replace_settings_editor(crate::ui::settings_page::InlineEditorTarget::CloseFolder);
+                } else {
+                    self.settings_page.as_mut().unwrap().close_folders_editor();
+                }
                 return true;
             }
             rd::NEW_TAG => {

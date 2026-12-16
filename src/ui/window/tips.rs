@@ -87,7 +87,8 @@ impl Shell {
     /// Unstar on a starred message, Mark as read on an unread one, Not spam in Spam.
     fn reader_tool_tip(&self, t: rp::Tool) -> String {
         let (starred, unread, junk) = self.reader_tool_state();
-        tip::reader_tool(t, starred, junk, unread)
+        let group = matches!(self.reader_scope(), Some(super::reading::ReaderScope::Group { .. }));
+        tip::reader_tool_in(t, starred, junk, unread, group)
     }
 
     // ---------------- the pages' icon buttons from the keyboard ----------------
@@ -275,9 +276,9 @@ impl Shell {
                 let rect = mlist::RowControls::load().rect_of(box_rect, &self.m, row, action)?;
                 let label = if action == mlist::RowAction::Archive && self.mail_action_folder() == mail::SEARCH {
                     self.archive_slot(std::slice::from_ref(&row.id), self.mail_action_folder(), true)
-                        .map_or("Archive", |(_, label)| label)
-                } else { action.label(row) };
-                over(format!("row:{i}:{action:?}"), label.into(), rect)
+                        .map_or("Archive", |(_, label)| label).to_string()
+                } else { action.tip(row) };
+                over(format!("row:{i}:{action:?}"), label, rect)
             }
             Target::Comp(p) => {
                 let r = self.composer.as_ref()?.rect(p)?;

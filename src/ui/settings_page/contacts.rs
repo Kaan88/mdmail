@@ -7,7 +7,7 @@ use crate::contacts::{
 use crate::server_settings::BookChange;
 use crate::{settings, ui::icons};
 use mdshared_ui::gfx::{Painter, Rect};
-use mdshared_ui::menu::Item;
+use mdshared_ui::menu::{Item, MarkedItem};
 use mdshared_ui::theme::Palette;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -39,6 +39,9 @@ impl View {
         self.saving.is_some()
     }
 
+    /// An editor (a name, a delete question) is open.
+    pub(super) fn editing(&self) -> bool { self.editor.is_some() }
+
     pub(super) fn draft_save(&self) -> Option<&'static str> {
         if self.saving() || self.draft == self.original { return None; }
         match self.editor.as_ref()? {
@@ -46,6 +49,16 @@ impl View {
             Editor::RenameBook(_) | Editor::RenameCategory(_) => Some(SAVE),
             _ => None,
         }
+    }
+
+    /// What the unsaved name is, for the list of drafts a Save or Discard covers.
+    pub(super) fn draft_label(&self) -> Option<&'static str> {
+        self.draft_save()?;
+        Some(match self.editor.as_ref()? {
+            Editor::NewBook => "New address book",
+            Editor::RenameCategory(_) => "Category name",
+            _ => "Address book name",
+        })
     }
 
     pub(super) fn retain_draft(&mut self) {
@@ -103,6 +116,8 @@ pub(crate) enum Write {
 pub(crate) enum ActionError {
     Message(String),
     ReplaceEditor,
+    /// Cancel on a changed name: asked about (Save / Discard / Cancel) before it closes.
+    CloseEditor,
 }
 
 impl From<&str> for ActionError {
@@ -351,15 +366,10 @@ impl Page {
         let controls = RowControls::new();
         if row.kind == "contacts-item" {
             let mut controls = controls.button("Rename");
-            if row.key.starts_with(CATEGORY) {
-                controls = controls.more_items_full([Item::new((), "Remove category").danger()]);
-            } else if row.on {
-                controls = controls.pill("Default");
+            if row.key.starts_with(CATEGORY) || !row.on {
+                controls = controls.more_items_full(more_items(row));
             } else {
-                controls = controls.more_items_full([
-                    Item::new((), "Set as default").icon(icons::STAR).into(),
-                    Item::new((), "Delete address book").danger(),
-                ]);
+                controls = controls.pill("Default");
             }
             return Some(controls);
         }
@@ -372,7 +382,8 @@ impl Page {
             );
         }
         if row.key == CARDDAV {
-            return Some(controls.pill("Advanced").button(row.text.clone()));
+            // its Advanced tag is the pages' own (`Page::draw_advanced_tag`), measured with the label
+            return Some(controls.button(row.text.clone()));
         }
         None
     }
@@ -418,11 +429,17 @@ impl Page {
         }
         if let Some(editor) = self.contacts_view.editor.take() {
             self.contacts_view.draft.clear();
+            self.return_to_search();
             self.focus_contact_control(editor.anchor());
             true
         } else {
             false
         }
+    }
+
+    /// Keep editing (the unsaved question's Cancel): the keyboard goes back to the name field.
+    pub(super) fn refocus_contact_editor(&mut self) {
+        if let Some(field) = self.contacts_view.editor.as_ref().and_then(Editor::field) { self.contacts_view.reveal = Some(field); }
     }
 
     fn focus_contact_control(&mut self, key: String) {
@@ -435,7 +452,7 @@ impl Page {
             if let Some(i) = self.row_by_key(settings::page::CONTACTS, &key) {
                 self.contacts_view.reveal = None;
                 self.form.layout(p, body);
-                self.form.focus_row(self.control_id(i));
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         }
     }
@@ -443,11 +460,7 @@ impl Page {
     fn start_contact_editor(&mut self, editor: Editor, name: String) -> Result<(), ActionError> {
         let same = self.contacts_view.editor.as_ref() == Some(&editor);
         if !same && self.contacts_view.draft_save().is_some() { return Err(ActionError::ReplaceEditor); }
-        if !self.query.is_empty() {
-            self.find.field_mut().set_text("");
-            self.search("");
-            self.find_focus = false;
-        }
+        self.leave_search_for_editor();
         let focus = editor.field().unwrap_or_else(|| CONFIRM.into());
         if !same {
             self.contacts_view.editor = Some(editor);
@@ -464,6 +477,7 @@ impl Page {
             return Ok(None);
         }
         if key == CANCEL {
+            if self.contacts_view.draft_save().is_some() { return Err(ActionError::CloseEditor); }
             self.close_contacts_editor();
             return Ok(None);
         }
@@ -557,7 +571,11 @@ impl Page {
         save
     }
 
-    pub(crate) fn contacts_write_finished(&mut self, save: &std::sync::Arc<()>, text: &str, ok: bool, category: bool) {
+    /// A write ended. Its editor closes only when the change went through, or when a category
+    /// change went through for some contacts (`partial`: the old name no longer names all of
+    /// them, so the list is read again and the editor reconciled with it). A refused write keeps
+    /// the editor and the typed name, for another try.
+    pub(crate) fn contacts_write_finished(&mut self, save: &std::sync::Arc<()>, text: &str, ok: bool, category: bool, partial: bool) {
         if !self
             .contacts_view
             .saving
@@ -568,12 +586,15 @@ impl Page {
         }
         self.contacts_view.saving = None;
         self.contacts_view.feedback = Some((text.into(), ok, category));
-        if ok || category || self.contacts_view.editor.as_ref().is_some_and(|e| e.field().is_none()) {
+        let closes = ok || partial || self.contacts_view.editor.as_ref().is_some_and(|e| e.field().is_none());
+        if closes {
             self.contacts_view.reveal = self.contacts_view.editor.as_ref().map(Editor::anchor);
             self.contacts_view.editor = None;
             self.contacts_view.draft.clear();
         }
         self.load();
+        // a saved editor opened from a search returns to its result, as Cancel does
+        if closes && ok { self.return_to_search(); }
     }
 
     pub(super) fn draw_contacts_accents(&self, p: &mut Painter, pal: &Palette, body: Rect) {
@@ -585,9 +606,18 @@ impl Page {
             if row.key == CONFIRM {
                 p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
             }
+            if row.key == CARDDAV { self.draw_advanced_tag(p, pal, i); }
         }
         p.restore(clip);
     }
+}
+
+/// A category's or an address book's "⋯" menu (none for the default book).
+pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
+    if row.kind != "contacts-item" { return Vec::new(); }
+    if row.key.starts_with(CATEGORY) { return vec![Item::new((), "Remove category").danger()]; }
+    if row.on { return Vec::new(); }
+    vec![Item::new((), "Set as default").icon(icons::STAR).into(), Item::new((), "Delete address book").danger()]
 }
 
 pub(super) fn decorate_action(form: &mut Form, id: u32, key: &str, saving: bool) {
@@ -762,7 +792,11 @@ mod tests {
         assert!(
             matches!(page.contacts_action("server.book.create"), Ok(Some(Write::Book(BookChange::Create(name)))) if name == "Friends")
         );
-        page.contacts_action(CANCEL).unwrap();
+        // Cancel on the typed name asks first (Save / Discard / Cancel); its Discard closes it
+        assert!(matches!(page.contacts_action(CANCEL), Err(ActionError::CloseEditor)));
+        assert!(page.contacts_view.draft_save().is_some(), "asking keeps the name");
+        page.discard_editor(&crate::ui::settings_page::InlineEditorTarget::CloseContact);
+        assert!(page.contacts_view.draft_save().is_none());
         let work = index(&page, "bookset:work");
         page.contacts_action("server.book.rename:work").unwrap();
         assert_eq!(index(&page, "server.book.rename:work"), work);

@@ -811,6 +811,16 @@ pub mod page {
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
+/// The keys of Account's read-only details: the page finds them by key, never by their words
+/// (an address or a saved account can carry the same words as its name).
+pub mod account_detail {
+    pub const EMAIL: &str = "account.email";
+    pub const USERNAME: &str = "account.username";
+    pub const KIND: &str = "account.type";
+    pub const SERVER: &str = "account.server";
+    pub const AUTH: &str = "account.auth";
+}
+
 pub const PAGES: [PageDef; 22] = [
     PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), all("addresses"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[page::ADDRESSES, "identities"], earlier_names: &["Accounts", "Account & addresses", "Addresses & signatures", "Addresses"] },
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
@@ -865,7 +875,7 @@ const APPEARANCE: [Group; 7] = [
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 5] = [
-    ("Display", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
+    ("Display", "", &["disableThreading", crate::similar::KEY, "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
     ("Quick actions", "Choose the buttons that appear when you point at a message.", &["hoverAction:", "hoverActionsMode", "hoverActionsCorner"]),
     ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk"]),
     // Advanced (Settings > Message list hides it while "Show advanced settings" is off)
@@ -1557,11 +1567,11 @@ impl Settings {
         match tab {
             "account" => {
                 out.push(row("section", "", "Account", "The account you are signed in with."));
-                out.push(text("value", "", "Email address", "", &acc.email));
-                if indexing || !acc.username.is_empty() { out.push(text("value", "", "Username", "The name used to sign in.", &acc.username)); }
-                if indexing || (!acc.kind.is_empty() && !acc.email.is_empty()) { out.push(text("value", "", "Account type", "", &acc.kind)); }
-                out.push(text("value", "", "Mail server", "", &acc.server));
-                out.push(text("value", "", "Authentication", "", &acc.auth));
+                out.push(text("value", account_detail::EMAIL, "Email address", "", &acc.email));
+                if indexing || !acc.username.is_empty() { out.push(text("value", account_detail::USERNAME, "Username", "The name used to sign in.", &acc.username)); }
+                if indexing || (!acc.kind.is_empty() && !acc.email.is_empty()) { out.push(text("value", account_detail::KIND, "Account type", "", &acc.kind)); }
+                out.push(text("value", account_detail::SERVER, "Mail server", "", &acc.server));
+                out.push(text("value", account_detail::AUTH, "Authentication", "", &acc.auth));
                 out.push(toggle("hideAccountSwitcher", "Hide account switcher", "Hide the account choices in the profile menu.", self.bool("hideAccountSwitcher", false)));
             }
             "addresses" => {

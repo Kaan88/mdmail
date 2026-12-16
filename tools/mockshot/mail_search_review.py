@@ -62,12 +62,14 @@ class Review:
         self.send("settings close")
         self.send("folder __unified")
         assert self.shell()["list_total"] > self.shell()["list_loaded"]
+        # the demo's own unread count (it changes with the fixtures), not a number written here
+        unread = self.shell()["accounts"][0]["unread"]
         self.click(643, 61)
         self.send("sleep 0.25")
         self.click(515, 135)
         ask = json.loads(self.send("drag-state"))["ask_title"]
         if ask is not None:
-            assert ask == "Mark 23 messages as read?", ask
+            assert ask == f"Mark {unread} messages as read?", (ask, unread)
             self.send("fask yes")
         self.shot("MAIL-3")
         state = self.shell()
@@ -174,7 +176,8 @@ class Review:
         self.send("key Ctrl+A")
         self.shot("MAIL-16")
         state = self.shell()
-        assert len(state["selected"]) == state["list_loaded"] < state["list_total"]
+        # every row is selected: a similar-emails group is one row for its messages
+        assert len(state["selected"]) == state["list_rows"] and state["list_loaded"] < state["list_total"], state
 
 
 CASES = (

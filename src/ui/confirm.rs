@@ -68,8 +68,12 @@ pub fn dialog_with(title: &str, body: &str, cancel_label: &str, action: &str, to
 }
 
 /// The unsaved-changes question: Cancel, Discard, Save (buttons 0, 1, 2).
-pub fn save_dialog(title: &str, body: &str) -> Dialog {
-    Dialog::new(title, body).button(Role::Cancel, "Cancel").button(Role::Destructive, "Discard").button(Role::Primary, "Save")
+pub fn save_dialog(title: &str, body: &str) -> Dialog { save_dialog_with(title, body, "Save") }
+
+/// The unsaved-changes question with its keeping action named `save` (Done for a text that only
+/// goes back into its form).
+pub fn save_dialog_with(title: &str, body: &str, save: &str) -> Dialog {
+    Dialog::new(title, body).button(Role::Cancel, "Cancel").button(Role::Destructive, "Discard").button(Role::Primary, save)
 }
 
 fn index(c: Choice) -> usize { if c == Choice::Action { 1 } else { 0 } }

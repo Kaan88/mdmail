@@ -197,6 +197,17 @@ impl Report {
     pub(crate) fn complete(&self) -> bool {
         self.detail.is_none()
     }
+    /// Whether some contacts are confirmed changed: the change went through in part, so the
+    /// editor closes and the list is read again. Only unconfirmed ones (a lost response) are not
+    /// that: the proposed name stays in the editor until the list read again shows the outcome.
+    pub(crate) fn applied(&self) -> bool {
+        self.changed > 0
+    }
+    /// What the Contacts page is told: whether all went through, the line to show, and whether
+    /// it went through in part ([`applied`](Self::applied)).
+    pub(crate) fn outcome(&self) -> (bool, String, bool) {
+        (self.complete(), self.message(), self.applied())
+    }
     pub(crate) fn message(&self) -> String {
         match &self.detail {
             None => format!("Updated {}.", contact_count(self.changed)),
@@ -272,6 +283,7 @@ mod tests {
         None,
         RefuseOne,
         LoseReply,
+        LoseFirstReply,
         StateMismatch,
     }
 
@@ -321,6 +333,7 @@ mod tests {
                             }
                         }
                         if *writes == 2 && matches!(failure, Failure::LoseReply) { return Err("Connection closed".into()); }
+                        if *writes == 1 && matches!(failure, Failure::LoseFirstReply) { return Err("Connection closed".into()); }
                         json!({"oldState": before, "newState": format!("s{writes}"), "updated": applied, "notUpdated": refused})
                     }
                     _ => panic!("Unexpected method {method}"),
@@ -441,6 +454,19 @@ mod tests {
         );
         assert_eq!(data.lock().unwrap().1, 4);
         assert_eq!(read(&c).unwrap().members("Old/~"), BTreeSet::from(["010".into()]));
+    }
+
+    /// Code review round 3: a lost first response confirms nothing. It is not a partly applied
+    /// change (which closes the editor): the proposed name stays until the list shows the outcome.
+    #[test]
+    fn a_lost_first_response_is_not_reported_as_applied() {
+        let (c, _) = server(Failure::LoseFirstReply);
+        let report = rename(&c);
+        assert!(!report.complete());
+        assert_eq!((report.changed, report.refused, report.uncertain), (0, 0, 60));
+        assert!(!report.applied(), "nothing confirmed");
+        let (c, _) = server(Failure::LoseReply);
+        assert!(rename(&c).applied(), "the first batch was confirmed");
     }
 
     #[test]

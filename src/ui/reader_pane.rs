@@ -768,6 +768,9 @@ pub struct Reader {
     pub hover_part: Option<Part>,
     /// "Ada Fernwood, Hana Ito and Elio Brandt": who the selected messages are from.
     pub many_from: String,
+    /// The emails a selection of several rows stands for (a similar-emails group's row counts each
+    /// of its messages): what its summary counts.
+    pub many_emails: usize,
     /// Some selected message is unread (the summary offers "Mark as read", else "Mark as unread").
     /// The signed-in account's display name (the quick reply bar's avatar).
     pub me_name: String,
@@ -819,6 +822,9 @@ pub struct Reader {
     /// What the conversation leaves out (only in Trash or Junk), as its line says it: "2 messages
     /// in Trash"; empty when nothing is left out.
     pub conv_hidden: String,
+    /// The conversation shown is a similar-emails group (`crate::similar`): its count says "3 similar
+    /// emails", not "3 messages".
+    pub similar: bool,
     /// In a conversation the open message's page is as tall as itself: how far its top is
     /// scrolled out above the view.
     pub page_top: f32,
@@ -832,6 +838,14 @@ pub struct Reader {
     pub covered_cards: Vec<String>,
     /// The card whose text is being selected (None: the open message's).
     pub sel_card: Option<String>,
+    /// The reader's gesture count: every pointer press and wheel in the window, every key, a ring
+    /// shown, another message opened, its source shown or closed counts one (`bump_gesture`).
+    /// Monotonic: "the latest gesture" is true by construction, never a flag each path clears.
+    gesture: u64,
+    /// The gesture count of the press in `sel_card`'s text (or a keyboard change of its
+    /// selection): that card is the keyboard menu's target only while this is still the latest
+    /// (`text_card`). Its text stays selected (Ctrl+C copies it) either way.
+    sel_stamp: Option<u64>,
     /// A card that came in (a reply sent, a message arrived): it is brought into view.
     pub reveal_new: Option<String>,
     /// Where the scroll glides to (the window's animator moves it there), and where it was
@@ -883,6 +897,7 @@ impl Reader {
             hover: None,
             hover_part: None,
             many_from: String::new(),
+            many_emails: 0,
             me_name: String::new(),
             selecting: false,
             drag_at: None,
@@ -907,12 +922,15 @@ impl Reader {
             kb_focus: false,
             quick_who: String::new(),
             conv_hidden: String::new(),
+            similar: false,
             page_top: 0.0,
             card_slots: Vec::new(),
             card_page_w: 0.0,
             card_stills: false,
             covered_cards: Vec::new(),
             sel_card: None,
+            gesture: 0,
+            sel_stamp: None,
             reveal_new: None,
             scroll_goal: None,
             checks_scroll: None,
@@ -964,10 +982,12 @@ impl Reader {
         self.kb_focus = false;
         self.quick_who.clear();
         self.conv_hidden.clear();
+        self.similar = false;
         self.page_top = 0.0;
         self.card_slots.clear();
         self.card_stills = false;
         self.sel_card = None;
+        self.bump_gesture();
         self.reveal_new = None;
         self.scroll_goal = None;
         self.checks_scroll = None;
@@ -1189,6 +1209,14 @@ impl Reader {
     }
 
     /// The expanded card whose text (a card drawn as text, not in a page) is under a point.
+    /// The conversation card under a point (its header, a collapsed row, its body), by index.
+    pub fn card_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.geo.view.contains(x, y) { return None; }
+        let (_, cy) = self.scroll.to_content(self.geo.view, x, y)?;
+        let cy = cy as f32;
+        self.geo.cards.iter().find(|&&(_, top, _, bottom)| cy >= top && cy < bottom).map(|&(i, ..)| i)
+    }
+
     pub fn card_text_at(&self, x: f32, y: f32) -> Option<String> {
         let (cx, cy) = self.scroll.to_content(self.geo.view, x, y)?;
         let (id, _) = self.geo.card_bodies.iter().find(|(_, r)| r.contains(cx as f32, cy as f32))?;
@@ -1251,6 +1279,9 @@ impl Reader {
                 if b.lines.is_empty() { return false; }
                 b.text.press(&b.lines, cx - r.x, cy - r.y, mods, clicks.min(3) as u8);
                 self.sel_card = Some(id);
+                // this press is the latest gesture
+                self.bump_gesture();
+                self.sel_stamp = Some(self.gesture);
                 self.selecting = true;
                 return true;
             }
@@ -1425,7 +1456,61 @@ impl Reader {
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
-        self.scroll.key(name, mods)
+        let moved = self.scroll.key(name, mods);
+        // the ring's card scrolled out of the view: the ring goes, as with the wheel (the toolbar
+        // and keys never act on a card that cannot be seen)
+        if self.kb_focus && !self.ring_in_view() { self.kb_focus = false; }
+        moved
+    }
+
+    /// The entry the keyboard's ring is on (a card, a divider) shows in the view, as last laid
+    /// out (before any layout: taken as shown).
+    pub fn ring_in_view(&self) -> bool {
+        let Some(c) = self.conv.as_ref() else { return false };
+        let i = match c.focus_entry() { Entry::Card(i) => i, Entry::More { first, .. } => first };
+        self.card_in_view(i)
+    }
+
+    /// Card `i` shows in the view, as last laid out (before any layout: taken as shown).
+    pub fn card_in_view(&self, i: usize) -> bool {
+        let Some(&(_, top, _, bottom)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return true };
+        let start = self.scroll.offset().1 as f32;
+        let end = start + self.geo.view.h;
+        self.geo.view.h <= 0.0 || (bottom > start && top < end)
+    }
+
+    /// The conversation's card `id` is here and shows in the view.
+    pub fn card_id_in_view(&self, id: &str) -> bool {
+        self.conv.as_ref().and_then(|c| c.index_of(id)).is_some_and(|i| self.card_in_view(i))
+    }
+
+    /// The card whose text the keyboard's menu (Shift+F10) opens on: the one whose text was last
+    /// pressed in, while that press is still the reader's latest gesture (a keyboard ring set since
+    /// wins) and the card is in view. A caret or selection in a card scrolled away, or one older
+    /// than the ring, is no target: the menu goes by the ring, else the reader's scope.
+    pub fn text_card(&self) -> Option<&str> {
+        let id = self.sel_card.as_deref().filter(|_| self.sel_stamp == Some(self.gesture) && !self.kb_focus)?;
+        self.card_text_in_view(id).then_some(id)
+    }
+
+    /// A gesture happened (a press, a wheel, a key, a ring, another message, the source): any
+    /// earlier press in a card's text is no longer the latest (`text_card`).
+    pub fn bump_gesture(&mut self) { self.gesture = self.gesture.wrapping_add(1); }
+
+    /// The keyboard changed the selection in `sel_card`'s text (Shift+arrows, Ctrl+A): that text
+    /// is the latest gesture again.
+    pub fn restamp_selection(&mut self) {
+        if self.sel_card.is_some() { self.sel_stamp = Some(self.gesture); }
+    }
+
+    /// Card `id` is expanded with its text drawn, and some of that text shows in the view (a
+    /// collapsed card's header alone is not enough).
+    pub fn card_text_in_view(&self, id: &str) -> bool {
+        let Some(i) = self.conv.as_ref().and_then(|c| c.index_of(id)) else { return false };
+        if !self.conv.as_ref().is_some_and(|c| c.is_open(i)) || self.cards.get(id).map_or(true, |b| b.lines.is_empty()) { return false; }
+        let Some(r) = self.geo.card_bodies.iter().find(|(k, _)| k == id).map(|(_, r)| *r) else { return false };
+        let start = self.scroll.offset().1 as f32;
+        r.h > 0.0 && r.bottom() > start && r.y < start + self.geo.view.h
     }
 
     // ---------------- the conversation ----------------
@@ -1529,6 +1614,11 @@ impl Reader {
         self.geo.cards = cards;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_view(&mut self, view: Rect) {
+        self.geo.view = view;
+    }
+
     /// The ids of the expanded cards other than the open message's.
     pub fn other_open(&self) -> Vec<String> {
         let Some(c) = self.conv.as_ref() else { return Vec::new() };
@@ -1573,6 +1663,9 @@ pub struct Look {
     pub not_spam: bool,
     /// What the pane says with no message in it, from the list's state.
     pub idle: Idle,
+    /// What the toolbar acts on while a similar-emails group is open (the mockup's label beside
+    /// it): "All 3" for the whole group, "This message" while the keyboard is on a card.
+    pub scope: Option<String>,
 }
 
 /// The reader with no message, by the list's state (A3: the two panes agree).
@@ -1631,7 +1724,26 @@ struct Toolbar {
     hidden: &'static [Tool],
 }
 
-fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool, not_spam: bool) -> Toolbar {
+/// The room the scope label takes beside the toolbar's buttons (none without one).
+fn scope_room(p: &mut Painter, m: &Metrics, scope: Option<&str>) -> f32 {
+    scope.map_or(0.0, |s| p.measure(Face::Semibold, m.text_small, s).ceil() + 2.0 * SCOPE_GAP)
+}
+
+const SCOPE_GAP: f32 = 10.0;
+
+/// The scope label after the left group of buttons (`Look::scope`), in the accent.
+fn draw_scope(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], bar: Rect, scope: Option<&str>) {
+    let Some(text) = scope else { return };
+    let right_group = |t: &Tool| matches!(t, Tool::More | Tool::Older | Tool::Newer);
+    let left = tools.iter().filter(|(t, _)| !right_group(t)).map(|(_, r)| r.right()).fold(bar.x + TOOL_PAD, f32::max);
+    let right = tools.iter().filter(|(t, _)| right_group(t)).map(|(_, r)| r.x).fold(bar.right(), f32::min);
+    let w = p.measure(Face::Semibold, m.text_small, text);
+    let x = left + SCOPE_GAP;
+    if x + w > right - 4.0 { return; }
+    p.text(Face::Semibold, m.text_small, x, bar.cy(), text, cols.pal.accent, w + 1.0);
+}
+
+fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool, not_spam: bool, reserve: f32) -> Toolbar {
     let btn = TOOL_BTN;
     let y = bar.cy() - btn / 2.0;
     let width = |p: &mut Painter, t: Tool, labelled: bool| match t.shown_label(labelled, not_spam) {
@@ -1640,8 +1752,8 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool, no
         None => btn,
     };
     let back_width = if back { width(p, Tool::Back, true) + TOOL_GAP + 11.0 } else { 0.0 };
-    let (shown, hidden) = toolbar_split(bar.w, back_width);
-    let mut room = bar.w - 2.0 * TOOL_PAD - 4.0 - back_width
+    let (shown, hidden) = toolbar_split(bar.w - reserve, back_width);
+    let mut room = bar.w - reserve - 2.0 * TOOL_PAD - 4.0 - back_width
         - tool_cost(Tool::More) - shown.iter().map(|&t| tool_cost(t)).sum::<f32>();
     let mut labelled = Vec::new();
     if labels {
@@ -1750,7 +1862,9 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         p.frame(card, m.radius + 3.0, card_fill(&pal), pal.line);
     }
     y += 96.0 + gap;
-    let head = format!("{n} emails selected");
+    // the emails, not the rows: two groups of three and five are "8 emails" (as their questions say)
+    let emails = rd.many_emails.max(n);
+    let head = format!("{emails} emails selected");
     p.text_center(Face::Semibold, tk::TEXT_LARGE_TITLE, Rect::new(area.x, y, area.w, 24.0), &head, pal.text);
     y += 24.0 + gap;
     p.text_center(Face::Ui, m.text, Rect::new(area.x + 12.0, y, (area.w - 24.0).max(0.0), 20.0), &rd.many_from, pal.muted);
@@ -1971,10 +2085,12 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut R
             let tools_bar = if look.assistant_bar.is_some() {
                 reserve_assistant_drawer(bar)
             } else { bar };
-            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels, look.not_spam);
+            let reserve = scope_room(p, m, look.scope.as_deref());
+            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels, look.not_spam, reserve);
             rd.geo.tools = buttons;
             rd.geo.hidden_tools = hidden;
             draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools, look.not_spam);
+            draw_scope(p, cols, m, &rd.geo.tools, tools_bar, look.scope.as_deref());
         }
         p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), cols.pal.line);
     }
@@ -2313,7 +2429,11 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let s = rd.scroll.scrolled(p, view);
     let subject_cy = last_y + subject_line / 2.0;
     let n_conv = rd.conv.as_ref().map(|c| c.len()).unwrap_or(0);
-    let count = if n_conv > 1 { format!("{n_conv} messages") } else { String::new() };
+    let count = match n_conv {
+        0 | 1 => String::new(),
+        n if rd.similar => format!("{n} similar emails"),
+        n => format!("{n} messages"),
+    };
     let room = subject_room;
     let count_w = if count.is_empty() { 0.0 } else { (p.measure(Face::Ui, m.text_small, &count) + 10.0).min(room / 3.0) };
     // Keep a readable subject on narrow panes. Draw only the chips that fit beside it.
@@ -2351,8 +2471,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     p.text(Face::Ui, m.text_small, cx0 + 10.0, subject_cy, &count, pal.muted, count_w - 10.0);
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
-        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels, look.not_spam);
+        let reserve = scope_room(p, m, look.scope.as_deref());
+        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels, look.not_spam, reserve);
         draw_tools(p, cols, m, &buttons, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools, look.not_spam);
+        draw_scope(p, cols, m, &buttons, bar, look.scope.as_deref());
         rd.geo.tools = buttons.into_iter().filter_map(|(t, r)| clip_to_view(to_screen(r), view).map(|r| (t, r))).collect();
         rd.geo.hidden_tools = hidden;
     }
@@ -3829,7 +3951,7 @@ mod tests {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let look = Look { toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
             pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-            blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose };
+            blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None };
         let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
             pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
         draw_pane(&mut p, &Colours::new(false), &Metrics::default(), area, rd, &look, &senders);
@@ -4280,6 +4402,132 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_key_that_takes_the_ringed_card_out_of_view_takes_the_ring_away() {
+        let mut rd = Reader::new();
+        let cards = (0..3).map(|i| tv::Card { id: i.to_string(), received: i.to_string(), ..Default::default() }).collect();
+        let mut conv = tv::Conv::new(cards, "2");
+        conv.focus = 0;
+        rd.conv = Some(conv);
+        rd.kb_focus = true;
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 200.0);
+        rd.scroll.set_view((350.0, 200.0));
+        rd.scroll.set_content((350.0, 1200.0));
+        rd.geo.cards = vec![(0, 0.0, 30.0, 60.0), (1, 68.0, 98.0, 130.0), (2, 138.0, 170.0, 1200.0)];
+        assert!(rd.ring_in_view());
+        // a key scroll that keeps it in view keeps the ring
+        rd.scroll_key(mdshared_ui::keys::KeyName::Down, Default::default());
+        assert!(rd.kb_focus && rd.ring_in_view());
+        // End: the ringed card is far above the view: the ring goes (as a wheel's would)
+        rd.scroll_key(mdshared_ui::keys::KeyName::End, Default::default());
+        assert!(!rd.ring_in_view());
+        assert!(!rd.kb_focus, "the toolbar must not act on a card that cannot be seen");
+    }
+
+    /// Rounds 8 and 9: a press in a card's text makes it the keyboard menu's target only while that
+    /// press is still the reader's latest gesture (the gesture count), the card is expanded and its
+    /// text shows; the text itself stays selected.
+    #[test]
+    fn a_cards_text_is_the_menus_target_only_while_newest_expanded_and_in_view() {
+        let mut rd = Reader::new();
+        let cards = (0..3).map(|i| tv::Card { id: i.to_string(), received: i.to_string(), ..Default::default() }).collect();
+        rd.conv = Some(tv::Conv::new(cards, "2"));
+        rd.conv.as_mut().unwrap().open_quiet(0, true);
+        let mut body = CardBody::loading(Head::default());
+        body.lines.push(Line { range: 0..0, y: 0.0, height: 20.0, stops: vec![0.0], edges: vec![true] });
+        rd.cards.insert("0".into(), body);
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 200.0);
+        rd.scroll.set_view((350.0, 200.0));
+        rd.scroll.set_content((350.0, 1200.0));
+        rd.geo.cards = vec![(0, 0.0, 30.0, 160.0), (1, 168.0, 198.0, 600.0), (2, 608.0, 640.0, 1200.0)];
+        rd.geo.card_bodies = vec![("0".into(), Rect::new(10.0, 40.0, 300.0, 110.0))];
+        // a click in card 0's text (as `press` records it): the latest gesture, so the target
+        let press = |rd: &mut Reader| { rd.sel_card = Some("0".into()); rd.bump_gesture(); rd.sel_stamp = Some(rd.gesture); };
+        press(&mut rd);
+        assert_eq!(rd.text_card(), Some("0"));
+        // any later gesture (a header click, an expand or collapse, a wheel, a key): stale for good
+        rd.bump_gesture();
+        assert_eq!(rd.text_card(), None, "an older click is never the target again");
+        assert_eq!(rd.sel_card.as_deref(), Some("0"), "its text stays selected for Ctrl+C");
+        // Shift+arrows in that text: the latest gesture again
+        rd.restamp_selection();
+        assert_eq!(rd.text_card(), Some("0"));
+        // the card collapsed (its header still shows): no target
+        rd.conv.as_mut().unwrap().open_quiet(0, false);
+        assert!(rd.card_id_in_view("0"));
+        assert_eq!(rd.text_card(), None, "a collapsed card's header is not its text");
+        rd.conv.as_mut().unwrap().open_quiet(0, true);
+        assert_eq!(rd.text_card(), Some("0"));
+        // its text scrolled away: no target
+        rd.scroll.set_offset((0.0, 1000.0));
+        assert_eq!(rd.text_card(), None);
+        rd.scroll.set_offset((0.0, 0.0));
+        // a keyboard ring: the ring is newer and wins
+        rd.conv.as_mut().unwrap().focus = 1;
+        rd.kb_focus = true;
+        assert_eq!(rd.text_card(), None, "a ring set after the click wins");
+    }
+
+    #[test]
+    fn a_point_on_a_card_names_that_card() {
+        let mut rd = Reader::new();
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 300.0);
+        rd.scroll.set_view((350.0, 300.0));
+        rd.scroll.set_content((350.0, 600.0));
+        rd.geo.cards = vec![(0, 0.0, 30.0, 40.0), (1, 48.0, 78.0, 88.0), (2, 96.0, 140.0, 500.0)];
+        assert_eq!(rd.card_at(200.0, 80.0 + 60.0), Some(1), "a collapsed card's row");
+        assert_eq!(rd.card_at(200.0, 80.0 + 100.0), Some(2), "the open card's header");
+        assert_eq!(rd.card_at(200.0, 80.0 + 44.0), None, "the gap between cards");
+        assert_eq!(rd.card_at(50.0, 80.0 + 60.0), None, "outside the reader");
+        rd.scroll.set_offset((0.0, 40.0));
+        assert_eq!(rd.card_at(200.0, 80.0 + 20.0), Some(1), "scrolled: content follows the scroll");
+    }
+
+    #[test]
+    fn opening_a_similar_emails_group_marks_only_its_expanded_cards_read() {
+        let _s = crate::settings::CacheScope::new();
+        let pay = |id: &str, minute: u32, seen: bool| {
+            let mut row = serde_json::json!({"id": id, "threadId": format!("t-{id}"), "from": [{"email": "no.reply@pay.example.net"}],
+                "subject": "Payment edited", "receivedAt": format!("2024-06-15T12:{minute:02}:00Z"),
+                "mailboxIds": {"inbox": true}, "keywords": {"$seen": seen}});
+            crate::thread_rows::attach(&mut row, Vec::new(), "me@example.test");
+            row
+        };
+        // newest first as listed: the newest and one older member unread, two read
+        crate::mail::set_rows_for_test(true, vec![pay("n", 9, false), pay("u", 8, false), pay("r1", 7, true), pay("r2", 6, true)]);
+        crate::mail::list_rows();
+        let thread = crate::mail::similar_thread("n").expect("one group of four");
+        // the cards as the reader makes them from the group (`thread_web::cards_of`)
+        let cards = crate::msgload::thread_rows("n", &thread).into_iter().zip(&thread).map(|(t, m)| tv::Card {
+            id: t.id, unread: t.unread, received: m["receivedAt"].as_str().unwrap_or("").into(), ..Default::default()
+        }).collect();
+        let mut rd = Reader::new();
+        rd.conv = Some(tv::Conv::new(cards, "n"));
+        rd.guard.begin("n");
+        rd.shown = Shown::Ready;
+        let conv = rd.conv.as_ref().unwrap();
+        let open: Vec<&str> = conv.opened().into_iter().map(|i| conv.cards[i].id.as_str()).collect();
+        assert_eq!(open, ["u", "n"], "the newest and the unread are open, the read ones one line each");
+        for id in ["u", "r1", "r2"] {
+            let mut body = CardBody::loading(Head::default());
+            body.state = Shown::Ready;
+            rd.cards.insert(id.into(), body);
+        }
+        // the whole stack in view
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 600.0);
+        rd.scroll.set_view((350.0, 600.0));
+        rd.scroll.set_content((350.0, 400.0));
+        rd.geo.cards = (0..4).map(|i| { let top = i as f32 * 100.0; (i, top, top + 20.0, top + 100.0) }).collect();
+        let mut marked: Vec<&str> = rd.visible_unread_cards().collect();
+        marked.sort();
+        assert_eq!(marked, ["n", "u"], "only the expanded cards are read by opening");
+        // a card closed again before its delay ran stays unread
+        let i = rd.conv.as_ref().unwrap().index_of("u").unwrap();
+        rd.conv.as_mut().unwrap().open_quiet(i, false);
+        assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["n"]);
+        crate::mail::forget_list();
+    }
+
+    #[test]
     fn the_mark_as_read_delay_is_honoured() {
         assert_eq!(mark_plan(0, true), MarkRead::Now);
         assert_eq!(mark_plan(3000, true), MarkRead::After(Duration::from_secs(3)));
@@ -4373,7 +4621,7 @@ mod tests {
         let look = Look {
             toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: false, pointer_in: false,
             high_contrast: false, labels: false, quick_reply: false, blocked_tools: Vec::new(),
-            selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank,
+            selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank, scope: None,
         };
         let sender_look = crate::ui::senders::Look {
             access: crate::avatars::Access::read(),
@@ -4499,7 +4747,7 @@ mod tests {
                 let look = Look {
                     toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
                     pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-                    blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+                    blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
                 };
                 draw(&mut p, &cols, &m, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
             };
@@ -4571,7 +4819,7 @@ mod tests {
             let look = Look {
                 toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
                 pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
             };
             draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
         };
@@ -4644,7 +4892,7 @@ mod tests {
             let look = Look {
                 toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
                 pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
             };
             draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
         };

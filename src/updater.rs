@@ -908,8 +908,11 @@ mod tests {
         }
         let view = unix(include_str!("ui/window/settings_view.rs"));
         let finish = view.split("fn finish_update_install").nth(1).unwrap().split("\n    }\n").next().unwrap();
-        assert!(finish.contains("Ok(()) => self.quit(cx)"), "{finish}");
+        assert!(finish.contains("Ok(()) => self.quit_after_update(cx)"), "{finish}");
         assert!(!finish.contains("exit"), "{finish}");
+        // the quit after the update is the normal one, once Settings has nothing left to lose
+        let after = view.split("fn quit_after_update").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(after.contains("self.quit(cx)") && !after.contains("exit"), "{after}");
         let composing = unix(include_str!("ui/window/composing.rs"));
         let quit = composing.split("fn quit(&mut self").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(quit.contains("compose_save(cx, true)") && quit.contains("quit_when_done"), "{quit}");

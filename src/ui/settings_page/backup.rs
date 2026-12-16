@@ -49,7 +49,7 @@ pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, searching: bool) {
 pub(super) fn dropdown_width(p: &mut Painter, rows: &[SettingRow], width: f32) -> Option<f32> {
     let widest = rows.iter().filter(|r| r.kind == "select").flat_map(|r| &r.options)
         .map(|option| p.measure(Face::Ui, 13.0, option).ceil() + DROPDOWN_CHROME).reduce(f32::max)?;
-    Some(widest.max(200.0).min((width * 0.6).floor().max(200.0)).min((width - 22.0).floor().max(40.0)))
+    Some(widest.max(200.0).min((width * 0.6).floor().max(200.0)).min(super::dropdown_room(width)))
 }
 
 /// A row's layout: help wraps as on the other redesigned pages (the status row's too, an action
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn the_sync_account_is_a_drop_down_that_pins_the_choice() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::super::metrics::Colours::new(false).pal;
         Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
         view("", &[], &[("robin", ROBIN)], false);
@@ -438,15 +438,61 @@ mod tests {
         assert_eq!(page.rows[i - layout.label_rows].desc, long, "the chosen address, whole");
     }
 
+    /// Round 3 #1: picking from a list that starts with the placeholder drops the placeholder,
+    /// so the old position names the next account. The row must show the pinned one.
+    #[test]
+    fn a_disappearing_placeholder_never_shifts_the_shown_sync_account() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let pal = super::super::super::metrics::Colours::new(false).pal;
+        Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
+        // addresses too long for the row: the chosen one shows whole above Change
+        let robin = "robin.with.a.rather.long.name@a-long-company-domain.example · mail.a-long-company-domain.example";
+        let sam = "sam.with.another.long.name@a-second-company-domain.example · mail.a-second-company-domain.example";
+        let caption = |page: &Page| {
+            let layout = page.wrapped_for(crate::device_sync::ACCOUNT).expect("wrapped");
+            assert!(layout.wrap_choice);
+            let i = page.row_by_key(settings::page::BACKUP, crate::device_sync::ACCOUNT).unwrap();
+            (page.rows[i].options[choice_index(&page.rows[i])].clone(), page.rows[i - layout.label_rows].desc.clone())
+        };
+        for size in [(520.0, 480.0), (900.0, 700.0)] {
+            Settings::put(crate::device_sync::ACCOUNT, None);
+            view("", &[], &[("robin", robin), ("sam", sam)], false);
+            let mut page = page();
+            let draw = |page: &mut Page, gfx: &mut _, (w, h): (f32, f32)| {
+                render(page, gfx, Rect::new(0.0, 0.0, w, h), w as u32, h as u32, &Metrics::DEFAULT, &pal);
+            };
+            draw(&mut page, &mut gfx, size);
+            let i = page.row_by_key(settings::page::BACKUP, crate::device_sync::ACCOUNT).unwrap();
+            assert_eq!(page.rows[i].options.len(), 3, "a placeholder and two accounts");
+            // the first real account
+            assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+            assert_eq!(settings::str_pref(crate::device_sync::ACCOUNT, ""), "robin");
+            draw(&mut page, &mut gfx, size);
+            assert_eq!(caption(&page), (robin.to_string(), robin.to_string()), "shows the pinned account");
+            // a resize lays the row out again from the row's selection
+            draw(&mut page, &mut gfx, (640.0, 520.0));
+            assert_eq!(caption(&page).1, robin);
+            // then the next one
+            let i = page.row_by_key(settings::page::BACKUP, crate::device_sync::ACCOUNT).unwrap();
+            assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+            assert_eq!(settings::str_pref(crate::device_sync::ACCOUNT, ""), "sam");
+            draw(&mut page, &mut gfx, size);
+            assert_eq!(caption(&page), (sam.to_string(), sam.to_string()));
+        }
+    }
+
     #[test]
     fn headings_stay_put_while_the_account_menu_is_open_and_never_cover_it() {
         let _scope = settings::CacheScope::new();
         as_mockup();
-        let choices: Vec<(String, String)> = (0..6).map(|n| (format!("login{n}"), format!("person{n}@example.test · mail.example.test"))).collect();
+        // choices that fit the drop-down with any interface font (a longer one wraps under the
+        // label with Change, moving the row away from the heading the menu must reach)
+        let choices: Vec<(String, String)> = (0..6).map(|n| (format!("login{n}"), format!("p{n}@example.test"))).collect();
         let pairs: Vec<(&str, &str)> = choices.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
         view("Synced with your Files.", &[("This computer", 0)], &pairs, false);
         Settings::put(crate::device_sync::ACCOUNT, Some(json!("login0")));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = super::super::super::metrics::Colours::new(dark).pal;
             let mut page = page();
@@ -498,7 +544,7 @@ mod tests {
     #[test]
     fn backup_boxes_are_left_aligned_wrap_and_keep_text_off_their_edges() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let long = "someone.with.a.rather.long.name@a-long-company-domain.example · mail.a-long-company-domain.example";
         for (example, choices) in [("files", vec![("robin", ROBIN), ("work", WORK)]), ("long", vec![("robin", long)])] {
             as_mockup();
@@ -607,7 +653,7 @@ mod tests {
     fn section_headings_draw_their_icon_and_the_advanced_tag() {
         let _scope = settings::CacheScope::new();
         as_mockup();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = super::super::super::metrics::Colours::new(dark).pal;
             let mut page = page();
@@ -630,7 +676,7 @@ mod tests {
     fn backup_renders_for_review() {
         let _scope = settings::CacheScope::new();
         let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let now = chrono::Local::now().timestamp_millis();
         let examples: [(&str, &dyn Fn()); 3] = [
             ("files", &as_mockup),

@@ -38,11 +38,34 @@ pub(crate) mod folders;
 mod look_pages;
 mod plain_pages;
 mod small_pages;
+#[cfg(test)]
+mod window_tests;
 mod security;
 pub(crate) mod vacation;
+#[cfg(test)]
+mod flows_tests;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
+
+/// The tests' fonts: the system's, or with `MDMAIL_TEST_UI_FONTS=<file>;<file>…` only those
+/// files for every face. Linux runners draw the interface with DejaVu Sans, wider than Segoe UI:
+/// `MDMAIL_TEST_UI_FONTS=…/DejaVuSans.ttf;…/DejaVuSans-Bold.ttf` measures as they do.
+#[cfg(test)]
+pub(crate) fn test_gfx() -> mdshared_ui::gfx::Gfx {
+    use std::sync::OnceLock;
+    static FONTS: OnceLock<Option<mdshared_text::FixedFonts>> = OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let list = std::env::var("MDMAIL_TEST_UI_FONTS").ok().filter(|l| !l.trim().is_empty())?;
+        let paths: Vec<std::path::PathBuf> = list.split(';').map(|p| std::path::PathBuf::from(p.trim())).collect();
+        let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+        Some(mdshared_text::fixed_fonts(&refs).expect("MDMAIL_TEST_UI_FONTS: font files"))
+    });
+    match fonts {
+        Some(fonts) => mdshared_ui::gfx::Gfx::with_fonts(fonts),
+        None => mdshared_ui::gfx::Gfx::new(),
+    }
+}
 
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
 pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
@@ -59,6 +82,9 @@ const PAGE_PAD: f32 = 30.0;
 const COLUMN_W: f32 = 820.0;
 /// The toolkit's 12 px scrollbar track plus clearance from the card edge.
 const SCROLLBAR_LANE: f32 = 14.0;
+/// The room two whole rows and their separation take: less than this under a page's header and
+/// the header scrolls away with the rows.
+const TOGETHER_ROWS: f32 = 2.0 * 39.0 + 16.0;
 /// A blank, non-focusable group gives inline forms a scrollable tail.
 const FORM_TAIL: &str = "";
 const AI_MEMORY_NOTE: &str = "ai.memory.about";
@@ -91,8 +117,26 @@ fn quantity_setting(key: &str) -> bool {
         || list_reading::choice_setting(key)
 }
 
+/// The widest a drop-down may be in a form column `width` wide: inside its row's padding.
+fn dropdown_room(width: f32) -> f32 {
+    (width - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X - 4.0).floor().max(40.0)
+}
+
 fn choice_index(row: &SettingRow) -> usize {
     (row.index.max(0) as usize).min(row.options.len().saturating_sub(1))
+}
+
+/// Where the option at `choice` of the options `before` is among the options `now`: the same
+/// position when the options are unchanged, else the one option that says the same; `None` when
+/// it is gone or not one of a kind (the row's own selection then stands).
+fn same_choice(before: &[String], choice: usize, now: &[String]) -> Option<usize> {
+    let label = before.get(choice)?;
+    if before == now { return Some(choice); }
+    let mut at = now.iter().enumerate().filter(|(_, option)| *option == label).map(|(i, _)| i);
+    match (at.next(), at.next()) {
+        (Some(i), None) => Some(i),
+        _ => None,
+    }
 }
 
 /// The inline form's style, as the settings mockups draw it (kit `.set-row`, `.seg.neutral`,
@@ -126,6 +170,16 @@ fn form_style(pal: Option<&Palette>) -> Style {
 /// every custom-drawn settings card.
 pub(super) const CARD_RADIUS: f32 = mdshared_ui::settings::INLINE_CARD_RADIUS;
 const FORM_HELP_SIZE: f32 = 11.5;
+/// The toolkit's room between a label and its control (an inline row's label width).
+const LABEL_GAP: f32 = 12.0;
+
+/// The line a stacked label's Advanced tag takes under the label: the 16 px tag and 4 px above.
+const STACKED_TAG_LINE: f32 = 20.0;
+
+/// An Advanced tag's width (10 px semibold, 6 px either side).
+fn advanced_tag_width(p: &mut Painter) -> f32 {
+    p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0
+}
 // The toolkit reserves at least 34 logical pixels for each in-card note row.
 const NOTE_ROW_HEIGHT: f32 = 34.0;
 const WRAPPED_HELP_TOP: f32 = 1.0;
@@ -244,15 +298,33 @@ pub enum InlineEditorTarget {
     FolderRole { role: String, target: Option<String> },
     Calendar(calendar::Editor, String),
     CloseCalendar,
+    /// Closing a changed editor (Escape, Cancel, ×): asked about like the calendar's, never dropped.
+    CloseFolder,
+    CloseContact,
+    /// The multi-line editor open on page `.0`.
+    CloseLines(String),
+    /// A server form on page `page` whose own Save is `save` (a filter, a template, an address).
+    CloseForm { page: &'static str, save: &'static str },
+    /// The same form replaced by the press of `then` (another address, template or masked
+    /// address opened, a masked address collapsed): pressed again after Save or Discard.
+    /// `closes`: that press closes the form (its Cancel, the open masked address collapsed).
+    ReplaceForm { page: &'static str, save: &'static str, then: String, closes: bool },
 }
 
 impl InlineEditorTarget {
-    pub(super) fn page(&self) -> &'static str {
+    pub(super) fn page(&self) -> &str {
         match self {
-            Self::Contact(_) => settings::page::CONTACTS,
-            Self::Folder(_) | Self::FolderRole { .. } => settings::page::FOLDERS,
+            Self::Contact(_) | Self::CloseContact => settings::page::CONTACTS,
+            Self::Folder(_) | Self::FolderRole { .. } | Self::CloseFolder => settings::page::FOLDERS,
             Self::Calendar(..) | Self::CloseCalendar => settings::page::CALENDAR,
+            Self::CloseLines(tab) => tab,
+            Self::CloseForm { page, .. } | Self::ReplaceForm { page, .. } => page,
         }
+    }
+
+    /// Whether the question is about closing an editor (not replacing it with another).
+    pub(in crate::ui) fn closes(&self) -> bool {
+        matches!(self, Self::CloseCalendar | Self::CloseFolder | Self::CloseContact | Self::CloseLines(_) | Self::CloseForm { .. } | Self::ReplaceForm { closes: true, .. })
     }
 }
 
@@ -281,6 +353,9 @@ pub enum Act {
     /// A change on a server-backed page (`server_settings::edit`): the window writes it.
     Server(String, Value),
 }
+
+/// A chat transcript's Delete transcript… (by its id): the window asks before deleting.
+pub const CHAT_DELETE: &str = "chat.delete:";
 
 /// Said when a server row is changed before the page has read the server.
 pub const SERVER_WAIT: &str = "Still reading this page from the server: try again in a moment.";
@@ -359,6 +434,17 @@ impl Lines {
 struct LinesHeader {
     rect: Rect,
     overflow: f32,
+    /// The page's header scrolls away with the rows (`Page::wheel`) by up to this much: there
+    /// is too little room under it for two rows.
+    together: Option<f32>,
+    /// The form control the keyboard was on when the header was last laid out.
+    focus: Option<u32>,
+    /// The text field being typed in when the header was last laid out, a hash of its text
+    /// (never a copy: it may be a key) and the page's size and header height then: the header
+    /// makes way when any of them changes (a new field, an edit, a resize or another text
+    /// size), not on every frame the field keeps the keyboard (scrolling back up to the heading
+    /// then holds).
+    typing: Option<(u32, u64, [u32; 3])>,
     // Start with the editor's label and help in view. Scroll up to read the page heading.
     // Page headers (`from_top`) start at the top so the title and disclosure stay visible.
     from_end: f32,
@@ -375,7 +461,23 @@ impl LinesHeader {
     fn layout(&mut self, page: Rect, content_end: f32, visible_end: f32) {
         self.rect = Rect::new(page.x, page.y, page.w, visible_end - page.y);
         self.overflow = (content_end - visible_end).max(0.0);
-        self.from_end = self.from_end.min(self.overflow);
+        self.from_end = self.from_end.min(self.together.unwrap_or(self.overflow).max(self.overflow));
+    }
+
+    /// Scrolls the header with the rows: down, the header goes first; up, it comes back once
+    /// the rows are at their top. The part of `dy` left for the rows.
+    fn wheel_together(&mut self, dy: f32, rows_at_top: bool) -> Option<f32> {
+        let max = self.together?;
+        if dy > 0.0 && self.from_end < max {
+            let take = dy.min(max - self.from_end);
+            self.from_end += take;
+            return Some(dy - take);
+        }
+        if dy < 0.0 && rows_at_top && self.from_end > 0.0 {
+            self.from_end = (self.from_end + dy).max(0.0);
+            return Some(0.0);
+        }
+        None
     }
 
     fn draw_bar(&self, p: &mut Painter, pal: &Palette) {
@@ -403,6 +505,17 @@ struct LinesLayout {
     hint_stacked: bool,
 }
 
+/// A multi-line text that only fills in its section's form (the reply, an address, a template,
+/// the AI page, a public key): its editor says Done, and the hint names the Save that stores it.
+/// None for an editor whose Save writes (Trusted senders, the filter script).
+fn nested_editor(key: &str) -> Option<&'static str> {
+    Some(if key.starts_with("server.vacation.") || key.starts_with("server.ident.f.") { "Saved with the section's Save" }
+        else if key.starts_with("server.tpl.") { "Saved with the template's Save" }
+        else if key.starts_with("ai.") { "Saved with the page's Save" }
+        else if key == "server.sec.pk.key" { "Added with Add public key" }
+        else { return None })
+}
+
 /// Move only as far as necessary to fit a line or control in the scroll viewport.
 fn reveal_delta(rect: Rect, viewport: Rect) -> f32 {
     if rect.y < viewport.y { (rect.y - viewport.y).floor() }
@@ -417,7 +530,9 @@ fn unify(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// A save of every draft in progress: the page and search to come back to, the drafts left.
 /// `forms`: the server sections whose Save this run has already asked for.
-struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str>, inline: Vec<&'static str> }
+struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str>, inline: Vec<&'static str>,
+    /// The search an editor was opened from: given back when the save ends.
+    search_return: Option<(String, String)> }
 
 const INLINE_PAGES: [&str; 3] = [settings::page::CONTACTS, settings::page::FOLDERS, settings::page::CALENDAR];
 
@@ -521,7 +636,9 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     if r.kind == "vacation-forward-save" { return None; }
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
-        "wrapped-filter-toolbar" => Row::header(" "),
+        "wrapped-filter-toolbar" | "wrapped-filter-space" => Row::header(" "),
+        // an API key's Test connection under its field (`Page::tests_below`)
+        "wrapped-ai-test" => Row::action(id, "", r.text.clone()),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" if r.text == "section" => Row::header(" "),
         "wrapped-help" if r.text == "padded" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "folder-swatches" =>
@@ -565,6 +682,9 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         // an address: an action row with a help line, drawn by the form with its Edit button, its
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
+        // an account with nothing to do from its card (the shown account: its Sign out is the
+        // page's own row) is a read-only card, not an empty button that takes Tab and does nothing
+        "account-card" if account::card_is_static(r) => Row::text(VALUE_ID | id, r.label.clone(), String::new()).help(r.desc.clone()),
         "identity" | "account-card" | "contacts-item" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
         "button" | "folder-card" | "tag-card" | "calendar-heading" | "calendar-card" | "calendar-days" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
@@ -813,6 +933,9 @@ pub struct Page {
     nav_drag: Option<f32>,
     zoom: f32,
     wrapped: Vec<WrappedSetting>,
+    /// The API key rows whose Test connection button goes under the field (`wrap_form_help`):
+    /// the field and the button do not fit in the row together.
+    tests_below: Vec<String>,
     ai_tabs_dropdown: bool,
     /// The chosen page's row is scrolled into view at the next draw.
     nav_reveal: bool,
@@ -828,6 +951,8 @@ pub struct Page {
     back: Rect,
     /// The page's title, drawn at the top left.
     pub title: String,
+    /// How many lines the page's title took when last drawn (a long one wraps).
+    title_lines: usize,
     /// "Search settings" above the list, and whether the keyboard is in it.
     pub find: FramedField,
     pub find_input: FieldInput,
@@ -874,12 +999,20 @@ pub struct Page {
     filters: filters::FilterList,
     contacts_view: contacts::View,
     editor_ids: std::collections::HashMap<String, u32>,
+    /// Each row's control id (`update_form_rows`): its key's in `editor_ids`, else its place.
+    row_ids: Vec<u32>,
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
     sync_passphrase: zeroize::Zeroizing<String>,
     /// Text a field refused (the field model): kept in the field with its error until committed
     /// again or the page changes.
     refused: Vec<commit::Refused>,
+    /// The search an editor was opened from: it shows again when the editor closes.
+    /// (the query, the page of the editor)
+    search_return: Option<(String, String)>,
+    /// The text field the keyboard was last in (its page and key), before a press or a key took
+    /// it elsewhere (a Cancel clicked, Tab to a button): keep editing puts the keyboard back there.
+    last_text: Option<(String, String)>,
 }
 
 impl Page {
@@ -889,10 +1022,11 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), ai_tabs_dropdown: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), ai_tabs_dropdown: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
+            search_return: None, last_text: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -1172,8 +1306,10 @@ impl Page {
             filtered
         };
         if id == settings::page::FOLDERS { self.folders_search_editor(&mut rows); }
+        // "Available when … is on" only while the row is unavailable, on every page: once its
+        // parent is on, the row is usable and the reason would be wrong
         for row in &mut rows {
-            if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| !(id == settings::page::ACCOUNT || plain_pages::handles(&id) || look_pages::handles(&id) || backup::handles(&id)) || self.disabled.contains(&row.key)) {
+            if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| self.disabled.contains(&row.key)) {
                 row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
             }
         }
@@ -1183,6 +1319,8 @@ impl Page {
         }
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
         let editor_changed = is_editor(&self.rows) != is_editor(&rows);
+        // the filter editor closed (Cancel, Discard, or its Save went through)
+        let filter_closed = editor_changed && is_editor(&self.rows);
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
@@ -1242,6 +1380,8 @@ impl Page {
             self.form.jump_to_category(0);
         }
         self.restore_draft();
+        // a filter opened from a search result: the result shows again
+        if filter_closed && id == settings::page::FILTERS { self.return_to_search(); }
     }
 
     /// The open editor, when typed into (or saving), is put aside for its row; otherwise it closes.
@@ -1288,6 +1428,29 @@ impl Page {
         self.has_unsaved_other_than_inline() || INLINE_PAGES.into_iter().any(|tab| self.inline_dirty_on(tab))
     }
 
+    /// What a Save or Discard of all unsaved edits ([`has_unsaved`](Self::has_unsaved)) covers,
+    /// each as "what (page)", in the order of the pages: said in the question before leaving.
+    pub fn unsaved_list(&self) -> Vec<String> {
+        let mut out: Vec<(usize, String)> = vec![];
+        let mut add = |page: &str, what: &str| {
+            let at = self.tabs.iter().position(|t| t.id == page).unwrap_or(usize::MAX);
+            let item = format!("{what} ({})", self.title_of(page));
+            if !out.iter().any(|(_, x)| *x == item) { out.push((at, item)); }
+        };
+        for l in self.lines.iter().filter(|l| l.dirty() && l.saving.is_none()).chain(self.drafts.iter().filter(|d| d.saving.is_none())) {
+            add(&l.tab, &l.label);
+        }
+        if self.ai_dirty() { add(settings::page::AI, "Assistant settings"); }
+        if let Some(cache) = &self.srv {
+            for f in crate::server_settings::unsaved_forms(cache) { add(f.page, f.label); }
+        }
+        if let Some(what) = self.contacts_view.draft_label() { add(settings::page::CONTACTS, what); }
+        if let Some(what) = self.folder_draft_label() { add(settings::page::FOLDERS, what); }
+        if let Some(what) = self.calendar_draft_label() { add(settings::page::CALENDAR, what); }
+        out.sort_by_key(|(at, _)| *at);
+        out.into_iter().map(|(_, item)| item).collect()
+    }
+
     pub(super) fn has_unsaved_other_than_inline(&self) -> bool {
         self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none())
             || self.drafts.iter().any(|d| d.saving.is_none())
@@ -1328,6 +1491,110 @@ impl Page {
         self.load();
     }
 
+    /// Whether the editor a Save / Discard / Cancel question is about still holds unsaved typing.
+    pub(in crate::ui) fn editor_dirty(&self, target: &InlineEditorTarget) -> bool {
+        match target {
+            InlineEditorTarget::CloseLines(_) => self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none()),
+            InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => self.srv.as_ref()
+                .is_some_and(|c| crate::server_settings::unsaved_forms(c).iter().any(|f| f.save == *save)),
+            _ => self.inline_editor_dirty(),
+        }
+    }
+
+    /// The question's Save: what the editor's own Save does.
+    pub(in crate::ui) fn save_editor(&mut self, target: &InlineEditorTarget) -> Act {
+        match target {
+            InlineEditorTarget::CloseLines(_) => self.close_lines(true),
+            InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => Act::Button((*save).into()),
+            _ => self.save_inline_editor(),
+        }
+    }
+
+    /// The question's Discard: the editor closes without its typing.
+    pub(in crate::ui) fn discard_editor(&mut self, target: &InlineEditorTarget) {
+        match target {
+            InlineEditorTarget::CloseLines(_) => { self.close_lines(false); }
+            InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => {
+                if let Some(cache) = &self.srv { crate::server_settings::discard_form(cache, save); }
+                self.load();
+                self.return_to_search();
+            }
+            // closing takes the editor and its typing (the search it came from shows again)
+            InlineEditorTarget::CloseFolder => { self.close_folders_editor(); }
+            InlineEditorTarget::CloseContact => { self.close_contacts_editor(); }
+            _ => self.discard_inline_editor(),
+        }
+    }
+
+    /// The unsaved question was answered Cancel (keep editing): the keyboard goes back to the
+    /// draft on the page shown (the open text editor, or the inline editor's field), out of the
+    /// search field and off the button that asked.
+    pub(in crate::ui) fn keep_editing(&mut self) {
+        self.find_focus = false;
+        self.press.cancel();
+        if self.lines.is_some() { return; }
+        match self.tab_id() {
+            settings::page::FOLDERS => self.refocus_folder_editor(),
+            settings::page::CONTACTS => self.refocus_contact_editor(),
+            settings::page::CALENDAR => self.refocus_calendar_editor(),
+            // a server form (a filter, a template, an address): the field typed in last, when the
+            // press that asked (its Cancel) took the keyboard to a button
+            tab => if let Some((_, key)) = self.last_text.clone().filter(|(page, key)| page == tab && self.row_by_key(tab, key).is_some()) {
+                self.reveal_form_control(key);
+            },
+        }
+    }
+
+    /// Remembers the text field the keyboard is in, before an input moves it (`last_text`).
+    fn note_text_focus(&mut self) {
+        if self.find_focus || self.lines.is_some() { return; }
+        let Some(i) = self.form.focused_text_id().and_then(|id| self.form_row_index(id)) else { return };
+        let Some(r) = self.rows.get(i).filter(|r| !r.key.is_empty() && matches!(r.kind.as_str(), "text" | "password" | "textarea")) else { return };
+        self.last_text = Some((self.tab_id().to_string(), r.key.clone()));
+    }
+
+    /// A press on a server form's page that would close or replace its unsaved typing (another
+    /// address or template opened, Cancel, another masked address opened or this one collapsed):
+    /// the question to ask first, with the press to go on with after Save or Discard.
+    pub(in crate::ui) fn form_replacing(&self, key: &str) -> Option<InlineEditorTarget> {
+        let cache = self.srv.as_ref()?;
+        let (page, save) = crate::server_settings::form_replaced_by(cache, key)?;
+        let closes = crate::server_settings::press_closes_form(cache, key);
+        (page == self.tab_id()).then(|| InlineEditorTarget::ReplaceForm { page, save, then: key.to_string(), closes })
+    }
+
+    /// Escape, Cancel or × on the multi-line editor: a changed text asks Save / Discard / Cancel
+    /// first; an unchanged one (or a read-only view) closes at once.
+    pub(super) fn cancel_lines(&mut self) -> Act {
+        let Some(l) = self.lines.as_ref() else { return Act::None };
+        if l.dirty() && l.saving.is_none() { return Act::ReplaceInline(InlineEditorTarget::CloseLines(l.tab.clone())); }
+        self.close_lines(false)
+    }
+
+    /// An editor opened from a search result leaves the search (the editor is the page's own,
+    /// shown once); it comes back when the editor closes ([`return_to_search`](Self::return_to_search)).
+    pub(super) fn leave_search_for_editor(&mut self) {
+        if self.query.is_empty() { return; }
+        self.search_return = Some((self.query.clone(), self.tab_id().to_string()));
+        self.find.field_mut().set_text("");
+        self.search("");
+        self.find_focus = false;
+    }
+
+    /// The editor opened from a search result closed (Cancel, Discard or a Save that went
+    /// through): the result shows again, unless another search was typed meanwhile or another
+    /// page is shown. During a save of every draft it waits for the save's end (`end_save`).
+    pub(super) fn return_to_search(&mut self) {
+        if self.save_run.is_some() { return; }
+        let Some((q, page)) = self.search_return.take() else { return };
+        if !self.query.is_empty() || page != self.tab_id() { return; }
+        let tab = self.tab;
+        self.find.field_mut().set_text(&q);
+        self.search(&q);
+        // the result is on the page the editor was on
+        if self.tab != tab && self.shown.contains(&tab) { self.open(tab); }
+    }
+
     /// Discards every unsaved edit (the asked Discard, or an account change).
     pub fn discard_unsaved(&mut self) {
         self.refused.clear();
@@ -1352,7 +1619,8 @@ impl Page {
             .filter(|d| d.login == login).partition(|d| d.saving.is_some());
         self.drafts = saving;
         let inline = INLINE_PAGES.into_iter().filter(|tab| self.inline_dirty_on(tab)).collect();
-        self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![], inline });
+        self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![], inline,
+            search_return: self.search_return.take() });
         if !self.query.is_empty() {
             self.query.clear();
             self.reshow();
@@ -1425,6 +1693,20 @@ impl Page {
         self.open_id(&run.back);
         if self.tab_id() == run.back { self.server_ready = run.ready; }
         self.load();
+        // the search an editor came from: back once that editor closed in this save
+        self.search_return = run.search_return;
+        if self.search_return.as_ref().is_some_and(|(_, page)| !self.editor_open_on(page)) { self.return_to_search(); }
+    }
+
+    /// Whether page `page`'s inline editor (folder or tag, address book, calendar, filter) is open.
+    fn editor_open_on(&self, page: &str) -> bool {
+        match page {
+            settings::page::FOLDERS => self.folders_view.editor.is_some(),
+            settings::page::CONTACTS => self.contacts_view.editing(),
+            settings::page::CALENDAR => self.calendar_editing(),
+            settings::page::FILTERS => self.srv.as_ref().is_some_and(|c| c.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some()),
+            _ => false,
+        }
     }
 
     /// Settings is left: drafts of secrets go, and a typed API key returns to the saved one.
@@ -1587,6 +1869,13 @@ impl Page {
         rows.retain(|row| !row.kind.starts_with("wrapped-"));
         for layout in &self.wrapped {
             if let Some(i) = rows.iter().position(|row| self.wrap_key(row).as_deref() == Some(layout.key.as_str())) {
+                if rows[i].kind == "rule" {
+                    // after the rule's own spaces (its summary, its warning)
+                    let own = rows[i + 1..].iter().take_while(|r| r.kind == "filter-space").count();
+                    let at = i + 1 + own.min(usize::from(rows[i].filter_summary.is_some()) + usize::from(!rows[i].text.is_empty()));
+                    rows.splice(at..at, (0..layout.help_rows).map(|_| SettingRow { kind: "wrapped-filter-space".into(), ..Default::default() }));
+                    continue;
+                }
                 let section_tag = if matches!(rows[i].kind.as_str(), "section" | "calendar-heading") { "section" } else { "" };
                 let block = |kind: &str, count: usize, text: &str, help: &str| {
                     let mut row = row_of(kind, String::new(), text, help, section_tag);
@@ -1618,6 +1907,11 @@ impl Page {
                 }
             }
         }
+        for key in &self.tests_below {
+            if let Some((i, test)) = rows.iter().position(|r| &r.key == key).zip(ai::key_test(key)) {
+                rows.insert(i + 1, row_of("wrapped-ai-test", test, "", "", "Test connection"));
+            }
+        }
         if tab == settings::page::FILTERS && self.query.is_empty()
             && !rows.iter().any(|r| r.key == "server.rule.heading")
             && self.filters.toolbar_extra_rows > 0
@@ -1630,35 +1924,33 @@ impl Page {
                 rows.splice(i + 1..i + 1, extra);
             }
         }
-        let stable_fields = matches!(tab.as_str(), settings::page::ACCOUNT | settings::page::SECURITY | settings::page::FOLDERS
-            | settings::page::VACATION | settings::page::CALENDAR | settings::page::CONTACTS
-            | settings::page::AI | settings::page::NOTIFICATIONS | settings::page::PRIVACY | settings::page::GENERAL
-            | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING
-            | settings::page::FILTERS | settings::page::APPEARANCE | settings::page::FILES);
-        let stable_fields = stable_fields || backup::handles(&tab);
         if !same_page { self.editor_ids.clear(); }
-        if stable_fields {
-            // A preview can arrive while another field still has local typing. When the
-            // toolkit receives the same text under the same id it retains the field and caret.
-            if let Some(pending) = self.pending.as_ref().filter(|p| !reflow && p.tab == tab) {
-                if let Some(row) = rows.iter_mut().find(|row| row.key == pending.key && matches!(row.kind.as_str(), "text" | "password")) {
-                    row.text.clone_from(&pending.text);
-                }
+        // A preview can arrive while another field still has local typing. When the
+        // toolkit receives the same text under the same id it retains the field and caret.
+        if let Some(pending) = self.pending.as_ref().filter(|p| !reflow && p.tab == tab) {
+            if let Some(row) = rows.iter_mut().find(|row| row.key == pending.key && matches!(row.kind.as_str(), "text" | "password")) {
+                row.text.clone_from(&pending.text);
             }
-            // Wrapped copy and transient messages can move a field to another row. Keep its
-            // identity tied to its key for the life of the editor.
-            let mut next = self.editor_ids.values().max().map_or(EDITOR_ID, |id| id + 1);
-            for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section" &&
-                (tab != settings::page::SECURITY || r.key.starts_with("server."))) {
-                self.editor_ids.entry(row.key.clone()).or_insert_with(|| {
-                    let id = next;
-                    next += 1;
-                    id
-                });
-            }
-        } else {
-            self.editor_ids.clear();
         }
+        // Every keyed control's identity is its setting, on every page: wrapped copy, notes
+        // and transient messages insert rows, so a row's index names another control after a
+        // reflow (its value, focus and text history would land there). Keep it for the life
+        // of the page.
+        let mut next = self.editor_ids.values().max().map_or(EDITOR_ID, |id| id + 1);
+        for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section") {
+            self.editor_ids.entry(row.key.clone()).or_insert_with(|| {
+                let id = next;
+                next += 1;
+                id
+            });
+        }
+        // A key shown twice keeps its id on its first row only: two rows of one id would share
+        // a value and focus. The others, and rows without a key, are named by their place.
+        let mut used = std::collections::HashSet::new();
+        let row_ids: Vec<u32> = rows.iter().enumerate().map(|(i, r)| match self.editor_ids.get(&r.key) {
+            Some(&id) if r.kind != "section" && used.insert(id) => id,
+            _ => i as u32,
+        }).collect();
         for r in rows.iter_mut() {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
@@ -1682,10 +1974,12 @@ impl Page {
             self.filters.invalidate(keep_landing);
             self.calendar.invalidate();
         }
-        let mut controls: Vec<_> = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
+        let (sources, mut controls): (Vec<usize>, Vec<Row>) = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
             .filter_map(|(i, r)| {
-                let id = self.editor_ids.get(&r.key).copied().unwrap_or(i as u32);
-                if let Some(layout) = self.wrapped_for_row(r) {
+                let id = row_ids[i];
+                let row = (|| {
+                // a rule's layout is its card's spaces only (`wrap_form_help`)
+                if let Some(layout) = self.wrapped_for_row(r).filter(|_| r.kind != "rule") {
                     if layout.wrap_choice {
                         if let Some(Row::Choice { id, .. }) = form_row(id, r) {
                             return Some(Row::action(id, "", ""));
@@ -1708,14 +2002,25 @@ impl Page {
                     }
                 }
                 Some(row)
-            }).collect();
+                })()?;
+                Some((i, row))
+            }).unzip();
         if !controls.is_empty() { controls.push(Row::header(FORM_TAIL)); }
         if reflow && same_page {
             // Only the presentation changed. Pass each live value back under the same ID so
-            // the toolkit moves the existing text field, including its caret and selection.
-            for row in &mut controls {
-                let Some(id) = row.id() else { continue };
-                match (row, self.form.value(id)) {
+            // the toolkit moves the existing text field, including its caret and selection;
+            // only to the same setting with the same kind of control. A read-only value is
+            // always its own row's text (the form's value under its id may be another row's).
+            let before: std::collections::HashMap<u32, (&str, &str)> = self.row_ids.iter().zip(&self.rows)
+                .map(|(&id, r)| (id, (r.key.as_str(), r.kind.as_str()))).collect();
+            let mut restore = Vec::new();
+            for (row, &i) in controls.iter().zip(&sources) {
+                let same = row.id().filter(|id| !rows[i].key.is_empty() && id & (VALUE_ID | NOTE_ID) == 0
+                    && before.get(&row_ids[i]) == Some(&(rows[i].key.as_str(), rows[i].kind.as_str())));
+                restore.push(same.and_then(|id| self.form.value(id)));
+            }
+            for (row, value) in controls.iter_mut().zip(restore) {
+                match (row, value) {
                     (Row::Text { value, .. }, Some(FormValue::Text(text))) => *value = text,
                     (Row::Choice { value, .. }, Some(FormValue::Choice(choice))) => *value = choice,
                     (Row::Toggle { value, .. }, Some(FormValue::Bool(on))) => *value = on,
@@ -1745,6 +2050,7 @@ impl Page {
         }
         self.form_tab = Some(self.tab);
         self.rows = rows;
+        self.row_ids = row_ids;
         self.decorate();
         if let Some(i) = focused_key.and_then(|key| self.rows.iter().position(|row| row.key == key)) {
             if let Some(id) = form_row(self.control_id(i), &self.rows[i]).and_then(|r| r.id()) {
@@ -1838,7 +2144,7 @@ impl Page {
                 }
                 rows.splice(at + 1..at + 1, actions);
             }
-            if let Some(auth) = rows.iter_mut().find(|r| r.label == "Authentication").filter(|r| !r.text.is_empty()) {
+            if let Some(auth) = rows.iter_mut().find(|r| r.key == settings::account_detail::AUTH).filter(|r| !r.text.is_empty()) {
                 auth.kind = "button".into();
                 auth.key = "account.security".into();
                 auth.label = "How you sign in".into();
@@ -1849,6 +2155,9 @@ impl Page {
                 let at = rows.iter().position(|r| r.kind == "section" && matches!(r.label.as_str(), "Your addresses" | "Sub-addressing")
                     || r.label == "Could not load from the server").unwrap_or(rows.len());
                 rows.insert(at, row);
+                // Sign out is offered once: here, not again in the shown account's card menu
+                let card = key.key.clone();
+                if let Some(card) = rows.iter_mut().find(|r| r.kind == "account-card" && r.key == card) { card.text.clear(); }
             }
             if let Some(at) = rows.iter().position(|r| r.label == "Could not load from the server") {
                 if let Some(heading) = rows.iter().skip(at + 1).position(|r| r.kind == "section" && r.label == "Your addresses") {
@@ -1912,7 +2221,8 @@ impl Page {
         if self.tab_id() != settings::page::FOLDERS || self.login.clone().unwrap_or_else(crate::mail::view_login) != login {
             return Act::None;
         }
-        if self.row_by_key(settings::page::FOLDERS, &format!("tag.rename:{tag}")).is_none() { return Act::None; }
+        let shown = |key: String| self.row_by_key(settings::page::FOLDERS, &key).is_some();
+        if !shown(format!("tag.rename:{tag}")) && !shown(format!("folders.tag.edit:{tag}")) { return Act::None; }
         if choice == usize::MAX { return Act::Button(format!("tag.delete:{tag}")); }
         let row = row_of("select", format!("tag.colour:{tag}"), "Colour", "", "");
         self.tag_apply(&row, FormValue::Choice(choice))
@@ -1946,6 +2256,7 @@ impl Page {
                 match done {
                     Ok(()) => {
                         crate::tags::save_for(&login, &defs);
+                        self.refused.retain(|x| x.key != r.key);
                         self.load();
                         Act::Applied(r.key.clone())
                     }
@@ -1971,10 +2282,39 @@ impl Page {
         Ok(id)
     }
 
-    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
+    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {
+        let note = self.memory_note(key).ok_or("This note isn't shown any more.")?.to_string();
+        self.delete_memory_note(&note)
+    }
+
+    /// The text of the saved note on row `key` (`memory.delete.N`), while it is shown.
+    pub(super) fn memory_note(&self, key: &str) -> Option<&str> {
+        self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").map(|r| r.text.as_str())
+    }
+
+    /// Deletes the saved note with this text (asked about first: `Ask::SettingsDelete`), when
+    /// it is still one of the shown account's notes on the AI page.
+    pub(super) fn delete_memory_note(&mut self, note: &str) -> Result<(), String> {
+        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
             .ok_or("Assistant memory is unavailable here.")?;
-        let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
-        crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
+        if !self.rows.iter().any(|r| r.kind == "memory-note" && r.text == note) { return Err("This note isn't shown any more.".into()); }
+        crate::assistant::memory::Store::profile().delete(account, note).map_err(|e| e.to_string())?;
+        self.load();
+        Ok(())
+    }
+
+    /// The title a chat transcript is listed under (its first message), while it is listed.
+    pub(super) fn chat_title(&self, id: &str) -> Option<&str> {
+        let key = format!("chat.view.{id}");
+        self.rows.iter().find(|r| r.key == key).map(|r| r.label.as_str())
+    }
+
+    /// Deletes a saved chat (asked about first): its transcript closes if it is open.
+    pub(super) fn delete_chat(&mut self, id: &str) -> Result<(), String> {
+        let login = self.login.clone().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
+            .ok_or("Chat history is unavailable here.")?;
+        crate::assistant::chat_archive::remove(&login, id).map_err(|e| e.to_string())?;
+        if self.lines.as_ref().is_some_and(|l| l.key == format!("chat.view.{id}")) { self.lines = None; }
         self.load();
         Ok(())
     }
@@ -2033,7 +2373,9 @@ impl Page {
                     }
                 }
                 if matches!(control, Some(Row::Text { .. })) {
-                    let suffix = if ai::key_test(&row.key).is_some() {
+                    let suffix = if ai::key_test(&row.key).is_some() && self.tests_below.contains(&row.key) {
+                        FieldSuffix::new().show_secret("Show", "Hide")
+                    } else if ai::key_test(&row.key).is_some() {
                         FieldSuffix::new().show_secret("Show", "Hide").button("Test connection")
                     } else if row.key == "server.vacation.forwardTo" && self.vacation_forward_inline() {
                         FieldSuffix::new().button("Save forwarding")
@@ -2089,7 +2431,8 @@ impl Page {
                     .map(|&(id, title)| (title, id)));
             }
             // a read-only value and a note (toolkit Form row marks)
-            if matches!(row.kind.as_str(), "value" | "empty") || (row.kind == "wrapped-help" && row.text == "padded") {
+            if matches!(row.kind.as_str(), "value" | "empty") || (row.kind == "wrapped-help" && row.text == "padded")
+                || (row.kind == "account-card" && account::card_is_static(row)) {
                 if let Some(id) = control.as_ref().and_then(Row::id) {
                     if id & VALUE_ID != 0 { self.form.show_as_value(id); }
                     else { self.form.show_as_note(id); }
@@ -2117,16 +2460,16 @@ impl Page {
         for layout in self.wrapped.iter().filter(|layout| layout.above_control && layout.dropdown) {
             if let Some(i) = self.row_by_key(settings::page::AI, &layout.key) { self.form.show_as_dropdown(self.control_id(i)); }
         }
-        for layout in self.wrapped.iter().filter(|layout| quantity_setting(&layout.key) && !layout.wrap_choice) {
-            let id = self.row_by_key(self.tab_id(), &layout.key).filter(|&i| self.rows[i].kind == "select")
+        // a measured choice's presentation (`wrap_form_help`): the mockups' Density is four
+        // segments wherever they fit (the toolkit would make it a drop-down past 330 px)
+        for layout in self.wrapped.iter().filter(|layout| !layout.wrap_choice) {
+            let id = self.row_by_key(self.tab_id(), &layout.key).filter(|&i| self.measured_choice(&self.rows[i]))
                 .and_then(|i| form_row(self.control_id(i), &self.rows[i])).and_then(|row| row.id());
             if let Some(id) = id {
                 if layout.dropdown { self.form.show_as_dropdown(id); }
                 else { self.form.show_as_segments(id); }
             }
         }
-        // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
-        if let Some(i) = self.rows.iter().position(|r| r.kind == "select" && r.key == "density") { self.form.show_as_segments(self.control_id(i)); }
         self.decorate_ai_tabs();
         if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && r.key == "theme").map(|i| self.control_id(i)) {
             // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
@@ -2154,6 +2497,8 @@ impl Page {
         self.stash_lines();
         self.account_heading = AccountHeading::default();
         if i != self.tab {
+            // an editor opened from a search returns to it only from its own page
+            self.search_return = None;
             self.contacts_view.retain_draft();
             self.retain_folder_draft();
             self.vacation_view = Default::default(); self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused();
@@ -2216,16 +2561,25 @@ impl Page {
     }
 
     fn form_row_index(&self, id: u32) -> Option<usize> {
-        if id == AI_MODEL { (self.tab_id() == settings::page::AI).then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
-        else if id & EDITOR_ID != 0 {
-            let id = id & !(NOTE_ID | VALUE_ID | CHILD_ID);
-            self.rows.iter().position(|r| self.editor_ids.get(&r.key) == Some(&id))
+        if id == AI_MODEL { return (self.tab_id() == settings::page::AI).then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten(); }
+        let base = if id & EDITOR_ID != 0 { id & !(NOTE_ID | VALUE_ID | CHILD_ID) } else { id & !CHILD_ID };
+        if self.row_ids.len() == self.rows.len() {
+            if let Some(i) = self.row_ids.iter().position(|&x| x == base) { return Some(i); }
+        } else if id & EDITOR_ID != 0 {
+            return self.rows.iter().position(|r| self.editor_ids.get(&r.key) == Some(&base));
         }
-        else { let index = (id & !CHILD_ID) as usize; self.rows.get(index).map(|_| index) }
+        // a row's place (the automation's `settings set N`, rows set without the form)
+        (id & EDITOR_ID == 0).then_some(base as usize).filter(|&i| i < self.rows.len())
+    }
+
+    /// Row `i`'s control as the form knows it: its id with the marks `form_row` adds (a
+    /// dependent row's child mark): what `Form::focus_row` takes.
+    pub(super) fn form_id(&self, i: usize) -> Option<u32> {
+        form_row(self.control_id(i), self.rows.get(i)?).and_then(|row| row.id())
     }
 
     pub(super) fn control_id(&self, i: usize) -> u32 {
-        self.rows.get(i).and_then(|r| self.editor_ids.get(&r.key)).copied().unwrap_or(i as u32)
+        self.row_ids.get(i).copied().filter(|_| self.row_ids.len() == self.rows.len()).unwrap_or(i as u32)
     }
 
     /// [`flush`](Self::flush) where the window does not hear the answer at once: kept for it
@@ -2289,7 +2643,7 @@ impl Page {
             }
             self.ai_split.focus = ai_split::Focus::Form;
             if let Some(i) = self.ai_view.selected.as_deref().and_then(|id| self.rows.iter().position(|r| r.key == ai::conn_key(id, "name"))) {
-                self.form.focus_row(self.control_id(i));
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         } else if self.kb && key.starts_with(ai::MAKE_DEFAULT) {
             // The default description adds height above the button. Reveal it after layout.
@@ -2340,6 +2694,33 @@ impl Page {
 
     /// Applies a change of the form's row `id`.
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
+        let chosen = match (&v, self.form_row_index(id)) {
+            (FormValue::Choice(c), Some(i)) if self.rows[i].kind == "select" && !self.disabled.contains(&self.rows[i].key) =>
+                Some((self.rows[i].key.clone(), *c, self.rows[i].options.clone())),
+            _ => None,
+        };
+        let act = self.apply_value(id, v);
+        // A choice is shown from its row whenever it is not a drop-down the form holds (a long
+        // choice under its label with Change, `wrap_form_help`): a change the page keeps in
+        // memory without reading its rows again (an editor's draft) still moves the row's
+        // selection, so the caption, the menu's check and a later resize show what was chosen.
+        // The choice is found again by what it says, never by its old position: the handler may
+        // have built the row again with other options (a "Choose a folder" placeholder gone), and
+        // the old position then names another choice than the one stored.
+        if let Some((key, choice, before)) = chosen.filter(|_| !matches!(act, Act::Say(_))) {
+            if let Some(i) = self.rows.iter().position(|r| r.key == key && r.kind == "select") {
+                if let Some(now) = same_choice(&before, choice, &self.rows[i].options) {
+                    if choice_index(&self.rows[i]) != now {
+                        self.rows[i].index = now as i32;
+                        if self.wrapped_for(&key).is_some_and(|layout| layout.wrap_choice) { self.reflow_form(); }
+                    }
+                }
+            }
+        }
+        act
+    }
+
+    fn apply_value(&mut self, id: u32, v: FormValue) -> Act {
         let Some(r) = self.form_row_index(id).map(|i| self.rows[i].clone()) else { return Act::None };
         if r.key.is_empty() || self.disabled.contains(&r.key) { return Act::None; }
         if let FormValue::Text(text) = &v {
@@ -2584,6 +2965,7 @@ impl Page {
                             original: r.text.clone(), editable: r.kind != "details", login: self.login.clone(), ready: false });
                         Act::Redraw
                     }
+                    "wrapped-ai-test" => Act::Button(r.key.clone()),
                     "button" | "memory-note" => Act::Button(if matches!(press, Some(ControlPress { slot: Slot::Pill, .. })) {
                         security::secondary_action(&r.key).unwrap_or_else(|| r.key.clone())
                     } else { r.key.clone() }),
@@ -2662,15 +3044,8 @@ impl Page {
         }
         let Some(l) = self.lines.take() else { return Act::None };
         if l.key == "deviceSync.status" { return Act::Redraw; }
-        if let Some(id) = l.key.strip_prefix("chat.view.") {
-            if keep {
-                if let Some(login) = &self.login {
-                    if let Err(error) = crate::assistant::chat_archive::remove(login, id) { return Act::Say(error.to_string()); }
-                }
-                self.load();
-            }
-            return Act::Redraw;
-        }
+        // a transcript is only read here: Done closes it (Delete transcript… asks first, `lines_secondary`)
+        if l.key.starts_with("chat.view.") { return Act::Redraw; }
         // read-only text has nothing to save
         if !keep || !l.editable { return Act::Redraw; }
         let t = l.area.text().to_string();
@@ -2685,6 +3060,11 @@ impl Page {
             let opened: Vec<String> = unify(&l.original).lines().map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
             crate::trustbook::note_shown(&opened);
             crate::trustbook::set_pending(&t);
+            // the editor and its text stay until the write succeeds (`finish_script_save`): a
+            // refused or partly saved list is still there to correct
+            let mut l = l;
+            l.saving = Some(std::sync::Arc::new(()));
+            self.lines = Some(l);
             return Act::Button(crate::trustbook::SAVE_KEY.into());
         }
         let a = self.apply(self.control_id(i), FormValue::Text(t));
@@ -2697,6 +3077,19 @@ impl Page {
         // the form is laid out again with the new text
         self.load();
         a
+    }
+
+    /// The open multi-line editor when it only fills in its section's form: its label and the
+    /// Save that stores it (`nested_editor`).
+    pub(in crate::ui) fn nested_lines(&self) -> Option<(String, &'static str)> {
+        let l = self.lines.as_ref()?;
+        Some((l.label.clone(), nested_editor(&l.key)?))
+    }
+
+    /// The Trusted senders editor whose Save is on its way: its save token and typed text.
+    pub(in crate::ui) fn trusted_save(&self) -> Option<(std::sync::Arc<()>, String)> {
+        self.lines.iter().chain(self.drafts.iter()).find(|l| l.key == crate::trustbook::TEXT_KEY)
+            .and_then(|l| Some((l.saving.clone()?, l.area.text().to_string())))
     }
 
     /// Finish only the save started by this editor, even if it has since been reopened.
@@ -2739,7 +3132,7 @@ impl Page {
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
-            SetHit::LinesCancel => self.close_lines(false),
+            SetHit::LinesCancel => self.lines_secondary(),
             SetHit::VacationEdit(i) => self.open_lines(i),
             SetHit::Advanced => {
                 self.flush_deferred();
@@ -2756,6 +3149,15 @@ impl Page {
         self.form.press(r.cx(), r.cy(), Mods::default(), 1);
         self.account_heading.focused = true;
         self.kb = true;
+    }
+
+    /// The editor's second button: Cancel (asking first when the text changed), or on a chat
+    /// transcript Delete transcript…, which the window asks about before anything is deleted.
+    fn lines_secondary(&mut self) -> Act {
+        match self.lines.as_ref().and_then(|l| l.key.strip_prefix("chat.view.")) {
+            Some(id) => Act::Button(format!("{CHAT_DELETE}{id}")),
+            None => self.cancel_lines(),
+        }
     }
 
     /// A press while the editor is open: its buttons arm (the text area takes its own presses).
@@ -2797,6 +3199,7 @@ impl Page {
     fn in_list(&self) -> bool { self.single && (self.back_list || self.find_focus) }
 
     pub fn key_with_repeat(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Act {
+        self.note_text_focus();
         if self.in_list() {
             // Enter or Down from the search field (the window sends Tab): the first page shown
             return match (key, self.shown.first().copied()) {
@@ -2806,14 +3209,19 @@ impl Page {
         }
         if let Some(action) = self.filter_key(key, mods, repeat) { return action; }
         if *key == KeyName::Escape && self.folder_cancel_pointer() { return Act::Redraw; }
-        if !repeat && *key == KeyName::Escape && !self.dropdown_open()
-            && self.tab_id() == settings::page::FOLDERS && self.close_folders_editor() { return Act::Redraw; }
+        if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.tab_id() == settings::page::FOLDERS {
+            // a changed folder or tag asks Save / Discard / Cancel; an unchanged one closes
+            if self.folders_view.editor.is_some() { self.flush_deferred(); }
+            if self.folder_draft_save().is_some() { return Act::ReplaceInline(InlineEditorTarget::CloseFolder); }
+            if self.close_folders_editor() { return Act::Redraw; }
+        }
         if let Some(action) = self.calendar_key(key, mods, repeat) { return action; }
         // Escape while a button is held only lets go of it
         if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
-        if self.lines.is_some() {
+        // Ctrl+Page Up / Page Down go on to the page before or after, the editor put aside
+        if self.lines.is_some() && !(mods.ctrl && matches!(key, KeyName::PageUp | KeyName::PageDown)) {
             return match key {
-                KeyName::Escape if !repeat => self.close_lines(false),
+                KeyName::Escape if !repeat => self.cancel_lines(),
                 KeyName::Escape => Act::None,
                 KeyName::Enter if mods.ctrl && !self.lines.as_ref().is_some_and(|l| l.key.starts_with("chat.view.")) => self.close_lines(true),
                 _ => Act::Unused,
@@ -2872,6 +3280,7 @@ impl Page {
             }
         }
         if !repeat && !self.dropdown_open() && self.tab_id() == settings::page::CONTACTS {
+            if *key == KeyName::Escape && self.contacts_view.draft_save().is_some() { return Act::ReplaceInline(InlineEditorTarget::CloseContact); }
             if *key == KeyName::Escape && self.close_contacts_editor() { return Act::Redraw; }
             if *key == KeyName::Enter {
                 if let Some(act) = self.contact_editor_enter() { return act; }
@@ -2903,7 +3312,7 @@ impl Page {
                 let next = if *key == KeyName::Up { i.saturating_sub(1) } else { i + 1 };
                 if let Some(key) = self.rows.get(next).filter(|r| r.key.starts_with(ai::SELECT)).map(|r| r.key.clone()) {
                     self.select_ai_connection(&key, false);
-                    self.form.focus_row(self.control_id(next));
+                    if let Some(id) = self.form_id(next) { self.form.focus_row(id); }
                     return Act::Redraw;
                 }
             }
@@ -2955,6 +3364,7 @@ impl Page {
     /// the selection, a double click selects a word and a triple click everything, and a drag
     /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
     pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
+        self.note_text_focus();
         if !self.dropdown_open() {
             if let Some((track, thumb)) = self.nav_bar().filter(|(track, _)| track.contains(x, y)) {
                 if thumb.contains(x, y) {
@@ -2979,8 +3389,10 @@ impl Page {
             self.press.arm(hit);
             return Act::Redraw;
         }
-        let vacation_back = self.tab_id() == settings::page::VACATION && hit == Some(SetHit::Back);
-        if self.lines.is_some() && !vacation_back { return self.lines_press(x, y); }
+        // One pane wide, Back leaves any editor as Out of office's does: its text is put aside
+        // for its row (`show_list`), as a sidebar page change puts it aside, never dropped.
+        let back = hit == Some(SetHit::Back);
+        if self.lines.is_some() && !back { return self.lines_press(x, y); }
         if self.in_list() { return Act::None; }
         if matches!(hit, Some(SetHit::VacationEdit(_))) {
             self.press.arm(hit);
@@ -3133,6 +3545,32 @@ impl Page {
 
     pub(super) fn reveal_form_control(&mut self, key: String) { self.security_focus = Some(key); }
 
+    /// AI > Memory's Device sync link: Backup & sync's switch for assistant memory. It is an
+    /// Advanced row: with Advanced settings hidden it is shown as a search shows it (for this
+    /// visit; the Advanced preference is not changed). While sync is off, the switch that turns
+    /// it on is focused instead, with the reason (returned for the status line).
+    pub(super) fn open_memory_sync(&mut self) -> Option<&'static str> {
+        const HISTORY: &str = "deviceSync.only.history";
+        let backup = settings::page::BACKUP;
+        self.find.field_mut().set_text("");
+        self.search("");
+        self.find_focus = false;
+        if !self.open_id(backup) { return Some("Backup & sync is not available here."); }
+        if !self.rows.iter().any(|r| r.key == crate::device_sync::ENABLED && r.on) {
+            if self.row_by_key(backup, crate::device_sync::ENABLED).is_none() { return Some("Sync between devices is not available here."); }
+            self.reveal_form_control(crate::device_sync::ENABLED.into());
+            return Some("Turn on Sync between devices first: assistant memory syncs with it.");
+        }
+        if self.row_by_key(backup, HISTORY).is_none() {
+            let label = crate::device_sync::SECTIONS.iter().find(|(s, _)| *s == "history").map_or("Assistant memory", |(_, l)| *l);
+            self.find.field_mut().set_text(label);
+            self.search(label);
+            if self.tab_id() != backup { self.open_id(backup); }
+        }
+        self.reveal_form_control(HISTORY.into());
+        None
+    }
+
     pub(super) fn set_do_not_disturb(page: Option<&mut Self>, on: bool) {
         const KEY: &str = "doNotDisturb";
         Settings::put(KEY, Some(json!(on)));
@@ -3200,6 +3638,10 @@ impl Page {
         }
         if !self.vacation_uses_inline_editor() {
             if let Some(lines) = &mut self.lines { return lines.header.wheel(x, y, dy); }
+        }
+        if let Some(rest) = self.form_heading.wheel_together(dy, self.form.scroll() <= 0.0) {
+            if rest != 0.0 { self.form.wheel(x, y, rest); }
+            return true;
         }
         if self.form_heading.rect.contains(x, y) && self.form_heading.overflow > 0.0 {
             return self.form_heading.wheel(x, y, dy);
@@ -3273,19 +3715,21 @@ impl Page {
         let l = self.lines.as_mut()?;
         let right = x + w;
         let chat = l.key.starts_with("chat.view.");
-        let save = if chat { Some("Delete transcript") } else if !l.editable { None }
+        // Done keeps a nested text for its section's own Save; Save only where it writes
+        let nested = nested_editor(&l.key);
+        let save = if chat { Some("Done") } else if !l.editable { None }
             else if l.saving.is_some() { Some("Saving…") } else if l.key == "server.sieve.text" { Some("Save and activate") }
-            else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") || l.key.starts_with("server.ident.f.") { Some("Done") }
+            else if nested.is_some() { Some("Done") }
             else { Some("Save") };
-        let cancel = if chat || save.is_none() { "Done" } else { "Cancel" };
+        let cancel = if chat { "Delete transcript\u{2026}" } else if save.is_none() { "Done" } else { "Cancel" };
         let sw = save.map_or(0.0, |label| button::width(p, label, button::Kind::Primary).min(w));
         let cw = button::width(p, cancel, button::Kind::Secondary).min(w);
         let pair_w = if save.is_some() { sw + 8.0 + cw } else { cw };
         let stack_buttons = pair_w > w;
         let hint = if chat || save.is_none() { String::new() } else if l.key == "ai.instructions" {
-            format!("{} characters · Ctrl+Enter applies", l.area.text().chars().count())
-        } else if l.key.starts_with("server.vacation.") || l.key.starts_with("server.ident.f.") {
-            "Saved with the section's Save. Ctrl+Enter keeps it, Escape cancels".into()
+            format!("{} characters · {}. Ctrl+Enter keeps it", l.area.text().chars().count(), nested.unwrap_or_default())
+        } else if let Some(parent) = nested {
+            format!("{parent}. Ctrl+Enter keeps it, Escape cancels")
         } else { "Ctrl+Enter applies, Escape cancels".into() };
         let hint_w = (w - pair_w - 14.0).max(0.0);
         let hint_stacked = !hint.is_empty() && p.measure(Face::Ui, text - 2.0, &hint) > hint_w;
@@ -3303,7 +3747,9 @@ impl Page {
         header.layout(page, header_end, frame_y);
         let by = frame.bottom() + gap;
         l.save = if save.is_some() { Rect::new(right - sw, by, sw, button::HEIGHT) } else { Rect::default() };
+        // a transcript's Delete transcript… stays away from Done, at the footer's left
         l.cancel = if stack_buttons { Rect::new(right - cw, by + button::HEIGHT + 4.0, cw, button::HEIGHT) }
+            else if chat { Rect::new(x, by, cw, button::HEIGHT) }
             else { Rect::new(right - pair_w, by, cw, button::HEIGHT) };
         let hint_rect = if hint_stacked { Rect::new(x, by + button_h + 4.0, w, hint_h - 4.0) }
             else { Rect::new(x, by, hint_w, button::HEIGHT) };
@@ -3560,6 +4006,8 @@ impl Page {
         let title_y = page.y + 35.0 + title_extra / 2.0;
         let mut title_width = width;
         let mut account_line = 0.0;
+        let mut address_below = false;
+        let mut chooser: Option<(Rect, String)> = None;
         let mut heading_address = None;
         let shows_account = self.shows_page_account();
         if shows_account && !filter_editor {
@@ -3574,10 +4022,8 @@ impl Page {
             let chooser_width = (address_width + 40.0).clamp(160.0, 260.0);
             if self.lines.is_none() && right - after_title >= chooser_width {
                 let r = Rect::new(right - chooser_width, title_y - button::HEIGHT / 2.0, chooser_width, button::HEIGHT);
-                self.account_heading.chooser = r;
-                super::calendar_dropdown::draw_field(p, pal, r, address, None,
-                    self.account_heading.hovered || self.press.is(&SetHit::PageAccount),
-                    self.account_heading.focused && self.kb && caret_on && !self.find_focus);
+                // drawn with the header, where its scroll puts it (below)
+                chooser = Some((r, address.to_owned()));
                 title_width = (r.x - title_x - 12.0).max(0.0);
             } else if right - after_title >= address_width {
                 heading_address = Some((after_title, title_y, right - after_title, address.to_owned()));
@@ -3585,8 +4031,18 @@ impl Page {
             } else {
                 account_line = m.text * 1.5;
                 heading_address = Some((title_x, page.y + 64.0 + title_extra, heading_w, address.to_owned()));
+                address_below = true;
             }
         }
+        // a title too long for its line wraps (at large text a page's name would end in "…");
+        // what is under it moves down by its extra lines
+        let title_line = p.paragraph_height(Face::Semibold, m.text_display, f32::INFINITY, &self.title);
+        // (a single word longer than the line breaks inside: "Troubleshooting" at 200%)
+        let title_wrap = if title_width > 0.0 && p.measure(Face::Semibold, m.text_display, &self.title).ceil() > title_width {
+            (p.paragraph_height_wrapped(Face::Semibold, m.text_display, title_width, &self.title, mdshared_ui::gfx::Wrap::Anywhere) - title_line).max(0.0)
+        } else { 0.0 };
+        if address_below { if let Some(address) = heading_address.as_mut() { address.1 += title_wrap; } }
+        let title_extra_below = title_extra + title_wrap;
         if self.account_heading.chooser.w == 0.0 { self.account_heading.focused = false; }
         let sub = if self.accounts_only { "Saved sign-ins on this device." } else { subtitle(self.tab_id()) };
         let wrapped_sub = if !sub.is_empty() && (self.tab_id() == settings::page::AI
@@ -3596,15 +4052,15 @@ impl Page {
             Some((line, (height - line).max(0.0)))
         } else { None };
         let extra_lines = wrapped_sub.map_or(0.0, |(_, extra)| extra);
-        let sub_centre = page.y + 64.0 + title_extra + account_line + subtitle_extra / 2.0;
+        let sub_centre = page.y + 64.0 + title_extra_below + account_line + subtitle_extra / 2.0;
         let sub_bottom = if sub.is_empty() {
-            page.y + TITLE_H + title_extra + account_line
+            page.y + TITLE_H + title_extra_below + account_line
         } else if let Some((line, _)) = wrapped_sub {
             sub_centre + line / 2.0 + extra_lines
         } else {
             sub_centre + m.text * 0.6
         };
-        let base_top = page.y + TITLE_H + title_extra + account_line + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra + extra_lines };
+        let base_top = page.y + TITLE_H + title_extra_below + account_line + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra + extra_lines };
         let stmt_icon = (m.text_small + 2.0).clamp(14.0, 20.0);
         let stmt_gap = 8.0;
         let stmt_text_x = title_x + stmt_icon + stmt_gap;
@@ -3621,18 +4077,71 @@ impl Page {
         };
         let lines_layout = if self.vacation_uses_inline_editor() { None } else { self.layout_lines(p, page, pad, unscrolled_top, m.text) };
         // Keep room to scroll over at least one full control, plus the AI form's fixed Save footer.
-        let min_body = 60.0 + if self.tab_id() == settings::page::AI { 52.0 } else { 0.0 };
-        let body_top = unscrolled_top.min(page.bottom() - min_body).max(page.y);
+        let footer = if self.tab_id() == settings::page::AI { 52.0 } else { 0.0 };
+        let min_body = 60.0 + footer;
+        // Too little room under the header for two whole rows (large text in a small window):
+        // the header and the rows scroll together, the header first (`wheel`), so the rows
+        // get the page as the header goes. Otherwise the header stays and scrolls alone.
+        let together = lines_layout.is_none() && page.bottom() - footer - unscrolled_top < TOGETHER_ROWS;
+        self.form_heading.together = together.then_some((unscrolled_top - page.y).max(0.0));
+        // the keyboard moved into the rows (Tab), or a field is being typed in: the header
+        // makes way for them
+        let focus = self.form.focus_id().filter(|_| self.kb && !self.find_focus);
+        let typing = self.form.focused_text_id().filter(|_| !self.find_focus).map(|id| {
+            use std::hash::{Hash, Hasher};
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            if let Some(FormValue::Text(text)) = self.form.value(id) { text.hash(&mut hash); }
+            (id, hash.finish(), [page.w.to_bits(), page.h.to_bits(), unscrolled_top.to_bits()])
+        });
+        let typed = typing.is_some() && typing != self.form_heading.typing;
+        if together && ((focus.is_some() && focus != self.form_heading.focus) || typed) {
+            self.form_heading.from_end = (unscrolled_top - page.y).max(0.0);
+        }
+        self.form_heading.focus = focus;
+        self.form_heading.typing = typing;
+        let body_top = if together {
+            // the whole header at rest: the rows start under it and get its room as it
+            // scrolls away. The AI page keeps room for a control above its Save footer; its
+            // header then shows whole lines only (below).
+            let least = if footer > 0.0 { min_body } else { 0.0 };
+            (unscrolled_top - self.form_heading.from_end.min(unscrolled_top - page.y)).min(page.bottom() - least).max(page.y)
+        } else {
+            unscrolled_top.min(page.bottom() - min_body).max(page.y)
+        };
         self.form_heading.layout(page, unscrolled_top, body_top);
         let header = self.lines.as_ref().map(|l| &l.header).filter(|_| lines_layout.is_some()).unwrap_or(&self.form_heading);
         let offset = header.offset();
-        let clip = (header.overflow > 0.0).then(|| p.clip(header.rect));
+        let (mut header_rect, header_cut) = (header.rect, header.overflow > 0.0 || offset > 0.0);
+        if header.overflow > 0.0 && lines_layout.is_none() {
+            // the rows cover the header's end: end it after its last whole part (the title,
+            // the address, the subtitle, the storage line), 8 px clear of the rows, never
+            // through a line
+            let parts = [title_y + title_line / 2.0 + title_wrap, sub_bottom, stmt_layout.map_or(0.0, |(_, h)| stmt_y + h)];
+            let end = parts.iter().map(|b| b - offset).filter(|&b| b <= header_rect.bottom() - 8.0).fold(page.y, f32::max);
+            header_rect = Rect::new(header_rect.x, header_rect.y, header_rect.w, (end + 1.0 - header_rect.y).max(0.0));
+        }
+        // a header scrolled up with the rows stays above them, under the Back bar
+        let clip = header_cut.then(|| p.clip(header_rect));
         if let Some((x, y, w, address)) = heading_address {
             p.text(Face::Ui, m.text, x, y - offset, &address, pal.muted, w);
         }
-        p.text(Face::Semibold, m.text_display, title_x, title_y - offset, &self.title, pal.text, title_width);
+        if title_wrap > 0.0 {
+            p.paragraph_wrapped(Face::Semibold, m.text_display, title_x, title_y - title_line / 2.0 - offset, title_width, &self.title, pal.text, mdshared_ui::gfx::Wrap::Anywhere);
+        } else {
+            p.text(Face::Semibold, m.text_display, title_x, title_y - offset, &self.title, pal.text, title_width);
+        }
+        self.title_lines = 1 + usize::from(title_wrap > 0.0) * ((title_wrap / title_line).round() as usize);
+        if let Some((r, address)) = chooser.take() {
+            // it scrolls and clips with the header: it is pressed only where it shows
+            let r = Rect::new(r.x, r.y - offset, r.w, r.h);
+            let shown = if header_cut { header_rect } else { page };
+            self.account_heading.chooser = if r.y >= shown.y && r.bottom() <= shown.bottom() { r } else { Rect::default() };
+            super::calendar_dropdown::draw_field(p, pal, r, &address, None,
+                self.account_heading.hovered || self.press.is(&SetHit::PageAccount),
+                self.account_heading.focused && self.kb && caret_on && !self.find_focus);
+        }
         if !sub.is_empty() {
-            let centre = page.y + 64.0 + title_extra + account_line + subtitle_extra / 2.0 - offset;
+            let centre = page.y + 64.0 + title_extra_below + account_line + subtitle_extra / 2.0 - offset;
             if let Some((line, _)) = wrapped_sub {
                 p.paragraph(Face::Ui, m.text, title_x, centre - line / 2.0, width, sub, pal.muted);
             } else {
@@ -3754,15 +4263,17 @@ impl Page {
         }
         if quantity_dropdown.is_some() { style.dropdown_width = quantity_dropdown; }
         if self.tab_id() == crate::settings::page::AI && self.ai_tabs_dropdown {
-            style.dropdown_width = Some((form_width - 70.0).clamp(40.0, 200.0));
+            // the tabs' drop-down leaves its label ("Show") its room, as `fit_ai_tabs` measures it
+            let label = self.row_by_key(settings::page::AI, ai::TAB).map_or(28.0, |i| p.measure(Face::Ui, 13.5, &self.rows[i].label).ceil());
+            style.dropdown_width = Some((form_width - 44.0 - label).clamp(40.0, 200.0));
         }
+        // a drop-down never leaves its row's padding (its card): set before the rows are
+        // measured, so the wrapping below measures the width the form draws
+        let dropdown_w = style.dropdown_width.unwrap_or(200.0).min(dropdown_room(form_width));
+        style.dropdown_width = Some(dropdown_w);
         self.form.set_style(style);
         if vacation { self.vacation_layout(p, body, m.text); }
-        self.wrap_form_help(p, body, form_width, fit_text_fields, quantity_dropdown);
-        if quantity_dropdown.is_none() && self.wrapped.iter().any(|layout| layout.dropdown) {
-            style.dropdown_width = Some((form_width - 32.0).clamp(40.0, 200.0));
-            self.form.set_style(style);
-        }
+        self.wrap_form_help(p, body, form_width, fit_text_fields, dropdown_w);
         if let Some((focus, scroll)) = restore {
             self.form.layout(p, body);
             self.form.wheel(body.cx(), body.cy(), scroll - self.form.scroll());
@@ -3773,12 +4284,7 @@ impl Page {
         if let Some(key) = self.security_focus.take() {
             if let Some(index) = self.row_by_key(self.tab_id(), &key) {
                 self.form.layout(p, body);
-                if key == "server.rule.keepEditing" {
-                    if let Some(i) = self.row_by_key(self.tab_id(), "server.rule.discard") {
-                        self.form.focus_row(self.control_id(i));
-                    }
-                }
-                self.form.focus_row(self.control_id(index));
+                if let Some(id) = self.form_id(index) { self.form.focus_row(id); }
             }
         }
         if account && self.account_view.reveal_name {
@@ -3786,13 +4292,13 @@ impl Page {
                 self.account_view.reveal_name = false;
                 self.reveal_match = false;
                 self.form.layout(p, body);
-                self.form.focus_row(self.control_id(i));
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         }
         if account && std::mem::take(&mut self.account_view.reveal_addresses) {
             if let Some(i) = self.row_by_key(settings::page::ACCOUNT, account::ADDRESSES) {
                 self.form.layout(p, body);
-                self.form.focus_row(self.control_id(i));
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         }
         if let Some(id) = self.ai_reveal_focus.take().filter(|&id| self.form.focus_id() == Some(id)) {
@@ -3853,16 +4359,21 @@ impl Page {
         if !self.wrapped.is_empty() {
             self.draw_wrapped_settings(p, pal, body, true);
         }
-        if filter_editor && !self.dropdown_open() { self.draw_filter_preview_link(p, pal); }
-        if contacts && !self.dropdown_open() { self.draw_contacts_accents(p, pal, body); }
-        if vacation && !self.dropdown_open() { self.vacation_draw(p, pal, body, m, lines_caret); }
+        // Every overlay the page paints on the form is painted around an open drop-down or
+        // menu (`draw_clear_of_popup`), never skipped: what is not under the popup keeps its
+        // look while it is open. A painter that records where its parts are (calendar cards,
+        // folder actions, filter cards, the out-of-office editor) clears that record first, so
+        // one call per uncovered band records each part once.
+        if filter_editor { self.draw_clear_of_popup(p, body, |p, _| self.draw_filter_preview_link(p, pal)); }
+        if contacts { self.draw_clear_of_popup(p, body, |p, _| self.draw_contacts_accents(p, pal, body)); }
+        if vacation { self.draw_clear_of_popup_mut(p, body, |page, p, _| page.vacation_draw(p, pal, body, m, lines_caret)); }
         if security { self.draw_clear_of_popup(p, body, |p, area| security::draw_details(self, p, pal, area)); }
-        if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
+        if account { self.draw_clear_of_popup(p, body, |p, _| account::draw_rows(self, p, pal, body)); }
         self.draw_clear_of_popup(p, body, |p, band| look_pages::draw_badges(self, p, pal, band));
-        if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
+        if folders { self.draw_clear_of_popup_mut(p, body, |page, p, _| page.draw_folders(p, pal, body)); }
         if plain_pages::handles(self.tab_id()) { self.draw_clear_of_popup(p, body, |p, area| plain_pages::draw_advanced_tags(self, p, pal, area)); }
-        if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
-        if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
+        if filters { self.draw_clear_of_popup_mut(p, body, |page, p, _| page.draw_filters(p, pal, m.text, m.text_small, anim)); }
+        if calendar { let glide = anim.animates(); self.draw_clear_of_popup_mut(p, body, |page, p, _| page.draw_calendar(p, pal, m, glide)); }
         if self.tab_id() == settings::page::COMPOSING { composing::draw(self, p, pal, body); }
         if list_reading::handles(self.tab_id()) { self.draw_clear_of_popup(p, body, |p, area| list_reading::draw_sections(self, p, pal, area)); }
         if backup::handles(self.tab_id()) { backup::draw_sections(self, p, pal, body); }
@@ -3870,8 +4381,7 @@ impl Page {
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, self.window_rect(super::caret::clip(r, body))); }
         }
-        if !self.dropdown_open() {
-            let clip = p.clip(body);
+        self.draw_clear_of_popup(p, body, |p, _| {
             for (i, row) in self.rows.iter().enumerate().filter(|(_, r)| r.kind == "empty") {
                 let Some(rect) = self.row_rect_of(i) else { continue };
                 if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
@@ -3879,9 +4389,9 @@ impl Page {
                 let inner = Rect::new(rect.x + 14.0, rect.y, (rect.w - 28.0).max(0.0), rect.h);
                 super::states::inline_empty(p, pal, inner, icon, &row.label, &row.desc);
             }
-            p.restore(clip);
-        }
-        self.draw_meters(p, pal, body);
+        });
+        // the meters cover the form's empty buttons: never over an open menu
+        self.draw_clear_of_popup(p, body, |p, _| self.draw_meters(p, pal, body));
         if let Some(index) = self.match_flash.filter(|_| !self.dropdown_open()) {
             let strength = anim.value("settings-search-result", 0.0, fluent::MOVE);
             if strength > 0.0 {
@@ -3900,7 +4410,20 @@ impl Page {
         let widest = self.rows.iter().filter(|r| r.kind == "select" && quantity_setting(&r.key))
             .flat_map(|r| &r.options).map(|s| p.measure(Face::Ui, 13.0, s).ceil() + DROPDOWN_CHROME).reduce(f32::max)?;
         let standard = if self.tab_id() == settings::page::CALENDAR { (width - 85.0).clamp(40.0, 200.0) } else { 200.0 };
-        Some(standard.max(widest).min((width - 22.0).floor().max(40.0)))
+        Some(standard.max(widest).min(dropdown_room(width)))
+    }
+
+    /// Whether the presentation of choice `row` (segments or a drop-down, its label beside or
+    /// above it) is measured here (`wrap_form_help`) rather than left to the toolkit: every
+    /// choice of the form, but the pictures (Theme), the swatches (a calendar's colour) and the
+    /// choices of pages that measure their own (AI Assistant, Backup & sync).
+    fn measured_choice(&self, row: &SettingRow) -> bool {
+        row.kind == "select" && !row.options.is_empty()
+            && (quantity_setting(&row.key) || (self.boxed_page()
+                && !matches!(row.key.as_str(), "theme" | ai::TAB | calendar::COLOR)
+                && !matches!(self.tab_id(), settings::page::AI)
+                && !backup::handles(self.tab_id())
+                && !(self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row))))
     }
 
     fn boxed_page(&self) -> bool {
@@ -3916,7 +4439,7 @@ impl Page {
             || small_pages::handles(self.tab_id())
     }
 
-    fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
+    fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, dropdown_w: f32) {
         let boxed_page = self.boxed_page();
         // The form knows how much space its controls take, including trailing buttons and field suffixes.
         if boxed_page { self.form.layout(p, body); }
@@ -3930,16 +4453,34 @@ impl Page {
             let height = |p: &mut Painter, text: &str, size| {
                 p.paragraph_height_wrapped(Face::Ui, size, (width - 30.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
             };
+            if row.kind == "rule" {
+                // a filter's card: its conflict warning wraps into spaces of its own
+                if !self.filter_card_list() { return None; }
+                // a space's pitch: its height and the gap the form keeps after a heading row
+                let space = self.rows.iter().position(|r| r.kind == "filter-space")
+                    .and_then(|i| self.row_rect_of(i)).map_or(41.0, |r| r.h + mdshared_ui::settings::INLINE_GROUP_GAP);
+                let extra = self.warning_rows(p, row, width, space);
+                return (extra > 0).then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: extra,
+                    pad_help: false, dropdown: false, above_control: false, wrap_choice: false });
+            }
             let filter_size = self.filter_size_input(key);
-            if quantity_setting(key) || filter_size {
+            if quantity_setting(key) || filter_size || self.measured_choice(row) {
+                // One measure for every choice: segments while they fit in the row, else a
+                // drop-down; the label beside the control while it fits there (with its
+                // Advanced tag, 12 px clear of the control), else above it; a choice too long for
+                // the drop-down wraps under the label with a Change button.
                 let select = row.kind == "select";
                 let segments = row.options.iter().map(|option| (p.measure(Face::Ui, 13.0, option) + 26.0).ceil().max(54.0)).sum::<f32>();
-                let dropdown = select && (row.options.len() > 4 || segments > 330.0 || segments + 32.0 > width || key == "readReceiptResponse");
-                let control = if dropdown { quantity_dropdown.unwrap_or(200.0) } else if select { segments + 4.0 }
+                // the mockups' Density is four segments wherever they fit; Composing's three are drop-downs
+                let forced_segments = key == "density";
+                let forced_dropdown = self.tab_id() == settings::page::COMPOSING && composing::DROPDOWNS.contains(&key);
+                let natural_dropdown = !forced_segments && (row.options.len() > 4 || segments > 330.0);
+                let dropdown = select && (forced_dropdown || natural_dropdown || segments + 32.0 > width || key == "readReceiptResponse");
+                let control = if dropdown { dropdown_w } else if select { segments + 4.0 }
                     else if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
                 let indent = if catalog::dependency(key).is_some() { 16.0 } else { 0.0 };
                 let side = (width - control - 42.0 - indent).max(0.0);
-                let label_fits = p.measure(Face::Ui, 13.5, &row.label) <= side;
+                let label_fits = p.measure(Face::Ui, 13.5, &row.label) + self.advanced_tag_room(p, row) <= side;
                 let wrap_choice = dropdown && row.options.iter()
                     .any(|option| p.measure(Face::Ui, 13.0, option) > control - DROPDOWN_CHROME);
                 let help = self.wrapped_help(row);
@@ -3962,7 +4503,8 @@ impl Page {
                 };
                 return Some(WrappedSetting {
                     key: row.key.clone(),
-                    label_rows: if label_fits && !wrap_choice { 0 } else { note_rows(height(p, &row.label, 13.0) + value_height) },
+                    // a stacked label's Advanced tag has its own line under it (`draw_advanced_tag`)
+                    label_rows: if label_fits && !wrap_choice { 0 } else { note_rows(height(p, &row.label, 13.0) + value_height + self.stacked_tag_room(row)) },
                     help_rows,
                     pad_help,
                     dropdown,
@@ -4051,19 +4593,42 @@ impl Page {
                 wrap_choice: false,
             })
         }).collect();
-        if self.wrapped != layout {
+        // an API key's field, its Show word and its Test connection button: the button goes
+        // under the field when the three do not fit in the row's insides
+        let button = button::width(p, "Test connection", button::Kind::Secondary).max(80.0);
+        let field = if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
+        let below: Vec<String> = self.rows.iter().filter(|r| ai::key_test(&r.key).is_some())
+            .filter(|_| field + 8.0 + button > width - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X)
+            .map(|r| r.key.clone()).collect();
+        if self.wrapped != layout || self.tests_below != below {
             self.wrapped = layout;
+            self.tests_below = below;
             self.reflow_form();
         }
     }
 
     fn wrap_boxed_help(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<WrappedSetting> {
+        if row.kind == "account-card" {
+            // the card's caption (where the account is and how it signs in) wraps under its name
+            let rect = self.form.rect_of_row(fi);
+            let (_, w) = account::caption_span(self, row, fi, rect);
+            let extra = account::card_text_extra(p, row, w);
+            if extra <= 0.0 { return None; }
+            let (help_rows, pad_help) = boxed_help_rows(extra);
+            return Some(WrappedSetting { key: self.wrap_key(row)?.into_owned(), label_rows: 0, help_rows, pad_help,
+                dropdown: false, above_control: false, wrap_choice: false });
+        }
         let inline_editor = row.kind == "textarea" && self.tab_id() == settings::page::VACATION && vacation::inline_editor(&row.key);
         let trusted_list = row.kind == "textarea" && self.tab_id() == settings::page::PRIVACY;
+        let own_help = self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row);
+        let label_rows = if own_help { 0 } else { self.label_rows(p, row, fi) };
         if !(inline_editor || trusted_list || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "text" | "password" | "meter" | "identity" | "contacts-item"))
-            || self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row)
+            || own_help
         {
-            return None;
+            // a row whose help the page draws (or that has none to wrap) still stacks its label
+            if label_rows == 0 { return None; }
+            return Some(WrappedSetting { key: self.wrap_key(row)?.into_owned(), label_rows, help_rows: 0,
+                pad_help: false, dropdown: false, above_control: false, wrap_choice: false });
         }
         let key = self.wrap_key(row)?.into_owned();
         let rect = self.form.rect_of_row(fi);
@@ -4077,7 +4642,6 @@ impl Page {
             });
         }
         let help = self.wrapped_help(row);
-        let label_rows = small_pages::label_rows(self, p, row, rect, self.form.control_rect(fi));
         if help.is_empty() && label_rows == 0 { return None; }
         let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
         let control = self.form.control_rect(fi);
@@ -4088,19 +4652,116 @@ impl Page {
             (rect.w - pad) - value.min((rect.w - pad - left - 52.0).max(0.0))
         };
         let inline_width = (right - left - 12.0).max(40.0);
-        if p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width && label_rows == 0 { return None; }
+        let help_fits = p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width;
+        if help_fits && label_rows == 0 { return None; }
         let width = (rect.w - left - pad).max(1.0);
         let height = p.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE, width, &help, mdshared_ui::gfx::Wrap::Anywhere);
-        let (help_rows, pad_help) = if p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width { (0, false) } else { boxed_help_rows(height) };
+        // the help stays in the control's row while it fits there, next to the label above it
+        // (Recover's item: its name, then its details beside Restore, measured as one block)
+        let (help_rows, pad_help) = if help.is_empty() || help_fits { (0, false) } else { boxed_help_rows(height) };
         Some(WrappedSetting { key, label_rows, help_rows, pad_help,
             dropdown: false, above_control: false, wrap_choice: false })
     }
 
+    /// The control whose label row `i` is (a wrapped label stands just above it), if it is one.
+    fn stacked_label_owner(&self, i: usize) -> Option<&SettingRow> {
+        let row = self.rows.get(i)?;
+        if !matches!(row.kind.as_str(), "wrapped-label" | "wrapped-memory" | "wrapped-above") { return None; }
+        self.rows.get(i + row.index.max(1) as usize)
+    }
+
+    /// How many note rows row `row`'s label needs above its control (form row `fi`) when it
+    /// cannot stand beside it: the label, its Advanced tag and the toolkit's pill, then 12 px,
+    /// then the control, all inside the row's padding. 0 when it fits. The one measure of a
+    /// control's label on every page (a choice's is `wrap_form_help`'s).
+    fn label_rows(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> usize {
+        if row.label.trim().is_empty()
+            || !matches!(row.kind.as_str(), "button" | "toggle" | "text" | "password" | "textarea" | "details" | "identity" | "contacts-item" | "meter" | "memory-note")
+            // Filters' toolbar paints its own title and buttons, measured there
+            || (self.tab_id() == settings::page::FILTERS && matches!(row.key.as_str(), filters::NEW | "server.rule.toolbar"))
+        {
+            return 0;
+        }
+        let rect = self.form.rect_of_row(fi);
+        let control = self.form.control_rect(fi);
+        if control.w <= 0.0 { return 0; }
+        let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
+        let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
+        let pill = self.form.slot_rect(fi, Slot::Pill);
+        let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
+        let beside = control.x - rect.x - left - LABEL_GAP - pill_room;
+        if p.measure(Face::Ui, 13.5, &row.label).ceil() + self.advanced_tag_room(p, row) <= beside { return 0; }
+        let height = p.paragraph_height_wrapped(Face::Ui, 13.0, (rect.w - left - pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere)
+            + self.stacked_tag_room(row);
+        ((height + 8.0) / NOTE_ROW_HEIGHT).ceil().max(1.0) as usize
+    }
+
+    /// The line a stacked label's Advanced tag takes under it (0 for a row without one).
+    fn stacked_tag_room(&self, row: &SettingRow) -> f32 {
+        if self.shows_advanced_tag(row) { STACKED_TAG_LINE } else { 0.0 }
+    }
+
+    /// Whether row `row` (not a heading) shows the Advanced tag after its label on this page.
+    pub(super) fn shows_advanced_tag(&self, row: &SettingRow) -> bool {
+        row.kind != "section" && match self.tab_id() {
+            settings::page::ACCOUNT => account::advanced(row) && row.kind != "value",
+            settings::page::APPEARANCE | settings::page::ACCESSIBILITY => look_pages::advanced(row) && row.key != "menuShadow",
+            settings::page::COMPOSING => composing::advanced(row),
+            settings::page::CALENDAR => calendar::advanced(row),
+            settings::page::FOLDERS => row.key == folders::SCAN,
+            settings::page::CONTACTS => row.key == contacts::CARDDAV,
+            id if plain_pages::handles(id) => plain_pages::advanced(id, row),
+            _ => false,
+        }
+    }
+
+    /// The room an Advanced tag takes after a label (its width and the 8 px before it); 0 for
+    /// a row without one.
+    fn advanced_tag_room(&self, p: &mut Painter, row: &SettingRow) -> f32 {
+        if self.shows_advanced_tag(row) { advanced_tag_width(p) + 8.0 } else { 0.0 }
+    }
+
+    /// Row `i`'s Advanced tag: after its label, or where the label was when the label stands
+    /// above the control (`label_rows`); never over the control.
+    pub(super) fn draw_advanced_tag(&self, p: &mut Painter, pal: &Palette, i: usize) {
+        let row = &self.rows[i];
+        let Some(rect) = self.row_rect_of(i) else { return };
+        let left = rect.x + if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
+        let above = self.wrapped_for_row(row).map_or(0, |layout| layout.label_rows);
+        let width = advanced_tag_width(p);
+        if above > 0 {
+            // its own line under the label (and a long choice's text), in the label's rows
+            let Some(block) = i.checked_sub(above).and_then(|at| self.row_rect_of(at)) else { return };
+            let label = &self.rows[i - above];
+            let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
+            let text_w = (block.right() - pad - left).max(1.0);
+            let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+            let mut h = p.paragraph_height_wrapped(Face::Ui, 13.0, text_w, &label.label, wrap);
+            if !label.desc.is_empty() { h += 3.0 + p.paragraph_height_wrapped(Face::Ui, 13.0, text_w, &label.desc, wrap); }
+            let y = block.y + 4.0 + small_pages::label_nudge(self.tab_id(), label) + h + 4.0 + 8.0;
+            let tag = Rect::new(left, y - 8.0, width, 16.0);
+            p.rbox(tag, 4.0, pal.on);
+            p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
+            return;
+        }
+        let inline_help = !self.is_wrapped_help(row) && (!row.desc.is_empty() || self.scope_notes.contains_key(&row.key));
+        let x = left + p.measure(Face::Ui, 13.5, &row.label) + 8.0;
+        let y = rect.cy() - if inline_help { 7.5 } else { 0.0 };
+        let right = self.control_rect_of(i, None).map_or(rect.right() - mdshared_ui::settings::INLINE_ROW_PAD_X, |c| c.x - 8.0);
+        if x + width > right { return; }
+        let tag = Rect::new(x, y - 8.0, width, 16.0);
+        p.rbox(tag, 4.0, pal.on);
+        p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
+    }
+
     fn fit_ai_tabs(&mut self, p: &mut Painter, width: f32) {
         if self.tab_id() != settings::page::AI || self.ai_split.wide { return; }
-        let options = ai::TABS.iter().map(|(_, label)| (p.measure(Face::Ui, 13.0, label) + 26.0).ceil().max(54.0)).sum::<f32>();
-        // The shared segment track adds its border and leaves space for the row's label.
-        let dropdown = options + 48.0 + p.measure(Face::Ui, 13.0, "Show") > width;
+        // the row's own choices and label, as the form draws them
+        let Some(row) = self.row_by_key(settings::page::AI, ai::TAB).map(|i| &self.rows[i]) else { return };
+        let options = row.options.iter().map(|label| (p.measure(Face::Ui, 13.0, label) + 26.0).ceil().max(54.0)).sum::<f32>();
+        // The shared segment track adds its border and leaves the row's label its room, as
+        // every measured choice does (`wrap_form_help`).
+        let dropdown = options + 4.0 + 42.0 + p.measure(Face::Ui, 13.5, &row.label) > width;
         if self.ai_tabs_dropdown != dropdown {
             self.ai_tabs_dropdown = dropdown;
             self.decorate_ai_tabs();
@@ -4120,6 +4781,27 @@ impl Page {
     /// for each part of `body` that an open popup leaves uncovered, clipped to it, so the overlay
     /// keeps its place while a drop-down or menu is open. With no popup it runs once, for `body`.
     pub(super) fn draw_clear_of_popup(&self, p: &mut Painter, body: Rect, mut draw: impl FnMut(&mut Painter, Rect)) {
+        for band in self.popup_bands(p, body) {
+            let clip = p.clip(band);
+            draw(p, band);
+            p.restore(clip);
+        }
+    }
+
+    /// [`draw_clear_of_popup`](Self::draw_clear_of_popup) for a painter that records where it
+    /// put its parts (hits, cards): it must clear its record when it starts, so a call for each
+    /// uncovered band leaves one record of each part, as one call would.
+    fn draw_clear_of_popup_mut(&mut self, p: &mut Painter, body: Rect, mut draw: impl FnMut(&mut Self, &mut Painter, Rect)) {
+        for band in self.popup_bands(p, body) {
+            let clip = p.clip(band);
+            draw(self, p, band);
+            p.restore(clip);
+        }
+    }
+
+    /// The parts of `body` an open popup leaves uncovered: `body` itself with none open,
+    /// nothing when where it is is unknown.
+    fn popup_bands(&self, p: &mut Painter, body: Rect) -> Vec<Rect> {
         let bands = match self.popup_cover(p, body) {
             None => vec![body],
             Some(cover) => {
@@ -4135,11 +4817,7 @@ impl Page {
                 ]
             }
         };
-        for band in bands.into_iter().filter(|band| band.w > 0.0 && band.h > 0.0) {
-            let clip = p.clip(band);
-            draw(p, band);
-            p.restore(clip);
-        }
+        bands.into_iter().filter(|band| band.w > 0.0 && band.h > 0.0).collect()
     }
 
     /// What the open popup may cover, for [`draw_clear_of_popup`](Self::draw_clear_of_popup):
@@ -4149,16 +4827,57 @@ impl Page {
     pub(super) fn popup_cover(&self, p: &mut Painter, body: Rect) -> Option<Rect> {
         if !self.dropdown_open() { return None; }
         if let Some(rect) = self.choice_popup_rect(p, body) { return Some(rect.inset(-p.px())); }
+        if let Some(rect) = self.model_list_rect(p, body) { return Some(rect.inset(-p.px())); }
         let more = self.form.focus_slot().filter(|(_, slot)| *slot == Slot::More)
-            .and_then(|(id, _)| self.form_row_index(id)).and_then(|i| self.form_index(i))
-            .map(|fi| self.form.slot_rect(fi, Slot::More)).filter(|anchor| anchor.w > 0.0);
+            .and_then(|(id, _)| self.form_row_index(id))
+            .and_then(|i| self.form_index(i).map(|fi| (i, self.form.slot_rect(fi, Slot::More))))
+            .filter(|(_, anchor)| anchor.w > 0.0);
         Some(match more {
-            Some(anchor) => {
+            // the menu as the toolkit places it (`Form::open_more_menu`): its items under the
+            // button, right-aligned, kept in the body
+            Some((i, anchor)) if let Some(rect) = self.more_menu_rect(p, &self.rows[i], anchor, body) => rect.inset(-p.px()),
+            Some((_, anchor)) => {
                 let x = (anchor.right() - POPUP_MENU_MAX_W).max(body.x);
                 Rect::new(x, body.y, anchor.right() + 2.0 - x, body.h)
             }
             None => body,
         })
+    }
+
+    /// Where row `row`'s "⋯" menu opens from `anchor`, from the items its controls were given
+    /// (`decorate`); None when the page did not give it a menu of its own.
+    fn more_menu_rect(&self, p: &mut Painter, row: &SettingRow, anchor: Rect, body: Rect) -> Option<Rect> {
+        fn place<T: Clone>(p: &mut Painter, items: Vec<MarkedItem<T>>, anchor: Rect, body: Rect) -> Option<Rect> {
+            if items.is_empty() { return None; }
+            let mut menu = Menu::new_marked(items, anchor.right(), anchor.bottom() + 4.0, true);
+            menu.place_in(p, body);
+            Some(menu.rect())
+        }
+        let has = |f: &str| row.options.iter().any(|x| x == f);
+        match row.kind.as_str() {
+            "account-card" => place(p, account::card_items(row), anchor, body),
+            "identity" if has(crate::server_settings::IDENT_MORE) => place(p, identity_items(&row.options), anchor, body),
+            "contacts-item" => place(p, contacts::more_items(row), anchor, body),
+            "folder-card" | "tag-card" => place(p, folders::more_items(row), anchor, body),
+            _ => place(p, composing::more_items(row)?, anchor, body),
+        }
+    }
+
+    /// The editable model field's list (Claude on this computer): the same suggestions the form
+    /// was given (`decorate`), opened under the field and placed in the body as the toolkit does.
+    /// The whole list: a filtered one is shorter and lies inside it.
+    fn model_list_rect(&self, p: &mut Painter, body: Rect) -> Option<Rect> {
+        if self.form.focus_id()? != AI_MODEL { return None; }
+        let fi = self.form_index(self.form_row_index(AI_MODEL)?)?;
+        let field = self.form.control_rect(fi);
+        let mut combo = mdshared_ui::combo::ComboBox::default()
+            .with_details(crate::assistant::config::CLAUDE_MODELS.iter().map(|&(id, title)| (title, id)))
+            .with_check(true);
+        if let Some(FormValue::Text(text)) = self.form.value(AI_MODEL) { combo.field_mut().set_text(&text); }
+        combo.open(field);
+        let menu = combo.menu_mut()?;
+        menu.place_in(p, body);
+        Some(menu.rect())
     }
 
     /// Match the toolkit's choice and reported-menu placement using the same menu layout.
@@ -4183,20 +4902,12 @@ impl Page {
 
     fn draw_wrapped_settings(&self, p: &mut Painter, pal: &Palette, body: Rect, in_card: bool) {
         let popup_open = in_card && self.dropdown_open();
-        if let Some(popup) = popup_open.then(|| self.choice_popup_rect(p, body)).flatten() {
-            // The form has already painted the popup. Draw the underlying copy in the four
-            // exposed bands, keeping each paragraph's original position and line breaks.
-            let menu = popup.inset(-p.px());
-            let left = menu.x.clamp(body.x, body.right());
-            let right = menu.right().clamp(body.x, body.right());
-            let top = menu.y.clamp(body.y, body.bottom());
-            let bottom = menu.bottom().clamp(body.y, body.bottom());
-            for band in [
-                Rect::new(body.x, body.y, body.w, top - body.y),
-                Rect::new(body.x, bottom, body.w, body.bottom() - bottom),
-                Rect::new(body.x, top, left - body.x, bottom - top),
-                Rect::new(right, top, body.right() - right, bottom - top),
-            ].into_iter().filter(|band| band.w > 0.0 && band.h > 0.0) {
+        let known = popup_open.then(|| self.popup_cover(p, body)).flatten().filter(|cover| *cover != body);
+        if known.is_some() {
+            // The form has already painted the popup. Draw the underlying copy in the exposed
+            // bands (the overlays' own: `popup_bands`), keeping each paragraph's original
+            // position and line breaks.
+            for band in self.popup_bands(p, body) {
                 self.draw_wrapped_rows(p, pal, band, in_card, false);
             }
         } else {
@@ -4219,14 +4930,19 @@ impl Page {
             let note_rows = if in_card && self.boxed_page() && is_plain_note(row) {
                 self.wrapped_for_row(row).map_or(0, |layout| layout.label_rows)
             } else { 0 };
+            // a label above its control is that control's: dim while the control is unavailable,
+            // as the form dims a label beside it
+            let label_ink = if self.stacked_label_owner(i).is_some_and(|owner| self.disabled.contains(&owner.key)) { pal.faint } else { pal.text };
             let (size, ink) = match row.kind.as_str() {
-                "wrapped-label" | "wrapped-memory" | "wrapped-above" => (13.0, pal.text),
+                "wrapped-label" | "wrapped-memory" | "wrapped-above" => (13.0, label_ink),
                 "value" if note_rows > 0 => (13.0, pal.muted),
                 "wrapped-help" if in_card && self.boxed_page() => (FORM_HELP_SIZE, pal.muted),
                 "wrapped-help" => (12.0, pal.muted),
                 _ => continue,
             };
             if note_rows == 0 && is_card_wrapped(row) != in_card { continue; }
+            // an account card paints its own wrapped caption (`account::draw_rows`)
+            if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "account-card" { continue; }
             let Some(rect) = self.row_rect_of(i) else { continue; };
             let count = if note_rows > 0 { note_rows } else { row.index.max(1) as usize };
             let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
@@ -4278,7 +4994,10 @@ impl Page {
                 } else { pad };
                 (rect.x + left, rect.y + WRAPPED_HELP_TOP, (rect.w - left - pad).max(1.0))
             } else if in_card {
-                (rect.x + 14.0, rect.y + 4.0 + small_pages::label_nudge(self.tab_id(), row), (rect.w - 28.0).max(1.0))
+                // a label above a dependent control is indented as that control's row is
+                let owner = self.rows.get(i + count).filter(|_| row.kind == "wrapped-label");
+                let left = if owner.is_some_and(|r| catalog::dependency(&r.key).is_some()) { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
+                (rect.x + left, rect.y + 4.0 + small_pages::label_nudge(self.tab_id(), row), (rect.w - left - pad).max(1.0))
             } else {
                 (rect.x + 10.0, rect.y + 3.0, (rect.w - 20.0).max(1.0))
             };
@@ -4292,7 +5011,7 @@ impl Page {
             }
             if !row.desc.is_empty() {
                 let height = p.paragraph_height_wrapped(Face::Ui, size, width, &row.label, wrap);
-                let (size, ink) = if row.kind == "wrapped-label" { (13.0, pal.text) } else { (12.0, pal.muted) };
+                let (size, ink) = if row.kind == "wrapped-label" { (13.0, label_ink) } else { (12.0, pal.muted) };
                 p.paragraph_wrapped(Face::Ui, size, x, y + height + 3.0, width, &row.desc, ink, wrap);
             }
             if let Some(c) = row_clip { p.restore(c); }
@@ -4408,7 +5127,7 @@ mod tests {
         page.form.set_rows(vec![form_row(0, &page.rows[0]).unwrap()]);
         page.decorate();
         let mut bmp = mdshared_text::Bitmap::new(1000, 700);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 1000.0, 700.0), true);
         assert!(page.form.focus_row(0));
@@ -4439,7 +5158,7 @@ mod tests {
         let identity = page.row_by_key(settings::page::ACCOUNT, "server.ident.edit:i2").unwrap();
         let fi = page.form_index(identity).unwrap();
         let mut bitmap = mdshared_text::Bitmap::new(1280, 1600);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 1280.0, 1600.0), true);
         assert!(page.form.focus_row(id));
@@ -4513,7 +5232,7 @@ mod tests {
         let id = page.control_id(i);
         let fi = page.form_index(i).unwrap();
         let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let bounds = Rect::new(0.0, 0.0, 1280.0, 1600.0);
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, bounds, true);
@@ -4551,11 +5270,40 @@ mod tests {
         assert!(page.form.focus_row(AI_MODEL));
 
         let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut painter, &pal, Rect::new(0.0, 0.0, 1280.0, 800.0), true);
         page
+    }
+
+    /// Round 2, item 7 (code M5): the model field's list has the place the toolkit gives it,
+    /// so the page's overlays are drawn around it like around any drop-down (before, its place
+    /// was unknown and overlays around it were left out or estimated from the row's choices).
+    #[test]
+    fn the_model_list_has_its_real_place_for_the_overlays() {
+        let mut page = claude_model_page();
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+        let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &Metrics::DEFAULT, false, &mut Animator::new());
+        let fi = page.form_index(page.form_row_index(AI_MODEL).unwrap()).unwrap();
+        let field = page.form.control_rect(fi);
+        // the arrow at the field's right opens the whole list
+        page.press(field.right() - 8.0, field.cy(), Mods::default(), 1);
+        page.release(field.right() - 8.0, field.cy());
+        assert!(page.form.combo_open(AI_MODEL), "the list is open");
+        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, area, &Metrics::DEFAULT, false, &mut Animator::new());
+        let body = page.form.body_rect();
+        let cover = page.popup_cover(&mut Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0), body).unwrap();
+        assert_ne!(cover, body, "the list's place is known");
+        // (a list wider than the field is moved left to stay in the body, as the toolkit does)
+        assert!(cover.w < body.w && cover.x < field.right() && cover.right() > field.x
+            && cover.x >= body.x - 2.0 && cover.right() <= body.right() + 2.0, "at the field, in the body: {cover:?} {field:?}");
+        let models = crate::assistant::config::CLAUDE_MODELS.len() as f32;
+        assert!(cover.h >= models * 20.0, "every model has its line ({cover:?})");
+        assert!(cover.y >= field.bottom() - 1.0 || cover.bottom() <= field.y + 1.0, "beside the field, not over it");
     }
 
     #[test]
@@ -4594,7 +5342,7 @@ mod tests {
         let id = page.control_id(index);
         let fi = page.form_index(index).unwrap();
         let mut bitmap = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         page.form.draw(&mut painter, &pal, Rect::new(0.0, 0.0, 1280.0, 800.0), true);
@@ -4628,7 +5376,7 @@ mod tests {
     fn multiline_editors_leave_held_escape_to_the_settings_guard() {
         use mdshared_ui::host::{Event, KeyPress};
         let mut page = Page::new(true, settings::Account::default());
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let area = Area::new(Rect::new(0.0, 0.0, 300.0, 200.0), Face::Ui, 13.0, 1.0);
         let mods = Mods::default();
         let escape = Event::Key(KeyPress { name: Some(KeyName::Escape), mods, text: None, repeat: true });
@@ -4731,12 +5479,14 @@ mod tests {
         // the first row is a choice: Ctrl+Z is the window's
         assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Unused);
         p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
-        let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row") as u32;
+        let i = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row");
+        // the control's id is its setting's (`Page::control_id`), not its place
+        let id = p.control_id(i);
         assert!(p.form.focus_row(id));
         p.pending = Some(Typed { id, key: "senderExample".into(), tab: settings::page::SECURITY.into(), text: "typed".into() });
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.pending.is_none());
-        assert_eq!(p.rows[id as usize].text, "");
+        assert_eq!(p.rows[i].text, "");
     }
 
     /// One pane wide the page list fills the view, a page shows under a Back button, and Back
@@ -4745,7 +5495,7 @@ mod tests {
     fn one_pane_wide_the_list_and_a_page_take_turns() {
         let mut p = Page::new(false, settings::Account::default());
         p.single = true;
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut anim = Animator::new();
         let area = Rect::new(0.0, 0.0, 472.0, 440.0);
         let mut paint = |p: &mut Page| {
@@ -4787,7 +5537,7 @@ mod tests {
     /// the list showing the page's rows take no keys: Enter from the search opens the first page.
     #[test]
     fn narrow_deep_links_open_their_page_and_the_list_takes_no_row_keys() {
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut anim = Animator::new();
         let area = Rect::new(0.0, 0.0, 472.0, 440.0);
         let mut paint = |p: &mut Page| {
@@ -4829,10 +5579,10 @@ mod tests {
         p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
         let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row");
         let fi = p.form_index(id).unwrap() as u32;
-        // what typing would leave in the row
-        assert!(p.form.focus_row(fi));
+        // what typing would leave in the row (the control's id is its setting's, not its place)
+        assert!(p.form.focus_row(p.control_id(id)));
         for c in "abuse desk example".chars() { let _ = p.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())); }
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut anim = Animator::new();
         {
             let mut bmp = mdshared_text::Bitmap::new(1280, 3000);
@@ -4876,14 +5626,14 @@ mod tests {
         let ctrl = Mods { ctrl: true, ..Mods::default() };
         for tab_change in [true, false] {
             page.set_form_rows(vec![row("first", "")]);
-            assert!(page.form.focus_row(0));
+            assert!(page.form.focus_row(page.control_id(0)));
             page.key(&KeyName::Char('x'), Mods::default(), Some("x"));
             let before = page.edit_menu(None).expect("a text field's menu");
             assert!(before.iter().any(|item| item.id == mdshared_ui::textarea::MenuAction::Undo && item.enabled));
             page.pending = None;
             if tab_change { page.tab += 1; }
             page.set_form_rows(vec![row("second", "x")]);
-            assert!(page.form.focus_row(0));
+            assert!(page.form.focus_row(page.control_id(0)));
             let after = page.edit_menu(None).expect("the new text field's menu");
             assert!(after.iter().any(|item| item.id == mdshared_ui::textarea::MenuAction::Undo && !item.enabled));
             page.key(&KeyName::Char('z'), ctrl, None);
@@ -5200,7 +5950,7 @@ mod tests {
         assert_eq!(page.outcome(Outcome::Action(index as u32)), Act::Redraw);
         assert!(page.lines.as_ref().is_some_and(Lines::secret), "never kept as a draft after Settings is left");
         let mut bitmap = mdshared_text::Bitmap::new(900, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let frame = Rect::new(100.0, 100.0, 400.0, 400.0);
         draw_qr(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), frame, uri);
         let (n, _) = crate::security::qr_modules(uri).unwrap();
@@ -5374,7 +6124,7 @@ mod tests {
         assert!(p.row_by_key(tab, OTHER_ADDRESSES_SECTION).is_some());
 
         let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
@@ -5432,7 +6182,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
@@ -5475,7 +6225,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bitmap = mdshared_text::Bitmap::new(1200, 420);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let mut anim = Animator::new();
         for (width, dark) in [(1200.0, false), (390.0, true)] {
@@ -5784,7 +6534,7 @@ mod tests {
         // Verify the Your folders section description with its storage note wraps in full when
         // narrow (520x480) and at 150% text (content pane of 1280x800) without overflowing.
         {
-            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut gfx = crate::ui::settings_page::test_gfx();
             for (w, h, font_size) in [(520u32, 480u32, "medium"), (520, 480, "xx-large"), (956, 800, "xx-large")] {
                 let mut m = Metrics::DEFAULT;
                 m.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
@@ -5913,7 +6663,7 @@ mod tests {
     #[test]
     fn storage_statement_and_calendar_description_paint_within_bounds_across_sizes_and_themes() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let has_ink_in = |bmp: &mdshared_text::Bitmap, w: u32, h: u32, r: Rect, pal: &Palette| -> bool {
             let bg = [pal.page[2], pal.page[1], pal.page[0], 255];
             let x0 = (r.x.floor().max(0.0) as usize).min(w as usize);
@@ -6004,7 +6754,7 @@ mod tests {
     #[test]
     fn storage_statement_icon_ink_bounds_cover_cloud_and_monitor() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = Page::new(false, settings::Account::default());
         assert!(page.open_id(settings::page::CALENDAR));
 
@@ -6069,7 +6819,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(true, settings::Account::default());
         assert!(page.open_id(settings::page::AI));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut render = |note| {
             let row = row_of("memory-note", "memory.delete.0".into(), "Saved note", note, note);
@@ -6090,7 +6840,7 @@ mod tests {
         page.managed_accounts = (0..2).map(|i| row_of("account-card", format!("accounts.remove.{i}"), "", "", "")).collect();
         assert!(page.open_id(settings::page::FOLDERS));
         let mut bitmap = mdshared_text::Bitmap::new(900, 320);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
         let mut draw = |page: &mut Page| page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
@@ -6144,7 +6894,7 @@ mod tests {
         ]);
         assert!(page.form.focus_row(page.control_id(1)));
         let mut bitmap = mdshared_text::Bitmap::new(900, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
             Rect::new(0.0, 0.0, 900.0, 720.0), &Metrics::DEFAULT, true, &mut Animator::new());
@@ -6165,7 +6915,7 @@ mod tests {
         for key in ["calendarDayStartHour", "workday:1"] {
             assert!(!page.disabled.contains(key), "{key} still affects the calendar");
         }
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut bmp = mdshared_text::Bitmap::new(900, 720);
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
         let rect = Rect::new(0.0, 0.0, 900.0, 720.0);
@@ -6406,17 +7156,18 @@ mod tests {
         let mut p = Page::new(false, settings::Account::default());
         p.login = Some(login.into());
         assert!(p.open_id("folders"));
-        // Search still exposes the original fields and colour menu.
+        // Search lists each tag with its Edit button (the page's own editor): never a second,
+        // editable copy of the names or of the New tag form (flows H05)
         p.search("folders & tags");
         let at = |p: &Page, k: &str| p.rows.iter().position(|r| r.key == k);
-        // a fresh account starts with the seven colour tags (Bulwark's): the section lists them,
-        // then the new tag's name, colour and Create
-        assert!(at(&p, crate::settings::TAG_NEW_NAME).is_some());
-        assert!(at(&p, crate::settings::TAG_NEW_COLOUR).is_some());
-        assert!(at(&p, crate::settings::TAG_NEW_CREATE).is_some());
+        // a fresh account starts with the seven colour tags (Bulwark's): the section lists them
+        assert!(at(&p, crate::settings::TAG_NEW_NAME).is_none());
+        assert!(at(&p, crate::settings::TAG_NEW_COLOUR).is_none());
+        assert!(at(&p, crate::settings::TAG_NEW_CREATE).is_none());
         let fresh = crate::tags::defs_for(login);
         assert_eq!(fresh.len(), 7);
-        assert!(at(&p, "tag.rename:red").is_some() && at(&p, "tag.rename:pink").is_some());
+        assert!(at(&p, "folders.tag.edit:red").is_some() && at(&p, "folders.tag.edit:pink").is_some());
+        assert!(!p.rows.iter().any(|r| r.key.starts_with("tag.rename:")));
         // a tag, then one nested under it
         p.tag_name = "Work".into();
         p.tag_colour = "teal".into();
@@ -6434,22 +7185,23 @@ mod tests {
         p.tag_name = "Home/Clients".into();
         assert_eq!(p.create_tag().unwrap(), "home/clients");
         for (id, path) in [("work/clients", "Work / Clients"), ("home/clients", "home / Clients")] {
-            let row = &p.rows[at(&p, &format!("tag.rename:{id}")).unwrap()];
-            assert_eq!((&*row.label, &*row.text), (path, "Clients"));
+            let row = &p.rows[at(&p, &format!("folders.tag.edit:{id}")).unwrap()];
+            assert_eq!((&*row.label, &*row.text), (path, "Edit"));
+            assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == id).map(|t| t.label.as_str()), Some("Clients"));
         }
         // a name taken at that level is refused, and the typed name stays for a correction
         p.tag_name = "work/CLIENTS".into();
         assert!(p.create_tag().is_err());
         assert_eq!(p.tag_name, "work/CLIENTS");
         assert_eq!(crate::tags::defs_for(login).len(), 11);
-        // rename and colour through the section's rows (the page saves them at once)
-        let i = at(&p, "tag.rename:work/clients").unwrap();
+        // rename and colour through a tag's rename row (saved at once)
+        let rename = row_of("text", "tag.rename:work/clients".into(), "", "", "");
         // a sibling has that name: said under the field (the field model), which keeps the text
-        assert_eq!(p.apply(p.control_id(i), FormValue::Text("Budget".into())), Act::Redraw);
+        assert_eq!(p.tag_apply(&rename, FormValue::Text("Budget".into())), Act::Redraw);
         assert!(p.field_error("tag.rename:work/clients").is_some());
-        assert_eq!(p.rows[at(&p, "tag.rename:work/clients").unwrap()].text, "Budget");
+        assert_eq!(p.refused_text("tag.rename:work/clients"), Some("Budget"));
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Clients"));
-        assert!(matches!(p.apply(p.control_id(i), FormValue::Text("Customers".into())), Act::Applied(_)));
+        assert!(matches!(p.tag_apply(&rename, FormValue::Text("Customers".into())), Act::Applied(_)));
         assert_eq!(p.field_error("tag.rename:work/clients"), None);
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Customers"));
         assert!(matches!(p.tag_menu_pick(login, "work", 4), Act::Applied(_)));
@@ -6463,8 +7215,8 @@ mod tests {
         crate::tags::remove(&mut defs, "work").unwrap();
         crate::tags::save_for(login, &defs);
         p.load();
-        assert!(at(&p, "tag.rename:work").is_none());
-        assert!(at(&p, "tag.rename:red").is_some(), "the colour tags are still there");
+        assert!(at(&p, "folders.tag.edit:work").is_none());
+        assert!(at(&p, "folders.tag.edit:red").is_some(), "the colour tags are still there");
     }
 
     #[test]
@@ -6596,7 +7348,7 @@ mod tests {
         assert!(page.show_advanced, "advanced settings are shown on a fresh profile");
         assert!(page.open_id(settings::page::GENERAL));
         let mut bitmap = mdshared_text::Bitmap::new(200, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         let bounds = Rect::new(0.0, 0.0, 200.0, 720.0);
@@ -6641,7 +7393,7 @@ mod tests {
         page.srv = Some(cache);
         assert!(page.open_id(settings::page::SECURITY));
         let mut bitmap = mdshared_text::Bitmap::new(990, 720);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = super::super::metrics::Colours::new(false).pal;
         for (query, key) in [
@@ -6716,7 +7468,7 @@ mod tests {
         let tab = settings::page::MESSAGE_LIST;
         assert!(page.open_id(tab));
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut failures = Vec::new();
         for (w, h, size) in [(820., 620., "xx-large"), (520., 610., "xx-large"), (520., 610., "huge")] {
@@ -6747,7 +7499,7 @@ mod tests {
         use settings::page::*;
         let _scope = settings::CacheScope::new();
         let mut bmp = mdshared_text::Bitmap::new(820, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut failures = Vec::new();
         for (tab, keys) in [
@@ -6824,7 +7576,7 @@ mod tests {
     #[test]
     fn general_date_controls_stack_and_stay_clear_of_labels_at_narrow_and_wide_widths() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let keys = ["dateFormat", "dateLocale", "timeFormat", "firstDayOfWeek"];
         for dark in [false, true] {
             let pal = super::super::metrics::Colours::new(dark).pal;
@@ -6888,7 +7640,7 @@ mod tests {
     #[test]
     fn account_chooser_aligns_with_narrow_column_right_edge() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let tabs = [
             settings::page::FOLDERS,
             settings::page::FILTERS,
@@ -6943,7 +7695,7 @@ mod tests {
     #[test]
     fn sieve_editor_shares_filters_column_geometry() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let shared = crate::server_settings::Shared::default();
         {
             let mut cache = shared.lock().unwrap();
@@ -7002,7 +7754,7 @@ mod tests {
         page.single = true;
 
         let mut bitmap = mdshared_text::Bitmap::new(520, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let mut metrics = Metrics::DEFAULT;
         metrics.apply_readability(&Settings::with_prefs(json!({"fontSize":"huge"}).as_object().unwrap().clone()));
@@ -7041,7 +7793,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         Settings::put(crate::trustbook::SETTING_KEY, Some(json!(false)));
         let mut bmp = mdshared_text::Bitmap::new(620, 610);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
         let pal = mdshared_ui::theme::LIGHT;
         let mut failures = Vec::new();
@@ -7084,8 +7836,17 @@ mod tests {
                     }
                     let r = actions[usize::from(done)];
                     let (x, y) = page.form_point(r.cx(), r.cy());
+                    // an earlier size's Save may have stored this very text: then nothing is unsaved
+                    let changed = page.lines.as_ref().unwrap().dirty();
                     page.press(x, y, Mods::default(), 1);
-                    page.release(x, y);
+                    let act = page.release(x, y);
+                    if !done && changed {
+                        // Cancel on typed text reached its button: it asks before dropping the text
+                        let close = InlineEditorTarget::CloseLines(tab.into());
+                        assert_eq!(act, Act::ReplaceInline(close.clone()), "{key}: Cancel did not ask");
+                        assert_eq!(page.lines.as_ref().map(|l| l.area.text()), Some(draft));
+                        page.discard_editor(&close);
+                    }
                     assert!(page.lines.is_none(), "{key} button did not close the editor");
                 }
             }
@@ -7097,7 +7858,7 @@ mod tests {
     fn r6_2_resize_reveals_the_focused_settings_field_and_keeps_its_selection() {
         let _scope = settings::CacheScope::new();
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
         let pal = mdshared_ui::theme::LIGHT;
         let mut larger = Metrics::DEFAULT;
@@ -7146,7 +7907,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let pal = mdshared_ui::theme::LIGHT;
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut anim = Animator::new();
         let mut zoomed = Metrics::DEFAULT;
@@ -7193,7 +7954,7 @@ mod tests {
         page.load();
         let pal = mdshared_ui::theme::LIGHT;
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut zoomed = Metrics::DEFAULT;
         zoomed.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7248,7 +8009,7 @@ mod tests {
     fn r5_3_assistant_header_reserves_and_paints_the_full_disclosure() {
         let pal = mdshared_ui::theme::LIGHT;
         let mut page = narrow_ai_test_page();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let disclosure = subtitle(settings::page::AI);
         for (w, h, size) in [(520, 480, "xx-large"), (520, 610, "normal"), (620, 620, "xx-large"), (1280, 800, "normal")] {
             let mut m = Metrics::DEFAULT;
@@ -7286,7 +8047,7 @@ mod tests {
         page.load();
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let paint = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx| {
             let mut bmp = mdshared_text::Bitmap::new(520, 800);
             page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &mdshared_ui::theme::LIGHT,
@@ -7325,7 +8086,7 @@ mod tests {
         page.ai_view.tab = ai::Tab::Memory;
         page.load();
         let mut bmp = mdshared_text::Bitmap::new(620, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         for (w, h, size) in [(520., 610., "medium"), (620., 620., "xx-large")] {
             let mut m = Metrics::DEFAULT;
@@ -7359,7 +8120,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7382,7 +8143,7 @@ mod tests {
         page.ai_view.tab = ai::Tab::Assistant;
         page.load();
         let mut bmp = mdshared_text::Bitmap::new(520, 610);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7431,7 +8192,7 @@ mod tests {
         page.ai_view.tab = ai::Tab::Assistant;
         page.load();
         let mut bmp = mdshared_text::Bitmap::new(520, 610);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7454,7 +8215,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = narrow_ai_test_page();
         let mut bmp = mdshared_text::Bitmap::new(620, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut m = Metrics::DEFAULT;
         m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
@@ -7483,7 +8244,7 @@ mod tests {
         let id = page.control_id(i);
         assert_eq!(page.apply(id, FormValue::Bool(true)), Act::Applied("doNotDisturb".into()));
         let mut bmp = mdshared_text::Bitmap::new(700, 350);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 700.0, 350.0),
             &Metrics::DEFAULT, false, &mut Animator::new());
@@ -7529,7 +8290,7 @@ mod tests {
         let mut page = Page::new(false, settings::Account::default());
         page.open_id(settings::page::NOTIFICATIONS);
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let mut metrics = Metrics::DEFAULT;
         let mut draw = |page: &mut Page, metrics: &Metrics| {
@@ -7569,7 +8330,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         let mut bmp = mdshared_text::Bitmap::new(620, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         page.open_id(settings::page::PRIVACY);
         page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(108.0, 32.0, 512.0, 588.0),
@@ -7846,7 +8607,7 @@ b@x.org
         let _scope = settings::CacheScope::new();
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
         let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in PLAIN_PAGES {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 for (w, h) in [(580u32, 2000u32), (520u32, 480u32)] {
@@ -7938,7 +8699,7 @@ b@x.org
     fn plain_pages_wrapped_help_rows_have_even_spacing_and_the_read_receipt_choice_stays_on_one_line() {
         let _scope = settings::CacheScope::new();
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         // (the row's height with its wrapped help rows, the number of those help rows, one help row's height)
         let height_of = |page: &Page, key: &str| -> (f32, usize, f32) {
             let i = page.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key}"));
@@ -8026,7 +8787,7 @@ b@x.org
         let mut page = white_boxes_fixture_page(settings::page::PRIVACY);
         // the tag is painted beside the label
         let mut bmp = mdshared_text::Bitmap::new(580, 1600);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         bmp.clear(pal.page);
         page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 580.0, 1600.0), &Metrics::DEFAULT, false, &mut Animator::new());
@@ -8060,7 +8821,7 @@ b@x.org
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
         crate::tags::save_for("mail@kweb.ovh", &crate::tags::defaults());
         let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let (w, h) = (580, 2400);
         for tab in [settings::page::ACCOUNT, settings::page::SECURITY, settings::page::FOLDERS,
             settings::page::VACATION, settings::page::CALENDAR, settings::page::CONTACTS, settings::page::FILTERS,
@@ -8157,7 +8918,7 @@ b@x.org
         let (w, h) = (580, 2000);
         let body = Rect::new(0.0, 0.0, w as f32, h as f32);
         let pal = mdshared_ui::theme::LIGHT;
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let paint = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx| {
             let mut bmp = mdshared_text::Bitmap::new(w, h);
             page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, body, &Metrics::DEFAULT, false, &mut Animator::new());
@@ -8189,7 +8950,7 @@ b@x.org
     #[test]
     fn white_boxes_layout_on_all_seven_redesigned_pages_across_sizes_scales_and_themes() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pages = [
             settings::page::ACCOUNT,
             settings::page::SECURITY,
@@ -8376,7 +9137,7 @@ b@x.org
     #[test]
     fn white_boxes_follow_all_five_themes_including_warm_cool_and_high_contrast() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let themes = [
             ("light", super::super::metrics::Colours::resolve("light", Some(false), "theme", "").pal, true),
             ("dark", super::super::metrics::Colours::resolve("dark", Some(true), "theme", "").pal, true),
@@ -8440,7 +9201,7 @@ b@x.org
         assert_eq!(name_row.text, "Robin Ashgrove");
 
         // 2) "Character before an address tag" wraps its long synced help text inside its white box.
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::metrics::Colours::new(false).pal;
         let (w, h) = (960u32, 1600u32);
         let mut bmp = mdshared_text::Bitmap::new(w, h);
@@ -8469,7 +9230,7 @@ b@x.org
     #[test]
     fn advanced_badges_leave_space_after_their_labels() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (tab, keys) in [
             (settings::page::ACCOUNT, &["subAddressDelimiter", "hideAccountSwitcher"][..]),
             (settings::page::CALENDAR, &["calendar.link.caldav", "calendarFreeScroll"][..]),
@@ -8520,7 +9281,7 @@ b@x.org
     #[test]
     fn email_tags_explain_definition_storage_once() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
         let mut page = white_boxes_fixture_page(settings::page::FOLDERS);
         // Force server-majority page scope ("Saved with your account.") with 2 tags + 4 folders.
@@ -8561,7 +9322,7 @@ b@x.org
     fn rd17_appearance_group_render() {
         let _scope = settings::CacheScope::new();
         let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in [settings::page::APPEARANCE, settings::page::ACCESSIBILITY, settings::page::FILES] {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 for (w, h) in [(900u32, 2600u32), (520, 2600)] {
@@ -8586,7 +9347,7 @@ b@x.org
     #[test]
     fn rd17_look_pages_box_each_section_and_keep_text_off_the_edges() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in RD17_PAGES {
             for (w, h) in [(900u32, 2600u32), (390, 2600)] {
                 for dark in [false, true] {
@@ -8645,7 +9406,7 @@ b@x.org
             (settings::page::ACCESSIBILITY, "mailMinFontSize", "smallest text"),
             (settings::page::ACCESSIBILITY, "mailOverrideStyles", "my font and colours"),
         ];
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for shown in [true, false] {
             Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(shown)));
             for (tab, key, query) in advanced {
@@ -8713,7 +9474,7 @@ b@x.org
     #[test]
     fn rd17_theme_cards_and_the_accent_colour_row_still_work_on_the_boxed_appearance_page() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = white_boxes_fixture_page(settings::page::APPEARANCE);
         let (w, h) = (900u32, 2000u32);
         let pal = super::super::metrics::Colours::new(false).pal;
@@ -8749,7 +9510,7 @@ b@x.org
     #[test]
     fn rd17_look_pages_draw_with_a_drop_down_open_and_keep_their_pills() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (tab, key) in [(settings::page::ACCESSIBILITY, "fontSize"), (settings::page::ACCESSIBILITY, "mailMinFontSize"),
             (settings::page::APPEARANCE, "accent")] {
             let mut page = white_boxes_fixture_page(tab);

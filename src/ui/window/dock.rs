@@ -11,14 +11,28 @@ use crate::ui::composer::{self, Composer};
 use mdshared_ui::controls::button;
 use super::folder_menu::{Ask, EditorKind};
 
+/// Where a sign-in repair started from Settings returns, and what the sign-in form says: kept
+/// when an unsaved-changes question comes first.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RepairReturn {
+    pub tab: &'static str,
+    pub hint: Option<&'static str>,
+    /// The account uses two-step sign-in: the form starts at its browser step.
+    pub two_step: bool,
+    /// The browser sign-in starts at once (the Stalwart scopes are asked for).
+    pub sso: bool,
+}
+
 pub(super) enum AccountChange {
     Switch { login: String, message: Option<crate::notify::MailRef>, settings_tab: Option<String> },
     Add,
-    Repair(Account),
+    /// Repairing a sign-in, with the Settings page to return to and the form's hint
+    /// (`Shell::repair_account_for`).
+    Repair(Account, Option<RepairReturn>),
     SignOut,
     /// Removing the shown account (Settings > Accounts): asked before the removal starts, so a
     /// Cancel of the removal never loses Settings' edits.
-    Remove(crate::oauth::LoginId),
+    Remove(crate::oauth::LoginId, bool),
     /// Esc or Cancel on a changed editor: nothing more to do once it is saved or discarded.
     CloseEditor,
     DuplicateEvent(String, Option<Box<crate::ui::calendar_editor::Out>>),
@@ -578,6 +592,11 @@ impl Shell {
         }
         self.settings_drop_foreign_drafts();
         self.settings_commit_typing();
+        // signing out or removing the account ends its Settings writes' chance to be answered:
+        // a write still on its way is let finish first (a refusal can then still be corrected)
+        if matches!(change, AccountChange::Remove(..) | AccountChange::SignOut) && self.fm.settings_writes > 0 {
+            return Err("Settings are still being saved. Try again when they are saved.");
+        }
         let contact = self.contacts.page.as_mut().filter(|page| page.editing());
         let calendar = self.cal.page.as_ref();
         let scope = calendar.is_some_and(|page| page.has_scope_question());
@@ -636,7 +655,8 @@ impl Shell {
         if pending.editor != editor || pending.source != self.editor_change_source() { return; }
         if editor == EditorKind::Settings {
             match choice {
-                SaveChoice::Cancel => {}
+                // keep editing, as after leaving's question: the switcher had the keyboard
+                SaveChoice::Cancel => self.settings_keep_editing(),
                 SaveChoice::Discard => { self.drop_settings_drafts(); self.resume_editor_change(cx, pending.change); }
                 SaveChoice::Save => match self.settings_save_unsaved(cx) {
                     Some(true) => self.resume_editor_change(cx, pending.change),
@@ -696,9 +716,9 @@ impl Shell {
                 } else { self.status = "That account is no longer available.".as_warning(); }
             }
             AccountChange::Add => self.add_account(cx),
-            AccountChange::Repair(account) => self.repair_account_row(cx, &account),
+            AccountChange::Repair(account, back) => self.repair_account_for(cx, &account, back),
             AccountChange::SignOut => self.sign_out(cx),
-            AccountChange::Remove(login) => self.request_remove_login(cx, &login),
+            AccountChange::Remove(login, sign_out) => self.remove_login_asked(cx, &login, sign_out),
             AccountChange::CloseEditor => {}
             AccountChange::DuplicateEvent(id, saved) => self.cal_duplicate(&id, saved.as_deref()),
         }
@@ -1400,22 +1420,47 @@ mod tests {
         assert!(shell.settings_page.as_ref().unwrap().has_unsaved());
     }
 
+    /// Code H2 and flows R6: signing out or removing the shown account waits for a Settings
+    /// write still on its way, and a repair asked about first keeps where it returns to.
+    #[test]
+    fn removal_waits_for_settings_writes_and_a_deferred_repair_keeps_its_return() {
+        let mut shell = shell_with_settings_draft();
+        let shown = crate::oauth::LoginId::from_entry(&json!({"loginId": shell.rec_account(), "user": "a", "server": "s"}));
+        shell.settings_write_started();
+        for change in [AccountChange::Remove(shown.clone(), false), AccountChange::SignOut] {
+            assert_eq!(shell.editor_change_prompt(change).err(), Some("Settings are still being saved. Try again when they are saved."));
+            assert!(shell.dock.editor_change.is_none(), "nothing waits on a refused change");
+        }
+        shell.fm.settings_writes = 0;
+        let account = Account::from_saved(crate::oauth::SavedLogin { id: shown.clone(), needs_attention: false });
+        let back = RepairReturn { tab: crate::settings::page::RECOVERY, hint: Some("Sign in with your password."), two_step: false, sso: false };
+        let ask = shell.editor_change_prompt(AccountChange::Repair(account, Some(back.clone())));
+        assert!(matches!(ask, Ok(Some(Ask::SaveEditor(EditorKind::Settings)))));
+        assert!(matches!(&shell.dock.editor_change.as_ref().unwrap().change, AccountChange::Repair(_, Some(b)) if *b == back));
+        // after Save or Discard the repair goes on with it
+        let dock = include_str!("dock.rs");
+        assert!(dock.contains("AccountChange::Repair(account, back) => self.repair_account_for(cx, &account, back)"));
+    }
+
     #[test]
     fn removing_the_shown_account_asks_about_settings_edits_before_anything_is_dropped() {
         let mut shell = shell_with_settings_draft();
         let shown = crate::oauth::LoginId::from_entry(&json!({"loginId": shell.rec_account(), "user": "a", "server": "s"}));
         assert!(!shell.removal_keeps_settings(&shown));
         // the question comes first, with the removal to resume after Save or Discard
-        let ask = shell.editor_change_prompt(AccountChange::Remove(shown.clone()));
+        let ask = shell.editor_change_prompt(AccountChange::Remove(shown.clone(), true));
         assert!(matches!(ask, Ok(Some(Ask::SaveEditor(EditorKind::Settings)))));
-        assert!(matches!(&shell.dock.editor_change.as_ref().unwrap().change, AccountChange::Remove(l) if l.key == shown.key));
+        assert!(matches!(&shell.dock.editor_change.as_ref().unwrap().change, AccountChange::Remove(l, _) if l.key == shown.key));
         assert!(shell.settings_page.as_ref().unwrap().has_unsaved(), "nothing is dropped by asking");
         // the removal asks before its own checks start, and its transition keeps the edits, so a
         // Cancel of the removal (pending synced settings) leaves them as they were
         let view = include_str!("settings_view.rs");
-        let request = view.split("fn request_remove_login").nth(1).unwrap().split("match crate::recovery::unsent_count").next().unwrap();
-        let guard = request.find("AccountChange::Remove(login.clone())").expect("the removal asks first");
+        let request = view.split("fn remove_login_asked").nth(1).unwrap().split("self.remove_login_confirmed").next().unwrap();
+        let guard = request.find("AccountChange::Remove(login.clone(), sign_out)").expect("the removal asks first");
         assert!(guard < request.find("prepare_account_change").unwrap(), "{request}");
+        // and before that, the Sign out or Remove question itself, which changes nothing
+        let ask = view.split("fn request_remove_login").nth(1).unwrap().split("fn remove_login_asked").next().unwrap();
+        assert!(ask.contains("Ask::RemoveLogin") && !ask.contains("remove_login_confirmed") && !ask.contains("prepare_account_change"), "{ask}");
         let confirmed = view.split("fn remove_login_confirmed").nth(1).unwrap().split("std::thread::spawn").next().unwrap();
         assert!(!confirmed.contains("drop_settings_drafts") && !confirmed.contains("removal_keeps_settings"), "{confirmed}");
     }
@@ -1474,18 +1519,21 @@ mod tests {
     }
 
     #[test]
-    fn quits_from_outside_never_ask_about_settings_drafts() {
-        // Hub's installer signal (Msg::Quit), an installed update and the unix update restart
-        // quit at once; only the user's own quit (window close, tray Quit) asks
+    fn hubs_quit_never_asks_and_an_installed_update_checks_settings_again_first() {
+        // Hub's installer signal (Msg::Quit) quits at once. An installed update (and the unix
+        // update restart) checks Settings again first, as the user's own quit (window close,
+        // tray Quit) does: an edit or a write made while it installed is not lost
         let window = include_str!("../window.rs");
         assert!(window.contains("Msg::Quit => self.quit(cx)"));
         let composing = include_str!("composing.rs");
         let quit = composing.split("pub(super) fn quit(&mut self").nth(1).unwrap().split("fn quit_for_update").next().unwrap();
         let prepare = composing.split("fn prepare_to_quit(").nth(1).unwrap().split("pub(super) fn quit(").next().unwrap();
         assert!(quit.contains("self.prepare_to_quit(cx)") && !prepare.contains("settings_may_leave") && prepare.contains("drop_settings_drafts"), "{prepare}");
-        assert!(composing.split("fn quit_for_update").nth(1).unwrap().split("fn quit_when_done").next().unwrap().contains("self.quit(cx)"));
+        assert!(composing.split("fn quit_for_update").nth(1).unwrap().split("fn quit_when_done").next().unwrap().contains("self.quit_after_update(cx)"));
         let settings = include_str!("settings_view.rs");
-        assert!(settings.split("fn finish_update_install").nth(1).unwrap().split("fn refresh_update_settings").next().unwrap().contains("Ok(()) => self.quit(cx)"));
+        assert!(settings.split("fn finish_update_install").nth(1).unwrap().split("fn refresh_update_settings").next().unwrap().contains("Ok(()) => self.quit_after_update(cx)"));
+        let after = settings.split("fn quit_after_update").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(after.contains("if self.settings_ready_to_end(cx, SettingsLeave::Quit) { self.quit(cx); }"), "{after}");
         let system = include_str!("system.rs");
         assert!(system.contains("desk::QUIT => self.quit_asking(cx)"));
         assert!(system.contains("return self.quit_asking(cx);"));

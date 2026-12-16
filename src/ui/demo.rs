@@ -156,9 +156,11 @@ fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn seed(account: usize, mailbox: &str, k: usize, salt: u64) -> u64 {
+/// A fixture hash (not cryptography): the same made-up numbers for message `k` of a folder each
+/// run, one `stream` of them per property (read state, age, the rest).
+fn seed(account: usize, mailbox: &str, k: usize, stream: u64) -> u64 {
     let h = mailbox.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    mix(h ^ mix(account as u64 + 1) ^ mix(k as u64 ^ (salt << 40)))
+    mix(h ^ mix(account as u64 + 1) ^ mix(k as u64 ^ (stream << 40)))
 }
 
 fn pick<'a>(list: &[&'a str], n: u64) -> &'a str { list[(n % list.len() as u64) as usize] }
@@ -167,6 +169,9 @@ fn pick<'a>(list: &[&'a str], n: u64) -> &'a str { list[(n % list.len() as u64) 
 /// nearly all read and elsewhere all read; what the user wrote (Sent, Drafts) is always read.
 fn seen(account: usize, mailbox: &str, k: usize, role: &str) -> bool {
     if matches!(role, "sent" | "drafts" | "trash") { return true; }
+    // the similar-emails run (`similar_run`): the newest unread, the other two read
+    if role == "inbox" && SIMILAR_RUN.contains(&k) { return k != SIMILAR_RUN.start; }
+    if role == "inbox" && LONG_RUN.contains(&k) { return true; }
     let r = seed(account, mailbox, k, 1) % 100;
     let inbox = role == "inbox";
     match k {
@@ -263,7 +268,10 @@ fn fixture_message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
     let n = total(account, mailbox);
     let gap = gap_secs(n);
     // newest first: message k is at least k gaps old, never older than the next one
-    let age = k as i64 * gap + (seed(account, mailbox, k, 2) % (gap as u64 * 9 / 10).max(1)) as i64 + 120;
+    // (the similar-emails run: two minutes apart, after the first of them)
+    let (ak, shift) = if role == "inbox" && SIMILAR_RUN.contains(&k) { (SIMILAR_RUN.start, 120 * (k - SIMILAR_RUN.start) as i64) }
+        else if role == "inbox" && LONG_RUN.contains(&k) { (LONG_RUN.start, 300 * (k - LONG_RUN.start) as i64) } else { (k, 0) };
+    let age = ak as i64 * gap + (seed(account, mailbox, ak, 2) % (gap as u64 * 9 / 10).max(1)) as i64 + 120 + shift;
     let at = chrono::DateTime::from_timestamp(now - age, 0).unwrap_or_default();
     let me = ACCOUNTS[account.min(ACCOUNTS.len() - 1)];
     let r = seed(account, mailbox, k, 3);
@@ -315,7 +323,46 @@ fn fixture_message(account: usize, mailbox: &str, k: usize, now: i64) -> Value {
         "attachments": files,
     });
     if role == "inbox" && k < SPECIALS { special(&mut v, k, me); }
+    if role == "inbox" && SIMILAR_RUN.contains(&k) { similar_run(&mut v, k); }
+    if role == "inbox" && LONG_RUN.contains(&k) { long_run(&mut v, k); }
     v
+}
+
+/// The Inbox rows right after the specials: three notifications from one address with one
+/// subject, each its own conversation, a few minutes apart (Settings > Message list > Also group
+/// similar emails folds them into one row, "no.reply 3"). The conversation of three just above
+/// them (`special`) is a conversation row: it stays its own row.
+pub const SIMILAR_RUN: std::ops::Range<usize> = SPECIALS..SPECIALS + 3;
+
+/// A longer run right under it: five read "Card payment declined" alerts, five minutes apart.
+/// Opened, the four older fold behind a "more messages" divider (`thread_view::fold`).
+pub const LONG_RUN: std::ops::Range<usize> = SIMILAR_RUN.end..SIMILAR_RUN.end + 5;
+
+fn long_run(v: &mut Value, k: usize) {
+    let i = k - LONG_RUN.start;
+    let mailbox = v["mailboxIds"].as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+    v["threadId"] = json!(format!("{mailbox}-tdeclined{i}"));
+    v["from"] = json!([{"name": "Example Bank", "email": "alerts@bank.example.net"}]);
+    v["to"] = json!([{"name": ACCOUNTS[0].0, "email": ACCOUNTS[0].1}]);
+    v["subject"] = json!("Card payment declined");
+    v["preview"] = json!(format!("A card payment of {}.00 EUR was declined. No money left your account.", 12 + 7 * i));
+    v["keywords"] = json!({"$seen": true});
+    v["hasAttachment"] = json!(false);
+    v["attachments"] = json!([]);
+}
+
+fn similar_run(v: &mut Value, k: usize) {
+    const IDS: [&str; 3] = ["5997229", "5997219", "5997227"];
+    let i = k - SIMILAR_RUN.start;
+    let mailbox = v["mailboxIds"].as_object().and_then(|o| o.keys().next().cloned()).unwrap_or_default();
+    v["threadId"] = json!(format!("{mailbox}-tsimilar{i}"));
+    v["from"] = json!([{"email": "no.reply@pay.example.net"}]);
+    v["to"] = json!([{"name": ACCOUNTS[0].0, "email": ACCOUNTS[0].1}]);
+    v["subject"] = json!("Payment edited");
+    v["preview"] = json!(format!("Dear customer, The payment with ID: {} is edited. See the new amount in your account.", IDS[i]));
+    v["keywords"] = if i == 0 { json!({"$label:pink": true}) } else { json!({"$seen": true, "$label:pink": true}) };
+    v["hasAttachment"] = json!(false);
+    v["attachments"] = json!([]);
 }
 
 pub fn mark_hits_read(account: usize, hits: &[(String, usize)], now: i64) -> usize {
