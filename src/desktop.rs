@@ -78,11 +78,11 @@ pub(crate) fn settings_rows_for(tab: &str, p: &settings::Settings, indexing: boo
     let toggle = |key: &str, label: &str, desc: &str, on: bool| { let mut r = row("toggle", key, label, desc); r.on = on; r };
     match tab {
         "desktop" => {
-            out.push(row("section", "", "Starting and closing", "How the app works with your computer."));
+            out.push(row("section", "", "Starting and closing", ""));
             let login = !indexing && start_at_login_shown(p);
-            out.push(toggle("desktop.startAtLogin", "Start when you sign in to your computer", "The app starts by itself when you sign in.", login));
-            out.push(toggle("desktop.startMinimized", "Start in the tray", "No window opens at sign-in. Use the tray icon to open it.", p.bool("desktop.startMinimized", false)));
-            out.push(toggle("desktop.closeToTray", "Keep running in the tray when closed", "New mail and reminders keep coming after you close the window.", p.bool("desktop.closeToTray", CLOSE_TO_TRAY_DEFAULT)));
+            out.push(toggle("desktop.startAtLogin", "Start when you sign in to your computer", "Open mdmail automatically when you sign in.", login));
+            out.push(toggle("desktop.startMinimized", "Start in the tray", "Use the tray icon to open the window after sign-in.", p.bool("desktop.startMinimized", false)));
+            out.push(toggle("desktop.closeToTray", "Keep running in the tray when closed", "Keep receiving mail and reminders after closing the window.", p.bool("desktop.closeToTray", CLOSE_TO_TRAY_DEFAULT)));
         }
         "about" if indexing => {
             out.push(row("section", "", "Updates", "Check now, download, restart to update or install on next start."));

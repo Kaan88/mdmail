@@ -32,6 +32,7 @@ mod catalog;
 pub(crate) mod contacts;
 mod filters;
 pub(crate) mod folders;
+mod plain_pages;
 mod security;
 pub(crate) mod vacation;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
@@ -76,7 +77,7 @@ struct WrappedSetting {
 
 fn quantity_setting(key: &str) -> bool {
     settings::is_retention_key(key) || key.starts_with("calendar.alert:") || matches!(key,
-        "dateFormat" | "dateLocale" | "timeFormat" | "firstDayOfWeek"
+        "dateFormat" | "dateLocale" | "timeFormat" | "firstDayOfWeek" | "externalContentPolicy" | "readReceiptResponse"
         | "fontSize" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
         | "mvUnreadSectionSize" | "emailsPerPage" | "markAsReadDelay" | "sendDelaySeconds"
         | "defaultEventLength" | "calendarDayStartHour" | "calendarDayEndHour" | "calendarHoverPreview")
@@ -546,7 +547,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
             if r.kind == "password" { row.secret() } else { row }
         }
         // a multi-line box comes later: the row says what it holds and opens nothing
-        "textarea" => Row::action(id, r.label.clone(), "Edit\u{2026}").help(lines_preview(&r.text, &r.desc)),
+        "textarea" => Row::action(id, r.label.clone(), if matches!(r.key.as_str(), crate::trust::TRUSTED_KEY | crate::trustbook::TEXT_KEY) { "Edit list\u{2026}" } else { "Edit\u{2026}" }).help(lines_preview(&r.text, &r.desc)),
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             Row::action(id, r.label.clone(), "Show").help(lines_preview(&r.text, &r.desc)),
         "details" => Row::action(id, r.label.clone(), if matches!(r.key.as_str(), crate::security::QR_KEY | "server.sec.shown") { "Show" } else { "View details" }),
@@ -599,13 +600,13 @@ pub fn subtitle(id: &str) -> &'static str {
     match id {
         settings::page::ACCOUNT => "The accounts on this computer, and the details of each.",
         settings::page::SECURITY => "How you sign in, and the passwords and keys other apps use.",
-        settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
-        settings::page::GENERAL => "Dates and times.",
-        settings::page::DESKTOP => "Starting and closing, and opening mail and calendar links in mdmail.",
+        settings::page::NOTIFICATIONS => "Choose the mail and calendar alerts you receive.",
+        settings::page::GENERAL => "",
+        settings::page::DESKTOP => "Control how mdmail starts and handles links on this computer.",
         settings::page::APPEARANCE => "Customise the look and feel of mdmail.",
         settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
-        settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
+        settings::page::PRIVACY => "Control what messages can load and when mdmail sends receipts.",
         settings::page::READING => "Opening messages, attachments and downloads.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
@@ -1225,6 +1226,7 @@ impl Page {
                 settings::page::FOLDERS => folders::hide_advanced(&mut rows),
                 settings::page::VACATION => vacation::hide_advanced(&mut rows),
                 settings::page::CALENDAR => calendar::hide_advanced(&mut rows),
+                settings::page::PRIVACY => plain_pages::hide_advanced(&id, &mut rows),
                 _ => {}
             }
         }
@@ -3858,6 +3860,7 @@ impl Page {
         if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
+        if plain_pages::handles(self.tab_id()) && !self.dropdown_open() { plain_pages::draw_advanced_tags(self, p, pal); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
         if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
@@ -3899,6 +3902,7 @@ impl Page {
         matches!(self.tab_id(), settings::page::ACCOUNT | settings::page::SECURITY
             | settings::page::FOLDERS | settings::page::VACATION | settings::page::CALENDAR
             | settings::page::CONTACTS | settings::page::FILTERS)
+            || matches!(self.tab_id(), settings::page::PRIVACY | settings::page::NOTIFICATIONS | settings::page::GENERAL | settings::page::DESKTOP)
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -3917,7 +3921,7 @@ impl Page {
             if quantity_setting(key) || filter_size {
                 let select = row.kind == "select";
                 let segments = row.options.iter().map(|option| (p.measure(Face::Ui, 13.0, option) + 26.0).ceil().max(54.0)).sum::<f32>();
-                let dropdown = select && (row.options.len() > 4 || segments > 330.0 || segments + 32.0 > width);
+                let dropdown = select && (row.options.len() > 4 || segments > 330.0 || segments + 32.0 > width || key == "readReceiptResponse");
                 let control = if dropdown { quantity_dropdown.unwrap_or(200.0) } else if select { segments + 4.0 }
                     else if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
                 let indent = if catalog::dependency(key).is_some() { 16.0 } else { 0.0 };
@@ -4056,7 +4060,8 @@ impl Page {
 
     fn wrap_boxed_help(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<WrappedSetting> {
         let inline_editor = row.kind == "textarea" && self.tab_id() == settings::page::VACATION && vacation::inline_editor(&row.key);
-        if !(inline_editor || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "text" | "password" | "meter" | "identity" | "contacts-item"))
+        let trusted_list = row.kind == "textarea" && self.tab_id() == settings::page::PRIVACY;
+        if !(inline_editor || trusted_list || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "text" | "password" | "meter" | "identity" | "contacts-item"))
             || self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row)
         {
             return None;
@@ -7774,6 +7779,136 @@ b@x.org
         page.server_ready = true;
         page.load();
         page
+    }
+
+    const PLAIN_PAGES: [&str; 4] = [settings::page::PRIVACY, settings::page::NOTIFICATIONS, settings::page::GENERAL, settings::page::DESKTOP];
+
+    #[test]
+    fn plain_pages_boxes_keep_text_off_their_edges_across_sizes_and_themes() {
+        let _scope = settings::CacheScope::new();
+        Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
+        let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for tab in PLAIN_PAGES {
+            for (theme, dark) in [("light", false), ("dark", true)] {
+                for (w, h) in [(580u32, 2000u32), (520u32, 480u32)] {
+                    let mut page = white_boxes_fixture_page(tab);
+                    let pal = super::super::metrics::Colours::new(dark).pal;
+                    let mut bmp = mdshared_text::Bitmap::new(w, h);
+                    let rect = Rect::new(0.0, 0.0, w as f32, h as f32);
+                    let mut paint = |page: &mut Page, bmp: &mut mdshared_text::Bitmap| {
+                        bmp.clear(pal.page);
+                        page.draw_page(&mut Painter::new(bmp, &mut gfx, 1.0), &pal, rect, &Metrics::DEFAULT, false, &mut Animator::new());
+                    };
+                    paint(&mut page, &mut bmp);
+                    let case = format!("{tab} {theme} {w}x{h}");
+                    if let Some(out) = &out {
+                        let height = if h == 2000 { (page.form.rect_of_row(page.form.rows().len() - 1).bottom() + 8.0).ceil().min(h as f32) as u32 } else { h };
+                        super::super::shot::write_png(&out.join(format!("{tab}-{theme}-{w}x{h}.png")), w, height, &bmp.pixels).unwrap();
+                    }
+                    let col = page.form.column_rect();
+                    let body = page.form.body_rect();
+                    assert!(col.w > 0.0 && body.h > 16.0, "{case}: empty viewport");
+                    // the column is left-aligned: it starts at the page's left padding, not centred
+                    assert!(col.x < w as f32 * 0.2, "{case}: column starts at {}", col.x);
+                    let card = card_fill(&pal);
+                    let mut boxes = 0;
+                    let mut groups = vec![];
+                    for (group, _) in page.form.rows().iter().filter(|r| matches!(r, Row::Header(_))).enumerate() {
+                        groups.push(page.form.group_rect(group));
+                    }
+                    loop {
+                        for rect in groups.iter().filter(|r| r.w > 0.0 && r.y >= body.y && r.bottom() <= body.bottom()) {
+                            boxes += 1;
+                            let inside = Rect::new(rect.x + 3.0, rect.y + 3.0, 5.0, 5.0);
+                            assert!(rect_has_rgb(&bmp, w, h, inside, card, 6), "{case}: box {rect:?} is not a white box");
+                            for x in [rect.x + 2.0, rect.right() - 8.0] {
+                                let edge = Rect::new(x, rect.y + 6.0, 6.0, (rect.h - 12.0).max(0.0));
+                                for ink in [pal.text, pal.muted] {
+                                    assert!(!rect_has_rgb(&bmp, w, h, edge, ink, 4), "{case}: text at box edge {edge:?}");
+                                }
+                            }
+                        }
+                        if !page.form.wheel(body.cx(), body.cy(), body.h - 16.0) { break; }
+                        paint(&mut page, &mut bmp);
+                        groups.clear();
+                        for (group, _) in page.form.rows().iter().filter(|r| matches!(r, Row::Header(_))).enumerate() {
+                            groups.push(page.form.group_rect(group));
+                        }
+                    }
+                    assert!(boxes > 0, "{case}: no section box was painted");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_pages_say_what_the_mockups_say() {
+        let _scope = settings::CacheScope::new();
+        assert_eq!(subtitle(settings::page::PRIVACY), "Control what messages can load and when mdmail sends receipts.");
+        assert_eq!(subtitle(settings::page::NOTIFICATIONS), "Choose the mail and calendar alerts you receive.");
+        assert_eq!(subtitle(settings::page::GENERAL), "");
+        assert_eq!(subtitle(settings::page::DESKTOP), "Control how mdmail starts and handles links on this computer.");
+        let labels = |tab: &str| -> Vec<String> {
+            white_boxes_fixture_page(tab).rows.iter().filter(|r| !is_card_wrapped(r)).map(|r| r.label.clone()).collect()
+        };
+        // every control and action of the four feature inventories is still there, in the mockups' order
+        assert_eq!(labels(settings::page::PRIVACY), ["Images & external content", "Remote content", "Trusted senders", "Sync with address book",
+            "Read receipts", "Ask for a read receipt", "Request delivery notifications by default", "Respond to read-receipt requests",
+            "Sender pictures", "Show sender logos", "Gravatar photos", "Show sender pictures in Spam", "Refresh sender icons"]);
+        assert_eq!(labels(settings::page::NOTIFICATIONS), ["Do not disturb", "Pause notifications", "New mail", "Email notifications", "Inbox only",
+            "Sound for new mail", "Unread count on the taskbar icon", "Count unread mail in all accounts", "Calendar notifications",
+            "Event notifications", "Sound for reminders", "Sound", "Notification sound", "On this computer", "Show system notifications",
+            "Show the message in notifications"]);
+        assert_eq!(labels(settings::page::GENERAL), ["Dates & times", "Date format", "Date format region", "Time format", "First day of week"]);
+        let desktop = labels(settings::page::DESKTOP);
+        assert_eq!(&desktop[..6], ["Starting and closing", "Start when you sign in to your computer", "Start in the tray",
+            "Keep running in the tray when closed", "Mail links and files", "How links open"]);
+        // the mail link rows come before the calendar link rows
+        let at = |label: &str| desktop.iter().position(|l| l == label);
+        let mail = at("Use mdmail for mailto: links").or_else(|| at("mailto: links")).expect("mailto row");
+        let calendar = desktop.iter().position(|l| l.contains("calendar links") || l.contains("Calendar links")).expect("calendar row");
+        assert!(mail < calendar, "{desktop:?}");
+        let page = white_boxes_fixture_page(settings::page::PRIVACY);
+        let trusted = page.rows.iter().find(|r| r.kind == "textarea").unwrap();
+        assert!(form_row(1, trusted) == Some(Row::action(1, "Trusted senders", "Edit list\u{2026}").help(lines_preview(&trusted.text, &trusted.desc))));
+        let book = page.rows.iter().find(|r| r.key == crate::trustbook::SETTING_KEY).unwrap();
+        assert!(book.desc.starts_with("Use the account\u{2019}s Trusted Senders address book"), "{}", book.desc);
+    }
+
+    #[test]
+    fn plain_pages_advanced_row_follows_the_sidebar_switch_and_search() {
+        let _scope = settings::CacheScope::new();
+        let has = |page: &Page| page.rows.iter().any(|r| r.key == "showAvatarsInJunk");
+        Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(true)));
+        let mut page = white_boxes_fixture_page(settings::page::PRIVACY);
+        assert!(has(&page));
+        assert!(page.rows.iter().filter(|r| plain_pages::advanced(settings::page::PRIVACY, r)).count() == 1);
+        Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(false)));
+        page.load();
+        assert!(!has(&page), "Advanced row hidden while the switch is off");
+        for other in [settings::page::NOTIFICATIONS, settings::page::GENERAL, settings::page::DESKTOP] {
+            assert!(!white_boxes_fixture_page(other).rows.iter().any(|r| plain_pages::advanced(other, r)), "{other} has no Advanced rows");
+        }
+        // every other privacy row stays
+        for key in ["externalContentPolicy", "requestReadReceiptDefault", "requestDsnDefault", "readReceiptResponse", "senderFavicons", "gravatarAvatars", "avatars.refresh"] {
+            assert!(page.rows.iter().any(|r| r.key == key), "{key}");
+        }
+        page.search("spam");
+        assert!(page.open_id(settings::page::PRIVACY));
+        assert!(has(&page), "search still finds the Advanced row");
+        Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(true)));
+        let mut page = white_boxes_fixture_page(settings::page::PRIVACY);
+        // the tag is painted beside the label
+        let mut bmp = mdshared_text::Bitmap::new(580, 1600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        bmp.clear(pal.page);
+        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, 580.0, 1600.0), &Metrics::DEFAULT, false, &mut Animator::new());
+        let i = page.rows.iter().position(|r| r.key == "showAvatarsInJunk").unwrap();
+        let row = page.row_rect_of(i).unwrap();
+        let tag = Rect::new(row.x + 14.0, row.y, row.w * 0.6, 40.0);
+        assert!(rect_has_rgb(&bmp, 580, 1600, tag, pal.on, 3), "Advanced tag fill missing at {tag:?}");
     }
 
     fn pixel_rgb(bmp: &mdshared_text::Bitmap, w: u32, h: u32, x: i32, y: i32) -> [u8; 3] {
