@@ -285,7 +285,7 @@ planned, or delete it:
 - **The 9 fixloop proposals are approved** (`docs/mockups/rd-index.html`, "Fixloop proposals"): keep reading when
   the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), ~~a meeting card built around the next action~~
   (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`, #79), a Tasks
-  workspace that fits the window, ~~Compose in a window of its own~~ (done: `fx-compose-window`, #91), pictures and code in the body, the smallest
+  workspace that fits the window, ~~Compose in a window of its own~~ (done: `fx-compose-window`, #91), ~~pictures and code in the body~~ (done: `fx-compose-rich-body`), the smallest
   compose window, ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and ~~where settings are stored~~ (done: `fx-settings-storage-statement`, #93).
   - Done in 0.16.0 (#80): **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
     when the list keeps 324 px beside the 340 px detail, otherwise a single detail view with Back; in lists narrower

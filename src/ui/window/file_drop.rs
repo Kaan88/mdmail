@@ -1,6 +1,8 @@
 //! Route drops from the OS using window-client logical pixels.
 use super::*;
+use crate::ui::composer::Part as CPart;
 use crate::ui::files_page::Page;
+use std::io::Read;
 use std::path::Path;
 
 const GUIDE: &str = "Drop files on a message you're writing, or in Files.";
@@ -168,7 +170,7 @@ impl Shell {
             }
         }
         match target {
-            Destination::Composer => self.compose_attach_paths(cx, None, paths),
+            Destination::Composer => self.compose_drop_paths(cx, at, cx.scale(), paths),
             Destination::Parked(id) => self.compose_attach_paths(cx, Some(id), paths),
             Destination::NewMessage => {
                 // Refuse a batch with no regular files before opening a blank draft.
@@ -236,7 +238,8 @@ impl Shell {
     }
 
     /// Validated file-drop entry point for the detached compose window.
-    pub(super) fn popout_files_dropped(&mut self, cx: &mut Cx<'_, Msg>, expected_gen: Option<u64>, paths: Vec<PathBuf>) -> Option<&'static str> {
+    pub(super) fn popout_files_dropped(&mut self, cx: &mut Cx<'_, Msg>, expected_gen: Option<u64>,
+        at: Option<(f32, f32)>, paths: Vec<PathBuf>) -> Option<&'static str> {
         if paths.is_empty() { return None; }
         if let Some(note) = self.popout_drop_refusal(expected_gen) {
             if let Some(k) = self.composer.as_mut() {
@@ -248,10 +251,46 @@ impl Shell {
             cx.request_redraw_all();
             return Some(note);
         }
-        self.compose_attach_paths(cx, None, paths);
+        if let Some(scale) = self.popout.as_ref().map(|p| p.scale) {
+            self.run_in_popout_context(cx, |sh, cx| sh.compose_drop_paths(cx, at, scale, paths));
+        }
         self.mark_popout_dirty();
         self.paint_popout_now(cx);
         None
+    }
+
+    fn compose_drop_paths(&mut self, cx: &mut Cx<'_, Msg>, at: Option<(f32, f32)>, scale: f32, paths: Vec<PathBuf>) {
+        let target = at.and_then(|at| {
+            let c = self.composer.as_ref()?;
+            let area = c.body_area(&self.m, scale);
+            (c.rich_body_active() && c.rich_format_active() && area.rect.contains(at.0, at.1)).then_some((at, area))
+        });
+        let Some((at, area)) = target else { return self.compose_attach_paths(cx, None, paths); };
+        let mut files = Vec::new();
+        let mut image_paths = Vec::new();
+        let mut images = Vec::new();
+        for path in paths {
+            if let Some(image) = drop_image(&path) {
+                image_paths.push(path);
+                images.push(image);
+            } else {
+                files.push(path);
+            }
+        }
+        if !images.is_empty() {
+            let c = self.composer.as_mut().unwrap();
+            c.cancel_body_ime(cx);
+            if cx.gfx().is_some_and(|gfx| c.drop_body_images(gfx, area, at, images)) {
+                c.sync_body();
+                self.focus.focus(Fid::Comp(CPart::Body));
+                self.focus.pointer_used();
+                self.upload_template_images(cx);
+                self.ghost_refresh();
+            } else {
+                files.extend(image_paths);
+            }
+        }
+        if !files.is_empty() { self.compose_attach_paths(cx, None, files); }
     }
 
     pub(super) fn file_drop_refusal_rect(&self, p: &mut Painter, w: f32, h: f32) -> Option<Rect> {
@@ -282,6 +321,19 @@ impl Shell {
         let paths = paths.split('|').filter(|p| !p.is_empty()).map(PathBuf::from).collect();
         self.files_dropped(cx, DropSource::Host, at, paths).unwrap_or("ok").into()
     }
+}
+
+fn drop_image(path: &Path) -> Option<crate::rte::model::ImageData> {
+    let name = path.file_name()?.to_string_lossy();
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico") { return None; }
+    let (file, meta) = crate::local_file::open(path).ok()?;
+    let limit = crate::jmap::DEFAULT_MAX_UPLOAD;
+    if meta.len() > limit as u64 { return None; }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > limit { return None; }
+    crate::rte::dropped_image(bytes, &name)
 }
 
 fn check_new_attachments(paths: &[PathBuf]) -> Result<(), String> {

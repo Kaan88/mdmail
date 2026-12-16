@@ -1362,11 +1362,9 @@ pub(crate) fn composer_draft_with_editor(m: &Value, rich: bool) -> bool {
     }
     // Accept the text formatting this writer can round-trip. Raw HTML equality also catches
     // unsupported tags, styles, and protected material hidden by the import or sanitizer.
-    if cids.is_empty() {
-        if rte::model::rich_compose_supported(&doc) && (rte::html::export(&doc) == html.trim()
-            || rte::html::restore_draft_whitespace(&html, &crate::body_text(m).1, &doc).is_some()) {
-            return true;
-        }
+    if rte::model::rich_compose_supported(&doc) && (rte::html::export(&doc) == html.trim()
+        || rte::html::restore_draft_whitespace(&html, &crate::body_text(m).1, &doc).is_some()) {
+        return true;
     }
     let plain = |b: &Block| b.kind == Kind::Para && b.align == rte::model::Align::Left
         && b.runs.iter().all(|run| run.marks.is_plain());
@@ -1605,9 +1603,24 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
         s.in_reply_to = m["inReplyTo"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
         s.references = m["references"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     });
+    let mut html = plan.html;
+    if !plain && rich_editor_enabled() && rte::html::plain_image_draft(&html) {
+        use rte::model::ImageSize;
+        let mut migrated = false;
+        for block in &mut doc.blocks {
+            if let Kind::Image(image) = &mut block.kind {
+                if image.blob_id.is_some() && ImageSize::from_width(image.width).is_none() {
+                    image.width = ImageSize::Medium.width();
+                    image.height = 0;
+                    migrated = true;
+                }
+            }
+        }
+        if migrated { html = rte::html::export(&doc); }
+    }
     commit_rich_document(doc);
     sync_attachment_tray(plain_text_only());
-    remember_saved_bodies(m, plan.html, plan.inline, origins);
+    remember_saved_bodies(m, html, plan.inline, origins);
     (o, fetch)
 }
 

@@ -285,7 +285,7 @@ impl Builder {
                 if b.kind != Kind::Code && !self.keep_trailing_space {
                     r.text.truncate(r.text.trim_end_matches([' ', '\t']).len());
                 }
-                if r.text.ends_with('\n') { r.text.pop(); }
+                if b.kind != Kind::Code && r.text.ends_with('\n') { r.text.pop(); }
             }
             b.normalize();
             self.blocks.push(b);
@@ -511,7 +511,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                         if rich { b.ensure(); }
                     }
                     "blockquote" => { b.block_break(); b.flush(); b.quote += 1; }
-                    "pre" => { b.block_break(); b.flush(); b.pre += 1; }
+                    "pre" => { b.block_break(); b.flush(); b.pre += 1; b.ensure(); }
                     "ul" | "ol" => { b.block_break(); if !b.in_cell() { b.flush(); } b.lists.push(n == "ol"); }
                     "li" => {
                         if b.in_cell() { b.block_break(); continue; }
@@ -839,15 +839,10 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                 h.push_str("</blockquote>");
             }
             Kind::Code => {
-                h.push_str("<pre style=\"font-family:Consolas,'Courier New',monospace;font-size:13px;background-color:#f4f4f5;color:#18181b;border:1px solid #e4e4e7;border-radius:6px;padding:12px;margin:8px 0;white-space:pre-wrap\">");
-                let mut first = true;
-                while i < bl.len() && bl[i].kind == Kind::Code {
-                    if !first { h.push('\n'); }
-                    first = false;
-                    h.push_str(&runs_html(&bl[i].runs, true));
-                    i += 1;
-                }
-                h.push_str("</pre>");
+                h.push_str("<pre style=\"font-family:Consolas,'Courier New',monospace;font-size:13px;line-height:1.45;background-color:#f4f4f5;color:#18181b;border:1px solid #e4e4e7;border-radius:6px;padding:12px;margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4\"><code>");
+                h.push_str(&runs_html(&b.runs, true));
+                h.push_str("</code></pre>");
+                i += 1;
             }
             Kind::Bullet | Kind::Ordered => {
                 // nested lists from indent levels
@@ -947,8 +942,13 @@ pub(crate) fn restore_draft_whitespace(source: &str, plain: &str, doc: &Doc) -> 
 
 /// The text/plain alternative.
 pub fn to_text(doc: &Doc) -> String {
-    let mut text = text_parts(doc).into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n");
-    text.truncate(text.trim_end_matches('\n').len());
+    let mut parts = text_parts(doc);
+    while parts.last().is_some_and(|(i, text)| text.is_empty() && doc.blocks[*i].kind != Kind::Code) {
+        parts.pop();
+    }
+    let trailing_code = parts.last().is_some_and(|(i, _)| doc.blocks[*i].kind == Kind::Code);
+    let mut text = parts.into_iter().map(|(_, text)| text).collect::<Vec<_>>().join("\n");
+    if !trailing_code { text.truncate(text.trim_end_matches('\n').len()); }
     text
 }
 
@@ -1006,6 +1006,11 @@ fn block_text(doc: &Doc, index: usize, point: Option<usize>, mut suffix: impl Fn
     -> (String, Option<(usize, bool)>)
 {
     let block = &doc.blocks[index];
+    if block.kind == Kind::Code {
+        let text = block.text();
+        let mapped = point.filter(|&offset| text.is_char_boundary(offset)).map(|offset| (offset, false));
+        return (text, mapped);
+    }
     let (first, continuation) = match block.kind {
         Kind::Quote => ("> ".to_owned(), "> ".to_owned()),
         Kind::Bullet | Kind::Ordered => {
@@ -1128,7 +1133,8 @@ fn legacy_text_parts(doc: &Doc) -> Vec<(usize, String)> {
     while i < bl.len() {
         let b = &bl[i];
         let part = match &b.kind {
-            Kind::Para | Kind::Code | Kind::Heading(_) => runs_text(&b.runs),
+            Kind::Code => b.text(),
+            Kind::Para | Kind::Heading(_) => runs_text(&b.runs),
             Kind::Quote => runs_text(&b.runs).split('\n').map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
             Kind::Bullet | Kind::Ordered => {
                 let pad = "   ".repeat(b.indent as usize);
@@ -1162,6 +1168,22 @@ fn legacy_text_parts(doc: &Doc) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_projects_literal_text_even_when_the_runs_have_links() {
+        let url = "https://example.test/docs";
+        let code = "    Open the docs\n\tContinue\n";
+        let linked = Marks { link: Some(url.into()), ..Marks::default() };
+        let doc = Doc { blocks: vec![
+            Block::with_text(Kind::Para, "Docs", linked.clone()),
+            Block::with_text(Kind::Code, code, linked),
+        ] };
+        for rich in [false, true] {
+            let _mode = crate::compose::RichEditorScope::for_mode(rich);
+            assert_eq!(to_text(&doc), format!("Docs <{url}>\n{code}"));
+            assert_eq!(projected_offset(&doc, 1, code.len()), Some((code.len(), false)));
+        }
+    }
 
     fn texts(b: &[Block]) -> Vec<String> { b.iter().map(|x| x.text()).collect() }
 
@@ -1874,17 +1896,19 @@ fn import_message(h: &str, omit_quotes: bool) -> Vec<Block> {
     // a forward's original comes first: it can hold blockquotes of its own
     // the marks carry this installation's secret: the first open and the last close are the composer's
     let preserve_empty_tail = crate::compose::rich_editor_enabled();
-    let import_part = |part: &str| parse_blocks(part, false, omit_quotes);
+    // An exported draft represents real blank lines with explicit paragraphs on both
+    // sides of the quote. Parse the fragments with the same spacing as the whole draft.
+    let preserve_spacing = preserve_empty_tail && !omit_quotes && h.trim_start().starts_with(BODY_WRAPPER);
+    let import_part = |part: &str| parse_blocks(part, preserve_spacing, omit_quotes);
     let (fo, fc) = (fwd_open(), fwd_close());
     if let (Some(a), Some(b)) = (h.find(&fo), h.rfind(&fc)) {
         if a + fo.len() <= b {
             let inner = h[a + fo.len()..b].trim();
             let inner = inner.strip_prefix("<div>").and_then(|i| i.strip_suffix("</div>")).unwrap_or(inner).to_string();
             let mut blocks = import_part(&h[..a]);
-            while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
             blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false).0, html: inner, open: true, cite: false }));
             let tail = import_part(&h[b + fc.len()..]);
-            if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
+            if preserve_spacing || !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
             return blocks;
         }
     }
@@ -1910,12 +1934,11 @@ fn import_message(h: &str, omit_quotes: bool) -> Vec<Block> {
     let om = open_mark();
     let open = head.ends_with(&om);
     let mut blocks = import_part(head.strip_suffix(om.as_str()).unwrap_or(head));
-    while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
     if let Some(t) = attr.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) { blocks.push(Block::para(&t)); }
     let inner = h[inner_start..end].to_string();
     blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false).0, html: inner, open, cite: true }));
     let tail = import_part(&h[after..]);
-    if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
+    if preserve_spacing || !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
     blocks
 }
 

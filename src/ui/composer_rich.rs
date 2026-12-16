@@ -26,7 +26,7 @@ use mdshared_ui::{
 
 use crate::rte::{
     editor::{EditKind, Editor},
-    model::{Align, Block, Doc, ImageData, Kind, Pos, Sel},
+    model::{Align, Block, Doc, ImageData, ImageSize, Kind, Pos, Sel},
     quote::clean,
 };
 
@@ -169,6 +169,7 @@ struct Row {
 
 pub(super) struct Frame {
     rows: Vec<Row>,
+    pub(super) images: Vec<(usize, Rect, Option<ImageSize>)>,
     pub(super) caret: Rect,
     pub(super) candidate: Option<Rect>,
     /// Where a reply's "•••" pill goes: under the text (folded quote) or under the open quote.
@@ -272,6 +273,9 @@ impl SelectionUnit {
 }
 
 const QUOTE_INSET: f32 = 12.0;
+const CODE_PAD_X: f32 = 13.0;
+const CODE_PAD_Y: f32 = 8.0;
+const CONTENT_MAX: f32 = 680.0;
 
 pub(super) struct RichBody {
     pub(super) editor: Editor,
@@ -438,6 +442,29 @@ impl RichBody {
         }
     }
 
+    pub(super) fn select_image(&mut self, index: usize) -> bool {
+        if !matches!(self.editor.doc.blocks.get(index).map(|b| &b.kind), Some(Kind::Image(_))) { return false; }
+        self.editor.select(Pos::new(index + 1, 0), Pos::new(index, 0));
+        self.reveal = false;
+        true
+    }
+
+    pub(super) fn selected_image(&self) -> Option<usize> {
+        let start = self.editor.sel.start();
+        let end = self.editor.sel.end();
+        (matches!(self.editor.doc.blocks[start.b].kind, Kind::Image(_))
+            && end == Pos::new(start.b + 1, 0)).then_some(start.b)
+    }
+
+    pub(super) fn place_drop(&mut self, gfx: &mut Gfx, area: Area, (x, y): (f32, f32)) -> bool {
+        let Some(style) = self.style.map(|style| Style { area, ..style }) else { return false; };
+        let (index, _, at) = self.hit(gfx, style, x, y);
+        self.move_to(index, at, false, None);
+        true
+    }
+
+    pub(super) fn keep_scroll(&mut self) { self.reveal = false; }
+
     pub(super) fn spelling_quote_regions(&self) -> Arc<[String]> {
         self.projected.quote_regions.get_or_init(|| crate::rte::spell::document_quote_regions(&self.editor.doc).collect()).clone()
     }
@@ -537,7 +564,7 @@ impl RichBody {
     pub(super) fn begin_test_ime(&mut self) {
         let preedit = mdshared_ui::textfield::Preedit::new("かな".into(), None);
         let outcome = self.ime.preedit(preedit, self.ime_site());
-        assert_eq!(self.ime_outcome(outcome), Outcome::Redraw);
+        assert_eq!(self.ime_outcome(outcome, EditKind::Other), Outcome::Redraw);
     }
 
     pub(super) fn discard_ime(&mut self) {
@@ -609,7 +636,7 @@ impl RichBody {
         (block as u64, selected.start - base..selected.end - base)
     }
 
-    fn ime_outcome(&mut self, outcome: ImeOutcome) -> Outcome {
+    fn ime_outcome(&mut self, outcome: ImeOutcome, kind: EditKind) -> Outcome {
         match outcome {
             ImeOutcome::Composing => {
                 self.reveal = true;
@@ -622,7 +649,7 @@ impl RichBody {
             ImeOutcome::Committed { block, replace, text } => {
                 self.layouts.end_composition();
                 let base = self.projected.starts[block as usize];
-                if self.edit(base + replace.start..base + replace.end, &text, EditKind::Other, false) {
+                if self.edit(base + replace.start..base + replace.end, &text, kind, false) {
                     Outcome::Edited
                 } else {
                     Outcome::Redraw
@@ -652,7 +679,18 @@ impl RichBody {
     }
 
     fn row_left(&self, style: Style, index: usize, layout: &RichBlock) -> f32 {
+        if self.in_code(index) { return CODE_PAD_X; }
         if layout.base_rtl() { 0.0 } else { self.row_gutter(style, index) }
+    }
+
+    fn in_code(&self, index: usize) -> bool { self.editor.doc.blocks[index].kind == Kind::Code }
+
+    fn row_pad_y(&self, index: usize) -> f32 { if self.in_code(index) { CODE_PAD_Y } else { 0.0 } }
+
+    fn row_width(&self, style: Style, index: usize) -> f32 {
+        let room = style.area.rect.w - 8.0;
+        if self.in_code(index) { (room.min(CONTENT_MAX) - 2.0 * CODE_PAD_X).max(1.0) }
+        else { (room - self.row_gutter(style, index)).max(1.0) }
     }
 
     fn row_size(&self, style: Style, index: usize) -> f32 {
@@ -660,6 +698,7 @@ impl RichBody {
             Kind::Heading(1) => 24.0 / 14.0,
             Kind::Heading(2) => 20.0 / 14.0,
             Kind::Heading(_) => 17.0 / 14.0,
+            Kind::Code => 13.0 / 14.0,
             _ => 1.0,
         };
         style.area.size * ratio
@@ -683,9 +722,10 @@ impl RichBody {
         let heading = matches!(paragraph.kind, Kind::Heading(_));
         let mask = ghost.is_some_and(|ghost| ghost.mask);
         let (ink, link) = if mask { ([0; 3], [0; 3]) } else { (style.colors.text, style.link) };
-        let base = BlockStyle::new(self.row_size(style, index), ink, link)
+        let mut base = BlockStyle::new(self.row_size(style, index), ink, link)
             .line_height(if heading { 1.3 } else { super::composer::BODY_LINE })
             .align(align);
+        if self.in_code(index) { base = base.mono().line_height(1.45); }
         let mut spans = Vec::new();
         let mut stamp = DefaultHasher::new();
         for b in index..=end {
@@ -737,7 +777,7 @@ impl RichBody {
                 at = next;
             }
         }
-        let width = (style.area.rect.w - 8.0 - self.row_gutter(style, index)).max(1.0);
+        let width = self.row_width(style, index);
         if let Some(ghost) = ghost {
             let mut full = self.projected.text[range.clone()].to_string();
             full.insert_str(ghost.at, ghost.text);
@@ -790,21 +830,21 @@ impl RichBody {
         let ink = style.colors.placeholder;
         match self.quote_layout(gfx, style, index, ink) {
             Some(quote) => quote.height(),
-            None => self.layout_row(gfx, style, index).0.height(),
+            None => self.layout_row(gfx, style, index).0.height() + 2.0 * self.row_pad_y(index),
         }
     }
 
     fn height(&self, style: Style, i: usize) -> f32 {
         self.heights[i].unwrap_or_else(|| {
             if let Kind::Image(image) = &self.editor.doc.blocks[i].kind {
-                return fit_image_preview(image.width.max(96), image.height.max(96), style.area.rect.w).1 + self.image_row_spacing(image);
+                return fitted_image_size(image, (3, 1), style.area.rect.w).1 + self.image_row_spacing(image);
             }
             let text = &self.projected.text[self.projected.range(i)];
             let size = self.row_size(style, i);
-            let chars_per_line = ((style.area.rect.w - 8.0 - self.row_gutter(style, i)) / (size * 0.55)).max(1.0);
+            let chars_per_line = (self.row_width(style, i) / (size * 0.55)).max(1.0);
             let lines =
                 text.split('\n').map(|line| (line.len() as f32 / chars_per_line).ceil().max(1.0)).sum::<f32>();
-            lines * size * super::composer::BODY_LINE
+            lines * size * super::composer::BODY_LINE + 2.0 * self.row_pad_y(i)
         })
     }
 
@@ -849,7 +889,7 @@ impl RichBody {
     }
 
     fn reveal_line(&mut self, index: usize, line: Rect, area: Rect) {
-        let top = self.tops[index] + line.y;
+        let top = self.tops[index] + self.row_pad_y(index) + line.y;
         if top < self.scroll {
             self.scroll = top;
         } else if top + line.h > self.scroll + area.h {
@@ -866,7 +906,7 @@ impl RichBody {
             self.reveal = true;
         }
         let composition = self.composition_rows().map(|(start, end)| {
-            let height = self.layout_row(gfx, style, start).0.height();
+            let height = self.layout_row(gfx, style, start).0.height() + 2.0 * self.row_pad_y(start);
             (start, end, height)
         });
         let (index, caret) = self.caret();
@@ -923,11 +963,12 @@ impl RichBody {
         let selected = self.selection();
         let (index, caret) = self.caret();
         let active = self.layout_row(p.gfx, style, index).0;
-        let y = view.y + self.tops[index] - self.scroll;
+        let y = view.y + self.tops[index] + self.row_pad_y(index) - self.scroll;
         let active_x = view.x + self.row_left(style, index, &active);
         let rect = translate(active.caret_rect(caret), active_x, y);
         let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, active_x, y)), view);
         let mut rows = Vec::new();
+        let mut images = Vec::new();
         let (selection_pal, hc) = super::selection::palette(palette, hc);
         let colors = BlockColors::from_palette(palette).high_contrast(&selection_pal, hc);
         for i in self.row_at(self.scroll)..self.heights.len() {
@@ -939,6 +980,7 @@ impl RichBody {
                 continue;
             }
             let (layout, range) = self.layout_row(p.gfx, style, i);
+            let y = y + self.row_pad_y(i);
             let x = view.x + self.row_left(style, i, &layout);
             let gutter = self.row_gutter(style, i);
             let rtl = layout.base_rtl();
@@ -957,6 +999,12 @@ impl RichBody {
                 Kind::Quote => {
                     let bx = if rtl { edge + 7.0 } else { edge - 10.0 };
                     p.fill(Rect::new(bx, y, 2.0, layout.height()), palette.muted);
+                }
+                Kind::Code => {
+                    let rect = Rect::new(view.x, y - CODE_PAD_Y, (view.w - 8.0).min(CONTENT_MAX),
+                        layout.height() + 2.0 * CODE_PAD_Y - 3.0);
+                    let fill = mdshared_ui::gfx::mix(palette.page, palette.text, 0.05);
+                    p.frame(rect, super::tokens::RADIUS_CARD, fill, palette.line);
                 }
                 _ => {}
             }
@@ -1000,6 +1048,7 @@ impl RichBody {
                 let (w, h) = image_preview_size(&image, view.w);
                 let failed = self.image_failure(&image).is_some();
                 let rect = Rect::new(x, y + if failed { 24.0 } else { 2.0 }, w, h);
+                images.push((i, rect, ImageSize::from_width(image.width)));
                 let all = self.editor.sel.start() <= Pos::new(i, 0) && self.editor.sel.end() >= Pos::new(i + 1, 0);
                 let radius = super::tokens::RADIUS_SM;
                 if all { p.rbox(rect.inset(-1.0), radius, palette.accent); }
@@ -1029,7 +1078,7 @@ impl RichBody {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
         }
         p.restore(clip);
-        Frame { rows, caret: rect, candidate, pill_y }
+        Frame { rows, images, caret: rect, candidate, pill_y }
     }
 
     fn bars(&self, view: Rect) -> Option<(Rect, Rect)> {
@@ -1045,7 +1094,7 @@ impl RichBody {
         let (layout, _) = self.layout_row_with_ghost(p.gfx, style, index, Some(ghost));
         let view = style.area.rect;
         let x = view.x + self.row_left(style, index, &layout);
-        let y = view.y + self.tops[index] - self.scroll;
+        let y = view.y + self.tops[index] + self.row_pad_y(index) - self.scroll;
         let ranges: Vec<_> = shown.char_indices().filter(|(_, ch)| !ch.is_whitespace()).map(|(at, ch)| {
             let start = caret.offset + at;
             start..start + ch.len_utf8()
@@ -1085,7 +1134,7 @@ impl RichBody {
         let dy = y.clamp(view.y, view.bottom()) - view.y + self.scroll;
         let index = self.row_at(dy);
         let block = self.layout_row(gfx, style, index).0;
-        let at = block.hit_test(x - view.x - self.row_left(style, index, &block), dy - self.tops[index]);
+        let at = block.hit_test(x - view.x - self.row_left(style, index, &block), dy - self.tops[index] - self.row_pad_y(index));
         (index, block, at)
     }
 
@@ -1167,12 +1216,12 @@ impl RichBody {
                 self.prepare(gfx, style);
                 let x = self.row_left(style, index, &layout) + layout.caret_rect(caret).x;
                 goal = Some(x);
-                let y = self.tops[index] + layout.caret_rect(caret).y;
+                let y = self.tops[index] + self.row_pad_y(index) + layout.caret_rect(caret).y;
                 let dy = if *name == KeyName::PageUp { -style.area.rect.h } else { style.area.rect.h };
                 let y = (y + dy).clamp(0.0, self.content_height());
                 let other = self.row_at(y);
                 let layout = self.layout_row(gfx, style, other).0;
-                let hit = layout.hit_test(x - self.row_left(style, other, &layout), y - self.tops[other]);
+                let hit = layout.hit_test(x - self.row_left(style, other, &layout), y - self.tops[other] - self.row_pad_y(other));
                 Some((other, hit))
             }
             _ => None,
@@ -1279,6 +1328,11 @@ impl RichBody {
         if !clipboard_can_paste(crate::platform::clipboard_formats(), plain) { return Outcome::Taken; }
         with_clipboard(|clipboard| {
             if !plain {
+                if self.editor.focus_block().kind == Kind::Code {
+                    if let Ok(text) = clipboard.get_text() {
+                        if !text.is_empty() { return self.paste_plain(&text); }
+                    }
+                }
                 let html = clipboard.get().html().ok();
                 if let Some(html) = html.as_deref().filter(|html| html.len() <= MAX_CLIPBOARD_HTML) {
                     if self.paste_html(html) { return Outcome::Edited; }
@@ -1311,7 +1365,7 @@ impl RichBody {
                 return true;
             }
             if block.kind.is_atomic() { return false; }
-            if !matches!(block.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote) {
+            if !matches!(block.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote | Kind::Code) {
                 block.kind = Kind::Para;
             }
             block.signature = false;
@@ -1329,6 +1383,10 @@ impl RichBody {
             return false;
         }
         if !has_image && blocks.iter().all(Block::is_empty) { return false; }
+        if !has_image && self.editor.focus_block().kind == Kind::Code {
+            let text = blocks.iter().map(Block::text).collect::<Vec<_>>().join("\n");
+            return self.paste_plain(&text) == Outcome::Edited;
+        }
         if has_image {
             let mut content = blocks.iter().filter(|b| b.kind.is_atomic() || !b.is_empty());
             if let Some(Block { kind: Kind::Image(image), .. }) = content.next() {
@@ -1401,6 +1459,11 @@ impl RichBody {
                 self.changed();
                 Outcome::Edited
             }
+            Some(Tab) if !mods.ctrl && !mods.control && !mods.alt && !mods.shift
+                && self.editor.focus_block().kind == Kind::Code =>
+            {
+                edit_outcome(self.edit(self.selection(), "    ", EditKind::Typing, false))
+            }
             _ if types_text(mods) => key
                 .text
                 .as_deref()
@@ -1451,9 +1514,16 @@ impl RichBody {
         event: &Event,
     ) -> Outcome {
         let focused = focused && !matches!(event, Event::Focus(false));
+        let kind = if matches!(event, Event::Text(text) if text.chars().count() == 1)
+            && !self.composing() && self.editor.sel.is_collapsed()
+        {
+            EditKind::Typing
+        } else {
+            EditKind::Other
+        };
         let ime_at = self.ime_site();
         let ime = self.ime.on_event(cx, focused, event, ime_at);
-        let ime = self.ime_outcome(ime);
+        let ime = self.ime_outcome(ime, kind);
         if ime.taken() {
             cx.request_redraw(area.rect);
             if focused || matches!(event, Event::Text(_) | Event::Preedit(_) | Event::ImeDisabled) {
@@ -1582,15 +1652,16 @@ fn paste_plain_shortcut(key: &KeyPress) -> bool {
 }
 
 fn image_preview_size(image: &ImageData, room: f32) -> (f32, f32) {
-    let (w, h) = if image.width > 0 && image.height > 0 { (image.width, image.height) }
-        else { crate::rte::image_dims(image).unwrap_or((96, 32)) };
-    fit_image_preview(w, h, room)
+    let dimensions = crate::rte::image_dims(image)
+        .or_else(|| (image.width > 0 && image.height > 0).then_some((image.width, image.height)))
+        .unwrap_or((3, 1));
+    fitted_image_size(image, dimensions, room)
 }
 
-fn fit_image_preview(w: u32, h: u32, room: f32) -> (f32, f32) {
-    let (w, h) = (w as f32, h as f32);
-    let scale = 1.0f32.min((room - 8.0).max(1.0) / w).min(144.0 / h);
-    (w * scale, h * scale)
+fn fitted_image_size(image: &ImageData, (w, h): (u32, u32), room: f32) -> (f32, f32) {
+    let desired = if image.width == 0 { ImageSize::Medium.width() } else { image.width };
+    let width = (desired as f32).min((room - 12.0).max(1.0));
+    (width, width * h as f32 / w as f32)
 }
 
 /// This toolkit pin omits Insert from KeyName. Route its two clipboard chords as their
@@ -1699,7 +1770,7 @@ mod tests {
     fn a_programmatic_edit_requests_native_ime_cancel_once() {
         let mut body = RichBody::new(Doc::from_text("original"));
         let composing = body.ime.preedit(Preedit::new("かな".into(), None), body.ime_site());
-        body.ime_outcome(composing);
+        body.ime_outcome(composing, EditKind::Other);
         assert!(body.composing());
         assert!(!body.take_ime_cancel());
         assert!(body.replace(0..8, "replacement"));
@@ -1756,6 +1827,35 @@ mod tests {
         assert_eq!(editing_shortcut(&paste), Some(MenuAction::Paste));
         assert_ne!(editing_shortcut(&plain), editing_shortcut(&paste));
         assert!(paste_plain_shortcut(&plain));
+    }
+
+    #[test]
+    fn code_keys_and_paste_keep_literal_whitespace_and_switch_back_to_body() {
+        use crate::ui::composer_format::{style_label, Format};
+        use mdshared_ui::keys::Mods;
+        let mut body = RichBody::new(Doc::default());
+        let mut gfx = Gfx::new();
+        let style = style();
+        for ch in ['`', '`', '`', ' '] {
+            let key = KeyPress { name: Some(KeyName::Char(ch)), text: Some(ch.to_string()), mods: Mods::default(), repeat: false };
+            assert_eq!(body.key(&mut gfx, style, &key), Outcome::Edited);
+        }
+        assert_eq!(style_label(&body.editor), "Code");
+        assert_eq!(body.paste_plain("  if x < y {\r\n\treturn x;"), Outcome::Edited);
+        for name in [KeyName::Enter, KeyName::Tab] {
+            let key = KeyPress { name: Some(name), text: None, mods: Mods::default(), repeat: false };
+            assert_eq!(body.key(&mut gfx, style, &key), Outcome::Edited);
+        }
+        assert!(body.paste_html("<pre>literal &amp; spaces  \n</pre>"));
+        let expected = "  if x < y {\n\treturn x;\n\t    literal & spaces  \n";
+        assert_eq!(body.editor.focus_block().text(), expected);
+        assert_eq!(crate::rte::html::to_text(&body.full_doc()), expected);
+        let blocks = crate::rte::html::import(&crate::rte::html::export(&body.full_doc()));
+        assert_eq!(blocks[0].kind, Kind::Code);
+        assert_eq!(blocks[0].text(), expected);
+        assert!(body.apply_format(|e| Format::Heading(0).apply(e)));
+        assert_eq!(style_label(&body.editor), "Body");
+        assert_eq!(body.editor.focus_block().text(), expected);
     }
 
     #[test]
@@ -1873,7 +1973,7 @@ mod tests {
         let mut body = RichBody::new(Doc::from_text("abc\ndef\nghi"));
         body.select(1..6);
         let composing = body.ime.preedit(Preedit::new("かな".into(), Some((0, 3))), body.ime_site());
-        assert_eq!(body.ime_outcome(composing), Outcome::Redraw);
+        assert_eq!(body.ime_outcome(composing, EditKind::Other), Outcome::Redraw);
         assert_eq!(body.composition_rows(), Some((0, 1)));
         assert_eq!(body.text(), "abc\ndef\nghi");
         assert!(!body.editor.can_undo());
@@ -1884,16 +1984,16 @@ mod tests {
         assert!(layout.is_composed());
         assert!(layout.ime_area().is_some());
         let canceled = body.ime.cancel();
-        assert_eq!(body.ime_outcome(canceled), Outcome::Redraw);
+        assert_eq!(body.ime_outcome(canceled, EditKind::Other), Outcome::Redraw);
         assert_eq!(body.selection(), 1..6);
         assert!(!body.editor.can_undo());
 
         let composing = body.ime.preedit(Preedit::new("かな".into(), None), body.ime_site());
-        body.ime_outcome(composing);
+        body.ime_outcome(composing, EditKind::Other);
         let ended = body.ime.preedit(None, body.ime_site());
-        body.ime_outcome(ended);
+        body.ime_outcome(ended, EditKind::Other);
         let committed = body.ime.commit("仮名", body.ime_site());
-        assert_eq!(body.ime_outcome(committed), Outcome::Edited);
+        assert_eq!(body.ime_outcome(committed, EditKind::Other), Outcome::Edited);
         assert_eq!(body.text(), "a仮名f\nghi");
         assert_eq!(body.menu(MenuAction::Undo), Outcome::Edited);
         assert_eq!(body.text(), "abc\ndef\nghi");
