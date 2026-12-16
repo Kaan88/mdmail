@@ -4475,7 +4475,9 @@ impl Page {
                 let forced_segments = key == "density";
                 let forced_dropdown = self.tab_id() == settings::page::COMPOSING && composing::DROPDOWNS.contains(&key);
                 let natural_dropdown = !forced_segments && (row.options.len() > 4 || segments > 330.0);
-                let dropdown = select && (forced_dropdown || natural_dropdown || segments + 32.0 > width || key == "readReceiptResponse");
+                // the segments and their 4 px frame inside the row's padding, in the card's 1 px edges
+                let segments_fit = segments + 4.0 <= width - 2.0 - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X;
+                let dropdown = select && (forced_dropdown || natural_dropdown || !segments_fit || key == "readReceiptResponse");
                 let control = if dropdown { dropdown_w } else if select { segments + 4.0 }
                     else if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
                 let indent = if catalog::dependency(key).is_some() { 16.0 } else { 0.0 };

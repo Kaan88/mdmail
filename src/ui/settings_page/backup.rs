@@ -599,7 +599,9 @@ mod tests {
 
                         // nothing is cut short: a label, a help line and a choice either fit their row or wrap
                         let mut measure = mdshared_text::Bitmap::new(1, 1);
-                        let mut mp = Painter::new(&mut measure, &mut gfx, 1.0);
+                        // at the page's scale: text is measured and drawn there, and a font with
+                        // size-dependent tracking (macOS's) is not as wide at 1.5x as 1.5 times its width at 1x
+                        let mut mp = Painter::new(&mut measure, &mut gfx, zoom);
                         for (i, row) in page.rows.iter().enumerate() {
                             if !matches!(row.kind.as_str(), "toggle" | "select" | "password" | "button" | "details") { continue; }
                             let Some(fi) = page.form_index(i) else { continue };
