@@ -5620,6 +5620,69 @@ mod tests {
     }
 
     #[test]
+    fn storage_statement_icon_ink_bounds_cover_cloud_and_monitor() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id(settings::page::CALENDAR));
+
+        for (sync_on, expected_icon, expected_text) in [
+            (true, crate::ui::icons::CLOUD, "Saved with your account, synced to your devices."),
+            (false, crate::ui::icons::MONITOR, "Kept on this computer."),
+        ] {
+            Settings::put(crate::device_sync::ENABLED, Some(json!(sync_on)));
+            page.load();
+            assert_eq!(
+                page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
+                Some((expected_icon, expected_text)),
+            );
+            for dark in [false, true] {
+                let pal = super::super::metrics::Colours::new(dark).pal;
+                let bg = [pal.page[2], pal.page[1], pal.page[0], 255];
+                for size in ["medium", "xx-large"] {
+                    let mut m = Metrics::DEFAULT;
+                    m.apply_readability(&Settings::with_prefs(json!({"fontSize": size}).as_object().unwrap().clone()));
+                    let (w, h) = (560u32, 480u32);
+                    let mut bmp = mdshared_text::Bitmap::new(w, h);
+                    bmp.clear(pal.page);
+                    page.draw_page(
+                        &mut Painter::new(&mut bmp, &mut gfx, 1.0),
+                        &pal,
+                        Rect::new(0.0, 0.0, w as f32, h as f32),
+                        &m,
+                        false,
+                        &mut Animator::new(),
+                    );
+                    let zoom = m.text_scale;
+                    let stmt = page.storage_rect;
+                    let text_rect = page.storage_text_rect;
+                    let x0 = (stmt.x.floor().max(0.0) as usize).min(w as usize);
+                    let x1 = (text_rect.x.floor().max(0.0) as usize).min(w as usize);
+                    let y0 = (stmt.y.floor().max(0.0) as usize).min(h as usize);
+                    let y1 = (stmt.bottom().ceil().max(0.0) as usize).min(h as usize);
+                    let (mut ix0, mut iy0, mut ix1, mut iy1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+                    let mut ink = 0usize;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let off = (y * w as usize + x) * 4;
+                            if bmp.pixels[off..off + 4] != bg {
+                                ix0 = ix0.min(x); iy0 = iy0.min(y);
+                                ix1 = ix1.max(x); iy1 = iy1.max(y);
+                                ink += 1;
+                            }
+                        }
+                    }
+                    assert!(ink > 0, "sync={sync_on} dark={dark} {size}: no ink in storage statement icon area");
+                    let iw = (ix1 - ix0 + 1) as f32 / zoom;
+                    let ih = (iy1 - iy0 + 1) as f32 / zoom;
+                    assert!(iw >= 9.0, "sync={sync_on} dark={dark} {size}: icon ink width {iw:.2}px too narrow (expected full icon >= 9px, ink_px={ink})");
+                    assert!(ih >= 6.5, "sync={sync_on} dark={dark} {size}: icon ink height {ih:.2}px too short (expected >= 6.5px, ink_px={ink})");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn saved_ai_note_text_changes_the_rendered_action_help() {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(true, settings::Account::default());
