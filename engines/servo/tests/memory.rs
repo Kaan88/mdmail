@@ -181,6 +181,29 @@ fn sample_mem() -> MemSample {
 }
 
 fn settled_sample(label: &str, base: MemSample) -> MemSample {
+    // Decommit free heap pages before measuring the whole process, as with malloc_trim.
+    #[cfg(windows)]
+    let before = {
+        #[repr(C)]
+        struct HeapOptimizeResourcesInformation {
+            version: u32,
+            flags: u32,
+        }
+        const HEAP_OPTIMIZE_RESOURCES: u32 = 3;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn HeapSetInformation(heap: *mut c_void, class: u32, info: *const c_void, size: usize) -> i32;
+        }
+
+        let before = sample_mem();
+        let info = HeapOptimizeResourcesInformation { version: 1, flags: 0 };
+        // SAFETY: a null handle selects all process heaps and the buffer has the documented layout.
+        let ok = unsafe {
+            HeapSetInformation(std::ptr::null_mut(), HEAP_OPTIMIZE_RESOURCES, (&raw const info).cast(), size_of_val(&info))
+        };
+        assert_ne!(ok, 0, "HeapOptimizeResources failed: {}", std::io::Error::last_os_error());
+        before
+    };
     // Free pages in glibc arenas still count as private RSS. Record both sides
     // of the trim in this test process only. Live allocations cannot be trimmed.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -192,7 +215,7 @@ fn settled_sample(label: &str, base: MemSample) -> MemSample {
         before
     };
     let after = log_step(label, base);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(windows, all(target_os = "linux", target_env = "gnu")))]
     {
         // Keep the allocator evidence visible even when CI captures successful tests.
         let _ = writeln!(std::io::stderr(),
@@ -348,9 +371,8 @@ fn check_growth(views: usize, drops: &[MemSample]) {
         assert!(private < 620.0, "8-view post-drop private memory {private:.1} MiB exceeded 620 MiB");
     }
 
-    // Windows private commit includes free space in the heap and WARP's caches.
-    // Stylo uses the default process heap. Check its outstanding allocations and
-    // keep the process-wide cap above for memory outside that heap.
+    // The default heap accounts for Stylo. The private-growth check also covers
+    // other heaps, WARP allocations and direct virtual memory commits.
     let early_heap = early.iter().map(|m| m.allocated_heap_mib).collect::<Option<Vec<_>>>();
     let late_heap = late.iter().map(|m| m.allocated_heap_mib).collect::<Option<Vec<_>>>();
     if let (Some(early_heap), Some(late_heap)) = (early_heap, late_heap) {
@@ -361,9 +383,32 @@ fn check_growth(views: usize, drops: &[MemSample]) {
             "{views} views allocated heap: {early_heap:.1} -> {late_heap:.1} ({growth:+.1} MiB)");
         assert!(growth < WINDOWS_HEAP_GROWTH_LIMIT_MIB,
             "{views}-view post-drop allocated heap growth {growth:+.1} MiB exceeded {WINDOWS_HEAP_GROWTH_LIMIT_MIB} MiB");
-    } else {
-        assert!(private_growth < 25.0, "{views}-view post-drop private growth {private_growth:+.1} MiB exceeded limit");
     }
+    assert!(private_growth < 25.0, "{views}-view post-drop private growth {private_growth:+.1} MiB exceeded 25 MiB");
+}
+
+fn open_batch(api: &abi::Api, views: usize, cycle: usize) -> Vec<(u64, u64)> {
+    let mut batch = Vec::with_capacity(views);
+    for slot in 0..views {
+        let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
+        let v = unsafe { (api.view_new)(w, h, 1.0) };
+        assert_ne!(v, 0, "view {slot} of {views} in cycle {cycle}");
+        let html = card_html(views * 1000 + cycle * 10 + slot);
+        let serial = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
+        batch.push((v, serial));
+    }
+    if views == 8 {
+        assert_eq!(unsafe { (api.view_new)(800, 400, 1.0) }, 0, "ninth view refused");
+    }
+    wait_views(api, &batch, Duration::from_secs(60));
+    batch
+}
+
+fn drop_batch(api: &abi::Api, batch: Vec<(u64, u64)>) {
+    for (view, _) in batch {
+        unsafe { (api.view_drop)(view) };
+    }
+    let _ = spin_for(api, Duration::from_secs(2));
 }
 
 #[test]
@@ -469,12 +514,23 @@ fn profile_private_memory_lifecycle() {
     unsafe { (api.view_drop)(vd) };
     let _ = spin_for(api, Duration::from_millis(500));
 
+    // Warm the full Windows pool before taking the teardown baseline. Both samples
+    // then include the same eight idle graphics devices.
+    let warmed_contexts = if cfg!(windows) {
+        drop_batch(api, open_batch(api, 8, 0));
+        assert_eq!(mdmail_servo::engine::idle_pool_size(), Some(8), "warm-up must return the full pool");
+        8
+    } else {
+        0
+    };
+    let before_multi_view = settled_sample("before_multi_view", m_start);
+
     // Exercise the normal card pool, overflow and the hard cap in the same process.
     let seven_view_cycles = std::env::var("MDMAIL_SERVO_MEMORY_7_VIEW_CYCLES")
         .map(|value| value.parse::<usize>().expect("parse 7-view cycle count"))
         .unwrap_or(24);
     assert!(seven_view_cycles >= 24, "the 7-view profile requires at least 24 cycles");
-    let mut prev = m_start;
+    let mut prev = before_multi_view;
     for views in [4, 7, 8] {
         let cycles = match views {
             4 => 5,
@@ -483,25 +539,10 @@ fn profile_private_memory_lifecycle() {
         };
         let mut drops = Vec::with_capacity(cycles);
         for cycle in 1..=cycles {
-            let mut batch = Vec::new();
-            for slot in 0..views {
-                let (w, h) = if slot == 0 { (900, 700) } else { (800, 400) };
-                let v = unsafe { (api.view_new)(w, h, 1.0) };
-                assert_ne!(v, 0, "view {slot} of {views} in cycle {cycle}");
-                let html = card_html(views * 1000 + cycle * 10 + slot);
-                let serial = unsafe { (api.load)(v, html.as_ptr(), html.len()) };
-                batch.push((v, serial));
-            }
-            if views == 8 {
-                assert_eq!(unsafe { (api.view_new)(800, 400, 1.0) }, 0, "ninth view refused");
-            }
-            wait_views(api, &batch, Duration::from_secs(60));
+            let batch = open_batch(api, views, cycle);
             let live = log_step(&format!("cycle{cycle}_{views}views_live"), prev);
-            for (v, _) in batch {
-                unsafe { (api.view_drop)(v) };
-            }
-            let _ = spin_for(api, Duration::from_secs(2));
-            assert_eq!(mdmail_servo::engine::idle_pool_size(), Some(views),
+            drop_batch(api, batch);
+            assert_eq!(mdmail_servo::engine::idle_pool_size(), Some(views.max(warmed_contexts)),
                 "cycle {cycle}: every context must be exclusively pooled at 1x1");
             prev = settled_sample(&format!("cycle{cycle}_{views}views_dropped"), live);
             drops.push(prev);
@@ -541,14 +582,13 @@ fn profile_private_memory_lifecycle() {
     }
     unsafe { (api.view_drop)(main_v) };
     let _ = spin_for(api, Duration::from_millis(800));
-    let m_final = settled_sample("final_all_views_dropped", m_after_30);
-    // The active WARP device can hold onto private commit across reloads. Compare
-    // process commit after it has been pooled and trimmed in both samples.
-    if heap_growth.is_some() {
+    let m_final = settled_sample("final_all_views_dropped", before_multi_view);
+    // Compare settled private commit across the entire multi-view and reload workload.
+    if cfg!(windows) {
         assert!(
-            m_final.private_mib <= prev.private_mib + 40.0,
-            "30 sequential loads grew post-drop private memory unexpectedly ({:.1} -> {:.1} MiB)",
-            prev.private_mib,
+            m_final.private_mib <= before_multi_view.private_mib + 40.0,
+            "post-drop private memory grew unexpectedly ({:.1} -> {:.1} MiB)",
+            before_multi_view.private_mib,
             m_final.private_mib,
         );
     }
