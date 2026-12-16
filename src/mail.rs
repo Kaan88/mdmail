@@ -1057,25 +1057,36 @@ pub fn similar_members(id: &str) -> Option<Vec<Value>> {
     LIST.with(|l| { let l = l.borrow(); shown_group(&l, id).map(|g| g.into_iter().cloned().collect()) })
 }
 
-/// The messages of the shown group message `id` is in, each with its read state, sorted by id:
-/// what the reader compares with the stack it shows (`similar_follow`). None: not in a group.
-pub fn similar_state(id: &str) -> Option<Vec<(String, bool)>> {
+/// One member's part of a group's signature: its id and read state.
+fn member_sig(id: &str, unread: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    unread.hash(&mut h);
+    h.finish()
+}
+
+/// A signature of the shown group message `id` is in: its messages and their read state, in any
+/// order (summed, nothing allocated). What the reader compares with the stack it shows after every
+/// event (`similar_follow`). None: not in a group.
+pub fn similar_state(id: &str) -> Option<u64> {
     LIST.with(|l| {
         let l = l.borrow();
-        let mut ids: Vec<(String, bool)> = shown_group(&l, id)?.iter()
-            .map(|m| (m["id"].as_str().unwrap_or("").to_string(), crate::thread_rows::unread(m))).collect();
-        ids.sort();
-        Some(ids)
+        let g = &l.shown.groups[*l.shown.of.get(id)?];
+        let (mut sig, mut n) = (0u64, 0usize);
+        for m in g.iter().filter_map(|m| l.message(m)) {
+            sig = sig.wrapping_add(member_sig(m["id"].as_str().unwrap_or(""), crate::thread_rows::unread(m)));
+            n += 1;
+        }
+        (n > 1).then_some(sig)
     })
 }
 
 /// [`similar_state`] of a stack the reader made from `thread` (a [`similar_thread`]) for row `open`.
-pub fn stacked_state(open: &str, thread: &[Value]) -> Option<Vec<(String, bool)>> {
-    if !thread.iter().any(|m| m["__similar"] == true) { return None; }
-    let mut ids: Vec<(String, bool)> = thread.iter()
-        .map(|m| (crate::unified::same_source(open, m["id"].as_str().unwrap_or("")), crate::thread_rows::unread(m))).collect();
-    ids.sort();
-    Some(ids)
+pub fn stacked_state(open: &str, thread: &[Value]) -> Option<u64> {
+    if thread.len() < 2 || !thread.iter().any(|m| m["__similar"] == true) { return None; }
+    Some(thread.iter().fold(0u64, |sig, m| sig.wrapping_add(member_sig(
+        &crate::unified::same_source(open, m["id"].as_str().unwrap_or("")), crate::thread_rows::unread(m)))))
 }
 
 /// `ids` with each similar-emails group's row followed by the messages folded into it: what an
@@ -5377,6 +5388,18 @@ mod similar_tests {
         list.select_id("m6");
         list.rebuild(build_rows(&inbox(vec![pay("m6", 9, true), pay("m7", 8, true), other("o", 6)]), &on()));
         assert_eq!(selected(&list), Some(("m6".into(), Some(2))));
+        // a group that joins and splits again: the selection stays with the message the reader
+        // shows (m7's group), not with the row's first message (m6, pinned away again)
+        let mut pin6 = run();
+        pin6[0]["keywords"]["$pinned"] = json!(true);
+        list.replace(build_rows(&inbox(pin6.clone()), &on()));
+        list.select_id("m7");
+        list.open = Some("m7".into());
+        list.rebuild(build_rows(&inbox(run()), &on()));
+        assert_eq!(selected(&list), Some(("m6".into(), Some(3))), "m6 joined on top");
+        list.rebuild(build_rows(&inbox(pin6), &on()));
+        assert_eq!(selected(&list), Some(("m7".into(), Some(2))), "pinned away again: the reader's group");
+        list.open = None;
         // the next page extends the group at its older edge: still selected
         list.replace(build_rows(&inbox(vec![pay("m6", 9, true), pay("m7", 8, true)]), &on()));
         list.select_id("m6");
@@ -5557,7 +5580,7 @@ mod similar_tests {
         // a member leaves (archived from its card): out of date again
         LIST.with(|l| { l.borrow_mut().emails_mut().remove(2); });
         list_rows();
-        assert_eq!(similar_state("p1").unwrap().len(), 2);
+        assert_eq!(similar_members("p1").unwrap().len(), 2);
         // the last other member leaves: no group, the reader shows the message on its own
         LIST.with(|l| { l.borrow_mut().emails_mut().remove(1); });
         list_rows();
@@ -5566,7 +5589,7 @@ mod similar_tests {
         assert_eq!(similar_state("s"), None);
         LIST.with(|l| { l.borrow_mut().emails_mut().insert(2, pay("s0", 6, false)); });
         list_rows();
-        assert_eq!(similar_state("s").map(|v| v.len()), Some(2));
+        assert_eq!(similar_members("s").map(|v| v.len()), Some(2));
         forget_list();
     }
 

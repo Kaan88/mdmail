@@ -504,9 +504,14 @@ pub struct Rx {
     pub(super) menu_frozen: mail::Frozen,
     /// The similar-emails group the reader stacks (its messages with their read state,
     /// `mail::similar_state`): the stack follows the list when they change (`similar_follow`).
-    pub(super) group_shown: Option<Vec<(String, bool)>>,
+    pub(super) group_shown: Option<u64>,
     /// Enter opened a group's row: the keyboard goes into its cards once they show.
     pub(super) ring_on_open: Option<String>,
+    /// The reader scope a toolbar button's press began in (the press takes the ring away
+    /// before the click lands): the click acts in it (`reader_tool`).
+    pub(super) press_scope: Option<(Tool, ReaderScope)>,
+    /// The scope the reader's More menu was opened in (`more_menu`): its rows act in it.
+    pub(super) menu_scope: Option<ReaderScope>,
     /// The list's loaded length when the folded rows asked for the next page by themselves
     /// (`more_if_short`): asked once per length, so a page that does not advance stops it.
     pub(super) auto_more_at: Option<(u64, usize)>,
@@ -2184,57 +2189,131 @@ impl Shell {
     /// The state the toolbar's buttons act on and their tips name: the open message is
     /// (starred, unread, in Spam).
     pub(super) fn reader_tool_state(&self) -> (bool, bool, bool) {
-        let cur = self.targets(false);
-        let m = menu_message(&cur, mail::email, self.rx.msg.as_deref());
-        let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
-        let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let junk = self.acting_role(&cur) == "junk";
-        (flagged, unread, junk)
+        match self.reader_scope() {
+            Some(scope) => self.scope_state(&scope),
+            None => (false, false, false),
+        }
     }
 
-    /// A toolbar button.
+    /// Star, unread and Spam as the messages of `scope` have them: a whole group read as one row
+    /// (`mail::row_view`), a card as that message. What the toolbar's tips, the More menu's labels
+    /// and the commands they run all go by.
+    pub(super) fn scope_state(&self, scope: &ReaderScope) -> (bool, bool, bool) {
+        let (flagged, unread, ids) = match scope {
+            ReaderScope::Group { row, .. } => {
+                let m = mail::row_view(row);
+                (m.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, "$flagged")),
+                    m.as_ref().is_some_and(crate::thread_rows::unread), vec![row.clone()])
+            }
+            // one message: its own marks (the list's copy first: it takes each mark at once, the
+            // fetched body's can be older)
+            ReaderScope::Card(id) | ReaderScope::Open(id) => {
+                let m = mail::email(id).or_else(|| self.card_message(id));
+                (m.as_ref().is_some_and(|m| m["keywords"]["$flagged"] == true),
+                    m.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true), vec![id.clone()])
+            }
+        };
+        (flagged, unread, self.acting_role(&ids) == "junk")
+    }
+
+    /// A toolbar button: in the scope captured when its press began (`press_scope`; the press
+    /// takes the keyboard's ring away before the click), else the one shown now.
     pub(super) fn reader_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
+        let scope = match self.rx.press_scope.take() {
+            Some((pressed, scope)) if pressed == t => Some(scope),
+            _ => self.reader_scope(),
+        };
+        self.reader_tool_in(cx, t, scope);
+    }
+
+    /// A toolbar button (or its row in More) acting on `scope`.
+    pub(super) fn reader_tool_in(&mut self, cx: &mut Cx<'_, Msg>, t: Tool, scope: Option<ReaderScope>) {
         if let Some(error) = self.shared_tool_error(t) {
             self.status = error.as_warning();
             return cx.request_redraw_all();
         }
-        let (flagged, unread, junk) = self.reader_tool_state();
-        // a similar-emails group open with the keyboard not on a card: the toolbar acts on the
-        // whole group, as its row does ("All 3" beside it)
-        if let Some((row, _)) = self.reader_group_scope() {
-            let whole = mail::row_view(&row);
-            let flagged = whole.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, "$flagged"));
-            let unread = whole.as_ref().is_some_and(crate::thread_rows::unread);
-            match t {
-                Tool::Move => return self.open_picker_for(cx, vec![row], true),
-                Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); return self.tag_menu_ids(cx, vec![row], true, (r.x, r.bottom())); }
-                _ => if let Some(Do::Mail(a)) = actions::tool_action(t, flagged, unread, junk) {
-                    let a = if t == Tool::Archive { SLOT.to_string() } else { a };
-                    self.act(cx, vec![row], &a, true);
-                    return;
-                },
-            }
-        }
+        let Some(scope) = scope else { return };
+        let (flagged, unread, junk) = self.scope_state(&scope);
         match t {
-            Tool::Reply => self.compose(cx, Kind::primary_reply(), false),
-            Tool::ReplyAll => self.compose(cx, Kind::alternate_reply(), false),
-            Tool::Move => self.open_picker(cx, false),
-            Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.tag_menu(cx, false, (r.x, r.bottom())); }
+            Tool::Reply => self.scope_compose(cx, &scope, Kind::primary_reply()),
+            Tool::ReplyAll => self.scope_compose(cx, &scope, Kind::alternate_reply()),
             Tool::More => {
                 let r = self.focus_rect(cx, Fid::ReaderTool(Tool::More)).unwrap_or_else(|| self.frame(cx).reader);
                 let y = r.y + r.h.min(self.m.toolbar_h);
-                self.more_menu(cx, (r.right(), y));
+                self.more_menu(cx, (r.right(), y), scope);
             }
+            Tool::Move => self.scope_picker(cx, scope),
+            Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); self.scope_tags(cx, scope, (r.x, r.bottom())); }
             t => match actions::tool_action(t, flagged, unread, junk) {
-                Some(Do::Compose(k)) => self.compose(cx, k, false),
+                Some(Do::Compose(k)) => self.scope_compose(cx, &scope, k),
                 Some(Do::Mail(a)) => {
-                    let ids = self.targets(false);
                     // the toolbar's Archive is labelled by the folder (`reader_pane::set_archive_as`)
-                    let a = if t == Tool::Archive { SLOT.to_string() } else { a };
-                    self.act(cx, ids, &a, false);
+                    let a = if t == Tool::Archive && !self.scope_is_ring_card(&scope) { SLOT.to_string() } else { a };
+                    self.act_scope(cx, scope, &a);
                 }
                 None => {}
             },
+        }
+    }
+
+    /// Whether `scope` is a card other than the open message's (the ring's card).
+    fn scope_is_ring_card(&self, scope: &ReaderScope) -> bool {
+        matches!(scope, ReaderScope::Card(id) if self.reader.guard.current() != Some(id.as_str()))
+    }
+
+    /// The one place a reader gesture's mail action runs: on exactly the messages its scope named
+    /// when it began. A group runs only while it still holds the messages it held then (else
+    /// nothing is done and the status says why); a card other than the open message acts as its
+    /// own menu does; the open message alone otherwise.
+    pub(super) fn act_scope(&mut self, cx: &mut Cx<'_, Msg>, scope: ReaderScope, action: &str) -> bool {
+        match scope {
+            ReaderScope::Group { row, frozen, .. } => {
+                if !mail::frozen_holds(&frozen) { return self.group_changed(cx); }
+                self.act(cx, vec![row], action, true)
+            }
+            ReaderScope::Card(id) if self.reader.guard.current() != Some(id.as_str()) => {
+                self.card_act(cx, vec![id], action);
+                true
+            }
+            ReaderScope::Card(id) | ReaderScope::Open(id) => self.act(cx, vec![id], action, false),
+        }
+    }
+
+    /// A gesture whose group changed before it ran: nothing done, the status says why.
+    pub(super) fn group_changed(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        self.status = mail::GROUP_CHANGED.as_warning();
+        self.rx.last = "refused: the group changed".into();
+        cx.request_redraw_all();
+        false
+    }
+
+    /// Move to… for `scope`.
+    pub(super) fn scope_picker(&mut self, cx: &mut Cx<'_, Msg>, scope: ReaderScope) {
+        match scope {
+            ReaderScope::Group { row, frozen, .. } => {
+                if !mail::frozen_holds(&frozen) { self.group_changed(cx); return; }
+                self.open_picker_for(cx, vec![row], true);
+            }
+            ReaderScope::Card(id) | ReaderScope::Open(id) => self.open_picker_for(cx, vec![id], false),
+        }
+    }
+
+    /// The tag menu for `scope`.
+    pub(super) fn scope_tags(&mut self, cx: &mut Cx<'_, Msg>, scope: ReaderScope, at: (f32, f32)) {
+        match scope {
+            ReaderScope::Group { row, frozen, .. } => {
+                if !mail::frozen_holds(&frozen) { self.group_changed(cx); return; }
+                self.tag_menu_ids(cx, vec![row], true, at);
+            }
+            ReaderScope::Card(id) | ReaderScope::Open(id) => self.tag_menu_ids(cx, vec![id], false, at),
+        }
+    }
+
+    /// An answer (Reply, Reply all, Forward) from the reader: the ring's card's, else the open message's.
+    fn scope_compose(&mut self, cx: &mut Cx<'_, Msg>, scope: &ReaderScope, k: Kind) {
+        match scope {
+            ReaderScope::Card(id) if self.scope_is_ring_card(scope) => self.card_answer_id(cx, k, &id.clone()),
+            _ => self.compose(cx, k, false),
         }
     }
 
@@ -2256,27 +2335,29 @@ impl Shell {
             Action::Mail(a) => a,
             _ => return false,
         };
-        // in the reader with a similar-emails group open and the keyboard not on a card, the keys
-        // act on the whole group, as the toolbar does there ("All 3")
-        let group = if from_list { None } else { self.reader_group_scope().map(|(row, _)| row) };
+        // in the reader, the keys act on the scope the toolbar shows (`reader_scope`: the whole
+        // similar-emails group, the ring's card, or the open message), through the same path
+        let scope = if from_list { None } else { self.reader_scope() };
         match action {
             "tag-menu" => {
                 let at = if from_list { self.pointer } else { self.reader.tool_rect(Tool::Tag).map(|r| (r.x, r.bottom())).unwrap_or(self.pointer) };
-                match group { Some(row) => self.tag_menu_ids(cx, vec![row], true, at), None => self.tag_menu(cx, from_list, at) }
+                match scope { Some(scope) => self.scope_tags(cx, scope, at), None => self.tag_menu(cx, from_list, at) }
                 return true;
             }
             "move-menu" => {
-                match group { Some(row) => self.open_picker_for(cx, vec![row], true), None => self.open_picker(cx, from_list) }
+                match scope { Some(scope) => self.scope_picker(cx, scope), None => self.open_picker(cx, from_list) }
                 return true;
             }
             _ => {}
         }
         match actions::action_do(action) {
-            Some(Do::Compose(k)) => self.compose(cx, k, from_list),
+            Some(Do::Compose(k)) => match &scope { Some(scope) => self.scope_compose(cx, scope, k), None => self.compose(cx, k, from_list) },
             Some(Do::Mail(a)) => {
-                let (ids, rows) = match group { Some(row) => (vec![row], true), None => (self.targets(from_list), from_list) };
                 let action = if a == "archive" && self.mail_action_folder() == mail::SEARCH { SLOT } else { &a };
-                self.act(cx, ids, action, rows);
+                match scope {
+                    Some(scope) => { self.act_scope(cx, scope, action); }
+                    None => { let ids = self.targets(from_list); self.act(cx, ids, action, from_list); }
+                }
             }
             None => return false,
         }
@@ -2297,16 +2378,32 @@ impl Shell {
         }
     }
 
-    /// The whole similar-emails group the reader's toolbar and keys act on: its row and size, while
-    /// a group is open and the keyboard is not on one of its cards (then they act on that message).
-    pub(super) fn reader_group_scope(&self) -> Option<(String, usize)> {
+    /// What the reader's toolbar, its More menu and its keys act on now (see [`ReaderScope`]): with
+    /// a similar-emails group stacked, the card the keyboard's ring is on, else the whole group;
+    /// otherwise the open message. The scope label shows the same (`reader_scope_label`).
+    pub(super) fn reader_scope(&self) -> Option<ReaderScope> {
+        let open = self.command_reader_id()?.to_string();
+        if !self.group_stacked() { return Some(ReaderScope::Open(open)); }
         let ring = self.reader.kb_focus && self.focus.is_focused(super::Fid::Reader);
-        group_scope(self.reader.similar, ring, || self.command_reader_id().and_then(mail::similar_row_of))
+        let c = self.reader.conv.as_ref()?;
+        if ring {
+            let i = match c.focus_entry() { crate::ui::thread_view::Entry::Card(i) => i, _ => c.main };
+            return Some(ReaderScope::Card(c.cards.get(i).map_or(open, |k| k.id.clone())));
+        }
+        Some(match mail::similar_row_of(&open) {
+            Some((row, n)) => ReaderScope::Group { frozen: mail::freeze(std::slice::from_ref(&row)), row, n },
+            None => ReaderScope::Open(open),
+        })
     }
 
-    /// The label beside the reader's toolbar while a similar-emails group is open (`Look::scope`).
+    /// A similar-emails group is stacked in the reader: two or more of its cards show.
+    pub(super) fn group_stacked(&self) -> bool {
+        self.reader.similar && self.reader.conv.as_ref().is_some_and(|c| c.len() > 1)
+    }
+
+    /// The label beside the reader's toolbar (`Look::scope`), from the same scope the actions use.
     pub(super) fn reader_scope_label(&self) -> Option<String> {
-        scope_label(self.reader.similar && self.reader.conv.is_some(), self.reader_group_scope().map(|(_, n)| n))
+        scope_label(self.reader_scope().as_ref())
     }
 
     // ---------------- menus ----------------
@@ -2314,6 +2411,7 @@ impl Shell {
     pub(super) fn set_menu_targets(&mut self, ids: Vec<String>, from_list: bool) {
         self.rx.menu_threads = if from_list { mail::menu_threads(&ids) } else { Default::default() };
         self.rx.menu_frozen = if from_list { mail::freeze(&ids) } else { Default::default() };
+        self.rx.menu_scope = None;
         self.rx.menu_for = ids;
         self.rx.menu_expand = from_list;
     }
@@ -2441,15 +2539,22 @@ impl Shell {
             .is_some_and(|row| self.list_action_error(&[row], "delete").is_none())
     }
 
-    fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
-        let ids = self.targets(false);
+    fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), scope: ReaderScope) {
+        // the scope the More button was pressed in: a whole similar-emails group's rows are its
+        // row (frozen, as a list menu is), a card its own message, else the open message
+        let (ids, rows) = match &scope {
+            ReaderScope::Group { row, .. } => (vec![row.clone()], true),
+            ReaderScope::Card(id) if self.scope_is_ring_card(&scope) => (vec![id.clone()], false),
+            _ => (self.targets(false), false),
+        };
+        let (scope_flagged, scope_unread, _) = self.scope_state(&scope);
         let d = |c: Cmd| Pick::Do(c);
         let folder = self.mail_action_folder();
         let enabled = |action| self.shared_action_error(&ids, action, folder).is_none();
         let overflow = self.reader.hidden_tools();
         let message = menu_message(&ids, |id| mail::email(id), self.rx.msg.as_deref());
         let junk = self.acting_role(&ids) == "junk";
-        let mark_seen = message.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true);
+        let mark_seen = scope_unread;
         let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         let mut tag_row = None;
         let mut move_row = None;
@@ -2463,7 +2568,7 @@ impl Shell {
             let label = match t {
                 Tool::Move => "&Move to…",
                 Tool::Tag => "&Tag",
-                Tool::Star if message.as_ref().is_some_and(|m| m["keywords"]["$flagged"] == true) => "Unstar",
+                Tool::Star if scope_flagged => "Unstar",
                 Tool::Unread => reader_seen_action(mark_seen).0,
                 Tool::Spam => if junk { "Not spam" } else { "Report spam" },
                 _ => t.label(),
@@ -2533,7 +2638,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
-        let tags = if enabled("tag") { self.tag_rows(&ids, false) } else { vec![] };
+        let tags = if enabled("tag") { self.tag_rows(&ids, rows) } else { vec![] };
         let nodes: Vec<MarkedNode<Pick>> = items.into_iter().enumerate().map(|(i, it)| {
             if let Some((_, item)) = move_row.as_ref().filter(|(row, _)| *row == i) {
                 return self.move_picker_node(item.clone(), &ids);
@@ -2545,7 +2650,14 @@ impl Shell {
             if tag { node.with_filter("Tag as…") } else { node }
         }).collect();
         // the menu hangs from the button, kept on screen (right-aligned at the window's edge)
-        self.set_menu_targets(ids, false);
+        if let ReaderScope::Group { frozen, .. } = &scope {
+            // the frozen group of the press, not a fresh one: what the label said then
+            self.set_menu_targets(ids, true);
+            self.rx.menu_frozen = frozen.clone();
+        } else {
+            self.set_menu_targets(ids, false);
+        }
+        self.rx.menu_scope = Some(scope);
         let anchor = self.focus_rect(cx, Fid::ReaderTool(Tool::More))
             .unwrap_or(Rect::new(at.0 - 1.0, at.1 - 1.0, 1.0, 1.0));
         self.menu = Some(WinMenu::tree_right(nodes, anchor, 220.0, cx.high_contrast()));
@@ -2652,6 +2764,7 @@ impl Shell {
     }
 
     fn reader_seen_menu_state(&self) -> Option<bool> {
+        if let Some(scope) = &self.rx.menu_scope { return Some(self.scope_state(scope).1); }
         let id = self.rx.menu_for.first()?;
         if !self.reader.guard.is_open(id) { return None; }
         menu_message(&self.rx.menu_for, mail::email, self.rx.msg.as_deref())
@@ -2699,7 +2812,9 @@ impl Shell {
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
         // the commands that act on the rows the menu was opened for
         let on_rows = matches!(c, Cmd::Mail(_) | Cmd::Move | Cmd::MoveTo { .. } | Cmd::CopyTo(_) | Cmd::NewTag | Cmd::Tag);
-        if on_rows && self.menu_group_changed(cx) { self.rx.menu_for.clear(); return; }
+        if on_rows && self.menu_group_changed(cx) { self.rx.menu_for.clear(); self.rx.menu_scope = None; return; }
+        // the reader's More menu: the scope its button was pressed in (`more_menu`)
+        let menu_scope = self.rx.menu_scope.take();
         let ids = self.current_menu_targets();
         self.rx.menu_for.clear();
         self.rx.menu_threads.clear();
@@ -2708,13 +2823,21 @@ impl Shell {
         // counts): a row that went while the menu was up is not replaced by the selection
         let open = self.command_reader_id().map(String::from);
         let live = still_here(&ids, |i| mail::has_email(i) || open.as_deref() == Some(i));
-        let reader_id = ids.first().map(String::as_str).unwrap_or_default();
+        // the More menu's own message is the open one, whatever its rows are (a group's row)
+        let reader_id = if menu_scope.is_some() { open.as_deref().unwrap_or_default() } else { ids.first().map(String::as_str).unwrap_or_default() };
         match c {
-            Cmd::ReaderTool(t) if open.as_deref() == Some(reader_id) => self.tool(cx, t),
+            Cmd::ReaderTool(t @ (Tool::Back | Tool::Newer | Tool::Older)) if open.as_deref() == Some(reader_id) => self.tool(cx, t),
+            Cmd::ReaderTool(t) if open.as_deref() == Some(reader_id) => {
+                let scope = menu_scope.or_else(|| self.reader_scope());
+                self.reader_tool_in(cx, t, scope);
+            }
             Cmd::ReaderTool(_) => {}
             Cmd::ReaderSeen(seen) => {
                 if open.as_deref() == Some(reader_id) {
-                    if let Some(ids) = live { self.act(cx, ids, reader_seen_action(seen).1, false); }
+                    match menu_scope {
+                        Some(scope) => { self.act_scope(cx, scope, reader_seen_action(seen).1); }
+                        None => if let Some(ids) = live { self.act(cx, ids, reader_seen_action(seen).1, false); },
+                    }
                 }
             }
             Cmd::ListTab(t) => self.head_part(cx, super::list_head::HeadPart::Tab(t)),
@@ -3085,7 +3208,8 @@ impl Shell {
             Part::Att(i) if settings::str_pref("mailAttachmentAction", "preview") == "download" => self.save_att(cx, i as usize),
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
-            Part::Star => self.reader_tool(cx, Tool::Star),
+            // the star in the open message's own header: that message, whatever the toolbar's scope
+            Part::Star => { let scope = self.command_reader_id().map(|id| ReaderScope::Card(id.to_string())); self.reader_tool_in(cx, Tool::Star, scope) }
             // the sender's avatar, name or address: its menu (copy, contacts, write, search)
             Part::Sender => self.sender_menu(cx),
             // The recipient line and the visible link toggle the same details.
@@ -3373,6 +3497,12 @@ impl Shell {
 
     // ---------------- the automation channel ----------------
 
+    /// The reader toolbar's buttons as drawn, by name, at their centres (the probes click them).
+    fn tool_centres(&self) -> std::collections::BTreeMap<String, [f32; 2]> {
+        [Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star, Tool::More].into_iter()
+            .filter_map(|t| self.reader.tool_rect(t).map(|r| (format!("{t:?}"), [r.cx(), r.cy()]))).collect()
+    }
+
     /// The reader's probe (`reader`).
     pub(super) fn reader_probe(&self, cx: &Cx<'_, Msg>) -> Value {
         let st = crate::current_state();
@@ -3403,6 +3533,9 @@ impl Shell {
             "hidden_cards": self.reader.conv_hidden,
             "attachments": self.reader.atts.iter().map(|a| json!({"name": a.name, "size": a.size, "thumb": a.thumb.is_some()})).collect::<Vec<_>>(),
             "last": self.rx.last,
+            // the reader toolbar's scope label and its buttons' centres (`Look::scope`)
+            "scope": self.reader_scope_label(),
+            "tools": self.tool_centres(),
             "code": self.rx.code.as_ref().map(|d| json!({"rows": d.preview.rows.iter().map(crate::code_preview::row_text).collect::<Vec<_>>(),
                 "gutter": d.preview.rows.iter().map(|r| [r.first, r.last]).collect::<Vec<_>>(), "lines": d.preview.lines, "chars": d.preview.chars,
                 "hidden": d.preview.hidden, "bidi": d.preview.bidi, "summary": d.preview.summary(), "warning": d.preview.warning(),
@@ -3472,6 +3605,8 @@ impl Shell {
                 cx.request_redraw_all();
                 "ok".into()
             }
+            // keywords ID: a listed message's keywords (the probes read each member's own flags)
+            "keywords" => mail::email(rest.trim()).map(|m| m["keywords"].to_string()).unwrap_or_else(|| "no message".into()),
             "act" | "act-row" => {
                 let action = args.next().unwrap_or("");
                 let ids: Vec<String> = args.map(String::from).collect();
@@ -3857,34 +3992,45 @@ mod web_start_failed_tests {
 
 /// The message a menu for `ids` describes (its star, read state, sender): the list's copy of the
 /// first, else the open message only when it is that very one (never another message's state).
-/// What the reader's toolbar and keys act on with a similar-emails group open (`similar`): the
-/// whole group (`group`, its row and size) unless the keyboard's ring is on a card (`ring`).
-fn group_scope(similar: bool, ring: bool, group: impl FnOnce() -> Option<(String, usize)>) -> Option<(String, usize)> {
-    if !similar || ring { return None; }
-    group()
+/// What a reader gesture acts on, captured when it begins (a toolbar press, a key, the More
+/// menu opening) and carried to [`Shell::act_scope`], so the action takes exactly what the label
+/// said then, whatever changes in between (the ring going with the press, a group growing).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum ReaderScope {
+    /// The open message; no similar-emails group is stacked.
+    Open(String),
+    /// One card of a group's stack, the one the keyboard's ring is on ("This message").
+    Card(String),
+    /// The whole group ("All N"): its row, its size and the messages it held (`mail::freeze`).
+    Group { row: String, n: usize, frozen: mail::Frozen },
 }
 
-/// The toolbar's scope label: "All 3" for the whole group, "This message" with the ring on a card;
-/// none outside a group.
-fn scope_label(stacked: bool, whole: Option<usize>) -> Option<String> {
-    stacked.then(|| whole.map_or_else(|| "This message".to_string(), |n| format!("All {n}")))
+/// The toolbar's label for `scope`: "All 3" for a whole group, "This message" for a card of a
+/// group; none outside a group.
+fn scope_label(scope: Option<&ReaderScope>) -> Option<String> {
+    match scope? {
+        ReaderScope::Group { n, .. } => Some(format!("All {n}")),
+        ReaderScope::Card(_) => Some("This message".into()),
+        ReaderScope::Open(_) => None,
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn a_group_open_in_the_reader_acts_on_the_scope_its_label_names() {
-    let row = || Some(("m6".to_string(), 3));
-    assert_eq!(group_scope(true, false, row), row(), "the list row or the reader without a ring: all 3");
-    assert_eq!(scope_label(true, Some(3)).as_deref(), Some("All 3"));
-    assert_eq!(group_scope(true, true, row), None, "the ring on a card: that message");
-    assert_eq!(scope_label(true, None).as_deref(), Some("This message"));
-    assert_eq!(group_scope(false, false, row), None, "no group open: the open message, as ever");
-    assert_eq!(scope_label(false, None), None);
-    // the toolbar and the reader's keys both go by that scope, as the label says
+    let group = ReaderScope::Group { row: "m6".into(), n: 3, frozen: Default::default() };
+    assert_eq!(scope_label(Some(&group)).as_deref(), Some("All 3"));
+    assert_eq!(scope_label(Some(&ReaderScope::Card("m7".into()))).as_deref(), Some("This message"));
+    assert_eq!(scope_label(Some(&ReaderScope::Open("m6".into()))), None);
+    // every reader path runs through the captured scope and the one executor
     let src = include_str!("reading.rs");
     let body = |name: &str| src.split(name).nth(1).unwrap().split("\n    pub(super) fn ").next().unwrap().to_string();
-    assert!(body("fn reader_tool(").contains("self.reader_group_scope()"));
-    assert!(body("fn mail_key(").contains("self.reader_group_scope()"));
+    assert!(body("fn reader_tool(").contains("press_scope"), "a toolbar click acts in the scope its press began in");
+    assert!(body("fn reader_tool_in(").contains("self.act_scope(cx, scope"));
+    assert!(body("fn mail_key(").contains("self.reader_scope()") && body("fn mail_key(").contains("self.act_scope("));
+    assert!(!body("fn reader_tool_in(").contains("self.act(cx"), "no reader tool resolves its targets again");
+    let cmd = body("fn mail_cmd(");
+    assert!(cmd.contains("menu_scope") && cmd.contains("self.reader_tool_in(cx, t, scope)") && cmd.contains("self.act_scope(cx, scope"));
 }
 
 pub(super) fn menu_message(ids: &[String], list: impl Fn(&str) -> Option<Value>, open: Option<&Value>) -> Option<Value> {

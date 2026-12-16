@@ -2519,6 +2519,10 @@ impl Shell {
 
     fn close_reader_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
         self.clear_reader_engaged();
+        // the keyboard was in the reader (its cards, a card that went): it goes back to the list
+        // rather than staying on "No message selected"
+        if self.focus.is_focused(Fid::Reader) && self.list_shown() { self.focus.focus(Fid::List); }
+        self.reader.kb_focus = false;
         if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
@@ -4122,7 +4126,14 @@ impl Shell {
             // Bulwark's n: the next unread message below the current one opens
             KeyName::Char('n') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => return self.next_unread(cx),
             KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && self.list_only() => return self.open_full(cx),
-            KeyName::Enter | KeyName::Space if self.list_only() => return self.open_full(cx),
+            KeyName::Enter | KeyName::Space if self.list_only() => {
+                // a similar-emails group's row: full width, the keyboard in its cards, as in split
+                let group = self.mlist.single().map(|m| m.id.clone()).filter(|id| mail::similar_row_size(id).is_some());
+                if let Some(id) = &group { self.rx.ring_on_open = Some(id.clone()); }
+                self.open_full(cx);
+                if let Some(id) = group { self.ring_into_cards(cx, &id); }
+                return;
+            }
             KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => {
                 if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
                 return;
@@ -4132,12 +4143,7 @@ impl Shell {
                 // a similar-emails group's row: Enter goes into its cards (the mockup's option A),
                 // where the toolbar and keys act on the card the keyboard is on ("This message")
                 if mail::similar_row_size(&id).is_some() {
-                    if self.reader.guard.current() == Some(id.as_str()) && self.reader.conv.is_some() {
-                        self.reader.kb_focus = true;
-                        self.focus.focus(Fid::Reader);
-                        cx.request_redraw_all();
-                        return;
-                    }
+                    if self.ring_into_cards(cx, &id) { return; }
                     self.rx.ring_on_open = Some(id.clone());
                 }
                 self.open_message(cx, &id);
@@ -4277,6 +4283,14 @@ impl Shell {
                 if self.reader.scroll_key(name.clone(), mods) { self.engage_reader(); }
             }
         }
+    }
+
+    /// A pointer press on `t` began: a toolbar button keeps the reader scope shown at that moment
+    /// (its label: "This message" with the ring on a card) for its click, then the press takes
+    /// the keyboard's ring away from the conversation's cards.
+    fn press_began(&mut self, t: Target) {
+        self.rx.press_scope = match t { Target::Tool(tool) => self.reader_scope().map(|s| (tool, s)), _ => None };
+        self.reader.kb_focus = false;
     }
 
     /// A part of the sign-in form was pressed (or Enter / Space on it).
@@ -4561,6 +4575,10 @@ impl Shell {
         // undo, a sync, a page, the switch)
         self.similar_follow(cx);
         self.more_if_short(cx);
+        // the list keeps the reader's message for its next rebuild's selection (`MessageList::open`)
+        if self.mlist.open.as_deref() != self.reader.guard.current() { self.mlist.open = self.reader.guard.current().map(String::from); }
+        // a press that ended without a click leaves no scope behind for a later button
+        if self.pressed.is_none() { self.rx.press_scope = None; }
         let popups = self.popups();
         if self.popup_watch.opened(&popups) { self.popup_opened(cx); }
         // a key moved the keyboard: the control it is on shows its tip after the delay
@@ -4984,6 +5002,12 @@ impl Shell {
                 Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); "ok".into() }
                 _ => "usage: account N".into(),
             },
+            // menu-pick LABEL: the open menu's row with that label, as a click on it chooses it
+            "menu-pick" if !rest.is_empty() => {
+                let pick = self.menu.as_ref().and_then(|m| m.root().items.iter()
+                    .find(|i| i.label.replace('&', "") == rest.trim() && i.enabled).map(|i| i.id.clone()));
+                match pick { Some(p) => { self.menu_chose(cx, p); format!("ok {}", self.rx.last) } None => format!("no item {rest}") }
+            }
             "menu" => {
                 let r = if self.folded() || !self.show_head || rest == "rail" {
                     self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()
@@ -6739,8 +6763,7 @@ impl App for Shell {
                         } else if matches!(t, Target::RowControl(_, _)) {
                             self.clear_reader_engaged();
                         }
-                        // a pointer press takes the keyboard's ring away from the conversation's cards
-                        self.reader.kb_focus = false;
+                        self.press_began(t);
                         self.pressed = Some(t);
                     }
                     None => {
@@ -7490,6 +7513,56 @@ mod tests {
         };
         assert!(followup(OpenMode::Activate).auto_receipt.is_some(), "a normal open is eligible to send");
         assert!(followup(OpenMode::RestoreChecks).auto_receipt.is_none(), "restoring the reader must not queue a receipt");
+    }
+
+    #[test]
+    fn the_reader_acts_in_the_scope_its_label_shows_and_a_toolbar_press_keeps_it() {
+        use super::*;
+        use super::reading::ReaderScope;
+        let _s = crate::settings::CacheScope::new();
+        mail::install_mailboxes("acc", "acc", vec![json!({"id": "inbox", "role": "inbox", "name": "Inbox"}), json!({"id": "trash", "role": "trash", "name": "Trash"})]);
+        let pay = |id: &str, minute: u32, boxes: &str| {
+            let mut row = json!({"id": id, "threadId": format!("t-{id}"), "from": [{"email": "no.reply@pay.example.net"}],
+                "subject": "Payment edited", "receivedAt": format!("2024-06-15T12:{minute:02}:00Z"),
+                "mailboxIds": {boxes: true}, "keywords": {"$seen": true}});
+            crate::thread_rows::attach(&mut row, Vec::new(), "me@example.test");
+            row
+        };
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        mail::set_rows_for_test(true, vec![pay("m6", 9, "inbox"), pay("m7", 8, "inbox"), pay("m8", 7, "inbox")]);
+        sh.mlist.replace(mail::list_rows());
+        let thread = mail::similar_thread("m6").unwrap();
+        let (cards, _) = super::thread_web::cards_of("m6", &thread);
+        sh.reader.guard.begin("m6");
+        sh.reader.shown = rp::Shown::Ready;
+        sh.reader.conv = Some(crate::ui::thread_view::Conv::new(cards, "m6"));
+        sh.reader.similar = true;
+        assert!(sh.reader_shown(), "the reader is on screen in this test");
+        // the keyboard is not in the cards: the whole group, labelled so
+        assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { ref row, n: 3, .. }) if row == "m6"));
+        assert_eq!(sh.reader_scope_label().as_deref(), Some("All 3"));
+        // only the oldest starred: the toolbar's Star shows and does Unstar for the group
+        mail::patch_local(&["m8".into()], |m| m["keywords"]["$flagged"] = json!(true));
+        assert!(sh.reader_tool_state().0, "the group's star reads every member, as its action does");
+        // the ring on the middle card: that message, labelled so
+        sh.focus.focus(Fid::Reader);
+        sh.reader.kb_focus = true;
+        sh.reader.conv.as_mut().unwrap().focus = 1;
+        assert_eq!(sh.reader_scope(), Some(ReaderScope::Card("m7".into())));
+        assert_eq!(sh.reader_scope_label().as_deref(), Some("This message"));
+        assert!(!sh.reader_tool_state().0, "m7 alone is not starred");
+        // a pointer press on Archive takes the ring away; its click still acts on m7 alone
+        sh.press_began(Target::Tool(Tool::Archive));
+        assert!(!sh.reader.kb_focus);
+        assert_eq!(sh.rx.press_scope, Some((Tool::Archive, ReaderScope::Card("m7".into()))));
+        assert!(matches!(sh.reader_scope(), Some(ReaderScope::Group { .. })), "after the press the label would say All 3");
+        // a group's stack shows all its messages, in Trash too (a tag's view): the stack and the
+        // scope are the row's
+        let trashed: Vec<_> = thread.iter().map(|m| { let mut m = m.clone(); m["mailboxIds"] = json!({"trash": true}); m }).collect();
+        assert_eq!(sh.conv_visible("m6", &trashed).0.len(), 3);
+        mail::forget_list();
+        mail::install_mailboxes("", "", Vec::new());
     }
 
     #[test]

@@ -1,0 +1,295 @@
+"""The reader's action scope with a similar-emails group open (PR #120, review round 3).
+
+Each scenario drives the demo window through its real paths (pointer clicks on the toolbar, the
+More menu, keys, the New tag card, a tag's view) and checks that an action takes exactly what
+the scope label said when the gesture began. The demo Inbox's Payment edited run is m6, m7 and
+m8, newest first; pin and unpin m6 change the group while a gesture is under way.
+
+    python tools/mockshot/group_similar_scope_probe.py --exe target/debug/mdmail.exe --out docs/reviews/group-similar/round3
+
+Every scenario runs on its own fresh profile in a scratch folder (--work), MDMAIL_AUTOMATION=1
+MDMAIL_DEMO=1, as a background window (`mockshot.App`): never the real profile. Exit code 1 when a
+check fails. Pictures of the states are copied to --out.
+"""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+
+from catchup_probe import wait_for
+from mockshot import App, free_port
+
+M6, M7, M8 = "a0-inbox-m6", "a0-inbox-m7", "a0-inbox-m8"
+GROUP = M6
+
+
+class Run:
+    def __init__(self, exe, out, work, name, theme="light"):
+        self.out, self.name, self.theme = out, name, theme
+        self.work = work / name
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.app = App(exe, self.work, free_port(8893), "group-scope", "1")
+
+    def send(self, command):
+        result = self.app.send(command)
+        assert not result.startswith(("usage", "error", "timeout")), (command, result)
+        return result
+
+    def shell(self):
+        return json.loads(self.send("shell"))
+
+    def reader(self):
+        return json.loads(self.send("reader"))
+
+    def keywords(self, id):
+        return json.loads(self.send(f"keywords {id}"))
+
+    def shot(self, label):
+        time.sleep(0.5)
+        png = self.work / f"{self.name}-{label}-{self.theme}.png"
+        self.send(f"screenshot {png}")
+        shutil.copyfile(png, self.out / png.name)
+
+    def start(self, size=(1280, 800)):
+        self.send(f"resize {size[0]} {size[1]}")
+        self.send(f"theme {self.theme}")
+        wait_for(self.shell, lambda s: s["list_loaded"] > 0 and s["list_similar"], timeout=25)
+
+    def stack(self, n):
+        return wait_for(lambda: self.reader().get("conv"), lambda c: c and len(c["cards"]) == n, timeout=15)
+
+    def tool_at(self, tool):
+        # drawn with the next frame: the screenshot makes one
+        self.send(f"screenshot {self.work / 'frame.png'}")
+        return wait_for(lambda: self.reader()["tools"], lambda t: tool in t)[tool]
+
+    def click_tool(self, tool):
+        x, y = self.tool_at(tool)
+        self.send(f"click {x} {y}")
+
+    def close(self):
+        assert not self.app.foreground, "mdmail came to the front"
+        self.app.close()
+
+
+def ring_click(r):
+    """High 1: Archive clicked under "This message" takes the ring's card, not the group."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key p")
+    ring = json.loads(r.send("thread ring"))
+    assert ring["on"] and ring["card"] == 1, ring
+    assert r.reader()["scope"] == "This message"
+    r.shot("ring-on-m7")
+    r.click_tool("Archive")
+    last = r.reader()["last"]
+    assert M7 in last and M6 not in last and M8 not in last, last
+    r.shot("ring-click-archived-m7")
+    # and on the open message's own card: that one message
+    r.send("undo")
+    wait_for(r.shell, lambda s: [GROUP, 3] in s["list_similar"])
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    assert r.reader()["scope"] == "This message"
+    r.click_tool("Archive")
+    last = r.reader()["last"]
+    assert M6 in last and M7 not in last and M8 not in last, last
+
+
+def more_frozen(r):
+    """High 2: the More menu acts on the group as it was when it opened, and on all of it."""
+    r.start((520, 480))
+    r.send("act pin " + M6)
+    wait_for(r.shell, lambda s: [M7, 2] in s["list_similar"])
+    r.send(f"open {M7}")
+    r.stack(2)
+    assert r.reader()["scope"] == "All 2", r.reader()["scope"]
+    r.click_tool("More")
+    r.shot("more-all-2")
+    r.send("act unpin " + M6)
+    wait_for(r.shell, lambda s: [M6, 3] in s["list_similar"])
+    res = r.send("menu-pick Report spam")
+    assert "refused" in res, res
+    assert r.shell()["status"].startswith("The list changed"), r.shell()["status"]
+    assert "$junk" not in r.keywords(M6) and "$junk" not in r.keywords(M7)
+    r.shot("more-refused")
+
+
+def more_whole(r):
+    """High 2: with an unchanged "All 3", More's rows act on all three (narrow: Mark as unread is in More)."""
+    r.start((520, 480))
+    r.send(f"open {GROUP}")
+    r.stack(3)
+    assert r.reader()["scope"] == "All 3"
+    # opening read the newest (the only unread one): the group is read, More offers Mark as unread
+    wait_for(lambda: r.keywords(M6).get("$seen"), lambda v: v is True)
+    r.click_tool("More")
+    r.shot("more-all-3")
+    res = r.send("menu-pick Mark as unread")
+    assert res.startswith("ok"), res
+    for id in (M6, M7, M8):
+        assert r.keywords(id).get("$seen") is not True, (id, r.keywords(id))
+
+
+def twostep(r):
+    """Medium 3: the selection stays on the group the reader shows across a join and a split."""
+    r.start()
+    r.send("act pin " + M6)
+    wait_for(r.shell, lambda s: [M7, 2] in s["list_similar"])
+    r.send(f"select {M7}")
+    r.stack(2)
+    r.send("act unpin " + M6)
+    wait_for(r.shell, lambda s: [M6, 3] in s["list_similar"])
+    r.send("act pin " + M6)
+    s = wait_for(r.shell, lambda s: [M7, 2] in s["list_similar"])
+    assert s["selected"] == [M7], s["selected"]
+    r.send("key e")
+    last = r.reader()["last"]
+    assert M7 in last and M8 in last and M6 not in last, last
+
+
+def new_tag(r):
+    """Medium 4: New tag puts the tag on the messages the card came up for, or on none."""
+    r.start()
+    r.send("act pin " + M6)
+    wait_for(r.shell, lambda s: [M7, 2] in s["list_similar"])
+    r.send(f"select {M6}")
+    r.send("key l")
+    r.send("menu-pick New tag…")
+    assert r.reader()["tag_new"], r.reader()
+    r.send("act unpin " + M6)
+    wait_for(r.shell, lambda s: [M6, 3] in s["list_similar"])
+    r.send("tagnew name Trial")
+    status = r.send("tagnew create")
+    assert status.startswith("The list changed"), status
+    for id in (M6, M7, M8):
+        assert not any("trial" in k for k in r.keywords(id)), (id, r.keywords(id))
+
+
+def tag_view(r):
+    """Medium 5: a group in Trash seen from its tag stacks all its messages, labelled."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.send("key l")
+    r.send("menu-pick New tag…")
+    r.send("tagnew name Trial")
+    r.send("tagnew create")
+    r.send("wheel 160 670 0 -850")
+
+    def tree_click(label):
+        rows = [row for row in json.loads(r.send("tree")) if row["label"] == label]
+        assert rows, label
+        row = rows[0]
+        r.send(f"click {row['x'] + 44} {row['y'] + row['h'] / 2}")
+        time.sleep(0.6)
+
+    tree_click("Trial")
+    wait_for(r.shell, lambda s: [GROUP, 3] in s["list_similar"])
+    r.send(f"select {GROUP}")
+    r.send(f"act-row move:a0-trash {GROUP}")
+    tree_click("Blue")
+    tree_click("Trial")
+    wait_for(r.shell, lambda s: [GROUP, 3] in s["list_similar"])
+    r.send(f"select {GROUP}")
+    conv = r.stack(3)
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    assert len(conv["cards"]) == 3
+    r.shot("tag-view-all-3")
+
+
+def star_display(r):
+    """Medium 6: the toolbar's Star says what it does to the group (only m8 starred: Unstar)."""
+    r.start()
+    r.send("act star " + M8)
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    x, y = r.tool_at("Star")
+    r.send(f"hover {x} {y}")
+    tip = wait_for(lambda: r.shell()["tip"], lambda t: t, timeout=6)
+    assert tip.startswith("Unstar"), tip
+    r.shot("star-tip")
+
+
+def keys(r):
+    """Medium 7: Enter goes into the cards in split and narrow alike, E takes that card, the
+    keyboard comes back to the list, and Up / Down step between the cards."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    assert json.loads(r.send("thread ring"))["on"]
+    r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == 1, "Up: the card above"
+    r.send("key Down")
+    assert json.loads(r.send("thread ring"))["card"] is None, "Down: the open message's card again"
+    r.send("key e")
+    last = r.reader()["last"]
+    assert M6 in last and M7 not in last, last
+    # the open message went with its card: the keyboard is back on the list, not on an empty reader
+    wait_for(r.shell, lambda s: s["focus"] == "List", timeout=8)
+    r.send("key Down")
+    assert r.shell()["selected"] != [M6]
+    r.shot("split-enter-e")
+
+
+def keys_narrow(r):
+    r.start((520, 480))
+    r.send(f"select {GROUP}")
+    r.send("key Enter")
+    r.stack(3)
+    wait_for(lambda: json.loads(r.send("thread ring")), lambda g: g["on"])
+    assert r.reader()["scope"] == "This message"
+    r.shot("narrow-enter")
+    r.send("key e")
+    last = r.reader()["last"]
+    assert M6 in last and M7 not in last and M8 not in last, last
+
+
+def preview_enter(r):
+    """Low 8: Enter on a stack shown as a layout preview turns its read marks on."""
+    r.start((520, 480))
+    r.send("act read! " + M6)
+    r.send("act unread! " + M8)
+    r.send(f"select {GROUP}")
+    r.send("resize 1280 800")
+    r.stack(3)
+    time.sleep(1.5)
+    assert r.keywords(M8).get("$seen") is not True, "a passive preview reads nothing"
+    r.send("key Enter")
+    wait_for(lambda: r.keywords(M8).get("$seen"), lambda v: v is True, timeout=8)
+
+
+SCENARIOS = [ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--work", type=Path)
+    parser.add_argument("--only", action="append")
+    args = parser.parse_args()
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    work = (args.work or Path(tempfile.mkdtemp(prefix="mdmail-group-scope-"))).resolve()
+    failed = []
+    for scenario in SCENARIOS:
+        if args.only and scenario.__name__ not in args.only:
+            continue
+        run = Run(args.exe.resolve(), out, work, scenario.__name__)
+        try:
+            scenario(run)
+            print(f"ok   {scenario.__name__}")
+        except Exception:
+            failed.append(scenario.__name__)
+            print(f"FAIL {scenario.__name__}\n{traceback.format_exc()}")
+        finally:
+            run.app.close()
+    sys.exit(1 if failed else 0)

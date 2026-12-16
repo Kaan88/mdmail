@@ -49,7 +49,11 @@ pub enum Hit {
 /// The new row of old row `i` across a rebuild: the row with its key, else (a similar-emails group
 /// that split or joined, or one that a message joined or left at either end, whose key changed)
 /// the row that now shows the message the old row opened, else any of the others it stood for.
-fn found_again(old_keys: &[String], old_members: &[Vec<String>], new_of: &HashMap<String, usize>, held: &HashMap<&str, usize>, i: usize) -> Option<usize> {
+fn found_again(old_keys: &[String], old_members: &[Vec<String>], new_of: &HashMap<String, usize>, held: &HashMap<&str, usize>,
+    open: Option<&str>, i: usize) -> Option<usize> {
+    // the row that stood for the message the reader shows: the row that holds it now (a group
+    // that joined and split again leaves the selection where the reader is)
+    if let Some(&j) = open.filter(|o| old_members.get(i).is_some_and(|m| m.iter().any(|x| x == o))).and_then(|o| held.get(o)) { return Some(j); }
     if let Some(&j) = old_keys.get(i).and_then(|k| new_of.get(k)) { return Some(j); }
     old_members.get(i)?.iter().find_map(|id| held.get(id.as_str()).copied())
 }
@@ -107,6 +111,9 @@ pub struct MessageList {
     keep_top: bool,
     /// The scrollbar: its thumb drags, its track pages (`kit::scroll`).
     pub bar: super::kit::scroll::Scroll,
+    /// The message the reader shows (the window keeps it current): across a rebuild the row
+    /// that stood for it stays on the row that holds it now, however groups split and join.
+    pub open: Option<String>,
 }
 
 /// The host timer of the list's scrollbar repeat.
@@ -137,6 +144,7 @@ impl MessageList {
             sliding: false,
             keep_top: false,
             bar: super::kit::scroll::Scroll::new(BAR_TIMER),
+            open: None,
         }
     }
 
@@ -317,12 +325,13 @@ impl MessageList {
         let new_of: HashMap<String, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.list_key(), i)).collect();
         let held: HashMap<&str, usize> = self.rows.iter().enumerate()
             .flat_map(|(j, r)| std::iter::once(r.id.as_str()).chain(r.similar.iter().map(String::as_str)).map(move |id| (id, j))).collect();
-        let found = |i: usize| found_again(&old_ids, &old_members, &new_of, &held, i);
+        let open = self.open.as_deref();
+        let found = |i: usize| found_again(&old_ids, &old_members, &new_of, &held, open, i);
         self.sel.remap(found);
         if self.sel.is_empty() { self.checking = false; }
         if let Some((id, off)) = place {
             let again = new_of.get(id.as_str()).copied()
-                .or_else(|| old_ids.iter().position(|k| *k == id).and_then(|i| found_again(&old_ids, &old_members, &new_of, &held, i)));
+                .or_else(|| old_ids.iter().position(|k| *k == id).and_then(|i| found_again(&old_ids, &old_members, &new_of, &held, open, i)));
             if let Some(r) = again {
                 let to = self.sections.top(self.entry_of_row[r]) + off;
                 self.sections.scroll = self.sections.clamp_scroll(to);

@@ -293,6 +293,14 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// An explicit open (Enter) of a stack shown as a passive preview (its plan `Never`): read
+    /// marks run from now, by the setting's delay. Cards already marked stay as they are.
+    pub(super) fn wake_read_tracking(&mut self, plan: MarkRead) -> bool {
+        if !matches!(self.mark_plan, None | Some(MarkRead::Never)) || plan == MarkRead::Never { return false; }
+        self.mark_plan = Some(plan);
+        true
+    }
+
     pub(super) fn start_read_tracking(&mut self, plan: MarkRead) {
         self.mark_plan = Some(plan);
         self.marks = CardReadMarks::default();
@@ -315,6 +323,18 @@ fn threading_on() -> bool { crate::msgload::threading(&settings::snapshot()) }
 
 /// The line about what a conversation leaves out: "1 message in Trash", "3 messages in Trash
 /// or Spam"; empty for none.
+#[cfg(test)]
+#[test]
+fn an_explicit_open_of_a_preview_starts_its_read_marks_and_keeps_those_made() {
+    let mut pool = Pool::default();
+    pool.start_read_tracking(MarkRead::Never);
+    assert!(pool.marks.observe(&["a"], MarkRead::Never, std::time::Instant::now()).is_empty());
+    assert!(pool.wake_read_tracking(MarkRead::Now), "Enter on the previewed stack");
+    assert_eq!(pool.mark_plan, Some(MarkRead::Now));
+    assert!(!pool.wake_read_tracking(MarkRead::After(std::time::Duration::from_secs(3))), "an open's own plan stays");
+    assert!(!Pool::default().wake_read_tracking(MarkRead::Never));
+}
+
 pub(super) fn hidden_line(trash: usize, junk: usize) -> String {
     let n = trash + junk;
     if n == 0 { return String::new(); }
@@ -370,7 +390,7 @@ impl Shell {
         mail::set_conv_messages(thread.to_vec());
         self.reader.conv_hidden = hidden;
         // a similar-emails group's stack (`mail::similar_thread`): what it shows, to follow the list
-        self.rx.group_shown = mail::stacked_state(id, thread);
+        self.rx.group_shown = mail::stacked_state(id, &shown);
         self.reader.similar = self.rx.group_shown.is_some();
         let thread = shown.as_slice();
         if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); self.rx.ring_on_open = None; return; }
@@ -419,10 +439,7 @@ impl Shell {
         for i in self.reader.conv.as_ref().map(|c| c.opened()).unwrap_or_default() { self.card_opened(cx, i); }
         self.refresh_quick_who();
         // Enter opened a group's row: the keyboard goes into its cards ("This message")
-        if self.rx.ring_on_open.take().as_deref() == Some(id) {
-            self.reader.kb_focus = true;
-            self.focus.focus(super::Fid::Reader);
-        }
+        if self.rx.ring_on_open.take().as_deref() == Some(id) { self.ring_into_cards(cx, id); }
     }
 
     /// A card's fill as the page colour (`mailview::set_conv_bg`).
@@ -437,6 +454,9 @@ impl Shell {
     /// Answers the messages shown and the line about the rest ("2 messages in Trash"; empty when
     /// nothing is left out). "Show" on that line (`ConvHidden`) shows them for this conversation.
     pub(super) fn conv_visible(&self, open: &str, thread: &[Value]) -> (Vec<Value>, String) {
+        // a similar-emails group shows every message its row stands for (in Trash too, in a tag's
+        // view): the stack, its label and the toolbar's scope are the row's
+        if thread.iter().any(|m| m["__similar"] == true) { return (thread.to_vec(), String::new()); }
         let viewing = mail::mailbox_role(self.open.as_deref().unwrap_or(""));
         let show_away = matches!(viewing.as_str(), "trash" | "junk") || self.rx.cards.away_for.as_deref() == Some(open);
         let (shown, trash, junk) = mail::conversation_visibility(open, thread, show_away);
@@ -569,10 +589,31 @@ impl Shell {
     /// The keys of a conversation in the reader: j / n the next card (or divider), k / p the one
     /// before, Enter / o expands or collapses it (unfolds a divider), ; expands all, : collapses
     /// all. True: taken.
+    /// Enter on a similar-emails group's row whose stack shows: the keyboard goes into its cards
+    /// ("This message"), and an open that was a passive preview reads as an open from now on.
+    /// False: the stack of `row` is not on screen yet.
+    pub(super) fn ring_into_cards(&mut self, cx: &mut Cx<'_, Msg>, row: &str) -> bool {
+        if self.reader.conv.is_none() || mail::similar_row_of(row).map(|g| g.0) != self.reader.guard.current().and_then(|o| mail::similar_row_of(o)).map(|g| g.0) {
+            return false;
+        }
+        self.rx.ring_on_open = None;
+        self.reader.kb_focus = true;
+        self.focus.focus(super::Fid::Reader);
+        let plan = rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true);
+        if self.rx.cards.wake_read_tracking(plan) { self.conv_marks_in_view(cx, true); }
+        cx.request_redraw_all();
+        true
+    }
+
     pub(super) fn conv_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) -> bool {
         if self.reader.conv.is_none() || mods.ctrl || mods.alt { return false; }
         let single = settings::bool_pref("singleKeyShortcuts", true);
+        // in a similar-emails group's cards (the ring on), Down and Up step between them as n and p
+        // do (the mockup's option A); elsewhere the arrows scroll
+        let ring = self.reader.similar && self.reader.kb_focus;
         let step = match name {
+            KeyName::Down if ring => Some(true),
+            KeyName::Up if ring => Some(false),
             // n / p walk the messages (Gmail); j / k stay the next / previous email
             KeyName::Char('n') if single => Some(true),
             KeyName::Char('p') if single => Some(false),
@@ -958,7 +999,7 @@ impl Shell {
         let now = mail::similar_state(&open);
         if now == self.rx.group_shown { return; }
         let was_group = self.rx.group_shown.is_some();
-        self.rx.group_shown = now.clone();
+        self.rx.group_shown = now;
         if now.is_none() && was_group {
             // no longer a group: its stack goes, the message shows on its own, then its own
             // conversation comes in if it has one
