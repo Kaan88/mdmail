@@ -569,7 +569,8 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     assert_eq!(ids.len(), current.len());
     for id in current { assert!(ids.contains(&id), "{id} is a page"); }
     for id in &ids {
-        assert!(!subtitle(id).is_empty(), "{id} has a subtitle");
+        // General's approved mockup has no line under its title
+        assert!(*id == page::GENERAL || !subtitle(id).is_empty(), "{id} has a subtitle");
         assert!(*id == page::GENERAL || tab_icon(id) != crate::ui::icons::GEAR, "{id} has its own icon");
     }
     // the target ids that are not pages yet still open their page as aliases
@@ -1010,9 +1011,13 @@ fn privacy_rows_live_on_the_privacy_page_only() {
 #[test]
 fn the_accessibility_reset_says_what_it_resets_and_text_size_reads_old_values() {
     let t = crate::a11y::RESET_TEXT;
-    for key in ["fontSize", "sendConfirmation", "confirmDelete", "confirmArchive"] {
-        assert!(crate::a11y::reset_keys().contains(&key) && t.contains("text") && t.contains("confirmations"), "{key}");
+    // every key the page shows (but the button) is reset: the text promises "every setting on this page"
+    assert!(t.contains("every setting on this page") && t.contains("advanced"));
+    let s0 = Settings::with_prefs(Map::new());
+    for r in page_rows(&s0, settings::page::ACCESSIBILITY).iter().filter(|r| !r.key.is_empty() && r.kind != "button" && r.kind != "info") {
+        assert!(crate::a11y::reset_keys().contains(&r.key.as_str()), "{} is shown on Accessibility but not reset", r.key);
     }
+    assert!(t.contains("confirmations"));
     assert!(t.contains("Do not disturb is not changed") && !crate::a11y::reset_keys().contains(&"doNotDisturb"));
     for (stored, shown) in [("extra-large", "Larger (125%)"), ("bogus", "Normal (100%)"), ("huge", "Maximum (200%)")] {
         let s = Settings::with_prefs(serde_json::json!({"fontSize": stored}).as_object().unwrap().clone());
