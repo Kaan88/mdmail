@@ -259,7 +259,7 @@ impl Page {
         out
     }
 
-    pub(super) fn prepare_folder_rows(&self, source: Vec<SettingRow>) -> Vec<SettingRow> {
+    pub(super) fn prepare_folder_rows(&self, source: Vec<SettingRow>, appearance_note: Option<&str>) -> Vec<SettingRow> {
         if !self.query.is_empty() { return source; }
         let boxes = self.folder_boxes();
         let cache = self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
@@ -274,18 +274,20 @@ impl Page {
             }
             out.extend(get("server.rule.reload"));
         }
-        let folder_help = if self.srv.is_none() {
-            "Your folders are on your mail server. Sign in to an account to create, rename and delete them."
+        let folder_help: String = if self.srv.is_none() {
+            "Your folders are on your mail server. Sign in to an account to create, rename and delete them.".into()
         } else if self.server_loading {
-            "Reading folders from your mail server…"
+            "Reading folders from your mail server…".into()
+        } else if let Some(note) = appearance_note {
+            format!("Create, rename, move and delete folders. Click a folder icon to change it. {note}")
         } else {
-            "Create, rename, move and delete folders. Click a folder icon to change it."
+            "Create, rename, move and delete folders. Click a folder icon to change it.".into()
         };
         if show_folders {
             let count = format!("Your folders  ·  {}", boxes.len());
-            out.push(row("button", NEW_FOLDER, &count, folder_help, "New folder"));
+            out.push(row("button", NEW_FOLDER, &count, &folder_help, "New folder"));
         } else {
-            out.push(row("section", "", "Your folders", folder_help, ""));
+            out.push(row("section", "", "Your folders", &folder_help, ""));
         }
         if let Some(mut hide) = get(folders::KEY_HIDE_UNSUBSCRIBED) {
             hide.desc = "Hide folders you unsubscribe from in any mail app. Their mail stays on the server.".into();
@@ -570,7 +572,7 @@ impl Page {
                     }
                 }
                 let max = (end - label_x).max(0.0);
-                let help = self.scope_help(&row.key, &row.desc);
+                let help = (row.kind != FOLDER_CARD).then(|| self.scope_help(&row.key, &row.desc)).flatten();
                 let help = help.as_deref().unwrap_or(&row.desc);
                 let top = if help.is_empty() { left.cy() } else { left.cy() - 8.0 };
                 p.text(Face::Semibold, 13.0, label_x, top, &row.label, pal.text, max);
@@ -609,9 +611,13 @@ impl Page {
                 if let Some(control) = self.control_rect_of(index, None) {
                     let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (control.x - rect.x - 5.0).max(0.0), rect.h - 2.0);
                     p.fill(left, pal.page);
-                    p.text(Face::Semibold, 16.0, left.x + 8.0, left.cy() - 9.0, &row.label, pal.text, left.w - 10.0);
-                    let desc = self.section_desc(row);
-                    p.text(Face::Ui, 12.0, left.x + 8.0, left.cy() + 9.0, &desc, pal.muted, left.w - 10.0);
+                    let wrapped_desc = self.rows.get(index + 1).is_some_and(|r| r.kind == "wrapped-help");
+                    let label_y = if wrapped_desc { left.cy() } else { left.cy() - 9.0 };
+                    p.text(Face::Semibold, 16.0, left.x + 8.0, label_y, &row.label, pal.text, left.w - 10.0);
+                    if !wrapped_desc {
+                        let desc = self.section_desc(row);
+                        p.text(Face::Ui, 12.0, left.x + 8.0, left.cy() + 9.0, &desc, pal.muted, left.w - 10.0);
+                    }
                 }
             } else if row.label == ROLES || row.key == SCAN {
                 let x = if row.key == SCAN { rect.x + 12.0 + p.measure(Face::Semibold, 13.0, &row.label) + 8.0 }

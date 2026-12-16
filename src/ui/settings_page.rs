@@ -1071,7 +1071,9 @@ impl Page {
         }).collect();
         if id == settings::page::VACATION { self.vacation_preview_data(&rows); }
         let label = self.title_of(&id);
-        if id == settings::page::FOLDERS { rows = self.prepare_folder_rows(rows); }
+        if id == settings::page::FOLDERS {
+            rows = self.prepare_folder_rows(rows, scopes.folder_appearance_note(page_scope));
+        }
         let mut rows = if self.query.is_empty() || catalog::page_hit(&id, &label, &self.query) {
             rows
         } else {
@@ -1456,7 +1458,7 @@ impl Page {
     }
 
     fn wrapped_help(&self, row: &SettingRow) -> String {
-        if matches!(row.kind.as_str(), "section" | "calendar-heading") {
+        if matches!(row.kind.as_str(), "section" | "calendar-heading") || row.key == folders::NEW_FOLDER {
             return self.section_desc(row);
         }
         let help = if row.kind == "textarea" { action_help(row) } else { row.desc.clone() };
@@ -3826,6 +3828,20 @@ impl Page {
                         wrap_choice: false,
                     });
                 }
+                settings::page::FOLDERS if key == folders::NEW_FOLDER && self.query.is_empty() => {
+                    let available = (width - 20.0).max(1.0);
+                    let inline_max = (width - 120.0).max(1.0);
+                    let desc = self.section_desc(row);
+                    let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+                    return (p.measure(Face::Ui, 12.0, &desc) > inline_max).then(|| WrappedSetting {
+                        key: row.key.clone(),
+                        label_rows: 0,
+                        help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0) / 38.0).ceil() as usize,
+                        dropdown: false,
+                        above_control: false,
+                        wrap_choice: false,
+                    });
+                }
                 settings::page::AI if key == ai::LIST_HEADING && !self.ai_split.wide => {
                     let available = (width - 24.0).max(1.0);
                     let desc = self.section_desc(row);
@@ -5370,6 +5386,7 @@ mod tests {
             k.tpl_state = 1;
             k.templates = vec![json!({"id":"t1", "name":"Weekly", "subject":"Status", "category":"Work"})];
             k.calendars = vec![json!({"id":"c1", "name":"Personal", "isVisible":true, "isDefault":true})];
+            k.archived = vec![json!({"id":"r1", "subject":"Old mail", "from":[{"email":"a@example.test"}]})];
             k.sec.checked = true;
             k.sec.cap = Some("urn:stalwart:jmap");
             k.sec.password_session = true;
@@ -5378,9 +5395,8 @@ mod tests {
             }];
         }
 
-        // M11: Folders & tags with default tags (7 local per-account tags) + 3 mailboxes and sync off
-        // has more local per-account rows than server rows, so the page says Kept on this computer for this account
-        // and Standard folder roles carries Saved with your account.
+        // M11 + M13: Folders & tags with default tags (7 local per-account tags) + 3 mailboxes and sync off:
+        // page statement already covers local per-account storage, so Your folders adds no extra appearance note.
         let mut page = Page::new(false, settings::Account { email: "robin@example.test".into(), ..Default::default() });
         page.login = Some("robin".into());
         page.srv = Some(cache.clone());
@@ -5391,19 +5407,23 @@ mod tests {
             Some("Kept on this computer for this account."));
         assert!(page.section_desc(&row_of("section", String::new(), "Standard folder roles", "", ""))
             .starts_with("Saved with your account."));
+        let heading = page.rows.iter().find(|r| r.key == folders::NEW_FOLDER).expect("Your folders heading");
+        assert_eq!(page.section_desc(heading),
+            "Create, rename, move and delete folders. Click a folder icon to change it.");
 
-        // When server rows outnumber local rows (e.g. fewer tags), Folders states Saved with your account
-        // and keeps local exceptions on rendered folder-cards.
+        // M13: When server rows outnumber local rows (fewer tags) and sync is off, Folders says
+        // "Saved with your account." and Your folders names what is local once in its section description;
+        // folder cards themselves keep their plain message count (never prepending the storage note).
         crate::tags::save_for("robin", &[]);
         page.load();
         assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()),
             Some("Saved with your account."));
+        let heading = page.rows.iter().find(|r| r.key == folders::NEW_FOLDER).expect("Your folders heading");
+        assert_eq!(page.section_desc(heading),
+            "Create, rename, move and delete folders. Click a folder icon to change it. Folder icons and counters are kept only on this computer.");
         let card = page.rows.iter().find(|r| r.kind == "folder-card" && r.key == "folder.counter:p")
             .expect("rendered folder-card for Projects");
-        assert_eq!(
-            page.scope_help(&card.key, &card.desc).as_deref(),
-            Some("Only on this computer for this account. 4 messages"),
-        );
+        assert_eq!(card.desc, "4 messages");
 
         // Searching "move folder" produces the real production `folders.move:p` button row and classifies it as server Account.
         let mut search_rows = page.rows_of(&Settings::load(), settings::page::FOLDERS, &crate::ai::Config::load_local());
@@ -5414,29 +5434,46 @@ mod tests {
         let scopes = catalog::Scopes::new(&loaded, false, false);
         assert_eq!(scopes.row(move_row), Some(catalog::Scope::Account));
 
-        // Turning Device sync on switches folder-card exceptions to SyncedAccount.
+        // M13: Turning Device sync on switches the Your folders section description to the synced wording
+        // (and excluding mail switches it back to local; when page statement already says synced, adds nothing).
         Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
         page.load();
-        assert_eq!(
-            page.scope_help("folder.counter:p", "4 messages").as_deref(),
-            Some("Synced for this account. 4 messages"),
-        );
+        let heading = page.rows.iter().find(|r| r.key == folders::NEW_FOLDER).expect("Your folders heading");
+        assert_eq!(page.section_desc(heading),
+            "Create, rename, move and delete folders. Click a folder icon to change it. Folder icons and counters are synced across your devices.");
+        Settings::put("deviceSync.only.mail", Some(json!(true)));
+        page.load();
+        let heading = page.rows.iter().find(|r| r.key == folders::NEW_FOLDER).expect("Your folders heading");
+        assert_eq!(page.section_desc(heading),
+            "Create, rename, move and delete folders. Click a folder icon to change it. Folder icons and counters are kept only on this computer.");
+        Settings::put("deviceSync.only.mail", Some(json!(false)));
+        crate::tags::save_for("robin", &crate::tags::defaults());
+        page.load();
+        assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()),
+            Some("Saved with your account, synced to your devices."));
+        let heading = page.rows.iter().find(|r| r.key == folders::NEW_FOLDER).expect("Your folders heading");
+        assert_eq!(page.section_desc(heading),
+            "Create, rename, move and delete folders. Click a folder icon to change it.");
         Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
 
-        // Composing with a real template button marks "Email templates" as server-saved while Composing is local.
-        assert!(page.open_id(settings::page::COMPOSING));
+        // L14: Recovery with listed restore buttons keeps no page statement (restore actions do not decide it).
+        assert!(page.open_id(settings::page::RECOVERY));
         page.server_ready = true;
         page.load();
-        assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()), Some("Kept on this computer."));
-        assert!(page.section_desc(&row_of("section", String::new(), "Email templates", "", ""))
-            .starts_with("Saved with your account."));
+        assert!(page.rows.iter().any(|r| r.key == "server.restore:r1"));
+        assert_eq!(page.storage_statement, None);
 
-        // Password & sign-in with real security buttons states server storage.
+        // L14: Password & sign-in with listed app-password / open / start action buttons does not invent or flip a statement.
         assert!(page.open_id(settings::page::SECURITY));
         page.server_ready = true;
         page.load();
+        assert!(page.rows.iter().any(|r| r.key == "server.sec.revoke.app:a1"));
+        assert_eq!(page.storage_statement, None);
+        page.store = true;
+        page.load();
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
-            Some((crate::ui::icons::CLOUD, "Saved with your account.")));
+            Some((crate::ui::icons::MONITOR, "Kept on this computer.")));
+        page.store = false;
 
         // L12: Perform real production writes and verify they land in local prefs vs captured JMAP server requests.
         crate::mail::install_mailboxes("robin", "robin", vec![
@@ -5450,11 +5487,13 @@ mod tests {
         assert_eq!(crate::folders::appearance_map(saved.prefs.get(crate::folders::KEY_COUNT_MODES), "robin").and_then(|v| v["p"].as_str()), Some("all"));
         assert_eq!(crate::other_addresses::from_prefs(&saved.prefs, "robin"), vec!["me@other.test"]);
 
-        // Real production `other-address.remove:me@other.test` button row on Account is classified as DeviceAccount (not None).
+        // L14: `other-address.remove:*` is a pure action button (None); `OTHER_ADDRESS_INPUT` classifies the section.
         let other_rows = page.other_address_rows(&saved, "robin");
         let remove_row = other_rows.iter().find(|r| r.key == "other-address.remove:me@other.test").expect("saved other address button");
+        let add_input = other_rows.iter().find(|r| r.key == OTHER_ADDRESS_INPUT).expect("other address input");
         assert_eq!(remove_row.kind, "button");
-        assert_eq!(scopes.row(remove_row), Some(catalog::Scope::DeviceAccount));
+        assert_eq!(scopes.row(remove_row), None);
+        assert_eq!(scopes.row(add_input), Some(catalog::Scope::DeviceAccount));
 
         // Server writes: capture JMAP requests from real folder & server_settings writes.
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));

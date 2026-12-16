@@ -540,6 +540,22 @@ impl<'a> Scopes<'a> {
         self.page_scope(page_id, rows).map(Scope::page_statement)
     }
 
+    /// One-sentence note for the Folders section description naming where folder icons and
+    /// counters are stored, or `None` when the page statement already covers them.
+    pub(super) fn folder_appearance_note(&self, page_scope: Option<Scope>) -> Option<&'static str> {
+        let synced = self.preference(crate::folders::KEY_ICONS)
+            && self.preference(crate::folders::KEY_COUNT_MODES);
+        let scope = if synced { Scope::SyncedAccount } else { Scope::DeviceAccount };
+        if page_scope == Some(scope) || (synced && page_scope == Some(Scope::Synced)) {
+            return None;
+        }
+        Some(if synced {
+            "Folder icons and counters are synced across your devices."
+        } else {
+            "Folder icons and counters are kept only on this computer."
+        })
+    }
+
     /// Splits differing storage notes into whole-section notes (keyed by stable [`section_id`],
     /// when every scoped row in a section shares one scope that differs from `page_scope`) and
     /// per-row notes (for mixed sections).
@@ -699,30 +715,6 @@ pub(super) fn classify_row(row: &SettingRow) -> StorageKind {
     if key.starts_with("folder.subscribe:")
         || key.starts_with("folder.role:")
         || key.starts_with("folders.move:")
-    {
-        return ServerAccount;
-    }
-    // Other stored-item buttons across Account, Composing, Password & sign-in, Recovery, Calendar, Contacts.
-    if key.starts_with("other-address.remove:") {
-        return Preference { key: "myOtherAddresses", account: true };
-    }
-    if key.starts_with("server.tpl.edit:")
-        || key.starts_with("server.masked.open:")
-        || key.starts_with("server.masked.toggle:")
-        || key.starts_with("server.sec.revoke.app:")
-        || key.starts_with("server.sec.revoke.key:")
-        || matches!(
-            key,
-            "server.sec.pw.open"
-                | "server.sec.totp.start"
-                | "server.sec.totp.manage"
-                | "server.sec.enc.disable"
-        )
-        || key.starts_with("server.sec.enc.pick:")
-        || key.starts_with("server.sec.pk.remove:")
-        || key.starts_with("server.restore:")
-        || key.starts_with("server.cal.default:")
-        || key.starts_with("server.book.default:")
     {
         return ServerAccount;
     }
@@ -1242,34 +1234,34 @@ mod tests {
         check_row(find(&org_rows, "server.folder.rename:p"), Expected::Server);
         check_row(find(&org_rows, "server.folder.create"), Expected::Action);
 
-        // Composing (Email templates): real production row `server.tpl.edit:t1` is kind="button".
+        // Composing (Email templates): pure action buttons (`edit`, `new`) do not decide the page scope.
         let tpl_rows = crate::server_settings::rows("composing", &cache, &off_prefs).unwrap();
         assert_eq!(find(&tpl_rows, "server.tpl.edit:t1").kind, "button");
-        check_row(find(&tpl_rows, "server.tpl.edit:t1"), Expected::Server);
+        check_row(find(&tpl_rows, "server.tpl.edit:t1"), Expected::Action);
         check_row(find(&tpl_rows, "server.tpl.new"), Expected::Action);
 
-        // Calendars & Address books & Addresses & Recovery: real production rows.
+        // Calendars & Address books & Addresses & Recovery: real production rows (L14: restore/default actions stay None).
         let cal_rows = crate::server_settings::rows("calendars", &cache, &off_prefs).unwrap();
         check_row(find(&cal_rows, "server.cal.rename:c1"), Expected::Server);
-        check_row(find(&cal_rows, "server.cal.default:c2"), Expected::Server);
+        check_row(find(&cal_rows, "server.cal.default:c2"), Expected::Action);
         let book_rows = crate::server_settings::rows("addressbooks", &cache, &off_prefs).unwrap();
         check_row(find(&book_rows, "server.book.rename:b1"), Expected::Server);
-        check_row(find(&book_rows, "server.book.default:b2"), Expected::Server);
+        check_row(find(&book_rows, "server.book.default:b2"), Expected::Action);
         let addr_rows = crate::server_settings::rows("addresses", &cache, &off_prefs).unwrap();
         check_row(find(&addr_rows, "server.ident.edit:i1"), Expected::Server);
         let rec_rows = crate::server_settings::rows("recover", &cache, &off_prefs).unwrap();
         assert_eq!(find(&rec_rows, "server.restore:r1").kind, "button");
-        check_row(find(&rec_rows, "server.restore:r1"), Expected::Server);
+        check_row(find(&rec_rows, "server.restore:r1"), Expected::Action);
 
-        // Password & sign-in: real production rows include kind="button" for password, 2FA, app passwords, masked addresses.
+        // Password & sign-in: pure action buttons (open, start, revoke) do not decide the page statement (L14).
         let sec_rows = crate::server_settings::rows("security", &cache, &off_prefs).unwrap();
         assert_eq!(find(&sec_rows, "server.sec.pw.open").kind, "button");
         assert_eq!(find(&sec_rows, "server.sec.revoke.app:a1").kind, "button");
         assert_eq!(find(&sec_rows, "server.masked.open:m1").kind, "button");
-        check_row(find(&sec_rows, "server.sec.pw.open"), Expected::Server);
-        check_row(find(&sec_rows, "server.sec.totp.start"), Expected::Server);
-        check_row(find(&sec_rows, "server.sec.revoke.app:a1"), Expected::Server);
-        check_row(find(&sec_rows, "server.masked.open:m1"), Expected::Server);
+        check_row(find(&sec_rows, "server.sec.pw.open"), Expected::Action);
+        check_row(find(&sec_rows, "server.sec.totp.start"), Expected::Action);
+        check_row(find(&sec_rows, "server.sec.revoke.app:a1"), Expected::Action);
+        check_row(find(&sec_rows, "server.masked.open:m1"), Expected::Action);
 
         // AI Assistant: real production rows from assistant_settings::rows.
         let ai_cfg = crate::assistant::config::Settings::from(crate::assistant::config::Slots::default());
