@@ -1111,22 +1111,6 @@ impl Page {
         if id == settings::page::COMPOSING { composing::prepare_rows(&mut rows, self.srv.is_none()); }
         let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
             self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
-        let sync_account = scopes.sync_account_label(self.login.as_deref(), &self.account.email);
-        if let Some(row) = rows.iter_mut().find(|row| row.key == ai::MEMORY_SYNC) {
-            row.desc = if scopes.section_excluded("history") {
-                "Excluded from Device sync on this device.".into()
-            } else if self.login.is_some() && !settings::unsaved_session() && scopes.files("history") {
-                match &sync_account {
-                    Some(account) => format!("Also synced through {account}’s Stalwart Files."),
-                    None => "Also synced through the sync account’s Stalwart Files.".into(),
-                }
-            } else {
-                match &sync_account {
-                    Some(account) => format!("Also synced through {account}’s Stalwart Files when Device sync is on."),
-                    None => "Also synced through your account’s Stalwart Files when Device sync is on.".into(),
-                }
-            };
-        }
         // Decide the page's usual storage place and section/row exceptions before narrowing to search results.
         let ai_memory_tab = id == settings::page::AI && {
             let view = self.ai_view_now();
@@ -1799,8 +1783,7 @@ impl Page {
             let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
                 kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
             };
-            rows.push(row("section", String::new(), "Assistant memory", "", ""));
-            rows.push(row("value", AI_MEMORY_NOTE.into(), "These account notes are sent to your AI provider with later chats.", "", ""));
+            rows.push(row("section", String::new(), "Assistant memory", "These account notes are sent to your AI provider with later chats.", ""));
             match store.notes(account) {
                 Ok(notes) if notes.is_empty() => rows.push(row("value", String::new(), "No saved notes.", "", "")),
                 Ok(notes) => for (i, note) in notes.iter().enumerate() {
@@ -3917,6 +3900,7 @@ impl Page {
             || matches!(self.tab_id(), settings::page::PRIVACY | settings::page::NOTIFICATIONS | settings::page::GENERAL | settings::page::DESKTOP)
             || self.tab_id() == settings::page::COMPOSING
             || list_reading::handles(self.tab_id())
+            || self.tab_id() == settings::page::AI
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -3926,7 +3910,9 @@ impl Page {
         let mut form_rows = 0;
         let layout: Vec<_> = self.rows.iter().filter_map(|row| {
             let fi = form_rows;
-            if boxed_page { form_rows += usize::from(form_row(0, row).is_some()); }
+            if boxed_page { form_rows += usize::from(form_row(0, row).is_some() && (!self.ai_split.wide || Self::in_ai_details_form(row))); }
+            // The wide AI split draws its tabs and connection list itself: they have no form row to wrap.
+            if self.ai_split.wide && !Self::in_ai_details_form(row) { return None; }
             let key = row.key.as_str();
             let height = |p: &mut Painter, text: &str, size| {
                 p.paragraph_height_wrapped(Face::Ui, size, (width - 30.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
@@ -3988,7 +3974,6 @@ impl Page {
             }
             let above_control = match self.tab_id() {
                 settings::page::ACCOUNT if key == "subAddressDelimiter" => false,
-                settings::page::AI if matches!(key, ai::MEMORY_SYNC | ai::ACTION_MODE) => true,
                 settings::page::CALENDAR if row.kind == "calendar-heading" => {
                     let available = (width - 8.0).max(1.0);
                     let desc = self.section_desc(row);
@@ -3997,19 +3982,6 @@ impl Page {
                         key: row.key.clone(),
                         label_rows: 0,
                         help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0) / 38.0).ceil() as usize,
-                        pad_help: false,
-                        dropdown: false,
-                        above_control: false,
-                        wrap_choice: false,
-                    });
-                }
-                settings::page::AI if key == ai::LIST_HEADING && !self.ai_split.wide => {
-                    let available = (width - 24.0).max(1.0);
-                    let desc = self.section_desc(row);
-                    return (p.measure(Face::Ui, 12.0, &desc) > available).then(|| WrappedSetting {
-                        key: row.key.clone(),
-                        label_rows: 0,
-                        help_rows: ((p.paragraph_height(Face::Ui, 12.0, available, &desc) + 4.0) / 38.0).ceil() as usize,
                         pad_help: false,
                         dropdown: false,
                         above_control: false,
@@ -5611,10 +5583,12 @@ mod tests {
             "Kept on this computer. Also synced through your account’s Stalwart Files when Device sync is on.",
         )));
         let mem_toggle = page.row_by_key(settings::page::AI, "ai.memory").unwrap();
-        assert_eq!(page.rows[mem_toggle].desc, "Notes the assistant keeps from your chats, for each account separately.");
+        assert_eq!(page.rows[mem_toggle].desc, "Keep notes from chats separately for each account.");
         assert!(!page.scope_notes.contains_key("ai.memory"), "neither history nor assistant syncs");
+        // The tab states storage once at the top: the Device sync row does not repeat it.
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
-        assert!(page.rows[mem_sync].desc.contains("Stalwart Files"));
+        assert_eq!(page.rows[mem_sync].label, "Sync for this account");
+        assert!(page.rows[mem_sync].desc.is_empty());
 
         // M2: Selecting a different sync account names that account in both statement and Device sync row.
         Settings::put(crate::device_sync::ACCOUNT, Some(json!("work@example.test")));
@@ -5622,14 +5596,14 @@ mod tests {
         assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()),
             Some("Kept on this computer. Also synced through work@example.test’s Stalwart Files when Device sync is on."));
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
-        assert_eq!(page.rows[mem_sync].desc, "Also synced through work@example.test’s Stalwart Files when Device sync is on.");
+        assert!(page.rows[mem_sync].desc.is_empty());
 
         Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
         page.load();
         assert_eq!(page.storage_statement.as_ref().map(|s| s.text.as_str()),
             Some("Kept on this computer. Also synced through work@example.test’s Stalwart Files."));
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
-        assert_eq!(page.rows[mem_sync].desc, "Also synced through work@example.test’s Stalwart Files.");
+        assert!(page.rows[mem_sync].desc.is_empty());
         assert!(!page.scope_notes.contains_key("ai.memory"), "both history and assistant sync");
 
         // M2 & M7: "This device only" for history excludes memory/chats while Device sync is on,
@@ -5639,7 +5613,7 @@ mod tests {
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
             Some((crate::ui::icons::MONITOR, "Kept on this computer. Excluded from Device sync on this device.")));
         let mem_sync = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
-        assert_eq!(page.rows[mem_sync].desc, "Excluded from Device sync on this device.");
+        assert!(page.rows[mem_sync].desc.is_empty());
         assert_eq!(page.scope_notes.get("ai.memory"), Some(&catalog::Scope::Synced));
 
         // M7 reverse: history syncs while assistant prefs are excluded -> `ai.memory` gets Device note.
@@ -7327,7 +7301,7 @@ mod tests {
     }
 
     #[test]
-    fn pr70_set6_memory_storage_wraps_before_the_device_sync_button() {
+    fn pr70_set6_memory_sync_label_stays_clear_of_the_device_sync_button() {
         let _scope = settings::CacheScope::new();
         Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
         let mut page = narrow_ai_test_page();
@@ -7344,11 +7318,18 @@ mod tests {
                 &m, false, &mut Animator::new());
             let index = page.row_by_key(settings::page::AI, ai::MEMORY_SYNC).unwrap();
             let button = page.form.control_rect(page.form_index(index).unwrap());
-            let i = page.rows.iter().position(|r| r.kind == "wrapped-memory")
-                .unwrap_or_else(|| panic!("unwrapped storage explanation at {w} px and {size}"));
+            assert!(page.storage_statement.as_ref().is_some_and(|s| s.text.contains("Stalwart Files")),
+                "the tab's statement names the sync place once: {:?}", page.storage_statement.as_ref().map(|s| &s.text));
+            assert!(page.rows[index].desc.is_empty(), "the row does not repeat the statement");
+            let Some(i) = page.rows.iter().position(|r| r.kind == "wrapped-memory") else {
+                // The label fits beside the button.
+                let label = p.measure(Face::Ui, 13.0, &page.rows[index].label);
+                let row = page.row_rect_of(index).unwrap();
+                assert!(row.x + 14.0 + label <= button.x, "{w} px {size}: the label runs under Device sync");
+                continue;
+            };
             let storage = &page.rows[i];
-            assert!(storage.label.starts_with("Notes are stored on this device"));
-            assert!(storage.desc.ends_with("Stalwart Files."));
+            assert_eq!(storage.label, "Sync for this account");
             let first = page.row_rect_of(i).unwrap();
             let last = page.row_rect_of(i + storage.index as usize - 1).unwrap();
             let recorded_h = p.paragraph_height(Face::Ui, 13.0, first.w - 20.0, &storage.label)
@@ -7415,9 +7396,11 @@ mod tests {
         let compact = Rect::new(104., 40., 416., 570.);
         page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, compact, &m, false, &mut Animator::new());
         let heading = page.row_by_key(settings::page::AI, ai::LIST_HEADING).unwrap();
-        assert_eq!(page.rows[heading + 1].label, "Services the assistant can use. The starred one is the default.");
+        assert_eq!(page.rows[heading].desc, "The starred connection is the default.");
         let add = page.row_by_key(settings::page::AI, ai::ADD).unwrap();
-        assert!(page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add connection"));
+        let add_row = &page.rows[add];
+        assert!(add_row.desc.is_empty() && (page.wrapped_for_row(add_row).is_none()
+            || page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add connection")));
 
         page.ai_view.tab = ai::Tab::Memory;
         page.load();
