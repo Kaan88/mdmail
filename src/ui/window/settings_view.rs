@@ -109,15 +109,6 @@ fn short_name(text: &str) -> String {
     format!("{}\u{2026}", line.chars().take(47).collect::<String>().trim_end())
 }
 
-/// The server form a Cancel closes (an address, a template), with the page it is on and its Save.
-fn form_closing(cancel: &str) -> sp::InlineEditorTarget {
-    if cancel == "server.ident.cancel" {
-        sp::InlineEditorTarget::CloseForm { page: crate::settings::page::ACCOUNT, save: "server.ident.save" }
-    } else {
-        sp::InlineEditorTarget::CloseForm { page: crate::settings::page::COMPOSING, save: "server.tpl.create" }
-    }
-}
-
 fn removed_draft_rows() -> Vec<crate::ui_types::SettingRow> {
     use crate::ui_types::SettingRow;
     let Ok((drafts, targets)) = crate::recovery::removed() else { return vec![]; };
@@ -331,9 +322,9 @@ impl Shell {
         if !anywhere && self.view != RailItem::Settings { return true; }
         // a field typed into and not left yet (an AI connection's name) is part of the form
         self.settings_commit_typing();
-        if !self.settings_page.as_ref().is_some_and(|p| {
-            if then.ends_app() { p.has_unsaved() } else { p.has_unsaved_other_than_inline() }
-        }) { return true; }
+        // every draft is asked about on leaving Settings, the inline ones too (a new folder,
+        // calendar or address book); moving between Settings pages never asks
+        if !self.settings_page.as_ref().is_some_and(Page::has_unsaved) { return true; }
         self.ask_to_save_settings(then);
         false
     }
@@ -362,13 +353,29 @@ impl Shell {
     /// The user's quit (the window's close, the tray's Quit): with unsaved Settings edits the
     /// window is shown and asks first. Quits from outside (Hub's installer, an update) never ask.
     pub(super) fn quit_asking(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.settings_ready_to_end(cx, SettingsLeave::Quit) { self.quit(cx); }
+    }
+
+    /// Whether mdmail may end now for `then` (the user's quit, a restart to update, or an
+    /// installed update about to quit): Settings writes still on their way are waited for first
+    /// (`AfterSave::Recheck`, which comes back here when they end), then unsaved edits are asked
+    /// about with the window shown. True when nothing is left and the caller may go on.
+    pub(super) fn settings_ready_to_end(&mut self, cx: &mut Cx<'_, Msg>, then: SettingsLeave) -> bool {
+        if self.fm.settings_writes > 0 {
+            // only a failure from now on keeps mdmail open: an older one was already said
+            self.fm.settings_write_failed = false;
+            self.fm.settings_after = Some(super::folder_menu::AfterSave::Recheck(then));
+            self.status = "Waiting for Settings to finish saving\u{2026}".as_info();
+            cx.request_redraw_all();
+            return false;
+        }
         if self.settings_quit_asks() {
             self.show_main(cx);
-            self.settings_may_leave(SettingsLeave::Quit, true);
+            self.settings_may_leave(then, true);
             cx.request_redraw_all();
-            return;
+            return false;
         }
-        self.quit(cx);
+        true
     }
 
     /// Whether the user's quit asks first: Settings holds unsaved edits, the field still being
@@ -401,6 +408,15 @@ impl Shell {
         }
     }
 
+    /// The unsaved question was cancelled (leaving, closing or replacing an editor, an account
+    /// change): keep editing, with the keyboard back in the draft (the press that asked, on the
+    /// rail, a button or the account switcher, moved it away).
+    pub(super) fn settings_keep_editing(&mut self) {
+        if self.view != RailItem::Settings { return; }
+        self.focus.focus(Fid::Settings);
+        if let Some(p) = self.settings_page.as_mut() { p.keep_editing(); }
+    }
+
     /// The answer to leaving Settings with unsaved edits. Save keeps the user in Settings when
     /// something could not be saved; its text stays.
     pub(super) fn answer_settings_leave(&mut self, cx: &mut Cx<'_, Msg>, choice: crate::ui::confirm::SaveChoice) {
@@ -409,7 +425,10 @@ impl Shell {
         // asked for another account's page: nothing of it is applied here
         if self.settings_page.as_ref().is_none_or(|p| p.login != login) || !self.inline_destination_current(&then) { return; }
         match choice {
-            SaveChoice::Cancel => if then == SettingsLeave::Quit { self.settings_quit_stays(); },
+            SaveChoice::Cancel => {
+                if then == SettingsLeave::Quit { self.settings_quit_stays(); }
+                self.settings_keep_editing();
+            }
             SaveChoice::Discard => {
                 if let Some(p) = self.settings_page.as_mut() {
                     if let SettingsLeave::Inline { editor, .. } = &then { p.discard_editor(editor); }
@@ -515,6 +534,15 @@ impl Shell {
                 else if then == SettingsLeave::Quit { self.settings_quit_stays(); }
             }
             super::folder_menu::AfterSave::Account => self.editor_save_done(cx, super::folder_menu::EditorKind::Settings, saved),
+            // the writes a quit or restart waited for ended: refused, mdmail stays (the reason is
+            // on the status line); otherwise checked again, and on when nothing is left
+            super::folder_menu::AfterSave::Recheck(then) => {
+                if !saved { if then == SettingsLeave::Quit { self.settings_quit_stays(); } }
+                else if self.settings_ready_to_end(cx, then.clone()) {
+                    self.status.clear();
+                    self.settings_continue(cx, then);
+                }
+            }
         }
         cx.request_redraw_all();
     }
@@ -526,6 +554,11 @@ impl Shell {
         if !ok { self.fm.settings_write_failed = true; }
         if self.fm.settings_writes > 0 { return None; }
         let after = self.fm.settings_after.take()?;
+        // a quit or a restart waits wherever the window is: mdmail ends from any view
+        if matches!(after, super::folder_menu::AfterSave::Recheck(_)) {
+            let saved = !self.fm.settings_write_failed;
+            return Some((after, saved));
+        }
         // a leave goes on only from Settings: elsewhere, the user has moved on
         if let super::folder_menu::AfterSave::Leave(then) = &after {
             if self.view != RailItem::Settings {
@@ -550,7 +583,8 @@ impl Shell {
             SettingsLeave::Inline { ref editor, .. } if self.inline_destination_current(&then) => {
                 use sp::InlineEditorTarget;
                 match editor {
-                    InlineEditorTarget::Contact(key) | InlineEditorTarget::Folder(key) => self.settings_button(cx, key),
+                    InlineEditorTarget::Contact(key) | InlineEditorTarget::Folder(key)
+                    | InlineEditorTarget::ReplaceForm { then: key, .. } => self.settings_button(cx, key),
                     InlineEditorTarget::FolderRole { role, target } => self.folder_role_choice(cx, role.clone(), target.clone()),
                     InlineEditorTarget::Calendar(kind, id) => {
                         if let Some(page) = self.settings_page.as_mut() {
@@ -902,7 +936,7 @@ impl Shell {
     #[cfg(windows)]
     pub(crate) fn finish_update_install(&mut self, cx: &mut Cx<'_, Msg>, result: Result<(), String>) {
         match result {
-            Ok(()) => self.quit(cx),
+            Ok(()) => self.quit_after_update(cx),
             Err(e) => { self.status = e.as_error(); self.refresh_update_settings(cx); }
         }
     }
@@ -912,6 +946,13 @@ impl Shell {
     fn restart_to_update(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
         self.refresh_update_settings(cx);
+    }
+
+    /// An installed update is ready and mdmail quits for it. Settings may have changed while it
+    /// installed (an edit, a write still on its way): checked again first, as the user's quit
+    /// is. The installer waits for mdmail to end (and gives up harmlessly when it does not).
+    pub(crate) fn quit_after_update(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.settings_ready_to_end(cx, SettingsLeave::Quit) { self.quit(cx); }
     }
 
     pub(crate) fn refresh_update_settings(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -1154,15 +1195,16 @@ impl Shell {
             else {
                 match write {
                     Write::Book(change) => crate::server_settings::change_book(&c, change)
-                        .map(|()| (true, "Address books updated.".to_string())),
+                        .map(|()| (true, "Address books updated.".to_string(), true)),
                     Write::Category(change) => crate::contacts::categories::apply(&c, change)
-                        .map(|report| (report.complete(), report.message())),
+                        .map(|report| report.outcome()),
                 }
             };
             let refreshed = current && load_parts(&["addressbooks"], &c, &srv);
             post::hop(move |sh, cx| {
                 let live = sh.is_live(&c);
-                let (ok, message) = result.unwrap_or_else(|e| (false, e));
+                // `applied`: some contacts changed even though the whole change did not go through
+                let (ok, message, applied) = result.unwrap_or_else(|e| (false, e, false));
                 if live {
                     if ok {
                         match follow {
@@ -1177,7 +1219,7 @@ impl Shell {
                             page.server_ready = refreshed;
                             page.server_loading = false;
                         }
-                        page.contacts_write_finished(&save, &message, ok, category);
+                        page.contacts_write_finished(&save, &message, ok, category, category && applied);
                     }
                     // Requests with a missing response may have landed on the server.
                     sh.contacts_reload_if_open();
@@ -1322,7 +1364,7 @@ impl Shell {
             }
             "account.sign-out" => {
                 if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
-                    self.request_remove_login(cx, &login);
+                    self.request_remove_login(cx, &login, true);
                 }
             }
             "vacation.replyPreview" => {
@@ -1382,8 +1424,11 @@ impl Shell {
             "accounts.add" => self.add_account(cx),
             "accounts.remove-old" if self.old_signins => self.ask_open(super::folder_menu::Ask::RemoveOldSignIns),
             k if k.starts_with("accounts.remove.") => {
-                if let Some(account) = k["accounts.remove.".len()..].parse::<usize>().ok().and_then(|i| self.accounts.get(i)).cloned() {
-                    self.request_remove_login(cx, &account.login);
+                if let Some(i) = k["accounts.remove.".len()..].parse::<usize>().ok().filter(|&i| i < self.accounts.len()) {
+                    // the card's own verb: Sign out for the healthy shown account, else Remove
+                    let account = self.accounts[i].clone();
+                    let sign_out = i == self.active && !account.needs_attention;
+                    self.request_remove_login(cx, &account.login, sign_out);
                 }
             }
             k if k.starts_with("accounts.repair.") => {
@@ -1429,11 +1474,8 @@ impl Shell {
             // keeps the saved sign-in until the new one succeeds (never a sign-out first)
             crate::security::SIGN_IN_AGAIN_KEY => {
                 let Some(account) = self.accounts.get(self.active).cloned() else { return; };
-                self.repair_account_row(cx, &account);
-                if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
-                    self.signin.status = "Sign in with your password or an app password to open the server\u{2019}s archive.".into();
-                    self.switch_settings_tab = Some(crate::settings::page::RECOVERY.into());
-                }
+                self.repair_account_for(cx, &account, Some(dock::RepairReturn { tab: crate::settings::page::RECOVERY,
+                    hint: Some("Sign in with your password or an app password to open the server\u{2019}s archive."), two_step: false, sso: false }));
             }
             "server.sec.client.save" | "server.sec.client.reload" => {
                 self.settings_own_client(key == "server.sec.client.save");
@@ -1442,19 +1484,12 @@ impl Shell {
             "server.sec.client.again" => {
                 let Some(account) = self.accounts.get(self.active).cloned() else { return; };
                 let two_step = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.otp_enabled;
-                self.repair_account_row(cx, &account);
-                if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
-                    self.signin.remember = !account.login.sign_again;
-                    if two_step {
-                        self.signin.landed(Err(crate::jmap::MFA_REQUIRED.into()));
-                        self.focus.focus(Fid::Sign(signin::Part::Sso));
-                    }
-                    self.switch_settings_tab = Some(crate::settings::page::SECURITY.into());
-                }
+                self.repair_account_for(cx, &account, Some(dock::RepairReturn { tab: crate::settings::page::SECURITY, hint: None, two_step, sso: false }));
             }
-            // Cancel on a changed address or template: Save / Discard / Cancel first, as everywhere
-            "server.ident.cancel" | "server.tpl.cancel" if self.settings_page.as_ref().is_some_and(|p| p.editor_dirty(&form_closing(key))) => {
-                self.ask_replace_settings_editor(form_closing(key));
+            // Cancel on a changed address, template or masked-address description, or opening
+            // another one: Save / Discard / Cancel first, as everywhere; the press goes on after
+            k if let Some(target) = self.settings_page.as_ref().and_then(|p| p.form_replacing(k)) => {
+                self.ask_replace_settings_editor(target);
                 cx.request_redraw_all();
             }
             "server.rule.reload" => {
@@ -1494,8 +1529,8 @@ impl Shell {
                             });
                         }
                     }
-                    page.find.field_mut().set_text("");
-                    page.search("");
+                    // the editor is the page's own: a search it came from shows again after
+                    page.leave_search_for_editor();
                 }
                 let drop = job.as_ref().and_then(|_| page.filter_drop_started(k));
                 page.load();
@@ -1555,19 +1590,34 @@ impl Shell {
             // Privacy > Save changes: the trusted-senders lines typed against the address book
             "trusted.save" => {
                 let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
-                // the write ends when the last handle on it goes (some paths never call `done`)
-                struct Ends;
+                // the editor that saves (kept, with its text, until the write succeeds)
+                let editor = self.settings_page.as_ref().and_then(Page::trusted_save);
+                // the write ends when the last handle on it goes (some paths never call `done`:
+                // nothing to change, or a staged edit for another account, which `done` reports)
+                struct Ends(Option<(Arc<()>, String)>);
                 impl Drop for Ends {
-                    fn drop(&mut self) { post::hop(|sh, cx| sh.settings_write_done(cx, true)); }
+                    fn drop(&mut self) {
+                        let editor = self.0.take();
+                        post::hop(move |sh, cx| {
+                            if let (Some(p), Some((token, text))) = (sh.settings_page.as_mut(), editor) { p.finish_script_save(&token, Some(&text)); }
+                            sh.settings_write_done(cx, true);
+                        });
+                    }
                 }
                 self.settings_write_started();
-                let ends = Arc::new(Ends);
+                let ends = Arc::new(Ends(editor.clone()));
                 let done: crate::trustbook::Finished = Arc::new(move |msg: Option<Result<String, String>>| {
                     let _ends = ends.clone();
+                    let editor = editor.clone();
                     post::hop(move |sh, cx| {
-                        if matches!(msg, Some(Err(_))) { sh.fm.settings_write_failed = true; }
+                        let failed = matches!(msg, Some(Err(_)));
+                        if failed { sh.fm.settings_write_failed = true; }
                         sh.status = match msg.clone() { Some(Ok(t)) => Status::success(t), Some(Err(t)) => Status::warning(t), None => Status::success("Trusted senders saved.") };
-                        if let Some(p) = sh.settings_page.as_mut() { p.load(); }
+                        if let Some(p) = sh.settings_page.as_mut() {
+                            // refused or partly saved: the editor stays open with what was typed
+                            if let Some((token, text)) = &editor { p.finish_script_save(token, (!failed).then_some(text.as_str())); }
+                            if !p.busy_typing() { p.load(); }
+                        }
                         cx.request_redraw_all();
                     });
                 });
@@ -1620,9 +1670,10 @@ impl Shell {
             }
             "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
             "desktop.update.restart" => {
-                // the user's own quit: unsaved Settings edits are asked about first, and the
-                // update starts only after their Save or Discard (`settings_continue`)
-                if self.settings_may_leave(SettingsLeave::Update, true) { self.restart_to_update(cx); }
+                // the user's own quit: Settings writes on their way are waited for and unsaved
+                // edits asked about first; the update starts only after their Save or Discard
+                // (`settings_continue`)
+                if self.settings_ready_to_end(cx, SettingsLeave::Update) { self.restart_to_update(cx); }
                 cx.request_redraw_all();
             }
             k if k.starts_with("server.signin.again") => self.sign_in_again_for_scopes(cx),
@@ -1665,16 +1716,16 @@ impl Shell {
     fn sign_in_again_for_scopes(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(account) = self.accounts.get(self.active).cloned() else { return; };
         if !matches!(self.session, Session::Live { .. }) { return; }
-        self.repair_account_row(cx, &account);
-        if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
-            // Settings > Security opens again when the new sign-in is up
-            self.switch_settings_tab = Some(crate::settings::page::SECURITY.to_string());
-            self.submit_signin(cx, signin::Method::Sso);
-        }
+        // Settings > Security opens again when the new sign-in is up
+        self.repair_account_for(cx, &account, Some(dock::RepairReturn { tab: crate::settings::page::SECURITY, hint: None, two_step: false, sso: true }));
     }
 
-    pub(super) fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
-        if !self.guard_editor_change(cx, dock::AccountChange::Repair(account.clone())) { return; }
+    pub(super) fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) { self.repair_account_for(cx, account, None); }
+
+    /// Repairs `account`'s sign-in; `back`: the Settings page to return to and what the sign-in
+    /// form says, kept through an unsaved-changes question first (`AccountChange::Repair`).
+    pub(super) fn repair_account_for(&mut self, cx: &mut Cx<'_, Msg>, account: &Account, back: Option<dock::RepairReturn>) {
+        if !self.guard_editor_change(cx, dock::AccountChange::Repair(account.clone(), back.clone())) { return; }
         if !self.prepare_account_change(cx) { return; }
         if matches!(self.session, Session::SignIn(_)) { self.close_offline_accounts(cx); }
         else { self.add_account(cx); }
@@ -1687,18 +1738,26 @@ impl Shell {
         self.signin.status = "Check your email address or username and mail server, then sign in again.".into();
         self.timers.arm(Timer::SigninDiscovery, cx.now());
         self.focus.focus(Fid::Sign(signin::Part::Field(if user.is_empty() { signin::Field::Email } else { signin::Field::Password })));
+        if let Some(back) = back {
+            if let Some(hint) = back.hint { self.signin.status = hint.into(); }
+            if back.two_step {
+                self.signin.landed(Err(crate::jmap::MFA_REQUIRED.into()));
+                self.focus.focus(Fid::Sign(signin::Part::Sso));
+            }
+            self.switch_settings_tab = Some(back.tab.into());
+            if back.sso { self.submit_signin(cx, signin::Method::Sso); }
+        }
         cx.request_redraw_all();
     }
 
     /// The user's Sign out or Remove of an account: a question naming the account comes first
     /// (Cancel is its default), with the drafts kept only on this computer said in it. Nothing is
     /// changed before its answer ([`remove_login_asked`](Self::remove_login_asked)).
-    pub(super) fn request_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+    /// `sign_out`: the action pressed was Sign out (its question and the next keep that verb);
+    /// otherwise Remove.
+    pub(super) fn request_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId, sign_out: bool) {
         match crate::recovery::unsent_count(&login.key) {
-            Ok(count) => {
-                let sign_out = self.accounts.get(self.active).is_some_and(|a| a.login.key == login.key);
-                self.ask_open(super::folder_menu::Ask::RemoveLogin { login: login.clone(), count, sign_out });
-            }
+            Ok(count) => self.ask_open(super::folder_menu::Ask::RemoveLogin { login: login.clone(), count, sign_out }),
             Err(error) => self.status = format!("Could not check local drafts: {error}").as_error(),
         }
         cx.request_redraw_all();
@@ -1707,13 +1766,13 @@ impl Shell {
     /// The Sign out or Remove question was answered yes: the shown account's unsaved Settings
     /// edits are asked about next (Save, Discard or Cancel), never dropped by a removal that is
     /// then cancelled, and the removal waits for drafts being saved.
-    pub(super) fn remove_login_asked(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
-        if !self.removal_keeps_settings(login) && !self.guard_editor_change(cx, dock::AccountChange::Remove(login.clone())) { return; }
+    pub(super) fn remove_login_asked(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId, sign_out: bool) {
+        if !self.removal_keeps_settings(login) && !self.guard_editor_change(cx, dock::AccountChange::Remove(login.clone(), sign_out)) { return; }
         if !self.prepare_account_change(cx) { return; }
-        self.remove_login_confirmed(cx, login);
+        self.remove_login_confirmed(cx, login, sign_out);
     }
 
-    pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+    pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId, sign_out: bool) {
         // the account stays until the removal finishes (the question about pending synced
         // settings can still cancel it): Settings and its edits are left alone here. Removing
         // the shown account ends in `sign_out`, which drops them after its own question.
@@ -1726,7 +1785,7 @@ impl Shell {
                 sh.finish_account_transition();
                 match count {
                     Ok(0) => sh.finish_remove_login(cx, &login),
-                    Ok(count) => sh.ask_open(super::folder_menu::Ask::LoseSettings { login, count }),
+                    Ok(count) => sh.ask_open(super::folder_menu::Ask::LoseSettings { login, count, sign_out }),
                     Err(e) => sh.status = format!("Could not check pending settings changes: {e}").as_error(),
                 }
                 cx.request_redraw_all();
@@ -2253,8 +2312,8 @@ impl Shell {
                 let Some(i) = test_key.or_else(|| copy.map(|(i, _)| i)).or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
                     return "usage: settings press N|KEY".into();
                 };
-                // an address row: its Edit button
-                if let Some(r) = page.rows.get(i).filter(|r| matches!(r.kind.as_str(), "identity" | "account-card") || r.key.starts_with("folder.")) {
+                // an address row: its Edit button (a tag's card: its Edit)
+                if let Some(r) = page.rows.get(i).filter(|r| matches!(r.kind.as_str(), "identity" | "account-card" | "tag-card") || r.key.starts_with("folder.")) {
                     let a = Act::Button(r.key.clone());
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
@@ -2311,6 +2370,61 @@ impl Shell {
                 self.settings_act(cx, a);
                 format!("ok {}", self.status)
             }
+            // draft: the open multi-line editor's text (never a secret's)
+            "draft" => page.lines.as_ref().map(|l| if crate::ui_types::secret_setting(&l.key) { "secret".to_string() } else { format!("{:?}", l.area.text()) })
+                .unwrap_or_else(|| "none".into()),
+            // test fixtures for a Settings write still on its way (as a slow server's): hold-write
+            // counts one, end-write ok|fail ends it as the write's own end does
+            "hold-write" => { self.settings_write_started(); format!("ok {}", self.fm.settings_writes) }
+            "end-write" => {
+                if self.fm.settings_writes == 0 { return "error no write held".into(); }
+                if arg == "fail" { self.status = "Not saved: the server refused it.".as_error(); }
+                self.settings_write_done(cx, arg != "fail");
+                format!("ok {}", self.status)
+            }
+            // field KEY: the row's control as the form holds it (typing not yet committed
+            // included), and whether the keyboard is in it; never a secret's text
+            "field" => {
+                let Some(i) = page.row_by_key(page.tab_id(), arg) else { return "error no such row".into() };
+                let Some(id) = page.form_id(i) else { return "error not a control".into() };
+                let secret = page.rows[i].kind == "password" || crate::ui_types::secret_setting(&page.rows[i].key);
+                let text = match page.form.value(id) {
+                    _ if secret => "secret".to_string(),
+                    Some(mdshared_ui::settings::Value::Text(t)) => t,
+                    _ => String::new(),
+                };
+                json!({"text": text, "focused": page.form.focus_id() == Some(id) && !page.find_focus && page.lines.is_none()}).to_string()
+            }
+            // a demo fixture for the masked addresses section (the demo has no server): three
+            // addresses; `busy` marks a change on its way (as a toggle's), `idle` its end, `read`
+            // reads the page again (the demo's buttons have no server to reload it). The
+            // window's server cache becomes the demo pages' one, as a live session's is, so the
+            // section's buttons and fields reach what the page shows.
+            "masked-fixture" if self.demo => {
+                let Some(srv) = page.srv.clone() else { return "error no demo server pages".into() };
+                self.srv = srv.clone();
+                let page = self.settings_page.as_mut().unwrap();
+                {
+                    let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
+                    match arg {
+                        "busy" => k.masked_busy = true,
+                        "idle" => k.masked_busy = false,
+                        // the page read again, as a live session's after every button
+                        "read" => {}
+                        _ => {
+                            k.masked = (0..3).map(|i| crate::masked::Masked { id: format!("m{i}"), email: format!("m{i}@mask.example.test"),
+                                for_domain: None, description: Some(format!("Shop {i}")), enabled: true }).collect();
+                            (k.masked_state, k.masked_shown) = (1, true);
+                        }
+                    }
+                }
+                // the fixture is what the server answered
+                page.server_ready = true;
+                page.load();
+                "ok".into()
+            }
+            // About's Restart to update, as its button (the demo has no update: its error says so)
+            "restart-update" => { self.settings_button(cx, "desktop.update.restart"); format!("ok {}", self.status) }
             // search TEXT: as typed in "Search settings"
             "search" => {
                 page.find.field_mut().set_text(arg);
@@ -2732,6 +2846,73 @@ mod tests {
         }
     }
 
+    /// Code review round 3 (H): the question's Save of a masked-address description the server
+    /// does not take (the connection fails and the list then cannot be read again; or editing
+    /// is refused) holds the quit: the write is reported failed, never "Saved.", and the
+    /// description is still unsaved, with its text, until a confirmed save or a discard.
+    #[test]
+    fn a_failed_masked_description_save_holds_the_quit_and_keeps_the_draft() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        for refused in [false, true] {
+            let mut client = crate::jmap::Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"], move |calls| {
+                let m = calls[0][0].as_str().unwrap_or("");
+                if refused && m == "x:MaskedEmail/set" {
+                    return Ok(vec![json!([m, {"accountId": "A", "notUpdated": {"m0": {"type": "forbidden"}}}, calls[0][2]])]);
+                }
+                Err("Connection closed".into())
+            });
+            client.session["accounts"] = json!({"A": {"accountCapabilities": {"urn:stalwart:jmap": {}}}});
+            let client = std::sync::Arc::new(client);
+            let mut shell = shell_on_the_reply();
+            let srv = shell.srv.clone();
+            {
+                let mut k = srv.lock().unwrap();
+                k.owner = client.state_key();
+                k.masked = (0..2).map(|i| crate::masked::Masked { id: format!("m{i}"), email: format!("m{i}@mask.example.test"),
+                    for_domain: None, description: Some(format!("Shop {i}")), enabled: true }).collect();
+                (k.masked_state, k.masked_shown) = (1, true);
+            }
+            crate::server_settings::button("server.masked.open:m0", &srv);
+            crate::server_settings::edit("server.masked.desc", &json!("Groceries"), &srv);
+            assert!(!shell.settings_may_leave(SettingsLeave::Quit, false), "the description asks");
+            // the question's Save: the run reaches the description and presses its Save
+            let page = shell.settings_page.as_mut().unwrap();
+            page.begin_save();
+            let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the description's Save") };
+            assert_eq!(key, crate::server_settings::MASKED_SAVE);
+            let job = crate::server_settings::button(&key, &srv).expect("the description write");
+            shell.settings_write_started();
+            let page = shell.settings_page.as_mut().unwrap();
+            assert_eq!(page.save_next_draft(), None);
+            page.end_save();
+            assert_eq!(shell.settings_verdict(), None, "it waits for the write");
+            shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+            // the write, then the page read again, against the server that does not take it
+            let (tx, done) = std::sync::mpsc::channel();
+            let (rtx, result) = std::sync::mpsc::channel();
+            queue_settings_write(job, client.clone(), srv.clone(), vec!["security"],
+                WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), move |r| { let _ = rtx.send(r); });
+            assert!(result.recv_timeout(std::time::Duration::from_secs(5)).unwrap().is_err(), "refused={refused}: not Saved.");
+            let ok = done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(!ok, "counted as a failed write");
+            let (after, went) = shell.settings_write_ended(ok).expect("the quit was waiting");
+            assert_eq!(after, AfterSave::Leave(SettingsLeave::Quit));
+            assert!(!went, "refused={refused}: the quit does not go on");
+            {
+                let k = srv.lock().unwrap();
+                if refused { assert!(k.masked_no_update, "editing refused"); }
+                else { assert!(k.masked.is_empty() && k.masked_state == 4, "the list could not be read again"); }
+                assert_eq!(k.masked_desc, "Groceries");
+            }
+            let page = shell.settings_page.as_ref().unwrap();
+            assert!(page.has_unsaved(), "refused={refused}: still unsaved");
+            assert!(page.unsaved_list().iter().any(|d| d.starts_with("Masked address description")), "{:?}", page.unsaved_list());
+            assert!(!shell.settings_may_leave(SettingsLeave::Quit, false), "a later quit asks again");
+        }
+    }
+
     #[test]
     fn the_dialog_s_save_of_a_refused_address_fails_with_its_reason_on_its_page() {
         use super::*;
@@ -2811,7 +2992,10 @@ mod tests {
         let name = page.row_by_key(settings::page::CALENDAR, "server.cal.rename:a").expect("the name field");
         page.apply(page.control_id(name), mdshared_ui::settings::Value::Text("Home".into()));
         assert!(page.has_unsaved());
-        assert!(shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "an inline draft stays when leaving to Mail");
+        assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "an inline draft alone asks when leaving to Mail too");
+        assert!(matches!(shell.fm.settings_leave, Some((SettingsLeave::Rail(RailItem::Mail), _))));
+        shell.fm.ask = None;
+        shell.fm.settings_leave = None;
         assert!(!shell.settings_may_leave(SettingsLeave::Update, true), "Restart to update asks");
         assert!(matches!(shell.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))));
         assert!(matches!(shell.fm.settings_leave, Some((SettingsLeave::Update, _))));
@@ -2828,10 +3012,29 @@ mod tests {
         // the button runs the same check before the install starts; its Save or Discard goes on
         let view = include_str!("settings_view.rs");
         let restart = view.split("\"desktop.update.restart\" => {").nth(1).unwrap().split("\n            }").next().unwrap();
-        assert!(restart.contains("if self.settings_may_leave(SettingsLeave::Update, true) { self.restart_to_update(cx); }"), "{restart}");
+        assert!(restart.contains("if self.settings_ready_to_end(cx, SettingsLeave::Update) { self.restart_to_update(cx); }"), "{restart}");
         assert!(!restart.contains("install_now"), "{restart}");
         let go_on = view.split("fn settings_continue").nth(1).unwrap().split("fn drop_settings_drafts").next().unwrap();
         assert!(go_on.contains("SettingsLeave::Update => self.restart_to_update(cx)"), "{go_on}");
+    }
+
+    /// Flows R9: closing a changed nested text asks about Done (it only goes back into its form).
+    #[test]
+    fn a_nested_texts_closing_question_says_done_and_names_the_parents_save() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        let _scope = settings::CacheScope::new();
+        let mut shell = shell_on_the_reply();
+        let page = shell.settings_page.as_mut().unwrap();
+        let i = page.rows.iter().position(|r| r.key == "server.vacation.textBody").expect("the message editor");
+        page.open_lines(i);
+        page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("Back on Monday");
+        let Act::ReplaceInline(close) = page.key(&KeyName::Escape, Mods::default(), None) else { panic!("Escape asks") };
+        shell.ask_replace_settings_editor(close);
+        let (title, body, action) = shell.ask_words(&Ask::SaveEditor(EditorKind::Settings));
+        assert_eq!(action, "Done");
+        assert_eq!(title, "Keep your changes?");
+        assert!(body.contains("Saved with the section's Save") && body.contains("back in the form"), "{body}");
     }
 
     /// Flows H01: the window asks the shared question for a closing editor, with words for it.
@@ -2858,7 +3061,7 @@ mod tests {
         let rule = view.split("k if k.starts_with(\"server.rule.\") && !k.starts_with(\"server.rule.delete:\") => {").nth(1).unwrap();
         let ask = rule.find("ask_replace_settings_editor(filter)").expect("a changed filter asks");
         assert!(ask < rule.find("crate::server_settings::button(k, cache)").unwrap());
-        assert!(view.contains("\"server.ident.cancel\" | \"server.tpl.cancel\" if self.settings_page.as_ref().is_some_and(|p| p.editor_dirty(&form_closing(key)))"));
+        assert!(view.contains("k if let Some(target) = self.settings_page.as_ref().and_then(|p| p.form_replacing(k)) => {"));
     }
 
     /// Flows H03: Recover deleted items signs in again by repairing (the saved sign-in stays
@@ -2870,7 +3073,7 @@ mod tests {
         use crate::ui::confirm::{Choice, Tone};
         let view = include_str!("settings_view.rs");
         let recover = view.split("crate::security::SIGN_IN_AGAIN_KEY => {").nth(1).unwrap().split("\n            }").next().unwrap();
-        assert!(recover.contains("self.repair_account_row(cx, &account)") && !recover.contains("sign_out"), "{recover}");
+        assert!(recover.contains("self.repair_account_for(cx, &account, Some(dock::RepairReturn { tab: crate::settings::page::RECOVERY") && !recover.contains("sign_out"), "{recover}");
         assert!(!include_str!("../window.rs").contains("fn sign_in_again("), "no sign-in-again that signs out first");
         let shell = Shell::new(true);
         let login = crate::login_store::LoginId::from_entry(&json!({"user": "ann@example.com", "loginId": "k"}));
@@ -2884,6 +3087,16 @@ mod tests {
         assert_eq!((title.as_str(), action), ("Remove ann@example.com?", "Remove"));
         assert!(body.contains(&crate::recovery::removal_warning(2)), "the pending drafts are still said: {body}");
         for ask in [out, remove] { assert_eq!(ask.tone().default_choice(), Choice::Cancel); }
+        // code L2: a removal's pending-sync question says Remove, not sign out
+        let login = crate::login_store::LoginId::from_entry(&json!({"user": "ann@example.com", "loginId": "k"}));
+        let (title, body, action) = shell.ask_words(&Ask::LoseSettings { login: login.clone(), count: 2, sign_out: false });
+        assert_eq!((title.as_str(), action), ("Remove before settings sync?", "Remove anyway"));
+        assert!(body.contains("remove the account") && !body.contains("sign out"), "{body}");
+        let (_, body, action) = shell.ask_words(&Ask::LoseSettings { login, count: 2, sign_out: true });
+        assert!(action == "Sign out anyway" && body.contains("sign out"));
+        // the card's verb decides: an active account needing attention is removed, not signed out of
+        let remove = view.split("k if k.starts_with(\"accounts.remove.\") => {").nth(1).unwrap().split("\n            }").next().unwrap();
+        assert!(remove.contains("let sign_out = i == self.active && !account.needs_attention;"), "{remove}");
         // asked even with no draft kept on this computer, before anything changes
         let request = view.split("fn request_remove_login").nth(1).unwrap().split("fn remove_login_asked").next().unwrap();
         assert!(!request.contains("Ok(0)") && request.contains("Ask::RemoveLogin"), "{request}");

@@ -151,6 +151,14 @@ pub struct Cache {
     /// The address whose details are open, and its description as typed.
     pub masked_open: String,
     pub masked_desc: String,
+    /// The open address's description when it was opened or last confirmed saved: what the
+    /// typed one is unsaved against, whatever a later read of the list (failed, or refused) holds.
+    pub masked_desc_base: String,
+    /// The description whose save is on its way (the address and the text sent): that text is
+    /// not unsaved until the server answers; a toggle or delete on its way is no save of it.
+    pub masked_saving: Option<(String, String)>,
+    /// A new address being created (its Website and Description are on their way).
+    pub masked_creating: bool,
     pub masked_new_desc: String,
     pub masked_new_site: String,
     /// The domain picked for the next new address ("" the server's default), the domains the
@@ -219,11 +227,87 @@ fn form_dirty(k: &Cache) -> bool {
     k.id_form.as_ref().is_some_and(|x| x.f != crate::identities::form_of(x.old.as_ref(), plain_only()))
 }
 
+/// Save description of whichever masked address is open (`unsaved_forms`).
+pub const MASKED_SAVE: &str = "server.masked.savedesc";
+
+/// Save of the New masked address form (`unsaved_forms`): it creates the address the question
+/// names, the question's Save being the confirmation the form's own button asks for.
+pub const MASKED_CREATE: &str = "server.masked.createsave";
+
+/// The open masked address's description differs from the one it was opened with (or last
+/// saved), and is not the text a save on its way is sending. A failed or refused save, a list
+/// that could not be read again and another address's toggle on its way leave it unsaved.
+fn masked_desc_unsaved(k: &Cache) -> bool {
+    if k.masked_open.is_empty() || k.masked_desc == k.masked_desc_base { return false; }
+    !k.masked_saving.as_ref().is_some_and(|(id, desc)| *id == k.masked_open && *desc == k.masked_desc)
+}
+
+/// A save of the open address's description is on its way: the address stays open until the
+/// server answers (its failure brings the typed text back as unsaved, on that address).
+fn masked_desc_saving(k: &Cache) -> bool {
+    k.masked_saving.as_ref().is_some_and(|(id, _)| *id == k.masked_open)
+}
+
+/// The open masked address's description goes back to the one it was opened with (or, while
+/// its save is on its way, to the text being sent: the server's answer decides that one).
+fn discard_masked_desc(k: &mut Cache) {
+    k.masked_desc = match &k.masked_saving {
+        Some((id, desc)) if *id == k.masked_open => desc.clone(),
+        _ => k.masked_desc_base.clone(),
+    };
+}
+
+/// The New masked address form holds a typed Website or Description not being created.
+fn masked_create_unsaved(k: &Cache) -> bool {
+    k.masked_create_open && !k.masked_creating && (!k.masked_new_desc.is_empty() || !k.masked_new_site.is_empty())
+}
+
+fn discard_masked_create(k: &mut Cache) {
+    if k.masked_creating { return; }
+    k.masked_new_desc.clear(); k.masked_new_site.clear();
+    if k.confirm_delete == "masked:create" { k.confirm_delete.clear(); }
+}
+
+/// The unsaved form that pressing `key` would close or replace (another address or template
+/// opened, its Cancel, another masked address opened or this one collapsed, another page of
+/// them): its page and its Save, as [`unsaved_forms`] names them. None when nothing typed is lost.
+pub fn form_replaced_by(cache: &Shared, key: &str) -> Option<(&'static str, &'static str)> {
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let current = |id: &str| k.id_form.as_ref().is_some_and(|x| x.id == id);
+    if (key == "server.ident.new" || key == "server.ident.cancel"
+        || key.strip_prefix("server.ident.edit:").is_some_and(|id| !current(id)))
+        && !k.id_busy && form_dirty(&k) {
+        return Some((crate::settings::page::ACCOUNT, "server.ident.save"));
+    }
+    if (key == "server.tpl.new" || key == "server.tpl.cancel"
+        || key.strip_prefix("server.tpl.edit:").is_some_and(|id| k.tpl_edit != id))
+        && tpl_unsaved(&k) {
+        return Some((crate::settings::page::COMPOSING, "server.tpl.create"));
+    }
+    if (key.starts_with("server.masked.open:") || matches!(key, "server.masked.prev" | "server.masked.next"))
+        && masked_desc_unsaved(&k) {
+        return Some((crate::settings::page::SECURITY, MASKED_SAVE));
+    }
+    if key == "server.masked.cancel" && masked_create_unsaved(&k) {
+        return Some((crate::settings::page::SECURITY, MASKED_CREATE));
+    }
+    None
+}
+
+/// Whether the press [`form_replaced_by`] asks about closes its form (a Cancel, the open masked
+/// address collapsed or paged away from) rather than opening another one in its place.
+pub fn press_closes_form(cache: &Shared, key: &str) -> bool {
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    key.ends_with(".cancel") || matches!(key, "server.masked.prev" | "server.masked.next")
+        || key.strip_prefix("server.masked.open:").is_some_and(|id| id == k.masked_open)
+}
+
 fn reset_masked(k: &mut Cache) {
     k.masked.clear();
     (k.masked_state, k.masked_shown, k.masked_page, k.masked_busy) = (0, false, 0, false);
     (k.masked_no_create, k.masked_no_update, k.masked_no_delete, k.masked_needs_refresh) = (false, false, false, false);
     k.masked_open.clear(); k.masked_desc.clear(); k.masked_new_desc.clear(); k.masked_new_site.clear(); k.masked_notice.clear();
+    k.masked_desc_base.clear(); k.masked_saving = None; k.masked_creating = false;
     k.masked_domain.clear(); k.masked_domains.clear(); k.masked_oauth = false;
     k.masked_create_open = false;
 }
@@ -326,6 +410,15 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
             if again { out.push(row("button", "server.signin.again.masked", "", "Opens your browser to sign in with the account settings permission.", "Sign in again", false)); }
         }
         4 => out.push(row("value", "", "Could not load", "Could not load the complete address list. Refresh to try again.", "", false)),
+        _ => {}
+    }
+    // a description typed and not saved stays on the page (and asked about) when the list could
+    // not be read again: Refresh, then save it, or discard it
+    if k.masked_state != 1 && masked_desc_unsaved(k) {
+        out.push(row("text", "server.masked.desc", "Unsaved description", "Not saved. Refresh the list, then save it on its address, or discard it.", &k.masked_desc, false));
+    }
+    match k.masked_state {
+        0 | 2 | 3 | 4 => {}
         _ => {
             let n = k.masked.len();
             if !k.masked_no_create && !k.masked_create_open {
@@ -343,8 +436,11 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
                 item.options.extend([m.for_domain.clone().unwrap_or_default(), m.description.clone().unwrap_or_default()]);
                 out.push(item);
                 if open {
-                    if k.masked_no_update {
+                    if k.masked_no_update && !masked_desc_unsaved(k) {
                         out.push(row("value", "", "Description", m.description.as_deref().unwrap_or(""), "", false));
+                    } else if k.masked_no_update {
+                        // refused after it was typed: shown until it is discarded
+                        out.push(row("text", "server.masked.desc", "Description (optional)", "Not saved: the server did not allow editing.", &k.masked_desc, false));
                     } else {
                         out.push(row("text", "server.masked.desc", "Description (optional)", "", &k.masked_desc, false));
                         out.push(row("button", &format!("server.masked.savedesc:{}", m.id), "", "", "Save description", false));
@@ -396,30 +492,51 @@ fn noop() -> Option<Job> { Some(Box::new(|_, _| Ok(()))) }
 /// A masked-address change (Bulwark mutate): one at a time, for the account the page shows;
 /// the outcome is a line on the page.
 fn masked_job(cache: &Shared, kind: &'static str, op: impl FnOnce(&Client) -> Result<(), crate::masked::MErr> + Send + 'static) -> Option<Job> {
+    masked_job_saving(cache, kind, None, op)
+}
+
+/// [`masked_job`] that, for Save description, records the text on its way (`described`: the
+/// address and its description) and, once the server took it, stores it in the list and as the
+/// address's saved description: the typed description is then no longer unsaved
+/// ([`masked_desc_unsaved`]). A failure is the job's error (the write is not reported as saved),
+/// and the typed text stays unsaved, on the page, until a confirmed save or a discard.
+fn masked_job_saving(cache: &Shared, kind: &'static str, described: Option<(String, String)>, op: impl FnOnce(&Client) -> Result<(), crate::masked::MErr> + Send + 'static) -> Option<Job> {
     let (owner, epoch) = {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if k.masked_busy || k.masked_state != 1 { return None; }
         k.masked_busy = true;
+        k.masked_saving = described.clone();
+        k.masked_creating = kind == "create";
         k.masked_notice.clear();
         (k.owner.clone(), k.sec.epoch)
     };
+    // a job dropped without running (no session to run it on) leaves nothing on its way: the
+    // typed text is unsaved again
+    let pending = MaskedPending { cache: cache.clone(), owner: owner.clone(), epoch, ran: false };
     Some(Box::new(move |c: &Client, k: &Shared| {
+        let mut pending = pending;
+        pending.ran = true;
         if c.state_key() != owner {
             let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
-            if g.owner == owner && g.sec.epoch == epoch { g.masked_busy = false; }
+            if g.owner == owner && g.sec.epoch == epoch { settle_masked(&mut g); }
             return Err(ACCOUNT_CHANGED.into());
         }
         let r = op(c);
         let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
         // the page shows another account by now, or was reset (signed out, Settings closed and
-        // opened again): nothing of this belongs there
-        if g.owner != owner || g.sec.epoch != epoch { return Ok(()); }
-        g.masked_busy = false;
+        // opened again): nothing of this belongs there, but a failure is still not a save
+        if g.owner != owner || g.sec.epoch != epoch { return r.map_err(|e| crate::masked::notice(kind, &e).to_string()); }
+        settle_masked(&mut g);
         match r {
             Ok(()) => {
                 g.masked_notice = if kind == "destroy" { "Address permanently deleted.".into() } else { "Change saved.".into() };
                 if kind == "create" { g.masked_new_desc.clear(); g.masked_new_site.clear(); g.masked_create_open = false; }
                 if kind == "destroy" { g.masked_open.clear(); }
+                if let Some((id, desc)) = described {
+                    if g.masked_open == id { g.masked_desc_base = desc.clone(); }
+                    if let Some(m) = g.masked.iter_mut().find(|m| m.id == id) { m.description = (!desc.is_empty()).then_some(desc); }
+                }
+                Ok(())
             }
             Err(e) => {
                 if e.forbidden() {
@@ -427,11 +544,26 @@ fn masked_job(cache: &Shared, kind: &'static str, op: impl FnOnce(&Client) -> Re
                 }
                 if e.unavailable() { g.masked.clear(); g.masked_state = 3; }
                 if kind == "destroy" && !e.forbidden() { g.masked_needs_refresh = true; }
-                g.masked_notice = crate::masked::notice(kind, &e).into();
+                let notice = crate::masked::notice(kind, &e);
+                g.masked_notice = notice.into();
+                Err(notice.into())
             }
         }
-        Ok(())
     }))
+}
+
+/// No masked-address change is on its way any more.
+fn settle_masked(k: &mut Cache) { k.masked_busy = false; k.masked_saving = None; k.masked_creating = false; }
+
+/// A masked-address change handed out as a job: dropped before it ran, it settles the page.
+struct MaskedPending { cache: Shared, owner: String, epoch: u64, ran: bool }
+
+impl Drop for MaskedPending {
+    fn drop(&mut self) {
+        if self.ran { return; }
+        let mut k = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.owner == self.owner && k.sec.epoch == self.epoch { settle_masked(&mut k); }
+    }
 }
 
 /// Bulwark's calendar colour presets (lib/shared-calendar-colors.ts CALENDAR_COLORS).
@@ -698,6 +830,13 @@ fn load_masked(c: &Client, cache: &Shared) {
             let pages = list.len().div_ceil(crate::masked::PAGE_SIZE).max(1);
             k.masked_page = k.masked_page.min(pages - 1);
             if !list.iter().any(|m| m.id == k.masked_open) { k.masked_open.clear(); }
+            // the open address as the server has it now, unless a description is typed or on its way
+            if !masked_desc_unsaved(&k) && !masked_desc_saving(&k) {
+                if let Some(m) = list.iter().find(|m| m.id == k.masked_open) {
+                    k.masked_desc_base = m.description.clone().unwrap_or_default();
+                    k.masked_desc = k.masked_desc_base.clone();
+                }
+            }
             k.masked = list;
             (k.masked_state, k.masked_shown, k.masked_needs_refresh) = (1, true, false);
         }
@@ -1170,7 +1309,8 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
     // The demo shows read-only snapshots of empty Rules and Recovery.
     if k.demo {
         match tab {
-            "security" => return offline_rows(tab),
+            // masked addresses only from the automation's fixture (`settings masked-fixture`)
+            "security" => return offline_rows(tab).map(|mut r| { if k.masked_shown { r.extend(masked_rows(&k)); } r }),
             "vacation" => return Some(crate::ui::settings_page::vacation::demo_rows(&k)),
             "recover" => return Some(vec![row("section", "", RECOVER_HEADING, "", "", false), note(SIGNED_OUT_RECOVER)]),
             _ => {}
@@ -1669,17 +1809,17 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if k.masked_state == 1 && !k.masked_busy && !k.masked_no_create {
             k.masked_create_open = key == "server.masked.new";
-            if !k.masked_create_open {
-                k.masked_new_desc.clear(); k.masked_new_site.clear();
-                if k.confirm_delete == "masked:create" { k.confirm_delete.clear(); }
-            }
+            if !k.masked_create_open { discard_masked_create(&mut k); }
         }
         return Some(None);
     }
     if let Some(id) = key.strip_prefix("server.masked.open:") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        // its description's save is on its way: the address stays open for the answer
+        if masked_desc_saving(&k) { return Some(None); }
         if k.masked_open == id { k.masked_open.clear(); } else {
             k.masked_desc = k.masked.iter().find(|m| m.id == id).and_then(|m| m.description.clone()).unwrap_or_default();
+            k.masked_desc_base = k.masked_desc.clone();
             k.masked_open = id.to_string();
         }
         k.masked_notice.clear();
@@ -1693,6 +1833,7 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
     }
     if key == "server.masked.prev" || key == "server.masked.next" {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if masked_desc_saving(&k) { return Some(None); }
         let pages = k.masked.len().div_ceil(crate::masked::PAGE_SIZE).max(1);
         k.masked_page = if key.ends_with("prev") { k.masked_page.saturating_sub(1) } else { (k.masked_page + 1).min(pages - 1) };
         k.masked_open.clear();
@@ -1718,12 +1859,32 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         };
         return Some(masked_job(cache, "create", move |c| crate::masked::create_in(c, &desc, &site, &domain).map(|_| ())));
     }
+    // Save description of the open address (the unsaved question's Save, `unsaved_forms`)
+    if key == MASKED_SAVE {
+        let open = cache.lock().unwrap_or_else(|e| e.into_inner()).masked_open.clone();
+        if open.is_empty() { return Some(None); }
+        return identity_button(&format!("server.masked.savedesc:{open}"), cache);
+    }
+    // the New masked address form's Save in the unsaved question: that answer is the confirmation
+    if key == MASKED_CREATE {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !k.masked_create_open || k.masked_no_create || k.masked_busy { return Some(None); }
+        k.confirm_delete = "masked:create".into();
+        drop(k);
+        return identity_button("server.masked.create", cache);
+    }
     for (prefix, kind) in [("server.masked.savedesc:", "update"), ("server.masked.toggle:", "update"), ("server.masked.delete:", "destroy")] {
         let Some(id) = key.strip_prefix(prefix) else { continue };
         let id = id.to_string();
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        // only an address of the list just read (Bulwark ownedIds)
-        let Some(m) = k.masked.iter().find(|m| m.id == id).cloned() else { return Some(noop()) };
+        // only an address of the list just read (Bulwark ownedIds); a description typed for one
+        // the list no longer holds (it could not be read again) is not saved anywhere
+        let Some(m) = k.masked.iter().find(|m| m.id == id).cloned() else {
+            if prefix != "server.masked.savedesc:" { return Some(noop()) }
+            let notice = "The address list could not be read. Refresh it, then save the description again.";
+            k.masked_notice = notice.into();
+            return Some(Some(Box::new(move |_, _| Err(notice.into()))));
+        };
         if kind == "update" && k.masked_no_update { return Some(None); }
         if prefix == "server.masked.delete:" {
             if k.masked_no_delete || k.masked_needs_refresh || k.masked_busy { return Some(None); }
@@ -1737,7 +1898,8 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         if desc.as_deref().is_some_and(|d| d == m.description.as_deref().unwrap_or("")) { return Some(None); }
         let enabled = (prefix == "server.masked.toggle:").then_some(!m.enabled);
         drop(k);
-        return Some(masked_job(cache, "update", move |c| crate::masked::update(c, &id, desc.as_deref(), enabled)));
+        let described = desc.clone().map(|d| (id.clone(), d));
+        return Some(masked_job_saving(cache, "update", described, move |c| crate::masked::update(c, &id, desc.as_deref(), enabled)));
     }
     None
 }
@@ -2025,6 +2187,12 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if tpl_unsaved(&k) {
         out.push(UnsavedForm { page: crate::settings::page::COMPOSING, save: "server.tpl.create", label: "Email template" });
     }
+    if masked_desc_unsaved(&k) {
+        out.push(UnsavedForm { page: crate::settings::page::SECURITY, save: MASKED_SAVE, label: "Masked address description" });
+    }
+    if masked_create_unsaved(&k) {
+        out.push(UnsavedForm { page: crate::settings::page::SECURITY, save: MASKED_CREATE, label: "New masked address" });
+    }
     out
 }
 
@@ -2046,6 +2214,8 @@ pub fn discard_form(cache: &Shared, save: &str) {
             k.id_gen += 1;
             if k.confirm_delete.starts_with("ident") { k.confirm_delete.clear(); }
         }
+        MASKED_SAVE => discard_masked_desc(&mut k),
+        MASKED_CREATE => discard_masked_create(&mut k),
         _ => {}
     }
 }
@@ -2076,6 +2246,8 @@ pub fn discard_unsaved(cache: &Shared) {
         clear_tpl_form(&mut k);
         if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
     }
+    discard_masked_desc(&mut k);
+    discard_masked_create(&mut k);
 }
 
 fn edit_vacation_message(k: &mut Cache, field: &str, text: &str) {
@@ -2861,8 +3033,12 @@ mod tests {
         assert!(cache.lock().unwrap().confirm_delete.is_empty());
         assert!(button("server.masked.create", &cache).is_some());
         assert!(!cache.lock().unwrap().masked_busy);
-        assert!(button("server.masked.create", &cache).is_some());
+        // the job, held until it runs: on its way
+        let create = button("server.masked.create", &cache).expect("the create job");
         assert!(cache.lock().unwrap().masked_busy);
+        // dropped without running (no session to run it): nothing is on its way any more
+        drop(create);
+        assert!(!cache.lock().unwrap().masked_busy);
     }
 
     fn keys(r: &[SettingRow]) -> Vec<String> { r.iter().filter(|x| x.kind.as_str() == "button").map(|x| format!("{}={}", x.key, x.text)).collect() }
@@ -3153,7 +3329,7 @@ mod tests {
         button("server.masked.delete:m10", &c);
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).masked_busy);
         assert!(keys(&rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap()).contains(&"server.masked.delete:m10=Delete permanently".to_string()));
-        assert!(button("server.masked.delete:m10", &c).is_some());
+        let _delete = button("server.masked.delete:m10", &c).expect("the delete job");
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).masked_busy);
         assert!(button("server.masked.toggle:m10", &c).is_none(), "busy: no second change");
     }
@@ -3171,6 +3347,139 @@ mod tests {
         { let mut k = c.lock().unwrap_or_else(|e| e.into_inner()); k.masked_needs_refresh = true; k.masked_open = "m0".into(); }
         assert!(!keys(&rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap()).iter().any(|x| x.starts_with("server.masked.delete:")));
         assert!(button("server.masked.delete:m0", &c).is_none());
+    }
+
+    /// A masked-address server: its set answers `set` (None: the connection fails), its query
+    /// fails (the list cannot be read again).
+    fn masked_server(set: Option<Value>) -> Client {
+        let mut c = Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"], move |calls| {
+            let m = calls[0][0].as_str().unwrap_or("");
+            match (&set, m) {
+                (Some(set), "x:MaskedEmail/set") => Ok(vec![json!([m, set, calls[0][2]])]),
+                _ => Err("Connection closed".into()),
+            }
+        });
+        c.session["accounts"] = json!({"A": {"accountCapabilities": {"urn:stalwart:jmap": {}}}});
+        c
+    }
+
+    fn security_rows(c: &Shared) -> Vec<SettingRow> {
+        rows("security", c, &crate::settings::Settings::with_prefs(Default::default())).unwrap()
+    }
+
+    /// Code review round 3 (H, #118): a description save that fails is the write's failure (never
+    /// "saved"), and the typed text stays unsaved and on the page, also when the list then cannot
+    /// be read again (cleared) or the server refused editing, until a confirmed save or a discard.
+    #[test]
+    fn a_failed_masked_description_save_keeps_the_draft_unsaved_and_shown() {
+        let unsaved = |c: &Shared| unsaved_forms(c).iter().any(|f| f.save == MASKED_SAVE);
+        // the connection fails, then the list read again fails too
+        let server = masked_server(None);
+        let c = masked_page(3);
+        c.lock().unwrap().owner = server.state_key();
+        button("server.masked.open:m0", &c);
+        edit("server.masked.desc", &json!("Groceries"), &c);
+        assert!(unsaved(&c));
+        let job = button(MASKED_SAVE, &c).expect("a save job");
+        assert!(!unsaved(&c), "on its way: its answer decides");
+        assert!(button("server.masked.open:m1", &c).is_none() && c.lock().unwrap().masked_open == "m0", "stays open for the answer");
+        let r = job(&server, &c);
+        assert_eq!(r, Err("The change could not be confirmed. Refresh the list before trying again.".to_string()));
+        assert!(unsaved(&c), "a failed save is not a save");
+        load_masked(&server, &c);
+        {
+            let k = c.lock().unwrap();
+            assert!(k.masked.is_empty() && k.masked_state == 4, "the list could not be read again");
+        }
+        assert!(unsaved(&c), "a failed read of the list does not drop it");
+        let typed = security_rows(&c).into_iter().find(|r| r.key == "server.masked.desc").expect("the draft is shown");
+        assert_eq!(typed.text, "Groceries");
+        // its Save again cannot reach the address: a failure, not a silent success
+        let again = button(MASKED_SAVE, &c).expect("a save job");
+        assert!(again(&server, &c).is_err());
+        assert!(unsaved(&c));
+        discard_form(&c, MASKED_SAVE);
+        assert!(!unsaved(&c), "discarded");
+
+        // the server refuses editing: still unsaved and shown; its Save has nothing to send
+        let refused = json!({"accountId": "A", "notUpdated": {"m0": {"type": "forbidden"}}});
+        let server = masked_server(Some(refused));
+        let c = masked_page(3);
+        c.lock().unwrap().owner = server.state_key();
+        button("server.masked.open:m0", &c);
+        edit("server.masked.desc", &json!("Groceries"), &c);
+        let job = button(MASKED_SAVE, &c).expect("a save job");
+        assert!(job(&server, &c).is_err());
+        assert!(c.lock().unwrap().masked_no_update);
+        assert!(unsaved(&c), "refused: not saved");
+        let typed = security_rows(&c).into_iter().find(|r| r.key == "server.masked.desc").expect("the draft is shown");
+        assert_eq!(typed.text, "Groceries");
+        assert!(button(MASKED_SAVE, &c).is_none(), "nothing to send");
+        assert!(unsaved(&c));
+        discard_form(&c, MASKED_SAVE);
+        assert!(!unsaved(&c));
+        assert!(security_rows(&c).iter().all(|r| r.key != "server.masked.desc"), "discarded: read-only again");
+
+        // a save that went through: saved, and no longer unsaved after the list is read again
+        let server = masked_server(Some(json!({"accountId": "A", "updated": {"m0": null}})));
+        let c = masked_page(3);
+        c.lock().unwrap().owner = server.state_key();
+        button("server.masked.open:m0", &c);
+        edit("server.masked.desc", &json!("Groceries"), &c);
+        let job = button(MASKED_SAVE, &c).expect("a save job");
+        assert_eq!(job(&server, &c), Ok(()));
+        assert!(!unsaved(&c));
+        load_masked(&server, &c);
+        assert!(!unsaved(&c), "confirmed: the failed read after it does not bring it back");
+    }
+
+    /// Flows F1 (round 3): another change on its way (Enable or Disable) is no save of the typed
+    /// description: it stays unsaved, so opening another address asks. Typing more during its own
+    /// save is unsaved too.
+    #[test]
+    fn a_toggle_on_its_way_does_not_hide_a_typed_description() {
+        let c = masked_page(3);
+        button("server.masked.open:m0", &c);
+        edit("server.masked.desc", &json!("Groceries"), &c);
+        let _toggle = button("server.masked.toggle:m0", &c).expect("a toggle job");
+        assert!(c.lock().unwrap().masked_busy);
+        assert!(unsaved_forms(&c).iter().any(|f| f.save == MASKED_SAVE), "the toggle sends no description");
+        assert_eq!(form_replaced_by(&c, "server.masked.open:m1"), Some((crate::settings::page::SECURITY, MASKED_SAVE)));
+        let c = masked_page(3);
+        button("server.masked.open:m0", &c);
+        edit("server.masked.desc", &json!("Groceries"), &c);
+        let _save = button(MASKED_SAVE, &c).expect("a save job");
+        assert!(unsaved_forms(&c).is_empty());
+        edit("server.masked.desc", &json!("Groceries and more"), &c);
+        assert!(unsaved_forms(&c).iter().any(|f| f.save == MASKED_SAVE), "typed after the save started");
+    }
+
+    /// Flows F1 (round 3): New masked address's Cancel with a Website or Description typed asks
+    /// the shared question (as New address book does); its Save creates, its Discard empties it.
+    #[test]
+    fn new_masked_address_cancel_asks_when_typed() {
+        let c = masked_page(1);
+        button("server.masked.new", &c);
+        assert_eq!(form_replaced_by(&c, "server.masked.cancel"), None, "nothing typed: closes at once");
+        edit("server.masked.newsite", &json!("shop.example"), &c);
+        assert_eq!(form_replaced_by(&c, "server.masked.cancel"), Some((crate::settings::page::SECURITY, MASKED_CREATE)));
+        assert!(press_closes_form(&c, "server.masked.cancel"));
+        assert!(unsaved_forms(&c).iter().any(|f| f.save == MASKED_CREATE && f.label == "New masked address"));
+        // the question's Save is the confirmation: it creates
+        let _create = button(MASKED_CREATE, &c).expect("the create job");
+        {
+            let k = c.lock().unwrap();
+            assert!(k.masked_busy && k.masked_creating);
+        }
+        assert!(unsaved_forms(&c).is_empty(), "on its way");
+        // Discard empties the form; the Cancel pressed after closes it
+        let c = masked_page(1);
+        button("server.masked.new", &c);
+        edit("server.masked.newdesc", &json!("Newsletter"), &c);
+        discard_form(&c, MASKED_CREATE);
+        assert!(unsaved_forms(&c).is_empty());
+        button("server.masked.cancel", &c);
+        assert!(!c.lock().unwrap().masked_create_open);
     }
 
     #[test]

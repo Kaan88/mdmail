@@ -305,6 +305,10 @@ pub enum InlineEditorTarget {
     CloseLines(String),
     /// A server form on page `page` whose own Save is `save` (a filter, a template, an address).
     CloseForm { page: &'static str, save: &'static str },
+    /// The same form replaced by the press of `then` (another address, template or masked
+    /// address opened, a masked address collapsed): pressed again after Save or Discard.
+    /// `closes`: that press closes the form (its Cancel, the open masked address collapsed).
+    ReplaceForm { page: &'static str, save: &'static str, then: String, closes: bool },
 }
 
 impl InlineEditorTarget {
@@ -314,13 +318,13 @@ impl InlineEditorTarget {
             Self::Folder(_) | Self::FolderRole { .. } | Self::CloseFolder => settings::page::FOLDERS,
             Self::Calendar(..) | Self::CloseCalendar => settings::page::CALENDAR,
             Self::CloseLines(tab) => tab,
-            Self::CloseForm { page, .. } => page,
+            Self::CloseForm { page, .. } | Self::ReplaceForm { page, .. } => page,
         }
     }
 
     /// Whether the question is about closing an editor (not replacing it with another).
     pub(in crate::ui) fn closes(&self) -> bool {
-        matches!(self, Self::CloseCalendar | Self::CloseFolder | Self::CloseContact | Self::CloseLines(_) | Self::CloseForm { .. })
+        matches!(self, Self::CloseCalendar | Self::CloseFolder | Self::CloseContact | Self::CloseLines(_) | Self::CloseForm { .. } | Self::ReplaceForm { closes: true, .. })
     }
 }
 
@@ -526,7 +530,9 @@ fn unify(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// A save of every draft in progress: the page and search to come back to, the drafts left.
 /// `forms`: the server sections whose Save this run has already asked for.
-struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str>, inline: Vec<&'static str> }
+struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str>, inline: Vec<&'static str>,
+    /// The search an editor was opened from: given back when the save ends.
+    search_return: Option<(String, String)> }
 
 const INLINE_PAGES: [&str; 3] = [settings::page::CONTACTS, settings::page::FOLDERS, settings::page::CALENDAR];
 
@@ -1002,7 +1008,11 @@ pub struct Page {
     /// again or the page changes.
     refused: Vec<commit::Refused>,
     /// The search an editor was opened from: it shows again when the editor closes.
-    search_return: Option<String>,
+    /// (the query, the page of the editor)
+    search_return: Option<(String, String)>,
+    /// The text field the keyboard was last in (its page and key), before a press or a key took
+    /// it elsewhere (a Cancel clicked, Tab to a button): keep editing puts the keyboard back there.
+    last_text: Option<(String, String)>,
 }
 
 impl Page {
@@ -1016,7 +1026,7 @@ impl Page {
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
-            search_return: None };
+            search_return: None, last_text: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -1309,6 +1319,8 @@ impl Page {
         }
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
         let editor_changed = is_editor(&self.rows) != is_editor(&rows);
+        // the filter editor closed (Cancel, Discard, or its Save went through)
+        let filter_closed = editor_changed && is_editor(&self.rows);
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
@@ -1368,6 +1380,8 @@ impl Page {
             self.form.jump_to_category(0);
         }
         self.restore_draft();
+        // a filter opened from a search result: the result shows again
+        if filter_closed && id == settings::page::FILTERS { self.return_to_search(); }
     }
 
     /// The open editor, when typed into (or saving), is put aside for its row; otherwise it closes.
@@ -1481,7 +1495,7 @@ impl Page {
     pub(in crate::ui) fn editor_dirty(&self, target: &InlineEditorTarget) -> bool {
         match target {
             InlineEditorTarget::CloseLines(_) => self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none()),
-            InlineEditorTarget::CloseForm { save, .. } => self.srv.as_ref()
+            InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => self.srv.as_ref()
                 .is_some_and(|c| crate::server_settings::unsaved_forms(c).iter().any(|f| f.save == *save)),
             _ => self.inline_editor_dirty(),
         }
@@ -1491,7 +1505,7 @@ impl Page {
     pub(in crate::ui) fn save_editor(&mut self, target: &InlineEditorTarget) -> Act {
         match target {
             InlineEditorTarget::CloseLines(_) => self.close_lines(true),
-            InlineEditorTarget::CloseForm { save, .. } => Act::Button((*save).into()),
+            InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => Act::Button((*save).into()),
             _ => self.save_inline_editor(),
         }
     }
@@ -1500,7 +1514,7 @@ impl Page {
     pub(in crate::ui) fn discard_editor(&mut self, target: &InlineEditorTarget) {
         match target {
             InlineEditorTarget::CloseLines(_) => { self.close_lines(false); }
-            InlineEditorTarget::CloseForm { save, .. } => {
+            InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => {
                 if let Some(cache) = &self.srv { crate::server_settings::discard_form(cache, save); }
                 self.load();
                 self.return_to_search();
@@ -1510,6 +1524,43 @@ impl Page {
             InlineEditorTarget::CloseContact => { self.close_contacts_editor(); }
             _ => self.discard_inline_editor(),
         }
+    }
+
+    /// The unsaved question was answered Cancel (keep editing): the keyboard goes back to the
+    /// draft on the page shown (the open text editor, or the inline editor's field), out of the
+    /// search field and off the button that asked.
+    pub(in crate::ui) fn keep_editing(&mut self) {
+        self.find_focus = false;
+        self.press.cancel();
+        if self.lines.is_some() { return; }
+        match self.tab_id() {
+            settings::page::FOLDERS => self.refocus_folder_editor(),
+            settings::page::CONTACTS => self.refocus_contact_editor(),
+            settings::page::CALENDAR => self.refocus_calendar_editor(),
+            // a server form (a filter, a template, an address): the field typed in last, when the
+            // press that asked (its Cancel) took the keyboard to a button
+            tab => if let Some((_, key)) = self.last_text.clone().filter(|(page, key)| page == tab && self.row_by_key(tab, key).is_some()) {
+                self.reveal_form_control(key);
+            },
+        }
+    }
+
+    /// Remembers the text field the keyboard is in, before an input moves it (`last_text`).
+    fn note_text_focus(&mut self) {
+        if self.find_focus || self.lines.is_some() { return; }
+        let Some(i) = self.form.focused_text_id().and_then(|id| self.form_row_index(id)) else { return };
+        let Some(r) = self.rows.get(i).filter(|r| !r.key.is_empty() && matches!(r.kind.as_str(), "text" | "password" | "textarea")) else { return };
+        self.last_text = Some((self.tab_id().to_string(), r.key.clone()));
+    }
+
+    /// A press on a server form's page that would close or replace its unsaved typing (another
+    /// address or template opened, Cancel, another masked address opened or this one collapsed):
+    /// the question to ask first, with the press to go on with after Save or Discard.
+    pub(in crate::ui) fn form_replacing(&self, key: &str) -> Option<InlineEditorTarget> {
+        let cache = self.srv.as_ref()?;
+        let (page, save) = crate::server_settings::form_replaced_by(cache, key)?;
+        let closes = crate::server_settings::press_closes_form(cache, key);
+        (page == self.tab_id()).then(|| InlineEditorTarget::ReplaceForm { page, save, then: key.to_string(), closes })
     }
 
     /// Escape, Cancel or × on the multi-line editor: a changed text asks Save / Discard / Cancel
@@ -1524,17 +1575,19 @@ impl Page {
     /// shown once); it comes back when the editor closes ([`return_to_search`](Self::return_to_search)).
     pub(super) fn leave_search_for_editor(&mut self) {
         if self.query.is_empty() { return; }
-        self.search_return = Some(self.query.clone());
+        self.search_return = Some((self.query.clone(), self.tab_id().to_string()));
         self.find.field_mut().set_text("");
         self.search("");
         self.find_focus = false;
     }
 
-    /// The editor opened from a search result closed: the result shows again, unless another
-    /// search was typed meanwhile.
+    /// The editor opened from a search result closed (Cancel, Discard or a Save that went
+    /// through): the result shows again, unless another search was typed meanwhile or another
+    /// page is shown. During a save of every draft it waits for the save's end (`end_save`).
     pub(super) fn return_to_search(&mut self) {
-        let Some(q) = self.search_return.take() else { return };
-        if !self.query.is_empty() { return; }
+        if self.save_run.is_some() { return; }
+        let Some((q, page)) = self.search_return.take() else { return };
+        if !self.query.is_empty() || page != self.tab_id() { return; }
         let tab = self.tab;
         self.find.field_mut().set_text(&q);
         self.search(&q);
@@ -1566,7 +1619,8 @@ impl Page {
             .filter(|d| d.login == login).partition(|d| d.saving.is_some());
         self.drafts = saving;
         let inline = INLINE_PAGES.into_iter().filter(|tab| self.inline_dirty_on(tab)).collect();
-        self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![], inline });
+        self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![], inline,
+            search_return: self.search_return.take() });
         if !self.query.is_empty() {
             self.query.clear();
             self.reshow();
@@ -1639,6 +1693,20 @@ impl Page {
         self.open_id(&run.back);
         if self.tab_id() == run.back { self.server_ready = run.ready; }
         self.load();
+        // the search an editor came from: back once that editor closed in this save
+        self.search_return = run.search_return;
+        if self.search_return.as_ref().is_some_and(|(_, page)| !self.editor_open_on(page)) { self.return_to_search(); }
+    }
+
+    /// Whether page `page`'s inline editor (folder or tag, address book, calendar, filter) is open.
+    fn editor_open_on(&self, page: &str) -> bool {
+        match page {
+            settings::page::FOLDERS => self.folders_view.editor.is_some(),
+            settings::page::CONTACTS => self.contacts_view.editing(),
+            settings::page::CALENDAR => self.calendar_editing(),
+            settings::page::FILTERS => self.srv.as_ref().is_some_and(|c| c.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some()),
+            _ => false,
+        }
     }
 
     /// Settings is left: drafts of secrets go, and a typed API key returns to the saved one.
@@ -2992,6 +3060,11 @@ impl Page {
             let opened: Vec<String> = unify(&l.original).lines().map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
             crate::trustbook::note_shown(&opened);
             crate::trustbook::set_pending(&t);
+            // the editor and its text stay until the write succeeds (`finish_script_save`): a
+            // refused or partly saved list is still there to correct
+            let mut l = l;
+            l.saving = Some(std::sync::Arc::new(()));
+            self.lines = Some(l);
             return Act::Button(crate::trustbook::SAVE_KEY.into());
         }
         let a = self.apply(self.control_id(i), FormValue::Text(t));
@@ -3004,6 +3077,19 @@ impl Page {
         // the form is laid out again with the new text
         self.load();
         a
+    }
+
+    /// The open multi-line editor when it only fills in its section's form: its label and the
+    /// Save that stores it (`nested_editor`).
+    pub(in crate::ui) fn nested_lines(&self) -> Option<(String, &'static str)> {
+        let l = self.lines.as_ref()?;
+        Some((l.label.clone(), nested_editor(&l.key)?))
+    }
+
+    /// The Trusted senders editor whose Save is on its way: its save token and typed text.
+    pub(in crate::ui) fn trusted_save(&self) -> Option<(std::sync::Arc<()>, String)> {
+        self.lines.iter().chain(self.drafts.iter()).find(|l| l.key == crate::trustbook::TEXT_KEY)
+            .and_then(|l| Some((l.saving.clone()?, l.area.text().to_string())))
     }
 
     /// Finish only the save started by this editor, even if it has since been reopened.
@@ -3113,6 +3199,7 @@ impl Page {
     fn in_list(&self) -> bool { self.single && (self.back_list || self.find_focus) }
 
     pub fn key_with_repeat(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Act {
+        self.note_text_focus();
         if self.in_list() {
             // Enter or Down from the search field (the window sends Tab): the first page shown
             return match (key, self.shown.first().copied()) {
@@ -3277,6 +3364,7 @@ impl Page {
     /// the selection, a double click selects a word and a triple click everything, and a drag
     /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
     pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
+        self.note_text_focus();
         if !self.dropdown_open() {
             if let Some((track, thumb)) = self.nav_bar().filter(|(track, _)| track.contains(x, y)) {
                 if thumb.contains(x, y) {

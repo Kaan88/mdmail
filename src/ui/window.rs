@@ -3875,7 +3875,7 @@ impl Shell {
             }
             Acct::SignOut => {
                 if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
-                    self.request_remove_login(cx, &login);
+                    self.request_remove_login(cx, &login, true);
                 }
             }
         }
@@ -5026,6 +5026,11 @@ impl Shell {
                 Ok(i) if i < self.accounts.len() => { self.menu_chose(cx, Pick::Acct(Acct::Switch(i))); "ok".into() }
                 _ => "usage: account N".into(),
             },
+            // where the rail's account avatar is drawn ("X Y", its centre), for a real click on it
+            "menu" if rest == "rail-at" => {
+                let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default();
+                format!("{} {}", r.cx(), r.cy())
+            }
             "menu" => {
                 let r = if self.folded() || !self.show_head || rest == "rail" {
                     self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r).unwrap_or_default()

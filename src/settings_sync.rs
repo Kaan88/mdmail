@@ -1348,11 +1348,15 @@ fn discard_login(state: &mut DeviceState, login: &str) {
     }
 }
 
-pub fn removal_warning(count: usize) -> String {
+pub fn removal_warning(count: usize) -> String { removal_warning_for(count, true) }
+
+/// [`removal_warning`] in the words of the action asked: signing out, or removing the account.
+pub fn removal_warning_for(count: usize, sign_out: bool) -> String {
+    let now = if sign_out { "sign out" } else { "remove the account" };
     if count == 1 {
-        "1 settings change hasn't reached the server.\nIt will be lost if you sign out now.".into()
+        format!("1 settings change hasn't reached the server.\nIt will be lost if you {now} now.")
     } else {
-        format!("{count} settings changes haven't reached the server.\nThey will be lost if you sign out now.")
+        format!("{count} settings changes haven't reached the server.\nThey will be lost if you {now} now.")
     }
 }
 

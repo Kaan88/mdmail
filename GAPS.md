@@ -320,7 +320,7 @@ planned, or delete it:
 - AI Assistant (#113): connection names and captions in the wide list are still cut with "…"; the API address help no longer says a blank address switches the connection off; in search results "Sync for this account" shows without its storage note.
 - Backup & sync (#114): with Show advanced settings off and "AI API keys: this device only" on, the passphrase rows disappear and the switch that explains why is hidden; in a real 520x480 window at Normal text the Sync account always uses the "address on its own line + Change" layout; its 520x480 tests draw a 520 px page, not the real window's narrower column.
 - Recover deleted items (#115): a wrapped item name sits about 45 px above its Restore button (the button row keeps an empty label line); the 520x480 test draws a page, not the real window. ("Sign in again…" now repairs the sign-in instead of signing out first.)
-- Settings flows phase 1: opening another masked address while a description is typed still replaces the description without asking (it has no Save of its own to offer); compact Back and Ctrl+Page Up/Down put an open editor's text aside (as a sidebar page change does) rather than asking, and leaving Settings asks with the list.
+- Settings flows phase 1: compact Back and Ctrl+Page Up/Down put an open editor's text aside (as a sidebar page change does) rather than asking, and leaving Settings asks with the list.
 - General (#109): at 520x480 the Date format help drops under the controls (shared layout).
 
 ## Later (0.18, group similar emails #120 follow-ups, 2026-12-16)

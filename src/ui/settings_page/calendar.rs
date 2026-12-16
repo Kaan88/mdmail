@@ -10,7 +10,7 @@ use std::sync::Arc;
 pub(super) const COLUMN: f32 = 720.0;
 const HEADING: &str = "calendar.new";
 const DAYS: &str = "calendar.working-days";
-const SAVE: &str = "calendar.save";
+pub(super) const SAVE: &str = "calendar.save";
 pub(super) const COLOR: &str = "calendar.draft.color";
 const HEX: &str = "calendar.draft.hex";
 const NAME: &str = "server.cal.newname";
@@ -393,8 +393,9 @@ pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
     *rows = out;
 }
 
-/// A calendar's Edit button in search results (`search_results`).
+/// A calendar's Name and Colour in search results (`search_results`): they open its editors.
 pub(super) const SEARCH_EDIT: &str = "calendar.edit:";
+const SEARCH_COLOUR: &str = "calendar.colour:";
 
 /// A search shows New calendar as the one button that opens the page's own editor (with its
 /// Create and Cancel), and a calendar's name as its Edit button: never a second, bare creation
@@ -409,6 +410,9 @@ fn search_results(rows: &mut Vec<SettingRow>) {
         } else if let Some(id) = r.key.strip_prefix("server.cal.rename:") {
             // its own key: the calendar's heading keeps `calset:<id>` (one key, one row)
             *r = button(&format!("{SEARCH_EDIT}{id}"), &r.label, &r.desc, "Edit");
+        } else if let Some(id) = r.key.strip_prefix("server.cal.color:") {
+            // a colour is changed in the calendar's colour editor, with its Save and Cancel
+            *r = button(&format!("{SEARCH_COLOUR}{id}"), &r.label, &r.desc, Action::Color.title());
         }
         true
     });
@@ -635,7 +639,7 @@ impl Page {
         if let Some(key) = self.calendar.focus.take() {
             if let Some(i) = self.rows.iter().position(|r| r.key == key) {
                 self.form.layout(p, body);
-                self.form.focus_row(self.control_id(i));
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         }
     }
@@ -643,6 +647,13 @@ impl Page {
     fn calendar_order(&self) -> Option<Order> {
         let cache = self.srv.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
         Some(order_of(&cache.calendars))
+    }
+
+    pub(super) fn calendar_editing(&self) -> bool { self.calendar.panel.is_some() }
+
+    /// Keep editing (the unsaved question's Cancel): the keyboard goes back to the editor's field.
+    pub(super) fn refocus_calendar_editor(&mut self) {
+        if let Some(panel) = &self.calendar.panel { self.calendar.focus = Some(panel.editor.focus(&panel.id)); }
     }
 
     pub(super) fn calendar_draft_dirty(&self) -> bool {
@@ -681,7 +692,10 @@ impl Page {
         }
         if let Some(panel) = &self.calendar.panel {
             if panel.editor == editor && panel.id == id {
+                // already open (a search may hide it): the search goes, as for a new editor
+                self.leave_search_for_editor();
                 self.calendar.focus = Some(editor.focus(id));
+                self.load();
                 return Act::Redraw;
             }
             if self.calendar_draft_dirty() {
@@ -735,7 +749,8 @@ impl Page {
         if self.tab_id() != settings::page::CALENDAR {
             return None;
         }
-        if let Some(id) = key.strip_prefix("server.cal.color:").filter(|_| *value == FormValue::Choice(CAL_COLORS.len())) {
+        // a colour is never written from a bare chooser: the colour editor opens (Save, Cancel)
+        if let Some(id) = key.strip_prefix("server.cal.color:") {
             return Some(self.calendar_open(Editor::Color, id));
         }
         if !self.query.is_empty() {
@@ -836,6 +851,9 @@ impl Page {
         }
         if let Some(id) = key.strip_prefix("calset:").or_else(|| key.strip_prefix(SEARCH_EDIT)) {
             return Some(self.calendar_open(Editor::Edit, id));
+        }
+        if let Some(id) = key.strip_prefix(SEARCH_COLOUR) {
+            return Some(self.calendar_open(Editor::Color, id));
         }
         None
     }
