@@ -199,6 +199,8 @@ pub const LIGHTNING: &str = "M9 1.5L3.5 9H8l-1 5.5L12.5 7H8z";
 /// docs/mockups/icons.css
 pub const MONITOR: &str = "M2 3h12a.5 .5 0 0 1 .5 .5v7.5a.5 .5 0 0 1-.5 .5H2a.5 .5 0 0 1-.5-.5V3.5A.5 .5 0 0 1 2 3zM6 14h4M8 11.5V14";
 /// docs/mockups/icons.css
+pub const CLOUD: &str = "M4.2 12.5a2.8 2.8 0 0 1-.2-5.4a4.2 4.2 0 0 1 8.1-.6a3.1 3.1 0 0 1-.5 6z";
+/// docs/mockups/icons.css
 pub const TASK: &str = "M3 2.5h10a.5 .5 0 0 1 .5 .5v10a.5 .5 0 0 1-.5 .5H3a.5 .5 0 0 1-.5-.5V3a.5 .5 0 0 1 .5-.5zM5 8.2l2.2 2.2L11 6";
 /// docs/mockups/icons.css
 pub const VERIFIED: &str = "M8 1.5l1.6 1.2 2-.1.6 1.9 1.6 1.2-.7 1.9.7 1.9-1.6 1.2-.6 1.9-2-.1L8 14.5l-1.6-1.2-2 .1-.6-1.9-1.6-1.2.7-1.9-.7-1.9 1.6-1.2.6-1.9 2 .1zM5.6 8.1l1.6 1.6 3.2-3.2";
@@ -218,3 +220,263 @@ pub const COPY: &str = "M6 5.5h7.5a.5 .5 0 0 1 .5 .5v8a.5 .5 0 0 1-.5 .5H6a.5 .5
 pub const DUPLICATE_LINE: &str = "M2.5 4.5h9M2.5 8h5M11.5 8.5v5M9 11h5";
 /// docs/mockups/icons.css (`ic-note`)
 pub const NOTE: &str = "M3 2.5h10v8l-3 3H3zM10 13.5v-3h3M5 5.5h6M5 8h4";
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use mdshared_ui::gfx::{Gfx, Painter};
+
+    const ALL_ICONS: &[(&str, &str)] = &[
+        ("BOX", BOX), ("CLOCK", CLOCK), ("FILTER", FILTER), ("GEAR", GEAR), ("LOCK", LOCK), ("SHIELD", SHIELD),
+        ("SETTINGS_GEAR", SETTINGS_GEAR), ("MAIL", MAIL), ("CALENDAR", CALENDAR), ("CONTACTS", CONTACTS),
+        ("FOLDER", FOLDER), ("BELL", BELL), ("SPARKLE", SPARKLE), ("SIDEBAR_RIGHT", SIDEBAR_RIGHT),
+        ("HEART", HEART), ("FLAG", FLAG), ("BRIEFCASE", BRIEFCASE), ("MESSAGE", MESSAGE), ("INBOX", INBOX),
+        ("COMBINED_VIEW_MARK", COMBINED_VIEW_MARK), ("LAYERS", LAYERS), ("UNREAD_ENVELOPE", UNREAD_ENVELOPE),
+        ("COMBINED_INBOX", COMBINED_INBOX), ("COMBINED_UNREAD", COMBINED_UNREAD), ("COMBINED_STAR", COMBINED_STAR),
+        ("COMBINED_ALL_MAIL", COMBINED_ALL_MAIL), ("STAR", STAR), ("DRAFT", DRAFT), ("SENT", SENT), ("SEND", SEND),
+        ("ARCHIVE", ARCHIVE), ("SPAM", SPAM), ("DELETE", DELETE), ("EDIT", EDIT), ("PLUS", PLUS), ("SEARCH", SEARCH),
+        ("SIDEBAR", SIDEBAR), ("CHEV_DOUBLE", CHEV_DOUBLE), ("CHEV_LEFT", CHEV_LEFT), ("CHEV_RIGHT", CHEV_RIGHT),
+        ("PEOPLE", PEOPLE), ("USER", USER), ("SIGN_OUT", SIGN_OUT), ("CHECK_CIRCLE", CHECK_CIRCLE), ("CHECK", CHECK),
+        ("MORE", MORE), ("RELOAD", RELOAD), ("TAG", TAG), ("CLIP", CLIP), ("BACK", BACK), ("REPLY", REPLY),
+        ("REPLY_ALL", REPLY_ALL), ("FWD", FWD), ("MOVE_TO", MOVE_TO), ("UNREAD", UNREAD), ("UP", UP), ("DOWN", DOWN),
+        ("UNFOLD_V", UNFOLD_V), ("FOLD_V", FOLD_V), ("PDF", PDF), ("SHEET", SHEET), ("IMAGE", IMAGE), ("DOC", DOC),
+        ("ZIP", ZIP), ("EYE", EYE), ("EYE_OFF", EYE_OFF), ("BUILDING", BUILDING), ("INFO", INFO), ("CROSS", CROSS),
+        ("PALETTE", PALETTE), ("UPLOAD", UPLOAD), ("SHARE", SHARE), ("GRID", GRID), ("LIST", LIST), ("VIDEO", VIDEO),
+        ("FOLDER_OPEN", FOLDER_OPEN), ("SORT", SORT), ("SORT_DESC", SORT_DESC), ("DOWNLOAD", DOWNLOAD),
+        ("RECENT", RECENT), ("DOT", DOT), ("SLIDERS", SLIDERS), ("GLOBE", GLOBE), ("LIGHTNING", LIGHTNING),
+        ("MONITOR", MONITOR), ("CLOUD", CLOUD), ("TASK", TASK), ("VERIFIED", VERIFIED), ("KEY", KEY), ("WARN", WARN),
+        ("PLAY", PLAY), ("PIN_MAP", PIN_MAP), ("EXTERNAL", EXTERNAL), ("COPY", COPY),
+        ("DUPLICATE_LINE", DUPLICATE_LINE), ("NOTE", NOTE),
+    ];
+
+    /// Independent SVG-spec path parser computing the true `(min_x, min_y, max_x, max_y)` extent
+    /// of a path on the 16 px grid (including cubic Bezier curves and elliptical arcs).
+    fn path_extent(d: &str) -> (f32, f32, f32, f32) {
+        let bytes = d.as_bytes();
+        let mut i = 0;
+        let skip = |i: &mut usize| {
+            while *i < bytes.len() && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') { *i += 1; }
+        };
+        let next_num = |i: &mut usize| -> Option<f32> {
+            skip(i);
+            let start = *i;
+            if *i < bytes.len() && matches!(bytes[*i], b'+' | b'-') { *i += 1; }
+            let mut dot = false;
+            while *i < bytes.len() {
+                if bytes[*i].is_ascii_digit() { *i += 1; }
+                else if bytes[*i] == b'.' && !dot { dot = true; *i += 1; }
+                else { break; }
+            }
+            (*i > start).then(|| d[start..*i].parse::<f32>().unwrap())
+        };
+        let next_flag = |i: &mut usize| -> Option<bool> {
+            skip(i);
+            if *i < bytes.len() && matches!(bytes[*i], b'0' | b'1') {
+                let on = bytes[*i] == b'1';
+                *i += 1;
+                Some(on)
+            } else { None }
+        };
+
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut include = |x: f32, y: f32| {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        };
+
+        let (mut cx, mut cy, mut sx, mut sy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut last_c2x, mut last_c2y) = (0.0f32, 0.0f32);
+        let mut prev_cmd = b' ';
+        let mut cmd = b' ';
+
+        while { skip(&mut i); i < bytes.len() } {
+            if bytes[i].is_ascii_alphabetic() {
+                cmd = bytes[i];
+                i += 1;
+            }
+            match cmd {
+                b'M' | b'm' => {
+                    let (x, y) = (next_num(&mut i).unwrap(), next_num(&mut i).unwrap());
+                    if cmd == b'm' { cx += x; cy += y; } else { cx = x; cy = y; }
+                    (sx, sy) = (cx, cy);
+                    include(cx, cy);
+                    cmd = if cmd == b'm' { b'l' } else { b'L' };
+                }
+                b'L' | b'l' => {
+                    let (x, y) = (next_num(&mut i).unwrap(), next_num(&mut i).unwrap());
+                    if cmd == b'l' { cx += x; cy += y; } else { cx = x; cy = y; }
+                    include(cx, cy);
+                }
+                b'H' | b'h' => {
+                    let x = next_num(&mut i).unwrap();
+                    if cmd == b'h' { cx += x; } else { cx = x; }
+                    include(cx, cy);
+                }
+                b'V' | b'v' => {
+                    let y = next_num(&mut i).unwrap();
+                    if cmd == b'v' { cy += y; } else { cy = y; }
+                    include(cx, cy);
+                }
+                b'C' | b'c' => {
+                    let (x1, y1, x2, y2, x, y) = (
+                        next_num(&mut i).unwrap(), next_num(&mut i).unwrap(),
+                        next_num(&mut i).unwrap(), next_num(&mut i).unwrap(),
+                        next_num(&mut i).unwrap(), next_num(&mut i).unwrap(),
+                    );
+                    let (ax1, ay1, ax2, ay2, ax, ay) = if cmd == b'c' {
+                        (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
+                    } else { (x1, y1, x2, y2, x, y) };
+                    for step in 1..=16 {
+                        let t = step as f32 / 16.0;
+                        let u = 1.0 - t;
+                        let px = u*u*u*cx + 3.0*u*u*t*ax1 + 3.0*u*t*t*ax2 + t*t*t*ax;
+                        let py = u*u*u*cy + 3.0*u*u*t*ay1 + 3.0*u*t*t*ay2 + t*t*t*ay;
+                        include(px, py);
+                    }
+                    (last_c2x, last_c2y) = (ax2, ay2);
+                    (cx, cy) = (ax, ay);
+                }
+                b'S' | b's' => {
+                    let (x2, y2, x, y) = (
+                        next_num(&mut i).unwrap(), next_num(&mut i).unwrap(),
+                        next_num(&mut i).unwrap(), next_num(&mut i).unwrap(),
+                    );
+                    let (ax1, ay1) = if matches!(prev_cmd, b'C' | b'c' | b'S' | b's') {
+                        (2.0 * cx - last_c2x, 2.0 * cy - last_c2y)
+                    } else { (cx, cy) };
+                    let (ax2, ay2, ax, ay) = if cmd == b's' {
+                        (cx + x2, cy + y2, cx + x, cy + y)
+                    } else { (x2, y2, x, y) };
+                    for step in 1..=16 {
+                        let t = step as f32 / 16.0;
+                        let u = 1.0 - t;
+                        let px = u*u*u*cx + 3.0*u*u*t*ax1 + 3.0*u*t*t*ax2 + t*t*t*ax;
+                        let py = u*u*u*cy + 3.0*u*u*t*ay1 + 3.0*u*t*t*ay2 + t*t*t*ay;
+                        include(px, py);
+                    }
+                    (last_c2x, last_c2y) = (ax2, ay2);
+                    (cx, cy) = (ax, ay);
+                }
+                b'A' | b'a' => {
+                    let (mut rx, mut ry) = (next_num(&mut i).unwrap().abs(), next_num(&mut i).unwrap().abs());
+                    let rot = next_num(&mut i).unwrap().to_radians();
+                    let large = next_flag(&mut i).unwrap();
+                    let sweep = next_flag(&mut i).unwrap();
+                    let (ex, ey) = (next_num(&mut i).unwrap(), next_num(&mut i).unwrap());
+                    let (ax, ay) = if cmd == b'a' { (cx + ex, cy + ey) } else { (ex, ey) };
+                    if rx > 0.0 && ry > 0.0 {
+                        let (cos_r, sin_r) = (rot.cos(), rot.sin());
+                        let (dx2, dy2) = ((cx - ax) / 2.0, (cy - ay) / 2.0);
+                        let x1p = cos_r * dx2 + sin_r * dy2;
+                        let y1p = -sin_r * dx2 + cos_r * dy2;
+                        let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+                        if lambda > 1.0 {
+                            let s = lambda.sqrt();
+                            rx *= s;
+                            ry *= s;
+                        }
+                        let num = (rx*rx*ry*ry - rx*rx*y1p*y1p - ry*ry*x1p*x1p).max(0.0);
+                        let den = rx*rx*y1p*y1p + ry*ry*x1p*x1p;
+                        let factor = if den > 0.0 { (num / den).sqrt() } else { 0.0 } * if large == sweep { -1.0 } else { 1.0 };
+                        let cxp = factor * (rx * y1p / ry);
+                        let cyp = factor * (-ry * x1p / rx);
+                        let mid_x = (cx + ax) / 2.0 + cos_r * cxp - sin_r * cyp;
+                        let mid_y = (cy + ay) / 2.0 + sin_r * cxp + cos_r * cyp;
+                        let angle = |ux: f32, uy: f32, vx: f32, vy: f32| {
+                            let dot = ux * vx + uy * vy;
+                            let cross = ux * vy - uy * vx;
+                            cross.atan2(dot)
+                        };
+                        let theta1 = angle(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+                        let mut dtheta = angle(
+                            (x1p - cxp) / rx, (y1p - cyp) / ry,
+                            (-x1p - cxp) / rx, (-y1p - cyp) / ry,
+                        );
+                        if !sweep && dtheta > 0.0 { dtheta -= std::f32::consts::TAU; }
+                        else if sweep && dtheta < 0.0 { dtheta += std::f32::consts::TAU; }
+                        for step in 1..=24 {
+                            let t = theta1 + dtheta * (step as f32 / 24.0);
+                            let px = mid_x + cos_r * rx * t.cos() - sin_r * ry * t.sin();
+                            let py = mid_y + sin_r * rx * t.cos() + cos_r * ry * t.sin();
+                            include(px, py);
+                        }
+                    }
+                    include(ax, ay);
+                    (cx, cy) = (ax, ay);
+                }
+                b'Z' | b'z' => { (cx, cy) = (sx, sy); }
+                other => panic!("unsupported SVG path command {:?} in {d:?}", other as char),
+            }
+            prev_cmd = cmd;
+        }
+        (min_x, min_y, max_x, max_y)
+    }
+
+    #[test]
+    fn every_icon_renders_the_full_extent_of_its_path() {
+        let src = include_str!("icons.rs");
+        for line in src.lines() {
+            if let Some(rest) = line.trim().strip_prefix("pub const ") {
+                if let Some(name) = rest.split(':').next() {
+                    let name = name.trim();
+                    assert!(ALL_ICONS.iter().any(|(n, _)| *n == name),
+                        "icon {name} is missing from ALL_ICONS");
+                }
+            }
+        }
+
+        let mut gfx = Gfx::new();
+        let bg = [255u8, 255, 255];
+        let fg = [20u8, 20, 20];
+        let bg_px = [bg[2], bg[1], bg[0], 255];
+        let mut problems = Vec::new();
+        for &(name, d) in ALL_ICONS {
+            let (pmin_x, pmin_y, pmax_x, pmax_y) = path_extent(d);
+            let pw = pmax_x - pmin_x;
+            let ph = pmax_y - pmin_y;
+            for scale in [1.0f32, 1.5] {
+                let margin = 4.0f32;
+                let size = 16.0f32;
+                let side = ((size + 2.0 * margin) * scale).ceil() as u32;
+                let center = margin + size / 2.0;
+                let mut bmp = mdshared_text::Bitmap::new(side, side);
+                bmp.clear(bg);
+                Painter::new(&mut bmp, &mut gfx, scale).icon(d, size, center, center, fg);
+                let (mut ix0, mut iy0, mut ix1, mut iy1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+                let mut ink = 0usize;
+                for (idx, &px) in bmp.pixels.as_chunks::<4>().0.iter().enumerate() {
+                    if px == bg_px { continue; }
+                    let x = (idx % side as usize) as u32;
+                    let y = (idx / side as usize) as u32;
+                    ix0 = ix0.min(x); iy0 = iy0.min(y);
+                    ix1 = ix1.max(x); iy1 = iy1.max(y);
+                    ink += 1;
+                }
+                if ink == 0 {
+                    problems.push(format!("{name}@{scale}x: drew 0 pixels"));
+                    continue;
+                }
+                let iw = (ix1 - ix0 + 1) as f32 / scale;
+                let ih = (iy1 - iy0 + 1) as f32 / scale;
+                let gx0 = ix0 as f32 / scale - margin;
+                let gy0 = iy0 as f32 / scale - margin;
+                let gx1 = (ix1 + 1) as f32 / scale - margin;
+                let gy1 = (iy1 + 1) as f32 / scale - margin;
+                if (pw >= 2.0 && iw < pw * 0.80)
+                    || (ph >= 2.0 && ih < ph * 0.80)
+                    || gx0 > pmin_x + 1.5
+                    || gy0 > pmin_y + 1.5
+                    || gx1 < pmax_x - 1.5
+                    || gy1 < pmax_y - 1.5
+                {
+                    problems.push(format!(
+                        "{name}@{scale}x: ink [{gx0:.2}..{gx1:.2}, {gy0:.2}..{gy1:.2}] ({iw:.2}x{ih:.2}) misses path [{pmin_x:.2}..{pmax_x:.2}, {pmin_y:.2}..{pmax_y:.2}] ({pw:.2}x{ph:.2}, ink_px={ink})"
+                    ));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "broken icons:\n{}", problems.join("\n"));
+    }
+}

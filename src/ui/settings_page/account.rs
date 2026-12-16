@@ -8,6 +8,7 @@ pub(super) const FOLDER_ACCOUNT: &str = "account.folder-owner";
 pub(super) const ALL_MAIL_VIEW: &str = "all-mail:all:";
 pub(super) const FOLDERS: &str = "Folders in the unified lists";
 pub(super) const DETAILS: &str = "account.details";
+pub(super) const IDENTITIES: &str = "account.identities";
 pub(super) const COLUMN: f32 = 720.0;
 
 #[derive(Default)]
@@ -64,6 +65,7 @@ impl View {
                     }
                     "Your addresses" => {
                         if summary_at.is_none() {
+                            row.key = IDENTITIES.into();
                             row.desc = if row.desc.starts_with("Sign in") { row.desc }
                                 else { "The addresses you send from, each with its own name and signature.".into() };
                             if !searching { row.label = "Email addresses".into(); }
@@ -213,7 +215,8 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
             p.fill(left, pal.page);
             p.fill(Rect::new(column.x, rect.y - 1.0, column.w, 5.0), pal.page);
             p.text(Face::Semibold, 16.0, left.x, rect.cy() - 8.0, &row.label, pal.text, left.w);
-            p.text(Face::Ui, 12.0, left.x, rect.cy() + 9.0, &row.desc, pal.muted, left.w);
+            let desc = page.section_desc(row);
+            p.text(Face::Ui, 12.0, left.x, rect.cy() + 9.0, &desc, pal.muted, left.w);
         } else if row.key == ADDRESSES && row.text == "Edit addresses…" {
             if let Some(control) = page.control_rect_of(i, None) {
                 let look = button::Look { focused: page.kb && page.form.focus_id() == Some(page.control_id(i)), ..Default::default() };

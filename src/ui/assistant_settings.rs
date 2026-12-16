@@ -255,7 +255,8 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     }
     if view.all || view.tab == Tab::Memory {
         rows.push(row("section", "", "Memory", "", ""));
-        rows.push(toggle("ai.memory", "Remember notes for later chats", "", s.memory));
+        rows.push(toggle("ai.memory", "Remember notes for later chats",
+            "Notes the assistant keeps from your chats, for each account separately.", s.memory));
         rows.push(row("button", MEMORY_SYNC, "Notes are stored on this device for the active account.",
             "", "Device sync"));
     }

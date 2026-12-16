@@ -286,7 +286,7 @@ planned, or delete it:
   the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), ~~a meeting card built around the next action~~
   (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`, #79), a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
-  compose window, ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and where settings are stored.
+  compose window, ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and ~~where settings are stored~~ (done: `fx-settings-storage-statement`, #93).
   - Done in 0.16.0 (#80): **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
     when the list keeps 324 px beside the 340 px detail, otherwise a single detail view with Back; in lists narrower
     than 440 px (scaled with text size) the due date chip and High-priority flag move to a second line under the title;
@@ -304,6 +304,7 @@ planned, or delete it:
 - Done in 0.16.0 (#76): **Keep reading when the window narrows** (`docs/mockups/fx-mail-narrow-reader.html`).
 - Done in 0.16.0 (#75): **Smallest window (520 × 480).** Attach from Files keeps file names, Search filters keep
   their footer in the window, People rows no longer overlap a long address, and the phishing warning shows in full.
+- Done in 0.16.0 (#93): **Where settings are stored** (`docs/mockups/fx-settings-storage-statement.html`).
 
 ## Later (0.16.0 reviews, 2026-12-14)
 
