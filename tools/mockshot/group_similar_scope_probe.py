@@ -965,11 +965,129 @@ def list_menu_newest(r):
 ROUND7 = [resize_ring, undo_singleton, source_banner_close, summary_mixed, list_menu_newest]
 
 
+# ---------------- round 8 ----------------
+
+def plain_thread(r, name, messages):
+    """A plain-text thread for the demo's next open (`reader-pref thread-from`): native text cards."""
+    fixture = r.work / f"{name}.json"
+    fixture.write_text(json.dumps([{
+        "id": id, "threadId": thread, "receivedAt": at, "keywords": {"$seen": True} if similar else {},
+        "mailboxIds": {"a0-inbox": True}, "subject": subject, "from": [{"name": who, "email": email}],
+        "to": [{"email": "robin@example.com"}], "preview": subject, "textBody": [{"partId": "b", "type": "text/plain"}],
+        "bodyValues": {"b": {"value": "\n".join(f"{who} {n}, item {k} for the meeting." for k in range(1, 11))}},
+        **({"__similar": True} if similar else {}),
+    } for id, thread, at, subject, who, email, n, similar in messages]), encoding="utf-8")
+    r.send(f"reader-pref thread-from {fixture}")
+
+
+def text_point(r, i):
+    """A point in card `i`'s text (below its header), on screen."""
+    conv = r.reader()["conv"]
+    x0, y0, w, h = conv["viewport"]
+    top, head = conv["cards"][i]["screen"]
+    return x0 + 120, head + 30
+
+
+def ring_to(r, card):
+    for _ in range(10):
+        if json.loads(r.send("thread ring"))["card"] == card:
+            return
+        r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == card
+
+
+def text_menu_scrolled(r):
+    """Round 8 High: a click in m8's text, then End takes m8 out of view: "All 3", and Shift+F10
+    opens the group's menu (the reader's scope, as the toolbar): its Star stars all three, never m8
+    alone. (The review's Delete took m8 alone; Star shows the same target without a dialog.)"""
+    r.start((520, 480))
+    plain_thread(r, "native", [(id, f"distinct-{k}", f"2026-11-0{k + 1}T10:00:00Z", "Payment edited", "no.reply",
+                                "no.reply@pay.example.net", 8 - k, True) for k, id in enumerate((M8, M7, M6))])
+    r.send(f"select {GROUP}")
+    r.send("key Enter")
+    r.stack(3)
+    ring_to(r, 0)
+    r.send("key Enter")
+    r.send("key Home")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["conv"]["cards"][0]["open"], r.reader()["conv"]["cards"][0]
+    x, y = text_point(r, 0)
+    r.send(f"click {x} {y}")
+    r.send("key End")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    conv = r.reader()["conv"]
+    assert conv["cards"][0]["screen"][1] < conv["viewport"][1], conv["cards"][0]
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    r.send("key Shift+F10")
+    r.shot("text-menu-scrolled")
+    res = r.send("menu-pick Star")
+    assert res.startswith("ok"), res
+    time.sleep(0.5)
+    flagged = [id for id in (M6, M7, M8) if r.keywords(id).get("$flagged") is True]
+    assert flagged == [M6, M7, M8], (res, flagged)
+
+
+def text_click_then_ring(r):
+    """Round 8 High: in a nine-message conversation, a click in Sender 0's text, then N three times
+    rings Sender 3: Shift+F10's Delete trashes Sender 3, never Sender 0."""
+    ids = [f"a0-inbox-m{20 + k}" for k in range(8)] + ["a0-inbox-m0"]
+    r.start((1280, 480))
+    plain_thread(r, "long", [(id, "longtest", f"2026-11-0{k + 1}T10:00:00Z", f"Agenda {k}", f"Sender {k}",
+                              f"person{k}@example.net", k, False) for k, id in enumerate(ids)])
+    r.send("select 0")
+    conv = r.stack(9)
+    x0, y0, w, h = conv["viewport"]
+    r.send(f"click {x0 + 20} {y0 + 10}")
+    for _ in range(12):
+        if json.loads(r.send("thread ring"))["card"] == 0:
+            break
+        r.send("key p")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    x, y = text_point(r, 0)
+    r.send(f"click {x} {y}")
+    for _ in range(3):
+        r.send("key n")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    ring = json.loads(r.send("thread ring"))
+    assert ring["on"] and ring["card"] == 3, ring
+    r.send("key Shift+F10")
+    r.shot("text-click-then-ring")
+    res = r.send("menu-pick Delete")
+    assert ids[3] in res and ids[0] not in res, res
+
+
+def more_tab_then_p(r):
+    """Round 8 Low: Shift+Tab to More, then P: the keyboard comes back to the cards and the ring
+    shows on m8 ("This message"); S stars m8 alone."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.send("key Enter")
+    r.stack(3)
+    r.send("key Up")
+    for _ in range(8):
+        if r.shell()["focus"] == "ReaderTool(More)":
+            break
+        r.send("key Shift+Tab")
+    assert r.shell()["focus"] == "ReaderTool(More)", r.shell()["focus"]
+    r.send("key p")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    ring = json.loads(r.send("thread ring"))
+    assert ring["on"] and ring["card"] == 0, ring
+    assert r.reader()["scope"] == "This message", r.reader()["scope"]
+    r.shot("more-tab-p")
+    r.send("key s")
+    assert r.keywords(M8).get("$flagged") is True
+    assert r.keywords(M6).get("$flagged") is not True and r.keywords(M7).get("$flagged") is not True
+
+
+ROUND8 = [text_menu_scrolled, text_click_then_ring, more_tab_then_p]
+
+
 ROUND6 = [keymenu_card, keymenu_group, sender_filter, sender_block, sender_contact, scroll_ring, group_answers_newest,
           undo_unread, undo_unread_conversation, undo_unread_unified, source_keeps_view, summary_counts_emails, demo_undo_card]
 
 
-SCENARIOS = ROUND7 + ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
+SCENARIOS = ROUND8 + ROUND7 + ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
              selection_bar_hold, conversation_ring, restore_key, palette_star_label, card_files,
              forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
              ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]

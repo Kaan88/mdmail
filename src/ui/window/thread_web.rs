@@ -654,6 +654,9 @@ impl Shell {
         };
         if let Some(fwd) = step {
             if let Some(c) = self.reader.conv.as_mut() { c.step(fwd); }
+            // from a toolbar button (Tab to More, then P): the keyboard comes back to the cards, so
+            // the ring shows where the next key acts
+            if !self.focus.is_focused(super::Fid::Reader) { self.move_layout_focus(super::Fid::Reader); }
             self.reader.kb_focus = true;
             let f = self.reader.conv.as_ref().map(|c| c.focus).unwrap_or(0);
             self.reader.reveal_card(f);
@@ -669,6 +672,7 @@ impl Shell {
         }
         let f = self.reader.conv.as_ref().map(|c| c.focus).unwrap_or(0);
         self.reader.anchor_card(f);
+        if !self.focus.is_focused(super::Fid::Reader) { self.move_layout_focus(super::Fid::Reader); }
         self.reader.kb_focus = true;
         let act = self.reader.conv.as_mut().map(|c| c.activate()).unwrap_or(Activated::Nothing);
         match act {

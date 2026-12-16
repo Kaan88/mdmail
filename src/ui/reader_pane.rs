@@ -838,6 +838,10 @@ pub struct Reader {
     pub covered_cards: Vec<String>,
     /// The card whose text is being selected (None: the open message's).
     pub sel_card: Option<String>,
+    /// A press in `sel_card`'s text is the reader's latest gesture (no keyboard ring set since):
+    /// only then is that card the keyboard menu's target (`text_card`). Its text stays selected
+    /// (Ctrl+C copies it) either way.
+    pub sel_gesture: bool,
     /// A card that came in (a reply sent, a message arrived): it is brought into view.
     pub reveal_new: Option<String>,
     /// Where the scroll glides to (the window's animator moves it there), and where it was
@@ -921,6 +925,7 @@ impl Reader {
             card_stills: false,
             covered_cards: Vec::new(),
             sel_card: None,
+            sel_gesture: false,
             reveal_new: None,
             scroll_goal: None,
             checks_scroll: None,
@@ -1268,6 +1273,7 @@ impl Reader {
                 if b.lines.is_empty() { return false; }
                 b.text.press(&b.lines, cx - r.x, cy - r.y, mods, clicks.min(3) as u8);
                 self.sel_card = Some(id);
+                self.sel_gesture = true;
                 self.selecting = true;
                 return true;
             }
@@ -1454,10 +1460,29 @@ impl Reader {
     pub fn ring_in_view(&self) -> bool {
         let Some(c) = self.conv.as_ref() else { return false };
         let i = match c.focus_entry() { Entry::Card(i) => i, Entry::More { first, .. } => first };
+        self.card_in_view(i)
+    }
+
+    /// Card `i` shows in the view, as last laid out (before any layout: taken as shown).
+    pub fn card_in_view(&self, i: usize) -> bool {
         let Some(&(_, top, _, bottom)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return true };
         let start = self.scroll.offset().1 as f32;
         let end = start + self.geo.view.h;
         self.geo.view.h <= 0.0 || (bottom > start && top < end)
+    }
+
+    /// The conversation's card `id` is here and shows in the view.
+    pub fn card_id_in_view(&self, id: &str) -> bool {
+        self.conv.as_ref().and_then(|c| c.index_of(id)).is_some_and(|i| self.card_in_view(i))
+    }
+
+    /// The card whose text the keyboard's menu (Shift+F10) opens on: the one whose text was last
+    /// pressed in, while that press is still the reader's latest gesture (a keyboard ring set since
+    /// wins) and the card is in view. A caret or selection in a card scrolled away, or one older
+    /// than the ring, is no target: the menu goes by the ring, else the reader's scope.
+    pub fn text_card(&self) -> Option<&str> {
+        let id = self.sel_card.as_deref().filter(|_| self.sel_gesture && !self.kb_focus)?;
+        self.card_id_in_view(id).then_some(id)
     }
 
     // ---------------- the conversation ----------------
@@ -4368,6 +4393,37 @@ mod tests {
         rd.scroll_key(mdshared_ui::keys::KeyName::End, Default::default());
         assert!(!rd.ring_in_view());
         assert!(!rd.kb_focus, "the toolbar must not act on a card that cannot be seen");
+    }
+
+    /// Round 8: a press in a card's text makes it the keyboard menu's target only while that press
+    /// is the latest gesture and the card shows; the text itself stays selected.
+    #[test]
+    fn a_cards_text_is_the_menus_target_only_while_newest_and_in_view() {
+        let mut rd = Reader::new();
+        let cards = (0..3).map(|i| tv::Card { id: i.to_string(), received: i.to_string(), ..Default::default() }).collect();
+        rd.conv = Some(tv::Conv::new(cards, "2"));
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 200.0);
+        rd.scroll.set_view((350.0, 200.0));
+        rd.scroll.set_content((350.0, 1200.0));
+        rd.geo.cards = vec![(0, 0.0, 30.0, 160.0), (1, 168.0, 198.0, 600.0), (2, 608.0, 640.0, 1200.0)];
+        // a plain click in card 0's text: it is the target
+        rd.sel_card = Some("0".into());
+        rd.sel_gesture = true;
+        assert_eq!(rd.text_card(), Some("0"));
+        // scrolled away (End): no target, though the text is still selected (Ctrl+C copies it)
+        rd.scroll.set_offset((0.0, 1000.0));
+        assert_eq!(rd.text_card(), None);
+        assert_eq!(rd.sel_card.as_deref(), Some("0"));
+        // back in view, then a keyboard ring (N): the ring is newer and wins
+        rd.scroll.set_offset((0.0, 0.0));
+        assert_eq!(rd.text_card(), Some("0"));
+        rd.conv.as_mut().unwrap().focus = 1;
+        rd.kb_focus = true;
+        assert_eq!(rd.text_card(), None, "a ring set after the click wins");
+        // the ring gone again (a wheel): the older click does not come back as the target
+        rd.sel_gesture = false;
+        rd.kb_focus = false;
+        assert_eq!(rd.text_card(), None);
     }
 
     #[test]

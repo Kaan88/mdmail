@@ -302,16 +302,18 @@ impl Shell {
         // a held key repeats: the menu opens once (consist's key-repeat rule)
         let shift_f10 = super::is_shift_f10(k) && !k.repeat;
         if !shift_f10 || !self.reader_shown() || self.focus.focused() != Some(Fid::Reader) || self.modal_open() { return false; }
-        // the key came from a card's page: that page's menu
-        if let Some(id) = self.body.key_card.clone() {
+        // the key came from a card's page: that page's menu, while the card shows
+        if let Some(id) = self.body.key_card.clone().filter(|id| self.reader.card_id_in_view(id)) {
             let page = BodyPage::Card(id);
             if self.body_page_slot(&page).is_none() { return false; }
             self.body_page_js(&page, "window.__bb.menuKey()");
             return true;
         }
         // a card drawn as text with the keyboard (its text last pressed in, or the ring on it):
-        // its menu at its caret; the ring on a card with a page: that page's menu
-        let text_card = self.reader.sel_card.clone().filter(|id| self.card_is_here(id))
+        // its menu at its caret; the ring on a card with a page: that page's menu. Only a card
+        // in view, and a press in its text only while no ring was set since (`Reader::text_card`):
+        // else the reader's scope below, as the toolbar's
+        let text_card = self.reader.text_card().map(String::from).filter(|id| self.card_is_here(id))
             .or_else(|| self.ring_card().map(|(_, id)| id));
         if let Some(id) = text_card {
             if let Some(at) = self.reader.card_caret_point(&id) {

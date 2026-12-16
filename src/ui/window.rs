@@ -4592,6 +4592,8 @@ impl Shell {
         self.declare_focus(&frame);
         if self.focus.is_focused(Fid::Assistant) && !self.ai_has_keyboard() { self.ai_focus_pane(cx); }
         self.sx_after(cx);
+        // (as in the draw: a ring set by this event is newer than a press in a card's text)
+        if self.reader.kb_focus { self.reader.sel_gesture = false; }
         self.sync_many(cx);
         // an open similar-emails group follows the list (whatever changed it: a local action, an
         // undo, a sync, a page, the switch)
@@ -5902,6 +5904,9 @@ impl Shell {
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
             // how far each card of a conversation is open (`window/thread_web.rs`)
+            // a keyboard ring was set after the last press in a card's text: the ring is the newer
+            // gesture, and that text no longer the keyboard menu's target (`Reader::text_card`)
+            if self.reader.kb_focus { self.reader.sel_gesture = false; }
             // the keyboard left the reader: the ring goes (the action keys are the open message's)
             if !self.focus.is_focused(Fid::Reader) { self.reader.kb_focus = false; }
             self.conv_motion(anim);
