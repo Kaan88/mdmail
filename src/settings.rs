@@ -645,6 +645,20 @@ fn font_size_choice(v: Option<&Value>) -> &'static str {
 
 fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
 
+/// Settings > Composing's row descriptions, as the approved round 3 page words them. The spell
+/// check and suggestion rows still say what Device sync backs up (reviews 42-05, 42-09).
+fn composing_desc(key: &str) -> Option<String> {
+    Some(match key {
+        "plainTextMode" => "Write and send plain text, including replies, forwards and signatures.".into(),
+        "smartGreetingsEnabled" => "Suggest greetings, sign-offs and frequently used text. Press Tab to accept a suggestion or Esc to dismiss it. Frequent text and counts are backed up when Device sync is on.".into(),
+        "spellCheck" => format!("Use {} in your writing language. Right-click a word for suggestions. Your dictionary and learned names are backed up when Device sync is on.", crate::platform::spell_engine_name()),
+        "replyUnderMessage" => "Open replies and forwards below the original message.".into(),
+        "replyIdentityMatch" => "Use configured addresses only, or also use other addresses on your own domains as catch-all aliases.".into(),
+        "signatureNewMailEnabled" => "Insert the sending address\u{2019}s signature in new messages. To edit its text, open Your addresses in Account.".into(),
+        _ => return None,
+    })
+}
+
 /// The Email tags section's new-tag rows (Settings > Folders): the name typed and its colour,
 /// and the button that makes the tag.
 pub const TAG_NEW_NAME: &str = "tag.new.name";
@@ -855,10 +869,11 @@ const READING: [Group; 4] = [
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
     ("Downloads", "Set filename rules for saving messages and attachments, and what happens after exporting a message.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
 ];
-const COMPOSING: [Group; 4] = [
+const COMPOSING: [Group; 5] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled"]),
     ("Proofreading", "", &["spellCheck", "writingLanguage"]),
-    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
+    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
+    ("Signatures", "", &["signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "archiveAfterReply"]),
 ];
 const NOTIFICATIONS: [Group; 5] = [
@@ -1403,7 +1418,7 @@ impl Settings {
                     let labels: Vec<&str> = opts.iter().map(|(_, l)| l.as_str()).collect();
                     // no speaker button yet (a toast is the only way this build can play a tone):
                     // Bulwark's line promises one it can't keep
-                    let desc = if key == crate::notify::TONE_KEY { "The sound a new message or a calendar reminder plays." } else { desc };
+                    let desc = if key == crate::notify::TONE_KEY { "Choose the tone for new mail and calendar reminders." } else { desc };
                     out.push(select(key, label, desc, &labels, idx as i32));
                 }
                 "text" if is_retention_key(key) => {
@@ -1597,39 +1612,36 @@ impl Settings {
             }
             // Desktop app > Mail links and files (Bulwark protocol-handler-settings / desktop "Default mail app")
             "mailapp" => {
-                out.push(row("section", "", "Mail links and files", "Open mail and calendar links in mdmail."));
+                out.push(row("section", "", "Mail links and files", ""));
                 let choices = option_override("protocolOpenMode").unwrap_or_default();
                 let open = self.str("protocolOpenMode", "active-session");
                 let selected = usize::from(open == "new-tab") as i32;
-                out.push(select("protocolOpenMode", "How links open", "Choose what happens when mdmail opens an email or calendar link.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
+                out.push(select("protocolOpenMode", "How links open", "Choose which account to use for email and calendar links.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
+                if !indexing && crate::mailto::is_default() {
+                    out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
+                } else {
+                    let help = if cfg!(windows) { "Choose mdmail in Windows Default apps." } else { "Sets the system\u{2019}s default mail handler." };
+                    out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", help, "Set as default"));
+                }
+                if indexing || crate::mailto::is_registered() {
+                    out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Remove mdmail\u{2019}s registration for this account.", "Remove"));
+                }
                 use crate::protocol_links::CalendarStatus;
                 #[cfg(target_os = "macos")]
                 match if indexing { CalendarStatus::Unknown } else { crate::protocol_links::calendar_status() } {
                     CalendarStatus::Registered => out.push(text("value", "", "Calendar links and iCalendar files", "", "Open in mdmail")),
-                    _ => out.push(text("button", "mailapp.calendar", "Use mdmail for calendar links and iCalendar files", "Sets mdmail as the default for webcal links and .ics files.", "Set as default")),
+                    _ => out.push(text("button", "mailapp.calendar", "Use mdmail for calendar links and iCalendar files", "Set the system default for webcal links and .ics files.", "Set as default")),
                 }
                 #[cfg(not(target_os = "macos"))]
                 match crate::protocol_links::calendar_status() {
-                    CalendarStatus::Unknown => out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Register a handler for webcal links and iCalendar files.", "Register")),
-                    CalendarStatus::Unregistered => out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Unregistered on this device.", "Register")),
+                    CalendarStatus::Unknown | CalendarStatus::Unregistered => out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Register a handler for webcal links and .ics files.", "Register")),
                     CalendarStatus::Registered => {
-                        out.push(text("value", "", "Open calendar links in mdmail", "Choose mdmail Calendar in your default apps.", "Registered"));
+                        out.push(text("value", "", "Open calendar links in mdmail", if cfg!(windows) { "Choose mdmail Calendar in your system defaults." } else { "" }, "Registered"));
                         if cfg!(windows) {
                             out.push(text("button", "mailapp.calendar.defaults", "Calendar default apps", "", "Open Windows settings"));
                         }
                         out.push(text("button", "mailapp.calendar.remove", "Remove calendar link registration", "", "Remove"));
                     }
-                }
-                if !indexing && crate::mailto::is_default() {
-                    out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
-                } else {
-                    let help = if cfg!(windows) { "Opens Windows Default apps so you can choose mdmail." }
-                        else if cfg!(target_os = "macos") { "Sets mdmail as the default for mailto: links in macOS." }
-                        else { "Adds mdmail.desktop and sets it as the mailto: handler." };
-                    out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", help, "Set as default"));
-                }
-                if indexing || crate::mailto::is_registered() {
-                    out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes mdmail's registration for mailto: links from this account.", "Remove"));
                 }
             }
             _ => {
@@ -1646,12 +1658,12 @@ impl Settings {
                     out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
                 }
                 if tab == "composing" {
-                    out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
+                    out.push(sel_pref("defaultReplyMode", "Default reply mode", "Choose the primary Reply action. Both options remain available in the message menu."));
                 }
                 if tab == "notifications" {
-                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device. Turning it off also silences their sounds here.", self.bool(crate::notify::DEVICE_KEY, true)));
+                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Turning off operating system alerts also silences their sounds on this computer.", self.bool(crate::notify::DEVICE_KEY, true)));
                     out.push(toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
-                        "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\". Notifications may appear on your lock screen.",
+                        "Show the sender, subject and first lines, or the event title. These details may appear on your lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
                 // the opt-in Servo reader (feature `servo-reader`)
@@ -1692,10 +1704,10 @@ impl Settings {
                 // Desktop app page, and Updates under About (src/desktop.rs)
                 out.extend(crate::desktop::settings_rows_for(tab, self, indexing));
                 if tab == "privacy" {
-                    out.insert(0, row("section", "", "Images & external content", "Images and other content loaded from the internet can tell senders when you read their mail."));
+                    out.insert(0, row("section", "", "Images & external content", "External images can tell senders when you read their mail."));
                     // Bulwark externalContentPolicy (stores/settings-store.ts:444): ask / block / allow
                     let policy = crate::trust::policy(&self.prefs);
-                    out.insert(1, select(crate::trust::POLICY_KEY, "Remote content", "Ask: blocked until you load a message's images or trust its sender. Always block: only trusted senders load. Always load: never blocked.",
+                    out.insert(1, select(crate::trust::POLICY_KEY, "Remote content", "Choose when messages may load images and other content from the internet.",
                         &crate::trust::ContentPolicy::ALL.map(|p| p.label()), crate::trust::ContentPolicy::ALL.iter().position(|p| *p == policy).unwrap_or(0) as i32));
                     // Bulwark trustedSendersAddressBook (default on): the list lives in the server's
                     // "Trusted Senders" address book; off keeps it on this computer only
@@ -1707,41 +1719,54 @@ impl Settings {
                         let shown = crate::trustbook::view_list(&self.prefs);
                         // what this drawing shows is what a later "Save changes" is compared with
                         crate::trustbook::note_shown(&shown);
-                        trust_rows.push(text("textarea", crate::trustbook::TEXT_KEY, "Trusted senders", "Images from these addresses always load. Add or remove one address per line. Changes apply to your Trusted Senders address book and this computer.", &crate::trust::list_text(&shown)));
+                        trust_rows.push(text("textarea", crate::trustbook::TEXT_KEY, "Trusted senders", "Images from these addresses always load. Edit one address per line.", &crate::trust::list_text(&shown)));
                     } else {
-                        trust_rows.push(text("textarea", crate::trust::TRUSTED_KEY, "Trusted senders", "Images from these addresses always load. One address per line; \"Trust sender\" in a message adds it here, and removing a line stops trusting it.", &crate::trust::list_text(&crate::trust::trusted_list(&self.prefs))));
+                        trust_rows.push(text("textarea", crate::trust::TRUSTED_KEY, "Trusted senders", "Images from these addresses always load. Edit one address per line.", &crate::trust::list_text(&crate::trust::trusted_list(&self.prefs))));
                     }
                     let book_desc = if !indexing && crate::trustbook::unavailable() && crate::trustbook::setting_on(&self.prefs) {
                         "Not available: this account can't keep address books on the server. The list stays on this computer."
                     } else {
-                        "Store trusted senders in a dedicated \"Trusted Senders\" address book so they sync across all your devices"
+                        "Use the account\u{2019}s Trusted Senders address book. If the server has no address books, the list stays on this computer."
                     };
                     trust_rows.push(toggle(crate::trustbook::SETTING_KEY, "Sync with address book", book_desc, crate::trustbook::setting_on(&self.prefs)));
                     out.splice(2..2, trust_rows);
                     // Read receipts sit between the images and the sender pictures (settings-plan.md §3)
                     let receipts = vec![
                         row("section", "", "Read receipts", ""),
-                        toggle("requestReadReceiptDefault", "Ask for a read receipt", "New messages ask the recipient to confirm they read them.", self.bool("requestReadReceiptDefault", false)),
-                        toggle("requestDsnDefault", "Request delivery notifications by default", "Turn on Delivery notification for every message you write, where your mail server offers it.", self.bool("requestDsnDefault", false)),
-                        sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."),
+                        toggle("requestReadReceiptDefault", "Ask for a read receipt", "Ask recipients of new messages to confirm they read them.", self.bool("requestReadReceiptDefault", false)),
+                        toggle("requestDsnDefault", "Request delivery notifications by default", "Request delivery notifications where the mail server offers them.", self.bool("requestDsnDefault", false)),
+                        sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message requests a receipt."),
                     ];
                     let at = out.iter().position(|r| r.kind == "section" && r.label == "Sender pictures").unwrap_or(out.len());
                     out.splice(at..at, receipts);
+                    if let Some(r) = out.iter_mut().find(|r| r.key == "avatars.refresh") {
+                        r.desc = "Clear the picture cache and reload pictures allowed by your settings.".into();
+                    }
+                    // the Advanced Spam row sits before the refresh button
+                    if let (Some(refresh), Some(junk)) = (out.iter().position(|r| r.key == "avatars.refresh"), out.iter().position(|r| r.key == "showAvatarsInJunk")) {
+                        if junk > refresh { let r = out.remove(junk); out.insert(refresh, r); }
+                    }
                 }
                 if tab == "general" {
                     // mdmail is in English and follows Windows' time zone: the heading names what is here
                     for r in out.iter_mut().filter(|r| r.kind == "section" && r.label == "Language, region & time") {
                         r.label = "Dates & times".into();
-                        r.desc = "mdmail is in English; the time zone follows your device.".into();
+                        r.desc = "mdmail uses English and follows your device\u{2019}s time zone.".into();
                     }
                 }
                 out = self.arrange(tab, out);
             }
         }
+        if tab == "notifications" {
+            if let Some(r) = out.iter_mut().find(|r| r.key == "doNotDisturb") {
+                r.desc = "Pause new mail and calendar alerts, sounds and attention requests until you turn this off.".into();
+            }
+        }
         if tab == page::COMPOSING {
-            // the signature text is edited with its address, on Account (lane 4)
-            if let Some(r) = out.iter_mut().find(|r| r.key == "signatureNewMailEnabled") {
-                r.desc = format!("{} Edit a signature's text with its sending address in Account > Your addresses.", r.desc).trim().to_string();
+            // the round 3 page's wording (docs/mockups/rd-settings-composing.html); the signature
+            // text is edited with its address, on Account (lane 4)
+            for r in out.iter_mut() {
+                if let Some(desc) = composing_desc(&r.key) { r.desc = desc; }
             }
         }
         out
@@ -1957,16 +1982,18 @@ mod tests {
 
     #[test]
     fn rereview_42_09_compose_discloses_synced_completion_text_and_counts() {
-        let rows = Settings::load().schema_rows("composing");
+        // the words the Composing page shows (`composing_desc`), not the schema's
+        let rows = Settings::load().rows("composing", &Config::default(), &Account::default());
         let row = rows.iter().find(|row| row.key == crate::smart_compose::PREF).unwrap();
-        assert!(row.desc.contains("text") && row.desc.contains("counts") && row.desc.contains("device sync"));
+        let desc = row.desc.to_lowercase();
+        assert!(desc.contains("text") && desc.contains("counts") && desc.contains("when device sync is on"), "{}", row.desc);
     }
 
     #[test]
     fn review_42_05_spelling_setting_discloses_device_sync() {
-        let rows = Settings::load().schema_rows("composing");
+        let rows = Settings::load().rows("composing", &Config::default(), &Account::default());
         let row = rows.iter().find(|row| row.key == "spellCheck").unwrap();
-        assert!(row.desc.contains("device sync"), "{}", row.desc);
+        assert!(row.desc.to_lowercase().contains("when device sync is on"), "{}", row.desc);
     }
 
     #[test]

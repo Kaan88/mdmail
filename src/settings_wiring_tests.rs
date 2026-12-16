@@ -569,7 +569,8 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     assert_eq!(ids.len(), current.len());
     for id in current { assert!(ids.contains(&id), "{id} is a page"); }
     for id in &ids {
-        assert!(!subtitle(id).is_empty(), "{id} has a subtitle");
+        // General's approved mockup has no line under its title
+        assert!(*id == page::GENERAL || !subtitle(id).is_empty(), "{id} has a subtitle");
         assert!(*id == page::GENERAL || tab_icon(id) != crate::ui::icons::GEAR, "{id} has its own icon");
     }
     // the target ids that are not pages yet still open their page as aliases
