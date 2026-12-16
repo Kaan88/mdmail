@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.17.0 — 2026-12-16
+
+Every Settings page in the new look, with its sections in white boxes; Settings always asks before unsaved work is dropped; and runs of similar notifications from one sender show as one row.
+
 - Settings: unsaved work is never dropped without a question. Escape, Cancel or × on a changed editor (Trusted senders, signatures, template bodies, the filter script, folders, tags, address books, calendars, filters, addresses and templates) asks Cancel / Discard / Save with Cancel first, as Calendar did; an unchanged editor closes at once. Restart to update asks about unsaved Settings first, leaving Settings lists each unsaved draft with its page, and in a small window Back and Ctrl+Page Up/Down work with an editor open and keep its text.
 - Settings: Recover deleted items' "Sign in again…" keeps your saved sign-in until the new one works. Sign out and Remove each appear once on Account and ask first, naming the account.
 - Settings: deleting an assistant note or a saved chat asks first, naming it. Done closes a transcript; "Delete transcript…" sits apart from it.
@@ -14,7 +18,6 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Settings: the template body, AI instructions and public key editors say Done and name the Save that stores them.
 - Settings: a typed masked-address description, another address or template picked while one is changed, and leaving Settings with only a new folder, calendar or address book now ask Cancel / Discard / Save too. A refused save keeps what you typed, quitting or restarting to update waits for a Settings save still on its way, and Cancel puts the keyboard back in the draft. A masked-address change the server does not take is no longer reported as saved: its description stays, unsaved, until it is saved or discarded. New masked address's Cancel asks too when something is typed, and the question says whether mdmail quits, an editor closes or another one opens.
 - Mail: notifications from one sender with one subject that arrive one after another, such as a run of "Payment edited" notices, now show as one row with a count ("no.reply 3"). Opening it stacks the messages in the reading pane like a conversation; the toolbar says what it acts on ("All 3", or "This message" once Enter takes the keyboard into the cards), and archive, delete, move, tags, star and read on the row act on all of them with Undo. Only neighbouring single messages join, never across accounts or folders, and never in search results, Drafts or Sent. Turn it off in Settings > Message list with "Also group similar emails from the same sender". A sender without a name now shows as the part before the @ in the list.
-- The settings gear comes from the shared toolkit.
 - Settings: Backup & sync is redesigned with one white box per section; the "This device only" switches are advanced settings, and the sync status shows the first line of the last sync note with a count of the rest. Passphrases and both confirmations work as before.
 - Settings: Recover deleted items, Troubleshooting and About & updates are redesigned with white boxes; every empty or error state on Recover deleted items is a plain line in its box, and long item names wrap instead of ending in "…".
 - Settings: Appearance, Accessibility and Files are redesigned with one white box per section; Shape, Menu shadow, "Smallest text in messages" and "Use my font and colours in messages" are advanced settings, and Mail layout is a simple choice.
@@ -22,6 +25,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Settings: Message list and Reading are redesigned: each section sits in one white box with its icon, Trash and Spam retention have their own Retention section, and Retention and Message engine are advanced settings. Choices show as buttons while they fit and as drop-downs in a narrow window.
 - Settings: Composing is redesigned: templates, writing, proofreading, replying, signatures and sending checks each sit in one white box; Default reply mode, Received address matching and Signature position are drop-downs; Received address matching and Signature delimiter are advanced settings. Section headings on the redesigned pages no longer lose their icons or shift while a menu is open.
 - Settings: Privacy & security, Notifications, General and Desktop app are redesigned like the other new pages: each section sits in one white box, long help wraps, Remote content and read-receipt answers are drop-downs, and "Show sender pictures in Spam" is an advanced setting.
+
 ## 0.16.1 — 2026-12-16
 
 Compose in a window of its own with pictures and code in the body, Servo as an optional message engine, white section boxes on the redesigned Settings pages, a meeting card built around the next step, and layouts that fit small windows.
