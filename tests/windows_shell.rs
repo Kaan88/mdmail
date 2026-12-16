@@ -1878,3 +1878,224 @@ fn popout_putback_preserves_shared_and_all_inboxes_source_with_colliding_raw_ids
         "plain draft put-back must not report missing message: {sh_plain}"
     );
 }
+
+// ------------------------------------------------------------ Settings: the unsaved question,
+// answered through the window's own key dispatch (phase 1 round 2: Save, refused Save, writes
+// still on their way at quit or restart, two questions in a row, keep editing).
+
+fn settings_json(io: &mut BufReader<TcpStream>) -> Value {
+    serde_json::from_str(&command(io, "settings state")).unwrap()
+}
+
+fn question(io: &mut BufReader<TcpStream>) -> Value {
+    serde_json::from_str(&command(io, "drag-state")).unwrap()
+}
+
+/// Types `keys` (`key NAME` each), waiting a frame between them.
+fn keys(io: &mut BufReader<TcpStream>, keys: &[&str]) {
+    for k in keys {
+        assert_eq!(command(io, &format!("key {k}")), "ok", "{k}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+/// The question's buttons are Cancel, Discard, Save (focus on Cancel).
+const ANSWER_DISCARD: [&str; 2] = ["Tab", "Enter"];
+const ANSWER_SAVE: [&str; 3] = ["Tab", "Tab", "Enter"];
+
+fn typed_trusted_senders(io: &mut BufReader<TcpStream>, text: &str) {
+    assert!(command(io, "settings open").starts_with('{'));
+    assert_eq!(command(io, "settings tab privacy"), "tab privacy");
+    // pressed where it is drawn: after a frame
+    wait_until(Duration::from_secs(3), "the Trusted senders editor", || {
+        command(io, "settings press trusted.bookText").starts_with("ok").then_some(())
+    });
+    assert_eq!(command(io, &format!("type {text}")), "ok");
+    assert_eq!(command(io, "settings draft"), format!("{text:?}"));
+}
+
+fn asks_save_editor(io: &mut BufReader<TcpStream>) -> Value {
+    wait_until(Duration::from_secs(3), "the unsaved question", || {
+        let q = question(io);
+        (q["ask"] == "Some(SaveEditor(Settings))" && q["ask_ready"] == true).then_some(q)
+    })
+}
+
+#[test]
+fn settings_question_save_writes_and_two_questions_in_a_row_each_keep_or_drop_their_draft() {
+    let (_demo, mut io) = start_demo(None);
+    // first: Escape asks, Discard drops the text
+    typed_trusted_senders(&mut io, "first@example.org");
+    keys(&mut io, &["Escape"]);
+    let q = asks_save_editor(&mut io);
+    assert_eq!(q["ask_focus"], "Cancel", "{q}");
+    keys(&mut io, &ANSWER_DISCARD);
+    assert_eq!(command(&mut io, "settings draft"), "none");
+    assert!(!command(&mut io, "settings rows").contains("first@example.org"), "Discard wrote nothing");
+    // second, right after: Escape asks again, Save writes it and closes the editor
+    assert!(command(&mut io, "settings press trusted.bookText").starts_with("ok"));
+    assert_eq!(command(&mut io, "type second@example.org"), "ok");
+    keys(&mut io, &["Escape"]);
+    asks_save_editor(&mut io);
+    keys(&mut io, &ANSWER_SAVE);
+    wait_until(Duration::from_secs(5), "the saved list", || {
+        (command(&mut io, "settings draft") == "none" && command(&mut io, "settings rows").contains("second@example.org")).then_some(())
+    });
+    assert_eq!(question(&mut io)["ask"], "None");
+}
+
+#[test]
+fn settings_question_save_refused_keeps_the_draft_open() {
+    let (_demo, mut io) = start_demo(None);
+    assert!(command(&mut io, "settings open").starts_with('{'));
+    assert_eq!(command(&mut io, "settings tab calendar"), "tab calendar");
+    wait_until(Duration::from_secs(3), "the New calendar editor", || {
+        command(&mut io, "settings press calendar.new").starts_with("ok").then_some(())
+    });
+    // a colour chosen and no name: changed, and refused by Create
+    command(&mut io, "settings set calendar.draft.color 2");
+    assert!(command(&mut io, "settings rows").contains("calendar.draft.color"));
+    std::thread::sleep(Duration::from_millis(250));
+    keys(&mut io, &["Escape"]);
+    asks_save_editor(&mut io);
+    keys(&mut io, &ANSWER_SAVE);
+    std::thread::sleep(Duration::from_millis(200));
+    let rows = command(&mut io, "settings rows");
+    assert!(rows.contains("server.cal.newname") && rows.contains("calendar.draft.color"), "the editor stays: {rows}");
+    let state = settings_json(&mut io);
+    assert!(state["status"].as_str().unwrap_or("").contains("could not be saved") || rows.contains("Enter a calendar name"), "{state} {rows}");
+    // still changed: Escape (after the first clears the warning) asks again, never drops it
+    keys(&mut io, &["Escape", "Escape"]);
+    asks_save_editor(&mut io);
+    keys(&mut io, &["Escape"]);
+    assert!(command(&mut io, "settings rows").contains("server.cal.newname"));
+}
+
+#[test]
+fn settings_keep_editing_after_the_leave_question_types_into_the_draft() {
+    let (_demo, mut io) = start_demo(None);
+    typed_trusted_senders(&mut io, "a@example.org");
+    // the rail's Mail: the leave question lists the draft; Escape keeps editing
+    assert_eq!(command(&mut io, "click 24 61"), "ok");
+    let q = asks_save_editor(&mut io);
+    assert!(q["ask_body"].as_str().unwrap().contains("Trusted senders (Privacy & security)"), "{q}");
+    keys(&mut io, &["Escape"]);
+    assert_eq!(command(&mut io, "type b"), "ok");
+    assert_eq!(command(&mut io, "settings draft"), "\"a@example.orgb\"");
+}
+
+#[test]
+fn settings_quit_waits_for_a_settings_write_still_on_its_way() {
+    // ends well: the quit goes on once the write is done (`quit-request` is the user's quit)
+    let (mut demo, mut io) = start_demo(None);
+    assert!(command(&mut io, "settings open").starts_with('{'));
+    assert_eq!(command(&mut io, "settings hold-write"), "ok 1");
+    assert_eq!(command(&mut io, "quit-request"), "ok");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(demo.0.try_wait().unwrap().is_none(), "quit did not wait for the write");
+    assert!(settings_json(&mut io)["status"].as_str().unwrap().contains("Waiting for Settings to finish saving"));
+    assert!(command(&mut io, "settings end-write ok").starts_with("ok"));
+    wait_for_success(&mut demo);
+
+    // refused: mdmail stays, with the reason, and a later quit goes on
+    let (mut demo, mut io) = start_demo(None);
+    assert!(command(&mut io, "settings open").starts_with('{'));
+    assert_eq!(command(&mut io, "settings hold-write"), "ok 1");
+    assert_eq!(command(&mut io, "quit-request"), "ok");
+    assert!(command(&mut io, "settings end-write fail").contains("refused"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(demo.0.try_wait().unwrap().is_none(), "a refused write was quit past");
+    assert_eq!(command(&mut io, "quit-request"), "ok");
+    wait_for_success(&mut demo);
+}
+
+#[test]
+fn settings_restart_to_update_waits_for_a_write_then_asks_about_a_new_draft() {
+    let (_demo, mut io) = start_demo(None);
+    assert!(command(&mut io, "settings open").starts_with('{'));
+    assert_eq!(command(&mut io, "settings hold-write"), "ok 1");
+    assert!(command(&mut io, "settings restart-update").contains("Waiting for Settings to finish saving"));
+    // typed while the write was on its way: asked about before the update starts
+    typed_trusted_senders(&mut io, "late@example.org");
+    assert!(command(&mut io, "settings end-write ok").starts_with("ok"));
+    let q = asks_save_editor(&mut io);
+    assert!(q["ask_body"].as_str().unwrap().contains("restarts to update"), "{q}");
+    assert!(q["ask_body"].as_str().unwrap().contains("Trusted senders"), "{q}");
+    // Discard: the update starts (the demo profile has none to install, and says so)
+    keys(&mut io, &ANSWER_DISCARD);
+    let status = wait_until(Duration::from_secs(3), "the update step", || {
+        let s = settings_json(&mut io)["status"].as_str().unwrap_or("").to_string();
+        (!s.is_empty() && !s.contains("Waiting")).then_some(s)
+    });
+    assert!(status.contains("update") || status.contains("profile"), "{status}");
+    assert_eq!(command(&mut io, "settings draft"), "none");
+}
+
+/// A press on a Settings control once it is drawn (after a frame; scrolled to it first).
+fn press_drawn(io: &mut BufReader<TcpStream>, key: &str) {
+    wait_until(Duration::from_secs(4), key, || {
+        let r = command(io, &format!("settings press {key}"));
+        if r.starts_with("ok") { return Some(()); }
+        command(io, "settings scroll 200");
+        None
+    });
+}
+
+#[test]
+fn settings_tag_rename_through_its_editor_refuses_a_taken_name_and_keeps_it_typed() {
+    let (_demo, mut io) = start_demo(None);
+    assert!(command(&mut io, "settings open").starts_with('{'));
+    assert_eq!(command(&mut io, "settings tab folders"), "tab folders");
+    press_drawn(&mut io, "folders.tag.edit:urgent");
+    let rows = command(&mut io, "settings rows");
+    assert!(rows.contains("tag.rename:urgent"), "the tag's editor opened: {rows}");
+    // a name another tag has: refused by Save, said, and the typed name stays in the editor
+    assert!(command(&mut io, "settings set tag.rename:urgent Work").starts_with("ok"));
+    press_drawn(&mut io, "folders.save");
+    let state = settings_json(&mut io);
+    assert!(!state["status"].as_str().unwrap_or("").is_empty(), "the refusal is said: {state}");
+    assert!(command(&mut io, "settings rows").contains("tag.rename:urgent"), "the editor stays open");
+    // the typed name is still the editor's: closing it asks (the first Escape clears the warning)
+    keys(&mut io, &["Escape", "Escape"]);
+    let q = asks_save_editor(&mut io);
+    assert_eq!(q["ask_body"], "Save or discard your changes before closing this editor.");
+    keys(&mut io, &["Escape"]);
+    // a free name: saved, the editor closes, the card shows it
+    assert!(command(&mut io, "settings set tag.rename:urgent Urgent now").starts_with("ok"));
+    press_drawn(&mut io, "folders.save");
+    wait_until(Duration::from_secs(3), "the renamed tag", || {
+        let rows = command(&mut io, "settings rows");
+        (!rows.contains("tag.rename:urgent") && rows.contains("Urgent now")).then_some(())
+    });
+}
+
+#[test]
+fn settings_filter_editor_cancel_asks_and_its_answers_reach_the_filters_save_and_discard() {
+    let (_demo, mut io) = start_demo(None);
+    assert!(command(&mut io, "settings open").starts_with('{'));
+    assert_eq!(command(&mut io, "settings tab filters"), "tab filters");
+    press_drawn(&mut io, "server.rule.new");
+    assert!(command(&mut io, "settings set server.rule.name Invoices").starts_with("ok"));
+    // Cancel on the changed filter asks; Cancel there keeps it
+    press_drawn(&mut io, "server.rule.close");
+    let q = asks_save_editor(&mut io);
+    assert_eq!(q["ask_body"], "Save or discard your changes before closing this editor.");
+    keys(&mut io, &["Escape"]);
+    assert!(command(&mut io, "settings rows").contains("server.rule.heading"), "kept open");
+    // Save goes to the filter's own Save (the demo cannot save filters: it stays, said)
+    press_drawn(&mut io, "server.rule.close");
+    asks_save_editor(&mut io);
+    keys(&mut io, &ANSWER_SAVE);
+    std::thread::sleep(Duration::from_millis(200));
+    let rows = command(&mut io, "settings rows");
+    assert!(rows.contains("server.rule.heading") && rows.contains("Invoices"), "refused: the filter stays: {rows}");
+    assert!(rows.contains("Sign in to save"), "{rows}");
+    // Discard closes it without the filter
+    keys(&mut io, &["Escape"]);
+    press_drawn(&mut io, "server.rule.close");
+    asks_save_editor(&mut io);
+    keys(&mut io, &ANSWER_DISCARD);
+    wait_until(Duration::from_secs(3), "the closed filter", || {
+        (!command(&mut io, "settings rows").contains("server.rule.heading")).then_some(())
+    });
+}

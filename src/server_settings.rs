@@ -219,6 +219,45 @@ fn form_dirty(k: &Cache) -> bool {
     k.id_form.as_ref().is_some_and(|x| x.f != crate::identities::form_of(x.old.as_ref(), plain_only()))
 }
 
+/// Save description of whichever masked address is open (`unsaved_forms`).
+pub const MASKED_SAVE: &str = "server.masked.savedesc";
+
+/// The open masked address's description differs from the stored one, and no save of it runs.
+fn masked_desc_unsaved(k: &Cache) -> bool {
+    if k.masked_open.is_empty() || k.masked_no_update || k.masked_busy { return false; }
+    k.masked.iter().find(|m| m.id == k.masked_open).is_some_and(|m| m.description.as_deref().unwrap_or("") != k.masked_desc)
+}
+
+/// The open masked address's description goes back to the stored one.
+fn discard_masked_desc(k: &mut Cache) {
+    if k.masked_busy { return; }
+    let open = k.masked_open.clone();
+    if let Some(m) = k.masked.iter().find(|m| m.id == open) { k.masked_desc = m.description.clone().unwrap_or_default(); }
+}
+
+/// The unsaved form that pressing `key` would close or replace (another address or template
+/// opened, its Cancel, another masked address opened or this one collapsed, another page of
+/// them): its page and its Save, as [`unsaved_forms`] names them. None when nothing typed is lost.
+pub fn form_replaced_by(cache: &Shared, key: &str) -> Option<(&'static str, &'static str)> {
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let current = |id: &str| k.id_form.as_ref().is_some_and(|x| x.id == id);
+    if (key == "server.ident.new" || key == "server.ident.cancel"
+        || key.strip_prefix("server.ident.edit:").is_some_and(|id| !current(id)))
+        && !k.id_busy && form_dirty(&k) {
+        return Some((crate::settings::page::ACCOUNT, "server.ident.save"));
+    }
+    if (key == "server.tpl.new" || key == "server.tpl.cancel"
+        || key.strip_prefix("server.tpl.edit:").is_some_and(|id| k.tpl_edit != id))
+        && tpl_unsaved(&k) {
+        return Some((crate::settings::page::COMPOSING, "server.tpl.create"));
+    }
+    if (key.starts_with("server.masked.open:") || matches!(key, "server.masked.prev" | "server.masked.next"))
+        && masked_desc_unsaved(&k) {
+        return Some((crate::settings::page::SECURITY, MASKED_SAVE));
+    }
+    None
+}
+
 fn reset_masked(k: &mut Cache) {
     k.masked.clear();
     (k.masked_state, k.masked_shown, k.masked_page, k.masked_busy) = (0, false, 0, false);
@@ -396,6 +435,13 @@ fn noop() -> Option<Job> { Some(Box::new(|_, _| Ok(()))) }
 /// A masked-address change (Bulwark mutate): one at a time, for the account the page shows;
 /// the outcome is a line on the page.
 fn masked_job(cache: &Shared, kind: &'static str, op: impl FnOnce(&Client) -> Result<(), crate::masked::MErr> + Send + 'static) -> Option<Job> {
+    masked_job_saving(cache, kind, None, op)
+}
+
+/// [`masked_job`] that, for Save description, stores the saved text (`described`: the address
+/// and its description) in the list once the server took it: the typed description is then no
+/// longer unsaved ([`masked_desc_unsaved`]) before the list is read again.
+fn masked_job_saving(cache: &Shared, kind: &'static str, described: Option<(String, String)>, op: impl FnOnce(&Client) -> Result<(), crate::masked::MErr> + Send + 'static) -> Option<Job> {
     let (owner, epoch) = {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if k.masked_busy || k.masked_state != 1 { return None; }
@@ -420,6 +466,9 @@ fn masked_job(cache: &Shared, kind: &'static str, op: impl FnOnce(&Client) -> Re
                 g.masked_notice = if kind == "destroy" { "Address permanently deleted.".into() } else { "Change saved.".into() };
                 if kind == "create" { g.masked_new_desc.clear(); g.masked_new_site.clear(); g.masked_create_open = false; }
                 if kind == "destroy" { g.masked_open.clear(); }
+                if let Some((id, desc)) = described {
+                    if let Some(m) = g.masked.iter_mut().find(|m| m.id == id) { m.description = (!desc.is_empty()).then_some(desc); }
+                }
             }
             Err(e) => {
                 if e.forbidden() {
@@ -1718,6 +1767,12 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         };
         return Some(masked_job(cache, "create", move |c| crate::masked::create_in(c, &desc, &site, &domain).map(|_| ())));
     }
+    // Save description of the open address (the unsaved question's Save, `unsaved_forms`)
+    if key == MASKED_SAVE {
+        let open = cache.lock().unwrap_or_else(|e| e.into_inner()).masked_open.clone();
+        if open.is_empty() { return Some(None); }
+        return identity_button(&format!("server.masked.savedesc:{open}"), cache);
+    }
     for (prefix, kind) in [("server.masked.savedesc:", "update"), ("server.masked.toggle:", "update"), ("server.masked.delete:", "destroy")] {
         let Some(id) = key.strip_prefix(prefix) else { continue };
         let id = id.to_string();
@@ -1737,7 +1792,8 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         if desc.as_deref().is_some_and(|d| d == m.description.as_deref().unwrap_or("")) { return Some(None); }
         let enabled = (prefix == "server.masked.toggle:").then_some(!m.enabled);
         drop(k);
-        return Some(masked_job(cache, "update", move |c| crate::masked::update(c, &id, desc.as_deref(), enabled)));
+        let described = desc.clone().map(|d| (id.clone(), d));
+        return Some(masked_job_saving(cache, "update", described, move |c| crate::masked::update(c, &id, desc.as_deref(), enabled)));
     }
     None
 }
@@ -2025,6 +2081,9 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if tpl_unsaved(&k) {
         out.push(UnsavedForm { page: crate::settings::page::COMPOSING, save: "server.tpl.create", label: "Email template" });
     }
+    if masked_desc_unsaved(&k) {
+        out.push(UnsavedForm { page: crate::settings::page::SECURITY, save: MASKED_SAVE, label: "Masked address description" });
+    }
     out
 }
 
@@ -2046,6 +2105,7 @@ pub fn discard_form(cache: &Shared, save: &str) {
             k.id_gen += 1;
             if k.confirm_delete.starts_with("ident") { k.confirm_delete.clear(); }
         }
+        MASKED_SAVE => discard_masked_desc(&mut k),
         _ => {}
     }
 }
@@ -2076,6 +2136,7 @@ pub fn discard_unsaved(cache: &Shared) {
         clear_tpl_form(&mut k);
         if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
     }
+    discard_masked_desc(&mut k);
 }
 
 fn edit_vacation_message(k: &mut Cache, field: &str, text: &str) {

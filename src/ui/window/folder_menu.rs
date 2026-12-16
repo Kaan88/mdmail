@@ -97,7 +97,8 @@ pub enum Ask {
     RemoveOldSignIns,
     /// A saved search (of `login`), by id; `name` is asked about.
     SavedSearchDelete { login: String, id: String, name: String },
-    LoseSettings { login: crate::oauth::LoginId, count: usize },
+    /// Pending synced settings would be lost by the Sign out (`sign_out`) or Remove just asked.
+    LoseSettings { login: crate::oauth::LoginId, count: usize, sign_out: bool },
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
     /// Cancelling the held send of list row `row` (its `submission`).
@@ -143,7 +144,13 @@ impl SettingsLeave {
 
 /// What waits for Settings' writes after Save: leaving, or the account change asked about.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AfterSave { Leave(SettingsLeave), Account }
+pub enum AfterSave {
+    Leave(SettingsLeave),
+    Account,
+    /// A quit or a restart to update waits for Settings writes still on their way, then checks
+    /// again for unsaved edits (`settings_ready_to_end`).
+    Recheck(SettingsLeave),
+}
 
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice { self.tone().default_choice() }
@@ -1128,8 +1135,11 @@ impl Shell {
                 if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
                 "Unsaved changes will be lost for good.".into(), "Discard",
             ),
-            Ask::LoseSettings { count, .. } => (
+            Ask::LoseSettings { count, sign_out: true, .. } => (
                 "Sign out before settings sync?".into(), crate::settings_sync::removal_warning(*count), "Sign out anyway",
+            ),
+            Ask::LoseSettings { count, .. } => (
+                "Remove before settings sync?".into(), crate::settings_sync::removal_warning_for(*count, false), "Remove anyway",
             ),
             Ask::RemoveLogin { login, count, sign_out: shown } => {
                 // the shown account is signed out of; another saved one is removed
@@ -1210,6 +1220,11 @@ impl Shell {
                 "Future messages from this sender will go to Junk.".into(), "Block sender"),
             Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
                 "Unsaved changes to that contact will be lost.".into(), "Discard"),
+            // a nested text (a template body, the AI instructions): Done only puts it back in its
+            // form, whose own Save stores it; the question says so and names its action Done
+            Ask::SaveEditor(EditorKind::Settings) if let Some((label, parent)) = self.settings_nested_close() => (
+                "Keep your changes?".into(),
+                format!("Done puts your changes to {label} back in the form. {parent}."), "Done"),
             Ask::SaveEditor(EditorKind::Settings) => ("Save your changes to Settings?".into(),
                 if matches!(self.fm.settings_leave, Some((SettingsLeave::Inline { editor: crate::ui::settings_page::InlineEditorTarget::CloseCalendar, .. }, _))) {
                     "Save or discard your changes before closing the calendar editor."
@@ -1225,6 +1240,12 @@ impl Shell {
                 "Cancel to return to the calendar question.".into(), "Discard"),
             Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
         }
+    }
+
+    /// The open nested editor the closing question is about: its label and the Save that stores it.
+    fn settings_nested_close(&self) -> Option<(String, &'static str)> {
+        if !matches!(&self.fm.settings_leave, Some((SettingsLeave::Inline { editor: crate::ui::settings_page::InlineEditorTarget::CloseLines(_), .. }, _))) { return None; }
+        self.settings_page.as_ref()?.nested_lines()
     }
 
     /// Leaving Settings (or quitting, restarting to update, changing accounts) with unsaved
@@ -1338,7 +1359,7 @@ impl Shell {
             Ask::QuitWithoutSaving => self.quit_without_saving(cx),
             Ask::QuitDiscardDraft(draft) => self.discard_quit_draft(cx, draft),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
-            Ask::RemoveLogin { login, .. } => self.remove_login_asked(cx, &login),
+            Ask::RemoveLogin { login, sign_out, .. } => self.remove_login_asked(cx, &login, sign_out),
             Ask::RemoveOldSignIns => self.remove_old_signins(cx),
             Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
             Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
@@ -1403,7 +1424,7 @@ impl Shell {
                 use crate::ui::dialog::{Dialog, Role};
                 Dialog::new(&title, &text).width(480.0).button(Role::Cancel, "Back to draft")
                     .button(Role::Destructive, "Discard…").button(Role::Primary, yes)
-            } else { confirm::save_dialog(&title, &text) };
+            } else { confirm::save_dialog_with(&title, &text, yes) };
             let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), confirm::save_look(hover, pressed, self.fm.save_focus));
             self.fm.ask_hits.extend(confirm::save_hits(&rects).into_iter().map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
@@ -2104,7 +2125,8 @@ impl Shell {
                 "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
                 "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus)),
                 "ask_ready": !self.fm.ask_hits.is_empty(),
-                "ask_title": self.fm.ask.as_ref().map(|a| self.ask_words(a).0)}).to_string(),
+                "ask_title": self.fm.ask.as_ref().map(|a| self.ask_words(a).0),
+                "ask_body": self.fm.ask.as_ref().map(|a| self.ask_words(a).1)}).to_string(),
         }
     }
 }
@@ -2194,7 +2216,7 @@ mod careful_tests {
             // signing out removes nothing from the server: Cancel stays the accented default (D8)
             (Ask::RemoveLogin { login: login(), count: 2, sign_out: true }, Tone::Careful),
             (Ask::RemoveOldSignIns, Tone::Destructive),
-            (Ask::LoseSettings { login: login(), count: 1 }, Tone::Careful),
+            (Ask::LoseSettings { login: login(), count: 1, sign_out: true }, Tone::Careful),
             (Ask::SettingsDelete { key: "k".into(), title: "Delete this rule?".into(), body: "It goes.", epoch: 0, rule_state: None }, Tone::Destructive),
             (Ask::SettingsReset, Tone::Careful),
             (Ask::CancelSend { row: "r".into(), submission: "s".into() }, Tone::Careful),

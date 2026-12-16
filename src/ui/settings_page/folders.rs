@@ -130,6 +130,11 @@ impl Page {
         })
     }
 
+    /// Keep editing (the unsaved question's Cancel): the keyboard goes back to the editor's field.
+    pub(super) fn refocus_folder_editor(&mut self) {
+        if self.folders_view.editor.is_some() { self.folders_view.reveal = self.folders_view.field.clone(); }
+    }
+
     /// The folder or tag editor holds a change its Save would write.
     pub(crate) fn folder_draft_changed(&self) -> bool { self.folder_draft_save().is_some() }
 

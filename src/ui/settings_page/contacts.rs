@@ -39,6 +39,9 @@ impl View {
         self.saving.is_some()
     }
 
+    /// An editor (a name, a delete question) is open.
+    pub(super) fn editing(&self) -> bool { self.editor.is_some() }
+
     pub(super) fn draft_save(&self) -> Option<&'static str> {
         if self.saving() || self.draft == self.original { return None; }
         match self.editor.as_ref()? {
@@ -433,6 +436,11 @@ impl Page {
         }
     }
 
+    /// Keep editing (the unsaved question's Cancel): the keyboard goes back to the name field.
+    pub(super) fn refocus_contact_editor(&mut self) {
+        if let Some(field) = self.contacts_view.editor.as_ref().and_then(Editor::field) { self.contacts_view.reveal = Some(field); }
+    }
+
     fn focus_contact_control(&mut self, key: String) {
         self.load();
         self.contacts_view.reveal = Some(key);
@@ -562,7 +570,11 @@ impl Page {
         save
     }
 
-    pub(crate) fn contacts_write_finished(&mut self, save: &std::sync::Arc<()>, text: &str, ok: bool, category: bool) {
+    /// A write ended. Its editor closes only when the change went through, or when a category
+    /// change went through for some contacts (`partial`: the old name no longer names all of
+    /// them, so the list is read again and the editor reconciled with it). A refused write keeps
+    /// the editor and the typed name, for another try.
+    pub(crate) fn contacts_write_finished(&mut self, save: &std::sync::Arc<()>, text: &str, ok: bool, category: bool, partial: bool) {
         if !self
             .contacts_view
             .saving
@@ -573,12 +585,15 @@ impl Page {
         }
         self.contacts_view.saving = None;
         self.contacts_view.feedback = Some((text.into(), ok, category));
-        if ok || category || self.contacts_view.editor.as_ref().is_some_and(|e| e.field().is_none()) {
+        let closes = ok || partial || self.contacts_view.editor.as_ref().is_some_and(|e| e.field().is_none());
+        if closes {
             self.contacts_view.reveal = self.contacts_view.editor.as_ref().map(Editor::anchor);
             self.contacts_view.editor = None;
             self.contacts_view.draft.clear();
         }
         self.load();
+        // a saved editor opened from a search returns to its result, as Cancel does
+        if closes && ok { self.return_to_search(); }
     }
 
     pub(super) fn draw_contacts_accents(&self, p: &mut Painter, pal: &Palette, body: Rect) {

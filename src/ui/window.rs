@@ -3840,7 +3840,7 @@ impl Shell {
             }
             Acct::SignOut => {
                 if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
-                    self.request_remove_login(cx, &login);
+                    self.request_remove_login(cx, &login, true);
                 }
             }
         }
