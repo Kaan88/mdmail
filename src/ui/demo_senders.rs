@@ -34,7 +34,7 @@ impl Net for Bimi {
     }
 
     fn get(&self, url: &str, max: usize, _: bool) -> Result<Option<Vec<u8>>, Temporary> {
-        let pem = concat!(include_str!("../bimi_fixtures/leaf.pem"), "\n", include_str!("../bimi_fixtures/inter.pem"));
+        let pem = concat!(include_str!("../bimi_fixtures/leaf.crt"), "\n", include_str!("../bimi_fixtures/inter.crt"));
         Ok((url == "https://brand.example.test/mark.pem" && pem.len() <= max).then(|| pem.as_bytes().to_vec()))
     }
 }
