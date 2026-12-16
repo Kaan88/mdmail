@@ -323,6 +323,22 @@ planned, or delete it:
 - Settings flows phase 1: compact Back and Ctrl+Page Up/Down put an open editor's text aside (as a sidebar page change does) rather than asking, and leaving Settings asks with the list.
 - General (#109): at 520x480 the Date format help drops under the controls (shared layout).
 
+## 0.18: Settings consistency Phases 2 and 3 (owner moved them out of 0.17, 2026-12-16)
+
+- Phase 2, one page definition and one set of measurements: one registry entry per page replaces the hand-kept hook lists (boxed_page, stable_fields, dependency, hide_advanced, column, drop-down width, wrap, draw), and a test fails if a page is missing. The round 3 mockup measurements apply, with one 744 px column, one row-height rule, one heading painter (an icon on every section), one Advanced tag, one switch size, one inline button height, one drop-down width rule, one storage line and one section-box rule. Tests draw every page in the real 520x480 window (and 1280x800, light/dark, large text, menu open).
+- Phase 3, one pattern per task: one delete confirmation for every delete; "New ..." in one place; row actions are a visible Edit plus a "..." menu with a red Delete last; forms end with Cancel then Save at the bottom right; Enter, Tab, Ctrl+S and Escape behave the same everywhere; invalid input shows beside the field; the same rule for choosing buttons, a drop-down or a switch; the same empty, loading and error rows; the same words (Set as default, Retry, Delete vs Remove). Filters sit in one white box; email templates get their own editor.
+- Known Phase 2 items already found: the AI key field width at 520x480, and the header at 200% text in the smallest window.
+
+## Later (0.18, Settings Phase 1 #118/#119 follow-ups, 2026-12-16)
+
+- New masked address: an edit made while the address is still being created (after choosing Save in the unsaved question) is dropped when the creation succeeds; the address is created with the earlier text (server_settings.rs ~1849-1860, ~1690-1697, ~533). Disable the fields while creating, or keep the later edit. Deferred as High-but-unlikely (needs typing during the server round trip).
+- Masked descriptions: reconcile after a lost acknowledgement when the refreshed list already matches; settle domain-only selection and its discard; queue a description save and a new-address save made at the same time.
+- After a failed masked-description save from Quit, the kept field can sit below the view without the caret; scroll it into view and focus it.
+- Sign out while a Settings write is running says "Settings are still being saved. Try again when they are saved." and needs a second try (accepted for 0.17; it protects the draft).
+- AI Assistant opens with no title at 200% text (the area above the selector is blank until you scroll).
+- AI model combo filters by the opened text instead of the edited text (combo_row.rs).
+- Account captions at 200% text can break into short word fragments; readable and inside the card, polish only.
+
 ## Later (0.18, group similar emails #120 follow-ups, 2026-12-16)
 
 - Reader read marks: after an explicit unread, a collapse and a reopen within the same reading, a card that was auto-marked read before can stay unread (the `attempted` set in thread_web.rs survives when `kept_unread` is cleared); groups and ordinary conversations alike. Opening the conversation again restores normal marking.
