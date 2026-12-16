@@ -10,7 +10,7 @@
 //! Bulwark does all of this in its own server route (it is a web app); mdmail is the client, so
 //! it does it here: the DMARC policy (quarantine or reject at pct=100), the assertion record
 //! (`default._bimi.<domain>`, else the organisational domain's), the evidence document (the PEM
-//! chain at `a=`), the chain checked against the pinned roots (`bimi_roots.pem`, the same four
+//! chain at `a=`), the chain checked against the pinned roots (`bimi_roots.crt`, the same four
 //! Mark Verifying Authority roots Bulwark pins, each with its SHA-256 fingerprint) by rustls-webpki
 //! with the BIMI key purpose required, then the rules webpki does not know: the BIMI key purpose on
 //! the issuing CA, the SAN rule of the draft, SCTs present, a logotype with the SVG, and
@@ -418,10 +418,10 @@ pub fn validate(pem: &str, o: &Options, fetch_crls: &mut dyn FnMut(&[String]) ->
     })
 }
 
-/// The pinned roots (DER): `bimi_roots.pem`, each block with its fingerprint above it; one that
+/// The pinned roots (DER): `bimi_roots.crt`, each block with its fingerprint above it; one that
 /// does not match its pin is dropped.
 pub fn roots() -> Vec<Vec<u8>> {
-    parse_roots(include_str!("bimi_roots.pem"))
+    parse_roots(include_str!("bimi_roots.crt"))
 }
 
 fn parse_roots(text: &str) -> Vec<Vec<u8>> {
@@ -527,17 +527,17 @@ mod tests {
 
     // Test PKI made with openssl (src/bimi_fixtures, public certificates only): a root, an issuing CA
     // with the BIMI key purpose, and a leaf for brand.example.test with SCTs and a logotype.
-    const ROOT: &str = include_str!("bimi_fixtures/root.pem");
-    const INTER: &str = include_str!("bimi_fixtures/inter.pem");
-    const INTER_PLAIN: &str = include_str!("bimi_fixtures/interplain.pem");
-    const LEAF: &str = include_str!("bimi_fixtures/leaf.pem");
-    const LEAF_REVOKED: &str = include_str!("bimi_fixtures/leafrevoked.pem");
-    const LEAF_NO_LOGO: &str = include_str!("bimi_fixtures/leafnologo.pem");
-    const LEAF_NO_SCT: &str = include_str!("bimi_fixtures/leafnosct.pem");
-    const LEAF_NO_EKU: &str = include_str!("bimi_fixtures/leafnoeku.pem");
-    const LEAF_PLAIN: &str = include_str!("bimi_fixtures/leafplain.pem");
-    const LEAF_EVIL: &str = include_str!("bimi_fixtures/leafevil.pem");
-    const EVIL_ROOT: &str = include_str!("bimi_fixtures/evilroot.pem");
+    const ROOT: &str = include_str!("bimi_fixtures/root.crt");
+    const INTER: &str = include_str!("bimi_fixtures/inter.crt");
+    const INTER_PLAIN: &str = include_str!("bimi_fixtures/interplain.crt");
+    const LEAF: &str = include_str!("bimi_fixtures/leaf.crt");
+    const LEAF_REVOKED: &str = include_str!("bimi_fixtures/leafrevoked.crt");
+    const LEAF_NO_LOGO: &str = include_str!("bimi_fixtures/leafnologo.crt");
+    const LEAF_NO_SCT: &str = include_str!("bimi_fixtures/leafnosct.crt");
+    const LEAF_NO_EKU: &str = include_str!("bimi_fixtures/leafnoeku.crt");
+    const LEAF_PLAIN: &str = include_str!("bimi_fixtures/leafplain.crt");
+    const LEAF_EVIL: &str = include_str!("bimi_fixtures/leafevil.crt");
+    const EVIL_ROOT: &str = include_str!("bimi_fixtures/evilroot.crt");
     const CRL: &[u8] = include_bytes!("bimi_fixtures/inter.crl.der");
 
     fn now() -> u64 { chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() as u64 }
@@ -605,7 +605,7 @@ mod tests {
         // all four Mark Verifying Authority roots Bulwark pins load, each against its fingerprint
         assert_eq!(super::roots().len(), 4);
         // a block whose bytes do not match its pin is dropped
-        let tampered = include_str!("bimi_roots.pem").replacen("# sha256: ", "# sha256: 00:", 1);
+        let tampered = include_str!("bimi_roots.crt").replacen("# sha256: ", "# sha256: 00:", 1);
         assert_eq!(parse_roots(&tampered).len(), 3);
     }
 
