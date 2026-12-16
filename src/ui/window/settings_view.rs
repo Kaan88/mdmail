@@ -408,6 +408,15 @@ impl Shell {
         }
     }
 
+    /// The unsaved question was cancelled (leaving, closing or replacing an editor, an account
+    /// change): keep editing, with the keyboard back in the draft (the press that asked, on the
+    /// rail, a button or the account switcher, moved it away).
+    pub(super) fn settings_keep_editing(&mut self) {
+        if self.view != RailItem::Settings { return; }
+        self.focus.focus(Fid::Settings);
+        if let Some(p) = self.settings_page.as_mut() { p.keep_editing(); }
+    }
+
     /// The answer to leaving Settings with unsaved edits. Save keeps the user in Settings when
     /// something could not be saved; its text stays.
     pub(super) fn answer_settings_leave(&mut self, cx: &mut Cx<'_, Msg>, choice: crate::ui::confirm::SaveChoice) {
@@ -418,11 +427,7 @@ impl Shell {
         match choice {
             SaveChoice::Cancel => {
                 if then == SettingsLeave::Quit { self.settings_quit_stays(); }
-                // keep editing: the keyboard is back in the draft (a rail press moved it away)
-                if self.view == RailItem::Settings {
-                    self.focus.focus(Fid::Settings);
-                    if let Some(p) = self.settings_page.as_mut() { p.keep_editing(); }
-                }
+                self.settings_keep_editing();
             }
             SaveChoice::Discard => {
                 if let Some(p) = self.settings_page.as_mut() {
@@ -1186,7 +1191,7 @@ impl Shell {
                     Write::Book(change) => crate::server_settings::change_book(&c, change)
                         .map(|()| (true, "Address books updated.".to_string(), true)),
                     Write::Category(change) => crate::contacts::categories::apply(&c, change)
-                        .map(|report| (report.complete(), report.message(), report.changed + report.uncertain > 0)),
+                        .map(|report| report.outcome()),
                 }
             };
             let refreshed = current && load_parts(&["addressbooks"], &c, &srv);
@@ -2371,6 +2376,47 @@ impl Shell {
                 self.settings_write_done(cx, arg != "fail");
                 format!("ok {}", self.status)
             }
+            // field KEY: the row's control as the form holds it (typing not yet committed
+            // included), and whether the keyboard is in it; never a secret's text
+            "field" => {
+                let Some(i) = page.row_by_key(page.tab_id(), arg) else { return "error no such row".into() };
+                let Some(id) = page.form_id(i) else { return "error not a control".into() };
+                let secret = page.rows[i].kind == "password" || crate::ui_types::secret_setting(&page.rows[i].key);
+                let text = match page.form.value(id) {
+                    _ if secret => "secret".to_string(),
+                    Some(mdshared_ui::settings::Value::Text(t)) => t,
+                    _ => String::new(),
+                };
+                json!({"text": text, "focused": page.form.focus_id() == Some(id) && !page.find_focus && page.lines.is_none()}).to_string()
+            }
+            // a demo fixture for the masked addresses section (the demo has no server): three
+            // addresses; `busy` marks a change on its way (as a toggle's), `idle` its end, `read`
+            // reads the page again (the demo's buttons have no server to reload it). The
+            // window's server cache becomes the demo pages' one, as a live session's is, so the
+            // section's buttons and fields reach what the page shows.
+            "masked-fixture" if self.demo => {
+                let Some(srv) = page.srv.clone() else { return "error no demo server pages".into() };
+                self.srv = srv.clone();
+                let page = self.settings_page.as_mut().unwrap();
+                {
+                    let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
+                    match arg {
+                        "busy" => k.masked_busy = true,
+                        "idle" => k.masked_busy = false,
+                        // the page read again, as a live session's after every button
+                        "read" => {}
+                        _ => {
+                            k.masked = (0..3).map(|i| crate::masked::Masked { id: format!("m{i}"), email: format!("m{i}@mask.example.test"),
+                                for_domain: None, description: Some(format!("Shop {i}")), enabled: true }).collect();
+                            (k.masked_state, k.masked_shown) = (1, true);
+                        }
+                    }
+                }
+                // the fixture is what the server answered
+                page.server_ready = true;
+                page.load();
+                "ok".into()
+            }
             // About's Restart to update, as its button (the demo has no update: its error says so)
             "restart-update" => { self.settings_button(cx, "desktop.update.restart"); format!("ok {}", self.status) }
             // search TEXT: as typed in "Search settings"
@@ -2791,6 +2837,73 @@ mod tests {
             let k = srv.lock().unwrap();
             if saved { assert!(k.id_form.is_none(), "a saved form closes"); }
             else { assert!(k.id_form.as_ref().is_some_and(|f| f.error.contains("Name too long")), "the form stays with the server's reason"); }
+        }
+    }
+
+    /// Code review round 3 (H): the question's Save of a masked-address description the server
+    /// does not take (the connection fails and the list then cannot be read again; or editing
+    /// is refused) holds the quit: the write is reported failed, never "Saved.", and the
+    /// description is still unsaved, with its text, until a confirmed save or a discard.
+    #[test]
+    fn a_failed_masked_description_save_holds_the_quit_and_keeps_the_draft() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        for refused in [false, true] {
+            let mut client = crate::jmap::Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"], move |calls| {
+                let m = calls[0][0].as_str().unwrap_or("");
+                if refused && m == "x:MaskedEmail/set" {
+                    return Ok(vec![json!([m, {"accountId": "A", "notUpdated": {"m0": {"type": "forbidden"}}}, calls[0][2]])]);
+                }
+                Err("Connection closed".into())
+            });
+            client.session["accounts"] = json!({"A": {"accountCapabilities": {"urn:stalwart:jmap": {}}}});
+            let client = std::sync::Arc::new(client);
+            let mut shell = shell_on_the_reply();
+            let srv = shell.srv.clone();
+            {
+                let mut k = srv.lock().unwrap();
+                k.owner = client.state_key();
+                k.masked = (0..2).map(|i| crate::masked::Masked { id: format!("m{i}"), email: format!("m{i}@mask.example.test"),
+                    for_domain: None, description: Some(format!("Shop {i}")), enabled: true }).collect();
+                (k.masked_state, k.masked_shown) = (1, true);
+            }
+            crate::server_settings::button("server.masked.open:m0", &srv);
+            crate::server_settings::edit("server.masked.desc", &json!("Groceries"), &srv);
+            assert!(!shell.settings_may_leave(SettingsLeave::Quit, false), "the description asks");
+            // the question's Save: the run reaches the description and presses its Save
+            let page = shell.settings_page.as_mut().unwrap();
+            page.begin_save();
+            let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the description's Save") };
+            assert_eq!(key, crate::server_settings::MASKED_SAVE);
+            let job = crate::server_settings::button(&key, &srv).expect("the description write");
+            shell.settings_write_started();
+            let page = shell.settings_page.as_mut().unwrap();
+            assert_eq!(page.save_next_draft(), None);
+            page.end_save();
+            assert_eq!(shell.settings_verdict(), None, "it waits for the write");
+            shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+            // the write, then the page read again, against the server that does not take it
+            let (tx, done) = std::sync::mpsc::channel();
+            let (rtx, result) = std::sync::mpsc::channel();
+            queue_settings_write(job, client.clone(), srv.clone(), vec!["security"],
+                WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), move |r| { let _ = rtx.send(r); });
+            assert!(result.recv_timeout(std::time::Duration::from_secs(5)).unwrap().is_err(), "refused={refused}: not Saved.");
+            let ok = done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(!ok, "counted as a failed write");
+            let (after, went) = shell.settings_write_ended(ok).expect("the quit was waiting");
+            assert_eq!(after, AfterSave::Leave(SettingsLeave::Quit));
+            assert!(!went, "refused={refused}: the quit does not go on");
+            {
+                let k = srv.lock().unwrap();
+                if refused { assert!(k.masked_no_update, "editing refused"); }
+                else { assert!(k.masked.is_empty() && k.masked_state == 4, "the list could not be read again"); }
+                assert_eq!(k.masked_desc, "Groceries");
+            }
+            let page = shell.settings_page.as_ref().unwrap();
+            assert!(page.has_unsaved(), "refused={refused}: still unsaved");
+            assert!(page.unsaved_list().iter().any(|d| d.starts_with("Masked address description")), "{:?}", page.unsaved_list());
+            assert!(!shell.settings_may_leave(SettingsLeave::Quit, false), "a later quit asks again");
         }
     }
 

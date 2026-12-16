@@ -294,7 +294,8 @@ pub enum InlineEditorTarget {
     CloseForm { page: &'static str, save: &'static str },
     /// The same form replaced by the press of `then` (another address, template or masked
     /// address opened, a masked address collapsed): pressed again after Save or Discard.
-    ReplaceForm { page: &'static str, save: &'static str, then: String },
+    /// `closes`: that press closes the form (its Cancel, the open masked address collapsed).
+    ReplaceForm { page: &'static str, save: &'static str, then: String, closes: bool },
 }
 
 impl InlineEditorTarget {
@@ -310,7 +311,7 @@ impl InlineEditorTarget {
 
     /// Whether the question is about closing an editor (not replacing it with another).
     pub(in crate::ui) fn closes(&self) -> bool {
-        matches!(self, Self::CloseCalendar | Self::CloseFolder | Self::CloseContact | Self::CloseLines(_) | Self::CloseForm { .. })
+        matches!(self, Self::CloseCalendar | Self::CloseFolder | Self::CloseContact | Self::CloseLines(_) | Self::CloseForm { .. } | Self::ReplaceForm { closes: true, .. })
     }
 }
 
@@ -990,6 +991,9 @@ pub struct Page {
     /// The search an editor was opened from: it shows again when the editor closes.
     /// (the query, the page of the editor)
     search_return: Option<(String, String)>,
+    /// The text field the keyboard was last in (its page and key), before a press or a key took
+    /// it elsewhere (a Cancel clicked, Tab to a button): keep editing puts the keyboard back there.
+    last_text: Option<(String, String)>,
 }
 
 impl Page {
@@ -1003,7 +1007,7 @@ impl Page {
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
-            search_return: None };
+            search_return: None, last_text: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -1514,16 +1518,30 @@ impl Page {
             settings::page::FOLDERS => self.refocus_folder_editor(),
             settings::page::CONTACTS => self.refocus_contact_editor(),
             settings::page::CALENDAR => self.refocus_calendar_editor(),
-            _ => {}
+            // a server form (a filter, a template, an address): the field typed in last, when the
+            // press that asked (its Cancel) took the keyboard to a button
+            tab => if let Some((_, key)) = self.last_text.clone().filter(|(page, key)| page == tab && self.row_by_key(tab, key).is_some()) {
+                self.reveal_form_control(key);
+            },
         }
+    }
+
+    /// Remembers the text field the keyboard is in, before an input moves it (`last_text`).
+    fn note_text_focus(&mut self) {
+        if self.find_focus || self.lines.is_some() { return; }
+        let Some(i) = self.form.focused_text_id().and_then(|id| self.form_row_index(id)) else { return };
+        let Some(r) = self.rows.get(i).filter(|r| !r.key.is_empty() && matches!(r.kind.as_str(), "text" | "password" | "textarea")) else { return };
+        self.last_text = Some((self.tab_id().to_string(), r.key.clone()));
     }
 
     /// A press on a server form's page that would close or replace its unsaved typing (another
     /// address or template opened, Cancel, another masked address opened or this one collapsed):
     /// the question to ask first, with the press to go on with after Save or Discard.
     pub(in crate::ui) fn form_replacing(&self, key: &str) -> Option<InlineEditorTarget> {
-        let (page, save) = crate::server_settings::form_replaced_by(self.srv.as_ref()?, key)?;
-        (page == self.tab_id()).then(|| InlineEditorTarget::ReplaceForm { page, save, then: key.to_string() })
+        let cache = self.srv.as_ref()?;
+        let (page, save) = crate::server_settings::form_replaced_by(cache, key)?;
+        let closes = crate::server_settings::press_closes_form(cache, key);
+        (page == self.tab_id()).then(|| InlineEditorTarget::ReplaceForm { page, save, then: key.to_string(), closes })
     }
 
     /// Escape, Cancel or × on the multi-line editor: a changed text asks Save / Discard / Cancel
@@ -3157,6 +3175,7 @@ impl Page {
     fn in_list(&self) -> bool { self.single && (self.back_list || self.find_focus) }
 
     pub fn key_with_repeat(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Act {
+        self.note_text_focus();
         if self.in_list() {
             // Enter or Down from the search field (the window sends Tab): the first page shown
             return match (key, self.shown.first().copied()) {
@@ -3321,6 +3340,7 @@ impl Page {
     /// the selection, a double click selects a word and a triple click everything, and a drag
     /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
     pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
+        self.note_text_focus();
         if !self.dropdown_open() {
             if let Some((track, thumb)) = self.nav_bar().filter(|(track, _)| track.contains(x, y)) {
                 if thumb.contains(x, y) {

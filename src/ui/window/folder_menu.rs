@@ -1253,6 +1253,7 @@ impl Shell {
     fn settings_leave_words(&self) -> String {
         let why = match &self.fm.settings_leave {
             Some((SettingsLeave::Update, _)) => "Save or discard what you typed before mdmail restarts to update.",
+            Some((SettingsLeave::Quit, _)) => "Save or discard what you typed before mdmail quits.",
             Some(_) => "Save or discard what you typed before leaving Settings.",
             None => "Save or discard what you typed in Settings before changing accounts.",
         };

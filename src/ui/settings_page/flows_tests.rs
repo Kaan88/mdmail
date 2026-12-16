@@ -329,6 +329,16 @@ fn h3_a_refused_address_book_or_category_write_keeps_the_typed_name() {
     let save = p.contacts_write_started();
     p.contacts_write_finished(&save, "2 contacts updated, 1 refused", false, true, true);
     assert!(!p.contacts_view.editing());
+    // code review round 3: the first response lost, nothing confirmed (the category report the
+    // window converts): the name stays, as for a refusal, until the list read again shows it
+    assert!(p.contacts_action("contacts.manage.newBook").is_ok());
+    let i = p.row_by_key(settings::page::CONTACTS, "server.book.newname").unwrap();
+    p.apply(p.control_id(i), FormValue::Text("Family".into()));
+    let lost = crate::contacts::categories::Report { uncertain: 60, unattempted: 145, detail: Some("Connection closed".into()), ..Default::default() };
+    let (ok, message, partial) = lost.outcome();
+    let save = p.contacts_write_started();
+    p.contacts_write_finished(&save, &message, ok, true, partial);
+    assert!(p.contacts_view.editing() && p.contacts_view.draft_save().is_some(), "an unconfirmed change keeps the name");
 }
 
 /// Flows R1: a typed masked-address description is a draft: switching address, collapsing or
@@ -343,16 +353,19 @@ fn r1_a_typed_masked_address_description_is_asked_about() {
         k.masked = (0..3).map(|i| crate::masked::Masked { id: format!("m{i}"), email: format!("m{i}@example.test"),
             description: Some(format!("Shop {i}")), enabled: true, for_domain: None }).collect();
         k.masked_state = 1;
-        k.masked_open = "m0".into();
-        k.masked_desc = "Shop 0".into();
     }
+    // opened as the Edit button does: its description is what the typed one is unsaved against
+    crate::server_settings::button("server.masked.open:m0", &cache);
+    assert_eq!(cache.lock().unwrap().masked_desc, "Shop 0");
     p.srv = Some(cache.clone());
     assert!(p.open_id(settings::page::SECURITY));
     assert!(p.form_replacing("server.masked.open:m1").is_none(), "unchanged: nothing to ask");
     cache.lock().unwrap().masked_desc = "Groceries".into();
-    for key in ["server.masked.open:m1", "server.masked.open:m0", "server.masked.next", "server.masked.prev"] {
+    // another address opened replaces it; collapsing it or paging away closes it (the question says which)
+    for (key, closes) in [("server.masked.open:m1", false), ("server.masked.open:m0", true), ("server.masked.next", true), ("server.masked.prev", true)] {
         let ask = p.form_replacing(key).unwrap_or_else(|| panic!("{key} asks"));
-        assert_eq!(ask, InlineEditorTarget::ReplaceForm { page: settings::page::SECURITY, save: crate::server_settings::MASKED_SAVE, then: key.into() });
+        assert_eq!(ask, InlineEditorTarget::ReplaceForm { page: settings::page::SECURITY, save: crate::server_settings::MASKED_SAVE, then: key.into(), closes });
+        assert_eq!(ask.closes(), closes, "{key}");
     }
     assert!(p.has_unsaved());
     assert!(p.unsaved_list().iter().any(|d| d == "Masked address description (Password & sign-in)"), "{:?}", p.unsaved_list());
@@ -374,8 +387,8 @@ fn r5_another_address_or_template_while_changed_asks_and_opens_after() {
     assert!(p.open_id(settings::page::COMPOSING));
     crate::server_settings::button("server.tpl.new", &cache);
     crate::server_settings::edit("server.tpl.name", &json!("Weekly"), &cache);
-    for key in ["server.tpl.new", "server.tpl.cancel", "server.tpl.edit:t9"] {
-        assert_eq!(p.form_replacing(key), Some(InlineEditorTarget::ReplaceForm { page: settings::page::COMPOSING, save: "server.tpl.create", then: key.into() }), "{key}");
+    for (key, closes) in [("server.tpl.new", false), ("server.tpl.cancel", true), ("server.tpl.edit:t9", false)] {
+        assert_eq!(p.form_replacing(key), Some(InlineEditorTarget::ReplaceForm { page: settings::page::COMPOSING, save: "server.tpl.create", then: key.into(), closes }), "{key}");
     }
     let replace = p.form_replacing("server.tpl.edit:t9").unwrap();
     p.discard_editor(&replace);
@@ -386,7 +399,10 @@ fn r5_another_address_or_template_while_changed_asks_and_opens_after() {
     crate::server_settings::button(&format!("server.ident.edit:{id}"), &cache);
     crate::server_settings::edit("server.ident.f.name", &json!("Robin (desk)"), &cache);
     for key in ["server.ident.new".to_string(), "server.ident.cancel".to_string(), "server.ident.edit:other".to_string()] {
-        assert!(matches!(p.form_replacing(&key), Some(InlineEditorTarget::ReplaceForm { save: "server.ident.save", .. })), "{key}");
+        let ask = p.form_replacing(&key);
+        assert!(matches!(ask, Some(InlineEditorTarget::ReplaceForm { save: "server.ident.save", .. })), "{key}");
+        // flows F4 (round 3): Cancel is asked about as closing the form, the others as replacing it
+        assert_eq!(ask.unwrap().closes(), key == "server.ident.cancel", "{key}");
     }
     assert!(p.form_replacing(&format!("server.ident.edit:{id}")).is_none(), "the same address: nothing replaced");
 }

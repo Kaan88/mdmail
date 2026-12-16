@@ -655,7 +655,8 @@ impl Shell {
         if pending.editor != editor || pending.source != self.editor_change_source() { return; }
         if editor == EditorKind::Settings {
             match choice {
-                SaveChoice::Cancel => {}
+                // keep editing, as after leaving's question: the switcher had the keyboard
+                SaveChoice::Cancel => self.settings_keep_editing(),
                 SaveChoice::Discard => { self.drop_settings_drafts(); self.resume_editor_change(cx, pending.change); }
                 SaveChoice::Save => match self.settings_save_unsaved(cx) {
                     Some(true) => self.resume_editor_change(cx, pending.change),

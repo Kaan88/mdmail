@@ -2103,3 +2103,125 @@ fn settings_filter_editor_cancel_asks_and_its_answers_reach_the_filters_save_and
         (!command(&mut io, "settings rows").contains("server.rule.heading")).then_some(())
     });
 }
+
+// ------------------------------------------------------------ Settings, phase 1 round 3: keep
+// editing puts the keyboard back in the draft (after a clicked Cancel, after the account
+// switcher's Sign out), masked-address drafts, and the question's words.
+
+fn field(io: &mut BufReader<TcpStream>, key: &str) -> Value {
+    serde_json::from_str(&command(io, &format!("settings field {key}"))).unwrap_or_else(|_| panic!("field {key}"))
+}
+
+#[test]
+fn settings_filter_cancel_clicked_then_the_questions_cancel_types_into_the_filter() {
+    let (_demo, mut io) = start_demo(None);
+    assert!(command(&mut io, "settings open").starts_with('{'));
+    assert_eq!(command(&mut io, "settings tab filters"), "tab filters");
+    press_drawn(&mut io, "server.rule.new");
+    // typed into the name field (a click puts the keyboard there)
+    press_drawn(&mut io, "server.rule.name");
+    assert_eq!(command(&mut io, "type Invoices"), "ok");
+    assert_eq!(field(&mut io, "server.rule.name")["text"], "Invoices");
+    // the footer's Cancel, clicked: the question; its default answer (Cancel) by Enter
+    press_drawn(&mut io, "server.rule.close");
+    let q = asks_save_editor(&mut io);
+    assert_eq!(q["ask_focus"], "Cancel", "{q}");
+    assert_eq!(q["ask_body"], "Save or discard your changes before closing this editor.");
+    keys(&mut io, &["Enter"]);
+    assert_eq!(question(&mut io)["ask"], "None");
+    // the keyboard is back in the name field, not on the Cancel that asked
+    wait_until(Duration::from_secs(3), "the name field focused", || (field(&mut io, "server.rule.name")["focused"] == true).then_some(()));
+    assert_eq!(command(&mut io, "type Z"), "ok");
+    assert_eq!(field(&mut io, "server.rule.name")["text"], "InvoicesZ", "Z reached the draft");
+}
+
+#[test]
+fn settings_sign_out_from_the_switcher_cancelled_at_the_draft_question_types_into_the_draft() {
+    let (_demo, mut io) = start_demo(None);
+    typed_trusted_senders(&mut io, "a@example.org");
+    // the account switcher, clicked on the rail's avatar; its Sign out (the last item) by keys
+    let at = command(&mut io, "menu rail-at");
+    assert_eq!(command(&mut io, &format!("click {at}")), "ok");
+    std::thread::sleep(Duration::from_millis(150));
+    keys(&mut io, &["Up", "Enter"]);
+    let q = wait_until(Duration::from_secs(3), "the Sign out question", || {
+        let q = question(&mut io);
+        (q["ask"].as_str().unwrap_or("").starts_with("Some(RemoveLogin") && q["ask_ready"] == true).then_some(q)
+    });
+    assert_eq!(q["ask_focus"], "Cancel", "{q}");
+    // confirmed: the draft question comes next; its Cancel keeps editing
+    keys(&mut io, &["Tab", "Enter"]);
+    let q = asks_save_editor(&mut io);
+    assert!(q["ask_body"].as_str().unwrap().contains("Trusted senders"), "{q}");
+    keys(&mut io, &["Escape"]);
+    assert_eq!(question(&mut io)["ask"], "None");
+    assert_eq!(command(&mut io, "type c"), "ok");
+    assert_eq!(command(&mut io, "settings draft"), "\"a@example.orgc\"", "typing reached the draft without a click");
+}
+
+fn masked_security(io: &mut BufReader<TcpStream>) {
+    assert!(command(io, "settings open").starts_with('{'));
+    assert_eq!(command(io, "settings tab security"), "tab security");
+    assert_eq!(command(io, "settings masked-fixture"), "ok");
+    let rows = command(io, "settings rows");
+    assert!(rows.contains("server.masked.open:m0"), "the fixture's addresses: {rows}");
+}
+
+#[test]
+fn settings_masked_description_is_asked_about_while_a_toggle_runs_and_quit_keeps_it_when_not_saved() {
+    let (mut demo, mut io) = start_demo(None);
+    masked_security(&mut io);
+    press_drawn(&mut io, "server.masked.open:m0");
+    assert_eq!(command(&mut io, "settings masked-fixture read"), "ok");
+    press_drawn(&mut io, "server.masked.desc");
+    assert_eq!(command(&mut io, "key End"), "ok");
+    assert_eq!(command(&mut io, "type groceries"), "ok");
+    assert_eq!(field(&mut io, "server.masked.desc")["text"], "Shop 0groceries");
+    // another change on its way (a toggle's) is no save of the description: another address asks
+    assert_eq!(command(&mut io, "settings masked-fixture busy"), "ok");
+    press_drawn(&mut io, "server.masked.open:m1");
+    let q = asks_save_editor(&mut io);
+    assert_eq!(q["ask_body"], "Save or discard your changes before opening another editor.");
+    keys(&mut io, &["Escape"]);
+    wait_until(Duration::from_secs(3), "the description focused", || (field(&mut io, "server.masked.desc")["focused"] == true).then_some(()));
+    assert_eq!(command(&mut io, "type !"), "ok");
+    assert_eq!(field(&mut io, "server.masked.desc")["text"], "Shop 0groceries!");
+    assert_eq!(command(&mut io, "settings masked-fixture idle"), "ok");
+    // quit: the question says mdmail quits and lists the draft; its Save cannot write it (the
+    // demo has no server): mdmail stays with the text
+    assert_eq!(command(&mut io, "quit-request"), "ok");
+    let q = asks_save_editor(&mut io);
+    let body = q["ask_body"].as_str().unwrap();
+    assert!(body.starts_with("Save or discard what you typed before mdmail quits."), "{q}");
+    assert!(body.contains("Masked address description (Password & sign-in)"), "{q}");
+    keys(&mut io, &ANSWER_SAVE);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(demo.0.try_wait().unwrap().is_none(), "quit went on without the description saved");
+    assert_eq!(field(&mut io, "server.masked.desc")["text"], "Shop 0groceries!");
+    // asked again; Discard quits
+    assert_eq!(command(&mut io, "quit-request"), "ok");
+    asks_save_editor(&mut io);
+    keys(&mut io, &ANSWER_DISCARD);
+    wait_for_success(&mut demo);
+}
+
+#[test]
+fn settings_new_masked_address_cancel_asks_when_typed_and_keeps_editing() {
+    let (_demo, mut io) = start_demo(None);
+    masked_security(&mut io);
+    press_drawn(&mut io, "server.masked.new");
+    press_drawn(&mut io, "server.masked.newsite");
+    assert_eq!(command(&mut io, "type shop.example"), "ok");
+    press_drawn(&mut io, "server.masked.cancel");
+    let q = asks_save_editor(&mut io);
+    assert_eq!(q["ask_body"], "Save or discard your changes before closing this editor.");
+    keys(&mut io, &["Escape"]);
+    wait_until(Duration::from_secs(3), "the website focused", || (field(&mut io, "server.masked.newsite")["focused"] == true).then_some(()));
+    assert_eq!(command(&mut io, "type /x"), "ok");
+    assert_eq!(field(&mut io, "server.masked.newsite")["text"], "shop.example/x");
+    // Discard: emptied and closed
+    press_drawn(&mut io, "server.masked.cancel");
+    asks_save_editor(&mut io);
+    keys(&mut io, &ANSWER_DISCARD);
+    wait_until(Duration::from_secs(3), "the closed form", || (!command(&mut io, "settings rows").contains("server.masked.newsite")).then_some(()));
+}
