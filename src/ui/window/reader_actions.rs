@@ -966,7 +966,10 @@ impl Shell {
         // a card of the conversation (the ring's, from More): it becomes the open message, and its
         // source shows once it has landed (`message_landed`)
         if !self.reader.guard.is_open(id) && self.card_is_here(id) {
-            self.rx.source_on_open = Some(id.to_string());
+            let ring = self.reader.kb_focus && self.focus.is_focused(Fid::Reader);
+            let view = self.reader.conv.as_ref().map(|c| c.save_view());
+            let scroll = self.reader.check_scroll_offset();
+            self.rx.source_on_open = Some(super::reading::SourceReturn { id: id.to_string(), view, scroll, ring });
             self.open_message(cx, id);
             return;
         }
@@ -981,7 +984,10 @@ impl Shell {
             match res {
                 Ok((text, raw)) => {
                     let (shown, cut) = reader::source_shown(&text);
+                    // the view stays where it is (the source replaces the body in place)
+                    let keep = sh.reader.check_scroll_offset();
                     sh.reader.replace_body_text(shown, true);
+                    sh.reader.restore_check_scroll(keep);
                     sh.reader.html = false;
                     reader::source_opened(&id, raw, text, cut, None);
                     sh.status.clear();
@@ -1016,7 +1022,10 @@ impl Shell {
         if reader::close_source(false).is_none() { return false; }
         if let Some(m) = self.rx.msg.as_ref() {
             let (text, _) = rp::body_of(m);
+            // back to the message where the view was: the cards, the ring and the scroll stay
+            let keep = self.reader.check_scroll_offset();
             self.reader.replace_body_text(&text, false);
+            self.reader.restore_check_scroll(keep);
         }
         self.reader.html = crate::current_state().is_some_and(|state| state.0) && self.web.is_some();
         if self.reader.html { self.show_page(); }
@@ -1105,8 +1114,15 @@ impl Shell {
         self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:filenode"))
     }
 
-    fn rules_subject(&self, id: &str) -> Option<quick_rules::Subject> {
-        if !self.reader.is_ready() || !self.reader.guard.is_open(id) || !self.draft_is_ours(id) { return None; }
+    pub(super) fn rules_subject(&self, id: &str) -> Option<quick_rules::Subject> {
+        if !self.reader.is_ready() || !self.draft_is_ours(id) { return None; }
+        // a card of the open conversation (the ring's): its own sender, through its own account
+        if !self.reader.guard.is_open(id) {
+            let m = self.card_is_here(id).then(|| self.scope_message(id)).flatten()?;
+            let subject = if self.demo { quick_rules::subject_of(&m, &self.me()) }
+                else { reader::rule_subject_of(&m, id, self.row_client(id).as_deref())? };
+            return (!subject.senders.is_empty()).then_some(subject);
+        }
         let subject = if self.demo {
             quick_rules::subject_of(self.rx.msg.as_ref()?, &self.me())
         } else {
@@ -1176,7 +1192,8 @@ impl Shell {
     }
 
     pub(super) fn add_message_sender(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(m) = self.rx.msg.as_ref().filter(|_| self.reader.is_ready() && self.reader.guard.is_open(id)) else { return };
+        // the open message, or a card of its conversation (the ring's): its own sender
+        let Some(m) = self.scope_message(id).filter(|_| self.reader.is_ready()) else { return };
         let sender = &m["from"][0];
         let Some(address) = sender["email"].as_str().filter(|e| reader::valid_email(e)) else { return };
         let name = sender["name"].as_str().unwrap_or_default().to_string();

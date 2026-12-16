@@ -87,7 +87,8 @@ impl Shell {
     /// Unstar on a starred message, Mark as read on an unread one, Not spam in Spam.
     fn reader_tool_tip(&self, t: rp::Tool) -> String {
         let (starred, unread, junk) = self.reader_tool_state();
-        tip::reader_tool(t, starred, junk, unread)
+        let group = matches!(self.reader_scope(), Some(super::reading::ReaderScope::Group { .. }));
+        tip::reader_tool_in(t, starred, junk, unread, group)
     }
 
     // ---------------- the pages' icon buttons from the keyboard ----------------

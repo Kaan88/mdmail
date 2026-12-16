@@ -2533,6 +2533,7 @@ impl Shell {
         if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
+        self.reader.many_emails = self.selected_emails();
         self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
@@ -2544,6 +2545,12 @@ impl Shell {
         let rp::Shown::Many(n) = self.reader.shown else { return };
         if self.mlist.selected_count() != n { return self.selection_changed(cx); }
         self.reader.many_from = self.selected_from();
+        self.reader.many_emails = self.selected_emails();
+    }
+
+    /// The emails the selected rows stand for: a similar-emails group's row counts each message.
+    fn selected_emails(&self) -> usize {
+        self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i)).map(|r| r.similar_count().unwrap_or(1)).sum()
     }
 
     /// The list's selection changed: one message opens (with the pane on), several show their
@@ -5186,6 +5193,8 @@ impl Shell {
             "list_visible": self.mlist.visible_rows().first().zip(self.mlist.visible_rows().last()).map(|(a, b)| [*a, *b]),
             "list_headings": self.mlist.headings().iter().map(|(h, n)| json!([h, n])).collect::<Vec<_>>(),
             // the similar-emails groups among the rows (`crate::similar`): [row id, members]
+            // the emails the selection summary counts (a group's row counts each of its messages)
+            "reader_emails": self.reader.many_emails,
             "list_similar": self.mlist.rows.iter().filter_map(|r| r.similar_count().map(|n| json!([r.id, n]))).collect::<Vec<_>>(),
             "selected": self.mlist.sel.iter().map(|i| self.mlist.rows.get(i).map(|r| r.id.clone()).unwrap_or_default()).collect::<Vec<_>>(),
             "checks": self.mlist.checks(),

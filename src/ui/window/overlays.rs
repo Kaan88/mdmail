@@ -263,6 +263,11 @@ impl Shell {
             settings_tabs,
             has_mail: message.is_some(),
             mail_many: cur.len() > 1,
+            // a whole similar-emails group: the reader's "All N", or a group's row in the list
+            mail_group: match &scope {
+                Some(scope) => matches!(scope, super::reading::ReaderScope::Group { .. }),
+                None => cur.len() == 1 && mail::similar_row_size(&cur[0]).is_some(),
+            },
             conversation: self.reader_shown() && self.reader.conv.is_some(),
             mail_unread: unread,
             mail_flagged: flagged,

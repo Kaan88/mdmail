@@ -573,7 +573,267 @@ def card_files(r):
     r.shot("card-source")
 
 
-SCENARIOS = [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
+# ---------------- round 6 ----------------
+
+THREE_SENDERS = [
+    ("a0-inbox-m1", "2026-11-01T10:00:00Z", "Jane Doe", "jane@example.net"),
+    ("a0-inbox-m2", "2026-11-02T10:00:00Z", "Ken Reed", "ken@example.net"),
+    ("a0-inbox-m0", "2026-11-03T10:00:00Z", "Ana Bell", "ana@example.net"),
+]
+
+
+def three_senders(r):
+    """An ordinary conversation of three senders (Jane, Ken, Ana; Ana's open), the ring on Jane."""
+    fixture = r.work / "three.json"
+    fixture.write_text(json.dumps([{
+        "id": id, "threadId": "review", "receivedAt": at, "keywords": {}, "mailboxIds": {"a0-inbox": True},
+        "subject": "Three senders", "from": [{"name": name, "email": email}], "to": [{"email": "robin@example.com"}],
+        "preview": f"Notes from {name}.", "textBody": [{"partId": "b", "type": "text/plain"}],
+        "bodyValues": {"b": {"value": f"Notes from {name}."}},
+    } for id, at, name, email in THREE_SENDERS]), encoding="utf-8")
+    r.start()
+    r.send(f"reader-pref thread-from {fixture}")
+    r.send("select 0")
+    conv = r.stack(3)
+    x0, y0, w, h = conv["viewport"]
+    r.send(f"click {x0 + 20} {y0 + 10}")
+    for _ in range(3):
+        ring = json.loads(r.send("thread ring"))
+        if ring["on"] and ring["card"] == 0:
+            break
+        r.send("key p")
+    assert json.loads(r.send("thread ring"))["card"] == 0, r.send("thread ring")
+
+
+def keymenu_card(r):
+    """Round 6 High 1: Shift+F10 on a ringed collapsed card opens that card's menu (Archive: m7)."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == 1
+    r.send("key Shift+F10")
+    r.shot("keymenu-card")
+    res = r.send("menu-pick Archive")
+    last = r.reader()["last"]
+    assert M7 in last and M6 not in last and M8 not in last, (res, last)
+
+
+def keymenu_group(r):
+    """Round 6 High 1: under "All 3", Shift+F10 opens the group's menu (Pin takes all three)."""
+    r.start()
+    r.send(f"select {GROUP}")
+    conv = r.stack(3)
+    x0, y0, w, h = conv["viewport"]
+    r.send(f"click {x0 + 20} {y0 + 10}")
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    r.send("key Shift+F10")
+    r.shot("keymenu-group")
+    res = r.send("menu-pick Pin")
+    assert res.startswith("ok"), res
+    for id in (M6, M7, M8):
+        assert r.keywords(id).get("$pinned") is True, (id, r.keywords(id))
+
+
+def sender_filter(r):
+    """Round 6 High 2: More → Filter from this message on Jane's card makes Jane's filter."""
+    three_senders(r)
+    r.click_tool("More")
+    r.send("menu-pick Filter from this message…")
+    r.send("menu-pick Always mark as read")
+    status = r.shell()["status"].lower()
+    assert "jane" in status and "ana" not in status, status
+
+
+def sender_block(r):
+    """Round 6 High 2: More → Block sender on Jane's card asks about Jane."""
+    three_senders(r)
+    r.click_tool("More")
+    r.send("menu-pick Block sender…")
+    title = json.loads(r.send("drag-state"))["ask_title"]
+    assert title and "jane" in title.lower() and "ana" not in title.lower(), title
+    r.shot("block-jane")
+
+
+def sender_contact(r):
+    """Round 6 High 2: More → Add sender to contacts on Jane's card starts Jane's contact."""
+    three_senders(r)
+    r.click_tool("More")
+    r.send("menu-pick Add sender to contacts")
+    state = wait_for(lambda: r.send("contacts state"), lambda v: "editing=true" in v, timeout=8)
+    assert "jane@example.net" in state and "ana@example.net" not in state, state
+
+
+def scroll_ring(r):
+    """Round 6 High 3: End scrolls the ringed card out of view: the ring goes, Delete takes the
+    open message, never the hidden card."""
+    conv_row = "a0-inbox-m3"
+    r.start((1280, 480))
+    r.send(f"select {conv_row}")
+    conv = r.stack(3)
+    x0, y0, w, h = conv["viewport"]
+    r.send(f"click {x0 + 20} {y0 + 10}")
+    r.send("key p")
+    r.send("key p")
+    assert json.loads(r.send("thread ring"))["card"] == 0
+    hidden = r.reader()["conv"]["cards"][0]["id"]
+    r.send("key End")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert not json.loads(r.send("thread ring"))["on"], "the ring goes with its card out of view"
+    r.click_tool("Delete")
+    last = r.reader()["last"]
+    assert hidden not in last and conv_row in last, (hidden, last)
+
+
+def group_answers_newest(r):
+    """Round 6 High 4: under "All 3" Forward answers the newest (m6), even after m7 was opened
+    for its source, and says so."""
+    r.start()
+    r.send(f"select {GROUP}")
+    conv = r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    r.click_tool("More")
+    r.send("menu-pick View source")
+    wait_for(r.reader, lambda v: v["id"] == M7, timeout=10)
+    r.send("key Escape")
+    x0, y0, w, h = r.stack(3)["viewport"]
+    r.send(f"click {x0 + 20} {y0 + 10}")
+    assert r.reader()["scope"] == "All 3", r.reader()["scope"]
+    r.send("key Ctrl+Shift+G")
+    body = wait_for(lambda: json.loads(r.send("composer state")), lambda c: c.get("open") is not False and c.get("body"), timeout=10)["body"]
+    import re
+    def hhmm(id):
+        h, m = re.search(r"(\d\d)\.(\d\d)\.\d\d", r.send(f"forward-name {id}")).groups()
+        return f"{h}:{m}"
+    assert hhmm(M6) in body and hhmm(M7) not in body, (hhmm(M6), hhmm(M7), body[:300])
+
+
+def undo_unread(r):
+    """Round 6 Medium 5: an unread card archived and brought back by Undo stays unread and one line."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("act unread! " + M8)
+    r.send("key Enter")
+    for _ in range(4):
+        if json.loads(r.send("thread ring"))["card"] == 0:
+            break
+        r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == 0
+    r.send("key e")
+    wait_for(r.shell, lambda s: [GROUP, 2] in s["list_similar"])
+    r.send("key Ctrl+Z")
+    wait_for(r.shell, lambda s: [GROUP, 3] in s["list_similar"])
+    conv = r.stack(3)
+    time.sleep(2.0)
+    assert r.keywords(M8).get("$seen") is not True, r.keywords(M8)
+    card = next(c for c in r.reader()["conv"]["cards"] if c["id"] == M8)
+    assert not card["open"], card
+    r.shot("undo-unread")
+
+
+def undo_unread_conversation(r):
+    """Round 6 Medium 5 (ordinary conversation): a deleted unread card comes back unread."""
+    conv_row = "a0-inbox-m3"
+    r.start()
+    r.send(f"select {conv_row}")
+    conv = r.stack(3)
+    first = conv["cards"][0]["id"]
+    r.send(f"act unread! {first}")
+    r.send("thread act 0 delete")
+    wait_for(lambda: r.reader()["conv"], lambda c: c and len(c["cards"]) == 2)
+    r.send("undo")
+    wait_for(lambda: r.reader()["conv"], lambda c: c and len(c["cards"]) == 3, timeout=10)
+    time.sleep(2.0)
+    assert r.keywords(first).get("$seen") is not True, r.keywords(first)
+
+
+def undo_unread_unified(r):
+    """Round 6 Medium 5 (unified Inbox): an unread member archived from its card and undone stays unread."""
+    r.start()
+    r.send("settings open")
+    r.send("settings tab account")
+    r.send("settings set enableUnifiedMailbox on")
+    r.send("settings close")
+    r.send("folder __unified")
+    s = wait_for(r.shell, lambda s: s["list_similar"], timeout=20)
+    row, n = s["list_similar"][0]
+    r.send(f"select {row}")
+    conv = r.stack(n)
+    oldest = conv["cards"][0]["id"]
+    r.send(f"act unread! {oldest}")
+    r.send("key Enter")
+    for _ in range(6):
+        if json.loads(r.send("thread ring"))["card"] == 0:
+            break
+        r.send("key Up")
+    assert json.loads(r.send("thread ring"))["card"] == 0
+    r.send("key e")
+    wait_for(r.shell, lambda s: [row, n - 1] in s["list_similar"] or n == 2)
+    r.send("key Ctrl+Z")
+    wait_for(r.shell, lambda s: [row, n] in s["list_similar"], timeout=10)
+    r.stack(n)
+    time.sleep(2.0)
+    assert r.keywords(oldest).get("$seen") is not True, r.keywords(oldest)
+
+
+def source_keeps_view(r):
+    """Round 6 Medium 6: View source on the ringed card and back keeps "This message"; Star then
+    takes m7 alone."""
+    r.start()
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send("key Enter")
+    r.send("key Up")
+    assert r.reader()["scope"] == "This message"
+    r.click_tool("More")
+    r.send("menu-pick View source")
+    wait_for(r.reader, lambda v: v["id"] == M7, timeout=10)
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["scope"] == "This message", r.reader()["scope"]
+    r.send("key Escape")
+    r.send(f"screenshot {r.work / 'frame.png'}")
+    assert r.reader()["scope"] == "This message", r.reader()["scope"]
+    r.shot("source-back")
+    r.click_tool("Star")
+    assert r.keywords(M7).get("$flagged") is True
+    assert r.keywords(M6).get("$flagged") is not True and r.keywords(M8).get("$flagged") is not True
+
+
+def summary_counts_emails(r):
+    """Round 6 Low 7: two groups of three and five checked: the summary counts 8 emails."""
+    r.start()
+    avatar(r, GROUP)
+    avatar(r, RUN5[0])
+    s = wait_for(r.shell, lambda s: s["reader"] == "2 selected")
+    assert s.get("reader_emails") == 8, s.get("reader_emails")
+    r.shot("summary-8")
+
+
+def demo_undo_card(r):
+    """Round 6 Low 8: a card deleted from an ordinary conversation and undone is there on reopening."""
+    conv_row = "a0-inbox-m3"
+    r.start()
+    r.send(f"select {conv_row}")
+    conv = r.stack(3)
+    first = conv["cards"][0]["id"]
+    r.send("thread act 0 delete")
+    wait_for(lambda: r.reader()["conv"], lambda c: c and len(c["cards"]) == 2)
+    r.send("undo")
+    r.send(f"select {GROUP}")
+    r.stack(3)
+    r.send(f"select {conv_row}")
+    conv = r.stack(3)
+    assert first in [c["id"] for c in conv["cards"]]
+
+
+ROUND6 = [keymenu_card, keymenu_group, sender_filter, sender_block, sender_contact, scroll_ring, group_answers_newest,
+          undo_unread, undo_unread_conversation, undo_unread_unified, source_keeps_view, summary_counts_emails, demo_undo_card]
+
+
+SCENARIOS = ROUND6 + [palette_checked, compose_palette_forward, compose_ctrl_r, compose_ctrl_shift_g, header_right_click,
              selection_bar_hold, conversation_ring, restore_key, palette_star_label, card_files,
              forward_card, row_hold, card_restore, held_star, held_more_narrow, f6_close, divider,
              ring_click, more_frozen, more_whole, twostep, new_tag, tag_view, star_display, keys, keys_narrow, preview_enter]

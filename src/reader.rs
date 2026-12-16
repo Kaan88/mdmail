@@ -1287,12 +1287,18 @@ pub fn file_node(draft: bool, parent: Option<&str>, name: &str, blob: &str, mime
 /// What rules can be made from the open message: None when its account takes no rules.
 pub fn rule_subject() -> Option<crate::quick_rules::Subject> {
     let (m, id, c) = ST.with(|s| (s.borrow().msg.clone(), s.borrow().id.clone(), s.borrow().client.clone()));
-    if m.is_null() || mail::shared_account(&id).is_some() { return None; }
+    rule_subject_of(&m, &id, c.as_deref())
+}
+
+/// [`rule_subject`] for message `m` (list row `id`) read through its own client `c`: a card of the
+/// open conversation as well as the open message.
+pub fn rule_subject_of(m: &Value, id: &str, c: Option<&Client>) -> Option<crate::quick_rules::Subject> {
+    if m.is_null() || mail::shared_account(id).is_some() { return None; }
     let c = c.filter(|c| c.has(SIEVE_CAP))?;
     let mut mine = if c.login_key() == mail::view_login() { crate::my_addrs_cached() } else { Vec::new() };
     mine.push(c.username.clone());
     mine.extend(crate::other_addresses::for_login(c.login_key()));
-    Some(crate::quick_rules::subject_of(&m, &mine))
+    Some(crate::quick_rules::subject_of(m, &mine))
 }
 
 /// (id, name, parentId, role) of the account's folders.

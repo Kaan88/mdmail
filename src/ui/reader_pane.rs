@@ -768,6 +768,9 @@ pub struct Reader {
     pub hover_part: Option<Part>,
     /// "Ada Fernwood, Hana Ito and Elio Brandt": who the selected messages are from.
     pub many_from: String,
+    /// The emails a selection of several rows stands for (a similar-emails group's row counts each
+    /// of its messages): what its summary counts.
+    pub many_emails: usize,
     /// Some selected message is unread (the summary offers "Mark as read", else "Mark as unread").
     /// The signed-in account's display name (the quick reply bar's avatar).
     pub me_name: String,
@@ -886,6 +889,7 @@ impl Reader {
             hover: None,
             hover_part: None,
             many_from: String::new(),
+            many_emails: 0,
             me_name: String::new(),
             selecting: false,
             drag_at: None,
@@ -1438,7 +1442,22 @@ impl Reader {
         self.open_scroll = false;
         self.reveal_new = None;
         self.scroll_goal = None;
-        self.scroll.key(name, mods)
+        let moved = self.scroll.key(name, mods);
+        // the ring's card scrolled out of the view: the ring goes, as with the wheel (the toolbar
+        // and keys never act on a card that cannot be seen)
+        if self.kb_focus && !self.ring_in_view() { self.kb_focus = false; }
+        moved
+    }
+
+    /// The entry the keyboard's ring is on (a card, a divider) shows in the view, as last laid
+    /// out (before any layout: taken as shown).
+    pub fn ring_in_view(&self) -> bool {
+        let Some(c) = self.conv.as_ref() else { return false };
+        let i = match c.focus_entry() { Entry::Card(i) => i, Entry::More { first, .. } => first };
+        let Some(&(_, top, _, bottom)) = self.geo.cards.iter().find(|(c, ..)| *c == i) else { return true };
+        let start = self.scroll.offset().1 as f32;
+        let end = start + self.geo.view.h;
+        self.geo.view.h <= 0.0 || (bottom > start && top < end)
     }
 
     // ---------------- the conversation ----------------
@@ -1785,7 +1804,9 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         p.frame(card, m.radius + 3.0, card_fill(&pal), pal.line);
     }
     y += 96.0 + gap;
-    let head = format!("{n} emails selected");
+    // the emails, not the rows: two groups of three and five are "8 emails" (as their questions say)
+    let emails = rd.many_emails.max(n);
+    let head = format!("{emails} emails selected");
     p.text_center(Face::Semibold, tk::TEXT_LARGE_TITLE, Rect::new(area.x, y, area.w, 24.0), &head, pal.text);
     y += 24.0 + gap;
     p.text_center(Face::Ui, m.text, Rect::new(area.x + 12.0, y, (area.w - 24.0).max(0.0), 20.0), &rd.many_from, pal.muted);
@@ -4320,6 +4341,28 @@ mod tests {
         assert_eq!(rd.visible_unread_cards().collect::<Vec<_>>(), ["5"], "the main message obeys the same viewport rule");
         rd.conv.as_mut().unwrap().open_quiet(5, false);
         assert!(rd.visible_unread_cards().next().is_none());
+    }
+
+    #[test]
+    fn a_scroll_key_that_takes_the_ringed_card_out_of_view_takes_the_ring_away() {
+        let mut rd = Reader::new();
+        let cards = (0..3).map(|i| tv::Card { id: i.to_string(), received: i.to_string(), ..Default::default() }).collect();
+        let mut conv = tv::Conv::new(cards, "2");
+        conv.focus = 0;
+        rd.conv = Some(conv);
+        rd.kb_focus = true;
+        rd.geo.view = Rect::new(100.0, 80.0, 350.0, 200.0);
+        rd.scroll.set_view((350.0, 200.0));
+        rd.scroll.set_content((350.0, 1200.0));
+        rd.geo.cards = vec![(0, 0.0, 30.0, 60.0), (1, 68.0, 98.0, 130.0), (2, 138.0, 170.0, 1200.0)];
+        assert!(rd.ring_in_view());
+        // a key scroll that keeps it in view keeps the ring
+        rd.scroll_key(mdshared_ui::keys::KeyName::Down, Default::default());
+        assert!(rd.kb_focus && rd.ring_in_view());
+        // End: the ringed card is far above the view: the ring goes (as a wheel's would)
+        rd.scroll_key(mdshared_ui::keys::KeyName::End, Default::default());
+        assert!(!rd.ring_in_view());
+        assert!(!rd.kb_focus, "the toolbar must not act on a card that cannot be seen");
     }
 
     #[test]

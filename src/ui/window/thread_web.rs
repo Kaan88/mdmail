@@ -287,6 +287,9 @@ pub struct Pool {
     spare_after: Option<std::time::Instant>,
     mark_plan: Option<MarkRead>,
     marks: CardReadMarks,
+    /// Cards that left this conversation while it was shown (deleted, moved out of a group): one
+    /// that comes back (Undo) returns as it was, one line, and is not marked read until opened.
+    departed: HashSet<String>,
     /// The conversation is being fetched again (live), and another refresh was asked meanwhile.
     refreshing: bool,
     refresh_again: bool,
@@ -400,6 +403,8 @@ impl Shell {
         let mut conv = Conv::new(cards, &main);
         let restoring = saved.is_some();
         if let Some(saved) = saved { conv.restore_view(saved); }
+        // the list's own message shows its body (a card opened from a ringed one stays open)
+        conv.open_quiet(conv.main, true);
         if quiet {
             for i in 0..conv.len() {
                 if i != conv.main && conv.cards[i].away { conv.open_quiet(i, false); }
@@ -428,6 +433,7 @@ impl Shell {
         self.rx.cards.clear_read_visibility();
         self.rx.cards.unseen.clear();
         self.rx.cards.spare_after = None;
+        self.rx.cards.departed.clear();
         // not seen (the window hidden): the cards other than the list's message wait collapsed
         if !restoring && !self.conv_seen(cx) {
             let main = self.reader.conv.as_ref().map(|c| c.main).unwrap_or(0);
@@ -800,6 +806,7 @@ impl Shell {
         let anchor_id = self.view_anchor_id(Some(id));
         let Some(c) = self.reader.conv.as_mut() else { return };
         if !c.remove(id) { return; }
+        self.rx.cards.departed.insert(id.to_string());
         self.reader.cards.remove(id);
         // the ring was on it (or its place changed): the action keys go back to the open message
         self.reader.kb_focus = false;
@@ -900,12 +907,20 @@ impl Shell {
         let Some(c) = self.reader.conv.as_mut() else { return };
         let was_open: HashSet<String> = c.opened().into_iter().map(|i| c.cards[i].id.clone()).collect();
         let was_draft: HashSet<String> = c.cards.iter().filter(|k| k.draft).map(|k| k.id.clone()).collect();
+        let before: Vec<String> = c.cards.iter().map(|k| k.id.clone()).collect();
         let mut added = c.merge(cards, seen);
-        // a similar-emails group's member that came back (an Undo, a move back) is not new mail:
-        // read, it comes in one line, as it was opened
-        if similar {
-            for id in &added { if let Some(i) = c.index_of(id).filter(|&i| !c.cards[i].unread) { c.open_quiet(i, false); } }
+        // cards that left (a move, a delete seen by the server) are remembered for this visit
+        let gone: Vec<String> = before.into_iter().filter(|id| c.index_of(id).is_none()).collect();
+        // a card that came back (an Undo, a move back) is not new mail: one line, as it was, its read
+        // state its own, and no automatic mark until the user opens it; a similar-emails group's
+        // member that joins read comes in one line too
+        let departed = &mut self.rx.cards.departed;
+        departed.extend(gone);
+        let returned: Vec<String> = added.iter().filter(|id| departed.contains(*id)).cloned().collect();
+        for id in &added {
+            if let Some(i) = c.index_of(id).filter(|&i| returned.contains(id) || (similar && !c.cards[i].unread)) { c.open_quiet(i, false); }
         }
+        added.retain(|id| !returned.contains(id));
         // read here and not yet on the server: no unread dot coming back for a moment
         let mut acked: Vec<String> = Vec::new();
         for k in c.cards.iter_mut().filter(|k| read_local.contains(&k.id)) { if k.unread { k.unread = false; } else { acked.push(k.id.clone()); } }

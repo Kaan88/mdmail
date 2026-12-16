@@ -507,8 +507,9 @@ pub struct Rx {
     pub(super) group_shown: Option<u64>,
     /// Enter opened a group's row: the keyboard goes into its cards once they show.
     pub(super) ring_on_open: Option<String>,
-    /// View source on a card: the card opened, its source shows once it has landed.
-    pub(super) source_on_open: Option<String>,
+    /// View source on a card: the card opened, its source shows once it has landed, and the
+    /// reader comes back as it was (`SourceReturn`).
+    pub(super) source_on_open: Option<SourceReturn>,
     /// The reader scope a toolbar button's press began in (the press takes the ring away
     /// before the click lands): the click acts in it (`reader_tool`).
     pub(super) press_scope: Option<(Tool, ReaderScope)>,
@@ -1349,9 +1350,14 @@ impl Shell {
         let me = self.me();
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
+        // View source on a card (`reader_source`): the conversation's cards, the scroll and the ring
+        // as they were before the card became the open message
+        let mut source = self.rx.source_on_open.take_if(|s| s.id == id);
         let saved = if mode == OpenMode::RestoreChecks && self.retained_check_reader() == Some(id) {
             self.checks_return.take()
-        } else { None };
+        } else {
+            source.as_mut().map(|s| super::CheckedReader { generation: mail::list_generation(), id: s.id.clone(), conversation: s.view.take(), scroll: s.scroll })
+        };
         match res {
             // a draft opens in the composer (Bulwark), unless one is open already; only the active
             // login's own account (a unified row of another login or a shared account would be
@@ -1368,7 +1374,10 @@ impl Shell {
                 self.rx.cards.start_read_tracking(plan);
                 self.show_body(cx, id, m, thread, prepared, client, may_send_receipt, saved);
                 if unread && self.reader.conv.is_none() { self.mark_when_shown(cx, id, plan); }
-                if self.rx.source_on_open.as_deref() == Some(id) { self.rx.source_on_open = None; self.reader_source(cx, id); }
+                if let Some(s) = source {
+                    if s.ring && self.reader.conv.is_some() { self.reader.kb_focus = true; self.focus.focus(Fid::Reader); }
+                    self.reader_source(cx, id);
+                }
             }
             Err(_) => self.reader_closed(),
         }
@@ -2323,6 +2332,9 @@ impl Shell {
     pub(super) fn scope_compose(&mut self, cx: &mut Cx<'_, Msg>, scope: &ReaderScope, k: Kind) {
         match scope {
             ReaderScope::Card(id) if self.scope_is_ring_card(scope) => self.card_answer_id(cx, k, &id.clone()),
+            // a whole similar-emails group ("All N"): its newest message, as a conversation answers
+            // without a ring, whichever message was opened last ("Reply to newest")
+            ReaderScope::Group { row, .. } => self.card_answer_id(cx, k, &row.clone()),
             _ => self.compose(cx, k, false),
         }
     }
@@ -2395,7 +2407,8 @@ impl Shell {
     /// otherwise the open message. The scope label shows the same (`reader_scope_label`).
     pub(super) fn reader_scope(&self) -> Option<ReaderScope> {
         let open = self.command_reader_id()?.to_string();
-        let ring = self.reader.kb_focus && self.focus.is_focused(super::Fid::Reader);
+        // (a ring whose card scrolled out of sight is no target: the toolbar never acts on it)
+        let ring = self.reader.kb_focus && self.focus.is_focused(super::Fid::Reader) && self.reader.ring_in_view();
         // the ring on a card, in any conversation: that message (the toolbar acts where the
         // keyboard is). On a folded divider ("2 more messages") there is no one message: a
         // similar-emails group's whole group, labelled so; a conversation's open message
@@ -2567,7 +2580,7 @@ impl Shell {
             .is_some_and(|row| self.list_action_error(&[row], "delete").is_none())
     }
 
-    fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), scope: ReaderScope) {
+    pub(super) fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32), scope: ReaderScope) {
         // the scope the More button was pressed in: a whole similar-emails group's rows are its
         // row (frozen, as a list menu is), a card its own message, else the open message
         let (ids, rows) = match &scope {
@@ -2655,13 +2668,18 @@ impl Shell {
         if has_calendar && open_one {
             items.push(Item::new(d(Cmd::CreateEvent), "Create event\u{2026}").icon(icons::CALENDAR).into());
         }
+        // the sender rows (a filter, a block, a contact) are the scope's message's sender: the ring's
+        // card, else the open message (a similar-emails group's members share one address)
+        let sender_id = match &scope {
+            ReaderScope::Card(id) if card => Some(id.clone()),
+            _ => self.rx.shown_row.clone(),
+        };
         let can_rules = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"));
-        if can_rules && ids.first().is_some_and(|id| self.draft_is_ours(id))
-            && (self.demo || crate::reader::rule_subject().is_some_and(|s| !s.senders.is_empty())) {
+        if can_rules && sender_id.as_deref().is_some_and(|id| self.rules_subject(id).is_some()) {
             items.push(Item::new(d(Cmd::Rules), "Filter from this message…").icon(icons::TAG).sep().into());
             items.push(Item::new(d(Cmd::BlockSender), "Block sender…").icon(icons::SPAM).into());
         }
-        if self.rx.msg.as_ref().is_some_and(|m| m["from"][0]["email"].as_str().is_some_and(crate::reader::valid_email)) {
+        if sender_id.as_deref().and_then(|id| self.scope_message(id)).is_some_and(|m| m["from"][0]["email"].as_str().is_some_and(crate::reader::valid_email)) {
             items.push(Item::new(d(Cmd::AddSender), "Add sender to contacts").icon(icons::USER).into());
         }
         let files = match &one { Some((_, m)) if card => card_files(m).len(), Some(_) => self.reader.atts.len(), None => 0 };
@@ -2719,7 +2737,10 @@ impl Shell {
             Item::new(d(Kind::Forward), "&Forward").icon(icons::FWD).hint("F"),
         ];
         let ids = self.targets(false);
+        let scope = self.reader_scope();
         self.mail_menu(cx, (r.x, r.bottom()), ids, items, false);
+        // its answers go where the toolbar's do (`scope_compose`)
+        self.rx.menu_scope = scope;
     }
 
     /// The open message's sender menu (a click on its avatar, name or address): the body's mailto
@@ -2892,9 +2913,10 @@ impl Shell {
                 }
             }
             Cmd::ListTab(t) => self.head_part(cx, super::list_head::HeadPart::Tab(t)),
-            Cmd::Compose(k) => match live {
-                Some(l) => self.compose_for(cx, k, l),
-                None => {}
+            Cmd::Compose(k) => match (&menu_scope, live) {
+                (Some(scope), _) => self.scope_compose(cx, scope, k),
+                (None, Some(l)) => self.compose_for(cx, k, l),
+                (None, None) => {}
             },
             // the sender menu's rows: a new message to the address, and its address to copy
             Cmd::ComposeTo(a) => self.compose_new(cx, &a, "", "", "", ""),
@@ -2937,11 +2959,12 @@ impl Shell {
             Cmd::ForwardAttachment => self.forward_attachment(cx, reader_id),
             Cmd::Files(index) => self.reader_files(cx, reader_id, index),
             Cmd::SaveFile(file, account, draft, parent) => self.reader_save_file(reader_id, file, account, draft, parent),
-            Cmd::Rules => self.reader_rules(cx, open_id),
+            // the scope's message's sender (the ring's card, else the open message)
+            Cmd::Rules => self.reader_rules(cx, reader_id),
             Cmd::RuleFolders(_) => {}
-            Cmd::SaveRule(rule) => self.save_reader_rule(cx, open_id, rule),
-            Cmd::BlockSender => self.ask_block_sender(cx, open_id),
-            Cmd::AddSender => self.add_message_sender(cx, open_id),
+            Cmd::SaveRule(rule) => self.save_reader_rule(cx, reader_id, rule),
+            Cmd::BlockSender => self.ask_block_sender(cx, reader_id),
+            Cmd::AddSender => self.add_message_sender(cx, reader_id),
             Cmd::DownloadAll => self.download_all(cx, reader_id),
             Cmd::SaveEml => self.save_eml_of(cx, reader_id),
             Cmd::SaveTemplate => self.save_message_as_template_of(cx, reader_id),
@@ -4067,6 +4090,16 @@ mod web_start_failed_tests {
 
 /// The message a menu for `ids` describes (its star, read state, sender): the list's copy of the
 /// first, else the open message only when it is that very one (never another message's state).
+/// What View source on a card keeps of the reader while the card becomes the open message: the
+/// conversation's cards (expanded, folded, the ring's card), the scroll and whether the ring showed.
+#[derive(Debug)]
+pub(super) struct SourceReturn {
+    pub(super) id: String,
+    pub(super) view: Option<crate::ui::thread_view::CardView>,
+    pub(super) scroll: f64,
+    pub(super) ring: bool,
+}
+
 /// What a reader gesture acts on, captured when it begins (a toolbar press, a key, the More
 /// menu opening) and carried to [`Shell::act_scope`], so the action takes exactly what the label
 /// said then, whatever changes in between (the ring going with the press, a group growing).

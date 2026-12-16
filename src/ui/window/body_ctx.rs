@@ -318,8 +318,22 @@ impl Shell {
                 self.body_text_menu_of(cx, BodyPage::Card(id), at, true);
                 return true;
             }
-            let page = BodyPage::Card(id);
+            let page = BodyPage::Card(id.clone());
             if self.body_page_slot(&page).is_some() { self.body_page_js(&page, "window.__bb.menuKey()"); return true; }
+            // the ring on a card with no text and no page (a collapsed card): that card's own menu,
+            // as a right-click on its header opens it; never the open message's
+            if let Some(i) = self.reader.conv.as_ref().and_then(|c| c.index_of(&id)) {
+                let at = self.reader.card_screen(i).map(|(_, head)| (self.reader.view_rect().x + 40.0, head));
+                self.card_menu_at(cx, i, at);
+                return true;
+            }
+        }
+        // a similar-emails group's whole scope ("All N", no card ringed): the group's menu, as its
+        // toolbar's More, never the open message's
+        if let Some(scope @ super::reading::ReaderScope::Group { .. }) = self.reader_scope() {
+            let at = self.reader.view_rect();
+            self.more_menu(cx, (at.x + 40.0, at.y + 40.0), scope);
+            return true;
         }
         if self.reader.html {
             if self.body_page_slot(&BodyPage::Reader).is_none() { return false; }
