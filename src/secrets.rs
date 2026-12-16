@@ -109,9 +109,16 @@ pub fn forget(b: &dyn Backend, profile: &str, name: &str) {
 
 // A unit-test process keeps its secrets in memory: it never writes to (or leaves anything in)
 // the real Credential Manager / Secret Service.
+/// The demo, and an automated test run that asks for it (`MDMAIL_TEST_MEMORY_SECRETS`), keep
+/// secrets in memory: a test run must never fill the real Credential Manager / Keychain.
+#[cfg(not(test))]
+fn in_memory() -> bool {
+    crate::ui::demo::enabled()
+        || (crate::automation::enabled() && std::env::var_os("MDMAIL_TEST_MEMORY_SECRETS").is_some())
+}
 #[cfg(not(test))]
 pub(crate) fn store() -> &'static dyn Backend {
-    if crate::ui::demo::enabled() { &demo::Demo } else { &Os }
+    if in_memory() { &demo::Demo } else { &Os }
 }
 #[cfg(test)]
 pub(crate) fn store() -> &'static mem::Mem { &mem::Mem }
@@ -119,7 +126,7 @@ pub(crate) fn store() -> &'static mem::Mem { &mem::Mem }
 pub fn get(name: &str) -> Option<String> { load(store(), profile::current(), name) }
 #[cfg(not(test))]
 pub(crate) fn exists(name: &str) -> bool {
-    let backend: &dyn Presence = if crate::ui::demo::enabled() { &demo::Demo } else { &Os };
+    let backend: &dyn Presence = if in_memory() { &demo::Demo } else { &Os };
     contains(backend, profile::current(), name)
 }
 #[cfg(test)]
