@@ -382,7 +382,8 @@ impl Page {
             );
         }
         if row.key == CARDDAV {
-            return Some(controls.pill("Advanced").button(row.text.clone()));
+            // its Advanced tag is the pages' own (`Page::draw_advanced_tag`), measured with the label
+            return Some(controls.button(row.text.clone()));
         }
         None
     }
@@ -451,7 +452,7 @@ impl Page {
             if let Some(i) = self.row_by_key(settings::page::CONTACTS, &key) {
                 self.contacts_view.reveal = None;
                 self.form.layout(p, body);
-                self.form.focus_row(self.control_id(i));
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         }
     }
@@ -605,6 +606,7 @@ impl Page {
             if row.key == CONFIRM {
                 p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
             }
+            if row.key == CARDDAV { self.draw_advanced_tag(p, pal, i); }
         }
         p.restore(clip);
     }

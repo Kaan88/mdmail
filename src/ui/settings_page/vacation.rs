@@ -781,7 +781,7 @@ mod tests {
         let shared = live(false);
         let mut page = page(&shared);
         let mut bitmap = mdshared_text::Bitmap::new(560, 880);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let mut anim = Animator::new();
         let pal = super::super::super::metrics::Colours::new(false).pal;
@@ -807,7 +807,7 @@ mod tests {
         page.load();
         assert!(page.row_by_key(settings::page::VACATION, "settings.account").is_none());
         let mut bitmap = mdshared_text::Bitmap::new(900, 480);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::super::metrics::Colours::new(false).pal;
         let mut anim = Animator::new();
         let mut draw = |page: &mut Page| page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
@@ -865,7 +865,7 @@ mod tests {
         page.toggle_vacation_preview();
         let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
         let (w, h) = (460, 1800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (theme, dark) in [("light", false), ("dark", true)] {
             let pal = crate::ui::metrics::Colours::new(dark).pal;
             let mut bmp = mdshared_text::Bitmap::new(w, h);

@@ -15,8 +15,8 @@ pub(crate) const SAVE: &str = "folders.save";
 pub(crate) const CONFIRM: &str = "folders.confirm";
 pub(crate) const SCAN: &str = "folders.scan";
 pub(crate) const ADOPT: &str = "folders.adopt:";
-const PARENT: &str = "folders.parent";
-const NEW_NAME: &str = "server.folder.newname";
+pub(super) const PARENT: &str = "folders.parent";
+pub(super) const NEW_NAME: &str = "server.folder.newname";
 const HEX: &str = "folders.tag.hex";
 const ROLES: &str = "Standard folder roles";
 /// The key the page gives the Standard folder roles heading: found by it, never by its words
@@ -221,7 +221,8 @@ impl Page {
             if let Some(i) = self.row_by_key(settings::page::FOLDERS, &key) {
                 self.folders_view.reveal = None;
                 self.form.layout(p, body);
-                self.form.focus_row(self.control_id(i));
+                // the control's own id (`form_id`): the row's field after "keep editing" too
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         }
     }
@@ -499,6 +500,8 @@ impl Page {
             (_, HEX, FormValue::Text(t)) => self.folders_view.hex.clone_from(t),
             (Editor::NewFolder { choices, parent, .. }, PARENT, FormValue::Choice(i)) => {
                 if let Some((id, _)) = choices.get(*i) { parent.clone_from(id); }
+                // the row says where the folder goes, as Move's does: read again from the draft
+                self.load();
                 return Some(Act::Redraw);
             }
             (Editor::Move { choices, parent, .. }, PARENT, FormValue::Choice(i)) => {

@@ -2031,14 +2031,18 @@ fn settings_restart_to_update_waits_for_a_write_then_asks_about_a_new_draft() {
     assert_eq!(command(&mut io, "settings draft"), "none");
 }
 
-/// A press on a Settings control once it is drawn (after a frame; scrolled to it first).
+/// A press on a Settings control once its page has read its data (a slow runner reads the
+/// demo's filters later) and the control is drawn: scrolled towards it only while it exists
+/// and is off screen.
 fn press_drawn(io: &mut BufReader<TcpStream>, key: &str) {
-    wait_until(Duration::from_secs(4), key, || {
-        let r = command(io, &format!("settings press {key}"));
-        if r.starts_with("ok") { return Some(()); }
-        command(io, "settings scroll 200");
-        None
-    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let last = command(io, &format!("settings press {key}"));
+        if last.starts_with("ok") { return; }
+        if last.contains("not drawn") { command(io, "settings scroll 200"); }
+        assert!(Instant::now() < deadline, "timed out pressing {key}: {last}");
+        std::thread::sleep(Duration::from_millis(80));
+    }
 }
 
 #[test]

@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn the_sync_account_is_a_drop_down_that_pins_the_choice() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::super::metrics::Colours::new(false).pal;
         Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
         view("", &[], &[("robin", ROBIN)], false);
@@ -442,11 +442,13 @@ mod tests {
     fn headings_stay_put_while_the_account_menu_is_open_and_never_cover_it() {
         let _scope = settings::CacheScope::new();
         as_mockup();
-        let choices: Vec<(String, String)> = (0..6).map(|n| (format!("login{n}"), format!("person{n}@example.test · mail.example.test"))).collect();
+        // choices that fit the drop-down with any interface font (a longer one wraps under the
+        // label with Change, moving the row away from the heading the menu must reach)
+        let choices: Vec<(String, String)> = (0..6).map(|n| (format!("login{n}"), format!("p{n}@example.test"))).collect();
         let pairs: Vec<(&str, &str)> = choices.iter().map(|(k, l)| (k.as_str(), l.as_str())).collect();
         view("Synced with your Files.", &[("This computer", 0)], &pairs, false);
         Settings::put(crate::device_sync::ACCOUNT, Some(json!("login0")));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = super::super::super::metrics::Colours::new(dark).pal;
             let mut page = page();
@@ -498,7 +500,7 @@ mod tests {
     #[test]
     fn backup_boxes_are_left_aligned_wrap_and_keep_text_off_their_edges() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let long = "someone.with.a.rather.long.name@a-long-company-domain.example · mail.a-long-company-domain.example";
         for (example, choices) in [("files", vec![("robin", ROBIN), ("work", WORK)]), ("long", vec![("robin", long)])] {
             as_mockup();
@@ -607,7 +609,7 @@ mod tests {
     fn section_headings_draw_their_icon_and_the_advanced_tag() {
         let _scope = settings::CacheScope::new();
         as_mockup();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = super::super::super::metrics::Colours::new(dark).pal;
             let mut page = page();
@@ -630,7 +632,7 @@ mod tests {
     fn backup_renders_for_review() {
         let _scope = settings::CacheScope::new();
         let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let now = chrono::Local::now().timestamp_millis();
         let examples: [(&str, &dyn Fn()); 3] = [
             ("files", &as_mockup),

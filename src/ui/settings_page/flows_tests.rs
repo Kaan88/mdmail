@@ -2,11 +2,10 @@
 //! question, search and links show the page's own editor and settings, nested editors say Done.
 // ime: test fixtures; the editor reports its caret through `Shell::page_ime_rect` (lines_area)
 use super::*;
-use mdshared_ui::gfx::Gfx;
 
 /// Draws the page as the real window does at `w`×`h` (its reduced content area, list folded).
 fn paint(p: &mut Page, w: u32, h: u32) {
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     super::window_tests::draw_in_window(p, &mut gfx, w, h, false, &Metrics::DEFAULT);
 }
 
@@ -197,7 +196,7 @@ fn h04_a_transcript_is_closed_by_done_and_its_delete_asks_from_away_from_the_pri
         area, saving: None, script_before: None, rect: Rect::default(), frame: Rect::default(), save: Rect::default(), cancel: Rect::default(),
         hover: None, header: Default::default(), text_viewport: None, original: String::new(), editable: false, login: Some("x".into()), ready: false });
     let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
     let page = Rect::new(300.0, 0.0, 980.0, 800.0);
     let layout = p.layout_lines(&mut pt, page, 30.0, 120.0, 13.0).unwrap();
@@ -219,7 +218,7 @@ fn h08_nested_text_editors_say_done_and_name_the_save_that_stores_them() {
     let _scope = settings::CacheScope::new();
     let mut p = Page::new(true, settings::Account::default());
     let mut bmp = mdshared_text::Bitmap::new(1280, 800);
-    let mut gfx = Gfx::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
     let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
     let page = Rect::new(300.0, 0.0, 980.0, 800.0);
     for (key, save, parent) in [
@@ -509,7 +508,7 @@ fn r4_keep_editing_refocuses_the_drafts_field() {
     p.find_focus = true;
     p.keep_editing();
     paint(&mut p, 1280, 800);
-    let name = p.control_id(p.row_by_key(settings::page::FOLDERS, settings::TAG_NEW_NAME).unwrap());
+    let name = p.form_id(p.row_by_key(settings::page::FOLDERS, settings::TAG_NEW_NAME).unwrap()).unwrap();
     assert_eq!(p.form.focus_id(), Some(name));
     assert!(!p.find_focus);
 }

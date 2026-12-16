@@ -393,8 +393,8 @@ pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
     *rows = out;
 }
 
-/// A calendar's Name and Colour in search results: they open its editors.
-const SEARCH_EDIT: &str = "calendar.edit:";
+/// A calendar's Name and Colour in search results (`search_results`): they open its editors.
+pub(super) const SEARCH_EDIT: &str = "calendar.edit:";
 const SEARCH_COLOUR: &str = "calendar.colour:";
 
 /// A search shows New calendar as the one button that opens the page's own editor (with its
@@ -408,7 +408,7 @@ fn search_results(rows: &mut Vec<SettingRow>) {
             new_shown = true;
             *r = button("server.cal.create", "New calendar", "Create a calendar to organise your events.", Action::New.title());
         } else if let Some(id) = r.key.strip_prefix("server.cal.rename:") {
-            // its own key: `calset:` is also the calendar's section heading in the results
+            // its own key: the calendar's heading keeps `calset:<id>` (one key, one row)
             *r = button(&format!("{SEARCH_EDIT}{id}"), &r.label, &r.desc, "Edit");
         } else if let Some(id) = r.key.strip_prefix("server.cal.color:") {
             // a colour is changed in the calendar's colour editor, with its Save and Cancel
@@ -488,6 +488,10 @@ impl Page {
 }
 
 impl View {
+    /// The calendar whose editor is open (for the tests).
+    #[cfg(test)]
+    pub(super) fn panel_id(&self) -> Option<&str> { self.panel.as_ref().map(|p| p.id.as_str()) }
+
     /// How many parts of the cards take a press (for the tests).
     #[cfg(test)]
     pub(super) fn hit_count(&self) -> usize { self.hits.len() }
@@ -635,7 +639,7 @@ impl Page {
         if let Some(key) = self.calendar.focus.take() {
             if let Some(i) = self.rows.iter().position(|r| r.key == key) {
                 self.form.layout(p, body);
-                self.form.focus_row(self.control_id(i));
+                if let Some(id) = self.form_id(i) { self.form.focus_row(id); }
             }
         }
     }
@@ -1463,7 +1467,6 @@ fn swatch(hex: &str, fallback: Rgb) -> Rgb {
 mod tests {
     use super::*;
     use crate::{jmap::Client, settings::CacheScope};
-    use mdshared_ui::gfx::Gfx;
     use std::sync::Mutex;
 
     fn fixture() -> Vec<Value> {
@@ -1488,7 +1491,7 @@ mod tests {
 
     fn draw(page: &mut Page, width: u32) {
         let mut bmp = mdshared_text::Bitmap::new(width, 950);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         page.draw_page(
             &mut Painter::new(&mut bmp, &mut gfx, 1.0),
             &mdshared_ui::theme::LIGHT,

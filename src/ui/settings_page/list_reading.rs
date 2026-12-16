@@ -232,7 +232,7 @@ mod tests {
     fn list_reading_boxes_are_left_aligned_wrap_and_keep_text_off_their_edges() {
         let _scope = settings::CacheScope::new();
         as_mockups();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in [settings::page::MESSAGE_LIST, settings::page::READING] {
             for (w, h) in [(1280u32, 800u32), (520, 480)] {
                 for font_size in ["medium", "xx-large"] {
@@ -355,13 +355,20 @@ mod tests {
     #[test]
     fn narrow_choices_stack_their_label_instead_of_cutting_it() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = super::super::super::metrics::Colours::new(false).pal;
         let mut page = page(settings::page::READING);
         render(&mut page, &mut gfx, Rect::new(0.0, 0.0, 1000.0, 800.0), 1000, 800, &Metrics::DEFAULT, &pal);
         assert!(page.wrapped_for("mailAttachmentAction").is_none_or(|l| l.label_rows == 0), "wide: one line");
         render(&mut page, &mut gfx, Rect::new(0.0, 0.0, 520.0, 480.0), 520, 480, &Metrics::DEFAULT, &pal);
-        assert!(page.wrapped_for("mailAttachmentAction").is_some_and(|l| l.label_rows > 0), "narrow: the label goes above its choice");
+        // narrow: the label goes above its choice unless it fits beside it (a wider interface
+        // font turns the segments into a drop-down, which leaves the label its room); never cut
+        let i = page.row_by_key(settings::page::READING, "mailAttachmentAction").unwrap();
+        let (row, control) = { let fi = page.form_index(i).unwrap(); (page.form.rect_of_row(fi), page.form.control_rect(fi)) };
+        let label = Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
+        let beside = label + crate::ui::settings_page::LABEL_GAP <= control.x - row.x - mdshared_ui::settings::INLINE_ROW_PAD_X;
+        let stacked = page.wrapped_for("mailAttachmentAction").is_some_and(|l| l.label_rows > 0);
+        assert!(stacked || (beside && !page.form.is_segmented(page.form_index(i).unwrap())), "narrow: the label goes above its choice or fits beside its drop-down");
         let mut page = super::tests::page(settings::page::MESSAGE_LIST);
         render(&mut page, &mut gfx, Rect::new(0.0, 0.0, 1000.0, 800.0), 1000, 800, &Metrics::DEFAULT, &pal);
         let i = page.row_by_key(settings::page::MESSAGE_LIST, "searchDefaultScope").unwrap();
@@ -414,7 +421,7 @@ mod tests {
     fn advanced_sections_draw_their_tag_and_the_others_their_icon() {
         let _scope = settings::CacheScope::new();
         as_mockups();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = super::super::super::metrics::Colours::new(dark).pal;
             for (tab, section) in [(settings::page::MESSAGE_LIST, RETENTION), (settings::page::READING, ENGINE)] {
@@ -496,7 +503,7 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
         as_mockups();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for tab in [settings::page::MESSAGE_LIST, settings::page::READING] {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 let pal = super::super::super::metrics::Colours::new(dark).pal;

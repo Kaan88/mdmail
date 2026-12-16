@@ -325,7 +325,7 @@ impl Page {
         self.rows.iter().any(|r| r.key == "server.rule.heading")
     }
 
-    fn filter_card_list(&self) -> bool {
+    pub(super) fn filter_card_list(&self) -> bool {
         self.tab_id() == crate::settings::page::FILTERS && self.query.is_empty() && self.lines.is_none() && !self.in_list()
     }
 
@@ -637,7 +637,8 @@ impl Page {
             let details = rule.filter_summary.is_some();
             let warn = !rule.text.is_empty();
             let confirming = self.filters.confirming(&rule.key);
-            let warning_row = i + usize::from(details) + usize::from(warn);
+            // a warning too long for one line takes the spaces after its own (`warning_rows`)
+            let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule);
             let tail = self.row_rect_of(warning_row + usize::from(confirming)).unwrap_or(head);
             let warning_bottom = self.row_rect_of(warning_row).unwrap_or(head).bottom();
             let rect = Rect::new(col.x, head.y + 4.0, col.w, (tail.bottom() - head.y - 8.0).max(0.0));
@@ -753,15 +754,28 @@ impl Page {
         // and restore the warning when the server's order is known.
         if !rule.text.is_empty() && !pending {
             let top = if rule.filter_summary.is_some() { head.bottom() + 40.0 } else { head.bottom() + 2.0 };
-            let note = Rect::new(rect.x + 10.0, top, (rect.w - 20.0).max(0.0), (card.warning_bottom + card.offset - top - 8.0).clamp(18.0, 24.0));
+            let note_w = (rect.w - 20.0).max(0.0);
+            let layout = warning_layout(p, &rule.text, note_w, small);
+            let note = Rect::new(rect.x + 10.0, top, note_w, (card.warning_bottom + card.offset - top - 8.0).clamp(18.0, layout.height.max(24.0)));
             p.frame(note, tokens::RADIUS, pal.warn_bg, mix(pal.warn, pal.warn_bg, 0.52));
-            p.icon(icons::WARN, 14.0, note.x + 12.0, note.cy(), pal.warn);
             let text = Action::Above.title();
-            let w = (p.measure(Face::Semibold, small, text) + 12.0).min(note.w * 0.5);
-            let fix = Rect::new(note.right() - w, note.y, w, note.h);
-            p.text(Face::Ui, small, note.x + 23.0, note.cy(), &rule.text, pal.warn, (fix.x - note.x - 29.0).max(0.0));
-            p.text(Face::Semibold, small, fix.x + 4.0, note.cy(), text, pal.accent, (fix.w - 8.0).max(0.0));
-            self.filters.hits.push((Hit { action: Action::Above, row: i }, fix));
+            if layout.stacked {
+                // the whole warning, wrapped, then its fix under it
+                let line = p.paragraph_height(Face::Ui, small, f32::INFINITY, &rule.text);
+                p.icon(icons::WARN, 14.0, note.x + 12.0, note.y + WARNING_PAD + line / 2.0, pal.warn);
+                p.paragraph(Face::Ui, small, note.x + 23.0, note.y + WARNING_PAD, layout.text_w, &rule.text, pal.warn);
+                let w = p.measure(Face::Semibold, small, text) + 8.0;
+                let fix = Rect::new(note.x + 19.0, note.bottom() - WARNING_PAD - WARNING_FIX_H, w, WARNING_FIX_H);
+                p.text(Face::Semibold, small, fix.x + 4.0, fix.cy(), text, pal.accent, (fix.w - 8.0).max(0.0));
+                self.filters.hits.push((Hit { action: Action::Above, row: i }, fix));
+            } else {
+                p.icon(icons::WARN, 14.0, note.x + 12.0, note.cy(), pal.warn);
+                let w = (p.measure(Face::Semibold, small, text) + 12.0).min(note.w * 0.5);
+                let fix = Rect::new(note.right() - w, note.y, w, note.h);
+                p.text(Face::Ui, small, note.x + 23.0, note.cy(), &rule.text, pal.warn, (fix.x - note.x - 29.0).max(0.0));
+                p.text(Face::Semibold, small, fix.x + 4.0, note.cy(), text, pal.accent, (fix.w - 8.0).max(0.0));
+                self.filters.hits.push((Hit { action: Action::Above, row: i }, fix));
+            }
         }
         if self.filters.confirming(&rule.key) {
             let mut right = rect.right() - 10.0;
@@ -778,6 +792,43 @@ impl Page {
             let title = format!("Delete “{}”? It will stop acting on incoming mail.", rule.label);
             p.text(Face::Ui, small, rect.x + 12.0, cy, &title, pal.text, (right - rect.x - 16.0).max(0.0));
         }
+    }
+}
+
+const WARNING_PAD: f32 = 5.0;
+const WARNING_FIX_H: f32 = 18.0;
+
+/// A filter's conflict warning in a banner `note_w` wide: on one line beside its fix ("Move
+/// above it") while it fits, else wrapped with the fix under it, and the banner's height.
+pub(super) struct WarningLayout { pub stacked: bool, pub text_w: f32, pub height: f32 }
+
+pub(super) fn warning_layout(p: &mut Painter, text: &str, note_w: f32, small: f32) -> WarningLayout {
+    let fix = p.measure(Face::Semibold, small, Action::Above.title()) + 12.0;
+    let beside = note_w - 23.0 - 6.0 - fix.min(note_w * 0.5);
+    if p.measure(Face::Ui, small, text).ceil() <= beside {
+        return WarningLayout { stacked: false, text_w: beside, height: 24.0 };
+    }
+    let text_w = (note_w - 23.0 - 10.0).max(1.0);
+    let height = WARNING_PAD + p.paragraph_height(Face::Ui, small, text_w, text) + 2.0 + WARNING_FIX_H + WARNING_PAD;
+    WarningLayout { stacked: true, text_w, height }
+}
+
+impl Page {
+    /// The spaces a rule's wrapped warning takes after its own (`wrap_form_help`), 0 for none.
+    pub(super) fn warning_extra(&self, rule: &crate::ui_types::SettingRow) -> usize {
+        if rule.kind != "rule" { return 0; }
+        self.wrapped_for(&rule.key).map_or(0, |layout| layout.help_rows)
+    }
+
+    /// How many spaces after its own a rule's warning needs at column width `width` (with its
+    /// card's 10 px insides and its row's spacing `space`).
+    pub(super) fn warning_rows(&self, p: &mut Painter, rule: &crate::ui_types::SettingRow, width: f32, space: f32) -> usize {
+        if rule.text.is_empty() { return 0; }
+        let small = crate::ui::metrics::Metrics::DEFAULT.text_small;
+        let layout = warning_layout(p, &rule.text, (width - 20.0).max(0.0), small);
+        if !layout.stacked { return 0; }
+        // the banner has the warning space's height less 8 px; the extra spaces give the rest
+        ((layout.height + 8.0 - space) / space.max(1.0)).ceil().max(1.0) as usize
     }
 }
 
@@ -832,7 +883,7 @@ fn summary_line(p: &mut Painter, pal: &Palette, label: &str, spans: &[SummarySpa
 mod tests {
     use super::*;
     use crate::server_settings::{self, Shared};
-    use mdshared_ui::{anim::Policy, gfx::Gfx};
+    use mdshared_ui::anim::Policy;
     use mdshared_ui::settings::Value as FormValue;
     use serde_json::json;
     use std::time::{Duration, Instant};
@@ -845,7 +896,7 @@ mod tests {
 
     fn draw_with(page: &mut Page, anim: &mut Animator, width: f32) {
         let mut bitmap = mdshared_text::Bitmap::new(1000, 960);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT,
             Rect::new(0.0, 0.0, width, 960.0), &crate::ui::metrics::Metrics::DEFAULT, false, anim);
     }
@@ -905,7 +956,7 @@ mod tests {
         let shared = new_editor();
         let mut page = page_with_cache(&shared);
         let mut bitmap = mdshared_text::Bitmap::new(300, 650);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let pal = crate::ui::metrics::Colours::new(false).pal;
         page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
             Rect::new(0.0, 0.0, 300.0, 650.0), &crate::ui::metrics::Metrics::DEFAULT,
@@ -931,7 +982,7 @@ mod tests {
         server_settings::edit("server.rule.condition.field:0", &json!(size), &shared);
         let mut page = page_with_cache(&shared);
         let mut bitmap = mdshared_text::Bitmap::new(820, 620);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         for size in ["xx-large", "huge"] {
             let mut metrics = Metrics::DEFAULT;
@@ -1304,7 +1355,7 @@ mod tests {
         let grip = hit_rect(&page, "reviews", Action::Grip);
         assert_eq!(page.press(grip.cx(), grip.cy(), Mods::default(), 1), Act::Redraw);
         let mut bitmap = mdshared_text::Bitmap::new(420, 960);
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let m = crate::ui::metrics::Metrics::DEFAULT;
         page.draw_filters(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT,
             m.text, m.text_small, &mut anim);
@@ -1324,7 +1375,7 @@ mod tests {
 
         let shared = demo();
         shared.lock().unwrap().filters_loaded = true;
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = Colours::new(dark).pal;
             for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
@@ -1449,7 +1500,7 @@ mod tests {
         assert!(!expected_rules[0].1, "first rule must be disabled for this regression test");
 
         let pal = Colours::new(false).pal;
-        let mut gfx = Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let normal = Metrics::DEFAULT;
         let mut scaled = Metrics::DEFAULT;
         scaled.apply_readability(&Settings::with_prefs(json!({"fontSize": "xx-large"}).as_object().unwrap().clone()));

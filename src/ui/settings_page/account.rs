@@ -161,6 +161,38 @@ pub(super) fn card_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
     vec![Item::new((), row.text.clone()).danger()]
 }
 
+/// A card with no menu and no button: nothing to press, so the form shows it read-only.
+pub(super) fn card_is_static(row: &SettingRow) -> bool {
+    row.kind == "account-card" && card_items(row).is_empty() && row.options.first().is_none_or(|b| b.is_empty())
+}
+
+/// Where a card's name and caption start (after the avatar) and how wide they may be (to the
+/// card's controls, or to its padding when it has none).
+pub(super) fn caption_span(page: &Page, row: &SettingRow, fi: usize, rect: Rect) -> (f32, f32) {
+    let control = page.form.control_rect(fi);
+    let right = if control.w > 0.0 && !card_is_static(row) { control.x - 8.0 } else { rect.right() - 14.0 };
+    let x = rect.x + 14.0 + 28.0 + 10.0;
+    (x, (right - x - 4.0).max(0.0))
+}
+
+/// A card's name (an address wraps anywhere) and caption (by words) in `w`: their lines, and
+/// how much taller than the card's two lines they are (0 when both fit on one line).
+pub(super) fn card_text(p: &mut Painter, row: &SettingRow, w: f32) -> (f32, f32, f32, f32) {
+    let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+    let name_line = p.paragraph_height(Face::Semibold, 14.0, f32::INFINITY, &row.label);
+    let name = if p.measure(Face::Semibold, 14.0, &row.label).ceil() <= w { name_line }
+        else { p.paragraph_height_wrapped(Face::Semibold, 14.0, w.max(1.0), &row.label, wrap) };
+    let caption_line = p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &row.desc);
+    let caption = if row.desc.is_empty() || p.measure(Face::Ui, 12.0, &row.desc).ceil() <= w { caption_line }
+        else { p.paragraph_height_wrapped(Face::Ui, 12.0, w.max(1.0), &row.desc, mdshared_ui::gfx::Wrap::Words) };
+    (name_line, name, caption_line, caption)
+}
+
+pub(super) fn card_text_extra(p: &mut Painter, row: &SettingRow, w: f32) -> f32 {
+    let (name_line, name, caption_line, caption) = card_text(p, row, w);
+    (name - name_line) + (caption - caption_line)
+}
+
 pub(super) fn card_controls(row: &SettingRow) -> RowControls {
     // the shown account's Sign out is its own row on the page (once): its card has no menu
     let items = card_items(row);
@@ -176,20 +208,32 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
     for (i, row) in page.rows.iter().enumerate() {
         let Some(rect) = page.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else { continue; };
         if row.kind == "account-card" {
-            // The form's control span starts at whichever action is actually present.
-            let right = page.form_index(i).map(|f| page.form.control_rect(f).x).unwrap_or(rect.right());
-            let left = Rect::new(rect.x + 2.0, rect.y + 4.0, (right - rect.x - 10.0).max(0.0), (rect.h - 8.0).max(0.0));
+            // The form's control span starts at whichever action is actually present; a card
+            // with none gives the whole row to its name and caption.
+            let Some(fi) = page.form_index(i) else { continue };
+            let (x, w) = caption_span(page, row, fi, rect);
+            let right = x + w + 4.0;
+            let left = Rect::new(rect.x + 2.0, rect.y + 4.0, (right - rect.x - 2.0).max(0.0), (rect.h - 8.0).max(0.0));
             p.fill(left, fill);
+            // a caption wrapped under the name takes the rows after the card (`wrap_boxed_help`)
+            let extra = page.wrapped_for_row(row).map_or(0, |l| l.help_rows);
+            let last = page.row_rect_of(i + extra).unwrap_or(rect);
+            if extra > 0 { p.fill(Rect::new(rect.x + 1.0, rect.bottom() - 1.0, (rect.w - 2.0).max(0.0), (last.bottom() - rect.bottom() - 3.0).max(0.0)), fill); }
             let avatar = Rect::new(rect.x + 14.0, rect.cy() - 14.0, 28.0, 28.0);
             let tint = if row.on { pal.accent } else { pal.muted };
             p.rbox(avatar, 14.0, mdshared_ui::gfx::mix(fill, tint, 0.18));
             let letters = crate::ui::contacts_page::initials_of(&row.label);
-            let w = p.measure(Face::Semibold, 11.0, &letters);
-            p.text(Face::Semibold, 11.0, avatar.cx() - w / 2.0, avatar.cy(), &letters, tint, avatar.w);
-            let x = avatar.right() + 10.0;
-            let w = (left.right() - x).max(0.0);
-            p.text(Face::Semibold, 14.0, x, rect.cy() - 8.0, &row.label, pal.text, w);
-            p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);
+            let letters_w = p.measure(Face::Semibold, 11.0, &letters);
+            p.text(Face::Semibold, 11.0, avatar.cx() - letters_w / 2.0, avatar.cy(), &letters, tint, avatar.w);
+            if extra > 0 {
+                // the name and the caption wrap as `card_text` measured them
+                let (name_line, name, caption_line, _) = card_text(p, row, w);
+                p.paragraph_wrapped(Face::Semibold, 14.0, x, rect.cy() - 8.0 - name_line / 2.0, w, &row.label, pal.text, mdshared_ui::gfx::Wrap::Anywhere);
+                p.paragraph_wrapped(Face::Ui, 12.0, x, rect.cy() + 9.0 - caption_line / 2.0 + (name - name_line), w, &row.desc, pal.muted, mdshared_ui::gfx::Wrap::Words);
+            } else {
+                p.text(Face::Semibold, 14.0, x, rect.cy() - 8.0, &row.label, pal.text, w);
+                p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);
+            }
         } else if row.key == ADDRESSES && row.text == "Edit addresses…" {
             if let Some(control) = page.control_rect_of(i, None) {
                 let look = button::Look { focused: page.kb && page.form.focus_id() == Some(page.control_id(i)), ..Default::default() };

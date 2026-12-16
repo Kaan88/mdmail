@@ -106,7 +106,7 @@ pub(super) mod tests {
     fn small_pages_boxes_keep_text_off_their_edges_and_long_names_wrap_across_sizes_and_themes() {
         let _scope = settings::CacheScope::new();
         let out = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         for (name, mut page) in pages() {
             for (theme, dark) in [("light", false), ("dark", true)] {
                 for (w, h) in [(580u32, 700u32), (520u32, 480u32)] {
@@ -162,7 +162,7 @@ pub(super) mod tests {
     #[test]
     fn recover_wraps_the_name_of_a_long_item_and_leaves_short_ones_alone() {
         let _scope = settings::CacheScope::new();
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = recover_page("items");
         let _ = draw(&mut page, &mut gfx, false, 520, 700);
         let layout = |page: &Page, key: &str| page.wrapped_for_row(page.rows.iter().find(|r| r.key == key).unwrap()).map_or(0, |l| l.label_rows);
