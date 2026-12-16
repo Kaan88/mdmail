@@ -438,6 +438,50 @@ mod tests {
         assert_eq!(page.rows[i - layout.label_rows].desc, long, "the chosen address, whole");
     }
 
+    /// Round 3 #1: picking from a list that starts with the placeholder drops the placeholder,
+    /// so the old position names the next account. The row must show the pinned one.
+    #[test]
+    fn a_disappearing_placeholder_never_shifts_the_shown_sync_account() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let pal = super::super::super::metrics::Colours::new(false).pal;
+        Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
+        // addresses too long for the row: the chosen one shows whole above Change
+        let robin = "robin.with.a.rather.long.name@a-long-company-domain.example · mail.a-long-company-domain.example";
+        let sam = "sam.with.another.long.name@a-second-company-domain.example · mail.a-second-company-domain.example";
+        let caption = |page: &Page| {
+            let layout = page.wrapped_for(crate::device_sync::ACCOUNT).expect("wrapped");
+            assert!(layout.wrap_choice);
+            let i = page.row_by_key(settings::page::BACKUP, crate::device_sync::ACCOUNT).unwrap();
+            (page.rows[i].options[choice_index(&page.rows[i])].clone(), page.rows[i - layout.label_rows].desc.clone())
+        };
+        for size in [(520.0, 480.0), (900.0, 700.0)] {
+            Settings::put(crate::device_sync::ACCOUNT, None);
+            view("", &[], &[("robin", robin), ("sam", sam)], false);
+            let mut page = page();
+            let draw = |page: &mut Page, gfx: &mut _, (w, h): (f32, f32)| {
+                render(page, gfx, Rect::new(0.0, 0.0, w, h), w as u32, h as u32, &Metrics::DEFAULT, &pal);
+            };
+            draw(&mut page, &mut gfx, size);
+            let i = page.row_by_key(settings::page::BACKUP, crate::device_sync::ACCOUNT).unwrap();
+            assert_eq!(page.rows[i].options.len(), 3, "a placeholder and two accounts");
+            // the first real account
+            assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+            assert_eq!(settings::str_pref(crate::device_sync::ACCOUNT, ""), "robin");
+            draw(&mut page, &mut gfx, size);
+            assert_eq!(caption(&page), (robin.to_string(), robin.to_string()), "shows the pinned account");
+            // a resize lays the row out again from the row's selection
+            draw(&mut page, &mut gfx, (640.0, 520.0));
+            assert_eq!(caption(&page).1, robin);
+            // then the next one
+            let i = page.row_by_key(settings::page::BACKUP, crate::device_sync::ACCOUNT).unwrap();
+            assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+            assert_eq!(settings::str_pref(crate::device_sync::ACCOUNT, ""), "sam");
+            draw(&mut page, &mut gfx, size);
+            assert_eq!(caption(&page), (sam.to_string(), sam.to_string()));
+        }
+    }
+
     #[test]
     fn headings_stay_put_while_the_account_menu_is_open_and_never_cover_it() {
         let _scope = settings::CacheScope::new();

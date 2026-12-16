@@ -769,6 +769,52 @@ mod tests {
         assert!(matches!(&page.folders_view.editor, Some(Editor::Move { parent: Some(id), .. }) if id == "a"));
     }
 
+    /// Round 3 #1: the first pick drops "Choose a folder", so the old position names the next
+    /// destination. The row must show the parent Move uses, before and after a resize.
+    #[test]
+    fn a_disappearing_placeholder_never_shifts_the_shown_move_destination() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        let draw = |page: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx, w: u32, h: u32| {
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            bmp.clear(pal.page);
+            page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32),
+                &crate::ui::metrics::Metrics::DEFAULT, false, &mut mdshared_ui::anim::Animator::new());
+        };
+        // paths too long for the row: the chosen one shows whole above Change
+        let first = "Projects / Clients / A rather long client name that needs its own lines / Archive 2025";
+        let second = "Projects / Suppliers / Another long supplier name that needs its own lines / Receipts";
+        let moved = || Editor::Move { id: "in".into(), choices: vec![("a".into(), first.into()), ("c".into(), second.into())], parent: None };
+        let parent = |page: &Page| match &page.folders_view.editor { Some(Editor::Move { parent, .. }) => parent.clone(), _ => None };
+        let shown = |page: &Page| {
+            let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+            let caption = page.wrapped_for(PARENT).filter(|l| l.wrap_choice).map(|l| page.rows[i - l.label_rows].desc.clone());
+            (page.rows[i].options[super::super::choice_index(&page.rows[i])].clone(), caption)
+        };
+        let mut page = mailbox_page();
+        assert!(page.folders_editor(moved(), PARENT));
+        draw(&mut page, &mut gfx, 520, 480);
+        let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+        assert_eq!(page.rows[i].options.len(), 3, "a placeholder and two destinations");
+        // the first real destination
+        assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+        assert_eq!(parent(&page).as_deref(), Some("a"));
+        draw(&mut page, &mut gfx, 520, 480);
+        assert_eq!(shown(&page), (first.to_string(), Some(first.to_string())), "shows the parent Move uses");
+        draw(&mut page, &mut gfx, 700, 560);
+        draw(&mut page, &mut gfx, 520, 480);
+        assert_eq!(shown(&page).0, first, "a resize keeps it");
+        // then the next one: never ignored as already chosen
+        let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+        assert_eq!(page.apply(page.control_id(i), FormValue::Choice(1)), Act::Redraw);
+        assert_eq!(parent(&page).as_deref(), Some("c"));
+        draw(&mut page, &mut gfx, 520, 480);
+        assert_eq!(shown(&page), (second.to_string(), Some(second.to_string())));
+        assert_eq!(page.save_inline_editor(), Act::Button(SAVE.into()));
+        assert_eq!(parent(&page).as_deref(), Some("c"), "Move uses the shown parent");
+    }
+
     #[test]
     fn pr70_2_folder_editor_refocus_and_replacement_keep_the_draft() {
         let mut page = mailbox_page();
