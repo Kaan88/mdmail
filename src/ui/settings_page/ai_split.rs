@@ -557,7 +557,11 @@ mod tests {
         assert_eq!(page.form.scroll(), 0.0);
     }
 
-    /// The three sample connections of `docs/mockups/rd-settings-ai-assistant.html`.
+    /// A long API address, as an Azure OpenAI deployment has.
+    const LONG_ADDRESS: &str = "https://contoso-ai.openai.azure.com/openai/deployments/gpt-4o-mini/v1";
+
+    /// The three sample connections of `docs/mockups/rd-settings-ai-assistant.html`, and a fourth
+    /// with a long address.
     fn sample_page() -> Page {
         let mut page = Page::new(true, crate::settings::Account {
             email: "robin@example.test".into(), username: "robin@example.test".into(),
@@ -572,6 +576,11 @@ mod tests {
         config.conn_mut("anthropic").unwrap().name = "Anthropic".into();
         config.add_named("claude", Kind::Claude, "");
         config.conn_mut("claude").unwrap().name = "Claude Code".into();
+        config.add_named("azure", Kind::OpenAi, CUSTOM);
+        config.set_base_url("azure", LONG_ADDRESS);
+        let azure = config.conn_mut("azure").unwrap();
+        azure.name = "Azure OpenAI".into();
+        azure.model = "gpt-4o-mini".into();
         config.instructions = "Keep internal replies concise.".into();
         page.ai_saved = Some(config.clone());
         page.ai_form = Some(config);
@@ -710,7 +719,7 @@ mod tests {
         let _scope = crate::settings::CacheScope::new();
         for (w, h) in [(1280u32, 800u32), (520, 480)] {
             for tab in 0..3 {
-                for connection in ["openai", "anthropic", "claude"] {
+                for connection in ["openai", "anthropic", "claude", "azure"] {
                     if tab > 0 && connection != "openai" { continue; }
                     let mut page = sample_page();
                     page.ai_view.selected = Some(connection.into());
@@ -729,6 +738,30 @@ mod tests {
                     assert_dropdowns_fit(&page, &case);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_long_address_in_the_list_wraps_nothing_into_the_details_column() {
+        let _scope = crate::settings::CacheScope::new();
+        for (w, selected) in [(1000u32, "openai"), (1280, "openai"), (1000, "azure"), (1280, "azure")] {
+            let mut page = sample_page();
+            page.ai_view.selected = Some(selected.into());
+            page.load();
+            render(&mut page, w, 800, false);
+            render(&mut page, w, 800, false);
+            let case = format!("{w} px, {selected} selected");
+            assert!(page.ai_split.wide, "{case}");
+            assert!(page.rows.iter().any(|r| r.desc.contains("contoso-ai.openai.azure.com/openai/deployments")), "{case}: the list row keeps the address");
+            for layout in &page.wrapped {
+                assert!(!layout.key.starts_with(ai::SELECT) && layout.key != ai::LIST_HEADING && layout.key != ai::ADD && layout.key != ai::TAB,
+                    "{case}: {} wraps into the details column", layout.key);
+            }
+            // The details heading is the form's first row, level with the list's Connections heading.
+            let label = page.ai_form.as_ref().unwrap().conn(selected).unwrap().label().to_string();
+            assert!(matches!(&page.form.rows()[0], mdshared_ui::settings::Row::Header(text) if *text == label), "{case}");
+            assert_eq!(page.form.rect_of_row(0).y, hit(&page, Hit::Tab(0)).bottom() + TAB_GAP, "{case}");
+            assert!(page.form.group_rect(0).y < page.ai_split.card.y, "{case}: the details card starts first, as in the mockup");
         }
     }
 
@@ -803,8 +836,8 @@ mod tests {
         assert_eq!(act, Act::Button(ai::ADD.into()));
         assert!(page.ai_connection_button(ai::ADD));
         render(&mut page, 1280, 800, false);
-        assert_eq!(page.ai_selected_index(), Some(3));
-        let new = hit(&page, Hit::Connection(3));
+        assert_eq!(page.ai_selected_index(), Some(4));
+        let new = hit(&page, Hit::Connection(4));
         let card = page.ai_split.card;
         assert!(new.bottom() < hit(&page, Hit::Add).y && hit(&page, Hit::Add).bottom() < card.bottom());
         let first = hit(&page, Hit::Connection(0));
