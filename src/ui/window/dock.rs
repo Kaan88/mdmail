@@ -387,7 +387,7 @@ impl Shell {
         self.dock.rec_slots.remove(&id);
         let saved = s.save == Save::Saved;
         // the reply goes under its message again when that one is in the list (else full)
-        let of = s.comp.of.clone();
+        let of = s.comp.restore_row_id().unwrap_or_default().to_string();
         let mut open_here = !of.is_empty() && self.reader.guard.is_open(&of);
         if s.comp.inline.is_some() && !open_here && !self.list_only() && !self.reading && self.view == RailItem::Mail {
             if let Some(r) = self.mlist.index_of(&of) {

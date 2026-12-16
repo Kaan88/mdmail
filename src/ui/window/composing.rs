@@ -639,6 +639,18 @@ impl Shell {
     /// login, with its identities, so that login comes up first. False (the assistant's draft
     /// card, a reply quoting a selection): written here, as the active login's.
     pub(super) fn compose_answer_in(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, m: &serde_json::Value, switch: bool) {
+        // a list copy of a unified row carries the qualified row id: the composer answers the
+        // server id, while `source_row_id` keeps the qualified one for Put back and routing
+        let server_copy;
+        let m = match m["id"].as_str().filter(|i| crate::unified::parse_row(i).is_some()) {
+            Some(row) => {
+                let mut c = m.clone();
+                c["id"] = crate::unified::real_id(row).into();
+                server_copy = c;
+                &server_copy
+            }
+            None => m,
+        };
         if kind == actions::Kind::Forward {
             if let Err(error) = compose::require_complete_body(m) {
                 self.ask_open(super::folder_menu::Ask::RetryForward { row: id.into(), error });
@@ -2638,7 +2650,8 @@ impl Shell {
         o.operation_scope = Some(k.recovery.clone());
         let body = k.undo_send_body();
         let original = body.has_failed_images().then(|| compose::outgoing(&k.saved_form()));
-        let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, original.as_ref().unwrap_or(&o));
+        let mut entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, original.as_ref().unwrap_or(&o));
+        entry.source_row_id = k.source_row_id.clone();
         let write = if self.demo_out.fail_send_recovery {
             Err(std::io::Error::other("Recovery write refused by the demo"))
         } else if matches!(self.session, Session::Live { .. }) {
@@ -3974,7 +3987,7 @@ impl Shell {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 k.sync_body();
                 let o = compose::outgoing(&k.saved_form());
-                serde_json::json!({"text": o.text, "html": o.html, "inline": o.inline.len()}).to_string()
+                serde_json::json!({"text": o.text, "html": o.html, "inline": o.inline.len(), "answering": o.answering}).to_string()
             }
             "draft-wire" if self.demo => {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };

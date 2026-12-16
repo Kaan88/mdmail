@@ -1540,6 +1540,34 @@ fn popout_putback_preserves_shared_and_all_inboxes_source_with_colliding_raw_ids
         (composer_state(&mut io)["open"] == false).then_some(())
     });
 
+    // --- 2b. All inboxes Reply from the list (reader closed) to the active login's row ---
+    // The list's copy carries the qualified row id; the composer must answer the server id.
+    assert_eq!(command(&mut io, "pane off"), "pane off");
+    assert_eq!(command(&mut io, "folder __unified"), "ok");
+    let own_row = wait_until(Duration::from_secs(10), "All inboxes personal row", || {
+        let rows: Value = serde_json::from_str(&command(&mut io, "list-rows")).ok()?;
+        rows.as_array()?.iter()
+            .filter_map(|r| r["id"].as_str())
+            .find(|id| id.ends_with("m-same") && !id.starts_with(&work_key) && !id.contains("acc-shared-team"))
+            .map(str::to_owned)
+    });
+    let sel_reply = command(&mut io, &format!("select {own_row}"));
+    assert!(sel_reply.starts_with("ok "), "select {own_row:?} failed: {sel_reply}");
+    assert_eq!(command(&mut io, "key r"), "ok");
+    let list_reply = wait_until(Duration::from_secs(10), "list reply composer", || {
+        let st = composer_state(&mut io);
+        (st["open"] == true && st["title"] == "Reply").then_some(st)
+    });
+    assert_eq!(list_reply["of"], "m-same", "c.of must be the server id: {list_reply}");
+    assert_eq!(list_reply["source_row_id"], own_row, "source_row_id keeps the list row: {list_reply}");
+    let list_out: Value = serde_json::from_str(&command(&mut io, "composer outgoing")).unwrap();
+    assert_eq!(list_out["answering"], "m-same", "the answered flag must name the server id: {list_out}");
+    assert_eq!(command(&mut io, "composer close"), "ok");
+    wait_until(Duration::from_secs(5), "list reply closed", || {
+        (composer_state(&mut io)["open"] == false).then_some(())
+    });
+    assert_eq!(command(&mut io, "pane right"), "pane right");
+
     // --- 3. Reopened drafts: reply draft resolves source_row_id; plain draft behaves as before ---
     assert_eq!(command(&mut io, "folder mb-drafts"), "ok");
     wait_until(Duration::from_secs(10), "drafts loaded", || {
