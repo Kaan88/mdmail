@@ -369,9 +369,11 @@ impl Shell {
         let (shown, hidden) = self.conv_visible(id, thread);
         mail::set_conv_messages(thread.to_vec());
         self.reader.conv_hidden = hidden;
-        self.reader.similar = mail::similar_members(id).is_some();
+        // a similar-emails group's stack (`mail::similar_thread`): what it shows, to follow the list
+        self.rx.group_shown = mail::stacked_state(id, thread);
+        self.reader.similar = self.rx.group_shown.is_some();
         let thread = shown.as_slice();
-        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); return; }
+        if thread.len() < 2 { self.reader.conv = None; crate::mailview::set_conv_bg(None); self.rx.ring_on_open = None; return; }
         crate::mailview::set_conv_bg(Some(self.card_bg()));
         // each card acts from its own mailbox (`mail::CONV`), so the thread's mailboxes are kept
         let (cards, main) = cards_of(id, thread);
@@ -416,6 +418,11 @@ impl Shell {
         }
         for i in self.reader.conv.as_ref().map(|c| c.opened()).unwrap_or_default() { self.card_opened(cx, i); }
         self.refresh_quick_who();
+        // Enter opened a group's row: the keyboard goes into its cards ("This message")
+        if self.rx.ring_on_open.take().as_deref() == Some(id) {
+            self.reader.kb_focus = true;
+            self.focus.focus(super::Fid::Reader);
+        }
     }
 
     /// A card's fill as the page colour (`mailview::set_conv_bg`).
@@ -785,8 +792,12 @@ impl Shell {
     pub(super) fn conv_refresh(&mut self, cx: &mut Cx<'_, Msg>) {
         // (a single message too: an answer to it makes it a conversation, in place)
         let Some(open) = self.reader.guard.current().map(String::from).filter(|_| self.reader.is_ready() && threading_on()) else { return };
-        // a similar-emails group is the list's, not a server thread: its members as listed now
-        if let Some(group) = mail::similar_thread(&open) { return self.conv_merged(cx, &open, group); }
+        // a similar-emails group is the list's, not a server thread: its members as listed now,
+        // with the read state the list has (it takes each mark at once, so the cards follow it)
+        if let Some(group) = mail::similar_thread(&open) {
+            for m in &group { self.rx.cards.read_local.remove(&crate::unified::same_source(&open, m["id"].as_str().unwrap_or(""))); }
+            return self.conv_merged(cx, &open, group);
+        }
         match &self.session {
             Session::Demo { .. } => { let t = self.listed_thread(&open); self.conv_merged(cx, &open, t); }
             Session::Live { client, .. } => {
@@ -829,7 +840,9 @@ impl Shell {
         }
         let (thread, hidden) = self.conv_visible(open, &thread);
         self.reader.conv_hidden = hidden;
-        self.reader.similar = mail::similar_members(open).is_some();
+        self.rx.group_shown = mail::stacked_state(open, &thread);
+        self.reader.similar = self.rx.group_shown.is_some();
+        let similar = self.reader.similar;
         let (cards, _) = cards_of(open, &thread);
         mail::set_conv_messages(thread);
         let seen = self.conv_seen(cx);
@@ -840,6 +853,11 @@ impl Shell {
         let was_open: HashSet<String> = c.opened().into_iter().map(|i| c.cards[i].id.clone()).collect();
         let was_draft: HashSet<String> = c.cards.iter().filter(|k| k.draft).map(|k| k.id.clone()).collect();
         let mut added = c.merge(cards, seen);
+        // a similar-emails group's member that came back (an Undo, a move back) is not new mail:
+        // read, it comes in one line, as it was opened
+        if similar {
+            for id in &added { if let Some(i) = c.index_of(id).filter(|&i| !c.cards[i].unread) { c.open_quiet(i, false); } }
+        }
         // read here and not yet on the server: no unread dot coming back for a moment
         let mut acked: Vec<String> = Vec::new();
         for k in c.cards.iter_mut().filter(|k| read_local.contains(&k.id)) { if k.unread { k.unread = false; } else { acked.push(k.id.clone()); } }
@@ -930,13 +948,30 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// Whether the open conversation's cards are not the messages of `group` (a similar-emails
-    /// group as the list holds it now): one joined, left, or changed its read state.
-    pub(super) fn conv_differs(&self, group: &[Value]) -> bool {
-        let Some(c) = self.reader.conv.as_ref() else { return true };
-        let open = self.reader.guard.current().unwrap_or("");
-        let (cards, _) = cards_of(open, group);
-        cards.len() != c.cards.len() || cards.iter().any(|k| c.index_of(&k.id).is_none_or(|i| c.cards[i].unread != k.unread))
+    /// After every event: the open message's similar-emails group as the list shows it now, against
+    /// the stack the reader shows. A member that joined, left (archived from its card, undone,
+    /// moved by a sync), changed its read state, a single message that a group took in, or a group
+    /// that broke up: the stack is made again from the list (`conv_refresh`), or the group view
+    /// gives way to the message's own (its server conversation, when it has one).
+    pub(super) fn similar_follow(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(open) = self.reader.guard.current().map(String::from).filter(|_| self.reader.is_ready() && threading_on()) else { return };
+        let now = mail::similar_state(&open);
+        if now == self.rx.group_shown { return; }
+        let was_group = self.rx.group_shown.is_some();
+        self.rx.group_shown = now.clone();
+        if now.is_none() && was_group {
+            // no longer a group: its stack goes, the message shows on its own, then its own
+            // conversation comes in if it has one
+            self.reader.similar = false;
+            self.release_card_pages();
+            self.reader.cards.clear();
+            self.reader.conv = None;
+            self.reader.kb_focus = false;
+            crate::mailview::set_conv_bg(None);
+            if self.reader.html { self.show_page(); }
+        }
+        self.conv_refresh(cx);
+        cx.request_redraw_all();
     }
 
     /// Whether a sync delta touches the open conversation (or the open message's thread): its

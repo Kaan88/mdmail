@@ -2176,13 +2176,6 @@ impl Shell {
         self.want_search_snippets();
         self.sched_list_read();
         self.try_finish_composer_answered_restore(cx);
-        // an open similar-emails group follows the list: a message that joined it on top comes
-        // in, one that left goes (`thread_web::conv_refresh` stacks the group from the list)
-        if let Some(open) = self.reader.guard.current().map(String::from) {
-            if self.reader.conv.is_some() && mail::similar_thread(&open).is_some_and(|g| self.conv_differs(&g)) {
-                self.conv_refresh(cx);
-            }
-        }
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
             if mail::email(&id).is_none() && !self.reading
@@ -2192,6 +2185,18 @@ impl Shell {
             }
         }
         cx.request_redraw_all();
+    }
+
+    /// Rows folded into similar-emails groups can leave a list shorter than its window: nothing
+    /// scrolls, so the wheel never asks for the next page. While all the rows fit, the next page
+    /// is asked for here, once per loaded length of this list (a page that brings nothing new does
+    /// not ask again).
+    fn more_if_short(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.view != RailItem::Mail || !self.list_shown() || !self.mlist.fits() || !mail::has_more() || mail::list_loading() { return; }
+        let at = (mail::list_generation(), mail::list_counts().1);
+        if self.rx.auto_more_at == Some(at) { return; }
+        self.rx.auto_more_at = Some(at);
+        self.more_if_near_end(cx);
     }
 
     /// The view came near the end of the loaded rows: the next page.
@@ -3980,6 +3985,13 @@ impl Shell {
             KeyName::Escape if self.reader_can_go_back() => {
                 if !k.repeat { self.back_to_list(cx); }
             }
+            // in a similar-emails group's cards (Enter took the keyboard there), Escape goes back to
+            // its row, the group still open: the toolbar and keys act on all of it again
+            KeyName::Escape if focused == Some(Fid::Reader) && self.reader.similar && self.reader.kb_focus => {
+                self.reader.kb_focus = false;
+                self.focus.focus(Fid::List);
+                cx.request_redraw_all();
+            }
             // Escape leaves check mode / a selection of several (the selection bar's Clear)
             KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.checks() => self.leave_checks(cx),
             KeyName::Escape if !self.status.is_empty() => self.status.clear(),
@@ -4116,7 +4128,19 @@ impl Shell {
                 return;
             }
             KeyName::Enter => {
-                if let Some(id) = self.mlist.single().map(|m| m.id.clone()) { self.open_message(cx, &id); }
+                let Some(id) = self.mlist.single().map(|m| m.id.clone()) else { return };
+                // a similar-emails group's row: Enter goes into its cards (the mockup's option A),
+                // where the toolbar and keys act on the card the keyboard is on ("This message")
+                if mail::similar_row_size(&id).is_some() {
+                    if self.reader.guard.current() == Some(id.as_str()) && self.reader.conv.is_some() {
+                        self.reader.kb_focus = true;
+                        self.focus.focus(Fid::Reader);
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    self.rx.ring_on_open = Some(id.clone());
+                }
+                self.open_message(cx, &id);
                 return;
             }
             _ => return,
@@ -4533,6 +4557,10 @@ impl Shell {
         if self.focus.is_focused(Fid::Assistant) && !self.ai_has_keyboard() { self.ai_focus_pane(cx); }
         self.sx_after(cx);
         self.sync_many(cx);
+        // an open similar-emails group follows the list (whatever changed it: a local action, an
+        // undo, a sync, a page, the switch)
+        self.similar_follow(cx);
+        self.more_if_short(cx);
         let popups = self.popups();
         if self.popup_watch.opened(&popups) { self.popup_opened(cx); }
         // a key moved the keyboard: the control it is on shows its tip after the delay
@@ -5823,6 +5851,7 @@ impl Shell {
                 // Not spam in Junk (`window/reading.rs` names the key and the menus the same way)
                 not_spam: self.acting_role(&open_ids) == "junk",
                 idle: self.reader_idle(),
+                scope: self.reader_scope_label(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             // the Archive button is Move to Inbox in Archive and Restore in Trash
@@ -6191,6 +6220,9 @@ impl App for Shell {
             crate::settings_sync::init(&prefs.prefs, Box::new(|keys| {
                 post::hop(move |shell, cx| {
                     shell.synced_mail_view_settings(cx, &keys);
+                    // a pulled "Also group similar emails" regroups the list (and an open group) at
+                    // once, as switching it here does; actions go by the rows shown either way
+                    if keys.iter().any(|k| k == crate::similar::KEY) { shell.settings_applied(cx, crate::similar::KEY); }
                     shell.cal_sync();
                     if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::BACKUP | crate::settings::page::TROUBLESHOOTING | crate::settings::page::ABOUT)) { page.load(); }
                     cx.request_redraw_all();
@@ -7458,6 +7490,35 @@ mod tests {
         };
         assert!(followup(OpenMode::Activate).auto_receipt.is_some(), "a normal open is eligible to send");
         assert!(followup(OpenMode::RestoreChecks).auto_receipt.is_none(), "restoring the reader must not queue a receipt");
+    }
+
+    #[test]
+    fn a_menu_or_a_drag_from_the_list_remembers_the_groups_it_started_on() {
+        use super::*;
+        let _s = crate::settings::CacheScope::new();
+        let pay = |id: &str, minute: u32, pinned: bool| {
+            let mut row = json!({"id": id, "threadId": format!("t-{id}"), "from": [{"email": "no.reply@pay.example.net"}],
+                "subject": "Payment edited", "receivedAt": format!("2024-06-15T12:{minute:02}:00Z"),
+                "mailboxIds": {"inbox": true}, "keywords": {"$seen": true, "$pinned": pinned}});
+            crate::thread_rows::attach(&mut row, Vec::new(), "me@example.test");
+            row
+        };
+        let mut sh = Shell::new(true);
+        mail::set_rows_for_test(true, vec![pay("m6", 9, true), pay("m7", 8, false), pay("m8", 7, false)]);
+        sh.mlist.replace(mail::list_rows());
+        // a menu opened on m6 alone, and a drag of the group of two
+        sh.set_menu_targets(vec!["m6".into()], true);
+        assert!(sh.drag_press(10.0, 10.0, 1, Mods::default(), Rect::new(0.0, 0.0, 300.0, 78.0)));
+        assert!(mail::frozen_holds(&sh.rx.menu_frozen) && mail::frozen_holds(&sh.fm.drag_frozen));
+        // m6 unpinned meanwhile: the three are one row now; neither the menu nor the drop acts
+        mail::patch_local(&["m6".into()], |m| m["keywords"]["$pinned"] = json!(false));
+        sh.mlist.rebuild(mail::list_rows());
+        assert!(!mail::frozen_holds(&sh.rx.menu_frozen), "the menu's Archive would take three");
+        assert!(!mail::frozen_holds(&sh.fm.drag_frozen), "the drop would take one");
+        // a menu of the reader (not the list's rows) has nothing to hold
+        sh.set_menu_targets(vec!["m6".into()], false);
+        assert!(mail::frozen_holds(&sh.rx.menu_frozen));
+        mail::forget_list();
     }
 
     #[test]

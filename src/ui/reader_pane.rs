@@ -1578,6 +1578,9 @@ pub struct Look {
     pub not_spam: bool,
     /// What the pane says with no message in it, from the list's state.
     pub idle: Idle,
+    /// What the toolbar acts on while a similar-emails group is open (the mockup's label beside
+    /// it): "All 3" for the whole group, "This message" while the keyboard is on a card.
+    pub scope: Option<String>,
 }
 
 /// The reader with no message, by the list's state (A3: the two panes agree).
@@ -1636,7 +1639,26 @@ struct Toolbar {
     hidden: &'static [Tool],
 }
 
-fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool, not_spam: bool) -> Toolbar {
+/// The room the scope label takes beside the toolbar's buttons (none without one).
+fn scope_room(p: &mut Painter, m: &Metrics, scope: Option<&str>) -> f32 {
+    scope.map_or(0.0, |s| p.measure(Face::Semibold, m.text_small, s).ceil() + 2.0 * SCOPE_GAP)
+}
+
+const SCOPE_GAP: f32 = 10.0;
+
+/// The scope label after the left group of buttons (`Look::scope`), in the accent.
+fn draw_scope(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], bar: Rect, scope: Option<&str>) {
+    let Some(text) = scope else { return };
+    let right_group = |t: &Tool| matches!(t, Tool::More | Tool::Older | Tool::Newer);
+    let left = tools.iter().filter(|(t, _)| !right_group(t)).map(|(_, r)| r.right()).fold(bar.x + TOOL_PAD, f32::max);
+    let right = tools.iter().filter(|(t, _)| right_group(t)).map(|(_, r)| r.x).fold(bar.right(), f32::min);
+    let w = p.measure(Face::Semibold, m.text_small, text);
+    let x = left + SCOPE_GAP;
+    if x + w > right - 4.0 { return; }
+    p.text(Face::Semibold, m.text_small, x, bar.cy(), text, cols.pal.accent, w + 1.0);
+}
+
+fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool, not_spam: bool, reserve: f32) -> Toolbar {
     let btn = TOOL_BTN;
     let y = bar.cy() - btn / 2.0;
     let width = |p: &mut Painter, t: Tool, labelled: bool| match t.shown_label(labelled, not_spam) {
@@ -1645,8 +1667,8 @@ fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool, no
         None => btn,
     };
     let back_width = if back { width(p, Tool::Back, true) + TOOL_GAP + 11.0 } else { 0.0 };
-    let (shown, hidden) = toolbar_split(bar.w, back_width);
-    let mut room = bar.w - 2.0 * TOOL_PAD - 4.0 - back_width
+    let (shown, hidden) = toolbar_split(bar.w - reserve, back_width);
+    let mut room = bar.w - reserve - 2.0 * TOOL_PAD - 4.0 - back_width
         - tool_cost(Tool::More) - shown.iter().map(|&t| tool_cost(t)).sum::<f32>();
     let mut labelled = Vec::new();
     if labels {
@@ -1976,10 +1998,12 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut R
             let tools_bar = if look.assistant_bar.is_some() {
                 reserve_assistant_drawer(bar)
             } else { bar };
-            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels, look.not_spam);
+            let reserve = scope_room(p, m, look.scope.as_deref());
+            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels, look.not_spam, reserve);
             rd.geo.tools = buttons;
             rd.geo.hidden_tools = hidden;
             draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools, look.not_spam);
+            draw_scope(p, cols, m, &rd.geo.tools, tools_bar, look.scope.as_deref());
         }
         p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), cols.pal.line);
     }
@@ -2360,8 +2384,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     p.text(Face::Ui, m.text_small, cx0 + 10.0, subject_cy, &count, pal.muted, count_w - 10.0);
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
-        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels, look.not_spam);
+        let reserve = scope_room(p, m, look.scope.as_deref());
+        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels, look.not_spam, reserve);
         draw_tools(p, cols, m, &buttons, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools, look.not_spam);
+        draw_scope(p, cols, m, &buttons, bar, look.scope.as_deref());
         rd.geo.tools = buttons.into_iter().filter_map(|(t, r)| clip_to_view(to_screen(r), view).map(|r| (t, r))).collect();
         rd.geo.hidden_tools = hidden;
     }
@@ -3838,7 +3864,7 @@ mod tests {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let look = Look { toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
             pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-            blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose };
+            blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None };
         let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
             pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
         draw_pane(&mut p, &Colours::new(false), &Metrics::default(), area, rd, &look, &senders);
@@ -4300,6 +4326,7 @@ mod tests {
         };
         // newest first as listed: the newest and one older member unread, two read
         crate::mail::set_rows_for_test(true, vec![pay("n", 9, false), pay("u", 8, false), pay("r1", 7, true), pay("r2", 6, true)]);
+        crate::mail::list_rows();
         let thread = crate::mail::similar_thread("n").expect("one group of four");
         // the cards as the reader makes them from the group (`thread_web::cards_of`)
         let cards = crate::msgload::thread_rows("n", &thread).into_iter().zip(&thread).map(|(t, m)| tv::Card {
@@ -4426,7 +4453,7 @@ mod tests {
         let look = Look {
             toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: false, pointer_in: false,
             high_contrast: false, labels: false, quick_reply: false, blocked_tools: Vec::new(),
-            selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank,
+            selection_actions: [("", false); 5], not_spam: false, idle: Idle::Blank, scope: None,
         };
         let sender_look = crate::ui::senders::Look {
             access: crate::avatars::Access::read(),
@@ -4552,7 +4579,7 @@ mod tests {
                 let look = Look {
                     toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
                     pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-                    blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+                    blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
                 };
                 draw(&mut p, &cols, &m, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
             };
@@ -4624,7 +4651,7 @@ mod tests {
             let look = Look {
                 toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
                 pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
             };
             draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
         };
@@ -4697,7 +4724,7 @@ mod tests {
             let look = Look {
                 toolbar: ToolbarAt::Top, assistant_bar: None, back, focused: true,
                 pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose,
+                blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
             };
             draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(0.0, 0.0, w, h), rd, &look, &senders);
         };

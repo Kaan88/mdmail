@@ -499,6 +499,17 @@ pub struct Rx {
     pub menu_for: Vec<String>,
     pub menu_expand: bool,
     menu_threads: std::collections::HashMap<String, String>,
+    /// The similar-emails groups the menu's rows stood for when it opened (`mail::freeze`): its
+    /// action is refused if one grew, shrank or formed while the menu was up.
+    pub(super) menu_frozen: mail::Frozen,
+    /// The similar-emails group the reader stacks (its messages with their read state,
+    /// `mail::similar_state`): the stack follows the list when they change (`similar_follow`).
+    pub(super) group_shown: Option<Vec<(String, bool)>>,
+    /// Enter opened a group's row: the keyboard goes into its cards once they show.
+    pub(super) ring_on_open: Option<String>,
+    /// The list's loaded length when the folded rows asked for the next page by themselves
+    /// (`more_if_short`): asked once per length, so a page that does not advance stops it.
+    pub(super) auto_more_at: Option<(u64, usize)>,
     pub pressed_row: Option<String>,
     /// Override for demo automation to test the quick-action dwell without real sleeps.
     pub row_action_clock: Option<Instant>,
@@ -1442,10 +1453,9 @@ impl Shell {
             latest["id"] = json!(id);
             return earlier.iter().cloned().chain(std::iter::once(latest)).collect();
         }
-        // a similar-emails group: its members, stacked as a conversation (`crate::similar`)
-        if let Some(group) = mail::similar_thread(id) {
-            return group.into_iter().filter(|m| !self.demo_out.gone.contains(&crate::unified::same_source(id, m["id"].as_str().unwrap_or("")))).collect();
-        }
+        // a similar-emails group: its members as the list holds them, stacked as a conversation
+        // (`crate::similar`; the list is what a card's delete and its Undo change)
+        if let Some(group) = mail::similar_thread(id) { return group; }
         let Some(t) = mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from)) else { return Vec::new() };
         let mut v: Vec<Value> = self.mlist.rows.iter().filter_map(|r| mail::email(&r.id)).filter(|m| m["threadId"] == t.as_str())
             .flat_map(|m| crate::thread_rows::members(&m).cloned().collect::<Vec<_>>()).collect();
@@ -2189,6 +2199,22 @@ impl Shell {
             return cx.request_redraw_all();
         }
         let (flagged, unread, junk) = self.reader_tool_state();
+        // a similar-emails group open with the keyboard not on a card: the toolbar acts on the
+        // whole group, as its row does ("All 3" beside it)
+        if let Some((row, _)) = self.reader_group_scope() {
+            let whole = mail::row_view(&row);
+            let flagged = whole.as_ref().is_some_and(|m| crate::thread_rows::any_keyword(m, "$flagged"));
+            let unread = whole.as_ref().is_some_and(crate::thread_rows::unread);
+            match t {
+                Tool::Move => return self.open_picker_for(cx, vec![row], true),
+                Tool::Tag => { let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default(); return self.tag_menu_ids(cx, vec![row], true, (r.x, r.bottom())); }
+                _ => if let Some(Do::Mail(a)) = actions::tool_action(t, flagged, unread, junk) {
+                    let a = if t == Tool::Archive { SLOT.to_string() } else { a };
+                    self.act(cx, vec![row], &a, true);
+                    return;
+                },
+            }
+        }
         match t {
             Tool::Reply => self.compose(cx, Kind::primary_reply(), false),
             Tool::ReplyAll => self.compose(cx, Kind::alternate_reply(), false),
@@ -2230,21 +2256,27 @@ impl Shell {
             Action::Mail(a) => a,
             _ => return false,
         };
+        // in the reader with a similar-emails group open and the keyboard not on a card, the keys
+        // act on the whole group, as the toolbar does there ("All 3")
+        let group = if from_list { None } else { self.reader_group_scope().map(|(row, _)| row) };
         match action {
             "tag-menu" => {
                 let at = if from_list { self.pointer } else { self.reader.tool_rect(Tool::Tag).map(|r| (r.x, r.bottom())).unwrap_or(self.pointer) };
-                self.tag_menu(cx, from_list, at);
+                match group { Some(row) => self.tag_menu_ids(cx, vec![row], true, at), None => self.tag_menu(cx, from_list, at) }
                 return true;
             }
-            "move-menu" => { self.open_picker(cx, from_list); return true; }
+            "move-menu" => {
+                match group { Some(row) => self.open_picker_for(cx, vec![row], true), None => self.open_picker(cx, from_list) }
+                return true;
+            }
             _ => {}
         }
         match actions::action_do(action) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => {
-                let ids = self.targets(from_list);
+                let (ids, rows) = match group { Some(row) => (vec![row], true), None => (self.targets(from_list), from_list) };
                 let action = if a == "archive" && self.mail_action_folder() == mail::SEARCH { SLOT } else { &a };
-                self.act(cx, ids, action, from_list);
+                self.act(cx, ids, action, rows);
             }
             None => return false,
         }
@@ -2265,10 +2297,23 @@ impl Shell {
         }
     }
 
+    /// The whole similar-emails group the reader's toolbar and keys act on: its row and size, while
+    /// a group is open and the keyboard is not on one of its cards (then they act on that message).
+    pub(super) fn reader_group_scope(&self) -> Option<(String, usize)> {
+        let ring = self.reader.kb_focus && self.focus.is_focused(super::Fid::Reader);
+        group_scope(self.reader.similar, ring, || self.command_reader_id().and_then(mail::similar_row_of))
+    }
+
+    /// The label beside the reader's toolbar while a similar-emails group is open (`Look::scope`).
+    pub(super) fn reader_scope_label(&self) -> Option<String> {
+        scope_label(self.reader.similar && self.reader.conv.is_some(), self.reader_group_scope().map(|(_, n)| n))
+    }
+
     // ---------------- menus ----------------
 
     pub(super) fn set_menu_targets(&mut self, ids: Vec<String>, from_list: bool) {
         self.rx.menu_threads = if from_list { mail::menu_threads(&ids) } else { Default::default() };
+        self.rx.menu_frozen = if from_list { mail::freeze(&ids) } else { Default::default() };
         self.rx.menu_for = ids;
         self.rx.menu_expand = from_list;
     }
@@ -2302,8 +2347,10 @@ impl Shell {
     /// The rows of the message menu for `ids` (the body's menu appends them too, `window/body_ctx.rs`):
     /// Tag opens the tags beside it (a cascade), where it used to swap the menu for the tag menu.
     pub(super) fn message_menu_items(&self, ids: &[String], from_list: bool) -> Option<Vec<MarkedNode<Pick>>> {
-        // the menu's own message: the list's copy, or the open message only when it is that one
-        let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref())?;
+        // the menu's own message: the list's copy, or the open message only when it is that one;
+        // from the list, the row as a whole (a similar-emails group's every message, `row_view`),
+        // so the labels say what the action will do
+        let first = menu_message(ids, |i| if from_list { mail::row_view(i) } else { mail::email(i) }, self.rx.msg.as_deref())?;
         let flagged = if from_list { crate::thread_rows::any_keyword(&first, "$flagged") } else { first["keywords"]["$flagged"] == true };
         let unread = if from_list { crate::thread_rows::unread(&first) } else { first["keywords"]["$seen"] != true };
         let junk = self.acting_role(ids) == "junk";
@@ -2569,17 +2616,15 @@ impl Shell {
     /// message has the tag. A tick keeps the menu open. Then Create tag and Manage
     /// tags. The tag button's menu and the message menu's Tag submenu alike.
     pub(super) fn tag_rows(&self, ids: &[String], from_list: bool) -> Vec<MarkedItem<Pick>> {
-        // the list's copy, or the open message when it is that one (not in the list's copy)
-        let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref());
+        // the list's copy, or the open message when it is that one (not in the list's copy); from
+        // the list the row as a whole (`row_view`: a tag any member of a group has is ticked)
+        let first = menu_message(ids, |i| if from_list { mail::row_view(i) } else { mail::email(i) }, self.rx.msg.as_deref());
         let current = mail::view_login();
         let login = |id: &String| mail::owner(id).unwrap_or_else(|| current.clone());
         let owner = tag_owner(ids, &login);
         let defs = owner.as_deref().map(crate::tags::defs_for).unwrap_or_default();
-        // a similar-emails group's row: a tag any member has is ticked, as on a conversation row
-        let group = if from_list { ids.first().map(|id| mail::similar_row_members(id)).unwrap_or_default() } else { Vec::new() };
         let mut items: Vec<MarkedItem<Pick>> = defs.iter().map(|t| {
-            let on = if group.is_empty() { menu_has_tag(first.as_ref(), &t.id, from_list) }
-                else { group.iter().any(|m| menu_has_tag(Some(m), &t.id, true)) };
+            let on = menu_has_tag(first.as_ref(), &t.id, from_list);
             let a = format!("{}:{}", if on { "untag" } else { "tag" }, t.id);
             Item::new(Pick::Do(Cmd::Mail(a)), menu::escape_access(&crate::tags::full_path(&defs, t))).multi_check(on).inline_lead(menu::Lead::Dot(crate::tags::dot_rgb(&t.color)), crate::tags::DOT_PX)
         }).collect();
@@ -2591,6 +2636,7 @@ impl Shell {
     /// A tick row that keeps the menu open (the tag flyout): the action runs, the menu stays. The
     /// row's tick is what the press made of it (the menu turned it over): tagged when ticked.
     pub(super) fn menu_keep(&mut self, cx: &mut Cx<'_, Msg>, a: Pick) {
+        if self.menu_group_changed(cx) { return; }
         let ids = self.current_menu_targets();
         let mut ticked = None;
         if let Some(m) = self.menu.as_mut() {
@@ -2633,14 +2679,27 @@ impl Shell {
     /// ticked where the first one has the tag, and the row's id the press that turns it over. A
     /// Tag submenu opened again (it is made afresh from the menu's tree) shows the state too.
     pub(super) fn sync_tag_rows(&mut self) {
-        let first = menu_message(&self.current_menu_targets(), |i| mail::email(i), self.rx.msg.as_deref());
-        let Some(m) = self.menu.as_mut() else { return };
         let from_list = self.rx.menu_expand;
+        let first = menu_message(&self.current_menu_targets(), |i| if from_list { mail::row_view(i) } else { mail::email(i) }, self.rx.msg.as_deref());
+        let Some(m) = self.menu.as_mut() else { return };
         m.each_level(|lv| tick_tag_rows(lv, &|tag: &str| menu_has_tag(first.as_ref(), tag, from_list)));
+    }
+
+    /// Whether a list menu's rows no longer stand for the messages they did when it opened (a
+    /// similar-emails group grew, shrank or formed meanwhile): the status says so, and nothing is done.
+    fn menu_group_changed(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if !self.rx.menu_expand || mail::frozen_holds(&self.rx.menu_frozen) { return false; }
+        self.status = mail::GROUP_CHANGED.as_warning();
+        self.rx.last = "refused: the group changed".into();
+        cx.request_redraw_all();
+        true
     }
 
     /// A mail command chosen from a menu.
     pub(super) fn mail_cmd(&mut self, cx: &mut Cx<'_, Msg>, c: Cmd) {
+        // the commands that act on the rows the menu was opened for
+        let on_rows = matches!(c, Cmd::Mail(_) | Cmd::Move | Cmd::MoveTo { .. } | Cmd::CopyTo(_) | Cmd::NewTag | Cmd::Tag);
+        if on_rows && self.menu_group_changed(cx) { self.rx.menu_for.clear(); return; }
         let ids = self.current_menu_targets();
         self.rx.menu_for.clear();
         self.rx.menu_threads.clear();
@@ -3798,6 +3857,36 @@ mod web_start_failed_tests {
 
 /// The message a menu for `ids` describes (its star, read state, sender): the list's copy of the
 /// first, else the open message only when it is that very one (never another message's state).
+/// What the reader's toolbar and keys act on with a similar-emails group open (`similar`): the
+/// whole group (`group`, its row and size) unless the keyboard's ring is on a card (`ring`).
+fn group_scope(similar: bool, ring: bool, group: impl FnOnce() -> Option<(String, usize)>) -> Option<(String, usize)> {
+    if !similar || ring { return None; }
+    group()
+}
+
+/// The toolbar's scope label: "All 3" for the whole group, "This message" with the ring on a card;
+/// none outside a group.
+fn scope_label(stacked: bool, whole: Option<usize>) -> Option<String> {
+    stacked.then(|| whole.map_or_else(|| "This message".to_string(), |n| format!("All {n}")))
+}
+
+#[cfg(test)]
+#[test]
+fn a_group_open_in_the_reader_acts_on_the_scope_its_label_names() {
+    let row = || Some(("m6".to_string(), 3));
+    assert_eq!(group_scope(true, false, row), row(), "the list row or the reader without a ring: all 3");
+    assert_eq!(scope_label(true, Some(3)).as_deref(), Some("All 3"));
+    assert_eq!(group_scope(true, true, row), None, "the ring on a card: that message");
+    assert_eq!(scope_label(true, None).as_deref(), Some("This message"));
+    assert_eq!(group_scope(false, false, row), None, "no group open: the open message, as ever");
+    assert_eq!(scope_label(false, None), None);
+    // the toolbar and the reader's keys both go by that scope, as the label says
+    let src = include_str!("reading.rs");
+    let body = |name: &str| src.split(name).nth(1).unwrap().split("\n    pub(super) fn ").next().unwrap().to_string();
+    assert!(body("fn reader_tool(").contains("self.reader_group_scope()"));
+    assert!(body("fn mail_key(").contains("self.reader_group_scope()"));
+}
+
 pub(super) fn menu_message(ids: &[String], list: impl Fn(&str) -> Option<Value>, open: Option<&Value>) -> Option<Value> {
     let id = ids.first()?;
     list(id).or_else(|| open.filter(|m| m["id"].as_str() == Some(id.as_str())).cloned())

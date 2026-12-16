@@ -46,6 +46,14 @@ pub enum Hit {
     Heading(usize),
 }
 
+/// The new row of old row `i` across a rebuild: the row with its key, else (a similar-emails group
+/// that split or joined, or one that a message joined or left at either end, whose key changed)
+/// the row that now shows the message the old row opened, else any of the others it stood for.
+fn found_again(old_keys: &[String], old_members: &[Vec<String>], new_of: &HashMap<String, usize>, held: &HashMap<&str, usize>, i: usize) -> Option<usize> {
+    if let Some(&j) = old_keys.get(i).and_then(|k| new_of.get(k)) { return Some(j); }
+    old_members.get(i)?.iter().find_map(|id| held.get(id.as_str()).copied())
+}
+
 /// The key of a gap above the heading of a row's group (`HEAD` + the row's id).
 pub const HEAD: &str = "\u{0}head:";
 
@@ -303,12 +311,19 @@ impl MessageList {
         // at the top, or on the way there (a slide pending or running): new mail slides in
         let at_top = self.sections.clamp_scroll(self.sections.scroll) <= 0.0 || self.slide.is_some() || self.sliding;
         let old_ids: Vec<String> = self.rows.iter().map(Mail::list_key).collect();
+        // what each old row stood for (its message, then a similar-emails group's others)
+        let old_members: Vec<Vec<String>> = self.rows.iter().map(|r| std::iter::once(r.id.clone()).chain(r.similar.iter().cloned()).collect()).collect();
         self.layout(rows);
         let new_of: HashMap<String, usize> = self.rows.iter().enumerate().map(|(i, r)| (r.list_key(), i)).collect();
-        self.sel.remap(|i| old_ids.get(i).and_then(|id| new_of.get(id.as_str()).copied()));
+        let held: HashMap<&str, usize> = self.rows.iter().enumerate()
+            .flat_map(|(j, r)| std::iter::once(r.id.as_str()).chain(r.similar.iter().map(String::as_str)).map(move |id| (id, j))).collect();
+        let found = |i: usize| found_again(&old_ids, &old_members, &new_of, &held, i);
+        self.sel.remap(found);
         if self.sel.is_empty() { self.checking = false; }
         if let Some((id, off)) = place {
-            if let Some(&r) = new_of.get(id.as_str()) {
+            let again = new_of.get(id.as_str()).copied()
+                .or_else(|| old_ids.iter().position(|k| *k == id).and_then(|i| found_again(&old_ids, &old_members, &new_of, &held, i)));
+            if let Some(r) = again {
                 let to = self.sections.top(self.entry_of_row[r]) + off;
                 self.sections.scroll = self.sections.clamp_scroll(to);
                 // new mail above a list that sat at its top: the view stays on what it showed for
@@ -453,6 +468,11 @@ impl MessageList {
     }
 
     /// The view has come within `MORE_AHEAD` rows of the end of what is loaded.
+    /// All the rows fit in the view (it has a height): nothing to scroll, so a wheel never moves it.
+    pub fn fits(&self) -> bool {
+        self.sections.view > 0.0 && self.sections.clamp_scroll(f64::MAX) <= 0.0
+    }
+
     pub fn near_end(&self) -> bool {
         let last = self.visible_rows().last().copied();
         !self.rows.is_empty() && last.is_some_and(|l| l + MORE_AHEAD >= self.rows.len())
@@ -1243,6 +1263,18 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_list_that_fits_its_view_says_so_and_asks_for_more_by_itself() {
+        let rows = |n: usize| (0..n).map(|i| Mail { id: format!("m{i}"), ..Default::default() }).collect::<Vec<_>>();
+        let mut l = MessageList::new(78.0, 28.0);
+        l.replace(rows(3));
+        assert!(!l.fits(), "no view height yet: unknown");
+        l.set_view(600.0);
+        assert!(l.fits(), "three rows in 600 px: the wheel cannot move it (a folded first page)");
+        l.replace(rows(40));
+        assert!(!l.fits());
+    }
 
     #[test]
     fn pr65_21_hover_action_opacity_tracks_arming_in_every_layout() {

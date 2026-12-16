@@ -51,11 +51,36 @@ def run(exe, out, work, theme, private_desktop):
         time.sleep(0.5)
         shot("list")
 
+        send(f"select {GROUP}")
         send(f"open {GROUP}")
         conv = wait_for(lambda: json.loads(send("reader")).get("conv"), lambda c: c and len(c["cards"]) == 3, timeout=20)
         assert [k["open"] for k in conv["cards"]] == [False, False, True], conv
         time.sleep(1.0)
+        # the toolbar acts on the whole group while the list row has the keyboard: "All 3"
         shot("open")
+
+        # Enter goes into the cards: the toolbar and keys act on that message ("This message")
+        send("key Enter")
+        ring = wait_for(lambda: json.loads(send("thread ring")), lambda r: r["on"], timeout=10)
+        assert ring["on"], ring
+        time.sleep(0.5)
+        shot("enter-this-message")
+        # Escape goes back to the row, the group still open ("All 3" again)
+        send("key Escape")
+        wait_for(lambda: json.loads(send("thread ring")), lambda r: not r["on"], timeout=10)
+
+        # a card archived on its own: it leaves the row and the stack together
+        send("thread act 0 archive")
+        wait_for(shell, lambda s: [GROUP, 2] in s["list_similar"], timeout=10)
+        conv = wait_for(lambda: json.loads(send("reader")).get("conv"), lambda c: c and len(c["cards"]) == 2, timeout=10)
+        time.sleep(0.6)
+        shot("card-archived")
+        # and Undo brings it back to both
+        send("undo")
+        wait_for(shell, lambda s: [GROUP, 3] in s["list_similar"], timeout=10)
+        wait_for(lambda: json.loads(send("reader")).get("conv"), lambda c: c and len(c["cards"]) == 3, timeout=10)
+        time.sleep(0.6)
+        shot("card-undone")
 
         # a narrow window: the list alone; the group opens full width with Back, as a conversation
         send("back")

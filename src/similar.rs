@@ -14,8 +14,9 @@
 //!   a matching message arriving on top joins the group under it;
 //! - only single-message rows join: a conversation with replies stays its own row and splits a
 //!   group around it;
-//! - members share the account and, in views that mix folders (All mail, unified inboxes), the
-//!   folder; pinned rows and the unread-first section do not mix with the rest;
+//! - members share the account and, in views that mix folders (All mail, unified inboxes), a
+//!   folder that every member of the run is in; pinned rows and the unread-first section do not
+//!   mix with the rest;
 //! - only while the list is sorted by date and conversations are grouped (the switch is greyed
 //!   while "Group messages by conversation" is off), never in search results, Drafts or Sent,
 //!   and never for a draft or a message the user sent.
@@ -53,10 +54,18 @@ pub struct Key {
     pub zone: u8,
     /// The row's login and shared account (a unified list's rows carry it in their id).
     pub account: String,
-    /// The folders the message is in, sorted; empty in a one-folder view (all rows share it).
-    pub folders: Vec<String>,
+    /// The folders the message is in (sorted), in a view over several folders: a run's members
+    /// must all be in one of them (`runs`). None in a one-folder view (every row is in it).
+    pub folders: Option<Vec<String>>,
     pub sender: String,
     pub subject: String,
+}
+
+impl Key {
+    /// The same sender, subject, account and zone (the folders are the run's business).
+    fn matches(&self, other: &Key) -> bool {
+        self.zone == other.zone && self.account == other.account && self.sender == other.sender && self.subject == other.subject
+    }
 }
 
 /// The subject as the fold compares it: leading `Re:`, `Fwd:` and `Fw:` (any number, any case,
@@ -102,21 +111,40 @@ pub fn key(m: &Value, thread_size: usize, zone: u8, mixed_folders: bool, own: bo
     Some(Key {
         zone,
         account,
-        folders: if mixed_folders { folders_of(m) } else { Vec::new() },
+        folders: mixed_folders.then(|| folders_of(m)),
         sender,
         subject: subject_key(m["subject"].as_str().unwrap_or("")),
     })
 }
 
 /// The list's rows split into runs, in order: a run of two or more is a group, every other row
-/// is a run of one. Rows fold only with the row just before them (next to each other).
+/// is a run of one. Rows fold only with the row just before them (next to each other), and in a
+/// view over several folders only while one folder holds every member of the run (Inbox, then
+/// Inbox and Receipts, then Receipts: two runs, never one).
 pub fn runs(keys: &[Option<Key>]) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
+    // the folders every member of the current run is in (a mixed view)
+    let mut common: Option<Vec<String>> = None;
     for (i, k) in keys.iter().enumerate() {
-        let joins = i > 0 && k.is_some() && *k == keys[i - 1];
+        let prev = if i > 0 { keys[i - 1].as_ref() } else { None };
+        let joins = match (k, prev) {
+            (Some(k), Some(p)) if k.matches(p) => match (&k.folders, &common) {
+                (Some(f), Some(c)) => {
+                    let shared: Vec<String> = c.iter().filter(|x| f.contains(x)).cloned().collect();
+                    let ok = !shared.is_empty();
+                    if ok { common = Some(shared); }
+                    ok
+                }
+                _ => true,
+            },
+            _ => false,
+        };
         match out.last_mut() {
             Some(run) if joins => run.end = i + 1,
-            _ => out.push(i..i + 1),
+            _ => {
+                out.push(i..i + 1);
+                common = k.as_ref().and_then(|k| k.folders.clone());
+            }
         }
     }
     out
@@ -150,6 +178,11 @@ mod tests {
         assert_eq!(subject_key("Fwdx: a"), "fwdx: a");
         assert_eq!(subject_key("Ré: ünïcode"), "ré: ünïcode");
         assert_eq!(subject_key(""), "");
+        // with nothing after the prefixes the subject is empty: such mails still fold by sender
+        for empty in ["", "   ", "RE:", "Fwd: Re:"] { assert_eq!(subject_key(empty), "", "{empty:?}"); }
+        let rows: Vec<Value> = ["", "Re:", "Fwd: Re:  "].iter().enumerate()
+            .map(|(i, s)| m(&i.to_string(), "no.reply@pay.example.net", s)).collect();
+        assert_eq!(shape(&rows), [3]);
     }
 
     #[test]
@@ -218,7 +251,18 @@ mod tests {
         assert_eq!(mixed(&[p("a"), archived.clone(), p("c")]), 3);
         assert_eq!(mixed(&[p("a"), p("c")]), 1);
         // in a one-folder view the folder is the view's: not compared
-        assert_eq!(shape(&[p("a"), archived]), [2]);
+        assert_eq!(shape(&[p("a"), archived.clone()]), [2]);
+        // a run needs one folder that all its members are in, not the same folders: Inbox, then
+        // Inbox and Receipts fold; Receipts after them does not join (no folder holds all three)
+        let mut both = p("ab");
+        both["mailboxIds"] = json!({"inbox": true, "receipts": true});
+        let mut receipts = p("b");
+        receipts["mailboxIds"] = json!({"receipts": true});
+        let sizes = |rows: &[Value]| runs(&rows.iter().map(|r| key(r, 1, 0, true, false)).collect::<Vec<_>>()).iter().map(|r| r.len()).collect::<Vec<_>>();
+        assert_eq!(sizes(&[p("a"), both.clone(), receipts.clone()]), [2, 1]);
+        assert_eq!(sizes(&[receipts.clone(), both.clone(), p("a")]), [2, 1]);
+        assert_eq!(sizes(&[both.clone(), p("a"), p("c")]), [3], "Inbox holds all three");
+        assert_eq!(sizes(&[p("a"), archived, both]), [1, 1, 1]);
         // a pinned row (or the unread-first section) is a zone of its own
         let ks = vec![key(&p("a"), 1, 1, false, false), key(&p("b"), 1, 0, false, false), key(&p("c"), 1, 0, false, false)];
         assert_eq!(runs(&ks).iter().map(|r| r.len()).collect::<Vec<_>>(), [1, 2]);
