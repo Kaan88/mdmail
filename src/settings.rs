@@ -637,8 +637,8 @@ fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter()
 fn composing_desc(key: &str) -> Option<String> {
     Some(match key {
         "plainTextMode" => "Write and send plain text, including replies, forwards and signatures.".into(),
-        "smartGreetingsEnabled" => "Suggest greetings, sign-offs and frequently used text. Press Tab to accept a suggestion or Esc to dismiss it. Frequent text and counts are backed up with Device sync.".into(),
-        "spellCheck" => format!("Use {} in your writing language. Right-click a word for suggestions. Your dictionary and learned names are backed up with Device sync.", crate::platform::spell_engine_name()),
+        "smartGreetingsEnabled" => "Suggest greetings, sign-offs and frequently used text. Press Tab to accept a suggestion or Esc to dismiss it. Frequent text and counts are backed up when Device sync is on.".into(),
+        "spellCheck" => format!("Use {} in your writing language. Right-click a word for suggestions. Your dictionary and learned names are backed up when Device sync is on.", crate::platform::spell_engine_name()),
         "replyUnderMessage" => "Open replies and forwards below the original message.".into(),
         "replyIdentityMatch" => "Use configured addresses only, or also use other addresses on your own domains as catch-all aliases.".into(),
         "signatureNewMailEnabled" => "Insert the sending address\u{2019}s signature in new messages. To edit its text, open Your addresses in Account.".into(),
@@ -1958,16 +1958,18 @@ mod tests {
 
     #[test]
     fn rereview_42_09_compose_discloses_synced_completion_text_and_counts() {
-        let rows = Settings::load().schema_rows("composing");
+        // the words the Composing page shows (`composing_desc`), not the schema's
+        let rows = Settings::load().rows("composing", &Config::default(), &Account::default());
         let row = rows.iter().find(|row| row.key == crate::smart_compose::PREF).unwrap();
-        assert!(row.desc.contains("text") && row.desc.contains("counts") && row.desc.contains("device sync"));
+        let desc = row.desc.to_lowercase();
+        assert!(desc.contains("text") && desc.contains("counts") && desc.contains("when device sync is on"), "{}", row.desc);
     }
 
     #[test]
     fn review_42_05_spelling_setting_discloses_device_sync() {
-        let rows = Settings::load().schema_rows("composing");
+        let rows = Settings::load().rows("composing", &Config::default(), &Account::default());
         let row = rows.iter().find(|row| row.key == "spellCheck").unwrap();
-        assert!(row.desc.contains("device sync"), "{}", row.desc);
+        assert!(row.desc.to_lowercase().contains("when device sync is on"), "{}", row.desc);
     }
 
     #[test]

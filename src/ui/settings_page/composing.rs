@@ -71,8 +71,12 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
 /// Delete… asks before it deletes.
 pub(super) fn controls(row: &SettingRow) -> Option<RowControls> {
     row.key.strip_prefix(EDIT)?;
-    Some(RowControls::new().button(row.text.clone())
-        .more_items_full([Item::new((), "Delete\u{2026}").icon(icons::DELETE).danger()]))
+    Some(RowControls::new().button(row.text.clone()).more_items_full(menu_items()))
+}
+
+/// A template row's overflow menu: Delete… (item 0).
+fn menu_items() -> Vec<MarkedItem<usize>> {
+    vec![Item::new(0, "Delete\u{2026}").icon(icons::DELETE).danger()]
 }
 
 /// The Delete… item of a template's row: the shared delete dialog asks first.
@@ -104,24 +108,43 @@ fn icon(label: &str) -> Option<&'static str> {
     })
 }
 
-/// The section icons and the Advanced pills, over what the form drew.
+/// The template form's sections: the templates' own note above says where they are saved, so
+/// the page's storage notes are not repeated under them or on their fields.
+pub(super) fn trim_notes(sections: &mut std::collections::HashMap<String, catalog::Scope>,
+    rows: &mut std::collections::HashMap<String, catalog::Scope>) {
+    for label in ["Edit template", "New template"] {
+        sections.remove(&catalog::section_id(settings::page::COMPOSING, &row_of("section", String::new(), label, "", "")));
+    }
+    rows.retain(|key, _| !key.starts_with("server.tpl."));
+}
+
+/// The section icons and the Advanced pills, over what the form drew, clear of an open popup
+/// (`Page::draw_clear_of_popup`), so the headings keep their place while one is open.
 pub(super) fn draw(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
-    let clip = p.clip(body);
-    for (i, row) in page.rows.iter().enumerate() {
-        let Some(rect) = page.row_rect_of(i) else { continue };
-        if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
-        if row.kind == "section" {
-            let Some(glyph) = icon(&row.label) else { continue };
-            // the heading's own line (the toolkit's 19 px heading line; the description stays)
-            p.fill(Rect::new(rect.x, rect.y, rect.w, 19.0), pal.page);
-            let y = rect.y + 9.5;
-            p.icon(glyph, 16.0, rect.x + 8.0, y, pal.muted);
-            p.text(Face::Semibold, 14.0, rect.x + 23.0, y, &row.label, pal.text, (rect.w - 23.0).max(0.0));
-        } else if advanced(row) {
+    page.draw_clear_of_popup(p, body, |p, area| {
+        draw_headings(page, p, pal, area);
+        for (i, row) in page.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
+            let Some(rect) = page.row_rect_of(i) else { continue };
+            if rect.bottom() <= area.y || rect.y >= area.bottom() { continue; }
             advanced_pill(page, p, pal, i, row, rect);
         }
+    });
+}
+
+/// Distance from a heading's left edge to its title once the icon is drawn.
+pub(super) const TITLE_INSET: f32 = 23.0;
+
+fn draw_headings(page: &Page, p: &mut Painter, pal: &Palette, area: Rect) {
+    for (i, row) in page.rows.iter().enumerate().filter(|(_, row)| row.kind == "section") {
+        let Some(glyph) = icon(&row.label) else { continue };
+        let Some(rect) = page.row_rect_of(i) else { continue };
+        if rect.y + 19.0 <= area.y || rect.y >= area.bottom() { continue; }
+        // the heading's own line (the toolkit's 19 px heading line; the description stays)
+        p.fill(Rect::new(rect.x, rect.y, rect.w, 19.0), pal.page);
+        let y = rect.y + 9.5;
+        p.icon(glyph, 16.0, rect.x + 8.0, y, pal.muted);
+        p.text(Face::Semibold, 14.0, rect.x + TITLE_INSET, y, &row.label, pal.text, (rect.w - TITLE_INSET).max(0.0));
     }
-    p.restore(clip);
 }
 
 fn advanced_pill(page: &Page, p: &mut Painter, pal: &Palette, i: usize, row: &SettingRow, rect: Rect) {
@@ -311,8 +334,7 @@ mod tests {
         paint(&mut page, &mut gfx, w, h, false);
         let bmp_bounds = page.form.body_rect();
         let mut bmp = mdshared_text::Bitmap::new(w, h);
-        let items = vec![Item::new(0usize, "Delete\u{2026}").icon(icons::DELETE).danger()];
-        let mut menu = Menu::new_marked(items, more.right(), more.bottom() + 4.0, true);
+        let mut menu = Menu::new_marked(menu_items(), more.right(), more.bottom() + 4.0, true);
         menu.place_in(&mut Painter::new(&mut bmp, &mut gfx, 1.0), bmp_bounds);
         let delete = menu.row_rect(0);
         page.press(delete.cx(), delete.cy(), Mods::default(), 1);
@@ -377,6 +399,32 @@ mod tests {
         assert!(page.is_wrapped_help(&page.rows[head]));
     }
 
+    fn pixel(bmp: &mdshared_text::Bitmap, w: u32, x: i32, y: i32) -> [u8; 3] {
+        let i = (y as usize * w as usize + x as usize) * 4;
+        [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]
+    }
+
+    fn close(a: [u8; 3], b: [u8; 3], tol: u8) -> bool { a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= tol) }
+
+    /// The left edge of a heading's title: the first column of its 19 px line holding title ink.
+    fn title_x(bmp: &mdshared_text::Bitmap, w: u32, pal: &Palette, r: Rect) -> Option<i32> {
+        (r.x as i32..(r.x + 120.0) as i32).find(|&x| (r.y as i32 + 3..r.y as i32 + 17).any(|y| close(pixel(bmp, w, x, y), pal.text, 6)))
+    }
+
+    /// Icon ink: muted strokes in the 17 px square at the heading's start.
+    fn icon_ink(bmp: &mdshared_text::Bitmap, w: u32, pal: &Palette, r: Rect) -> usize {
+        (r.y as i32 + 1..r.y as i32 + 18).flat_map(|y| (r.x as i32..r.x as i32 + 17).map(move |x| (x, y)))
+            .filter(|&(x, y)| close(pixel(bmp, w, x, y), pal.muted, 12)).count()
+    }
+
+    /// Every heading's title start and icon ink, by label.
+    fn headings(page: &Page, bmp: &mdshared_text::Bitmap, w: u32, pal: &Palette) -> Vec<(String, Rect, Option<i32>, usize)> {
+        page.rows.iter().enumerate().filter(|(_, r)| r.kind == "section").filter_map(|(i, r)| {
+            let rect = page.row_rect_of(i)?;
+            Some((r.label.clone(), rect, title_x(bmp, w, pal, rect), icon_ink(bmp, w, pal, rect)))
+        }).collect()
+    }
+
     #[test]
     fn section_icons_and_advanced_pills_are_painted() {
         let _scope = settings::CacheScope::new();
@@ -385,21 +433,21 @@ mod tests {
         let pal = crate::ui::metrics::Colours::new(false).pal;
         let mut page = page();
         let bmp = paint(&mut page, &mut gfx, w, h, false);
-        let near = |x: i32, y: i32, rgb: [u8; 3], tol: u8| {
-            let i = (y as usize * w as usize + x as usize) * 4;
-            let px = [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]];
-            px.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= tol)
-        };
+        for (label, rect, title, ink) in headings(&page, &bmp, w, &pal) {
+            let title = title.unwrap_or_else(|| panic!("{label} has no title"));
+            if label == "Signatures" {
+                // no icon, as in the mockup: the toolkit's title at the column's edge
+                assert!(title <= rect.x as i32 + 6, "Signatures starts at the edge ({title})");
+                assert_eq!(ink, 0, "Signatures has no icon");
+            } else {
+                // only the overlay moves the title right of an icon; the icon's strokes are muted
+                assert!(title >= (rect.x + TITLE_INSET) as i32 - 1, "{label}'s title starts after its icon ({title} vs {})", rect.x);
+                assert!(ink >= 6, "{label} has its icon ({ink} muted pixels)");
+            }
+        }
+        let near = |x: i32, y: i32, rgb: [u8; 3], tol: u8| close(pixel(&bmp, w, x, y), rgb, tol);
         let any = |r: Rect, rgb: [u8; 3], tol: u8| (r.y as i32..r.bottom() as i32)
             .any(|y| (r.x as i32..r.right() as i32).any(|x| near(x, y, rgb, tol)));
-        for label in [TEMPLATES, "Writing", "Proofreading", "Replying", "Before sending"] {
-            let i = page.rows.iter().position(|r| r.kind == "section" && r.label == label).unwrap();
-            let r = page.row_rect_of(i).unwrap();
-            assert!(any(Rect::new(r.x, r.y + 1.0, 17.0, 17.0), pal.muted, 40), "{label} has its icon");
-        }
-        let signatures = page.rows.iter().position(|r| r.kind == "section" && r.label == "Signatures").unwrap();
-        let r = page.row_rect_of(signatures).unwrap();
-        assert!(!any(Rect::new(r.x, r.y + 1.0, 4.0, 17.0), pal.muted, 40), "Signatures has no icon, as in the mockup");
         for key in ADVANCED {
             let i = page.row_by_key(settings::page::COMPOSING, key).unwrap();
             let r = page.row_rect_of(i).unwrap();
@@ -407,6 +455,97 @@ mod tests {
                 + Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
             assert!(any(Rect::new(label_end + 9.0, r.cy() - 8.0, 12.0, 16.0), pal.on, 16), "{key} has its Advanced pill");
             assert!(!any(Rect::new(label_end + 2.0, r.cy() - 5.0, 4.0, 10.0), pal.on, 8), "{key}: the pill keeps clear of its label");
+        }
+    }
+
+    fn security_page() -> Page {
+        let mut page = Page::new(false, settings::Account { email: "mail@kweb.ovh".into(), ..Default::default() });
+        page.login = Some("mail@kweb.ovh".into());
+        let cache = server::demo_identities();
+        {
+            let mut k = cache.lock().unwrap();
+            k.demo = false;
+            k.account = "mail@kweb.ovh".into();
+            k.sec.checked = true;
+            k.sec.cap = Some(crate::security::CAPABILITIES[0]);
+            k.sec.password_session = true;
+            k.sec.api_keys_available = true;
+            k.sec.crypto_available = true;
+        }
+        page.srv = Some(cache);
+        assert!(page.open_id(settings::page::SECURITY));
+        page.server_ready = true;
+        page.load();
+        // a drop-down to open (the page has none of its own today)
+        let mut rows = page.rows.clone();
+        let at = rows.iter().position(|r| r.kind == "section" && r.label == "App passwords").unwrap() + 1;
+        rows.insert(at, SettingRow { kind: "select".into(), key: "test.choice".into(), label: "Choice".into(),
+            options: vec!["One".into(), "Two".into(), "Three".into(), "Four".into(), "Five".into()], ..Default::default() });
+        page.set_form_rows(rows);
+        page
+    }
+
+    /// `Page::draw_clear_of_popup`: with a drop-down or a template's menu open, every heading
+    /// clear of the popup keeps its title where it was and its icon, on Composing and on
+    /// Password & sign-in (whose overlay used to vanish with any popup).
+    #[test]
+    fn page_overlays_keep_their_place_while_a_popup_is_open() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = Gfx::new();
+        let (w, h) = (900u32, 2400u32);
+        let pal = crate::ui::metrics::Colours::new(false).pal;
+        for (name, opener) in [("composing", "writingLanguage"), ("composing", "server.tpl.edit:t1"), ("security", "test.choice")] {
+            let mut page = if name == "security" { security_page() } else { page() };
+            let closed = paint(&mut page, &mut gfx, w, h, false);
+            let before = headings(&page, &closed, w, &pal);
+            let i = page.row_by_key(page.tab_id(), opener).unwrap();
+            let fi = page.form_index(i).unwrap();
+            let target = if opener.starts_with("server.tpl.") { page.form.slot_rect(fi, Slot::More) } else { page.form.control_rect(fi) };
+            page.press(target.cx(), target.cy(), Mods::default(), 1);
+            page.release(target.cx(), target.cy());
+            assert!(page.dropdown_open(), "{opener} opens its popup");
+            let open = paint(&mut page, &mut gfx, w, h, false);
+            let cover = page.popup_cover(&mut Painter::new(&mut mdshared_text::Bitmap::new(w, h), &mut gfx, 1.0), page.form.body_rect())
+                .expect("a popup is open");
+            assert!(cover.w < page.form.body_rect().w, "{opener}: the popup's place is known");
+            let after = headings(&page, &open, w, &pal);
+            assert_eq!(before.len(), after.len());
+            let mut icons = 0;
+            for (b, a) in before.iter().zip(&after) {
+                let title = Rect::new(b.1.x, b.1.y, 240.0, 19.0);
+                let overlaps = title.x < cover.right() && cover.x < title.right() && title.y < cover.bottom() && cover.y < title.bottom();
+                if overlaps { continue; }
+                assert_eq!((&a.0, a.2), (&b.0, b.2), "{name}/{opener}: the {} heading's title moved", b.0);
+                assert!(a.3 >= b.3.saturating_sub(2), "{name}/{opener}: the {} heading lost its icon", b.0);
+                icons += usize::from(b.3 >= 6);
+            }
+            assert!(icons >= 2, "{name}/{opener}: headings with icons clear of the popup ({icons})");
+        }
+    }
+
+    #[test]
+    fn replying_still_finds_the_signature_rows() {
+        let _scope = settings::CacheScope::new();
+        let mut page = page();
+        page.search("replying");
+        for key in ["signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"] {
+            assert!(page.rows.iter().any(|r| r.key == key), "\"replying\" finds {key}");
+        }
+    }
+
+    #[test]
+    fn the_template_form_does_not_repeat_where_it_is_saved() {
+        let _scope = settings::CacheScope::new();
+        for synced in [false, true] {
+            Settings::put(crate::device_sync::ENABLED, Some(json!(synced)));
+            let mut page = page();
+            server::button("server.tpl.edit:t1", page.srv.as_ref().unwrap());
+            page.load();
+            let head = page.rows.iter().find(|r| r.kind == "section" && r.label == "Edit template").unwrap();
+            assert_eq!(page.section_desc(head), "", "synced={synced}");
+            assert!(page.scope_notes.keys().all(|k| !k.starts_with("server.tpl.")), "synced={synced}");
+            let templates = page.rows.iter().find(|r| r.kind == "section" && r.label == TEMPLATES).unwrap();
+            assert!(page.section_desc(templates).ends_with("Saved in your account\u{2019}s Inbox metadata."));
         }
     }
 }

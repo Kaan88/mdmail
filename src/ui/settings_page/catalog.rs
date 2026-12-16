@@ -191,7 +191,9 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "contacts.import" => &["vCard", "VCF"],
         "contacts.export" => &["vCard", "VCF"],
         "emailNotificationSound" | "calendarNotificationSound" => &["Audio", "Beep", "Chime", "Sounds"],
-        "signatureSeparatorEnabled" => &["RFC", "dashes", "separator"],
+        // Replying held the signature rows before Signatures was split off (round 3)
+        "signatureSeparatorEnabled" => &["RFC", "dashes", "separator", "Replying"],
+        "signatureNewMailEnabled" | "signatureReplyForwardEnabled" | "signaturePosition" => &["Replying"],
         "placeholderWarningEnabled" => &["TODO", "TBD", WARNINGS],
         "singleKeyShortcuts" => &["Ctrl", "Alt", "hotkeys"],
         "sendDelaySeconds" => &["Undo", WARNINGS],
