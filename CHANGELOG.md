@@ -8,7 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Windows: messages can now be drawn by Servo, the independent web engine written in Rust, built into mdmail. Turn it on in Settings > Reading > Message engine; the system engine stays the default, and mdmail goes back to it by itself if Servo can't start or stops. The installer is about 120 MB larger because it carries the engine.
-- Linux and macOS: Servo can draw messages too, chosen the same way in Settings > Reading > Message engine, with the system engine as the default and the fallback.
+- Linux and macOS: Servo can draw messages too, chosen the same way in Settings > Reading > Message engine, with the system engine as the default and the fallback. mdmail stops Servo in an orderly way when you quit.
 - Calendar: the event card puts the next step first: Join meeting and Copy link for online meetings, the room with Open in a map and Copy address for in-person ones. Accept, Maybe and Decline sit on the card with Undo, along with who organised it and who is coming; Edit, Duplicate and Delete move to a quiet row at the foot.
 - Tasks: the Tasks workspace fits the window. When there is no room for the list and the task side by side, the task opens on its own with Back, and the list keeps your place and marks the task you had open.
 - Mail: in a narrow window the open message stays open and takes the whole window, with Back to the list, instead of closing when the window gets too narrow for both.
