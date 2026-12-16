@@ -1105,10 +1105,11 @@ fn a_long_title_word_wraps_and_the_account_chooser_scrolls_with_the_header() {
     for (w, h, font) in [(1280u32, 480u32, "huge"), (1000, 480, "xx-large")] {
         let m = window_metrics(font);
         // a page of the selected account (the chooser names it beside the title) whose header
-        // leaves too little room for two rows: a long storage line
+        // leaves too little room for two rows: a storage line long enough for that in any face
         let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
         page.storage_statement = Some(catalog::StorageStatement { icon: crate::ui::icons::MONITOR,
-            text: "Kept on this computer for this account, and saved with the account's other settings when Sync between devices is on, so every installation shows the same calendars.".into() });
+            text: "Kept on this computer for this account, and saved with the account's other settings when Sync between devices is on, so every installation shows the same calendars, \
+                the same colours, the same reminders and the same working hours, whichever of your computers you open them on.".into() });
         let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
         let chooser = page.account_heading.chooser;
         if chooser.w == 0.0 || page.form_heading.together.is_none() { continue; }

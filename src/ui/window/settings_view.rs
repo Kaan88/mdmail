@@ -2319,7 +2319,14 @@ impl Shell {
                     return format!("ok {}", self.status);
                 }
                 let slot = test_key.map(|_| mdshared_ui::settings::Slot::Button).or_else(|| copy.map(|(_, slot)| slot));
-                let Some(r) = page.control_rect_of(i, slot) else { return "error control is not drawn".into(); };
+                // a control out of view is scrolled to first, as nav does: only a drawn one is pressed
+                let Some(r) = page.control_rect_of(i, slot) else {
+                    if page.reveal_control_of(i, slot) {
+                        cx.request_redraw_all();
+                        return "error not in view: scrolled to it, try again after a frame".into();
+                    }
+                    return "error control is not drawn".into();
+                };
                 let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
                 let b = page.release(r.cx(), r.cy());
                 self.settings_act(cx, a);

@@ -180,10 +180,13 @@ pub(super) mod tests {
     }
 
     fn paint(page: &mut Page, gfx: &mut Gfx, w: u32, h: u32, dark: bool) -> mdshared_text::Bitmap {
-        let pal = crate::ui::metrics::Colours::new(dark).pal;
+        paint_with(page, gfx, w, h, &crate::ui::metrics::Colours::new(dark).pal)
+    }
+
+    fn paint_with(page: &mut Page, gfx: &mut Gfx, w: u32, h: u32, pal: &Palette) -> mdshared_text::Bitmap {
         let mut bmp = mdshared_text::Bitmap::new(w, h);
         bmp.clear(pal.page);
-        page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), &pal,
+        page.draw_page(&mut Painter::new(&mut bmp, gfx, 1.0), pal,
             Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
         bmp
     }
@@ -377,7 +380,9 @@ pub(super) mod tests {
         let _scope = settings::CacheScope::new();
         let mut gfx = crate::ui::settings_page::test_gfx();
         let mut page = page();
-        paint(&mut page, &mut gfx, 520, 480, false);
+        // the page the smallest window (520×480) leaves (`window_tests`): narrow enough that the
+        // templates line wraps in any face, where a narrow one fits it in a 520 px page
+        paint(&mut page, &mut gfx, 415, 391, false);
         for key in ["smartGreetingsEnabled", "spellCheck", "placeholderWarningEnabled", "signaturePosition", "signatureSeparatorEnabled"] {
             let i = page.row_by_key(settings::page::COMPOSING, key).unwrap();
             assert_eq!(page.rows[i + 1].kind, "wrapped-help", "{key} wraps its help");
@@ -422,12 +427,18 @@ pub(super) mod tests {
         let pal = crate::ui::metrics::Colours::new(false).pal;
         let mut page = page();
         let bmp = paint(&mut page, &mut gfx, w, h, false);
+        // the same page with its muted ink the page's colour: what differs is what was drawn in
+        // that ink (a title's anti-aliased edges can be the muted grey too, as in the unhinted
+        // face macOS draws, and stay)
+        let bare = paint_with(&mut page, &mut gfx, w, h, &Palette { muted: pal.page, ..pal });
+        let muted_ink = |r: Rect| (r.y as i32 + 1..r.y as i32 + 18).flat_map(|y| (r.x as i32..r.x as i32 + 17).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(&bmp, w, x, y) != pixel(&bare, w, x, y)).count();
         for (label, rect, title, ink) in headings(&page, &bmp, w, &pal) {
             let title = title.unwrap_or_else(|| panic!("{label} has no title"));
             if label == "Signatures" {
                 // no icon, as in the mockup: the toolkit's title at the column's edge
                 assert!(title <= rect.x as i32 + 6, "Signatures starts at the edge ({title})");
-                assert_eq!(ink, 0, "Signatures has no icon");
+                assert_eq!(muted_ink(rect), 0, "Signatures has no icon");
             } else {
                 // only the overlay moves the title right of an icon; the icon's strokes are muted
                 assert!(title >= (rect.x + TITLE_INSET) as i32 - 1, "{label}'s title starts after its icon ({title} vs {})", rect.x);
@@ -485,7 +496,8 @@ pub(super) mod tests {
     /// `Page::draw_clear_of_popup`: with a drop-down or a template's menu open, every heading
     /// clear of the popup keeps its title where it was and its icon, on Composing, on
     /// Password & sign-in (whose overlay used to vanish with any popup), and on Message list and
-    /// Reading.
+    /// Reading. Message list opens "Delete action": its three long choices are a drop-down in any
+    /// face, where the two of the search scope are segments in a narrow one (macOS's).
     #[test]
     fn page_overlays_keep_their_place_while_a_popup_is_open() {
         let _scope = settings::CacheScope::new();
@@ -493,7 +505,7 @@ pub(super) mod tests {
         let (w, h) = (900u32, 2400u32);
         let pal = crate::ui::metrics::Colours::new(false).pal;
         for (name, opener) in [("composing", "writingLanguage"), ("composing", "server.tpl.edit:t1"), ("security", "test.choice"),
-            (settings::page::MESSAGE_LIST, "searchDefaultScope"), (settings::page::READING, "markAsReadDelay")] {
+            (settings::page::MESSAGE_LIST, "deleteAction"), (settings::page::READING, "markAsReadDelay")] {
             let mut page = match name {
                 "security" => security_page(),
                 "composing" => page(),

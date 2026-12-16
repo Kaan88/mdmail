@@ -284,7 +284,9 @@ mod tests {
 
                         // nothing is cut short: a label, a help line and a choice either fit their row or wrap
                         let mut measure = mdshared_text::Bitmap::new(1, 1);
-                        let mut mp = Painter::new(&mut measure, &mut gfx, 1.0);
+                        // at the page's scale: text is measured and drawn there, and a font with
+                        // size-dependent tracking (macOS's) is not as wide at 1.5x as 1.5 times its width at 1x
+                        let mut mp = Painter::new(&mut measure, &mut gfx, zoom);
                         for (i, row) in page.rows.iter().enumerate() {
                             if !matches!(row.kind.as_str(), "toggle" | "select" | "text") { continue; }
                             let Some(fi) = page.form_index(i) else { continue };
@@ -360,7 +362,9 @@ mod tests {
         let mut page = page(settings::page::READING);
         render(&mut page, &mut gfx, Rect::new(0.0, 0.0, 1000.0, 800.0), 1000, 800, &Metrics::DEFAULT, &pal);
         assert!(page.wrapped_for("mailAttachmentAction").is_none_or(|l| l.label_rows == 0), "wide: one line");
-        render(&mut page, &mut gfx, Rect::new(0.0, 0.0, 520.0, 480.0), 520, 480, &Metrics::DEFAULT, &pal);
+        // the page the smallest window (520×480) leaves (`window_tests`): too narrow for the
+        // label beside the segments in any face, where a narrow one fits both in a 520 px page
+        render(&mut page, &mut gfx, Rect::new(0.0, 0.0, 415.0, 391.0), 415, 391, &Metrics::DEFAULT, &pal);
         // narrow: the label goes above its choice unless it fits beside it (a wider interface
         // font turns the segments into a drop-down, which leaves the label its room); never cut
         let i = page.row_by_key(settings::page::READING, "mailAttachmentAction").unwrap();

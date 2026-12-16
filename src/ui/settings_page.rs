@@ -3539,6 +3539,17 @@ impl Page {
         (rect.w > 0.0 && rect.h > 0.0 && self.form.body_rect().contains(rect.cx(), rect.cy())).then_some(rect)
     }
 
+    /// Scrolls the form as far as needed to bring row `i`'s control (or `slot`) into view, for
+    /// a probe's press; false while the control is not laid out yet, or already in view.
+    pub(super) fn reveal_control_of(&mut self, i: usize, slot: Option<Slot>) -> bool {
+        let Some(fi) = self.form_index(i) else { return false };
+        let rect = slot.map_or_else(|| self.form.control_rect(fi), |slot| self.form.slot_rect(fi, slot));
+        let body = self.form.body_rect();
+        if rect.w <= 0.0 || rect.h <= 0.0 || body.h <= 0.0 { return false; }
+        let dy = reveal_delta(rect, body);
+        dy != 0.0 && self.wheel(body.cx(), body.cy(), dy)
+    }
+
     pub(super) fn security_action_done(&mut self, key: &str) {
         if let Some(field) = security::field_after(key) { self.reveal_form_control(field.into()); }
     }
@@ -4475,7 +4486,9 @@ impl Page {
                 let forced_segments = key == "density";
                 let forced_dropdown = self.tab_id() == settings::page::COMPOSING && composing::DROPDOWNS.contains(&key);
                 let natural_dropdown = !forced_segments && (row.options.len() > 4 || segments > 330.0);
-                let dropdown = select && (forced_dropdown || natural_dropdown || segments + 32.0 > width || key == "readReceiptResponse");
+                // the segments and their 4 px frame inside the row's padding, in the card's 1 px edges
+                let segments_fit = segments + 4.0 <= width - 2.0 - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X;
+                let dropdown = select && (forced_dropdown || natural_dropdown || !segments_fit || key == "readReceiptResponse");
                 let control = if dropdown { dropdown_w } else if select { segments + 4.0 }
                     else if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
                 let indent = if catalog::dependency(key).is_some() { 16.0 } else { 0.0 };

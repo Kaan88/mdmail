@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings: a choice shown as buttons, such as Reading width on Accessibility in a small window with large text on macOS, no longer runs past the edge of its box; when the buttons do not fit inside it, the choice is a drop-down.
+
 ## 0.17.0 — 2026-12-16
 
 Every Settings page in the new look, with its sections in white boxes; Settings always asks before unsaved work is dropped; and runs of similar notifications from one sender show as one row.

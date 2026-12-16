@@ -770,8 +770,11 @@ mod tests {
         let mut page = sample_page();
         page.ai_form.as_mut().unwrap().set_key("openai", "sk-synthetic-test-value");
         page.load();
-        render(&mut page, 1280, 800, false);
-        render(&mut page, 1280, 800, false);
+        // a window where the details column leaves the help too little room beside the field in
+        // any face (at 1280 px the shorter "macOS Keychain" note fits there in a narrow one, and stays)
+        render(&mut page, 1100, 800, false);
+        render(&mut page, 1100, 800, false);
+        assert!(page.ai_split.wide);
         let i = page.row_by_key("ai", &ai::conn_key("openai", "key")).unwrap();
         let fi = page.form_index(i).unwrap();
         assert!(matches!(page.form.rows()[fi], mdshared_ui::settings::Row::Text { secret: true, .. }), "drawn as dots, never copied");
