@@ -518,6 +518,19 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
 /// (`ui::webview::servo::ENGINE_KEY` reads it).
 pub const MESSAGE_ENGINE_KEY: &str = "desktop.messageEngine";
 
+/// Whether Reading offers the message engine choice: builds with the Servo reader. A test on
+/// this thread can turn it on to check the row in other builds.
+pub(crate) fn offers_message_engine() -> bool {
+    #[cfg(test)]
+    if OFFER_ENGINE_IN_TEST.with(std::cell::Cell::get) { return true; }
+    cfg!(feature = "servo-reader")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OFFER_ENGINE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Appearance > Colour: the key of the accent choice, and its custom colour.
 pub const ACCENT_KEY: &str = "accent";
 pub const ACCENT_CUSTOM_KEY: &str = "accentCustom";
@@ -601,7 +614,7 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     (crate::calendar::VIEW_MODE_KEY, "Calendar opens in", "The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too."),
     ("density", "Density", "Spacing in mail, contacts, files and the calendar agenda."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
-    ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
+    ("mvInboxType", "Inbox type", "Show your newest unread messages above the rest of the Inbox."),
     ("plainTextMode", "Plain text only", "Replies and forwards go out as plain text too, with the original as \"> \" lines, and signatures are edited as plain text. New messages are written and sent as plain text, without the formatting toolbar."),
     ("replyUnderMessage", "Replies under the message", "A reply or forward opens in the reading pane below its message, which folds to one line above it. When off, it takes the whole reading pane, like a new message."),
     ("underlineLinks", "Underline links", "Underlines links in messages, so they don't depend on colour."),
@@ -612,12 +625,12 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),
     ("plainTextFont", "Plain text mail font", "For messages sent without formatting."),
     ("a11y.reset", "Reset accessibility settings", "Puts every setting on this page back to its default, including Text size and the confirmations. Do not disturb is not changed."),
-    ("groupListByDate", "Group by date", "Shows messages under date headers such as Today, Yesterday and Last week, while the list is sorted by date."),
+    ("groupListByDate", "Group by date", "Show messages under date headers such as Today, Yesterday and Last week. Only applies while the list is sorted by date."),
     // Bulwark's Email tags > Nested tags (S-nestedTags): mdmail lists the tags in the sidebar
     ("nestedTags", "Show tags as a tree", "Nest tags underneath other tags, as Work/Clients under Work. Parents open and close like folders; one that is not a tag itself is a heading."),
     // Bulwark's is a note of the server's policy; here mdmail deletes, by `retention`'s rules
-    ("retentionTrashDays", "Trash retention (days)", "Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Trash keeps its mail until your server removes it."),
-    ("retentionJunkDays", "Spam retention (days)", "Messages in Spam longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Spam keeps its mail until your server removes it."),
+    ("retentionTrashDays", "Trash retention (days)", "Delete older messages permanently after you confirm for this account. Leave blank or enter 0 to turn off mdmail’s cleanup."),
+    ("retentionJunkDays", "Spam retention (days)", "Delete older Spam permanently after you confirm for this account. Leave blank or enter 0 to turn off mdmail’s cleanup."),
 ];
 
 /// The Text size option a stored value shows: Bulwark's older "extra-large" is "x-large" (the same
@@ -828,17 +841,19 @@ const APPEARANCE: [Group; 7] = [
     ("Shape", "Set menu shadow.", &["menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
-const MESSAGE_LIST: [Group; 4] = [
+const MESSAGE_LIST: [Group; 5] = [
     ("Display", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
-    ("Quick actions", "Choose the buttons shown when you point at a message.", &["hoverAction:", "hoverActionsMode", "hoverActionsCorner"]),
-    ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
+    ("Quick actions", "Choose the buttons that appear when you point at a message.", &["hoverAction:", "hoverActionsMode", "hoverActionsCorner"]),
+    ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk"]),
+    // Advanced (Settings > Message list hides it while "Show advanced settings" is off)
+    ("Retention", "Your server may have a separate retention policy.", &["retentionTrashDays", "retentionJunkDays"]),
     ("Loading & search", "", &["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"]),
 ];
 const READING: [Group; 4] = [
     ("Opening messages", "", &["markAsReadDelay", "markReadOnReply", "returnToListAfterAction"]),
     ("Message display", "", &["messageSpacing", "emailAlwaysLightMode"]),
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
-    ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
+    ("Downloads", "Set filename rules for saving messages and attachments, and what happens after exporting a message.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
 ];
 const COMPOSING: [Group; 4] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled"]),
@@ -1640,8 +1655,8 @@ impl Settings {
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
                 // the opt-in Servo reader (feature `servo-reader`)
-                if tab == "reading" && cfg!(feature = "servo-reader") {
-                    out.push(row("section", "", "Message engine", "What draws messages. Servo is built into mdmail; it is new, so some messages may look different. A change applies when mdmail starts again."));
+                if tab == "reading" && offers_message_engine() {
+                    out.push(row("section", "", "Message engine", "What draws messages. Servo is built into mdmail and still new, so some messages may look different. Restart mdmail after changing the engine."));
                     let servo = self.prefs.get(MESSAGE_ENGINE_KEY).and_then(Value::as_i64) == Some(1);
                     let desc = if cfg!(windows) {
                         "System uses Microsoft Edge WebView2. While a screen reader runs, messages use the system engine."
@@ -2041,7 +2056,7 @@ mod tests {
         let t = rows.iter().find(|r| r.key == "retentionTrashDays").unwrap();
         assert_eq!(t.label.as_str(), "Trash retention (days)");
         assert_eq!(t.text.as_str(), "30");
-        assert!(t.desc.starts_with("Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here"), "{}", t.desc);
+        assert!(t.desc.starts_with("Delete older messages permanently after you confirm for this account."), "{}", t.desc);
         let j = rows.iter().find(|r| r.key == "retentionJunkDays").unwrap();
         assert_eq!(j.label.as_str(), "Spam retention (days)");
         assert_eq!(j.text.as_str(), "");

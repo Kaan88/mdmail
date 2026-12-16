@@ -31,6 +31,7 @@ pub(in crate::ui) mod calendar;
 mod catalog;
 pub(crate) mod contacts;
 mod filters;
+mod list_reading;
 pub(crate) mod folders;
 mod security;
 pub(crate) mod vacation;
@@ -80,6 +81,7 @@ fn quantity_setting(key: &str) -> bool {
         | "fontSize" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
         | "mvUnreadSectionSize" | "emailsPerPage" | "markAsReadDelay" | "sendDelaySeconds"
         | "defaultEventLength" | "calendarDayStartHour" | "calendarDayEndHour" | "calendarHoverPreview")
+        || list_reading::choice_setting(key)
 }
 
 fn choice_index(row: &SettingRow) -> usize {
@@ -604,9 +606,9 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::DESKTOP => "Starting and closing, and opening mail and calendar links in mdmail.",
         settings::page::APPEARANCE => "Customise the look and feel of mdmail.",
         settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
-        settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
+        settings::page::MESSAGE_LIST => "Choose how messages appear, what actions are available and where searches start.",
         settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
-        settings::page::READING => "Opening messages, attachments and downloads.",
+        settings::page::READING => "Choose how messages open, display and save to files.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
         settings::page::VACATION => "Set an automatic reply and forward mail while you’re away.",
@@ -1225,6 +1227,7 @@ impl Page {
                 settings::page::FOLDERS => folders::hide_advanced(&mut rows),
                 settings::page::VACATION => vacation::hide_advanced(&mut rows),
                 settings::page::CALENDAR => calendar::hide_advanced(&mut rows),
+                id if list_reading::handles(id) => list_reading::hide_advanced(&mut rows),
                 _ => {}
             }
         }
@@ -1499,6 +1502,7 @@ impl Page {
             settings::page::VACATION => vacation::COLUMN,
             settings::page::CALENDAR => calendar::COLUMN,
             settings::page::FILTERS => filters::COLUMN,
+            id if list_reading::handles(id) => list_reading::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -3860,6 +3864,7 @@ impl Page {
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
         if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
+        if list_reading::handles(self.tab_id()) && !self.dropdown_open() { list_reading::draw_sections(self, p, pal, body); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, self.window_rect(super::caret::clip(r, body))); }
@@ -3889,6 +3894,7 @@ impl Page {
     }
 
     fn quantity_dropdown_width(&self, p: &mut Painter, width: f32) -> Option<f32> {
+        if list_reading::handles(self.tab_id()) { return list_reading::dropdown_width(p, &self.rows, width); }
         let widest = self.rows.iter().filter(|r| r.kind == "select" && quantity_setting(&r.key))
             .flat_map(|r| &r.options).map(|s| p.measure(Face::Ui, 13.0, s).ceil() + DROPDOWN_CHROME).reduce(f32::max)?;
         let standard = if self.tab_id() == settings::page::CALENDAR { (width - 85.0).clamp(40.0, 200.0) } else { 200.0 };
@@ -3899,6 +3905,7 @@ impl Page {
         matches!(self.tab_id(), settings::page::ACCOUNT | settings::page::SECURITY
             | settings::page::FOLDERS | settings::page::VACATION | settings::page::CALENDAR
             | settings::page::CONTACTS | settings::page::FILTERS)
+            || list_reading::handles(self.tab_id())
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
@@ -4003,6 +4010,7 @@ impl Page {
                 settings::page::AI if width < 480.0 && !key.is_empty() && key != ai::TAB
                     && (!self.ai_split.wide || Self::in_ai_details_form(row))
                     && (key == AI_MEMORY_NOTE || matches!(row.kind.as_str(), "button" | "textarea" | "text" | "password" | "toggle" | "select" | "memory-note" | "model")) => true,
+                _ if list_reading::handles(self.tab_id()) => return list_reading::wrap_row(self, p, row, fi, width),
                 _ if boxed_page => return self.wrap_boxed_help(p, row, fi),
                 _ => return None,
             };
