@@ -30,16 +30,10 @@ pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
     rows.retain(|row| !advanced(row));
 }
 
-/// The page's rows as the mockup shows them. "Available when Sync between devices is on." is said
-/// only by a row that is unavailable, and, outside a search, a section left with no rows (Devices
-/// before the first sync, Device sync without a settings store) goes with its heading.
-pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, disabled: &std::collections::HashSet<String>, searching: bool) {
-    for row in rows.iter_mut().filter(|row| !disabled.contains(&row.key)) {
-        let Some((_, reason)) = catalog::dependency(&row.key) else { continue };
-        if let Some(rest) = row.desc.strip_prefix(reason) {
-            row.desc = rest.trim_start().to_string();
-        }
-    }
+/// The page's rows as the mockup shows them: outside a search, a section left with no rows
+/// (Devices before the first sync, Device sync without a settings store) goes with its heading.
+/// ("Available when Sync between devices is on." is said only by an unavailable row: `Page::load`.)
+pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, searching: bool) {
     if searching { return; }
     let mut keep = vec![true; rows.len()];
     for (i, _) in rows.iter().enumerate().filter(|(_, row)| row.kind == "section") {
@@ -142,25 +136,10 @@ fn icon(label: &str) -> Option<&'static str> {
 
 /// Section headings as the mockup draws them: the icon before the title, and the Advanced tag
 /// after "This device only". The form has drawn the heading already; this paints its title line
-/// again. They look the same while a drop-down is open: only the open menu's own area is left
-/// alone, so the menu stays on top.
+/// again. They look the same while a drop-down is open: only what the open menu may cover is left
+/// alone (`Page::draw_clear_of_popup`), so the menu stays on top.
 pub(super) fn draw_sections(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
-    if !page.dropdown_open() { return draw_headings(page, p, pal, body); }
-    // no menu this page knows of: leave the headings as the form drew them rather than paint over it
-    let Some(menu) = page.choice_popup_rect(p, body) else { return };
-    let menu = menu.inset(-p.px());
-    let left = menu.x.clamp(body.x, body.right());
-    let right = menu.right().clamp(body.x, body.right());
-    let top = menu.y.clamp(body.y, body.bottom());
-    let bottom = menu.bottom().clamp(body.y, body.bottom());
-    for band in [
-        Rect::new(body.x, body.y, body.w, top - body.y),
-        Rect::new(body.x, bottom, body.w, body.bottom() - bottom),
-        Rect::new(body.x, top, left - body.x, bottom - top),
-        Rect::new(right, top, body.right() - right, bottom - top),
-    ] {
-        if band.w > 0.0 && band.h > 0.0 { draw_headings(page, p, pal, band); }
-    }
+    page.draw_clear_of_popup(p, body, |p, area| draw_headings(page, p, pal, area));
 }
 
 fn draw_headings(page: &Page, p: &mut Painter, pal: &Palette, area: Rect) {
