@@ -363,6 +363,8 @@ struct View {
 }
 
 struct Engine {
+    /// Dropped before `servo` so every WebView is gone before Servo tears down.
+    views: HashMap<u64, View>,
     servo: Servo,
     host: abi::Host,
     queue: Queue,
@@ -371,7 +373,6 @@ struct Engine {
     free_contexts: Vec<Rc<SoftwareRenderingContext>>,
     quarantined: Vec<Rc<SoftwareRenderingContext>>,
     allocated_contexts: usize,
-    views: HashMap<u64, View>,
     next: u64,
     tokens: u64,
 }
@@ -486,18 +487,32 @@ pub fn start(host: abi::Host) -> bool {
     servo.set_delegate(Rc::new(GlobalDelegate));
     ENGINE.with(|e| {
         *e.borrow_mut() = Some(Engine {
+            views: HashMap::new(),
             servo,
             host,
             queue: Rc::default(),
             free_contexts: Vec::new(),
             quarantined: Vec::new(),
             allocated_contexts: 0,
-            views: HashMap::new(),
             next: 1,
             tokens: 0,
         })
     });
     true
+}
+
+/// Drops all remaining views and shuts down Servo on this thread.
+///
+/// Idempotent: calling when Servo was never started or already stopped is a no-op.
+pub fn stop() {
+    let gone = ENGINE.with(|e| e.try_borrow_mut().ok().and_then(|mut e| e.take()));
+    if let Some(mut engine) = gone {
+        // the rendering contexts outlive Servo: its painters still use them while it shuts down
+        let contexts: Vec<_> = engine.views.values().map(|v| v.context.clone()).collect();
+        engine.views.clear();
+        drop(engine);
+        drop(contexts);
+    }
 }
 
 pub fn spin() {

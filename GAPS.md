@@ -115,6 +115,17 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Owner todos (2026-12-16)
+
+- **White boxes on the redesigned Settings pages** (owner: in 0.16.0). The redesigned pages read better, but the boxes of
+  the older pages, such as Appearance, look better: each section's rows sit in one white, rounded,
+  outlined box, with dividers across its full width. On Account and Password & sign-in most sections
+  are bare rows between lines on the page background, and the boxes that exist are not white. Use the
+  Appearance box for every section of every redesigned page, and keep the redesign's content, order
+  and left-aligned column. The same screenshots show things to fix with it on Account: the buttons
+  beside the selected account's heading and beside "Your name" both say the email address, the bare
+  rows sit 10 px in from the headings, and the account cards touch the next heading.
+
 ## Owner todos (2026-12-14)
 
 - **Copying a masked address says "Saving…" and "Saved".** In Settings > Password & sign-in > Masked
@@ -275,7 +286,7 @@ planned, or delete it:
   the window narrows, ~~combined mailboxes in their own group~~ (done: `fx-mail-sidebar-groups`, #77), ~~a meeting card built around the next action~~
   (done in 0.16.0, `docs/mockups/fx-cal-meeting-card.html`, #79), a Tasks
   workspace that fits the window, Compose in a window of its own, pictures and code in the body, the smallest
-  compose window, AI approval in a narrow window, and where settings are stored.
+  compose window, ~~AI approval in a narrow window~~ (done: `fx-assistant-approval-compact`, #90), and where settings are stored.
   - Done in 0.16.0 (#80): **A Tasks workspace that fits the window** (`docs/mockups/fx-tasks-responsive.html`). Two panes
     when the list keeps 324 px beside the 340 px detail, otherwise a single detail view with Back; in lists narrower
     than 440 px (scaled with text size) the due date chip and High-priority flag move to a second line under the title;
@@ -296,6 +307,8 @@ planned, or delete it:
 
 ## Later (0.16.0 reviews, 2026-12-14)
 
+- **Stopping Servo at quit (#101 review):** if Servo takes longer than 3 s to stop, mdmail still exits through the library's C++ destructors, so the old Linux crash could return (`src/ui/mod.rs:175`); the last `join()` has no time limit (`src/ui/webview/servo.rs:1123`); `stop()` hides a panic during teardown (`engines/servo/src/lib.rs:30`); the twenty-card engine test does not call `stop`, and the child-process test has no deadline.
+- **macOS Cmd+Q skips the normal quit (#101 review):** the system menu's Quit calls `terminate:` directly, past mdmail's own quit steps. Check whether a draft, a settings change or a queued write can be lost, and route it through the normal quit.
 - **Servo reader (#73 review r2):** the 15 s start-up timeout can switch Servo off for the session if a slow shell becomes ready just after it fires (`src/ui/webview/win_servo.rs:221`); the status probe can still say "starting" after the view failed (`src/ui/webview/servo.rs:154`); the teardown test may drop the view before its first load (`engines/servo/tests/engine.rs:187`); the bench times the first message after `open` returns, leaving out Servo's start-up, and labels runs by the requested engine (`tools/servo-desktop-check.py:843`, `:845`). Drag-select copy fails in the desktop check on both engines.
 - **Narrow reader (#76 review r4):** reopening a kept conversation can apply a stale read mark to a card from another folder (`src/ui/window.rs:2748`); the reopen test stops before timer scheduling and receipt dispatch.
 

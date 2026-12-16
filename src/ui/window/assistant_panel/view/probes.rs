@@ -100,9 +100,9 @@ impl Shell {
             }
             "text-approval" => {
                 let (event, _) = approval_event("Send the review update", tools::Approve {
-                    name: "send_message", report_after: false, html_links: None,
+                    name: "send_message", account: Some("robin@example.com".into()), report_after: false, html_links: None, html_link_count: None,
                     details: Some("To: review@example.test\n\nLiteral review **payload**.".into()),
-                    confirm_label: Some("Send email".into()), always: true, danger: true,
+                    confirm_label: Some("Send email".into()), always: true, danger: false,
                 });
                 self.ai.event(event);
             }

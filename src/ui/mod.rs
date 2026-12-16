@@ -169,6 +169,10 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     // not done (the next start shows the server's state) and the user is told (`writeq`)
     let left = crate::writeq::global().drain(std::time::Duration::from_secs(3));
     if left > 0 { crate::writeq::tell_not_sent(left); }
+    // Stop the Servo engine thread (bounded) after drafts, settings and queued writes have
+    // flushed so SpiderMonkey tears down before `exit()` runs shared-library C++ destructors.
+    #[cfg(feature = "servo-reader")]
+    let _ = webview::servo::shutdown();
     #[cfg(unix)]
     {
         crate::platform::unix_instance::release();

@@ -892,16 +892,22 @@ impl Shell {
         // with the pane off a line at the foot says how a message opens
         let foot = if self.pane_off { HINT_H } else { 0.0 };
         let chips = self.chip_row_h();
-        Rect::new(f.list.x, f.list.y + self.m.pane_head + chips, f.list.w, (f.list.h - self.m.pane_head - chips - foot).max(0.0))
+        let approval = self.approval_notice_h();
+        Rect::new(f.list.x, f.list.y + self.m.pane_head + chips + approval, f.list.w,
+            (f.list.h - self.m.pane_head - chips - approval - foot).max(0.0))
     }
 
     /// Whether the list pane is drawn (the mail view, signed in, no message over it).
-    fn list_shown(&self) -> bool { self.has_folders() && self.view == RailItem::Mail && !self.reading && !self.comp_full() }
+    fn list_shown(&self) -> bool {
+        self.has_folders() && self.view == RailItem::Mail && !self.reading && !self.comp_full()
+            && !(self.list_only() && self.ai_compact_approval_open())
+    }
 
     /// Whether the reader is drawn.
     fn reader_shown(&self) -> bool {
         self.has_folders() && self.view == RailItem::Mail && (!self.list_only() || self.reading)
             && self.composer.is_none() && !(self.searching.is_some() && self.list_flags().0)
+            && !self.ai_compact_approval_open()
     }
 
     /// The retained reader can keep the assistant's context while the list owns mail commands.
@@ -2584,6 +2590,8 @@ impl Shell {
         if self.reader.guard.current() != Some(id) {
             self.reader_engaged = self.reading;
             self.reader_context_changed(cx, mode, Some(id));
+        } else if self.ai_compact_approval_open() {
+            self.ai_compact_back(cx);
         }
         // opened on Unread / Starred: it stays listed once read (or unstarred) this visit
         if self.tab != Tab::All { mail::keep_listed(id); }
@@ -5304,7 +5312,7 @@ impl Shell {
                 continue;
             }
             let on = it == self.view && (it.is_view() || it == RailItem::Settings)
-                || it == RailItem::Assistant && self.ai_open_intent();
+                || it == RailItem::Assistant && self.ai_rail_active(f);
             // the kit's .rail-btn: the hover fill, none for a press (`.rail-btn:hover` only)
             if on { self.button_fill(p, r, t, true); } else { kit::nav_fill(p, &pal, target_key(t), r, self.m.radius, self.hover == Some(t)); }
             if on {
@@ -5315,7 +5323,8 @@ impl Shell {
             p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), if on { pal.text } else { pal.muted });
             if it == RailItem::Mail { self.small_badge(p, r, inbox_unread, true, false); }
             // the kit's .rail-btn .dot: 7 px in the accent, ringed with the title colour, 9 in from the corner
-            if it == RailItem::Notifications && self.bell_unread() > 0 {
+            if (it == RailItem::Notifications && self.bell_unread() > 0)
+                || (it == RailItem::Assistant && self.ai_rail_dot(f)) {
                 let c = (r.right() - 9.0 - 3.5, r.y + 9.0 + 3.5);
                 p.rbox(Rect::new(c.0 - 5.5, c.1 - 5.5, 11.0, 11.0), tk::RADIUS_DOT_LG, pal.title);
                 p.rbox(Rect::new(c.0 - 3.5, c.1 - 3.5, 7.0, 7.0), tk::RADIUS_DOT, pal.accent);
@@ -5676,6 +5685,10 @@ impl Shell {
         } else if !self.selection_bar() {
             self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
             self.draw_retention_note(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
+        }
+        let notice_h = self.approval_notice_h();
+        if notice_h > 0.0 {
+            self.draw_approval_notice(p, Rect::new(f.list.x, head.bottom() + self.chip_row_h(), f.list.w, notice_h));
         }
         let body = self.list_body(f);
         let hover = match self.hover { Some(Target::ListRow(r) | Target::RowControl(r, _)) => Some(r), _ => None };
@@ -6998,8 +7011,10 @@ impl App for Shell {
             // everything drawn from here on (a toast, the tooltip, a dialog, a menu, its scrim)
             #[cfg(any(windows, feature = "servo-reader"))]
             self.put_page_layers(cx, p, &f);
-            if meets(damage, f.assistant) && f.assistant.w > 0.0 && f.assistant.h > 0.0 {
-                self.draw_ai(cx, p, &f);
+            if let Some(surface) = self.ai_surface(&f) {
+                if meets(damage, surface) {
+                    self.draw_ai(cx, p, &f);
+                }
             }
             if let Some(bar) = assistant_bar.filter(|bar| meets(damage, *bar)) {
                 let rect = rp::assistant_drawer_rect(bar);
@@ -7086,13 +7101,13 @@ impl App for Shell {
         if self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
         self.draw_text_menus(p, w, h);
         let faded_popup = self.motion_end(cx, p, &f);
-        if f.assistant.w > 0.0 && f.assistant.h > 0.0 {
+        if let Some(surface) = self.ai_surface(&f) {
             let popups = self.popups();
             let covered = if self.modal_open() || self.cal_modal() || popups.field_menu
                 || self.fm.rename.is_some() || self.folder_drag_preview() {
                 // Modal scrims, text edit menus and drag previews own the window. The other
                 // views' date/file pickers and the composer's popups cannot share this pane.
-                vec![f.assistant]
+                vec![surface]
             } else {
                 [
                     self.menu.as_ref().map(|menu| menu.bounds()),
@@ -7101,7 +7116,7 @@ impl App for Shell {
                     self.dock_shown().then(|| self.dock_rect(&f)),
                     transfer, tip, faded_popup,
                 ].into_iter().flatten().chain(self.toast_rects())
-                    .filter(|r| r.w > 0.0 && r.h > 0.0 && meets(*r, f.assistant)).collect()
+                    .filter(|r| r.w > 0.0 && r.h > 0.0 && meets(*r, surface)).collect()
             };
             self.finish_ai_frame(cx, p, &f, damage, covered);
         }

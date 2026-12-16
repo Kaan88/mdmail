@@ -44,6 +44,10 @@ pub use abi::{WHEEL_LINES, WHEEL_PAGES, WHEEL_PIXELS};
 /// giving up and staying on the system engine for the rest of the run.
 pub const ENGINE_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Maximum time allowed for an orderly Servo engine shutdown at process exit before returning so
+/// quitting can never hang.
+pub const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Maximum time allowed for a newly created Servo view's shell page to post `"shell"` before
 /// falling back to the system engine.
 pub const SHELL_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -142,7 +146,7 @@ pub enum InitCheck<T> {
 
 enum InitPhase<T> {
     Untried,
-    Starting,
+    Starting(Arc<AtomicBool>),
     Ready(T),
     Failed(String),
     TimedOut(String),
@@ -170,7 +174,7 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
     }
 
     pub fn is_starting(&self) -> bool {
-        matches!(*self.state.0.lock().unwrap(), InitPhase::Starting)
+        matches!(*self.state.0.lock().unwrap(), InitPhase::Starting(_))
     }
 
     pub fn is_failed(&self) -> bool {
@@ -183,7 +187,7 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
     pub fn status(&self, shell_ready: bool) -> String {
         match &*self.state.0.lock().unwrap() {
             InitPhase::Untried => "never tried".into(),
-            InitPhase::Starting => "starting".into(),
+            InitPhase::Starting(_) => "starting".into(),
             InitPhase::Ready(_) => {
                 if shell_ready {
                     "running".into()
@@ -204,16 +208,16 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
         init: impl FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
         on_done: impl Fn(InitOutcome) + Send + Sync + 'static,
     ) -> InitCheck<T> {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let mut guard = self.state.0.lock().unwrap();
         match &*guard {
             InitPhase::Ready(v) => return InitCheck::Ready(v.clone()),
-            InitPhase::Starting => return InitCheck::Starting,
+            InitPhase::Starting(_) => return InitCheck::Starting,
             InitPhase::Failed(e) | InitPhase::TimedOut(e) => return InitCheck::Failed(e.clone()),
-            InitPhase::Untried => *guard = InitPhase::Starting,
+            InitPhase::Untried => *guard = InitPhase::Starting(cancelled.clone()),
         }
         drop(guard);
 
-        let cancelled = Arc::new(AtomicBool::new(false));
         let on_done = Arc::new(on_done);
 
         // Watchdog thread: bounds the initializer even if library load or engine start deadlocks.
@@ -227,7 +231,7 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
                     let (lock, cv) = &*state;
                     let mut guard = lock.lock().unwrap();
                     let deadline = Instant::now() + timeout;
-                    while matches!(*guard, InitPhase::Starting) {
+                    while matches!(*guard, InitPhase::Starting(_)) {
                         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                             break;
                         };
@@ -240,7 +244,7 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
                             break;
                         }
                     }
-                    if !matches!(*guard, InitPhase::Starting) {
+                    if !matches!(*guard, InitPhase::Starting(_)) {
                         return;
                     }
                     cancelled.store(true, Ordering::Release);
@@ -262,7 +266,7 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
                     let res = init(cancelled.clone());
                     let (lock, cv) = &*state;
                     let mut guard = lock.lock().unwrap();
-                    if !matches!(*guard, InitPhase::Starting) || cancelled.load(Ordering::Acquire) {
+                    if !matches!(*guard, InitPhase::Starting(_)) || cancelled.load(Ordering::Acquire) {
                         return;
                     }
                     let outcome = match res {
@@ -282,7 +286,7 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
             if let Err(e) = spawn {
                 let (lock, cv) = &*self.state;
                 let mut guard = lock.lock().unwrap();
-                if matches!(*guard, InitPhase::Starting) {
+                if matches!(*guard, InitPhase::Starting(_)) {
                     let why = format!("could not start Servo init thread: {e}");
                     *guard = InitPhase::Failed(why.clone());
                     cv.notify_all();
@@ -296,13 +300,31 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
         InitCheck::Starting
     }
 
+    /// Cancels an in-flight or not-yet-started initialization (used during shutdown).
+    pub fn cancel(&self, why: &str) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        match &*guard {
+            InitPhase::Untried => {
+                *guard = InitPhase::Failed(why.to_string());
+                cv.notify_all();
+            }
+            InitPhase::Starting(cancelled) => {
+                cancelled.store(true, Ordering::Release);
+                *guard = InitPhase::Failed(why.to_string());
+                cv.notify_all();
+            }
+            InitPhase::Ready(_) | InitPhase::Failed(_) | InitPhase::TimedOut(_) => {}
+        }
+    }
+
     /// Blocks up to `limit` for an in-flight initialization to settle (used by tests).
     #[cfg(test)]
     pub fn wait(&self, limit: Duration) -> Result<T, String> {
         let (lock, cv) = &*self.state;
         let mut guard = lock.lock().unwrap();
         let deadline = Instant::now() + limit;
-        while matches!(*guard, InitPhase::Starting) {
+        while matches!(*guard, InitPhase::Starting(_)) {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Err("timed out waiting for init".into());
             };
@@ -316,7 +338,7 @@ impl<T: Clone + Send + Sync + 'static> BoundedInit<T> {
             InitPhase::Ready(v) => Ok(v.clone()),
             InitPhase::Failed(e) | InitPhase::TimedOut(e) => Err(e.clone()),
             InitPhase::Untried => Err("init not started".into()),
-            InitPhase::Starting => Err("timed out waiting for init".into()),
+            InitPhase::Starting(_) => Err("timed out waiting for init".into()),
         }
     }
 }
@@ -477,49 +499,74 @@ enum DeliveredEvent {
     },
 }
 
+struct WakeState<C> {
+    cmds: VecDeque<C>,
+    woken: bool,
+    closed: bool,
+}
+
 /// Mutex-guarded command and wake queue for the dedicated `"servo-engine"` worker thread.
 ///
-/// Keeping both the command queue and the pending-wake flag under the exact same [`Mutex`]
-/// paired with [`Condvar`] prevents the classic lost-wake race where a wake fires between an
-/// unlocked predicate read and `Condvar::wait` (SL-13/SM-11).
+/// Keeping the command queue, pending-wake flag, and closed flag under the exact same [`Mutex`]
+/// paired with [`Condvar`] prevents the classic lost-wake race where a wake or close fires
+/// between an unlocked predicate read and `Condvar::wait` (SL-13/SM-11).
 pub(crate) struct WakeQueue<C> {
-    state: Mutex<(VecDeque<C>, bool)>,
+    state: Mutex<WakeState<C>>,
     cv: Condvar,
 }
 
 impl<C> WakeQueue<C> {
     pub(crate) fn new() -> Self {
         Self {
-            state: Mutex::new((VecDeque::new(), false)),
+            state: Mutex::new(WakeState {
+                cmds: VecDeque::new(),
+                woken: false,
+                closed: false,
+            }),
             cv: Condvar::new(),
         }
     }
 
     pub(crate) fn push(&self, cmd: C) {
         let mut guard = self.state.lock().unwrap();
-        guard.0.push_back(cmd);
+        if guard.closed {
+            return;
+        }
+        guard.cmds.push_back(cmd);
         self.cv.notify_one();
     }
 
     pub(crate) fn wake(&self) {
         let mut guard = self.state.lock().unwrap();
-        guard.1 = true;
+        if guard.closed {
+            return;
+        }
+        guard.woken = true;
         self.cv.notify_one();
     }
 
-    /// Blocks until at least one command or wake is pending (or `cancelled` is set), then
-    /// atomically drains queued commands and clears the pending-wake bit.
+    /// Closes the queue and wakes the worker so it exits its loop cleanly.
+    pub(crate) fn close(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+
+    /// Blocks until at least one command or wake is pending (or the queue is closed / `cancelled`
+    /// is set), then atomically drains queued commands and clears the pending-wake bit.
     pub(crate) fn take_blocking(&self, cancelled: &AtomicBool) -> Option<(Vec<C>, bool)> {
         let mut guard = self.state.lock().unwrap();
-        while guard.0.is_empty() && !guard.1 {
-            if cancelled.load(Ordering::Acquire) {
+        loop {
+            if guard.closed || cancelled.load(Ordering::Acquire) {
                 return None;
+            }
+            if !guard.cmds.is_empty() || guard.woken {
+                let cmds: Vec<C> = guard.cmds.drain(..).collect();
+                let woken = std::mem::replace(&mut guard.woken, false);
+                return Some((cmds, woken));
             }
             guard = self.cv.wait(guard).unwrap();
         }
-        let cmds: Vec<C> = guard.0.drain(..).collect();
-        let woken = std::mem::replace(&mut guard.1, false);
-        Some((cmds, woken))
     }
 }
 
@@ -598,7 +645,28 @@ struct EngineClient {
     worker: Arc<WorkerState>,
 }
 
+struct WorkerControl {
+    worker: Arc<WorkerState>,
+    cancelled: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cv.notify_all();
+        }
+    }
+}
+
 static ENGINE_INIT: OnceLock<BoundedInit<EngineClient>> = OnceLock::new();
+static WORKER_CONTROL: Mutex<Option<WorkerControl>> = Mutex::new(None);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static PENDING_EVENTS: OnceLock<Mutex<VecDeque<DeliveredEvent>>> = OnceLock::new();
 static STOPPED: Mutex<Option<String>> = Mutex::new(None);
 static SHELL_READY: AtomicBool = AtomicBool::new(false);
@@ -687,90 +755,115 @@ fn push_ui_event(ev: DeliveredEvent) {
 fn load_library_and_start_worker(cancelled: Arc<AtomicBool>) -> Result<EngineClient, String> {
     let path = library_path().ok_or("no path for the engine library")?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<EngineClient, String>>(1);
-    std::thread::Builder::new()
-        .name("servo-engine".into())
-        .spawn(move || {
-            if cancelled.load(Ordering::Acquire) {
-                let _ = tx.send(Err("the Servo engine did not initialize in time".into()));
-                return;
-            }
-            // SAFETY: `mdmail_servo` is our engine library; once loaded it stays loaded for
-            // process lifetime (leaked below) so `Api` function pointers stay valid.
-            let lib = match unsafe { libloading::Library::new(&path) } {
-                Ok(lib) => lib,
-                Err(e) => {
-                    let _ = tx.send(Err(format!("{}: {e}", path.display())));
+    let worker = Arc::new(WorkerState::new());
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+
+    // Register the worker under WORKER_CONTROL before releasing the lock so a concurrent
+    // `shutdown()` either stops us from spawning at all or is guaranteed to see and stop the
+    // spawned worker thread.
+    {
+        let mut slot = WORKER_CONTROL.lock().unwrap();
+        if SHUTTING_DOWN.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+            return Err("the Servo engine is shutting down".into());
+        }
+        let worker_thread = worker.clone();
+        let cancelled_thread = cancelled.clone();
+        let done_thread = done.clone();
+        let handle = std::thread::Builder::new()
+            .name("servo-engine".into())
+            .spawn(move || {
+                let _done = DoneGuard(done_thread);
+                if cancelled_thread.load(Ordering::Acquire) {
+                    let _ = tx.send(Err("the Servo engine did not initialize in time".into()));
                     return;
                 }
-            };
-            // SAFETY: ABI version is checked before dereferencing the function table.
-            let api: &'static abi::Api = match unsafe {
-                let version: Result<libloading::Symbol<unsafe extern "C" fn() -> u32>, _> =
-                    lib.get(abi::ABI_SYMBOL);
-                match version {
-                    Err(e) => Err(e.to_string()),
-                    Ok(version) => {
-                        let v = version();
-                        match validate_abi_table(v, Some(v)) {
-                            Err(e) => Err(e),
-                            Ok(()) => match lib
-                                .get::<unsafe extern "C" fn() -> *const abi::Api>(abi::API_SYMBOL)
-                            {
-                                Err(e) => Err(e.to_string()),
-                                Ok(table) => {
-                                    let ptr = table();
-                                    let table_ver = (!ptr.is_null()).then(|| (*ptr).version);
-                                    validate_abi_table(v, table_ver).map(|()| &*ptr)
-                                }
-                            },
+                // SAFETY: `mdmail_servo` is our engine library; once loaded it stays loaded for
+                // process lifetime (leaked below) so `Api` function pointers stay valid.
+                let lib = match unsafe { libloading::Library::new(&path) } {
+                    Ok(lib) => lib,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("{}: {e}", path.display())));
+                        return;
+                    }
+                };
+                // SAFETY: ABI version is checked before dereferencing the function table.
+                let api: &'static abi::Api = match unsafe {
+                    let version: Result<libloading::Symbol<unsafe extern "C" fn() -> u32>, _> =
+                        lib.get(abi::ABI_SYMBOL);
+                    match version {
+                        Err(e) => Err(e.to_string()),
+                        Ok(version) => {
+                            let v = version();
+                            match validate_abi_table(v, Some(v)) {
+                                Err(e) => Err(e),
+                                Ok(()) => match lib
+                                    .get::<unsafe extern "C" fn() -> *const abi::Api>(abi::API_SYMBOL)
+                                {
+                                    Err(e) => Err(e.to_string()),
+                                    Ok(table) => {
+                                        let ptr = table();
+                                        let table_ver = (!ptr.is_null()).then(|| (*ptr).version);
+                                        validate_abi_table(v, table_ver).map(|()| &*ptr)
+                                    }
+                                },
+                            }
                         }
                     }
-                }
-            } {
-                Ok(api) => api,
-                Err(e) => {
-                    let _ = tx.send(Err(e));
+                } {
+                    Ok(api) => api,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                std::mem::forget(lib);
+                if cancelled_thread.load(Ordering::Acquire) {
+                    let _ = tx.send(Err("the Servo engine did not initialize in time".into()));
                     return;
                 }
-            };
-            std::mem::forget(lib);
-            if cancelled.load(Ordering::Acquire) {
-                let _ = tx.send(Err("the Servo engine did not initialize in time".into()));
-                return;
-            }
 
-            let worker = Arc::new(WorkerState::new());
-            let bridge = Arc::new(HostBridge {
-                api,
-                worker: worker.clone(),
-                eid_to_handle: Mutex::new(HashMap::new()),
-            });
-            // Raw pointer kept alive for process lifetime for Servo's cross-thread `wake` and
-            // engine-thread `event` callbacks.
-            let bridge_ptr = Arc::into_raw(bridge.clone()) as *mut std::ffi::c_void;
-            let host = abi::Host {
-                ctx: bridge_ptr,
-                wake: bridge_wake,
-                event: bridge_event,
-            };
-            // SAFETY: this thread owns the Servo engine for its entire lifetime.
-            if !unsafe { (api.start)(&host) } {
-                let _ = tx.send(Err("Servo did not start".into()));
-                return;
-            }
-            if cancelled.load(Ordering::Acquire) {
-                let _ = tx.send(Err("the Servo engine did not initialize in time".into()));
-                return;
-            }
-            let client = EngineClient {
-                worker: worker.clone(),
-            };
-            if tx.send(Ok(client)).is_err() {
-                return;
-            }
-            run_worker_loop(api, bridge, cancelled);
-        })
-        .map_err(|e| format!("could not spawn servo-engine thread: {e}"))?;
+                let bridge = Arc::new(HostBridge {
+                    api,
+                    worker: worker_thread.clone(),
+                    eid_to_handle: Mutex::new(HashMap::new()),
+                });
+                // Raw pointer kept alive for process lifetime for Servo's cross-thread `wake` and
+                // engine-thread `event` callbacks.
+                let bridge_ptr = Arc::into_raw(bridge.clone()) as *mut std::ffi::c_void;
+                let host = abi::Host {
+                    ctx: bridge_ptr,
+                    wake: bridge_wake,
+                    event: bridge_event,
+                };
+                // SAFETY: this thread owns the Servo engine for its entire lifetime.
+                if !unsafe { (api.start)(&host) } {
+                    let _ = tx.send(Err("Servo did not start".into()));
+                    return;
+                }
+                if cancelled_thread.load(Ordering::Acquire) {
+                    // SAFETY: engine thread; `start` succeeded, so tear down Servo before exiting.
+                    unsafe { (api.stop)() };
+                    let _ = tx.send(Err("the Servo engine did not initialize in time".into()));
+                    return;
+                }
+                let client = EngineClient {
+                    worker: worker_thread,
+                };
+                if tx.send(Ok(client)).is_err() {
+                    // SAFETY: engine thread; receiver gone, so tear down Servo before exiting.
+                    unsafe { (api.stop)() };
+                    return;
+                }
+                run_worker_loop(api, bridge, cancelled_thread);
+            })
+            .map_err(|e| format!("could not spawn servo-engine thread: {e}"))?;
+        *slot = Some(WorkerControl {
+            worker,
+            cancelled,
+            done,
+            handle: Some(handle),
+        });
+    }
 
     rx.recv()
         .map_err(|_| "Servo engine thread exited during initialization".to_string())?
@@ -1010,6 +1103,71 @@ fn run_worker_loop(api: &'static abi::Api, bridge: Arc<HostBridge>, cancelled: A
             unsafe { (api.spin)() };
         }
     }
+
+    // Orderly teardown on the engine thread before exiting: drop every remaining view and shut down
+    // Servo (including SpiderMonkey's helper threads) before `exit()` runs shared-library C++
+    // static destructors.
+    for (_, eid) in handle_to_eid.drain() {
+        bridge.eid_to_handle.lock().unwrap().remove(&eid);
+        // SAFETY: engine thread.
+        unsafe { (api.view_drop)(eid) };
+    }
+    worker.frames.lock().unwrap().clear();
+    // SAFETY: engine thread; drops Servo and SpiderMonkey before thread/process exit.
+    unsafe { (api.stop)() };
+}
+
+/// Stops the Servo engine worker thread cleanly within [`ENGINE_SHUTDOWN_TIMEOUT`].
+///
+/// Must be called before process exit whenever Servo may have been started so SpiderMonkey's
+/// background threads are stopped before glibc runs `libmdmail_servo.so`'s C++ static destructors.
+/// Returns `true` if the worker was never started or exited cleanly before the deadline; returns
+/// `false` if shutdown timed out (never hangs quit).
+pub fn shutdown() -> bool {
+    shutdown_with_timeout(ENGINE_SHUTDOWN_TIMEOUT)
+}
+
+fn wait_for_done(done_pair: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let (lock, cv) = done_pair;
+    let mut done = lock.lock().unwrap();
+    let deadline = Instant::now() + timeout;
+    while !*done {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let (g, wait) = cv.wait_timeout(done, rem).unwrap();
+        done = g;
+        if wait.timed_out() {
+            break;
+        }
+    }
+    *done
+}
+
+/// Stops the Servo engine worker thread cleanly, waiting at most `timeout`.
+pub fn shutdown_with_timeout(timeout: Duration) -> bool {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    if let Some(gate) = ENGINE_INIT.get() {
+        gate.cancel("shutting down");
+    }
+    let Some(mut ctrl) = WORKER_CONTROL.lock().unwrap().take() else {
+        return true;
+    };
+    ctrl.cancelled.store(true, Ordering::Release);
+    ctrl.worker.queue.close();
+
+    let finished = wait_for_done(&ctrl.done, timeout);
+    if finished {
+        if let Some(handle) = ctrl.handle.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+    finished
 }
 
 /// Kicks off bounded off-UI-thread Servo initialization without blocking the caller.
@@ -1115,7 +1273,7 @@ pub fn spin() {
 fn begin_engine_init_if_started() -> InitCheck<EngineClient> {
     match &*init_gate().state.0.lock().unwrap() {
         InitPhase::Ready(c) => InitCheck::Ready(c.clone()),
-        InitPhase::Starting => InitCheck::Starting,
+        InitPhase::Starting(_) => InitCheck::Starting,
         InitPhase::Failed(e) | InitPhase::TimedOut(e) => InitCheck::Failed(e.clone()),
         InitPhase::Untried => InitCheck::Failed("not started".into()),
     }
@@ -1832,43 +1990,140 @@ mod tests {
         consumer.join().unwrap();
     }
 
-    /// SL-14/SM-12: ABI v2 rejects older v1 engine libraries before starting Servo or creating
+    /// SL-14/SM-12: ABI v3 rejects older v1/v2 engine libraries before starting Servo or creating
     /// any views.
     #[test]
-    fn abi_version_two_rejects_older_v1_engine_libraries() {
-        assert_eq!(abi::ABI_VERSION, 2);
-        let err = validate_abi_table(1, Some(1)).expect_err("v1 library must be rejected");
+    fn abi_version_rejects_older_engine_libraries() {
+        assert_eq!(abi::ABI_VERSION, 3);
+        for old in [1, 2] {
+            let err = validate_abi_table(old, Some(old))
+                .expect_err("older library must be rejected");
+            assert!(
+                err.contains(&format!("engine interface {old}")) && err.contains("3"),
+                "{err}"
+            );
+        }
         assert!(
-            err.contains("engine interface 1") && err.contains("2"),
-            "{err}"
-        );
-        assert!(
-            validate_abi_table(2, Some(1)).is_err(),
+            validate_abi_table(3, Some(2)).is_err(),
             "mismatched table version rejected"
         );
-        assert!(validate_abi_table(2, None).is_err(), "null table rejected");
+        assert!(validate_abi_table(3, None).is_err(), "null table rejected");
         assert!(
-            validate_abi_table(2, Some(2)).is_ok(),
-            "matching v2 table accepted"
+            validate_abi_table(3, Some(3)).is_ok(),
+            "matching v3 table accepted"
         );
 
-        // Through BoundedInit, a rejected v1 engine fails before creating any view.
+        // Through BoundedInit, a rejected older engine fails before creating any view.
         let gate: BoundedInit<u32> = BoundedInit::new();
         let (tx, rx) = mpsc::channel();
         let _ = gate.begin(
             Duration::from_secs(2),
-            |_| validate_abi_table(1, Some(1)).map(|()| 1),
+            |_| validate_abi_table(2, Some(2)).map(|()| 1),
             move |outcome| {
                 let _ = tx.send(outcome);
             },
         );
         let outcome = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(
-            matches!(outcome, InitOutcome::Failed(ref e) if e.contains("engine interface 1")),
-            "expected Failed for v1 library, got {outcome:?}"
+            matches!(outcome, InitOutcome::Failed(ref e) if e.contains("engine interface 2")),
+            "expected Failed for v2 library, got {outcome:?}"
         );
         assert!(gate.is_failed());
         assert!(!gate.is_ready());
+    }
+
+    #[test]
+    fn wake_queue_close_wakes_blocked_worker_and_stops_loop() {
+        let q = Arc::new(WakeQueue::<u32>::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (exited_tx, exited_rx) = mpsc::channel();
+        let q_worker = q.clone();
+        let c_worker = cancelled.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let res = q_worker.take_blocking(&c_worker);
+            let _ = exited_tx.send(res.is_none());
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        q.close();
+        assert!(
+            exited_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("closed queue wakes blocked worker")
+        );
+        handle.join().unwrap();
+        // Further pushes or wakes after close are ignored.
+        q.push(1);
+        q.wake();
+        assert!(q.take_blocking(&cancelled).is_none());
+    }
+
+    #[test]
+    fn bounded_init_cancel_aborts_in_flight_init() {
+        let gate: BoundedInit<u32> = BoundedInit::new();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let saw_cancelled = Arc::new(AtomicBool::new(false));
+        let saw_clone = saw_cancelled.clone();
+
+        assert_eq!(
+            gate.begin(
+                Duration::from_secs(10),
+                move |cancelled| {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    saw_clone.store(cancelled.load(Ordering::Acquire), Ordering::Release);
+                    Ok(7)
+                },
+                move |outcome| {
+                    let _ = done_tx.send(outcome);
+                },
+            ),
+            InitCheck::Starting
+        );
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        gate.cancel("shutting down");
+        assert!(gate.is_failed());
+        assert!(!gate.is_ready());
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(saw_cancelled.load(Ordering::Acquire));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "cancelled init must not fire on_done"
+        );
+    }
+
+    #[test]
+    fn shutdown_wait_is_bounded_on_stalled_worker_and_prompt_when_done() {
+        // 1. A stalled worker never hangs shutdown past the timeout.
+        let stalled = Arc::new((Mutex::new(false), Condvar::new()));
+        let t0 = Instant::now();
+        assert!(!wait_for_done(&stalled, Duration::from_millis(60)));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "bounded wait took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. A worker that drops its DoneGuard wakes the waiter promptly.
+        let active = Arc::new((Mutex::new(false), Condvar::new()));
+        let active_worker = active.clone();
+        let t1 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let _guard = DoneGuard(active_worker);
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        assert!(wait_for_done(&active, Duration::from_secs(2)));
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "prompt wakeup took {:?}",
+            t1.elapsed()
+        );
+        handle.join().unwrap();
     }
 
     /// SL-15/SM-10: replacing a shell watchdog for a rotated-token reload cancels the old
@@ -1915,6 +2170,17 @@ mod tests {
             // SAFETY: set before Servo starts, on the only thread that reads it now
             unsafe { std::env::set_var("XDG_RUNTIME_DIR", std::env::temp_dir()) };
         }
+        struct EngineShutdownGuard;
+        impl Drop for EngineShutdownGuard {
+            fn drop(&mut self) {
+                let stopped = shutdown();
+                if !std::thread::panicking() {
+                    assert!(stopped, "Servo engine did not shut down cleanly within timeout");
+                }
+            }
+        }
+        let _shutdown = EngineShutdownGuard;
+
         spin_by_hand();
         let _ = begin_engine_init();
         let _ = init_gate()
@@ -2269,6 +2535,86 @@ mod tests {
             at.0 > 0.0
         });
         assert!(at.0 > 0.0, "a notch right scrolls right: {at:?}");
+    }
+
+    /// Helper invoked in an isolated child process by [`servo_engine_exits_cleanly_in_child_process`].
+    #[test]
+    fn servo_engine_exit_child() {
+        if std::env::var_os("MDMAIL_SERVO_EXIT_CHILD").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            return;
+        }
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            // SAFETY: set before Servo starts, on the only thread that reads it now.
+            unsafe { std::env::set_var("XDG_RUNTIME_DIR", std::env::temp_dir()) };
+        }
+        spin_by_hand();
+        let _ = begin_engine_init();
+        let _ = init_gate()
+            .wait(Duration::from_secs(30))
+            .expect("the engine starts in child process");
+        let heard: Rc<RefCell<Vec<String>>> = Rc::default();
+        let h = heard.clone();
+        let view = View::new(400, 300, 1.0, move |ev| {
+            if let Event::Message(m) = ev {
+                h.borrow_mut().push(m.to_owned());
+            }
+        })
+        .expect("view created in child process");
+        view.load(
+            "<!doctype html><html><head><meta charset=utf-8></head>\
+             <body><script>window.ipc.postMessage('child-ok')</script><p>hi</p></body></html>",
+        );
+        assert!(
+            spin_until(Duration::from_secs(30), || heard
+                .borrow()
+                .iter()
+                .any(|m| m == "child-ok")),
+            "child page executed JS and posted IPC: {:?}",
+            heard.borrow()
+        );
+        drop(view);
+        assert!(
+            shutdown(),
+            "Servo engine worker did not shut down within timeout in child process"
+        );
+    }
+
+    /// Regression guard for the Linux process-exit SIGSEGV (`MutexImpl::~MutexImpl`): starts the
+    /// real Servo engine in a child process, executes JS (initializing SpiderMonkey), shuts down
+    /// the engine, and asserts that the child process exits cleanly with status 0.
+    #[test]
+    fn servo_engine_exits_cleanly_in_child_process() {
+        if std::env::var_os("MDMAIL_SERVO_LIBRARY").is_none() {
+            eprintln!("skipped: MDMAIL_SERVO_LIBRARY names no Servo engine library");
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test binary path");
+        let out = std::process::Command::new(exe)
+            .env("MDMAIL_SERVO_EXIT_CHILD", "1")
+            .args([
+                "--exact",
+                "ui::webview::servo::tests::servo_engine_exit_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("spawn child test process");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "child process did not exit cleanly (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "expected child test to run and pass:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("MutexImpl") && !stderr.contains("pthread_mutex_destroy"),
+            "unexpected SpiderMonkey mutex teardown error on exit:\n{stderr}"
+        );
     }
 
     #[test]
