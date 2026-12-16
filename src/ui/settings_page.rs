@@ -160,6 +160,9 @@ const FORM_HELP_SIZE: f32 = 11.5;
 /// The toolkit's room between a label and its control (an inline row's label width).
 const LABEL_GAP: f32 = 12.0;
 
+/// The line a stacked label's Advanced tag takes under the label: the 16 px tag and 4 px above.
+const STACKED_TAG_LINE: f32 = 20.0;
+
 /// An Advanced tag's width (10 px semibold, 6 px either side).
 fn advanced_tag_width(p: &mut Painter) -> f32 {
     p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0
@@ -606,7 +609,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     if r.kind == "vacation-forward-save" { return None; }
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
-        "wrapped-filter-toolbar" => Row::header(" "),
+        "wrapped-filter-toolbar" | "wrapped-filter-space" => Row::header(" "),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" if r.text == "section" => Row::header(" "),
         "wrapped-help" if r.text == "padded" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "folder-swatches" =>
@@ -650,6 +653,9 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         // an address: an action row with a help line, drawn by the form with its Edit button, its
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
+        // an account with nothing to do from its card (the shown account: its Sign out is the
+        // page's own row) is a read-only card, not an empty button that takes Tab and does nothing
+        "account-card" if account::card_is_static(r) => Row::text(VALUE_ID | id, r.label.clone(), String::new()).help(r.desc.clone()),
         "identity" | "account-card" | "contacts-item" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
         "button" | "folder-card" | "tag-card" | "calendar-heading" | "calendar-card" | "calendar-days" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
@@ -1769,6 +1775,13 @@ impl Page {
         rows.retain(|row| !row.kind.starts_with("wrapped-"));
         for layout in &self.wrapped {
             if let Some(i) = rows.iter().position(|row| self.wrap_key(row).as_deref() == Some(layout.key.as_str())) {
+                if rows[i].kind == "rule" {
+                    // after the rule's own spaces (its summary, its warning)
+                    let own = rows[i + 1..].iter().take_while(|r| r.kind == "filter-space").count();
+                    let at = i + 1 + own.min(usize::from(rows[i].filter_summary.is_some()) + usize::from(!rows[i].text.is_empty()));
+                    rows.splice(at..at, (0..layout.help_rows).map(|_| SettingRow { kind: "wrapped-filter-space".into(), ..Default::default() }));
+                    continue;
+                }
                 let section_tag = if matches!(rows[i].kind.as_str(), "section" | "calendar-heading") { "section" } else { "" };
                 let block = |kind: &str, count: usize, text: &str, help: &str| {
                     let mut row = row_of(kind, String::new(), text, help, section_tag);
@@ -1866,7 +1879,8 @@ impl Page {
             .filter_map(|(i, r)| {
                 let id = row_ids[i];
                 let row = (|| {
-                if let Some(layout) = self.wrapped_for_row(r) {
+                // a rule's layout is its card's spaces only (`wrap_form_help`)
+                if let Some(layout) = self.wrapped_for_row(r).filter(|_| r.kind != "rule") {
                     if layout.wrap_choice {
                         if let Some(Row::Choice { id, .. }) = form_row(id, r) {
                             return Some(Row::action(id, "", ""));
@@ -2316,7 +2330,8 @@ impl Page {
                     .map(|&(id, title)| (title, id)));
             }
             // a read-only value and a note (toolkit Form row marks)
-            if matches!(row.kind.as_str(), "value" | "empty") || (row.kind == "wrapped-help" && row.text == "padded") {
+            if matches!(row.kind.as_str(), "value" | "empty") || (row.kind == "wrapped-help" && row.text == "padded")
+                || (row.kind == "account-card" && account::card_is_static(row)) {
                 if let Some(id) = control.as_ref().and_then(Row::id) {
                     if id & VALUE_ID != 0 { self.form.show_as_value(id); }
                     else { self.form.show_as_note(id); }
@@ -2572,6 +2587,28 @@ impl Page {
 
     /// Applies a change of the form's row `id`.
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
+        let chosen = match (&v, self.form_row_index(id)) {
+            (FormValue::Choice(c), Some(i)) if self.rows[i].kind == "select" && !self.disabled.contains(&self.rows[i].key) =>
+                Some((self.rows[i].key.clone(), *c)),
+            _ => None,
+        };
+        let act = self.apply_value(id, v);
+        // A choice is shown from its row whenever it is not a drop-down the form holds (a long
+        // choice under its label with Change, `wrap_form_help`): a change the page keeps in
+        // memory without reading its rows again (an editor's draft) still moves the row's
+        // selection, so the caption, the menu's check and a later resize show what was chosen.
+        if let Some((key, choice)) = chosen.filter(|_| !matches!(act, Act::Say(_))) {
+            if let Some(i) = self.rows.iter().position(|r| r.key == key && r.kind == "select") {
+                if choice_index(&self.rows[i]) != choice && choice < self.rows[i].options.len() {
+                    self.rows[i].index = choice as i32;
+                    if self.wrapped_for(&key).is_some_and(|layout| layout.wrap_choice) { self.reflow_form(); }
+                }
+            }
+        }
+        act
+    }
+
+    fn apply_value(&mut self, id: u32, v: FormValue) -> Act {
         let Some(r) = self.form_row_index(id).map(|i| self.rows[i].clone()) else { return Act::None };
         if r.key.is_empty() || self.disabled.contains(&r.key) { return Act::None; }
         if let FormValue::Text(text) = &v {
@@ -4248,6 +4285,15 @@ impl Page {
             let height = |p: &mut Painter, text: &str, size| {
                 p.paragraph_height_wrapped(Face::Ui, size, (width - 30.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
             };
+            if row.kind == "rule" {
+                // a filter's card: its conflict warning wraps into spaces of its own
+                if !self.filter_card_list() { return None; }
+                let space = self.rows.iter().position(|r| r.kind == "filter-space")
+                    .and_then(|i| self.row_rect_of(i)).map_or(25.0, |r| r.h);
+                let extra = self.warning_rows(p, row, width, space);
+                return (extra > 0).then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: extra,
+                    pad_help: false, dropdown: false, above_control: false, wrap_choice: false });
+            }
             let filter_size = self.filter_size_input(key);
             if quantity_setting(key) || filter_size || self.measured_choice(row) {
                 // One measure for every choice: segments while they fit in the row, else a
@@ -4288,7 +4334,8 @@ impl Page {
                 };
                 return Some(WrappedSetting {
                     key: row.key.clone(),
-                    label_rows: if label_fits && !wrap_choice { 0 } else { note_rows(height(p, &row.label, 13.0) + value_height) },
+                    // a stacked label's Advanced tag has its own line under it (`draw_advanced_tag`)
+                    label_rows: if label_fits && !wrap_choice { 0 } else { note_rows(height(p, &row.label, 13.0) + value_height + self.stacked_tag_room(row)) },
                     help_rows,
                     pad_help,
                     dropdown,
@@ -4384,6 +4431,16 @@ impl Page {
     }
 
     fn wrap_boxed_help(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<WrappedSetting> {
+        if row.kind == "account-card" {
+            // the card's caption (where the account is and how it signs in) wraps under its name
+            let rect = self.form.rect_of_row(fi);
+            let (_, w) = account::caption_span(self, row, fi, rect);
+            let extra = account::card_text_extra(p, row, w);
+            if extra <= 0.0 { return None; }
+            let (help_rows, pad_help) = boxed_help_rows(extra);
+            return Some(WrappedSetting { key: self.wrap_key(row)?.into_owned(), label_rows: 0, help_rows, pad_help,
+                dropdown: false, above_control: false, wrap_choice: false });
+        }
         let inline_editor = row.kind == "textarea" && self.tab_id() == settings::page::VACATION && vacation::inline_editor(&row.key);
         let trusted_list = row.kind == "textarea" && self.tab_id() == settings::page::PRIVACY;
         let own_help = self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row);
@@ -4428,6 +4485,13 @@ impl Page {
             dropdown: false, above_control: false, wrap_choice: false })
     }
 
+    /// The control whose label row `i` is (a wrapped label stands just above it), if it is one.
+    fn stacked_label_owner(&self, i: usize) -> Option<&SettingRow> {
+        let row = self.rows.get(i)?;
+        if !matches!(row.kind.as_str(), "wrapped-label" | "wrapped-memory" | "wrapped-above") { return None; }
+        self.rows.get(i + row.index.max(1) as usize)
+    }
+
     /// How many note rows row `row`'s label needs above its control (form row `fi`) when it
     /// cannot stand beside it: the label, its Advanced tag and the toolkit's pill, then 12 px,
     /// then the control, all inside the row's padding. 0 when it fits. The one measure of a
@@ -4447,8 +4511,14 @@ impl Page {
         let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
         let beside = control.x - rect.x - left - LABEL_GAP - pill_room;
         if p.measure(Face::Ui, 13.5, &row.label).ceil() + self.advanced_tag_room(p, row) <= beside { return 0; }
-        let height = p.paragraph_height_wrapped(Face::Ui, 13.0, (rect.w - left - pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere);
+        let height = p.paragraph_height_wrapped(Face::Ui, 13.0, (rect.w - left - pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere)
+            + self.stacked_tag_room(row);
         ((height + 8.0) / NOTE_ROW_HEIGHT).ceil().max(1.0) as usize
+    }
+
+    /// The line a stacked label's Advanced tag takes under it (0 for a row without one).
+    fn stacked_tag_room(&self, row: &SettingRow) -> f32 {
+        if self.shows_advanced_tag(row) { STACKED_TAG_LINE } else { 0.0 }
     }
 
     /// Whether row `row` (not a heading) shows the Advanced tag after its label on this page.
@@ -4459,6 +4529,7 @@ impl Page {
             settings::page::COMPOSING => composing::advanced(row),
             settings::page::CALENDAR => calendar::advanced(row),
             settings::page::FOLDERS => row.key == folders::SCAN,
+            settings::page::CONTACTS => row.key == contacts::CARDDAV,
             id if plain_pages::handles(id) => plain_pages::advanced(id, row),
             _ => false,
         }
@@ -4476,11 +4547,26 @@ impl Page {
         let row = &self.rows[i];
         let Some(rect) = self.row_rect_of(i) else { return };
         let left = rect.x + if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
-        let stacked = self.wrapped_for_row(row).is_some_and(|layout| layout.label_rows > 0);
-        let inline_help = !stacked && !self.is_wrapped_help(row) && (!row.desc.is_empty() || self.scope_notes.contains_key(&row.key));
-        let x = if stacked { left } else { left + p.measure(Face::Ui, 13.5, &row.label) + 8.0 };
-        let y = rect.cy() - if inline_help { 7.5 } else { 0.0 };
+        let above = self.wrapped_for_row(row).map_or(0, |layout| layout.label_rows);
         let width = advanced_tag_width(p);
+        if above > 0 {
+            // its own line under the label (and a long choice's text), in the label's rows
+            let Some(block) = i.checked_sub(above).and_then(|at| self.row_rect_of(at)) else { return };
+            let label = &self.rows[i - above];
+            let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
+            let text_w = (block.right() - pad - left).max(1.0);
+            let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+            let mut h = p.paragraph_height_wrapped(Face::Ui, 13.0, text_w, &label.label, wrap);
+            if !label.desc.is_empty() { h += 3.0 + p.paragraph_height_wrapped(Face::Ui, 13.0, text_w, &label.desc, wrap); }
+            let y = block.y + 4.0 + small_pages::label_nudge(self.tab_id(), label) + h + 4.0 + 8.0;
+            let tag = Rect::new(left, y - 8.0, width, 16.0);
+            p.rbox(tag, 4.0, pal.on);
+            p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
+            return;
+        }
+        let inline_help = !self.is_wrapped_help(row) && (!row.desc.is_empty() || self.scope_notes.contains_key(&row.key));
+        let x = left + p.measure(Face::Ui, 13.5, &row.label) + 8.0;
+        let y = rect.cy() - if inline_help { 7.5 } else { 0.0 };
         let right = self.control_rect_of(i, None).map_or(rect.right() - mdshared_ui::settings::INLINE_ROW_PAD_X, |c| c.x - 8.0);
         if x + width > right { return; }
         let tag = Rect::new(x, y - 8.0, width, 16.0);
@@ -4646,14 +4732,19 @@ impl Page {
             let note_rows = if in_card && self.boxed_page() && is_plain_note(row) {
                 self.wrapped_for_row(row).map_or(0, |layout| layout.label_rows)
             } else { 0 };
+            // a label above its control is that control's: dim while the control is unavailable,
+            // as the form dims a label beside it
+            let label_ink = if self.stacked_label_owner(i).is_some_and(|owner| self.disabled.contains(&owner.key)) { pal.faint } else { pal.text };
             let (size, ink) = match row.kind.as_str() {
-                "wrapped-label" | "wrapped-memory" | "wrapped-above" => (13.0, pal.text),
+                "wrapped-label" | "wrapped-memory" | "wrapped-above" => (13.0, label_ink),
                 "value" if note_rows > 0 => (13.0, pal.muted),
                 "wrapped-help" if in_card && self.boxed_page() => (FORM_HELP_SIZE, pal.muted),
                 "wrapped-help" => (12.0, pal.muted),
                 _ => continue,
             };
             if note_rows == 0 && is_card_wrapped(row) != in_card { continue; }
+            // an account card paints its own wrapped caption (`account::draw_rows`)
+            if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "account-card" { continue; }
             let Some(rect) = self.row_rect_of(i) else { continue; };
             let count = if note_rows > 0 { note_rows } else { row.index.max(1) as usize };
             let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
@@ -4722,7 +4813,7 @@ impl Page {
             }
             if !row.desc.is_empty() {
                 let height = p.paragraph_height_wrapped(Face::Ui, size, width, &row.label, wrap);
-                let (size, ink) = if row.kind == "wrapped-label" { (13.0, pal.text) } else { (12.0, pal.muted) };
+                let (size, ink) = if row.kind == "wrapped-label" { (13.0, label_ink) } else { (12.0, pal.muted) };
                 p.paragraph_wrapped(Face::Ui, size, x, y + height + 3.0, width, &row.desc, ink, wrap);
             }
             if let Some(c) = row_clip { p.restore(c); }

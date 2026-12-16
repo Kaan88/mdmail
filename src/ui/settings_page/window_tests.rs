@@ -641,3 +641,247 @@ fn a_large_header_wraps_and_scrolls_away_with_the_rows() {
         assert_eq!(page.form.body_rect(), before, "{tab}: the header is back");
     }
 }
+
+/// Chooses option `k` of row `key` shown as a long choice under its label (`wrap_choice`): its
+/// Change button opens the menu, then the option is pressed, as a pointer does.
+fn pick_wrapped_choice(page: &mut Page, gfx: &mut Gfx, key: &str, k: usize) -> Act {
+    let i = page.rows.iter().position(|r| r.key == key).unwrap();
+    assert!(page.wrapped_for(key).is_some_and(|l| l.wrap_choice), "{key} is a long choice with Change");
+    open_popup(page, key, Some(Slot::More));
+    // the menu is placed where it is drawn
+    let m = window_metrics("medium");
+    draw_in_window(page, gfx, 520, 480, false, &m);
+    let fi = page.form_index(i).unwrap();
+    let anchor = page.form.slot_rect(fi, Slot::More);
+    let items = page.rows[i].options.iter().enumerate().map(|(n, label)| Item::new(n, label)).collect();
+    let mut menu = Menu::new(items, anchor.x, anchor.bottom() + 4.0, false).around(anchor).min_width(anchor.w);
+    menu.place_in(&mut Painter::new(&mut mdshared_text::Bitmap::new(1, 1), gfx, 1.0), page.form.body_rect());
+    let item = menu.row_rect(k);
+    page.press(item.cx(), item.cy(), Mods::default(), 1);
+    page.release(item.cx(), item.cy())
+}
+
+/// Round 2, item 1 (code H1): New folder's "Place inside" is a long choice under its label with
+/// Change when a folder's path is long. Choosing a parent kept the row's old selection, so the
+/// caption still named the first parent, choosing that one again was ignored as already chosen,
+/// and Create made the folder under the other. Edit, resize, edit again and submit in the real
+/// window: the caption, the menu's check and what Create uses agree each time.
+#[test]
+fn a_long_choice_shows_and_submits_what_was_chosen_across_a_resize() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let m = window_metrics("medium");
+    let mut page = white_boxes_fixture_page(settings::page::FOLDERS);
+    page.srv.as_ref().unwrap().lock().unwrap().mailboxes.push(
+        json!({"id":"l", "parentId":"p", "name":"Receipts from the long-running renovation of the house", "totalEmails":1}));
+    page.load();
+    let choices = super::folders::parent_choices(&page.folder_boxes(), None);
+    let names: Vec<String> = choices.iter().map(|(_, n)| n.clone()).collect();
+    page.folders_editor(super::folders::Editor::NewFolder { choices: choices.clone(), anchor: "".into(), parent: "".into(), name: "Tiles".into() },
+        super::folders::NEW_NAME);
+    let parent = |page: &Page| match &page.folders_view.editor {
+        Some(super::folders::Editor::NewFolder { parent, .. }) => parent.clone(),
+        _ => panic!("the New folder editor is open"),
+    };
+    // the caption above Change: the wrapped label's second line names the choice
+    let caption = |page: &Page| {
+        let i = page.rows.iter().position(|r| r.key == super::folders::PARENT).unwrap();
+        let above = page.rows[..i].iter().rposition(|r| r.kind == "wrapped-label").unwrap();
+        page.rows[above].desc.clone()
+    };
+    let projects = choices.iter().position(|(id, _)| id == "p").unwrap();
+    let archive = choices.iter().position(|(id, _)| id == "a").unwrap();
+    let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    let at = page.rows.iter().position(|r| r.key == super::folders::PARENT).unwrap();
+    scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, at);
+    // edit: inside Projects
+    assert_eq!(pick_wrapped_choice(&mut page, &mut gfx, super::folders::PARENT, projects), Act::Redraw);
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    assert_eq!((parent(&page), caption(&page)), ("p".to_string(), names[projects].clone()), "after the first choice");
+    // resize: the wide window, then back
+    draw_in_window(&mut page, &mut gfx, 1280, 800, false, &m);
+    let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
+    let at = page.rows.iter().position(|r| r.key == super::folders::PARENT).unwrap();
+    scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, at);
+    assert_eq!(caption(&page), names[projects], "after the resize");
+    // edit again: Archive, then back to Projects (no longer ignored as "already chosen")
+    pick_wrapped_choice(&mut page, &mut gfx, super::folders::PARENT, archive);
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    assert_eq!((parent(&page), caption(&page)), ("a".to_string(), names[archive].clone()));
+    pick_wrapped_choice(&mut page, &mut gfx, super::folders::PARENT, projects);
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    assert_eq!((parent(&page), caption(&page)), ("p".to_string(), names[projects].clone()), "choosing the first parent again");
+    // submit: Create asks for the folder the caption names
+    let create = page.rows.iter().position(|r| r.key == "server.folder.create").unwrap();
+    scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, create);
+    let button = page.control_rect_of(create, Some(Slot::Button)).expect("Create");
+    page.press(button.cx(), button.cy(), Mods::default(), 1);
+    assert_eq!(page.release(button.cx(), button.cy()), Act::Button("server.folder.create".into()));
+    assert_eq!(parent(&page), "p", "Create uses the parent shown");
+}
+
+/// Round 2, item 2 (look R01, code M1, flows R7) and the M01 leftover: the shown account's card
+/// has nothing to press (its Sign out is the page's own row): it is read-only, with no button,
+/// no hit and no Tab stop, and its name and caption take the row. Every card's caption is said
+/// in full: on one line, or wrapped under the name (the smallest window cut all three).
+#[test]
+fn account_cards_have_no_empty_button_and_say_their_caption_in_full() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let mut page = white_boxes_fixture_page(settings::page::ACCOUNT);
+            draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let case = format!("{w}x{h} {font}");
+            let current = page.rows.iter().position(|r| r.key == "accounts.remove.0").unwrap();
+            assert!(page.rows[current].text.is_empty(), "{case}: the shown account's Sign out is its own row");
+            let fi = page.form_index(current).unwrap();
+            let id = page.form.rows()[fi].id().unwrap();
+            assert!(!matches!(page.form.rows()[fi], Row::Action { .. }) && id & VALUE_ID != 0, "{case}: the card is read-only");
+            // no Tab stop: focus every control in turn and never land on the card
+            assert!(!page.form.focus_row(id) || page.form.focus_id() != Some(id), "{case}: the card takes no focus");
+            // a press on it does nothing
+            let rect = page.row_rect_of(current).unwrap();
+            page.press(rect.right() - 40.0, rect.cy(), Mods::default(), 1);
+            assert_eq!(page.release(rect.right() - 40.0, rect.cy()), Act::None, "{case}: nothing to press on the card");
+            let mut scratch = mdshared_text::Bitmap::new(1, 1);
+            let mut p = Painter::new(&mut scratch, &mut gfx, 1.0);
+            p.scale = page.zoom;
+            for (i, row) in page.rows.iter().enumerate().filter(|(_, r)| r.kind == "account-card") {
+                let fi = page.form_index(i).unwrap();
+                let rect = page.form.rect_of_row(fi);
+                let (_, width) = account::caption_span(&page, row, fi, rect);
+                // the name (the empty button used to take its room) and the caption: each on one
+                // line, or wrapped with the rows after the card reserved for them
+                let one_line = p.measure(Face::Ui, 12.0, &row.desc).ceil() <= width
+                    && p.measure(Face::Semibold, 14.0, &row.label).ceil() <= width;
+                let wrapped = page.wrapped_for_row(row).filter(|l| l.help_rows > 0);
+                assert!(one_line || wrapped.is_some(), "{case}: {:?} / {:?} is cut ({width} px)", row.label, row.desc);
+                if let Some(layout) = wrapped {
+                    let last = page.row_rect_of(i + layout.help_rows).unwrap();
+                    let (name_line, name, caption_line, caption) = account::card_text(&mut p, row, width);
+                    let bottom = rect.cy() + 9.0 - caption_line / 2.0 + (name - name_line) + caption;
+                    assert!(bottom <= last.bottom(), "{case}: {:?}'s wrapped text fits its rows", row.label);
+                }
+            }
+        }
+    }
+}
+
+/// Round 2, item 3 (look R02): a label above an unavailable control is drawn dim, as the form
+/// dims one beside it. Composing's Received address matching (unavailable until replies come
+/// from the receiving address) turned full black once it stacked at 520×480.
+#[test]
+fn a_stacked_label_is_dim_while_its_control_is_unavailable() {
+    let _scope = settings::CacheScope::new();
+    Settings::put("autoSelectReplyIdentity", Some(json!(false)));
+    let mut gfx = test_gfx();
+    let mut checked = 0;
+    for font in TEXT_SIZES {
+        let m = window_metrics(font);
+        for dark in [false, true] {
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut page = super::composing::tests::page();
+            let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, dark, &m);
+            let i = page.row_by_key(settings::page::COMPOSING, "replyIdentityMatch").unwrap();
+            assert!(page.disabled.contains("replyIdentityMatch"));
+            let Some(layout) = page.wrapped_for_row(&page.rows[i]).filter(|l| l.label_rows > 0) else { continue };
+            let label = i - layout.label_rows;
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, label);
+            let r = page.row_rect_of(label).unwrap();
+            let text = scale_rect(Rect::new(r.x + 14.0, r.y + 2.0, (r.w - 28.0).max(1.0), 22.0), page.zoom);
+            assert!(super::tests::rect_has_rgb(&bmp, 520, 480, text, pal.faint, 24), "{font} dark={dark}: the label is drawn dim");
+            assert!(!super::tests::rect_has_rgb(&bmp, 520, 480, text, pal.text, 4), "{font} dark={dark}: the label is not in full text colour");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "the label stacks in the smallest window");
+}
+
+/// Round 2, item 4 (look M01): a filter's conflict warning ("… catches this mail first and
+/// stops.") ended in "firs…" in its one-line banner at 520×480. It wraps, with Move above it
+/// under the text, and its card makes room for it; on one line where it fits.
+#[test]
+fn a_filter_warning_wraps_with_its_fix_under_it() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut stacked = 0;
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(false).pal;
+            let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let i = page.rows.iter().position(|r| r.kind == "rule" && !r.text.is_empty()).expect("a filter with a warning");
+            let rule = page.rows[i].clone();
+            assert!(rule.text.contains("first and stops"), "{}", rule.text);
+            let col = page.form.column_rect();
+            let small = Metrics::DEFAULT.text_small;
+            let mut scratch = mdshared_text::Bitmap::new(1, 1);
+            let layout = {
+                let mut p = Painter::new(&mut scratch, &mut gfx, 1.0);
+                p.scale = page.zoom;
+                super::filters::warning_layout(&mut p, &rule.text, col.w - 20.0, small)
+            };
+            let case = format!("{w}x{h} {font}");
+            let extra = page.warning_extra(&rule);
+            assert_eq!(extra > 0, layout.stacked, "{case}: a wrapped warning has spaces of its own");
+            let warning_row = i + usize::from(rule.filter_summary.is_some()) + 1 + extra;
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, warning_row);
+            let head = page.row_rect_of(i).unwrap();
+            let top = if rule.filter_summary.is_some() { head.bottom() + 40.0 } else { head.bottom() + 2.0 };
+            let room = page.row_rect_of(warning_row).unwrap().bottom() - top - 8.0;
+            assert!(room + 0.5 >= layout.height, "{case}: the banner has {room} px for {} px", layout.height);
+            if layout.stacked {
+                stacked += 1;
+                // Move above it, in the accent, on the banner's last line
+                let band = scale_rect(Rect::new(col.x + 20.0, top + layout.height - 22.0, 120.0, 18.0), page.zoom);
+                assert!(super::tests::rect_has_rgb(&bmp, w, h, band, pal.accent, 40), "{case}: Move above it under the warning");
+            }
+        }
+    }
+    assert!(stacked > 0, "the warning wraps in the smallest window");
+}
+
+/// Round 2, item 4 (look M01): an Advanced row keeps its tag at every size. At 150% Contacts and
+/// Composing stacked the label above the control and the tag, measured against the control's
+/// row, no longer fitted and was dropped. A stacked label's tag has its own line under it.
+#[test]
+fn every_advanced_row_keeps_its_tag_in_the_real_window() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    let mut stacked = 0;
+    for tab in all_pages() {
+        for (w, h) in WINDOWS {
+            for font in TEXT_SIZES {
+                let m = window_metrics(font);
+                let pal = crate::ui::metrics::Colours::new(false).pal;
+                let mut page = white_boxes_fixture_page(tab);
+                let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+                let tagged: Vec<String> = page.rows.iter().filter(|r| page.shows_advanced_tag(r)).map(|r| r.key.clone()).collect();
+                for key in tagged {
+                    let i = page.rows.iter().position(|r| r.key == key).unwrap();
+                    let above = page.wrapped_for_row(&page.rows[i]).map_or(0, |l| l.label_rows);
+                    stacked += usize::from(above > 0);
+                    scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+                    scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i - above);
+                    let (Some(top), Some(row)) = (page.row_rect_of(i - above), page.row_rect_of(i)) else { continue };
+                    // a stacked label's rows, or the row left of its control
+                    let area = if above > 0 { Rect::new(top.x, top.y, top.w, row.y - top.y) } else {
+                        let right = page.control_rect_of(i, None).map_or(row.right(), |c| c.x - 2.0);
+                        Rect::new(row.x, row.y, right - row.x, row.h)
+                    };
+                    let area = scale_rect(area, page.zoom);
+                    if !super::tests::rect_has_rgb(&bmp, w, h, area, pal.on, 6) {
+                        failures.push(format!("{tab} {w}x{h} {font}: {key} (label {}) has no Advanced tag", if above > 0 { "stacked" } else { "beside" }));
+                    }
+                }
+            }
+        }
+    }
+    assert!(stacked > 0, "some tagged labels stack");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

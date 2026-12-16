@@ -153,12 +153,12 @@ fn draw_headings(page: &Page, p: &mut Painter, pal: &Palette, area: Rect) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::server_settings as server;
     use mdshared_ui::gfx::Gfx;
 
-    pub(super) fn page() -> Page {
+    pub(in crate::ui::settings_page) fn page() -> Page {
         let mut page = Page::new(false, settings::Account {
             email: "mail@kweb.ovh".into(), username: "mail@kweb.ovh".into(), kind: "Personal".into(),
             server: "https://mail.kweb.ovh".into(), auth: "Password".into(),
@@ -440,11 +440,16 @@ mod tests {
         for key in ADVANCED {
             let i = page.row_by_key(settings::page::COMPOSING, key).unwrap();
             let r = page.row_rect_of(i).unwrap();
-            // after the label, or where the label was when it stands above its control (a
-            // choice too long for the drop-down with a wider interface font)
-            let stacked = page.wrapped_for(key).is_some_and(|l| l.label_rows > 0);
-            let label_end = r.x + mdshared_ui::settings::INLINE_CHILD_INDENT - if stacked { 8.0 } else { 0.0 }
-                + if stacked { 0.0 } else { Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label) };
+            // after the label, or on its own line under the label when the label stands above
+            // its control (a choice too long for the drop-down with a wider interface font)
+            if let Some(above) = page.wrapped_for(key).map(|l| l.label_rows).filter(|&n| n > 0) {
+                let top = page.row_rect_of(i - above).unwrap();
+                let block = Rect::new(top.x, top.y, top.w, r.y - top.y);
+                assert!(any(block, pal.on, 16), "{key} has its Advanced pill under its label");
+                continue;
+            }
+            let label_end = r.x + mdshared_ui::settings::INLINE_CHILD_INDENT
+                + Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
             assert!(any(Rect::new(label_end + 9.0, r.cy() - 8.0, 12.0, 16.0), pal.on, 16), "{key} has its Advanced pill");
             assert!(!any(Rect::new(label_end + 2.0, r.cy() - 5.0, 4.0, 10.0), pal.on, 8), "{key}: the pill keeps clear of its label");
         }
