@@ -112,6 +112,55 @@ fn form_style(pal: Option<&Palette>) -> Style {
     style
 }
 
+/// The section card corner radius shared by Appearance (`mdshared_ui::settings::Form`) and
+/// every custom-drawn settings card.
+pub(super) const CARD_RADIUS: f32 = mdshared_ui::settings::INLINE_CARD_RADIUS;
+
+/// The section card fill shared by Appearance (`mdshared_ui::settings::Form`) and every
+/// custom-drawn settings card or overlay: white/field on light themes, bar on dark themes.
+pub(super) fn card_fill(pal: &Palette) -> mdshared_ui::gfx::Rgb {
+    if pal.dark { pal.bar } else { pal.field }
+}
+
+/// Draws a standalone card using the same corner radius, fill and border weight as
+/// Appearance's section boxes.
+pub(super) fn draw_card_box(p: &mut Painter, rect: Rect, fill: mdshared_ui::gfx::Rgb, line: mdshared_ui::gfx::Rgb) {
+    p.frame(rect, CARD_RADIUS, fill, line);
+}
+
+/// Rounds the top two corners of a card that begins mid-group without disturbing the row's
+/// interior text or controls.
+pub(super) fn draw_card_top_edge(p: &mut Painter, pal: &Palette, card: Rect, fill: mdshared_ui::gfx::Rgb) {
+    let r = CARD_RADIUS;
+    for x in [card.x, card.right() - r] {
+        let corner = Rect::new(x, card.y, r, r);
+        let clip = p.clip(corner);
+        p.fill(corner, pal.page);
+        p.frame(card, r, fill, pal.line);
+        p.restore(clip);
+    }
+    p.fill(Rect::new(card.x + r, card.y, (card.w - 2.0 * r).max(0.0), 1.0), pal.line);
+}
+
+/// Rounds the bottom two corners of a card that ends mid-group without disturbing the row's
+/// interior text or controls.
+pub(super) fn draw_card_bottom_edge(p: &mut Painter, pal: &Palette, card: Rect, fill: mdshared_ui::gfx::Rgb) {
+    let r = CARD_RADIUS;
+    for x in [card.x, card.right() - r] {
+        let corner = Rect::new(x, card.bottom() - r, r, r);
+        let clip = p.clip(corner);
+        p.fill(corner, pal.page);
+        p.frame(card, r, fill, pal.line);
+        p.restore(clip);
+    }
+    p.fill(Rect::new(card.x + r, card.bottom() - 1.0, (card.w - 2.0 * r).max(0.0), 1.0), pal.line);
+}
+
+fn is_card_wrapped(row: &SettingRow) -> bool {
+    matches!(row.kind.as_str(), "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space")
+        && row.text != "section"
+}
+
 /// The help line of an action row (the toolkit draws `Row::help` on every row but an action;
 /// `Form::describe_action` gives an action its line). Empty for none.
 fn action_help(r: &SettingRow) -> String {
@@ -446,9 +495,12 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     if r.kind == "vacation-forward-save" { return None; }
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
-        "section" if security::has_heading_action(r) => Row::header(" "),
-        "folder-swatches" | "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "wrapped-filter-toolbar" => Row::header(" "),
-        "section" | "empty" | "filter-space" => Row::header(r.label.clone()),
+        "wrapped-filter-toolbar" => Row::header(" "),
+        "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" if r.text == "section" => Row::header(" "),
+        "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "folder-swatches" =>
+            Row::text(NOTE_ID | id, String::new(), String::new()),
+        "empty" => Row::text(NOTE_ID | id, String::new(), String::new()).help(" "),
+        "section" | "filter-space" => Row::header(r.label.clone()),
         "filter-code" => return None,
         "toggle" | "account-folder" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         "model" => Row::toggle(id, r.label.clone(), r.on),
@@ -494,6 +546,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // form keeps a mark by id through `set_rows` and has no way to take one off, so a control
         // row that takes the place of a value (the server's rows coming in) is never read-only
         "value" if !r.text.is_empty() => Row::text(VALUE_ID | id, r.label.clone(), r.text.clone()).help(r.desc.clone()),
+        "value" if r.key == "contacts.orderPreview" => Row::text(NOTE_ID | id, r.label.clone(), String::new()).help(r.desc.clone()),
         "value" => Row::text(NOTE_ID | id, r.label.clone(), String::new()),
         // a usage meter (Account > Storage usage): a row with its help line, its bar drawn over
         // the control by the page (`Page::draw_meters`, the mockups' `.progress`)
@@ -1061,9 +1114,14 @@ impl Page {
         } else {
             scopes.page_statement(&id, ai_memory_tab, self.login.as_deref(), &self.account.email, &rows)
         };
-        let (section_notes, row_notes) = scopes.partition_notes(&id, ai_memory_tab, page_scope, &rows);
+        let (mut section_notes, mut row_notes) = scopes.partition_notes(&id, ai_memory_tab, page_scope, &rows);
         if id == settings::page::ACCOUNT {
             self.account_view.rows(&mut rows, &self.query, &self.account.email, self.accounts_only);
+            if self.query.is_empty() {
+                if let Some(scope) = section_notes.remove("account:Sub-addressing") {
+                    row_notes.insert("subAddressDelimiter".into(), scope);
+                }
+            }
         }
         self.disabled = rows.iter().filter_map(|r| {
             let (parent, _) = catalog::dependency(&r.key)?;
@@ -1478,10 +1536,11 @@ impl Page {
         rows.retain(|row| !row.kind.starts_with("wrapped-"));
         for layout in &self.wrapped {
             if let Some(i) = rows.iter().position(|row| row.key == layout.key) {
+                let section_tag = if matches!(rows[i].kind.as_str(), "section" | "calendar-heading") { "section" } else { "" };
                 let block = |kind: &str, count: usize, text: &str, help: &str| {
-                    let mut row = row_of(kind, String::new(), text, help, "");
+                    let mut row = row_of(kind, String::new(), text, help, section_tag);
                     row.index = count as i32;
-                    std::iter::once(row).chain((1..count).map(|_| row_of("wrapped-space", String::new(), "", "", ""))).collect::<Vec<_>>()
+                    std::iter::once(row).chain((1..count).map(|_| row_of("wrapped-space", String::new(), "", "", section_tag))).collect::<Vec<_>>()
                 };
                 let help = self.wrapped_help(&rows[i]);
                 if layout.above_control {
@@ -1701,11 +1760,18 @@ impl Page {
                 let multiple = self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1;
                 let mut actions = Vec::new();
                 if multiple {
-                    actions.push(row_of("button", "settings.account".into(), "Selected account", "", &self.account.email));
+                    actions.push(row_of("button", "settings.account".into(), "Selected account",
+                        "Choose which signed-in account to configure below.", "Switch account\u{2026}"));
                 }
                 if let Some(primary) = rows.iter().find(|r| r.kind == "identity" && r.options.iter().any(|o| o == crate::server_settings::IDENT_PRIMARY)) {
+                    let primary_addr = primary.desc.split(" · ").next().map(str::trim).unwrap_or("");
+                    let has_name = !primary.label.trim().is_empty()
+                        && primary.label != "(no name)"
+                        && !primary.label.eq_ignore_ascii_case(&self.account.email)
+                        && (primary_addr.is_empty() || !primary.label.eq_ignore_ascii_case(primary_addr));
+                    let button_label = if has_name { primary.label.as_str() } else { "Add a name\u{2026}" };
                     let mut name = row_of("button", "account.name".into(), "Your name",
-                        "People see this next to your address when you send mail.", &primary.label);
+                        "People see this next to your address when you send mail.", button_label);
                     name.options.push(primary.key.clone());
                     actions.push(name);
                 }
@@ -1917,15 +1983,11 @@ impl Page {
                 }
                 self.form.set_status(id, self.row_status(row));
             }
-            if row.kind == "section" && !security::has_heading_action(row) {
+            if row.kind == "section" {
                 let desc = self.section_desc(row);
                 if !desc.is_empty() {
                     self.form.describe_group(&row.label, if wrapped_help { "" } else { &desc });
                 }
-            }
-            if row.kind == "empty" {
-                // Reserve a heading and description's height, without a focusable control.
-                self.form.describe_group(&row.label, " ");
             }
             // an address: Edit, the Primary pill and the overflow button, drawn and stepped
             // through by the form (`RowControls`), including the overflow menu. Other action
@@ -1966,6 +2028,10 @@ impl Page {
             // a read-only value and a note (toolkit Form row marks)
             if row.kind == "value" {
                 if row.text.is_empty() { self.form.show_as_note(NOTE_ID | control_id); } else { self.form.show_as_value(VALUE_ID | control_id); }
+            } else if matches!(row.kind.as_str(), "empty" | "folder-swatches" | "vacation-space" | "vacation-template" | "vacation-preview")
+                || is_card_wrapped(row)
+            {
+                self.form.show_as_note(NOTE_ID | control_id);
             }
             // every action row is told its line, an empty one too: the marks are kept by id
             // through `set_rows`, and the id may now be another row
@@ -3612,24 +3678,19 @@ impl Page {
         // the colours of the segments and drop-downs follow the theme (no new layout)
         let mut style = form_style(Some(pal));
         if security {
-            style.card_fill = Some(pal.page);
             style.row_pad_y = Some(8.0);
             style.row_pad_y_help = Some(8.0);
         } else if account || contacts {
-            style.card_fill = Some(pal.page);
             style.row_pad_y = Some(5.0);
             style.row_pad_y_help = Some(6.0);
         } else if folders {
-            style.card_fill = Some(pal.page);
             style.row_pad_y_help = Some(8.0);
         } else if calendar {
-            style.card_fill = Some(pal.page);
             style.row_pad_y = Some((calendar::calendar_line_gap(p, m.text, m.text_small) - 6.0).max(8.0));
             style.row_pad_y_help = Some(8.0);
             style.dropdown_width = Some((form_width - 85.0).clamp(40.0, 200.0));
         }
         if vacation {
-            style.card_fill = Some(pal.page);
             style.row_pad_y = Some(6.0);
             style.row_pad_y_help = Some(if form_width < 510.0 { 13.0 } else { 7.0 });
             style.dropdown_width = Some(178.0);
@@ -3638,9 +3699,8 @@ impl Page {
             style.dropdown_width = Some((form_width - 32.0).clamp(40.0, 200.0));
         }
         if quantity_dropdown.is_some() { style.dropdown_width = quantity_dropdown; }
-        if self.tab_id() == crate::settings::page::AI {
-            style.card_fill = Some(pal.popup);
-            if self.ai_tabs_dropdown { style.dropdown_width = Some((form_width - 70.0).clamp(40.0, 200.0)); }
+        if self.tab_id() == crate::settings::page::AI && self.ai_tabs_dropdown {
+            style.dropdown_width = Some((form_width - 70.0).clamp(40.0, 200.0));
         }
         self.form.set_style(style);
         if let Some((focus, scroll)) = restore {
@@ -3725,12 +3785,15 @@ impl Page {
         let caret_on = super::caret::on(want, self.window_rect(row));
         if calendar { self.calendar_focus(p, body); }
         if !self.wrapped.is_empty() {
-            // The reserved headers sit outside the toolkit's card fills. Paint their text
-            // first so the form can draw its dropdown over the overlapping part as usual.
+            // Section-level wrapped descriptions sit outside the toolkit's card fills. Paint them
+            // before the form so any open dropdown paints over them as usual.
             self.form.layout(p, body);
-            self.draw_wrapped_settings(p, pal, body);
+            self.draw_wrapped_settings(p, pal, body, false);
         }
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
+        if !self.wrapped.is_empty() {
+            self.draw_wrapped_settings(p, pal, body, true);
+        }
         if filter_editor && !self.dropdown_open() { self.draw_filter_preview_link(p, pal); }
         if contacts && !self.dropdown_open() { self.draw_contacts_accents(p, pal, body); }
         if vacation && !self.dropdown_open() { self.vacation_draw(p, pal, body, m, lines_caret); }
@@ -3745,12 +3808,12 @@ impl Page {
         }
         if !self.dropdown_open() {
             let clip = p.clip(body);
-            for row in self.rows.iter().filter(|r| r.kind == "empty") {
-                let Some(i) = self.form.rows().iter().position(|r| matches!(r, Row::Header(label) if label == &row.label)) else { continue };
-                let rect = self.form.rect_of_row(i);
-                p.fill(rect, pal.page);
+            for (i, row) in self.rows.iter().enumerate().filter(|(_, r)| r.kind == "empty") {
+                let Some(rect) = self.row_rect_of(i) else { continue };
+                if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
                 let icon = match row.text.as_str() { "filter" => super::icons::FILTER, "archive" => super::icons::ARCHIVE, _ => super::icons::DOC };
-                super::states::inline_empty(p, pal, rect, icon, &row.label, &row.desc);
+                let inner = Rect::new(rect.x + 14.0, rect.y, (rect.w - 28.0).max(0.0), rect.h);
+                super::states::inline_empty(p, pal, inner, icon, &row.label, &row.desc);
             }
             p.restore(clip);
         }
@@ -3778,7 +3841,7 @@ impl Page {
         let layout: Vec<_> = self.rows.iter().filter_map(|row| {
             let key = row.key.as_str();
             let height = |p: &mut Painter, text: &str, size| {
-                p.paragraph_height_wrapped(Face::Ui, size, (width - 20.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
+                p.paragraph_height_wrapped(Face::Ui, size, (width - 30.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
             };
             let filter_size = self.filter_size_input(key);
             if quantity_setting(key) || filter_size {
@@ -3795,21 +3858,22 @@ impl Page {
                     return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, dropdown, above_control: false, wrap_choice });
                 }
                 let help = self.wrapped_help(row);
-                let headers = |h: f32| ((h + 4.0) / 38.0).ceil() as usize;
+                let note_rows = |h: f32| ((h + 6.0) / 30.0).ceil() as usize;
                 // Reserve room for the longest wrapped value, so changing the choice doesn't move the control.
                 let value_height = if wrap_choice {
                     3.0 + row.options.iter().map(|option| height(p, option, 13.0)).fold(0.0, f32::max)
                 } else { 0.0 };
                 return Some(WrappedSetting {
                     key: row.key.clone(),
-                    label_rows: headers(height(p, &row.label, 13.0) + value_height),
-                    help_rows: if help.is_empty() { 0 } else { headers(height(p, &help, 12.0)) },
+                    label_rows: note_rows(height(p, &row.label, 13.0) + value_height),
+                    help_rows: if help.is_empty() { 0 } else { note_rows(height(p, &help, 12.0)) },
                     dropdown,
                     above_control: false,
                     wrap_choice,
                 });
             }
             let above_control = match self.tab_id() {
+                settings::page::ACCOUNT if key == "subAddressDelimiter" => false,
                 settings::page::PRIVACY if key == "readReceiptResponse" => false,
                 settings::page::NOTIFICATIONS if key == crate::notify::PREVIEW_KEY => false,
                 settings::page::AI if matches!(key, ai::MEMORY_SYNC | ai::ACTION_MODE) => true,
@@ -3853,7 +3917,7 @@ impl Page {
                 "button" if above_control => action_width(p, &row.text),
                 "textarea" if above_control => action_width(p, "Edit…"),
                 "memory-note" => action_width(p, "Delete"),
-                "text" | "password" => 230.0,
+                "text" | "password" => if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 },
                 "value" => 0.0,
                 "select" if above_control && (dropdown || row.options.len() > 4 || choices > 330.0) => 200.0,
                 _ => choices.max(42.0),
@@ -3862,12 +3926,12 @@ impl Page {
             let stack_label = p.measure(Face::Ui, 13.0, &row.label) > side;
             let help = self.wrapped_help(row);
             let wrap_help = stack_label || p.measure(Face::Ui, 12.0, &help) > side;
-            let blocks = |height: f32| ((height + 4.0) / 25.0).ceil() as usize;
+            let blocks = |height: f32| ((height + 6.0) / 30.0).ceil() as usize;
             if above_control {
                 return wrap_help.then(|| WrappedSetting {
                     key: row.key.clone(),
-                    // A blank toolkit header reserves 38 logical pixels in this inline form.
-                    label_rows: ((height(p, &row.label, 13.0) + if help.is_empty() { 0.0 } else { height(p, &help, 12.0) + 3.0 } + 3.0) / 38.0).ceil() as usize,
+                    // Each in-card note row reserves at least 34 logical pixels.
+                    label_rows: blocks(height(p, &row.label, 13.0) + if help.is_empty() { 0.0 } else { height(p, &help, 12.0) + 3.0 }),
                     help_rows: 0,
                     dropdown,
                     above_control,
@@ -3909,19 +3973,66 @@ impl Page {
         }
     }
 
-    fn draw_wrapped_settings(&self, p: &mut Painter, pal: &Palette, body: Rect) {
+    fn draw_wrapped_settings(&self, p: &mut Painter, pal: &Palette, body: Rect, in_card: bool) {
         let clip = p.clip(body);
+        let fill = card_fill(pal);
+        let popup_anchor = (in_card && self.dropdown_open()).then(|| {
+            let row_idx = self.form.focus_id().and_then(|id| self.form_row_index(id))?;
+            let fi = self.form_index(row_idx)?;
+            let ctrl = self.form.control_rect(fi);
+            let options = self.rows.get(row_idx).map_or(4, |r| r.options.len().max(1));
+            let menu_h = options as f32 * 30.0 + 16.0;
+            (ctrl.w > 0.0 && ctrl.h > 0.0).then_some((ctrl, menu_h))
+        }).flatten();
         for (i, row) in self.rows.iter().enumerate() {
             let (size, ink) = match row.kind.as_str() {
                 "wrapped-label" | "wrapped-memory" | "wrapped-above" => (13.0, pal.text),
                 "wrapped-help" => (12.0, pal.muted),
                 _ => continue,
             };
+            if is_card_wrapped(row) != in_card { continue; }
             let Some(rect) = self.row_rect_of(i) else { continue; };
+            let count = (row.index.max(1)) as usize;
+            let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
+            if last.bottom() <= body.y || rect.y >= body.bottom() { continue; }
+            let mut row_clip = None;
+            if let Some((anchor, menu_h)) = popup_anchor {
+                let opens_below = body.bottom() - anchor.bottom() >= menu_h + 4.0
+                    || body.bottom() - anchor.bottom() >= anchor.y - body.y;
+                if opens_below {
+                    if last.bottom() > anchor.bottom() + 2.0 { continue; }
+                } else if rect.y < anchor.y - 2.0 {
+                    // The dropdown opens above the control at `anchor.x`: keep text strictly
+                    // outside the popup's span painted.
+                    let popup_top = (anchor.y - 4.0 - menu_h).max(body.y);
+                    if last.bottom() > popup_top {
+                        let avail_w = (anchor.x - 4.0 - rect.x).max(0.0);
+                        if avail_w <= 14.0 { continue; }
+                        row_clip = Some(p.clip(Rect::new(rect.x, rect.y, avail_w, last.bottom() - rect.y)));
+                    }
+                }
+            } else if in_card && self.dropdown_open() {
+                continue;
+            }
             let wrap = mdshared_ui::gfx::Wrap::Anywhere;
             let cal_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading";
+            if in_card {
+                // Keep the wrapped text visually attached to its paired control row inside the card.
+                if row.kind == "wrapped-help" {
+                    p.fill(Rect::new(rect.x, rect.y - 1.0, rect.w, 2.0), fill);
+                } else {
+                    p.fill(Rect::new(last.x, last.bottom() - 1.0, last.w, 2.0), fill);
+                }
+                for extra in 1..count {
+                    if let Some(sub) = self.row_rect_of(i + extra) {
+                        p.fill(Rect::new(sub.x, sub.y - 1.0, sub.w, 2.0), fill);
+                    }
+                }
+            }
             let (x, y, width) = if cal_desc {
-                (rect.x + 2.0, rect.y + 2.0, (rect.w - 8.0).max(1.0))
+                (rect.x, rect.y + 2.0, (rect.w - 4.0).max(1.0))
+            } else if in_card {
+                (rect.x + 14.0, rect.y + 4.0, (rect.w - 28.0).max(1.0))
             } else {
                 (rect.x + 10.0, rect.y + 3.0, (rect.w - 20.0).max(1.0))
             };
@@ -3931,6 +4042,7 @@ impl Page {
                 let (size, ink) = if row.kind == "wrapped-label" { (13.0, pal.text) } else { (12.0, pal.muted) };
                 p.paragraph_wrapped(Face::Ui, size, x, y + height + 3.0, width, &row.desc, ink, wrap);
             }
+            if let Some(c) = row_clip { p.restore(c); }
         }
         p.restore(clip);
     }
@@ -3939,7 +4051,7 @@ impl Page {
     /// a quota with no limit has its help line only.
     fn draw_meters(&self, p: &mut Painter, pal: &Palette, body: Rect) {
         let clip = p.clip(body);
-        let fill = if self.tab_id() == settings::page::ACCOUNT { pal.page } else if pal.dark { pal.bar } else { pal.field };
+        let fill = card_fill(pal);
         for (i, row) in self.rows.iter().enumerate() {
             if row.kind != "meter" { continue; }
             let Some(fi) = self.form_index(i) else { continue };
@@ -5323,7 +5435,8 @@ mod tests {
             .starts_with("Kept on this computer."));
 
         // With 1 address book and 0 categories (2 local display prefs > 1 server book),
-        // the custom `bookset:b1` control keeps its per-row "For this account only." note.
+        // Address books is now a real section header above its white card, so the uniform
+        // Account scope lifts to the Address books section description.
         {
             let mut k = cache.lock().unwrap();
             k.books.truncate(1);
@@ -5334,8 +5447,10 @@ mod tests {
         page.load();
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
             Some((crate::ui::icons::MONITOR, "Kept on this computer.")));
-        assert_eq!(page.scope_help("bookset:b1", "1 contact").as_deref(),
-            Some("For this account only. 1 contact"));
+        let books_heading = page.rows.iter().find(|r| r.kind == "section" && r.label.starts_with("Address books"))
+            .expect("Address books section header");
+        assert!(page.section_desc(books_heading).starts_with("Saved with your account."),
+            "Address books section should carry the account scope note: {}", page.section_desc(books_heading));
 
         // M8: Account page with one sending identity renames "Your addresses" -> "Email addresses",
         // yet the section note is preserved via its stable section_id.
@@ -7266,5 +7381,353 @@ b@x.org
         p.srv.clone().unwrap().lock().unwrap().account = "b".into();
         assert!(p.open_id(page::GENERAL));
         assert!(p.hidden_reason(page::RECOVERY).is_none());
+    }
+
+    fn white_boxes_fixture_page(tab_id: &str) -> Page {
+        let mut page = Page::new(tab_id == settings::page::AI, settings::Account {
+            email: "mail@kweb.ovh".into(),
+            username: "mail@kweb.ovh".into(),
+            kind: "Personal".into(),
+            server: "https://mail.kweb.ovh".into(),
+            auth: "Password".into(),
+        });
+        page.login = Some("mail@kweb.ovh".into());
+        let mut acc0 = row_of("account-card", "accounts.remove.0".into(), "mail@kweb.ovh", "Current account · mail.kweb.ovh · Password", "Sign out");
+        acc0.on = true;
+        let acc1 = row_of("account-card", "accounts.remove.1".into(), "admin@class-compass.org", "Saved sign-in · mail.kweb.ovh · Single sign-on", "Remove");
+        page.managed_accounts = vec![
+            row_of("section", "".into(), "Signed-in accounts", "", ""),
+            acc0,
+            acc1,
+            row_of("button", "accounts.add".into(), "Add another account", "", "Add account"),
+        ];
+        let cache = crate::server_settings::demo_identities();
+        {
+            let mut k = cache.lock().unwrap();
+            k.demo = false;
+            k.account = "mail@kweb.ovh".into();
+            k.ids_loaded = true;
+            k.identities = vec![
+                json!({"id":"id1", "name":"mail@kweb.ovh", "email":"mail@kweb.ovh"}),
+                json!({"id":"id2", "name":"Postmaster", "email":"postmaster@kweb.ovh"}),
+            ];
+            k.quota = vec![json!({"resourceType":"octets", "scope":"account", "used":672 * 1024 * 1024, "hardLimit":50i64 * 1024 * 1024 * 1024})];
+            k.mailboxes = vec![
+                json!({"id":"in", "role":"inbox", "name":"Inbox", "totalEmails":20, "unreadEmails":3}),
+                json!({"id":"p", "name":"Projects", "totalEmails":12, "isSubscribed":false}),
+                json!({"id":"c", "parentId":"p", "name":"Clients", "totalEmails":4}),
+                json!({"id":"a", "name":"Archive", "role":"archive", "totalEmails":105}),
+            ];
+            k.calendars = crate::server_settings::sorted_calendars(&[
+                json!({"id":"a", "name":"Personal", "color":"#3b82f6", "isDefault":true, "isVisible":true, "sortOrder":1}),
+                json!({"id":"b", "name":"Work", "color":"#22c55e", "isDefault":false, "isVisible":true, "sortOrder":2}),
+                json!({"id":"c", "name":"Weekend", "color":"#a855f7", "isDefault":false, "isVisible":false, "sortOrder":3}),
+            ]);
+            k.books = vec![
+                json!({"id":"main", "name":"Personal", "isDefault":true}),
+                json!({"id":"work", "name":"Work", "isDefault":false}),
+            ];
+            k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(vec![
+                json!({"id":"one", "keywords":{"Family":true}, "addressBookIds":{"main":true}}),
+                json!({"id":"two", "keywords":{"Work":true}, "addressBookIds":{"work":true}}),
+            ])));
+            k.filters_loaded = true;
+            k.rules = crate::rule_settings::demo_rules();
+            k.vac_account = k.account.clone();
+            k.vacation = Some(json!({
+                "isEnabled": true, "subject": "Away", "textBody": "Back soon",
+                "htmlBody": "<p>Back <strong>soon</strong></p>", "fromDate": null,
+                "toDate": "2026-12-22T12:00:00Z",
+            }));
+            k.vac_filters = Some(crate::vacation::Filters { forward_available: true, audience_available: true, ..Default::default() });
+            k.vac_domains = vec!["kweb.ovh".into()];
+            k.sec.checked = true;
+            k.sec.cap = Some(crate::security::CAPABILITIES[0]);
+            k.sec.password_session = true;
+            k.sec.api_keys_available = true;
+            k.sec.crypto_available = true;
+            k.sec.app_passwords = vec![crate::security::Credential {
+                id: "app1".into(), description: "Phone Mail".into(), created_at: None, expires_at: None, allowed_ips: vec![],
+            }];
+            k.sec.api_keys = vec![crate::security::Credential {
+                id: "key1".into(), description: "Automation".into(), created_at: None, expires_at: None, allowed_ips: vec![],
+            }];
+        }
+        page.srv = Some(cache);
+        assert!(page.open_id(tab_id), "open {tab_id}");
+        page.server_ready = true;
+        page.load();
+        page
+    }
+
+    fn pixel_rgb(bmp: &mdshared_text::Bitmap, w: u32, h: u32, x: i32, y: i32) -> [u8; 3] {
+        let x = x.clamp(0, w as i32 - 1) as usize;
+        let y = y.clamp(0, h as i32 - 1) as usize;
+        let i = (y * w as usize + x) * 4;
+        [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]
+    }
+
+    fn rect_has_rgb(bmp: &mdshared_text::Bitmap, w: u32, h: u32, r: Rect, target: [u8; 3], tol: u8) -> bool {
+        let x0 = (r.x.floor().max(0.0) as i32).min(w as i32);
+        let x1 = (r.right().ceil().max(0.0) as i32).min(w as i32);
+        let y0 = (r.y.floor().max(0.0) as i32).min(h as i32);
+        let y1 = (r.bottom().ceil().max(0.0) as i32).min(h as i32);
+        let close = |a: [u8; 3], b: [u8; 3]| {
+            a[0].abs_diff(b[0]) <= tol && a[1].abs_diff(b[1]) <= tol && a[2].abs_diff(b[2]) <= tol
+        };
+        (y0..y1).any(|y| (x0..x1).any(|x| close(pixel_rgb(bmp, w, h, x, y), target)))
+    }
+
+    #[test]
+    fn white_boxes_layout_on_all_seven_redesigned_pages_across_sizes_scales_and_themes() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pages = [
+            settings::page::ACCOUNT,
+            settings::page::SECURITY,
+            settings::page::FOLDERS,
+            settings::page::VACATION,
+            settings::page::CALENDAR,
+            settings::page::CONTACTS,
+            settings::page::FILTERS,
+        ];
+        for &tab in &pages {
+            for &(w, h) in &[(1280u32, 800u32), (520u32, 480u32)] {
+                for &font_size in &["medium", "xx-large"] {
+                    for &dark in &[false, true] {
+                        let pal = super::super::metrics::Colours::new(dark).pal;
+                        let card = card_fill(&pal);
+                        assert_ne!(card, pal.page, "light and dark themes distinguish card_fill from page");
+                        let mut m = Metrics::DEFAULT;
+                        m.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
+                        let zoom = m.text_scale;
+                        let mut page = white_boxes_fixture_page(tab);
+                        // Account/Filters/Calendar have full-width page areas; simulate desktop right pane vs narrow single pane.
+                        let page_rect = if w == 1280 {
+                            Rect::new(NAV_W + 52.0, 32.0, w as f32 - NAV_W - 52.0, h as f32 - 32.0)
+                        } else {
+                            Rect::new(0.0, 0.0, w as f32, h as f32)
+                        };
+                        let mut bmp = mdshared_text::Bitmap::new(w, h);
+                        bmp.clear(pal.page);
+                        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, page_rect, &m, false, &mut Animator::new());
+                        let col = page.form.column_rect();
+                        let body = page.form.body_rect();
+                        assert!(col.w > 0.0, "{tab} {w}x{h} {font_size} dark={dark}: empty column");
+
+                        // 1) Collect Form sections (headers and their boxes) and verify alignment, containment,
+                        //    non-overlap, uniform section gap, card fill colour, and full-width dividers.
+                        let form_rows = page.form.rows();
+                        let mut header_count = 0usize;
+                        let mut prev_card_bottom: Option<f32> = None;
+                        let mut saw_card = false;
+                        for (fi, frow) in form_rows.iter().enumerate() {
+                            if !matches!(frow, Row::Header(_)) { continue; }
+                            let c = header_count;
+                            header_count += 1;
+                            // Skip the trailing scroll-tail header and non-section spacer headers
+                            // (such as Filters' inter-card spacers and Calendar's wrapped section desc).
+                            if fi + 1 == form_rows.len() { continue; }
+                            let page_row = page.rows.iter().enumerate()
+                                .find(|(idx, _)| page.form_index(*idx) == Some(fi))
+                                .map(|(_, r)| r);
+                            if page_row.is_some_and(|r| r.kind != "section") {
+                                prev_card_bottom = None;
+                                continue;
+                            }
+                            let hr = page.form.rect_of_row(fi);
+                            assert!((hr.x - col.x).abs() <= 1.0,
+                                "{tab} {w}x{h} {font_size} dark={dark}: header {fi} left edge {} != col.x {}", hr.x, col.x);
+                            // Check uniform INLINE_GROUP_GAP between the previous section box and this heading.
+                            if let Some(prev_bottom) = prev_card_bottom {
+                                let gap = hr.y - prev_bottom;
+                                assert!((gap - mdshared_ui::settings::INLINE_GROUP_GAP).abs() <= 1.5,
+                                    "{tab} {w}x{h} {font_size} dark={dark}: section gap before header {fi} is {gap}, expected {}",
+                                    mdshared_ui::settings::INLINE_GROUP_GAP);
+                            }
+                            let group_box = page.form.group_rect(c);
+                            if group_box.w > 0.0 && group_box.h > 0.0 {
+                                saw_card = true;
+                                assert!((group_box.x - col.x).abs() <= 1.0 && (group_box.x - hr.x).abs() <= 1.0,
+                                    "{tab} {w}x{h} {font_size} dark={dark}: group {c} box.x {} != heading.x {}", group_box.x, hr.x);
+                                assert!((group_box.w - col.w).abs() <= 1.0,
+                                    "{tab} {w}x{h} {font_size} dark={dark}: group {c} box.w {} != col.w {}", group_box.w, col.w);
+                                prev_card_bottom = Some(group_box.bottom());
+
+                                // Verify every row of this group lies inside its section box without overlap.
+                                let mut prev_row_bottom: Option<f32> = None;
+                                let mut group_row_count = 0usize;
+                                for (ri, rrow) in form_rows.iter().enumerate().skip(fi + 1) {
+                                    if matches!(rrow, Row::Header(_)) { break; }
+                                    let rr = page.form.rect_of_row(ri);
+                                    assert!(rr.x >= group_box.x - 0.5 && rr.right() <= group_box.right() + 0.5
+                                        && rr.y >= group_box.y - 0.5 && rr.bottom() <= group_box.bottom() + 0.5,
+                                        "{tab} {w}x{h} {font_size} dark={dark}: row {ri} {rr:?} outside box {group_box:?}");
+                                    if let Some(pb) = prev_row_bottom {
+                                        assert!(rr.y >= pb - 0.5,
+                                            "{tab} {w}x{h} {font_size} dark={dark}: row {ri} overlaps previous ({rr:?} vs bottom {pb})");
+                                        // Check full-width divider pixels when visible in the viewport and not a custom/wrapped row.
+                                        let div_y = rr.y - 1.0;
+                                        let is_wrapped = page.rows.iter().enumerate()
+                                            .find(|(idx, _)| page.form_index(*idx) == Some(ri))
+                                            .is_some_and(|(_, r)| is_card_wrapped(r) || matches!(r.kind.as_str(), "vacation-space" | "vacation-template" | "vacation-preview"));
+                                        if !is_wrapped && tab != settings::page::CALENDAR && tab != settings::page::FILTERS
+                                            && div_y > body.y + 4.0 && div_y < body.bottom() - 4.0
+                                        {
+                                            let left_sample = scale_rect(Rect::new(group_box.x + 3.0, div_y - 1.0, 5.0, 3.0), zoom);
+                                            let right_sample = scale_rect(Rect::new(group_box.right() - 8.0, div_y - 1.0, 5.0, 3.0), zoom);
+                                            assert!(rect_has_rgb(&bmp, w, h, left_sample, pal.line, 8),
+                                                "{tab} {w}x{h} {font_size} dark={dark}: divider missing near left edge of box at row {ri}");
+                                            assert!(rect_has_rgb(&bmp, w, h, right_sample, pal.line, 8),
+                                                "{tab} {w}x{h} {font_size} dark={dark}: divider missing near right edge of box at row {ri}");
+                                        }
+                                    }
+                                    prev_row_bottom = Some(rr.bottom());
+                                    group_row_count += 1;
+                                }
+
+                                // Sample card fill pixel inside visible top area of the box.
+                                if group_row_count > 0 && group_box.y + 6.0 >= body.y && group_box.y + 10.0 < body.bottom() {
+                                    let sample = scale_rect(Rect::new(group_box.x + 3.0, group_box.y + 3.0, 6.0, 6.0), zoom);
+                                    assert!(rect_has_rgb(&bmp, w, h, sample, card, 6),
+                                        "{tab} {w}x{h} {font_size} dark={dark}: group {c} box does not have card_fill {card:?}");
+                                }
+                            }
+                        }
+
+                        // 2) Verify standalone cards on Calendar and Filters use card_fill, align with col.x,
+                        //    do not overlap, and have page-coloured separation (no nested outer box).
+                        if tab == settings::page::CALENDAR {
+                            let mut prev_card: Option<Rect> = None;
+                            for cr in page.calendar.card_rects() {
+                                saw_card = true;
+                                assert!((cr.x - col.x).abs() <= 1.0 && (cr.w - col.w).abs() <= 1.0,
+                                    "calendar {w}x{h} {font_size} dark={dark}: card {cr:?} misaligned with col {col:?}");
+                                if let Some(prev) = prev_card {
+                                    assert!(cr.y >= prev.bottom() - 0.5, "calendar cards overlap: {prev:?} vs {cr:?}");
+                                }
+                                if cr.y + 6.0 >= body.y && cr.bottom() <= body.bottom() {
+                                    let sample = scale_rect(Rect::new(cr.x + 3.0, cr.y + 3.0, 5.0, 5.0), zoom);
+                                    assert!(rect_has_rgb(&bmp, w, h, sample, card, 6),
+                                        "calendar {w}x{h} {font_size} dark={dark}: standalone card missing card_fill {card:?}");
+                                }
+                                prev_card = Some(cr);
+                            }
+                        }
+                        if tab == settings::page::FILTERS {
+                            let mut prev_card: Option<Rect> = None;
+                            for cr in page.filters.card_rects() {
+                                saw_card = true;
+                                assert!((cr.x - col.x).abs() <= 1.0 && (cr.w - col.w).abs() <= 1.0,
+                                    "filters {w}x{h} {font_size} dark={dark}: card {cr:?} misaligned with col {col:?}");
+                                if let Some(prev) = prev_card {
+                                    assert!(cr.y >= prev.bottom() - 0.5, "filter cards overlap: {prev:?} vs {cr:?}");
+                                }
+                                if cr.y + 6.0 >= body.y && cr.y + 12.0 <= body.bottom() {
+                                    let sample = scale_rect(Rect::new(cr.x + 3.0, cr.y + 3.0, 5.0, 5.0), zoom);
+                                    assert!(rect_has_rgb(&bmp, w, h, sample, card, 6),
+                                        "filters {w}x{h} {font_size} dark={dark}: standalone card missing card_fill {card:?}");
+                                }
+                                prev_card = Some(cr);
+                            }
+                        }
+                        assert!(saw_card, "{tab} {w}x{h} {font_size} dark={dark}: no section boxes or cards found");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn white_boxes_follow_all_five_themes_including_warm_cool_and_high_contrast() {
+        let _scope = settings::CacheScope::new();
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let themes = [
+            ("light", super::super::metrics::Colours::resolve("light", Some(false), "theme", "").pal, true),
+            ("dark", super::super::metrics::Colours::resolve("dark", Some(true), "theme", "").pal, true),
+            ("warm", super::super::metrics::Colours::resolve("warm", Some(false), "theme", "").pal, true),
+            ("cool", super::super::metrics::Colours::resolve("cool", Some(false), "theme", "").pal, true),
+            ("hc-light", mdshared_ui::tokens::HIGH_CONTRAST_LIGHT, false),
+            ("hc-dark", mdshared_ui::tokens::HIGH_CONTRAST_DARK, false),
+        ];
+        for (name, pal, differs_from_page) in themes {
+            let expected = card_fill(&pal);
+            assert_eq!(expected != pal.page, differs_from_page, "theme {name}: card_fill={expected:?} page={:?}", pal.page);
+            let mut page = white_boxes_fixture_page(settings::page::ACCOUNT);
+            let (w, h) = (960u32, 800u32);
+            let mut bmp = mdshared_text::Bitmap::new(w, h);
+            bmp.clear(pal.page);
+            page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+            let box0 = page.form.group_rect(0);
+            assert!(box0.w > 0.0 && box0.h > 0.0, "theme {name}: missing first section box");
+            let sample = Rect::new(box0.x + 4.0, box0.y + 4.0, 6.0, 6.0);
+            assert!(rect_has_rgb(&bmp, w, h, sample, expected, 4),
+                "theme {name}: section box fill does not match card_fill {expected:?}");
+            let border = Rect::new(box0.x + 12.0, box0.y, 8.0, 2.0);
+            assert!(rect_has_rgb(&bmp, w, h, border, pal.line, 8),
+                "theme {name}: section box outline missing pal.line {:?}", pal.line);
+        }
+    }
+
+    #[test]
+    fn account_faults_fixed_buttons_section_gaps_and_wrapped_delimiter_help() {
+        let _scope = settings::CacheScope::new();
+        // Match 2.png: Inbox sync on and enough server identities that Account's page scope
+        // is Account while `subAddressDelimiter` is Synced, producing the long
+        // "Synced across your devices. One punctuation character, usually +, as in name+shopping@example.com." help line.
+        Settings::put(crate::device_sync::ENABLED, Some(json!(false)));
+        let mut page = white_boxes_fixture_page(settings::page::ACCOUNT);
+        page.inbox_sync_supported = true;
+        {
+            let mut k = page.srv.as_ref().unwrap().lock().unwrap();
+            k.identities = vec![
+                json!({"id":"id1", "name":"mail@kweb.ovh", "email":"mail@kweb.ovh"}),
+                json!({"id":"id2", "name":"Postmaster", "email":"postmaster@kweb.ovh"}),
+                json!({"id":"id3", "name":"Billing", "email":"billing@kweb.ovh"}),
+                json!({"id":"id4", "name":"Support", "email":"support@kweb.ovh"}),
+                json!({"id":"id5", "name":"News", "email":"news@kweb.ovh"}),
+            ];
+        }
+        page.load();
+
+        // 1) Selected account button has clear action label (never repeats email), and Your name
+        //    shows "Add a name…" when the identity has no distinct display name.
+        let switcher = page.rows.iter().find(|r| r.key == "settings.account").expect("settings.account row");
+        assert_eq!(switcher.text, "Switch account\u{2026}");
+        assert_ne!(switcher.text, "mail@kweb.ovh");
+        let name_row = page.rows.iter().find(|r| r.key == "account.name").expect("account.name row");
+        assert_eq!(name_row.text, "Add a name\u{2026}");
+
+        // When a real display name IS set, Your name shows that name.
+        page.srv.as_ref().unwrap().lock().unwrap().identities[0]["name"] = json!("Robin Ashgrove");
+        page.load();
+        let name_row = page.rows.iter().find(|r| r.key == "account.name").expect("account.name row");
+        assert_eq!(name_row.text, "Robin Ashgrove");
+
+        // 2) "Character before an address tag" wraps its long synced help text inside its white box.
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let (w, h) = (960u32, 1600u32);
+        let mut bmp = mdshared_text::Bitmap::new(w, h);
+        bmp.clear(pal.page);
+        page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
+        let delim_i = page.row_by_key(settings::page::ACCOUNT, "subAddressDelimiter").expect("subAddressDelimiter");
+        assert_eq!(page.rows.get(delim_i + 1).map(|r| r.kind.as_str()), Some("wrapped-help"),
+            "Character before an address tag should wrap its help line instead of truncating with ellipsis");
+        let delim_rect = page.row_rect_of(delim_i).unwrap();
+        let help_rect = page.row_rect_of(delim_i + 1).unwrap();
+        // Both the field row and its wrapped help row sit inside the same white section box.
+        let header_c = page.form.rows()[..page.form_index(delim_i).unwrap()]
+            .iter().filter(|r| matches!(r, Row::Header(_))).count() - 1;
+        let section_box = page.form.group_rect(header_c);
+        assert!(delim_rect.y >= section_box.y && help_rect.bottom() <= section_box.bottom() + 0.5,
+            "wrapped help {help_rect:?} must sit inside its section box {section_box:?}");
+
+        // 3) Uniform gap between Signed-in accounts box and the selected account heading.
+        let signed_in_box = page.form.group_rect(0);
+        let details_hdr_fi = page.form_index(page.rows.iter().position(|r| r.key == account::DETAILS).unwrap()).unwrap();
+        let details_hdr = page.form.rect_of_row(details_hdr_fi);
+        assert!((details_hdr.y - signed_in_box.bottom() - mdshared_ui::settings::INLINE_GROUP_GAP).abs() <= 1.5,
+            "gap between Signed-in accounts and selected account heading should equal INLINE_GROUP_GAP");
     }
 }

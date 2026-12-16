@@ -1,5 +1,5 @@
 //! Folders & tags presentation and inline editors. The shared Form owns fields, choices and focus.
-use super::{row_of, Act, FormValue, Page, RowControls, ControlPress, Slot, SettingRow};
+use super::{card_fill, row_of, Act, FormValue, Page, RowControls, ControlPress, Slot, SettingRow};
 use crate::{folders, settings, tags};
 use crate::ui::{icons, press::Press};
 use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::Item, theme::Palette};
@@ -239,7 +239,7 @@ impl Page {
             "Scan up to 1,000 recent server messages for tags from other apps.", "Scan messages")];
         match &self.folders_view.scan {
             Some(Scan::Running(_)) => out.push(row("value", "folders.scan.status", "Scanning messages…", "", "")),
-            Some(Scan::Done(Err(error))) => out.push(row("section", "folders.scan.status", "Could not scan messages", error, "")),
+            Some(Scan::Done(Err(error))) => out.push(row("value", "folders.scan.status", "Could not scan messages", "", error)),
             Some(Scan::Done(Ok(result))) => {
                 let defs = tags::defs_for(&self.login.clone().unwrap_or_else(crate::mail::view_login));
                 let known: std::collections::HashSet<_> = defs.iter().map(|d| d.id.as_str()).collect();
@@ -281,11 +281,10 @@ impl Page {
         } else {
             "Create, rename, move and delete folders. Click a folder icon to change it."
         };
+        let folder_heading = if show_folders { format!("Your folders  ·  {}", boxes.len()) } else { "Your folders".into() };
+        out.push(row("section", "", &folder_heading, folder_help, ""));
         if show_folders {
-            let count = format!("Your folders  ·  {}", boxes.len());
-            out.push(row("button", NEW_FOLDER, &count, folder_help, "New folder"));
-        } else {
-            out.push(row("section", "", "Your folders", folder_help, ""));
+            out.push(row("button", NEW_FOLDER, "Create a folder", "Add a top-level folder or subfolder.", "New folder"));
         }
         if let Some(mut hide) = get(folders::KEY_HIDE_UNSUBSCRIBED) {
             hide.desc = "Hide folders you unsubscribe from in any mail app. Their mail stays on the server.".into();
@@ -331,8 +330,8 @@ impl Page {
         let login = self.login.clone().unwrap_or_else(crate::mail::view_login);
         let defs = tags::defs_for(&login);
         let tags_len = defs.len();
-        out.push(row("section", "", " ", "", ""));
-        out.push(row("button", NEW_TAG, &format!("Email tags  ·  {tags_len}"), "Manage the tags saved with your messages.", "New tag"));
+        out.push(row("section", "", &format!("Email tags  ·  {tags_len}"), "Manage the tags saved with your messages.", ""));
+        out.push(row("button", NEW_TAG, "Create a tag", "Add a coloured tag for organising messages.", "New tag"));
         out.extend(get("nestedTags"));
         if matches!(editor, Some(Editor::NewTag)) { self.folder_editor_rows(&mut out); }
         for tag in defs {
@@ -418,7 +417,7 @@ impl Page {
                 save(out, key, action);
             }
             Editor::Confirm { title, body, action, .. } => {
-                out.push(row("section", "", title, "", ""));
+                out.push(row("value", "", title, "", ""));
                 out.extend(body.lines().map(|line| row("value", "", line, "", "")));
                 save(out, CONFIRM, action);
             }
@@ -536,6 +535,7 @@ impl Page {
     pub(super) fn draw_folders(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
         self.folders_view.hits.clear();
         let clip = p.clip(body);
+        let fill = card_fill(pal);
         for (index, row) in self.rows.iter().enumerate() {
             let rect = self.form.rect_of_row(index);
             if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
@@ -544,7 +544,7 @@ impl Page {
                 let control = self.form.slot_rect(index, if row.kind == FOLDER_CARD { Slot::Button } else { Slot::More });
                 let right = if control.w > 0.0 { control.x - 5.0 } else { rect.right() - 10.0 };
                 let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (right - rect.x - 1.0).max(0.0), rect.h - 2.0);
-                p.fill(left, if hover { pal.hover } else { pal.page });
+                p.fill(left, if hover { pal.hover } else { fill });
                 let inset = (row.index.max(0) as f32 * 15.0).min(left.w * 0.12);
                 let icon = Rect::new(left.x + 10.0 + inset, left.cy() - 12.0, 24.0, 24.0);
                 let mut label_x = icon.right() + 7.0;
@@ -600,23 +600,18 @@ impl Page {
                     let size = step - 5.0;
                     let dot = Rect::new(rect.x + 12.0 + i as f32 * step, rect.cy() - size / 2.0, size, size);
                     if hue == colour && self.folders_view.hex.trim().is_empty() {
-                        p.frame(Rect::new(dot.x - 2.0, dot.y - 2.0, size + 4.0, size + 4.0), size, pal.page, pal.accent);
+                        p.frame(Rect::new(dot.x - 2.0, dot.y - 2.0, size + 4.0, size + 4.0), size, fill, pal.accent);
                     }
                     p.rbox(dot, size, tags::dot_rgb(hue));
                     self.folders_view.hits.push((dot, format!("folders.swatch:{i}"), hue));
                 }
-            } else if matches!(row.key.as_str(), NEW_FOLDER | NEW_TAG) && self.query.is_empty() {
-                if let Some(control) = self.control_rect_of(index, None) {
-                    let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (control.x - rect.x - 5.0).max(0.0), rect.h - 2.0);
-                    p.fill(left, pal.page);
-                    p.text(Face::Semibold, 16.0, left.x + 8.0, left.cy() - 9.0, &row.label, pal.text, left.w - 10.0);
-                    let desc = self.section_desc(row);
-                    p.text(Face::Ui, 12.0, left.x + 8.0, left.cy() + 9.0, &desc, pal.muted, left.w - 10.0);
-                }
             } else if row.label == ROLES || row.key == SCAN {
-                let x = if row.key == SCAN { rect.x + 12.0 + p.measure(Face::Semibold, 13.0, &row.label) + 8.0 }
-                    else { rect.x + 10.0 + p.measure(Face::Semibold, 15.0, ROLES) + 12.0 };
-                pill(p, pal, x, rect.y + 14.0, rect.right() - 12.0, "Advanced");
+                let (x, y) = if row.key == SCAN {
+                    (rect.x + 14.0 + p.measure(Face::Ui, 13.5, &row.label) + 8.0, rect.cy() - 8.0)
+                } else {
+                    (rect.x + p.measure(Face::Semibold, 14.0, ROLES) + 8.0, rect.y + 9.5)
+                };
+                pill(p, pal, x, y, rect.right() - 12.0, "Advanced");
             }
         }
         p.restore(clip);

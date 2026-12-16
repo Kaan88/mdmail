@@ -117,7 +117,7 @@ planned, or delete it:
 
 ## Owner todos (2026-12-16)
 
-- **White boxes on the redesigned Settings pages** (owner: in 0.16.0). The redesigned pages read better, but the boxes of
+- Done in 0.16.0: **White boxes on the redesigned Settings pages.** The redesigned pages read better, but the boxes of
   the older pages, such as Appearance, look better: each section's rows sit in one white, rounded,
   outlined box, with dividers across its full width. On Account and Password & sign-in most sections
   are bare rows between lines on the page background, and the boxes that exist are not white. Use the

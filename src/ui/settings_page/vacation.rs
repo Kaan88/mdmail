@@ -3,10 +3,9 @@
 use super::*;
 use crate::server_settings::{Cache, VACATION_DRAFT_FIRST, row, sel, vac_current, vac_switch_pending, vacation_draft_dirty};
 use crate::rte::{html, layout, model};
-use mdshared_ui::settings::{INLINE_GROUP_GAP, INLINE_HEADING_GAP};
 
-// Empty form headings reserve vertical space inside the existing scroll viewport.
-const SPACE_HEIGHT: f32 = 19.0 + INLINE_HEADING_GAP + INLINE_GROUP_GAP;
+// Empty in-card note rows reserve vertical space inside the section's white box.
+const SPACE_HEIGHT: f32 = 34.0;
 
 pub(super) const COLUMN: f32 = 720.0;
 const SUBJECT: &str = "server.vacation.subject";
@@ -213,7 +212,7 @@ pub(super) fn placeholder(key: &str) -> &'static str {
 
 pub(super) fn form_row(id: u32, row: &SettingRow) -> Option<Row> {
     match row.kind.as_str() {
-        SPACE | "vacation-template" | "vacation-preview" => Some(Row::header("")),
+        SPACE | "vacation-template" | "vacation-preview" => Some(Row::text(NOTE_ID | id, String::new(), String::new())),
         "vacation-forward-save" => None,
         "textarea" if inline_editor(&row.key) => Some(Row::action(id, &row.label, "Edit…")),
         _ => None,
@@ -248,10 +247,11 @@ impl Page {
         for mut row in rows.drain(..) {
             let key = row.key.clone();
             if row.kind == "section" && row.label == "Message" && template_exists {
-                row.kind = "button".into();
-                row.key = TEMPLATE_TOGGLE.into();
-                row.text = if template_open { "Cancel" } else { "Use template…" }.into();
-                if searching { row.text = "Templates".into(); }
+                visible.push(row);
+                let button_text = if searching { "Templates" } else if template_open { "Cancel" } else { "Use template…" };
+                visible.push(super::row_of("button", TEMPLATE_TOGGLE.into(), "Message template",
+                    "Start from a built-in out-of-office message.", button_text));
+                continue;
             }
             if matches!(key.as_str(), TEMPLATE | TEMPLATE_SAMPLE | USE_TEMPLATE) && !template_open { continue; }
             if key == FORWARD_SAVE && !searching {
@@ -392,13 +392,14 @@ impl Page {
 
     pub(super) fn vacation_draw(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, caret_on: bool) {
         let column = self.form.column_rect();
+        let card = card_fill(pal);
         let clip = p.clip(body);
         let mut editor = None;
         let mut editors = Vec::new();
         let unsaved_left = self.rows.iter().enumerate()
             .filter(|(_, row)| matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE))
             .filter_map(|(i, _)| self.form_index(i).map(|index| self.form.control_rect(index).x - 7.0))
-            .fold(column.right(), f32::min);
+            .fold(column.right() - 1.0, f32::min);
         if let Some(lines) = self.lines.as_mut() {
             lines.rect = Rect::default();
             lines.save = Rect::default();
@@ -411,19 +412,19 @@ impl Page {
             let extra = self.rows[i + 1..].iter().take_while(|item| spacing(item, space_key)).count();
             let bottom = self.row_rect_of(i + extra).map_or(r.bottom(), |r| r.bottom());
             if bottom <= body.y || r.y >= body.bottom() { continue; }
-            if row.kind != "section" {
-                for x in [column.x, column.right() - 9.0] {
-                    p.fill(Rect::new(x, r.y - 1.0, 9.0, bottom - r.y + 2.0), pal.page);
-                }
-            }
             let full = Rect::new(column.x, r.y, column.w, bottom - r.y);
             if row.key == PREVIEW_PANEL {
-                self.vacation_view.preview.draw(p, pal, full.inset(1.0), m.text);
+                p.fill(Rect::new(r.x, r.y, r.w, (bottom - r.y - 1.0).max(0.0)), card);
+                let well = Rect::new(column.x + 14.0, r.y + 4.0, (column.w - 28.0).max(1.0), (bottom - r.y - 10.0).max(1.0));
+                self.vacation_view.preview.draw(p, pal, well, m.text);
             } else if row.key == TEMPLATE_SAMPLE {
-                p.frame(full.inset(1.0), 6.0, pal.pane, pal.line);
-                p.text(Face::Semibold, m.text, full.x + 12.0, full.y + 16.0, &row.desc, pal.text, full.w - 24.0);
-                draw_text(p, pal, Rect::new(full.x + 12.0, full.y + 29.0, full.w - 24.0, full.h - 36.0), m.text, &row.text);
+                p.fill(Rect::new(r.x, r.y, r.w, (bottom - r.y - 1.0).max(0.0)), card);
+                let well = Rect::new(column.x + 14.0, r.y + 4.0, (column.w - 28.0).max(1.0), (bottom - r.y - 10.0).max(1.0));
+                p.frame(well, 6.0, pal.pane, pal.line);
+                p.text(Face::Semibold, m.text, well.x + 12.0, well.y + 16.0, &row.desc, pal.text, (well.w - 24.0).max(0.0));
+                draw_text(p, pal, Rect::new(well.x + 12.0, well.y + 29.0, (well.w - 24.0).max(0.0), (well.h - 36.0).max(0.0)), m.text, &row.text);
             } else if inline_editor(&row.key) {
+                p.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, (bottom - r.bottom() - 1.0).max(0.0)), card);
                 let active = self.lines.as_ref().is_some_and(|l| l.key == row.key);
                 let frame = editor_frame(full, r, full.bottom(), active);
                 p.frame(frame, 6.0, pal.field, if active { pal.accent } else { pal.line });
@@ -448,7 +449,7 @@ impl Page {
                     let left = Rect::new(r.x + 11.0, r.y + 3.0, (control.x - r.x - 22.0).max(0.0), r.h - 6.0);
                     let dirty = row.key == FORWARD_TO && (row.on || self.pending.as_ref().is_some_and(|t| t.key == FORWARD_TO && t.text.trim() != row.text));
                     let clip = p.clip(left);
-                    p.fill(left, pal.page);
+                    p.fill(left, card);
                     p.text(Face::Ui, 13.0, left.x + 3.0, left.y + 11.0, &row.label, pal.text, left.w - 6.0);
                     let mut note = row.desc.as_str();
                     let address = self.pending.as_ref().filter(|t| t.key == FORWARD_TO).map_or(row.text.as_str(), |t| t.text.trim());
@@ -467,16 +468,16 @@ impl Page {
                 }
             } else if matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) {
                 if let Some(control) = self.control_rect_of(i, None) {
-                    let fill = if row.on { mdshared_ui::gfx::mix(pal.page, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
+                    let fill = if row.on { mdshared_ui::gfx::mix(card, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
                     draw_badge(p, Rect::new(control.x - 55.0, control.cy() - 9.0, 47.0, 18.0),
                         pal.muted, fill, if row.on { "Active" } else { "Off" });
                 }
             } else if matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE) {
                 let panel = Rect::new(full.x + 1.0, full.y, (unsaved_left - full.x - 1.0).max(0.0), full.h);
-                let fill = mdshared_ui::gfx::mix(pal.page, pal.accent, 0.09);
+                let fill = mdshared_ui::gfx::mix(card, pal.accent, 0.09);
                 p.fill(panel, fill);
                 p.fill(Rect::new(panel.x, panel.y, 2.0, panel.h), pal.accent);
-                let tail = Rect::new(panel.right(), full.y, (full.right() - panel.right()).max(0.0), full.h);
+                let tail = Rect::new(panel.right(), full.y, (full.right() - 1.0 - panel.right()).max(0.0), full.h);
                 if let Some(control) = self.control_rect_of(i, None) {
                     let gap = 3.0;
                     let top = (control.y - gap - tail.y).max(0.0);
@@ -485,7 +486,7 @@ impl Page {
                     p.fill(Rect::new(tail.x, end, tail.w, tail.bottom() - end), fill);
                     p.fill(Rect::new(tail.x, tail.y + top, (control.x - gap - tail.x).max(0.0), end - tail.y - top), fill);
                     let x = (control.right() + gap).min(tail.right());
-                    p.fill(Rect::new(x, tail.y + top, tail.right() - x, end - tail.y - top), fill);
+                    p.fill(Rect::new(x, tail.y + top, (tail.right() - x).max(0.0), end - tail.y - top), fill);
                 }
                 if row.key == SAVE_MESSAGE {
                     p.text(Face::Semibold, 13.0, panel.x + 14.0, panel.cy() - 7.0, &row.label, pal.text, panel.w - 24.0);
@@ -496,13 +497,14 @@ impl Page {
                 }
                 p.text(Face::Ui, 11.5, panel.x + 14.0, panel.cy() + 9.0, &row.desc, pal.muted, panel.w - 24.0);
             } else if notice(row) {
-                let right = self.control_rect_of(i, None).filter(|_| row.kind == "button").map_or(full.right(), |r| r.x - 5.0);
-                let box_rect = Rect::new(full.x + 1.0, full.y, (right - full.x - 1.0).max(0.0), full.h);
+                p.fill(Rect::new(r.x, r.bottom() - 1.0, r.w, (bottom - r.bottom() - 1.0).max(0.0)), card);
+                let right = self.control_rect_of(i, None).filter(|_| row.kind == "button").map_or(full.right() - 14.0, |r| r.x - 8.0);
+                let box_rect = Rect::new(full.x + 14.0, full.y + 4.0, (right - full.x - 14.0).max(0.0), (full.h - 8.0).max(0.0));
                 let fill = if row.label == OFFLINE_NOTICE { super::super::tokens::info_fill(pal.dark) }
                     else { super::super::tokens::warn_fill(pal.dark) };
                 p.rbox(box_rect, 5.0, fill);
-                p.text(Face::Semibold, 13.0, box_rect.x + 12.0, box_rect.y + 11.0, &row.label, pal.text, box_rect.w - 24.0);
-                draw_text(p, pal, Rect::new(box_rect.x + 12.0, box_rect.y + 20.0, box_rect.w - 24.0, box_rect.h - 21.0), 11.0, &row.desc);
+                p.text(Face::Semibold, 13.0, box_rect.x + 12.0, box_rect.y + 11.0, &row.label, pal.text, (box_rect.w - 24.0).max(0.0));
+                draw_text(p, pal, Rect::new(box_rect.x + 12.0, box_rect.y + 20.0, (box_rect.w - 24.0).max(0.0), (box_rect.h - 21.0).max(0.0)), 11.0, &row.desc);
             }
         }
         self.vacation_view.editors = editors;
@@ -542,8 +544,8 @@ impl Page {
 }
 
 fn editor_frame(column: Rect, row: Rect, bottom: f32, active: bool) -> Rect {
-    Rect::new(column.x + 1.0, row.bottom() + 1.0, (column.w - 2.0).max(1.0),
-        (bottom - row.bottom() - if active { 37.0 } else { 5.0 }).max(1.0))
+    Rect::new(column.x + 14.0, row.bottom() + 2.0, (column.w - 28.0).max(1.0),
+        (bottom - row.bottom() - if active { 40.0 } else { 10.0 }).max(1.0))
 }
 
 fn draw_text(p: &mut Painter, pal: &Palette, r: Rect, size: f32, text: &str) {

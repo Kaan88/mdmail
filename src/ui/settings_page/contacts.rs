@@ -1,5 +1,6 @@
 //! Contacts settings use the same form for row actions, keyboard navigation and search.
-use super::{Act, Form, Page, RowControls, SettingRow, Slot, row_of};
+use super::{card_fill, Act, Form, Page, RowControls, SettingRow, Slot, row_of};
+use mdshared_ui::gfx::Face;
 use crate::contacts::{
     FAVOURITE,
     categories::{self, Change},
@@ -144,8 +145,9 @@ impl Page {
         } else {
             "Address books".into()
         };
+        out.push(row("section", "", &heading, book_help, ""));
         if books_ready {
-            out.push(row("button", NEW_BOOK, &heading, book_help, "New address book"));
+            out.push(row("button", NEW_BOOK, "Create an address book", "", "New address book"));
             self.contacts_editor_rows(&mut out, NEW_BOOK);
             for book in &cache.as_ref().unwrap().books {
                 let Some(id) = book["id"].as_str().filter(|id| !id.is_empty()) else {
@@ -172,7 +174,6 @@ impl Page {
                 out.push(row("value", "contacts.emptyBooks", "No address books yet", "", ""));
             }
         } else {
-            out.push(row("section", "", &heading, book_help, ""));
             if cache.is_none() {
                 out.extend(crate::server_settings::offline_note("addressbooks").map(|mut note| {
                     note.kind = "value".into();
@@ -225,7 +226,7 @@ impl Page {
             prefs.bool("groupContactsByLetter", true),
             prefs.bool("sortContactsByLastName", false),
         );
-        out.push(row("section", "contacts.orderPreview", "Order preview", &preview, ""));
+        out.push(row("value", "contacts.orderPreview", "Order preview", &preview, ""));
         out.push(row(
             "section",
             "",
@@ -259,7 +260,7 @@ impl Page {
             let at = if *category { out.len() } else { 1 };
             out.insert(
                 at,
-                row("section", key, if *ok { "Saved" } else { "Check the result" }, text, ""),
+                row("value", key, if *ok { "Saved" } else { "Check the result" }, "", text),
             );
         }
         match snapshot {
@@ -578,11 +579,21 @@ impl Page {
 
     pub(super) fn draw_contacts_accents(&self, p: &mut Painter, pal: &Palette, body: Rect) {
         let clip = p.clip(body);
-        for (i, _) in self.rows.iter().enumerate().filter(|(_, r)| r.key == CONFIRM) {
+        let fill = card_fill(pal);
+        for (i, row) in self.rows.iter().enumerate() {
             let Some(rect) = self.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else {
                 continue;
             };
-            p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
+            if row.key == CONFIRM {
+                p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
+            } else if row.key == "contacts.orderPreview" {
+                let inner = Rect::new(rect.x + 2.0, rect.y + 2.0, (rect.w - 4.0).max(0.0), (rect.h - 4.0).max(0.0));
+                p.fill(inner, fill);
+                let x = rect.x + 14.0;
+                let w = (rect.w - 28.0).max(0.0);
+                p.text(Face::Ui, 13.0, x, rect.cy() - 7.0, &row.label, pal.text, w);
+                p.text(Face::Ui, 12.0, x, rect.cy() + 9.0, &row.desc, pal.muted, w);
+            }
         }
         p.restore(clip);
     }

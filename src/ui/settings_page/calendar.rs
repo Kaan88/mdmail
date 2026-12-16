@@ -462,6 +462,11 @@ impl Page {
 }
 
 impl View {
+    #[cfg(test)]
+    pub(super) fn card_rects(&self) -> Vec<Rect> {
+        self.cards.iter().map(|(_, r)| *r).collect()
+    }
+
     fn panel_rows(&self, out: &mut Vec<SettingRow>, panel: &Panel, account_caption: Option<&str>) {
         let Panel { editor, draft, before, .. } = panel;
         let name = before["name"].as_str().unwrap_or("Calendar");
@@ -1117,6 +1122,8 @@ impl Page {
         self.calendar.hits.clear();
         self.calendar.cards.clear();
         let body = self.form.body_rect();
+        let col = self.form.column_rect();
+        let card = super::card_fill(pal);
         self.calendar.body = body;
         let focus = if self.kb && !self.find_focus { self.form.focus_id() } else { None };
         let text = m.text;
@@ -1142,7 +1149,7 @@ impl Page {
                 (label_x, label_y)
             } else {
                 let y = rect.cy() + 10.0;
-                p.fill(Rect::new(left, y - 8.0, right - left, 16.0), pal.page);
+                p.fill(Rect::new(left, y - 8.0, right - left, 16.0), card);
                 let help_x = left + width + 6.0;
                 p.text(Face::Ui, small, help_x, y, &row.desc, pal.muted, (right - help_x).max(0.0));
                 (left, y)
@@ -1156,7 +1163,12 @@ impl Page {
             return;
         }
         let count = self.calendar.order.len();
+        let mut caldav_after_cards = None;
         for (i, row) in self.rows.iter().enumerate() {
+            if row.key == "calendar.link.caldav" {
+                caldav_after_cards = self.row_rect_of(i);
+                continue;
+            }
             if !matches!(row.kind.as_str(), "calendar-card" | "calendar-heading" | "calendar-days") {
                 continue;
             }
@@ -1164,22 +1176,23 @@ impl Page {
                 continue;
             };
             let focused = focus == Some(self.control_id(i));
+            let card_box = Rect::new(col.x, rect.y + 2.0, col.w, (rect.h - 4.0).max(0.0));
             if row.kind == "calendar-card" {
-                self.calendar.cards.push((i, rect));
+                self.calendar.cards.push((i, card_box));
             }
             if rect.bottom() <= body.y || rect.y >= body.bottom() {
                 continue;
             }
-            p.fill(rect, pal.page);
             let pointer = self.calendar.pointer.filter(|&(x, y)| body.contains(x, y));
             let cy = rect.cy();
             match row.kind.as_str() {
                 "calendar-heading" => {
+                    p.fill(Rect::new(col.x, rect.y - 2.0, col.w, rect.h + 4.0), pal.page);
                     let wrapped_desc = self.wrapped_for(&row.key).is_some_and(|l| l.help_rows > 0);
                     let title = if count == 0 { row.label.clone() } else { format!("{}  {count}", row.label) };
-                    let w = (p.measure(Face::Ui, text, &row.text) + 23.0).min(rect.w * 0.46);
+                    let w = (p.measure(Face::Ui, text, &row.text) + 23.0).min(col.w * 0.46);
                     let heading_y = if wrapped_desc { cy } else { cy - 9.0 };
-                    let button_rect = Rect::new(rect.right() - w - 2.0, heading_y - 13.0, w, 26.0);
+                    let button_rect = Rect::new(col.right() - w, heading_y - 13.0, w, 26.0);
                     let hit = Hit { row: i, action: Action::New };
                     button::draw(
                         p,
@@ -1196,34 +1209,38 @@ impl Page {
                     if focused {
                         mdshared_ui::focus::draw_ring(p, pal, button_rect, 5.0);
                     }
-                    let width = (button_rect.x - rect.x - 10.0).max(0.0);
-                    p.text(Face::Semibold, text + 3.0, rect.x + 2.0, heading_y, &title, pal.text, width);
+                    let width = (button_rect.x - col.x - 10.0).max(0.0);
+                    p.text(Face::Semibold, text + 1.0, col.x, heading_y, &title, pal.text, width);
                     if !wrapped_desc {
                         let desc = self.section_desc(row);
-                        p.text(Face::Ui, small, rect.x + 2.0, cy + 13.0, &desc, pal.muted, (rect.w - 8.0).max(0.0));
+                        p.text(Face::Ui, small, col.x, cy + 13.0, &desc, pal.muted, col.w);
                     }
                     self.calendar.hits.push((hit, button_rect));
                 }
                 "calendar-days" => {
-                    let w = ((rect.w - 26.0) / 7.0).clamp(12.0, 41.0);
+                    p.fill(Rect::new(rect.x + 1.0, rect.y + 1.0, (rect.w - 2.0).max(0.0), (rect.h - 2.0).max(0.0)), card);
+                    let inner_x = rect.x + 14.0;
+                    let inner_right = rect.right() - 14.0;
+                    let inner_w = (inner_right - inner_x).max(0.0);
+                    let w = ((inner_w - 24.0) / 7.0).clamp(12.0, 41.0);
                     let strip = w * 7.0 + 24.0;
                     let label = p.measure(Face::Semibold, text, &row.label);
-                    let stacked = rect.w < label + strip + 12.0;
-                    let x = if stacked { rect.x + 1.0 } else { rect.right() - strip };
+                    let stacked = inner_w < label + strip + 12.0;
+                    let x = if stacked { inner_x } else { inner_right - strip };
                     let label_y = if stacked { cy - 15.0 } else { cy - 7.0 };
                     p.text(
                         Face::Semibold,
                         text,
-                        rect.x + 1.0,
+                        inner_x,
                         label_y,
                         &row.label,
                         pal.text,
-                        if stacked { rect.w } else { (x - rect.x - 10.0).max(0.0) },
+                        if stacked { inner_w } else { (x - inner_x - 10.0).max(0.0) },
                     );
                     if let Some(note) = self.scope_help("workday:0", "") {
-                        let note_x = if stacked { rect.x + label + 12.0 } else { rect.x + 1.0 };
+                        let note_x = if stacked { inner_x + label + 12.0 } else { inner_x };
                         let note_y = if stacked { label_y } else { cy + 9.0 };
-                        let right = if stacked { rect.right() } else { x - 10.0 };
+                        let right = if stacked { inner_right } else { x - 10.0 };
                         p.text(Face::Ui, small, note_x, note_y, &note, pal.muted, (right - note_x).max(0.0));
                     }
                     let y = if stacked { cy + 7.0 } else { cy };
@@ -1261,19 +1278,19 @@ impl Page {
                         }
                         self.calendar.hits.push((hit, r));
                     }
-                    p.fill(Rect::new(rect.x, rect.bottom() - 1.0, rect.w, 1.0), pal.line);
                 }
                 _ => {
+                    p.fill(Rect::new(col.x, rect.y - 2.0, col.w, rect.h + 4.0), pal.page);
                     let grabbed = self.calendar.drag.as_ref().is_some_and(|drag| drag.row == i);
-                    let hovered = pointer.is_some_and(|(x, y)| rect.contains(x, y));
-                    let face = if hovered && !grabbed { pal.hover } else { pal.page };
-                    p.frame(rect, 5.0, face, if focused { pal.accent } else { pal.line });
+                    let hovered = pointer.is_some_and(|(x, y)| card_box.contains(x, y));
+                    let face = if hovered && !grabbed { pal.hover } else { card };
+                    super::draw_card_box(p, card_box, face, if focused { pal.accent } else { pal.line });
                     if grabbed && glide {
                         continue;
                     }
-                    let grip = Rect::new(rect.x + 4.0, cy - 12.0, 21.0, 24.0);
+                    let grip = Rect::new(card_box.x + 4.0, cy - 12.0, 21.0, 24.0);
                     let dot = Rect::new(grip.right() + 3.0, cy - 11.0, 22.0, 22.0);
-                    let switch = Rect::new(rect.right() - 44.0, cy - 10.0, 36.0, 20.0);
+                    let switch = Rect::new(card_box.right() - 44.0, cy - 10.0, 36.0, 20.0);
                     let rgb = swatch(&row.text, pal.accent);
                     p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
                     p.rbox(Rect::new(dot.cx() - 7.0, cy - 7.0, 14.0, 14.0), 7.0, rgb);
@@ -1291,13 +1308,13 @@ impl Page {
                             (Action::Default, icons::STAR, row.index == 0, true),
                             (Action::Reminders, icons::BELL, true, true),
                             (Action::Edit, icons::EDIT, true, true),
-                            (Action::Down, icons::DOWN, rect.w >= 390.0, down),
-                            (Action::Up, icons::UP, rect.w >= 390.0, up),
+                            (Action::Down, icons::DOWN, card_box.w >= 390.0, down),
+                            (Action::Up, icons::UP, card_box.w >= 390.0, up),
                         ] {
                             if !shown {
                                 continue;
                             }
-                            let w = if rect.w < 310.0 { 19.0 } else { 24.0 };
+                            let w = if card_box.w < 310.0 { 19.0 } else { 24.0 };
                             let r = Rect::new(right - w, cy - 12.0, w, 24.0);
                             if enabled && pointer.is_some_and(|(x, y)| r.contains(x, y)) {
                                 p.rbox(r, 4.0, pal.on);
@@ -1340,12 +1357,16 @@ impl Page {
                 }
             }
         }
+        if let Some(rect) = caldav_after_cards.filter(|r| r.bottom() > body.y && r.y < body.bottom()) {
+            let caldav_card = Rect::new(col.x, rect.y + 1.0, col.w, rect.h);
+            super::draw_card_top_edge(p, pal, caldav_card, card);
+        }
         if let (Some(drag), Some((x, y))) = (self.calendar.drag.as_ref(), self.calendar.pointer) {
             if (y - drag.start).abs() >= 4.0 {
                 if let Some((_, rect)) = self.calendar.cards.iter().find(|(i, _)| *i == drag.row) {
                     if glide {
                         let lift = Rect::new(rect.x + 3.0, y - rect.h / 2.0, (rect.w - 6.0).max(0.0), rect.h);
-                        p.frame(lift, 5.0, pal.popup, pal.accent);
+                        super::draw_card_box(p, lift, card, pal.accent);
                         let row = &self.rows[drag.row];
                         p.rbox(Rect::new(lift.x + 11.0, lift.cy() - 6.0, 12.0, 12.0), 6.0, swatch(&row.text, pal.accent));
                         p.text(
@@ -1366,7 +1387,7 @@ impl Page {
                             .position(|(i, _)| *i == drag.row)
                             .is_some_and(|from| gap != from && gap != from + 1)
                         {
-                            p.fill(Rect::new(rect.x, line - 1.0, rect.w, 2.0), pal.accent);
+                            p.fill(Rect::new(col.x, line - 1.0, col.w, 2.0), pal.accent);
                         }
                     }
                 }

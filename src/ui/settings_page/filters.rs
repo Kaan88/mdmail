@@ -1,4 +1,4 @@
-use super::{Act, Page, SCROLLBAR_LANE};
+use super::{card_fill, draw_card_bottom_edge, draw_card_box, draw_card_top_edge, Act, Page, CARD_RADIUS, SCROLLBAR_LANE};
 use crate::filters_x::SummarySpan;
 use crate::ui::{icons, press::Press, states::mix, tips::{FILTER_SUMMARY_TIP, FILTER_TIP}, tokens};
 use mdshared_ui::{
@@ -172,6 +172,11 @@ pub(super) struct FilterList {
 }
 
 impl FilterList {
+    #[cfg(test)]
+    pub(super) fn card_rects(&self) -> Vec<Rect> {
+        self.cards.iter().map(|c| c.rect).collect()
+    }
+
     fn at(&self, x: f32, y: f32) -> Option<Hit> {
         if !self.body.contains(x, y) { return None; }
         let row = self.card_at(x, y).map(|card| card.row);
@@ -567,19 +572,19 @@ impl Page {
         let new = self.rows.iter().position(|r| r.key == NEW);
         let toolbar = new.or_else(|| self.rows.iter().position(|r| r.key == "server.rule.toolbar"));
         let count = self.rows.iter().filter(|r| r.kind == "rule").count();
+        let col = self.form.column_rect();
         if let Some(toolbar_i) = toolbar {
             if let Some(head) = self.row_rect_of(toolbar_i) {
-                let col = self.form.column_rect();
                 let extra = self.filters.toolbar_extra_rows;
                 let tail = self.row_rect_of(toolbar_i + extra).unwrap_or(head);
-                let bar = Rect::new(col.x, head.y, col.w, tail.bottom() - head.y);
+                let bar = Rect::new(col.x, head.y - 2.0, col.w, tail.bottom() - head.y + 4.0);
                 p.fill(bar, pal.page);
                 let title = self.filter_toolbar_title(new.is_some(), count);
                 let metrics = ToolbarMetrics::compute(p, bar.w, text, &title, new.is_some(), code.is_some());
                 let stacked = extra > 0 || metrics.extra_rows > 0;
                 if !stacked {
                     let buttons = [(new, Action::New, metrics.new_w), (code, Action::Code, metrics.code_w)];
-                    let mut right = bar.right() - 4.0;
+                    let mut right = bar.right();
                     for (row, action, width) in buttons {
                         let Some(row) = row else { continue };
                         let rect = Rect::new(right - width, head.cy() - 14.0, width, 28.0);
@@ -587,16 +592,16 @@ impl Page {
                         right = rect.x - 6.0;
                     }
                     let max_w = (right - bar.x - 8.0).max(0.0);
-                    p.text(Face::Semibold, text + 1.0, bar.x + 3.0, head.cy(), &title, pal.text, max_w);
-                    self.filters.toolbar_title = Some(Rect::new(bar.x + 3.0, head.cy() - (text + 1.0) * 0.6, max_w, (text + 1.0) * 1.2));
+                    p.text(Face::Semibold, text + 1.0, bar.x, head.cy(), &title, pal.text, max_w);
+                    self.filters.toolbar_title = Some(Rect::new(bar.x, head.cy() - (text + 1.0) * 0.6, max_w, (text + 1.0) * 1.2));
                 } else {
                     let title_cy = head.y + 15.0;
-                    let title_max_w = (bar.w - 6.0).max(0.0);
-                    p.text(Face::Semibold, text + 1.0, bar.x + 3.0, title_cy, &title, pal.text, title_max_w);
-                    self.filters.toolbar_title = Some(Rect::new(bar.x + 3.0, title_cy - (text + 1.0) * 0.6, title_max_w, (text + 1.0) * 1.2));
+                    let title_max_w = bar.w.max(0.0);
+                    p.text(Face::Semibold, text + 1.0, bar.x, title_cy, &title, pal.text, title_max_w);
+                    self.filters.toolbar_title = Some(Rect::new(bar.x, title_cy - (text + 1.0) * 0.6, title_max_w, (text + 1.0) * 1.2));
                     let buttons = [(new, Action::New, metrics.new_w), (code, Action::Code, metrics.code_w)];
                     let two_rows = extra >= 2 || metrics.extra_rows >= 2;
-                    let mut x = bar.x + 3.0;
+                    let mut x = bar.x;
                     let mut y = head.y + 32.0;
                     for (row, action, width) in buttons {
                         let Some(row) = row else { continue };
@@ -609,6 +614,10 @@ impl Page {
         }
         if let Some(row) = self.rows.iter().position(|r| r.key == DETAILS) {
             if let Some(rect) = self.row_rect_of(row) {
+                let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 2.0);
+                let fill = card_fill(pal);
+                draw_card_top_edge(p, pal, details_card, fill);
+                draw_card_bottom_edge(p, pal, details_card, fill);
                 let toggle = self.form_index(row).map(|i| self.form.control_rect(i)).unwrap_or_default();
                 let label_w = p.measure(Face::Ui, 13.5, &self.rows[row].label);
                 let hint_w = p.measure(Face::Ui, small, REORDER_HINT);
@@ -631,9 +640,9 @@ impl Page {
             let warning_row = i + usize::from(details) + usize::from(warn);
             let tail = self.row_rect_of(warning_row + usize::from(confirming)).unwrap_or(head);
             let warning_bottom = self.row_rect_of(warning_row).unwrap_or(head).bottom();
-            let rect = Rect::new(head.x + 1.0, head.y + 3.0, (head.w - 2.0).max(0.0), tail.bottom() - head.y - 6.0);
+            let rect = Rect::new(col.x, head.y + 4.0, col.w, (tail.bottom() - head.y - 8.0).max(0.0));
             let number = rule.index as usize;
-            let surface = Rect::new(head.x, head.y, head.w, tail.bottom() - head.y);
+            let surface = Rect::new(col.x, head.y, col.w, tail.bottom() - head.y);
             let track = Id::new(("filter-card", rule.key.as_str()));
             self.filters.cards.push(Card { row: i, slot: number, number, track, head, tail, warning_bottom, rect, surface, offset: 0.0 });
         }
@@ -644,11 +653,11 @@ impl Page {
         if reordering {
             // Clear the original form rows once, before painting cards that may overlap them.
             if let Some((first, last)) = self.filters.cards.first().zip(self.filters.cards.last()) {
-                p.fill(Rect::new(first.surface.x, first.surface.y, first.surface.w, last.surface.bottom() - first.surface.y), pal.page);
+                p.fill(Rect::new(first.surface.x, first.surface.y - 1.0, first.surface.w, last.surface.bottom() - first.surface.y + 2.0), pal.page);
             }
         }
         if let Some(ghost) = ghost {
-            p.rbox_a(ghost, tokens::RADIUS_CARD, pal.accent, 0.16);
+            p.rbox_a(ghost, CARD_RADIUS, pal.accent, 0.16);
         }
         let lifted_card = lifted.and_then(|id| self.filters.cards.iter().copied().find(|card| card.track == id));
         for index in 0..self.filters.cards.len() {
@@ -660,6 +669,14 @@ impl Page {
         if let Some(card) = lifted_card {
             self.draw_filter_card(p, pal, text, small, count, card, true, reordering);
         }
+        if let Some(row) = self.rows.iter().position(|r| r.key == DETAILS) {
+            if let Some(rect) = self.row_rect_of(row) {
+                let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 1.0);
+                let fill = card_fill(pal);
+                draw_card_top_edge(p, pal, details_card, fill);
+                draw_card_bottom_edge(p, pal, details_card, fill);
+            }
+        }
         p.restore(clip);
     }
 
@@ -667,8 +684,7 @@ impl Page {
         let Some(i) = self.rows.iter().position(|r| r.key == "server.rule.preview" && r.text == "Show") else { return; };
         let Some(link) = self.control_rect_of(i, None) else { return; };
         let clip = p.clip(self.form.body_rect());
-        let card = if pal.dark { pal.bar } else { pal.field };
-        p.fill(link, card);
+        p.fill(link, card_fill(pal));
         let label = &self.rows[i].text;
         let x = link.cx() - p.measure(Face::Ui, 13.0, label) * 0.5;
         p.text(Face::Ui, 13.0, x, link.cy(), label, pal.accent, link.w);
@@ -689,11 +705,14 @@ impl Page {
         let focused = self.kb && !self.find_focus && self.form.focus_id() == Some(self.control_id(i));
         let dragging = self.filters.drag.is_some();
         let pending = self.filter_drop_pending();
+        let fill = card_fill(pal);
         let line = if focused || lifted { pal.accent } else if hovered { pal.popup_line } else { pal.line };
         let ink = if rule.on { pal.text } else { pal.muted };
-        if !reordering { p.fill(card.surface, pal.page); }
-        if lifted { p.shadow(rect, tokens::RADIUS_CARD, pal.dark); }
-        p.frame(rect, tokens::RADIUS_CARD, pal.page, line);
+        if !reordering {
+            p.fill(Rect::new(card.surface.x, card.surface.y - 1.0, card.surface.w, card.surface.h + 2.0), pal.page);
+        }
+        if lifted { p.shadow(rect, CARD_RADIUS, pal.dark); }
+        draw_card_box(p, rect, fill, line);
 
         let cy = head.cy();
         let grip = Rect::new(rect.x + 6.0, cy - 12.0, 22.0, 24.0);
@@ -713,7 +732,7 @@ impl Page {
                 let enabled = enabled && !(pending && action.reorders());
                 let hot = self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
                 if hot && enabled { p.rbox(r, tokens::RADIUS, pal.hover); }
-                p.icon(icon, 14.0, r.cx(), r.cy(), if enabled { pal.text } else { mix(pal.muted, pal.page, 0.55) });
+                p.icon(icon, 14.0, r.cx(), r.cy(), if enabled { pal.text } else { mix(pal.muted, fill, 0.55) });
                 if enabled { self.filters.hits.push((Hit { action, row: i }, r)); }
                 right = r.x - 1.0;
             }
@@ -764,7 +783,7 @@ impl Page {
 
 /// Draw a single inline line. Reserve one ellipsis for the complete line if anything is hidden.
 fn summary_line(p: &mut Painter, pal: &Palette, label: &str, spans: &[SummarySpan], rect: Rect, size: f32, ink: Rgb) -> bool {
-    let readable = |color| mdshared_ui::tokens::legible(color, pal.page, 4.5);
+    let readable = |color| mdshared_ui::tokens::legible(color, card_fill(pal), 4.5);
     let (ink, accent, stop) = (readable(ink), readable(pal.accent), readable(pal.warn));
     let label_w = p.measure(Face::Ui, size, "Then") + 9.0;
     p.text(Face::Ui, size, rect.x, rect.cy(), label, readable(pal.muted), rect.w.min(label_w));
