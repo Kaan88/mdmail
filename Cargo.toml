@@ -82,7 +82,7 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Networking_
 keyring = { version = "3", features = ["windows-native"] }
 # the same crate and features the keyring crate already builds: secrets.rs writes its own
 # credentials with CRED_PERSIST_LOCAL_MACHINE (keyring can only write ENTERPRISE)
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
 rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
 # The reader's HTML view (U5, src/ui/webview.rs): a WebView2 child in the reader pane's slot, the
 # version and features the toolkit's webview_child example runs (its default features are
