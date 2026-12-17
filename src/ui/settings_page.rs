@@ -100,6 +100,8 @@ struct WrappedSetting {
     label_rows: usize,
     help_rows: usize,
     pad_help: bool,
+    /// The first of the label's rows above its control is a padded (help-height) row (`stacked_rows`).
+    pad_label: bool,
     dropdown: bool,
     above_control: bool,
     wrap_choice: bool,
@@ -184,8 +186,17 @@ const WRAPPED_HELP_BOTTOM: f32 = 5.0;
 /// rows, at least [`STACK_TOP`] under their top and [`STACK_BOTTOM`] over their end, where the
 /// control's row starts (its padding then keeps the label 13 px over the control). The one
 /// measure of a stacked label on every page.
-fn stacked_rows(height: f32) -> usize {
-    ((height + STACK_TOP + STACK_BOTTOM) / NOTE_ROW_HEIGHT).ceil().max(1.0) as usize
+fn stacked_rows(height: f32) -> (usize, bool) {
+    note_rows_for(height + STACK_TOP + STACK_BOTTOM)
+}
+
+/// The least rows that are `need` high together: plain note rows, or a padded (help-height)
+/// row and plain ones after it, whichever is lower; and whether the first is padded.
+fn note_rows_for(need: f32) -> (usize, bool) {
+    if need <= 0.0 { return (0, false); }
+    let plain = (need / NOTE_ROW_HEIGHT).ceil().max(1.0);
+    let padded = ((need - rd::HELP_ROW) / NOTE_ROW_HEIGHT).ceil().max(0.0) + 1.0;
+    if rd::HELP_ROW + (padded - 1.0) * NOTE_ROW_HEIGHT < plain * NOTE_ROW_HEIGHT { (padded as usize, true) } else { (plain as usize, false) }
 }
 /// A stacked label's least room above its first line in its rows, and under its last line
 /// (it stands at the end of its rows, next to its control).
@@ -202,10 +213,7 @@ const CALENDAR_DESC_TOP: f32 = 31.0;
 /// whole empty row under a paragraph that a padded row would hold).
 fn boxed_help_rows(height: f32) -> (usize, bool) {
     if height <= 0.0 { return (0, false); }
-    let need = height + WRAPPED_HELP_TOP + WRAPPED_HELP_BOTTOM;
-    let plain = (need / NOTE_ROW_HEIGHT).ceil().max(1.0);
-    let padded = ((need - rd::HELP_ROW) / NOTE_ROW_HEIGHT).ceil().max(0.0) + 1.0;
-    if rd::HELP_ROW + (padded - 1.0) * NOTE_ROW_HEIGHT < plain * NOTE_ROW_HEIGHT { (padded as usize, true) } else { (plain as usize, false) }
+    note_rows_for(height + WRAPPED_HELP_TOP + WRAPPED_HELP_BOTTOM)
 }
 
 /// The section card fill shared by Appearance (`mdshared_ui::settings::Form`) and every
@@ -657,7 +665,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // an API key's Test connection under its field (`Page::tests_below`)
         "wrapped-ai-test" | "wrapped-ai-show" => Row::action(id, "", r.text.clone()),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" if r.text == "section" => Row::header(" "),
-        "wrapped-help" if r.text == "padded" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
+        "wrapped-help" | "wrapped-label" | "wrapped-above" | "wrapped-memory" if r.text == "padded" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "folder-swatches" =>
             Row::text(NOTE_ID | id, String::new(), String::new()),
         "empty" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
@@ -1868,7 +1876,8 @@ impl Page {
                 let section_tag = if matches!(rows[i].kind.as_str(), "section" | "calendar-heading") { "section" } else { "" };
                 let block = |kind: &str, count: usize, text: &str, help: &str| {
                     let mut row = row_of(kind, String::new(), text, help, section_tag);
-                    if kind == "wrapped-help" && layout.pad_help {
+                    let padded = if kind == "wrapped-help" { layout.pad_help } else { layout.pad_label && kind != "wrapped-help" };
+                    if padded && section_tag.is_empty() {
                         // The toolkit's help-height row reserves the extra padding while the
                         // paragraph is painted over the otherwise empty row.
                         row.text = "padded".into();
@@ -2411,7 +2420,7 @@ impl Page {
                     .map(|&(id, title)| (title, id)));
             }
             // a read-only value and a note (toolkit Form row marks)
-            if matches!(row.kind.as_str(), "value" | "empty") || (row.kind == "wrapped-help" && row.text == "padded")
+            if matches!(row.kind.as_str(), "value" | "empty") || (row.kind.starts_with("wrapped-") && row.text == "padded")
                 || (row.kind == "account-card" && account::card_is_static(row)) {
                 if let Some(id) = control.as_ref().and_then(Row::id) {
                     if id & VALUE_ID != 0 { self.form.show_as_value(id); }
@@ -4428,7 +4437,7 @@ impl Page {
                     .and_then(|i| self.row_rect_of(i)).map_or(41.0, |r| r.h + mdshared_ui::settings::INLINE_GROUP_GAP);
                 let extra = self.warning_rows(p, row, width, space);
                 return (extra > 0).then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: extra,
-                    pad_help: false, dropdown: false, above_control: false, wrap_choice: false });
+                    pad_help: false, pad_label: false, dropdown: false, above_control: false, wrap_choice: false });
             }
             let filter_size = self.filter_size_input(key);
             if quantity_setting(key) || filter_size || self.measured_choice(row) {
@@ -4455,7 +4464,7 @@ impl Page {
                 let help = self.wrapped_help(row);
                 let help_fits = p.measure(Face::Ui, 11.5, &help).ceil() <= side;
                 if !wrap_choice && label_fits && help_fits {
-                    return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, pad_help: false, dropdown, above_control: false, wrap_choice });
+                    return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, pad_help: false, pad_label: false, dropdown, above_control: false, wrap_choice });
                 }
                 // Reserve room for the longest wrapped value, so changing the choice doesn't move the control.
                 let value_height = if wrap_choice {
@@ -4467,12 +4476,14 @@ impl Page {
                     let room = (width - 30.0 - indent).max(1.0);
                     boxed_help_rows(p.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE, room, &help, mdshared_ui::gfx::Wrap::Anywhere))
                 };
+                // a stacked label's Advanced tag has its own line under it (`draw_advanced_tag`)
+                let (label_rows, pad_label) = if label_fits && !wrap_choice { (0, false) }
+                    else { stacked_rows(height(p, &row.label, 13.0) + value_height + self.stacked_tag_room(row)) };
                 return Some(WrappedSetting {
                     key: row.key.clone(),
-                    // a stacked label's Advanced tag has its own line under it (`draw_advanced_tag`)
-                    label_rows: if label_fits && !wrap_choice { 0 } else { stacked_rows(height(p, &row.label, 13.0) + value_height + self.stacked_tag_room(row)) },
+                    label_rows,
                     help_rows,
-                    pad_help,
+                    pad_help, pad_label,
                     dropdown,
                     above_control: false,
                     wrap_choice,
@@ -4487,7 +4498,7 @@ impl Page {
                     key,
                     label_rows: 0,
                     help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, width, &desc, wrap) + 4.0) / 39.0).ceil() as usize,
-                    pad_help: false,
+                    pad_help: false, pad_label: false,
                     dropdown: false,
                     above_control: false,
                     wrap_choice: false,
@@ -4504,7 +4515,7 @@ impl Page {
                         key: row.key.clone(),
                         label_rows: 0,
                         help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0 - own) / 38.0).ceil().max(1.0) as usize,
-                        pad_help: false,
+                        pad_help: false, pad_label: false,
                         dropdown: false,
                         above_control: false,
                         wrap_choice: false,
@@ -4537,12 +4548,12 @@ impl Page {
             let wrap_help = stack_label || p.measure(Face::Ui, 12.0, &help) > side;
             let blocks = stacked_rows;
             if above_control {
+                let (label_rows, pad_label) = blocks(height(p, &row.label, 13.0) + if help.is_empty() { 0.0 } else { height(p, &help, 12.0) + 3.0 });
                 return wrap_help.then(|| WrappedSetting {
                     key: row.key.clone(),
-                    // Each in-card note row reserves at least 34 logical pixels.
-                    label_rows: blocks(height(p, &row.label, 13.0) + if help.is_empty() { 0.0 } else { height(p, &help, 12.0) + 3.0 }),
+                    label_rows,
                     help_rows: 0,
-                    pad_help: false,
+                    pad_help: false, pad_label,
                     dropdown,
                     above_control,
                     wrap_choice: false,
@@ -4550,9 +4561,9 @@ impl Page {
             }
             (stack_label || wrap_help).then(|| WrappedSetting {
                 key: row.key.clone(),
-                label_rows: if stack_label { blocks(height(p, &row.label, 13.0)) } else { 0 },
-                help_rows: if wrap_help { blocks(height(p, &help, 12.0)) } else { 0 },
-                pad_help: false,
+                label_rows: if stack_label { blocks(height(p, &row.label, 13.0)).0 } else { 0 },
+                help_rows: if wrap_help { blocks(height(p, &help, 12.0)).0 } else { 0 },
+                pad_help: false, pad_label: false,
                 dropdown: choices + 32.0 > width,
                 above_control,
                 wrap_choice: false,
@@ -4583,20 +4594,20 @@ impl Page {
             let extra = account::card_layout(self, p, row, fi, rect).extra;
             if extra <= 0.0 { return None; }
             let (help_rows, pad_help) = boxed_help_rows(extra);
-            return Some(WrappedSetting { key: self.wrap_key(row)?.into_owned(), label_rows: 0, help_rows, pad_help,
+            return Some(WrappedSetting { key: self.wrap_key(row)?.into_owned(), label_rows: 0, help_rows, pad_help, pad_label: false,
                 dropdown: false, above_control: false, wrap_choice: false });
         }
         let inline_editor = row.kind == "textarea" && self.tab_id() == settings::page::VACATION && vacation::inline_editor(&row.key);
         let trusted_list = row.kind == "textarea" && self.tab_id() == settings::page::PRIVACY;
         let own_help = self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row);
-        let label_rows = if own_help { 0 } else { self.label_rows(p, row, fi) };
+        let (label_rows, pad_label) = if own_help { (0, false) } else { self.label_rows(p, row, fi) };
         if !(inline_editor || trusted_list || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "text" | "password" | "meter" | "identity" | "contacts-item"))
             || own_help
         {
             // a row whose help the page draws (or that has none to wrap) still stacks its label
             if label_rows == 0 { return None; }
             return Some(WrappedSetting { key: self.wrap_key(row)?.into_owned(), label_rows, help_rows: 0,
-                pad_help: false, dropdown: false, above_control: false, wrap_choice: false });
+                pad_help: false, pad_label, dropdown: false, above_control: false, wrap_choice: false });
         }
         let key = self.wrap_key(row)?.into_owned();
         let rect = self.form.rect_of_row(fi);
@@ -4605,7 +4616,7 @@ impl Page {
             let width = (rect.w - 2.0 * pad).max(1.0);
             return (p.measure(Face::Ui, 13.0, &row.label).ceil() > width).then(|| {
                 let h = p.paragraph_height_wrapped(Face::Ui, 13.0, width, &row.label, mdshared_ui::gfx::Wrap::Anywhere);
-                WrappedSetting { key, label_rows: (h / NOTE_ROW_HEIGHT).ceil() as usize, help_rows: 0, pad_help: false,
+                WrappedSetting { key, label_rows: (h / NOTE_ROW_HEIGHT).ceil() as usize, help_rows: 0, pad_help: false, pad_label: false,
                     dropdown: false, above_control: false, wrap_choice: false }
             });
         }
@@ -4627,7 +4638,7 @@ impl Page {
         // the help stays in the control's row while it fits there, next to the label above it
         // (Recover's item: its name, then its details beside Restore, measured as one block)
         let (help_rows, pad_help) = if help.is_empty() || help_fits { (0, false) } else { boxed_help_rows(height) };
-        Some(WrappedSetting { key, label_rows, help_rows, pad_help,
+        Some(WrappedSetting { key, label_rows, help_rows, pad_help, pad_label,
             dropdown: false, above_control: false, wrap_choice: false })
     }
 
@@ -4642,7 +4653,7 @@ impl Page {
     /// cannot stand beside it: the label, its Advanced tag and the toolkit's pill, then 12 px,
     /// then the control, all inside the row's padding. 0 when it fits. The one measure of a
     /// control's label on every page (a choice's is `wrap_form_help`'s).
-    fn label_rows(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> usize {
+    fn label_rows(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> (usize, bool) {
         // a read-only value with an Advanced tag: its label and tag stand above it when they
         // do not fit beside its text
         let tagged_value = row.kind == "value" && !row.text.is_empty() && self.shows_advanced_tag(row);
@@ -4651,7 +4662,7 @@ impl Page {
             // Filters' toolbar paints its own title and buttons, measured there
             || (self.tab_id() == settings::page::FILTERS && matches!(row.key.as_str(), filters::NEW | "server.rule.toolbar"))
         {
-            return 0;
+            return (0, false);
         }
         let rect = self.form.rect_of_row(fi);
         let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
@@ -4659,12 +4670,12 @@ impl Page {
             let value = p.measure(Face::Ui, 13.0, &row.text).ceil().min((rect.w - 80.0).max(0.0));
             Rect::new(rect.right() - pad - value, rect.y, value, rect.h)
         } else { self.form.control_rect(fi) };
-        if control.w <= 0.0 { return 0; }
+        if control.w <= 0.0 { return (0, false); }
         let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
         let pill = self.form.slot_rect(fi, Slot::Pill);
         let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
         let beside = control.x - rect.x - left - LABEL_GAP - pill_room;
-        if p.measure(Face::Ui, 13.5, &row.label).ceil() + self.advanced_tag_room(p, row) <= beside { return 0; }
+        if p.measure(Face::Ui, 13.5, &row.label).ceil() + self.advanced_tag_room(p, row) <= beside { return (0, false); }
         let height = p.paragraph_height_wrapped(Face::Ui, 13.0, (rect.w - left - pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere)
             + self.stacked_tag_room(row);
         stacked_rows(height)

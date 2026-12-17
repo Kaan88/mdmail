@@ -130,7 +130,8 @@ struct ToolbarMetrics {
 
 impl ToolbarMetrics {
     fn compute(p: &mut Painter, bar_w: f32, text: f32, title: &str, has_new: bool, has_code: bool) -> Self {
-        let title_w = p.measure(Face::Semibold, text + 1.0, title);
+        // the pages' one heading: its icon, then the title (`registry::paint_heading`)
+        let title_w = super::registry::TITLE_INSET + p.measure(Face::Semibold, super::registry::metrics::HEADING_TITLE, title);
         let max_btn = (bar_w - 6.0).max(0.0);
         let new_w = if has_new { (p.measure(Face::Semibold, text, Action::New.title()) + 36.0).min(max_btn) } else { 0.0 };
         let code_w = if has_code { (p.measure(Face::Ui, text, Action::Code.title()) + 24.0).min(max_btn) } else { 0.0 };
@@ -591,12 +592,12 @@ impl Page {
                         right = rect.x - 6.0;
                     }
                     let max_w = (right - bar.x - 8.0).max(0.0);
-                    p.text(Face::Semibold, text + 1.0, bar.x, head.cy(), &title, pal.text, max_w);
+                    self.paint_filters_heading(p, pal, bar.x, head.cy(), max_w, &title);
                     self.filters.toolbar_title = Some(Rect::new(bar.x, head.cy() - (text + 1.0) * 0.6, max_w, (text + 1.0) * 1.2));
                 } else {
                     let title_cy = head.y + 15.0;
                     let title_max_w = bar.w.max(0.0);
-                    p.text(Face::Semibold, text + 1.0, bar.x, title_cy, &title, pal.text, title_max_w);
+                    self.paint_filters_heading(p, pal, bar.x, title_cy, title_max_w, &title);
                     self.filters.toolbar_title = Some(Rect::new(bar.x, title_cy - (text + 1.0) * 0.6, title_max_w, (text + 1.0) * 1.2));
                     let buttons = [(new, Action::New, metrics.new_w), (code, Action::Code, metrics.code_w)];
                     let two_rows = extra >= 2 || metrics.extra_rows >= 2;
@@ -1559,5 +1560,15 @@ mod tests {
         assert_values(&page, "after resize back to wide 100%");
         let focused_wide = page.form.focus_id().and_then(|id| page.form_row_index(id)).map(|i| page.rows[i].key.as_str());
         assert_eq!(focused_wide, Some(focus_target.as_str()), "focus moved to another row when unstacking toolbar");
+    }
+}
+
+impl Page {
+    /// The filter list's heading ("Your filters  5"), centred on `cy`: the pages' one heading.
+    fn paint_filters_heading(&self, p: &mut Painter, pal: &Palette, x: f32, cy: f32, w: f32, title: &str) {
+        let line = super::registry::metrics::HEADING_LINE;
+        let heading = crate::ui_types::SettingRow { kind: "section".into(), label: "Server rules".into(), ..Default::default() };
+        let icon = self.spec().section_icon(&heading);
+        super::registry::paint_heading(p, pal, Rect::new(x, cy - line / 2.0, w, line), icon, title, pal.text, false);
     }
 }
