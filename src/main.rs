@@ -262,6 +262,29 @@ mod reader_page_tests {
     }
 
     #[test]
+    fn a_mail_follows_the_apps_theme_not_the_engines() {
+        let prefs = settings::Snapshot::default();
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        let mail = "<meta content=\"light dark\" name=\"color-scheme\"><meta name=\"supported-color-schemes\" content=\"light dark\">\
+<style media=\"(prefers-color-scheme: dark)\">p{color:#fff}</style><style>:root{color-scheme:light dark}p{color:#111}@media (prefers-color-scheme:dark){p{color:#fff}}</style>\
+<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"l.png\"></picture><p style=\"color:red\">x</p>";
+        set_dark(false);
+        let (h, _, _) = page(mail, true, true, &prefs, &a);
+        assert!(h.contains("<html style=\"color-scheme:light\">") && h.contains("<meta name=color-scheme content=light>"), "{h}");
+        assert!(!h.contains("light dark") && !h.contains("prefers-color-scheme"), "{h}");
+        assert!(h.contains("@media (max-width: 0.001px){p{color:#fff}}") && h.contains(":root{color-scheme: light}"), "{h}");
+        set_dark(true);
+        let (h, _, _) = page(mail, true, true, &prefs, &a);
+        assert!(h.contains("style=\"color-scheme:dark\"") && !h.contains("light dark") && !h.contains("prefers-color-scheme"), "{h}");
+        assert!(h.contains("@media (min-width: 0px){p{color:#fff}}") && h.contains(":root{color-scheme: dark}"), "{h}");
+        // "always show emails in light mode" in the dark app: the page is light, so its hooks are
+        let light: settings::Snapshot = std::sync::Arc::new(serde_json::from_str(r#"{"emailAlwaysLightMode":true}"#).unwrap());
+        let (h, _, _) = page(mail, true, true, &light, &a);
+        assert!(h.contains("<html style=\"color-scheme:light\">") && h.contains("@media (max-width: 0.001px){p{color:#fff}}"), "{h}");
+        set_dark(false);
+    }
+
+    #[test]
     fn the_body_sits_on_the_page_colour() {
         let prefs = settings::Snapshot::default();
         let a = a11y::A11y::from(&prefs, a11y::System::default());
@@ -1057,6 +1080,10 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // of the theme the mail is shown in (a light mail in the dark app, "Always show emails in light
     // mode", takes the light one), white only under a light mail that brings its own background
     let bg: String = if dark && a.override_active() { "#0a0a0a".into() } else if themed { mailview::reader_bg() } else if recolor { mailview::reader_bg() } else if plain || !html_sets_background(body) { mailview::light_page() } else { "#ffffff".into() };
+    // the mail's own scheme hooks (prefers-color-scheme, color-scheme, meta) follow the page it is
+    // shown on, never the engine's or the OS's setting (dark_mail::resolve_color_scheme_media)
+    let pinned = dark_mail::resolve_color_scheme_media(body, themed || recolor);
+    let body: &str = &pinned;
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };
@@ -1079,12 +1106,12 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
         return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg);
     }
     if recolor {
-        // the mail's own dark styles follow the app's theme, not the OS (resolveColorSchemeMedia)
+        // the mail's own dark styles follow the app's theme, not the OS (pinned above)
         // and the page is dark, so its scrollbar is too (dark_mail::css paints the canvas)
-        let body = dark_mail::resolve_color_scheme_media(body, true);
         return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
     }
-    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
+    // a light page says so: a mail's `color-scheme: light dark` must not turn the canvas dark
+    (format!("<!doctype html><html style=\"color-scheme:light\"><head><meta charset=utf-8><meta name=color-scheme content=light>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
 }
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;

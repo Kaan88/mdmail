@@ -730,7 +730,7 @@ mod imp {
     };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2, ICoreWebView2Environment,
-        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+        ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, ICoreWebView2_13, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
@@ -1017,6 +1017,18 @@ mod imp {
                 Engine::Layer(l) => Some(l.core().clone()),
                 #[cfg(feature = "servo-reader")]
                 Engine::Servo(_) => None,
+            }
+        }
+
+        /// The scheme the engine reports to pages (`prefers-color-scheme`): the app's theme, not
+        /// Windows' app mode (a profile setting; the page also pins its mail's hooks itself).
+        fn set_scheme(&self, dark: bool) {
+            let Some(core) = self.core() else { return };
+            // SAFETY: COM calls on live objects on the UI thread.
+            unsafe {
+                if let Ok(profile) = core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()) {
+                    let _ = profile.SetPreferredColorScheme(if dark { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT });
+                }
             }
         }
 
@@ -1770,6 +1782,7 @@ mod imp {
             }
             #[cfg(feature = "servo-reader")]
             let html: &str = html_owned.as_deref().unwrap_or(html);
+            self.engine.set_scheme(crate::DARK.with(|d| d.get()));
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.asked_bg.set((self.seq, super::rgb_of(bg)));

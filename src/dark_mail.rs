@@ -29,30 +29,89 @@ html.{PENDING_CLASS}{{background-color:{canvas}!important}}\
 html.{PENDING_CLASS} body{{visibility:hidden;animation:mdmail-dark-reveal 0s 1.5s forwards}}")
 }
 
-/// Rewrite `(prefers-color-scheme: dark|light)` inside <style> blocks so the matching one always
-/// applies and the other never does (Bulwark resolveColorSchemeMedia). Only <style> blocks are
-/// touched; ASCII case-insensitive.
+/// Pin everything in a mail that reacts to the colour scheme to the theme the app shows it in
+/// (`dark`), so the engine's own setting (WebView2 follows Windows' app mode, WebKit the desktop's)
+/// never decides. Bulwark resolveColorSchemeMedia covered the <style> blocks; here also:
+/// `(prefers-color-scheme: dark|light)` becomes always/never in <style> blocks and in the `media`
+/// attribute of <style>, <link> and <source> (a `<picture>` dark-mode image); `color-scheme`
+/// declarations (blocks and `style` attributes) take the page's scheme; `<meta name=color-scheme>`
+/// and `supported-color-schemes` go (the page declares its own). ASCII case-insensitive.
 pub fn resolve_color_scheme_media(html: &str, dark: bool) -> String {
-    if !html.to_ascii_lowercase().contains("prefers-color-scheme") { return html.to_string(); }
     let lower = html.to_ascii_lowercase();
+    if !lower.contains("prefers-color-scheme") && !lower.contains("color-scheme") && !lower.contains("supported-color-schemes") {
+        return html.to_string();
+    }
+    let b = html.as_bytes();
     let mut out = String::with_capacity(html.len());
+    let mut last = 0;
     let mut i = 0;
-    while let Some(p) = lower[i..].find("<style") {
+    while let Some(p) = lower[i..].find('<') {
         let start = i + p;
-        // "<style" must be the whole tag name
-        let after = lower.as_bytes().get(start + 6).copied().unwrap_or(b'>');
-        if !(after == b'>' || after.is_ascii_whitespace() || after == b'/') {
-            out.push_str(&html[i..start + 6]);
-            i = start + 6;
+        if !b.get(start + 1).is_some_and(|c| c.is_ascii_alphabetic()) { i = start + 1; continue; }
+        let mut j = start + 1;
+        while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'/' && b[j] != b'>' { j += 1; }
+        let name = &lower[start + 1..j];
+        let Some((attrs, gt)) = crate::mailview::tag_attrs(html, j) else { break };
+        i = gt + 1;
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut drop_tag = false;
+        for a in &attrs {
+            let text = &html[a.start..a.end];
+            if name == "meta" && a.name == "name" {
+                let v = a.value(html).trim().to_ascii_lowercase();
+                if v == "color-scheme" || v == "supported-color-schemes" { drop_tag = true; }
+            } else if a.name == "media" && matches!(name, "style" | "link" | "source") {
+                edits.push((a.start, a.end, pin_queries(text, dark)));
+            } else if a.name == "style" {
+                edits.push((a.start, a.end, pin_declarations(text, dark)));
+            }
+        }
+        if drop_tag {
+            out.push_str(&html[last..start]);
+            last = i;
             continue;
         }
-        let Some(open_end) = lower[start..].find('>').map(|e| start + e + 1) else { break };
-        let Some(close) = lower[open_end..].find("</style").map(|e| open_end + e) else { break };
-        out.push_str(&html[i..open_end]);
-        out.push_str(&pin_queries(&html[open_end..close], dark));
-        i = close;
+        if name == "style" {
+            // the block: queries and declarations, up to its end tag
+            let Some(close) = lower[i..].find("</style").map(|e| i + e) else { break };
+            for (s, e, r) in edits { out.push_str(&html[last..s]); out.push_str(&r); last = e; }
+            out.push_str(&html[last..i]);
+            out.push_str(&pin_declarations(&pin_queries(&html[i..close], dark), dark));
+            last = close;
+            i = close;
+            continue;
+        }
+        for (s, e, r) in edits { out.push_str(&html[last..s]); out.push_str(&r); last = e; }
     }
-    out.push_str(&html[i..]);
+    out.push_str(&html[last..]);
+    out
+}
+
+/// Every `color-scheme: …` declaration in one CSS text takes the page's scheme (`light`, or
+/// `dark`); `prefers-color-scheme` and names that merely end in it are left alone.
+fn pin_declarations(css: &str, dark: bool) -> String {
+    const NAME: &str = "color-scheme";
+    let lower = css.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut last = 0;
+    let mut from = 0;
+    while let Some(p) = lower[from..].find(NAME) {
+        let at = from + p;
+        from = at + NAME.len();
+        if at > 0 && (b[at - 1] == b'-' || b[at - 1] == b'_' || b[at - 1].is_ascii_alphanumeric()) { continue; }
+        let mut j = from;
+        while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+        if b.get(j) != Some(&b':') { continue; }
+        j += 1;
+        let mut end = j;
+        while end < b.len() && !matches!(b[end], b';' | b'}' | b'"' | b'\'') { end += 1; }
+        out.push_str(&css[last..from]);
+        out.push_str(if dark { ": dark" } else { ": light" });
+        last = end;
+        from = end;
+    }
+    out.push_str(&css[last..]);
     out
 }
 
@@ -110,6 +169,47 @@ mod tests {
         let m = resolve_color_scheme_media("<styles>(prefers-color-scheme: dark)</styles><style type=\"text/css\">(prefers-color-scheme:dark)</style><style>(prefers-color-scheme: light)</style>", true);
         assert_eq!(m, "<styles>(prefers-color-scheme: dark)</styles><style type=\"text/css\">(min-width: 0px)</style><style>(max-width: 0.001px)</style>");
         assert_eq!(resolve_color_scheme_media("<p>plain</p>", true), "<p>plain</p>");
+    }
+
+    // Amazon-style mail: every hook a mail has to follow the OS scheme (markup only, no personal data)
+    const AMAZON: &str = "<meta content=\"light dark\" name=\"color-scheme\"><META NAME=\"Supported-Color-Schemes\" content=\"light dark\">\
+<style media=\"screen and (min-width:600px)\">.a{}</style>\
+<style media=\"(prefers-color-scheme: dark)\">.b{color:#fff}</style>\
+<link rel=\"stylesheet\" media=\"(prefers-color-scheme:dark)\" href=\"cid:x\">\
+<style>:root{color-scheme:light dark;supported-color-schemes:light dark}body{COLOR-SCHEME : dark !important;margin:0}\
+@media (prefers-color-scheme:dark){.h{color:#FFF !important}}.k{prefers-color-scheme-x:1}</style>\
+<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"l.png\"></picture>\
+<div style=\"color-scheme: dark; color:#111\">t (prefers-color-scheme: dark) color-scheme: dark</div>";
+
+    #[test]
+    fn pins_every_scheme_hook_of_a_mail() {
+        let l = resolve_color_scheme_media(AMAZON, false);
+        let ll = l.to_ascii_lowercase();
+        // the metas go, no query survives, every declaration says light
+        assert!(!ll.contains("<meta"), "{l}");
+        assert_eq!(ll.matches("prefers-color-scheme").count(), 2, "{l}"); // the text and the look-alike
+        assert!(l.contains("<style media=\"screen and (min-width:600px)\">"));
+        assert!(l.contains("<style media=\"(max-width: 0.001px)\">"), "{l}");
+        assert!(l.contains("media=\"(max-width: 0.001px)\" href"), "{l}");
+        assert!(l.contains("<source media=\"(max-width: 0.001px)\" srcset"), "{l}");
+        assert!(l.contains("@media (max-width: 0.001px){.h{"), "{l}");
+        assert!(l.contains(":root{color-scheme: light;supported-color-schemes:light dark}body{COLOR-SCHEME: light;margin:0}"), "{l}");
+        assert!(l.contains("style=\"color-scheme: light; color:#111\""), "{l}");
+        // text and look-alike names stay
+        assert!(l.contains(">t (prefers-color-scheme: dark) color-scheme: dark</div>") && l.contains("prefers-color-scheme-x:1"), "{l}");
+        // dark: the dark side applies, the light one never does
+        let d = resolve_color_scheme_media(AMAZON, true);
+        assert!(!d.to_ascii_lowercase().contains("<meta"));
+        assert!(d.contains("<style media=\"(min-width: 0px)\">") && d.contains("<source media=\"(min-width: 0px)\""), "{d}");
+        assert!(d.contains("@media (min-width: 0px){.h{") && d.contains("COLOR-SCHEME: dark;margin:0}"), "{d}");
+        assert!(!d.contains("color-scheme: light"));
+    }
+
+    #[test]
+    fn unrelated_markup_is_untouched() {
+        let h = "<meta name=\"viewport\" content=\"width=device-width\"><p style=\"color:red\">a</p><style media=\"print\">p{}</style><a href=\"x?color-scheme=dark\">c</a>";
+        assert_eq!(resolve_color_scheme_media(h, false), h);
+        assert_eq!(resolve_color_scheme_media("<p>x</p><style>a{", true), "<p>x</p><style>a{");
     }
 
     #[test]
