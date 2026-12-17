@@ -4528,6 +4528,7 @@ impl Page {
         let spec = self.spec();
         // The form knows how much space its controls take, including trailing buttons and field suffixes.
         self.form.layout(p, body);
+        if self.filter_card_list() { self.measure_filter_names(p, width); }
         let mut form_rows = 0;
         let layout: Vec<_> = self.rows.iter().filter_map(|row| {
             let fi = form_rows;
@@ -4544,8 +4545,10 @@ impl Page {
                 // a space's pitch: its height and the gap the form keeps after a heading row
                 let space = self.rows.iter().position(|r| r.kind == "filter-space")
                     .and_then(|i| self.row_rect_of(i)).map_or(41.0, |r| r.h + mdshared_ui::settings::INLINE_GROUP_GAP);
-                // and a line of its own for its actions and delete buttons on a narrow card
-                let extra = self.warning_rows(p, row, width, space) + usize::from(filters::filter_actions_below(width));
+                // its name's lines when it wraps (`filters::filter_name_rows`), and a line of its
+                // own for its Edit, ⋯ and switch on a narrow card
+                let names = self.filters.name_rows(&row.key);
+                let extra = self.warning_rows(p, row, width, space) + names + usize::from(filters::filter_actions_below(width));
                 return (extra > 0).then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: extra,
                     pad_help: false, pad_label: false, dropdown: false, above_control: false, wrap_choice: false });
             }

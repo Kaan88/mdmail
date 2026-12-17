@@ -308,8 +308,8 @@ fn m02_new_calendar_and_new_filter_are_the_first_row_of_their_box() {
 
 /// M03 (Calendar, Filters): every calendar and filter row shows its Edit and ⋯ without a
 /// hover, inside its card, Edit before ⋯ before the switch at the right; on the name's line
-/// only while the name keeps 90 px, else on a line of their own under it; never over the name
-/// or the switch. In the real window, smallest and wide, light and dark, 100% and 200% text.
+/// only while the name keeps 90 px, else on a line of their own under it (a filter's with its
+/// switch); never over the name or the switch. In the real window, smallest and wide, light and dark, 100% and 200% text.
 /// (Calendar showed a strip of icons only on hover; Filters an icon strip on hover.)
 #[test]
 fn m03_calendar_and_filter_rows_show_edit_and_more_without_a_hover() {
@@ -364,8 +364,16 @@ fn m03_calendar_and_filter_rows_show_edit_and_more_without_a_hover() {
                             // the name keeps its room before Edit, and ⋯ ends before the switch
                             if edit.x - 6.0 - 4.0 - name_x < 90.0 - 0.5 { failures.push(format!("{case}: {key}: the name has {} px before Edit {edit:?}", edit.x - 10.0 - name_x)); }
                             if more.right() > switch.x - 8.0 { failures.push(format!("{case}: {key}: ⋯ {more:?} runs into the switch {switch:?}")); }
-                        } else if edit.y < head.bottom() - 1.0 || edit.y < switch.bottom() {
-                            failures.push(format!("{case}: {key}: Edit {edit:?} under neither the name's line {head:?} nor the switch {switch:?}"));
+                        } else if edit.y < head.bottom() - 1.0 {
+                            failures.push(format!("{case}: {key}: Edit {edit:?} not under the name's line {head:?}"));
+                        } else if tab == settings::page::FILTERS {
+                            // a narrow filter card's foot line: Edit, ⋯, then the switch (its name
+                            // has its line to itself and wraps whole)
+                            if (switch.cy() - edit.cy()).abs() > 1.0 || more.right() > switch.x - 8.0 {
+                                failures.push(format!("{case}: {key}: Edit {edit:?}, ⋯ {more:?} and the switch {switch:?} not on one foot line"));
+                            }
+                        } else if edit.y < switch.bottom() {
+                            failures.push(format!("{case}: {key}: Edit {edit:?} not under the switch {switch:?}"));
                         }
                     }
                     if checked == 0 { failures.push(format!("{case}: no row in view to check")); }
@@ -1194,6 +1202,63 @@ fn m04_ai_assistants_save_is_at_the_right_of_its_forms_column() {
             }
             let before = (s.x as u32).saturating_sub(40)..(s.x as u32).saturating_sub(4);
             assert!(before.clone().any(|x| pixel(&bmp, x as f32, s.cy()) != page), "{case}: its words left of it");
+        }
+    }
+}
+
+/// Phase 3 follow-up: a filter's name is read whole on a narrow card. In the smallest window at
+/// 200% text "Code review notices to Projects" was cut ("Code re…") where its line ended at the
+/// switch: a narrow card now puts its switch on its foot line with Edit and ⋯, and a name longer
+/// than its line wraps at its words, its card growing to hold it (wide cards keep one line).
+#[test]
+fn a_filters_name_is_whole_on_a_narrow_card() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    for (w, h, font) in [(520u32, 480u32, "huge"), (520, 480, "medium"), (1280, 800, "medium")] {
+        for dark in [false, true] {
+            let m = super::window_tests::window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut p = super::tests::white_boxes_fixture_page(settings::page::FILTERS);
+            let mut bmp = super::window_tests::draw_in_window(&mut p, &mut gfx, w, h, dark, &m);
+            let rules: Vec<usize> = p.rows.iter().enumerate().filter(|(_, r)| r.kind == "rule").map(|(i, _)| i).collect();
+            assert!(rules.len() >= 5);
+            let mut wrapped = 0;
+            for key in rules.iter().map(|&i| p.rows[i].key.clone()).collect::<Vec<_>>() {
+                let i = p.rows.iter().position(|r| r.key == key && r.kind == "rule").unwrap();
+                super::window_tests::scroll_into_view(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+                let i = p.rows.iter().position(|r| r.key == key && r.kind == "rule").unwrap();
+                let case = format!("{w}x{h} {font}{} {key}", if dark { " dark" } else { "" });
+                let card = p.filter_card_rect(i).unwrap_or_else(|| panic!("{case}: drawn"));
+                let (edit, more, switch) = p.filter_buttons(i).unwrap_or_else(|| panic!("{case}: its buttons"));
+                let name_x = p.filter_name_x(i).unwrap();
+                let label = p.rows[i].label.clone();
+                let mut scratch = mdshared_text::Bitmap::new(1, 1);
+                let mut painter = Painter::new(&mut scratch, &mut gfx, 1.0);
+                painter.scale = p.zoom;
+                let size = Metrics::DEFAULT.text;
+                let room = filters::filter_name_room(&mut painter, card.w);
+                let line = painter.paragraph_height(Face::Semibold, size, f32::INFINITY, &label);
+                let name_w = painter.measure(Face::Semibold, size, &label);
+                let block = if name_w <= room { line } else { painter.paragraph_height(Face::Semibold, size, room, &label) };
+                // every word fits the name's line (a wrapped name is cut nowhere)
+                for word in label.split(' ') {
+                    assert!(painter.measure(Face::Semibold, size, word) <= room, "{case}: {word:?} wider than {room}");
+                }
+                let top = edit.y.min(switch.y).min(more.y);
+                let first_cy = card.y + (p.row_rect_of(i).unwrap().h) / 2.0;
+                let name = Rect::new(name_x, first_cy - line / 2.0, name_w.min(room), block);
+                assert!(name.right() <= card.right() - 14.0 + 0.5, "{case}: the name {name:?} inside its card {card:?}");
+                if filters::filter_actions_below(card.w) {
+                    // Edit, ⋯ and the switch on the foot line, under the whole name
+                    assert!((switch.cy() - edit.cy()).abs() <= 1.0 && (more.cy() - edit.cy()).abs() <= 1.0, "{case}: the switch is on the foot line");
+                    assert!(top >= name.bottom(), "{case}: the name {name:?} above its buttons at {top}");
+                    assert!(edit.right() < more.x && more.right() < switch.x, "{case}: Edit, ⋯, switch in order");
+                } else {
+                    assert!(name.right() <= edit.x, "{case}: the name ends before Edit");
+                }
+                if name_w > room { wrapped += 1; }
+            }
+            if font == "huge" { assert!(wrapped > 0, "{w}x{h} {font}: a long name wraps in the smallest window at 200%"); }
         }
     }
 }

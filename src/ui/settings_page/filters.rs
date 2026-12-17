@@ -133,9 +133,16 @@ pub(super) struct FilterList {
     /// it: the form's 1 px line between the two rows is that filter's line.
     under_details: Option<f32>,
     reorder_hint: Option<Rect>,
+    /// The spaces each filter's wrapped name takes after its own, by its key (`wrap_form_help`).
+    name_rows: Vec<(String, usize)>,
 }
 
 impl FilterList {
+    /// The spaces filter `key`'s wrapped name takes after its card's own.
+    pub(super) fn name_rows(&self, key: &str) -> usize {
+        self.name_rows.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n)
+    }
+
     #[cfg(test)]
     pub(super) fn card_rects(&self) -> Vec<Rect> {
         self.cards.iter().map(|c| c.rect).collect()
@@ -546,7 +553,8 @@ impl Page {
             // a warning too long for one line takes the spaces after its own (`warning_rows`);
             // a narrow card's line for its actions comes last (`filter_actions_below`)
             let actions_line = usize::from(filter_actions_below(col.w));
-            let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule);
+            // a name too long for its line wraps into spaces of its own too (`filter_name_rows`)
+            let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule) + self.filter_name_extra(rule);
             let tail = self.row_rect_of(warning_row + actions_line).unwrap_or(head);
             let warning_bottom = self.row_rect_of(warning_row).unwrap_or(head).bottom();
             // the filters sit in one white box, a 1 px line between them (owner, 2026-12-16)
@@ -647,20 +655,19 @@ impl Page {
         let grip = Rect::new(rect.x + 6.0, cy - 12.0, 22.0, 24.0);
         p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
         if !pending { self.filters.hits.push((Hit { action: Action::Grip, row: i }, grip)); }
-        // the row's switch at its right, as every list's (Phase 3, M03)
+        // a visible Edit, the ⋯ menu and the row's switch at its right, as every list row
+        // (Phase 3, M03); a narrow card puts the three on a line of their own at its foot
+        // (`filter_actions_below`), so its number and name have their line to themselves
+        let below = filter_actions_below(rect.w);
+        let action_cy = if below { tail.cy().min(rect.bottom() - 19.0) } else { cy };
         let (sw, sh) = (super::registry::metrics::SWITCH_W, super::registry::metrics::SWITCH_H);
-        let switch = Rect::new(rect.right() - 14.0 - sw, (cy - sh / 2.0).round(), sw, sh);
+        let switch = Rect::new(rect.right() - 14.0 - sw, (action_cy - sh / 2.0).round(), sw, sh);
         toggle::draw_toggle(p, pal, switch, &Toggle::new(rule.on), toggle::Look::default());
         self.filters.hits.push((Hit { action: Action::Toggle, row: i }, switch));
         let nx = grip.right() + 3.0;
         let name_x = nx + 25.0;
-        // a visible Edit and the ⋯ menu before the switch (Phase 3, M03: as every list row); a
-        // narrow card puts them on a line of their own at its foot (`filter_actions_below`), so
-        // its number and name keep their line
-        let below = filter_actions_below(rect.w);
-        let action_cy = if below { tail.cy().min(rect.bottom() - 19.0) } else { cy };
         let bh = super::registry::metrics::INLINE_BUTTON_H;
-        let more = Rect::new((if below { rect.right() - 14.0 } else { switch.x - 10.0 }) - MORE_W, (action_cy - bh / 2.0).round(), MORE_W, bh);
+        let more = Rect::new(switch.x - 10.0 - MORE_W, (action_cy - bh / 2.0).round(), MORE_W, bh);
         let edit_w = button::width(p, EDIT_WORD, button::Kind::Secondary);
         let edit = Rect::new(more.x - 6.0 - edit_w, more.y, edit_w, bh);
         for (action, r) in [(Action::More, more), (Action::Edit, edit)] {
@@ -675,9 +682,18 @@ impl Page {
             }
             if !dragging { self.filters.hits.push((hit, r)); }
         }
-        let right = if below { switch.x - 8.0 } else { edit.x - 6.0 };
         p.text(Face::Ui, small, nx, cy, &(number + 1).to_string(), pal.muted, 23.0);
-        p.text(Face::Semibold, text, name_x, cy, &rule.label, ink, (right - name_x - 4.0).max(0.0));
+        // the name whole: on its line while it fits (`filter_name_room`), else wrapped at its
+        // words, the lines under it in its card's spaces, the rest of the card under them
+        let room = filter_name_room(p, rect.w);
+        let line_h = p.paragraph_height(Face::Semibold, text, f32::INFINITY, &rule.label);
+        if p.measure(Face::Semibold, text, &rule.label) <= room {
+            p.text(Face::Semibold, text, name_x, cy, &rule.label, ink, room);
+        } else {
+            p.paragraph(Face::Semibold, text, name_x, cy - line_h / 2.0, room, &rule.label, ink);
+        }
+        let shift = self.filter_name_extra(rule) as f32 * self.filter_space_pitch();
+        let head = Rect::new(head.x, head.y, head.w, head.h + shift);
         if let Some(summary) = &rule.filter_summary {
             let left = (nx - 1.0).min(rect.x + rect.w * 0.23);
             for (label, spans, cy) in [("If", &summary.conditions, head.bottom() + 1.0), ("Then", &summary.actions, head.bottom() + 20.0)] {
@@ -778,7 +794,28 @@ impl Page {
         if rule.kind != "rule" { return 0; }
         // (a narrow card's line for its actions is not its warning's: `filter_actions_below`)
         let actions_line = usize::from(filter_actions_below(self.form.column_rect().w));
-        self.wrapped_for(&rule.key).map_or(0, |layout| layout.help_rows.saturating_sub(actions_line))
+        self.wrapped_for(&rule.key).map_or(0, |layout| layout.help_rows.saturating_sub(actions_line + self.filter_name_extra(rule)))
+    }
+
+    /// The spaces a rule's wrapped name takes after its own (`filter_name_rows`), 0 for none.
+    pub(super) fn filter_name_extra(&self, rule: &crate::ui_types::SettingRow) -> usize {
+        if rule.kind != "rule" || self.wrapped_for(&rule.key).is_none() { return 0; }
+        self.filters.name_rows.iter().find(|(k, _)| *k == rule.key).map_or(0, |(_, n)| *n)
+    }
+
+    /// A filter card's space's pitch: its height and the gap the form keeps after a heading row.
+    pub(super) fn filter_space_pitch(&self) -> f32 {
+        self.rows.iter().position(|r| r.kind == "filter-space")
+            .and_then(|i| self.row_rect_of(i)).map_or(41.0, |r| r.h + mdshared_ui::settings::INLINE_GROUP_GAP)
+    }
+
+    /// Measures each filter's name on its card `width` wide (`filter_name_rows`), for the
+    /// spaces `wrap_form_help` gives it.
+    pub(super) fn measure_filter_names(&mut self, p: &mut Painter, width: f32) {
+        let space = self.filter_space_pitch();
+        let size = crate::ui::metrics::Metrics::DEFAULT.text;
+        self.filters.name_rows = self.rows.iter().filter(|r| r.kind == "rule")
+            .map(|r| (r.key.clone(), filter_name_rows(p, &r.label, width, size, space))).filter(|(_, n)| *n > 0).collect();
     }
 
     /// How many spaces after its own a rule's warning needs at column width `width` (with its
@@ -1418,6 +1455,27 @@ pub(super) fn filter_actions_below(w: f32) -> bool {
     // grip, number, then Edit (about its least width), ⋯ and the switch
     let fixed = 6.0 + 22.0 + 3.0 + 25.0 + 4.0 + EDIT_LEAST + 6.0 + MORE_W + 10.0 + super::rd::SWITCH_W + 14.0;
     w - fixed < FILTER_NAME_MIN
+}
+
+/// The width a filter's name has on its card `w` wide: from after its grip and number to Edit,
+/// ⋯ and the switch, or (a narrow card, `filter_actions_below`: they are on its foot line) to
+/// the card's padding.
+pub(super) fn filter_name_room(p: &mut Painter, w: f32) -> f32 {
+    let lead = 6.0 + 22.0 + 3.0 + 25.0;
+    let tail = if filter_actions_below(w) { 14.0 + 4.0 } else {
+        14.0 + super::rd::SWITCH_W + 10.0 + MORE_W + 6.0 + button::width(p, EDIT_WORD, button::Kind::Secondary) + 6.0 + 4.0
+    };
+    (w - lead - tail).max(1.0)
+}
+
+/// The spaces (`space` apart) a filter's name `name` takes after its card's own on a card `w`
+/// wide in `size`: none while it fits its line, else enough for its wrapped lines.
+pub(super) fn filter_name_rows(p: &mut Painter, name: &str, w: f32, size: f32, space: f32) -> usize {
+    let room = filter_name_room(p, w);
+    if p.measure(Face::Semibold, size, name) <= room { return 0; }
+    let line = p.paragraph_height(Face::Semibold, size, f32::INFINITY, name).max(1.0);
+    let extra = p.paragraph_height(Face::Semibold, size, room, name) - line;
+    if extra <= 0.0 { 0 } else { (extra / space.max(1.0)).ceil() as usize }
 }
 
 /// A filter row's ⋯ button, as the form's (`TRAILING_MORE_W`), and its Edit's word and least width.
