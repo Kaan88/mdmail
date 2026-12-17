@@ -1672,3 +1672,24 @@ fn the_filter_editor_close_button_shows_and_closes() {
         }
     }
 }
+
+/// Round 2 review: AI Assistant's forms take the one column on every tab; only its tab strip
+/// and its connection list beside their details are wider (the approved list and detail).
+#[test]
+fn ai_assistant_forms_take_the_one_column_on_every_tab() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let m = window_metrics("medium");
+    for tab in [ai::Tab::Connections, ai::Tab::Assistant, ai::Tab::Memory] {
+        let mut page = ai_connections_page();
+        page.ai_view.tab = tab;
+        page.load();
+        draw_in_window(&mut page, &mut gfx, 1280, 800, false, &m);
+        assert!(page.ai_split.wide, "{tab:?}: the wide layout at 1280x800");
+        let col = page.form.column_rect();
+        assert!(col.w <= super::rd::COLUMN + 1.0, "{tab:?}: form column {col:?} wider than {}", super::rd::COLUMN);
+        if tab != ai::Tab::Connections {
+            assert!((col.w - super::rd::COLUMN).abs() <= 1.0, "{tab:?}: form column {col:?} is the one column");
+        }
+    }
+}

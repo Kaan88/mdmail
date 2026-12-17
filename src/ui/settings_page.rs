@@ -4243,8 +4243,9 @@ impl Page {
             }
         }
         if self.ai_split.wide {
-            // the tab strip and the panes take the page's wide column on every tab
-            body.w = body.w.min(self.column_limit() + SCROLLBAR_LANE);
+            // the tab strip and the connections beside their details take the wide column on
+            // every tab; the forms under it the page's one column (below)
+            body.w = body.w.min(rd::WIDE_COLUMN + SCROLLBAR_LANE);
             body = self.draw_ai_split(p, pal, body, m, self.kb && caret_on && !self.find_focus);
         }
         // The form keeps the full viewport for pointer, focus and its scrollbar. Only
@@ -4949,7 +4950,6 @@ impl Page {
             let count = if note_rows > 0 { note_rows } else { row.index.max(1) as usize };
             let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
             let section_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "section";
-            let cal_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading";
             let top_y = if section_desc {
                 // under the heading's title, on more lines when it wraps (`registry::heading_layout`)
                 let heading = &self.rows[i - 1];
@@ -4958,7 +4958,6 @@ impl Page {
                     h.y + 21.0 + title - rd::HEADING_LINE
                 })
             }
-                else if cal_desc { self.row_rect_of(i - 1).map_or(rect.y, |h| h.y + CALENDAR_DESC_TOP) }
                 else { rect.y };
             if last.bottom() <= body.y || top_y >= body.bottom() { continue; }
             let mut row_clip = None;
@@ -4995,9 +4994,7 @@ impl Page {
                 }
             }
             let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
-            let (x, y, width) = if cal_desc {
-                (rect.x, top_y, (rect.w - 4.0).max(1.0))
-            } else if section_desc {
+            let (x, y, width) = if section_desc {
                 (rect.x, top_y, rect.w.max(1.0))
             } else if in_card && row.kind == "wrapped-help" {
                 let left = if i > 0 && catalog::dependency(&self.rows[i - 1].key).is_some() {
@@ -6733,10 +6730,8 @@ mod tests {
                     assert!(visible_text.h > 0.0, "{name} dark={dark} {w}x{h} {size}: statement text has no visible height");
                     assert!(has_ink_in(&bmp, w, h, visible_text, &pal),
                         "{name} dark={dark} {w}x{h} {size}: no ink painted inside statement text rect {visible_text:?}");
-                    if name == "calendar" || !(w == 520 && size == "xx-large") {
-                        assert!(stmt.bottom() <= body.y + 1.0,
-                            "{name} dark={dark} {w}x{h} {size}: statement overlaps body ({stmt:?} vs {body:?})");
-                    }
+                    assert!(stmt.bottom() <= body.y + 1.0 || page.form_heading.together.is_some() || page.form_heading.overflow > 0.0,
+                        "{name} dark={dark} {w}x{h} {size}: statement overlaps body ({stmt:?} vs {body:?}) with a header that does not scroll");
 
                     // M3 + L5: At 520x480 with 150% text, Calendar's combined section description wraps into
                     // reserved rows with ink inside its own bounds and stays clear of the New calendar button and first card.
@@ -9580,13 +9575,22 @@ b@x.org
             assert!(page.dropdown_open(), "{tab}/{key}: the drop-down did not open");
             paint(&mut page, &mut bmp);
             // every Advanced pill of the closed page is still there while the menu is open, unless the menu covers it
-            for (j, row) in page.rows.iter().enumerate().filter(|(_, r)| look_pages::advanced(r)) {
+            let spec = registry::spec(tab);
+            let mut checked = 0;
+            for (j, row) in page.rows.iter().enumerate() {
+                // a tagged heading (on the page) or a tagged row (in its card)
+                let tag = if row.kind == "section" && (spec.advanced)(row) { registry::tag_fill(&pal, pal.page) }
+                    else if spec.tags_row(&page.rows, j) { registry::tag_fill(&pal, card_fill(&pal)) }
+                    else { continue };
                 let Some(rect) = page.row_rect_of(j) else { continue };
                 let strip = Rect::new(rect.x, rect.y, 300.0, rect.h);
                 if page.choice_popup_rect(&mut Painter::new(&mut bmp, &mut gfx, 1.0), page.form.body_rect()).is_some_and(|m| m.y < strip.bottom() && strip.y < m.bottom() && m.x < strip.right()) { continue; }
-                let was = rect_has_rgb(&mdshared_text::Bitmap { pixels: before.clone(), ..mdshared_text::Bitmap::new(w, h) }, w, h, strip, pal.on, 16);
-                assert!(!was || rect_has_rgb(&bmp, w, h, strip, pal.on, 16), "{tab}/{}: pill lost while {key} is open", row.label);
+                let was = rect_has_rgb(&mdshared_text::Bitmap { pixels: before.clone(), ..mdshared_text::Bitmap::new(w, h) }, w, h, strip, tag, 16);
+                assert!(was, "{tab}/{}: the tag is drawn before {key} opens", row.label);
+                assert!(rect_has_rgb(&bmp, w, h, strip, tag, 16), "{tab}/{}: pill lost while {key} is open", row.label);
+                checked += 1;
             }
+            assert!(checked > 0, "{tab}: some tag is checked");
         }
     }
 }

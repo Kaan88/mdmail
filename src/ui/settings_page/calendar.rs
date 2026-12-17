@@ -1239,7 +1239,12 @@ impl Page {
                     }
                 }
             }
-            if rect.bottom() <= body.y || rect.y >= body.bottom() {
+            // the heading reaches over its description's own rows when that wraps
+            let reach = if row.kind == "calendar-heading" {
+                self.wrapped_for_row(row).filter(|l| l.help_rows > 0)
+                    .and_then(|l| self.row_rect_of(i + l.help_rows)).map_or(rect.bottom(), |last| last.bottom())
+            } else { rect.bottom() };
+            if reach <= body.y || rect.y >= body.bottom() {
                 continue;
             }
             let pointer = self.calendar.pointer.filter(|&(x, y)| body.contains(x, y));

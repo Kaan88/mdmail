@@ -13,9 +13,10 @@ use mdshared_ui::glyph;
 
 /// The shared measurements of every Settings page (round 3: `rd-settings-r3.css`).
 pub(super) mod metrics {
-    /// The content column at most: `.rd-col { max-width: 796px; padding: 26px }`.
+    /// The content column at most: `.rd-col { max-width: 796px; padding: 26px }`, every page.
     pub const COLUMN: f32 = 744.0;
-    /// AI Assistant's column at most (`.rd-col.r3-wide { max-width: 1020px }`), on all its tabs.
+    /// AI Assistant's tab strip and its connections beside their details at most
+    /// (`.rd-col.r3-wide { max-width: 1020px }`): the same on all its tabs, its forms in [`COLUMN`].
     pub const WIDE_COLUMN: f32 = 968.0;
     /// The room between the column and the page's right edge, and the scrollbar's lane in it.
     pub const RIGHT_INSET: f32 = 8.0;
@@ -71,7 +72,7 @@ pub(super) struct DrawCx<'a> {
 /// One Settings page's entry.
 pub(super) struct PageSpec {
     pub id: &'static str,
-    /// The content column at most ([`metrics::COLUMN`] but on AI Assistant).
+    /// The content column at most ([`metrics::COLUMN`] on every page).
     pub column: f32,
     /// The rows and section headings that are Advanced: hidden while "Show advanced settings"
     /// is off (a heading with its whole section), and tagged while shown (a section on its
@@ -289,8 +290,9 @@ pub(super) const SPECS: &[PageSpec] = &[
     PageSpec { id: settings::page::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
         controls: contacts_controls, decorate: contacts_decorate, draw: contacts_draw, ..PLAIN },
     PageSpec { id: settings::page::FILES, icons: FILES_ICONS, ..PLAIN },
-    // the connections beside their details need the mockup's wide column, on every tab
-    PageSpec { id: settings::page::AI, column: metrics::WIDE_COLUMN, icons: AI_ICONS, stack_below: Some(480.0), ..PLAIN },
+    // its tab strip and connection list take the mockup's wide column (`metrics::WIDE_COLUMN`);
+    // its forms the one column
+    PageSpec { id: settings::page::AI, icons: AI_ICONS, stack_below: Some(480.0), ..PLAIN },
     // the sync account is a drop-down even with one address
     PageSpec { id: settings::page::BACKUP, advanced: backup::advanced, icons: BACKUP_ICONS,
         dropdowns: &[crate::device_sync::ACCOUNT], prepare: backup_prepare, ..PLAIN },
@@ -458,13 +460,11 @@ mod tests {
         }
     }
 
-    /// One column for every page but AI Assistant's wide one; the measurements are the round 3
-    /// mockup's.
+    /// One column for every page; the measurements are the round 3 mockup's.
     #[test]
     fn every_page_takes_the_one_column() {
         for s in SPECS {
-            let want = if s.id == settings::page::AI { metrics::WIDE_COLUMN } else { metrics::COLUMN };
-            assert_eq!(s.column, want, "{}", s.id);
+            assert_eq!(s.column, metrics::COLUMN, "{}", s.id);
         }
         assert_eq!(metrics::COLUMN, 796.0 - 2.0 * 26.0);
         assert!(metrics::CONTROL_ROW >= 48.0, "a row is at least 48 px high");
