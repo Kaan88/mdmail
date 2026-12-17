@@ -330,12 +330,13 @@ impl ServoWeb {
         if self.screen.frozen.replace(on) && !on { self.screen.present(); }
     }
 
-    /// How many frames came while held back (since `mark_frames`).
-    pub fn held_frames(&self) -> u32 { self.screen.held.get() }
-
     /// Frames from now on count: one held back before (an animation of the page before, a resize)
     /// does not stand for the page that went on screen.
     pub fn mark_frames(&self) { self.screen.held.set(0); }
+
+    /// Lets frames out again, the one held back last dropped (it shows a page that is not coming):
+    /// the layer keeps what it shows until the next frame.
+    pub fn thaw_dropping(&self) { self.screen.frozen.set(false); }
 
     /// Whether the view's network gate is open (its document may fetch remote content).
     pub fn remote_open(&self) -> bool { self.remote_open.get() }

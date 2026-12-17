@@ -263,10 +263,16 @@ def measure(d):
         done = next((t for t, hk, bk in kinds if hk == "new" and bk == "new"), None)
         # a frame is mixed when its header and its page are not of one message, shown whole
         mixed = sum(1 for t, hk, bk in kinds if (hk, bk) not in (("old", "old"), ("new", "new")))
+        # the two ways header and page can disagree, counted apart: the new header over the old
+        # page (or none of it yet) breaks the requirement; the old header over the new page is the
+        # disclosed interim limit with WebView2
+        # (a partial page under either header is counted with the partial frames)
+        ahead = sum(1 for t, hk, bk in kinds if hk == "new" and bk in ("old", "blank"))
+        behind = sum(1 for t, hk, bk in kinds if hk != "new" and bk == "new")
         blank = span(lambda kd: kd[2] == "blank")
         partial = span(lambda kd: kd[2] == "partial")
         st = [(round(ms(q_click, qq)), w[len("switch "):]) for qq, w in stages if q_click <= qq < q_end]
-        rows.append({"switch": what, "whole_new": done, "blank": blank, "partial": partial, "mixed": mixed,
+        rows.append({"switch": what, "whole_new": done, "blank": blank, "partial": partial, "mixed": mixed, "header_ahead": ahead, "header_behind": behind,
                      "kinds": [(round(t), hk, bk) for t, hk, bk in kinds[:40]], "stages": st})
         f2 = lambda v: "-" if v is None else f"{v:.0f}"
         seq = " ".join(f"{hk[0]}{bk[0]}" for _, hk, bk in kinds[:24])
@@ -276,7 +282,9 @@ def measure(d):
     worst = v[-1] if v else None
     summ = [f"engine {meta.get('engine')}: {len(rows)} switches, whole new message median {med if med is None else round(med)} ms, worst {worst if worst is None else round(worst)} ms; "
             f"switches with a blank body {sum(1 for r in rows if r['blank'] > 0)}, with a partial body {sum(1 for r in rows if r['partial'] > 0)}, "
-            f"mixed frames {sum(r['mixed'] for r in rows)} in {sum(1 for r in rows if r['mixed'])} switches"]
+            f"mixed frames {sum(r['mixed'] for r in rows)} in {sum(1 for r in rows if r['mixed'])} switches; "
+            f"new header over the old or a blank page {sum(r['header_ahead'] for r in rows)} frames in {sum(1 for r in rows if r['header_ahead'])} switches, "
+            f"old header over the new page {sum(r['header_behind'] for r in rows)} frames in {sum(1 for r in rows if r['header_behind'])} switches"]
     stage_lines = ["", "Stages (ms after the click, from the app's `switch` events):"] + [f"- {r['switch']}: " + ", ".join(f"{w} {t}" for t, w in r["stages"]) for r in rows]
     report = "\n".join([f"# switch-speed ({d})", ""] + summ + ["", "Frame letters: header then page (o old, n new; page also b blank, p partial; header x neither).", ""] + lines + stage_lines)
     (d / "report.md").write_text(report, encoding="utf-8")

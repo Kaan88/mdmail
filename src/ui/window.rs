@@ -2764,6 +2764,11 @@ impl Shell {
         if self.rx.reader_fixture {
             if let Some(m) = m.as_mut() { crate::tnef::demo_message(m); }
         }
+        // its keywords and folders as the list has them now (marked read or unread, moved), as a
+        // server returns them
+        if let (Some(listed), Some(m)) = (mail::email(id), m.as_mut()) {
+            for k in ["keywords", "mailboxIds"] { if !listed[k].is_null() { m[k] = listed[k].clone(); } }
+        }
         if let (Some(b), Some(m)) = (self.rx.demo_bodies.get(id).or(self.rx.demo_body.as_ref()), m.as_mut()) {
             for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
         }
@@ -2781,6 +2786,8 @@ impl Shell {
     /// only if it loaded and is still the one open.
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
+        // its page was not confirmed on screen at the open: the mark waits for its reveal
+        if self.rx.mark_on_reveal { self.rx.mark_held = Some((id.to_string(), plan)); return; }
         match plan {
             MarkRead::Now => self.mark_read(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
@@ -2841,7 +2848,10 @@ impl Shell {
     /// The message after (`older`) or before the open one in the list, opened.
     fn step_message(&mut self, cx: &mut Cx<'_, Msg>, older: bool) {
         if !self.reader_shown() { return; }
-        let at = self.command_reader_id().and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
+        // from the message waiting for its page while it is still wanted (j j goes two on, j k
+        // comes back), else from the open one
+        let waiting = self.rx.pending_open.as_ref().filter(|_| self.pending_wanted()).map(|p| p.id.clone());
+        let at = waiting.as_deref().or(self.command_reader_id()).and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
         let to = match at {
             Some(i) if older => i + 1,
             Some(i) => match i.checked_sub(1) { Some(j) => j, None => return },
@@ -6384,7 +6394,7 @@ impl App for Shell {
         // press or the wheel acts where it lands: on the message on screen, or the list's row);
         // a key that moves through the list opens the next one instead, and the waiting one,
         // never shown, gives way to it
-        if opens_pending(&event) && self.view == RailItem::Mail && !self.modal_open() && self.composer.is_none() && !self.account_transition_active() {
+        if self.opens_pending(&event) && self.view == RailItem::Mail && !self.modal_open() && self.composer.is_none() && !self.account_transition_active() {
             self.commit_pending_open(cx);
         }
         // a new window size: the ring's card is checked against the next layout
@@ -7582,26 +7592,16 @@ pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)
 /// before any handler: every pointer press and wheel, every key and every typed text, except the
 /// menu request itself (Shift+F10, which reads the target), a modifier alone and Ctrl+C (copying
 /// keeps the target).
-/// Input that acts on the open message wherever it lands: a key, typed text (a message waiting for
-/// its page opens first, `defer_open`).
-fn opens_pending(event: &Event) -> bool {
-    // (typed text is no command: a key's text follows its key event, which decided already)
-    match event {
-        Event::Key(k) => k.name.is_some() && !moves_through_list(k) && !leaves_message(k),
-        _ => false,
-    }
-}
-
-/// A key that leaves the message rather than acting on it (Escape, Back): it gives a waiting open
-/// up instead (`drop_pending_open`), never opens it half-made.
-fn leaves_message(k: &KeyPress) -> bool {
-    matches!(k.name, Some(KeyName::Escape | KeyName::Backspace)) || (k.mods.alt && matches!(k.name, Some(KeyName::Left)))
-}
-
-/// A key that steps to another message (the list's arrows and pages, the reader's j / k).
-fn moves_through_list(k: &KeyPress) -> bool {
-    if k.mods.ctrl || k.mods.alt { return false; }
-    matches!(k.name, Some(KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End | KeyName::Char('j' | 'k' | 'J' | 'K')))
+/// A key that acts on a message: the mail actions (reply, delete, move, flag, mark...) as
+/// `shortcuts` resolves them in Mail, and the menu of the message (Shift+F10). A message waiting
+/// for its page opens first, so the action is on it. Every other key (moving through the list,
+/// next unread, Back and Escape, scrolling, search) goes to its handler with the message on screen
+/// open; one that opens or selects another message gives the waiting one up.
+pub(super) fn key_acts_on_message(k: &KeyPress, ctx: crate::shortcuts::Ctx) -> bool {
+    use crate::shortcuts::{self as keys, Action};
+    let Some(name) = &k.name else { return false };
+    if is_shift_f10(k) { return true; }
+    matches!(keys::resolve_key(keys::Place::Mail, ctx, name, k.mods), Action::Mail(_))
 }
 
 fn gesture_input(event: &Event) -> bool {

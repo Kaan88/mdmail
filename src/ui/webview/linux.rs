@@ -928,8 +928,12 @@ impl MailWeb {
     /// Holds back the page's new frames (Windows Servo only; nothing here yet).
     pub fn freeze(&self, _on: bool) {}
 
-    /// Whether held-back frames are awaited (never here).
-    pub fn awaits_frame(&self) -> bool { false }
+    /// Whether the window holds the page's frames and is told of each (not here yet: no frame
+    /// is ever reported, so a page put on screen ahead of its header is never waited on).
+    pub fn holds_frames(&self) -> bool { false }
+
+    /// Lets held frames out without showing the last (nothing held here).
+    pub fn thaw_dropping(&self) {}
 
     /// Frames from now on count as the page's (nothing here).
     pub fn mark_frames(&self) {}

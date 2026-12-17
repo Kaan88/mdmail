@@ -421,7 +421,12 @@ front:function(pid){var f=warm[pid];if(!f||!f._ready||nxt){post('fronted:'+pid+'
 delete warm[pid];f._keep=0;unstow(f);try{var w=f.contentWindow;w.scrollTo(0,0);var sel=gSel.call(w);if(sel)sel.removeAllRanges()}catch(e){}
 document.documentElement.style.background=f._bg;f._exp=null;f._anch=null;f._keepAnch=0;try{f._w=f.contentWindow.innerWidth}catch(e){f._w=0}
 tipHide();codeClear();selOn=false;var old=cur;cur=f;ov(f);codeBuild();f.style.transition='';f.style.opacity='1';f.style.visibility='visible';if(old)retire(old);relayout(f,4);
-requestAnimationFrame(function(){requestAnimationFrame(function(){post('fronted:'+pid+':1')})})},
+// (three frames: the second's callbacks run before the compositor has shown the first frame
+// with the page; measured, two let the window's header show over the page before in a frame)
+requestAnimationFrame(function(){requestAnimationFrame(function(){requestAnimationFrame(function(){post('fronted:'+pid+':1')})})})},
+// A frame drawn anew (Servo: the window waits for one after `fronted`): the page on screen's opacity
+// moves by a step no colour shows (1 and 0.9999 round to the same 8-bit value).
+repaint:function(){var f=cur;if(f)f.style.opacity=f.style.opacity==='0.9999'?'1':'0.9999'},
 // The page put on screen ahead of the header (`front`, page `pid`) goes back: the open message's
 // kept frame `old` comes back on screen, unchanged (its scroll too), and the other is kept if the
 // app keeps it. No such frame: `unfronted:0`, and the app makes the open message's page again.

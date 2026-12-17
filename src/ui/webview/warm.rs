@@ -215,6 +215,13 @@ impl Pages {
     /// shell is told the same, `keepShown`).
     pub fn set_keep_shown(&mut self, on: bool) { self.no_shown = !on; }
 
+    /// Page `pid` is no longer in the view (it showed and left where shown pages are not kept, or
+    /// it could not go on screen): never kept, never swapped in.
+    pub fn forget(&mut self, pid: u64) {
+        self.kept.retain(|e| e.pid != pid);
+        if self.cur.as_ref().is_some_and(|(e, _)| e.pid == pid) { self.cur = None; }
+    }
+
     /// The kept pages go (they can never show again: the colours changed); the one on screen stays.
     pub fn drop_kept(&mut self) { self.kept.clear(); }
 
@@ -453,5 +460,22 @@ mod tests {
         assert_eq!(p.ready(&key("BIG", &big)), Some(pid));
         let kept = p.unstage().unwrap();
         assert!(!kept.contains(&pid), "too large to keep once nothing waits for it");
+    }
+
+    /// A page that left the view (a waiting open given up where shown pages are not kept, or one
+    /// that could not go on screen) is never offered as ready again: its next open makes it.
+    #[test]
+    fn a_page_gone_from_the_view_is_made_again() {
+        let mut p = Pages::default();
+        p.show_t(Some(key("A", "a")), None);
+        p.revealed();
+        let (pid, _) = p.stage(key("B", "b")).unwrap();
+        assert!(p.prepped(pid, (100.0, false), L));
+        assert_eq!(p.ready(&key("B", "b")), Some(pid));
+        p.forget(pid);
+        assert_eq!(p.ready(&key("B", "b")), None);
+        assert!(!p.kept().contains(&pid));
+        let (plan, _) = p.show_t(Some(key("B", "b")), None);
+        assert!(matches!(plan, Some(Plan::Build { .. })), "made again, never a swap of a page the view lost: {plan:?}");
     }
 }

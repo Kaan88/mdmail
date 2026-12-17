@@ -1655,12 +1655,19 @@ mod imp {
             if let Engine::Servo(s) = &self.engine { s.mark_frames(); }
         }
 
-        /// Whether the page's frames are held back and none has come since (Servo): the window waits
-        /// for one before it shows its own part with it.
-        pub fn awaits_frame(&self) -> bool {
+        /// Whether the window holds the page's frames and is told of each (Servo here): a page put
+        /// on screen ahead of the header waits for its frame. WebView2 composes its own.
+        pub fn holds_frames(&self) -> bool {
             #[cfg(feature = "servo-reader")]
-            if let Engine::Servo(s) = &self.engine { return s.held_frames() == 0; }
+            if let Engine::Servo(_) = &self.engine { return true; }
             false
+        }
+
+        /// Lets the page's frames out again without showing the one held back last (it shows a
+        /// page that is not coming); the next frame drawn shows.
+        pub fn thaw_dropping(&self) {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine { s.thaw_dropping(); }
         }
 
         /// The page is Servo's.
@@ -2188,7 +2195,8 @@ impl MailWeb {
     pub fn is_servo(&self) -> bool { false }
     pub fn remote_gate(&self) -> Option<bool> { None }
     pub fn freeze(&self, _on: bool) {}
-    pub fn awaits_frame(&self) -> bool { false }
+    pub fn holds_frames(&self) -> bool { false }
+    pub fn thaw_dropping(&self) {}
     pub fn mark_frames(&self) {}
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
     pub fn keep_order_this_frame(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
