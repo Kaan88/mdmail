@@ -58,7 +58,8 @@ pub(super) fn all_pages() -> Vec<&'static str> { settings::PAGES.iter().map(|d| 
 /// What is wrong with the drawn page's labels and controls: a control's label shortened or
 /// under the control (it must fit beside it, 12 px clear, or be stacked above it), and a
 /// control outside its card.
-pub(super) fn label_problems(page: &Page, gfx: &mut Gfx) -> Vec<String> {
+/// `window` is the window it was drawn in (width, height).
+pub(super) fn label_problems(page: &Page, gfx: &mut Gfx, window: (u32, u32)) -> Vec<String> {
     let mut out = Vec::new();
     let mut scratch = mdshared_text::Bitmap::new(1, 1);
     let mut p = Painter::new(&mut scratch, gfx, 1.0);
@@ -84,10 +85,10 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx) -> Vec<String> {
         let suffix = page.form.slot_rect(fi, Slot::Button);
         let right = if suffix.w > 0.0 { ctrl.right().max(suffix.right()) } else { ctrl.right() };
         // the buttons whose caption alone is wider than their row's insides at 200% text in
-        // the smallest window: four with Segoe UI, two more (Password, Create an app password)
+        // the 520x480 window: four with Segoe UI, two more (Password, Create an app password)
         // with a wider interface font such as DejaVu Sans (the form's buttons do not wrap their
-        // caption; listed in GAPS)
-        let caption_too_wide = page.zoom >= 2.0 && page.single && matches!(form_row, Row::Action { .. }) && ctrl.w > rect.w - 2.0 * pad
+        // caption; listed in GAPS); in no other window or size
+        let caption_too_wide = window == (520, 480) && (page.zoom - 2.0).abs() < 0.01 && matches!(form_row, Row::Action { .. }) && ctrl.w > rect.w - 2.0 * pad
             && (matches!(row.key.as_str(), "server.sec.totp.start" | "contacts.manage.newBook" | "contacts.carddav" | "server.sec.pw.open" | "server.sec.app.new")
                 || row.key.starts_with("server.rule.condition.remove:"));
         if !caption_too_wide && (ctrl.x < rect.x + pad - 0.5 || right > rect.right() - pad + 0.5) {
@@ -128,7 +129,7 @@ fn labels_and_controls_fit_on_every_page_in_the_real_window() {
                     let m = window_metrics(font);
                     let mut page = white_boxes_fixture_page(tab);
                     draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
-                    for problem in label_problems(&page, &mut gfx) {
+                    for problem in label_problems(&page, &mut gfx, (w, h)) {
                         failures.push(format!("{tab} {w}x{h} {font} dark={dark}: {problem}"));
                     }
                 }
@@ -1313,7 +1314,7 @@ fn an_api_key_field_and_its_test_button_stay_in_their_card() {
             let mut page = ai_connections_page();
             draw_in_window(&mut page, &mut gfx, w, h, false, &m);
             keys += page.rows.iter().filter(|r| ai::key_test(&r.key).is_some()).count();
-            for problem in label_problems(&page, &mut gfx) {
+            for problem in label_problems(&page, &mut gfx, (w, h)) {
                 failures.push(format!("{w}x{h} {font}: {problem}"));
             }
             // where the button cannot follow the field, it stands under it and still tests
@@ -1832,7 +1833,7 @@ fn the_filter_editors_fields_stay_in_their_cards() {
             page.load();
             draw_in_window(&mut page, &mut gfx, w, h, false, &m);
             assert!(page.rows.iter().any(|r| r.key == "server.rule.heading"), "{w}x{h} {font}: the editor is open");
-            for problem in label_problems(&page, &mut gfx) {
+            for problem in label_problems(&page, &mut gfx, (w, h)) {
                 failures.push(format!("{w}x{h} {font}: {problem}"));
             }
         }
@@ -2078,4 +2079,120 @@ fn a_new_credentials_warning_is_painted_once() {
         }
     }
     assert!(wrapped > 0, "the warning wraps in the smallest window");
+}
+
+/// Round 4 review: pressing a filter's Edit in a tall card whose heading has scrolled above
+/// the view keeps the rows still until the release (the press used to scroll the heading into
+/// view, and the release missed), at 200% text in the smallest window, with a repaint between
+/// the press and the release as in the app.
+#[test]
+fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let m = window_metrics("huge");
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+    let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
+    let i = page.rows.iter().position(|r| r.kind == "rule" && !r.text.is_empty()).expect("a filter with a warning");
+    let key = page.rows[i].key.clone();
+    // the header away, then the card's heading just above the rows' top
+    let body = page.form.body_rect();
+    page.wheel(body.cx(), body.cy(), 10_000.0);
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    for _ in 0..6 {
+        let (head, body) = (page.row_rect_of(i).unwrap(), page.form.body_rect());
+        let delta = head.bottom() + 4.0 - body.y;
+        if delta.abs() < 1.0 { break; }
+        page.form.wheel(body.cx(), body.cy(), delta);
+        paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    }
+    // hover the card's visible part: its actions on their own line at its foot; then the rows
+    // scrolled until that line is at the bottom of the view
+    let mut edit = Rect::default();
+    for _ in 0..6 {
+        let (head, body) = (page.row_rect_of(i).unwrap(), page.form.body_rect());
+        page.pointer_move(head.cx(), body.y + 6.0);
+        paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+        let actions = page.filter_action_rects(i);
+        assert!(actions.len() >= 2, "the actions show ({actions:?})");
+        edit = actions[1];
+        let delta = edit.bottom() + 4.0 - body.bottom();
+        if delta <= 0.0 { break; }
+        page.form.wheel(body.cx(), body.cy(), delta);
+        paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    }
+    let (head, body) = (page.row_rect_of(i).unwrap(), page.form.body_rect());
+    assert!(head.bottom() <= body.y + 0.5, "the heading {head:?} is above the rows {body:?}");
+    assert!(edit.y >= body.y && edit.bottom() <= body.bottom(), "Edit {edit:?} is in view {body:?}");
+    let scroll = page.form.scroll();
+    page.press(edit.cx(), edit.cy(), Mods::default(), 1);
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    assert_eq!(page.form.scroll(), scroll, "the press does not scroll the rows");
+    assert_eq!(page.release(edit.cx(), edit.cy()), Act::Button(format!("server.rule.edit:{key}")), "the release opens the filter");
+}
+
+/// Round 4 review: with New calendar under the heading's title, the form's own button (left
+/// where the toolkit placed it, unseen) does not act: a press there does nothing; the painted
+/// button opens the editor.
+#[test]
+fn the_calendar_heading_acts_only_through_its_painted_button() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut stacked = 0;
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
+            draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let i = page.rows.iter().position(|r| r.kind == "calendar-heading").unwrap();
+            let unseen = page.form.control_rect(page.form_index(i).unwrap());
+            let area = page.calendar_heading_area().unwrap();
+            let painted = page.calendar_new_rect().expect("New calendar is painted");
+            let case = format!("{w}x{h} {font}");
+            // every point of the form's button off the painted one is dead
+            if unseen.w > 0.0 && !painted.contains(unseen.cx(), unseen.cy()) && area.contains(unseen.cx(), unseen.cy()) {
+                stacked += 1;
+                assert_eq!(page.press(unseen.cx(), unseen.cy(), Mods::default(), 1), Act::None, "{case}: the unseen button does not take the press");
+                let released = page.release(unseen.cx(), unseen.cy());
+                assert!(matches!(released, Act::None | Act::Redraw), "{case}: nor the release ({released:?})");
+                assert!(page.calendar_new_rect().is_some(), "{case}: no editor opened");
+            }
+            page.press(painted.cx(), painted.cy(), Mods::default(), 1);
+            let act = page.release(painted.cx(), painted.cy());
+            assert_ne!(act, Act::None, "{case}: New calendar acts");
+        }
+    }
+    assert!(stacked > 0, "New calendar stacks in the smallest window");
+}
+
+/// Round 4 review: the keyboard steps only through the actions a calendar card shows: in a
+/// card too narrow for Up and Down they are left out, so the focus is always on a drawn action.
+#[test]
+fn a_calendar_cards_keyboard_actions_are_the_drawn_ones() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut narrow = 0;
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(false).pal;
+            let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let i = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "calendar-card").map(|(i, _)| i).nth(1).expect("a second calendar");
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+            assert!(page.form.focus_row(page.control_id(i)));
+            page.kb = true;
+            paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+            let i = page.rows.iter().position(|r| r.key == page.rows[i].key).unwrap();
+            let count = page.calendar_keyboard_actions(i);
+            if page.row_rect_of(i).is_some_and(|r| r.w < 390.0) { narrow += 1; }
+            for step in 0..count {
+                let (action, drawn) = page.calendar_focused_action_drawn(i);
+                assert!(drawn, "{w}x{h} {font}: step {step}: the focus is on {action}, which is not drawn");
+                page.key(&KeyName::Right, Mods::default(), None);
+                paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+            }
+        }
+    }
+    assert!(narrow > 0, "some card is too narrow for Up and Down");
 }

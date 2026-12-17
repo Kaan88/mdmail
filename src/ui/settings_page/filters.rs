@@ -370,7 +370,9 @@ impl Page {
         };
         if self.filter_drop_pending() && hit.action.reorders() { return Some(Act::Redraw); }
         self.kb = false;
-        self.form.focus_row(self.control_id(hit.row));
+        // the pointer's row takes the focus without scrolling: a scroll before the release
+        // would move the pressed button from under the pointer (`focus_in_place`)
+        self.focus_in_place(self.control_id(hit.row));
         self.filters.pointer = Some((x, y));
         if hit.action == Action::Grip {
             let card = self.filters.cards.iter().find(|c| c.row == hit.row)?;
@@ -1620,5 +1622,19 @@ impl Page {
     pub(super) fn filter_action_rects(&self, i: usize) -> Vec<Rect> {
         self.filters.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Toggle | Action::Close | Action::Above))
             .map(|(_, r)| *r).collect()
+    }
+}
+
+impl Page {
+    /// Puts the focus on the form's row `id` where it is: a pointer press does not scroll
+    /// the rows (the toolkit's focus scrolls its row into view, which suits the keyboard only).
+    pub(super) fn focus_in_place(&mut self, id: u32) {
+        let before = self.form.scroll();
+        self.form.focus_row(id);
+        let moved = self.form.scroll() - before;
+        if moved != 0.0 {
+            let body = self.form.body_rect();
+            self.form.wheel(body.cx(), body.cy(), -moved);
+        }
     }
 }

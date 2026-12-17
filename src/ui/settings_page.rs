@@ -567,9 +567,11 @@ struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, fo
     /// The search an editor was opened from: given back when the save ends.
     search_return: Option<(String, String)> }
 
-/// The pages that edit in place (`PageSpec::inline_edits`).
+/// The pages that edit in place, in their saving order (`PageSpec::inline_edits`).
 fn inline_pages() -> impl Iterator<Item = &'static str> {
-    registry::SPECS.iter().filter(|s| s.inline_edits).map(|s| s.id)
+    let mut pages: Vec<(u8, &'static str)> = registry::SPECS.iter().filter_map(|s| s.inline_edits.map(|order| (order, s.id))).collect();
+    pages.sort_by_key(|&(order, _)| order);
+    pages.into_iter().map(|(_, id)| id)
 }
 
 /// What Settings holds that is not saved: multi-line drafts and the AI page's form (with the

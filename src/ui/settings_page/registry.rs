@@ -89,8 +89,9 @@ pub(super) struct PageSpec {
     /// settings (its icon and words); `None` for the storage line of where its settings are kept.
     pub statement: Option<(&'static str, &'static str)>,
     /// Whether the page edits in place (rows it saves itself: a book, a folder, a calendar),
-    /// so its unsaved edits count with the settings' when leaving.
-    pub inline_edits: bool,
+    /// so its unsaved edits count with the settings' when leaving; the number orders their
+    /// saving (lowest first in the list: Contacts, Folders, Calendar).
+    pub inline_edits: Option<u8>,
     /// Whether the page keeps its focused row across a reload of its rows (a server refresh).
     pub keeps_focus: bool,
     /// The content column at most ([`metrics::COLUMN`] on every page).
@@ -131,7 +132,7 @@ const PLAIN: PageSpec = PageSpec {
     subtitle: "",
     icon: icons::GEAR,
     statement: None,
-    inline_edits: false,
+    inline_edits: None,
     keeps_focus: false,
     column: metrics::COLUMN,
     advanced: none,
@@ -303,7 +304,7 @@ pub(super) const SPECS: &[PageSpec] = &[
     // Composing's three short choices are drop-downs, as the mockup draws them
     PageSpec { id: settings::page::COMPOSING, subtitle: "Set up writing, replies and checks before sending.", icon: icons::EDIT, advanced: composing::advanced, icons: COMPOSING_ICONS,
         dropdowns: &composing::DROPDOWNS, controls: composing_controls, ..PLAIN },
-    PageSpec { id: settings::page::FOLDERS, inline_edits: true, subtitle: "Manage your folders, sidebar appearance, and the tags saved with your messages.", icon: icons::FOLDER, advanced: folders_advanced, icons: FOLDERS_ICONS,
+    PageSpec { id: settings::page::FOLDERS, inline_edits: Some(1), subtitle: "Manage your folders, sidebar appearance, and the tags saved with your messages.", icon: icons::FOLDER, advanced: folders_advanced, icons: FOLDERS_ICONS,
         controls: folders_controls, draw: folders_draw, ..PLAIN },
     PageSpec { id: settings::page::FILTERS, keeps_focus: true, subtitle: "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.", icon: icons::FILTER, icons: FILTERS_ICONS, draw: filters_draw, ..PLAIN },
     PageSpec { id: settings::page::VACATION, keeps_focus: true, subtitle: "Set an automatic reply and forward mail while you\u{2019}re away.", icon: icons::REPLY, advanced: vacation_advanced, icons: VACATION_ICONS,
@@ -311,10 +312,10 @@ pub(super) const SPECS: &[PageSpec] = &[
     PageSpec { id: settings::page::RECOVERY, subtitle: "Restore items your mail server still has after permanent deletion.", icon: icons::DELETE, icons: RECOVERY_ICONS,
         statement: Some((icons::CLOUD, "Recoverable items live in your mail server\u{2019}s archive.")), ..PLAIN },
     // a calendar's colour is its swatches
-    PageSpec { id: settings::page::CALENDAR, keeps_focus: true, inline_edits: true, subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
+    PageSpec { id: settings::page::CALENDAR, keeps_focus: true, inline_edits: Some(2), subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
         own_choices: &[calendar::COLOR], prepare: calendar_prepare, controls: calendar_controls,
         decorate: calendar_decorate, draw: calendar_draw, ..PLAIN },
-    PageSpec { id: settings::page::CONTACTS, inline_edits: true, subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
+    PageSpec { id: settings::page::CONTACTS, inline_edits: Some(0), subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
         controls: contacts_controls, decorate: contacts_decorate, draw: contacts_draw, ..PLAIN },
     PageSpec { id: settings::page::FILES, subtitle: "Set the default view for browsing your Files.", icon: icons::FOLDER_OPEN, icons: FILES_ICONS, ..PLAIN },
     // its tab strip and connection list take the mockup's wide column (`metrics::WIDE_COLUMN`);
@@ -498,5 +499,16 @@ mod tests {
             assert_eq!(s.column, metrics::COLUMN, "{}", s.id);
         }
         assert_eq!(metrics::COLUMN, 796.0 - 2.0 * 26.0);
+    }
+}
+
+#[cfg(test)]
+mod inline_order_tests {
+    /// Round 4 review: the pages that edit in place keep their saving order (Contacts,
+    /// Folders, Calendar), whatever their order in the registry.
+    #[test]
+    fn inline_pages_keep_their_saving_order() {
+        assert_eq!(super::super::inline_pages().collect::<Vec<_>>(),
+            [crate::settings::page::CONTACTS, crate::settings::page::FOLDERS, crate::settings::page::CALENDAR]);
     }
 }

@@ -153,6 +153,9 @@ pub(super) struct View {
     day: usize,
     card_action: usize,
     focus: Option<String>,
+    /// Whether the cards were last painted too narrow for their Up and Down actions (they are
+    /// then left out of the keyboard's action sequence too).
+    arrows_hidden: bool,
 }
 
 impl View {
@@ -186,6 +189,12 @@ impl View {
     fn arrow_availability(&self, key: &str) -> (bool, bool) {
         let position = self.position(key);
         (position.is_some_and(|index| index > 0), position.is_some_and(|index| index + 1 < self.order.len()))
+    }
+
+    /// The Up and Down actions a card shows: available, and drawn (`arrows_hidden`).
+    fn arrows_shown(&self, key: &str) -> (bool, bool) {
+        let (up, down) = self.arrow_availability(key);
+        (up && !self.arrows_hidden, down && !self.arrows_hidden)
     }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -1026,6 +1035,11 @@ impl Page {
             return None;
         }
         let hit = self.calendar.at(x, y);
+        // the heading is the page's own: only its painted New calendar acts there (the form's
+        // button under it stays where the toolkit placed it, unseen, when New calendar stacks)
+        if hit.is_none() && self.calendar_heading_area().is_some_and(|area| area.contains(x, y)) {
+            return Some(Act::None);
+        }
         let row =
             hit.map(|h| h.row).or_else(|| self.calendar.cards.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i))?;
         self.kb = false;
@@ -1034,10 +1048,10 @@ impl Page {
             self.calendar.day =
                 self.rows.iter().filter(|r| r.kind == "calendar-day").position(|r| r.key == self.rows[row].key).unwrap_or(0);
             if let Some(i) = self.row_by_key(settings::page::CALENDAR, DAYS) {
-                self.form.focus_row(self.control_id(i));
+                self.focus_in_place(self.control_id(i));
             }
         } else {
-            self.form.focus_row(self.control_id(row));
+            self.focus_in_place(self.control_id(row));
         }
         self.calendar.pointer = Some((x, y));
         if hit.is_some_and(|h| h.action == Action::Grip) {
@@ -1085,7 +1099,8 @@ impl Page {
         let row = self.form_row_index(self.form.focus_id()?)?;
         let setting = self.rows.get(row)?;
         if setting.kind == "calendar-card" {
-            let mut actions = card_actions(setting, self.calendar.arrow_availability(&setting.key));
+            // the actions drawn on the card, in order (Up and Down are left out when not drawn)
+            let mut actions = card_actions(setting, self.calendar.arrows_shown(&setting.key));
             let count = actions.clone().count();
             let action = match key {
                 KeyName::Up if mods.alt => Action::Up,
@@ -1161,7 +1176,12 @@ impl Page {
         if self.calendar.drag.is_some() {
             return Some(Cursor::Grabbing);
         }
-        self.calendar.at(x, y).map(|hit| if hit.action == Action::Grip { Cursor::Grab } else { Cursor::Hand })
+        match self.calendar.at(x, y) {
+            Some(hit) => Some(if hit.action == Action::Grip { Cursor::Grab } else { Cursor::Hand }),
+            // the heading's blank parts: the arrow (not the hand of the form's unseen button)
+            None if self.calendar.body.contains(x, y) && self.calendar_heading_area().is_some_and(|a| a.contains(x, y)) => Some(Cursor::Default),
+            None => None,
+        }
     }
 
     pub(in crate::ui) fn calendar_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
@@ -1379,6 +1399,7 @@ impl Page {
                             .map(|(action, rect)| (Hit { row: i, action }, rect)),
                     );
                     let mut right = switch.x - 3.0;
+                    self.calendar.arrows_hidden = card_row.w < 390.0;
                     // in a narrow card the actions take the card's second line, so its name keeps
                     // its first line whole
                     let name_x = dot.right() + 5.0;
@@ -1413,7 +1434,7 @@ impl Page {
                             right = r.x;
                         }
                         if focused {
-                            let mut actions = card_actions(row, (up, down));
+                            let mut actions = card_actions(row, self.calendar.arrows_shown(&row.key));
                             if let Some(selected) = actions.nth(self.calendar.card_action % actions.clone().count()) {
                                 if let Some((_, r)) =
                                     self.calendar.hits.iter().find(|(hit, _)| hit.row == i && hit.action == selected)
@@ -2033,5 +2054,42 @@ impl Page {
     pub(super) fn calendar_action_rects(&self, i: usize) -> Vec<Rect> {
         self.calendar.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Color | Action::Visible | Action::Day | Action::New))
             .map(|(_, r)| *r).collect()
+    }
+}
+
+impl Page {
+    /// Where the calendar heading is drawn: its own row and the rows its title, button and
+    /// description take after it (`calendar_heading_rows`).
+    pub(super) fn calendar_heading_area(&self) -> Option<Rect> {
+        let i = self.rows.iter().position(|r| r.kind == "calendar-heading")?;
+        let first = self.row_rect_of(i)?;
+        let rows = self.wrapped_for_row(&self.rows[i]).map_or(0, |l| l.help_rows);
+        let last = self.row_rect_of(i + rows).unwrap_or(first);
+        Some(Rect::new(first.x, first.y, first.w, last.bottom() - first.y))
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    /// Where New calendar was painted (and is pressed).
+    pub(super) fn calendar_new_rect(&self) -> Option<Rect> {
+        self.calendar.hits.iter().find(|(h, _)| h.action == Action::New).map(|(_, r)| *r)
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    /// The keyboard's current action on calendar card `i`, and whether it is drawn there.
+    pub(super) fn calendar_focused_action_drawn(&self, i: usize) -> (String, bool) {
+        let row = &self.rows[i];
+        let mut actions = card_actions(row, self.calendar.arrows_shown(&row.key));
+        let count = actions.clone().count();
+        let Some(action) = actions.nth(self.calendar.card_action % count.max(1)) else { return (String::new(), false) };
+        (format!("{action:?}"), self.calendar.hits.iter().any(|(h, _)| h.row == i && h.action == action))
+    }
+
+    /// How many actions the keyboard steps through on calendar card `i`.
+    pub(super) fn calendar_keyboard_actions(&self, i: usize) -> usize {
+        card_actions(&self.rows[i], self.calendar.arrows_shown(&self.rows[i].key)).count()
     }
 }
