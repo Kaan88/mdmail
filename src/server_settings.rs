@@ -2241,6 +2241,15 @@ pub fn open_form_save(cache: &Shared, page: &str, focused: Option<&str>) -> Opti
     match forms.as_slice() { [only] => Some(*only), _ => None }
 }
 
+/// The commit row of the form row `key` belongs to, as the page shows the form now (two-step
+/// sign-in being managed ends with Turn off); `None` for a row of no form. Escape presses that
+/// commit's footer Cancel.
+pub fn form_commit(cache: &Shared, key: &str) -> Option<&'static str> {
+    let form = form_of_row(key)?;
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    Some(if form == "server.sec.totp.confirm" && k.sec.totp.is_none() { "server.sec.totp.disable" } else { form })
+}
+
 /// The form of a server page's row `key` (one of its fields or buttons), named by its Save.
 fn form_of_row(key: &str) -> Option<&'static str> {
     let field = |prefix: &str, buttons: &[&str]| key.strip_prefix(prefix).is_some_and(|rest| !buttons.contains(&rest));

@@ -2929,6 +2929,86 @@ mod tests {
         }
     }
 
+    /// Escape through the window's key dispatcher: the act.
+    fn escape_in(sh: &mut super::Shell) -> super::Act {
+        use super::*;
+        let escape = KeyPress { name: Some(KeyName::Escape), mods: Mods::default(), text: None, repeat: false };
+        match sh.settings_key(&escape) { SettingsKey::Act(act) => act, _ => panic!("Escape did not reach the page") }
+    }
+
+    /// Review: Escape on the server forms (Account's address, Change password, Two-step, New app
+    /// password, New API key, Turn on encryption, New masked address, Out of office's template
+    /// picker) is their footer's Cancel: after it puts back text being typed, a second Escape
+    /// cancels (it did nothing). A clean form closes; a changed one asks Save / Discard /
+    /// Cancel where its Cancel does (the address, the masked address).
+    #[test]
+    fn escape_is_the_footers_cancel_on_every_server_form() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        let _scope = settings::CacheScope::new();
+        let forms = [("address", "server.ident.f.name", "server.ident.save", "server.ident.cancel"),
+            ("password", "server.sec.pw.cur", "server.sec.pw.change", "server.sec.pw.cancel"),
+            ("two-step sign-in", "server.sec.totp.code", "server.sec.totp.confirm", "server.sec.totp.cancel"),
+            ("two-step sign-in off", "server.sec.totp.code", "server.sec.totp.disable", "server.sec.totp.cancel"),
+            ("app password", "server.sec.app.desc", "server.sec.app.create", "server.sec.app.cancel"),
+            ("API key", "server.sec.key.desc", "server.sec.key.create", "server.sec.key.cancel"),
+            ("encryption", "server.sec.enc.append", "server.sec.enc.enable", "server.sec.enc.cancel"),
+            ("masked address", "server.masked.newsite", "server.masked.create", "server.masked.cancel")];
+        for (name, field, commit, cancel) in forms {
+            for focus in [field, commit] {
+                // clean: its Cancel, which closes it
+                let mut page = sp::test_pages::ended_form(name);
+                sp::test_pages::focus(&mut page, focus);
+                let mut sh = shell_showing(page);
+                assert_eq!(escape_in(&mut sh), Act::Button(cancel.into()), "{name}: Escape on {focus}");
+                let page = sh.settings_page.as_mut().unwrap();
+                assert!(page.form_replacing(cancel).is_none(), "{name}: nothing typed, nothing asked");
+                assert!(crate::server_settings::button(cancel, page.srv.as_ref().unwrap()).is_none());
+                page.load();
+                assert!(page.row_by_key(page.tab_id(), commit).is_none(), "{name}: closed");
+            }
+            // typing: the first Escape puts the text back, the second is Cancel
+            if field.ends_with("append") { continue; }
+            let mut page = sp::test_pages::ended_form(name);
+            sp::test_pages::type_into(&mut page, field, "Robin");
+            let mut sh = shell_showing(page);
+            assert_eq!(escape_in(&mut sh), Act::Redraw, "{name}: the typing goes");
+            assert!(sh.settings_page.as_ref().unwrap().rows.iter().any(|r| r.key == field && r.text != "Robin"));
+            assert_eq!(escape_in(&mut sh), Act::Button(cancel.into()), "{name}: then Cancel");
+        }
+        // a changed address or masked address: Escape asks Save / Discard / Cancel, as Cancel does
+        for (name, field, cancel) in [("address", "server.ident.f.name", "server.ident.cancel"), ("masked address", "server.masked.newsite", "server.masked.cancel")] {
+            let mut page = sp::test_pages::ended_form(name);
+            let cache = page.srv.clone().unwrap();
+            let _ = crate::server_settings::edit(field, &json!("Robin"), &cache);
+            page.load();
+            sp::test_pages::focus(&mut page, field);
+            let mut sh = shell_showing(page);
+            assert_eq!(escape_in(&mut sh), Act::Button(cancel.into()), "{name}");
+            let target = sh.settings_page.as_ref().unwrap().form_replacing(cancel).unwrap_or_else(|| panic!("{name}: changed, so its Cancel asks"));
+            sh.ask_replace_settings_editor(target);
+            assert!(matches!(sh.fm.ask, Some(Ask::SaveEditor(_))), "{name}: {:?}", sh.fm.ask);
+        }
+        // the keyboard outside every form, one open: its Cancel; two open: nothing to choose
+        let mut page = sp::test_pages::ended_form("address");
+        let outside = page.rows.iter().find(|r| r.key.starts_with("server.ident.edit:")).map(|r| r.key.clone()).expect("an address row");
+        sp::test_pages::focus(&mut page, &outside);
+        assert_eq!(escape_in(&mut shell_showing(page)), Act::Button("server.ident.cancel".into()), "the one open form");
+        let mut page = sp::test_pages::ended_form("app password");
+        assert!(crate::server_settings::button("server.sec.key.new", page.srv.as_ref().unwrap()).is_none());
+        page.load();
+        sp::test_pages::focus(&mut page, "server.sec.pk.desc");
+        assert!(!matches!(escape_in(&mut shell_showing(page)), Act::Button(_)), "in a form without a footer: no Cancel");
+        // Out of office's template picker: its Cancel closes it on the page
+        let mut page = sp::test_pages::ended_form("out-of-office template");
+        sp::test_pages::focus(&mut page, "server.vacation.template");
+        let mut sh = shell_showing(page);
+        assert_eq!(escape_in(&mut sh), Act::Redraw);
+        let page = sh.settings_page.as_mut().unwrap();
+        page.load();
+        assert!(page.rows.iter().all(|r| r.key != "server.vacation.useTemplate"), "the picker closed");
+    }
+
     /// The automation's `settings press KEY` on a form: its commit key presses the footer's
     /// commit and its Cancel key the footer's Cancel, as the pointer does (windows_shell: the
     /// Cancel keys were no rows any more, and a commit's press landed between its footer's two

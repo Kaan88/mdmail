@@ -3331,6 +3331,27 @@ impl Page {
         Some(save.map_or(Act::Redraw, |save| Act::Button(save.into())))
     }
 
+    /// Escape on a page with a form: the footer's Cancel of the form the keyboard is in
+    /// (`server_settings::form_commit`, the map Ctrl+S goes by), or of the page's one footer
+    /// while the keyboard is in no form. `None`: no footer to cancel (a form without one, as
+    /// the out-of-office message's, or none open).
+    fn escape_cancel(&mut self) -> Option<Act> {
+        let focused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone());
+        let in_form = focused.as_deref().and_then(|k| {
+            if self.footer_of(k).is_some() { return Some(k.to_owned()); }
+            self.srv.as_ref().and_then(|cache| crate::server_settings::form_commit(cache, k)).map(str::to_owned)
+        });
+        let commit = match in_form {
+            Some(commit) => commit,
+            None => match self.footers.as_slice() {
+                [only] => only.commit.clone(),
+                _ => return None,
+            },
+        };
+        if self.rows.iter().all(|r| r.key != commit) { return None; }
+        self.footer_press(&commit, Some(Slot::Cancel))
+    }
+
     /// One pane wide with the list showing: no page is on screen, so its rows get no key or
     /// pointer (a background read may have filled the form again).
     fn in_list(&self) -> bool { self.single && (self.back_list || self.find_focus) }
@@ -3451,6 +3472,11 @@ impl Page {
             if let Some(p) = self.pending.take() { self.refused.retain(|x| !(x.tab == p.tab && x.key == p.key)); }
             self.load();
             return Act::Redraw;
+        }
+        // Escape in a form, or with the keyboard outside every form while one is open: the
+        // form's Cancel, as its footer's (a changed form asks first where its Cancel does)
+        if !repeat && *key == KeyName::Escape && !self.dropdown_open() {
+            if let Some(act) = self.escape_cancel() { return act; }
         }
         self.kb = true;
         if let Some(action) = self.ai_split_key(key, mods, repeat) { return action; }
