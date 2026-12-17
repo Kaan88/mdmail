@@ -180,20 +180,21 @@ const WRAPPED_HELP_TOP: f32 = 1.0;
 const WRAPPED_HELP_BOTTOM: f32 = 5.0;
 
 /// How many note rows a label standing above its control takes (with what stands with it: a
-/// long choice, its Advanced tag, a help line above the control), `height` high: it ends
-/// [`STACK_GAP`] above the control, whose row's own padding counts, and starts at least
-/// [`STACK_TOP`] into its first row. The one measure of a stacked label on every page.
+/// long choice, its Advanced tag, a help line above the control), `height` high: inside its
+/// rows, at least [`STACK_TOP`] under their top and [`STACK_BOTTOM`] over their end, where the
+/// control's row starts (its padding then keeps the label 13 px over the control). The one
+/// measure of a stacked label on every page.
 fn stacked_rows(height: f32) -> usize {
-    ((height + STACK_TOP + STACK_GAP - rd::ROW_PAD_Y) / NOTE_ROW_HEIGHT).ceil().max(1.0) as usize
+    ((height + STACK_TOP + STACK_BOTTOM) / NOTE_ROW_HEIGHT).ceil().max(1.0) as usize
 }
-/// A stacked label's room above its first line, and between its last line and its control
-/// (`.r3-stack { gap: 8px }`).
+/// A stacked label's least room above its first line in its rows, and under its last line
+/// (it stands at the end of its rows, next to its control).
 const STACK_TOP: f32 = 4.0;
+const STACK_BOTTOM: f32 = 2.0;
 /// The least room an API key's field keeps for the key itself beside its Show word.
 const KEY_TEXT_MIN: f32 = 96.0;
 /// Where the calendar heading's description starts in its row (under the title).
 const CALENDAR_DESC_TOP: f32 = 31.0;
-const STACK_GAP: f32 = 8.0;
 
 /// The rows a help paragraph `height` high takes under its control's row, and whether the first
 /// is a padded (help-height) row: plain note rows, or a padded row and plain ones after it,
@@ -971,6 +972,8 @@ pub struct Page {
     pub title: String,
     /// How many lines the page's title took when last drawn (a long one wraps).
     title_lines: usize,
+    /// Where the page's title ended when last drawn (its last line's bottom, as scrolled).
+    title_end: f32,
     /// "Search settings" above the list, and whether the keyboard is in it.
     pub find: FramedField,
     pub find_input: FieldInput,
@@ -1040,7 +1043,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), key_show_below: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), key_show_below: false, title_end: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
@@ -4136,6 +4139,7 @@ impl Page {
             p.text(Face::Semibold, m.text_display, title_x, title_y - offset, &self.title, pal.text, title_width);
         }
         self.title_lines = 1 + usize::from(title_wrap > 0.0) * ((title_wrap / title_line).round() as usize);
+        self.title_end = title_y + title_line / 2.0 + title_wrap - offset;
         if let Some((r, address)) = chooser.take() {
             // it scrolls and clips with the header: it is pressed only where it shows
             let r = Rect::new(r.x, r.y - offset, r.w, r.h);
@@ -4639,17 +4643,23 @@ impl Page {
     /// then the control, all inside the row's padding. 0 when it fits. The one measure of a
     /// control's label on every page (a choice's is `wrap_form_help`'s).
     fn label_rows(&self, p: &mut Painter, row: &SettingRow, fi: usize) -> usize {
+        // a read-only value with an Advanced tag: its label and tag stand above it when they
+        // do not fit beside its text
+        let tagged_value = row.kind == "value" && !row.text.is_empty() && self.shows_advanced_tag(row);
         if row.label.trim().is_empty()
-            || !matches!(row.kind.as_str(), "button" | "toggle" | "text" | "password" | "textarea" | "details" | "identity" | "contacts-item" | "meter" | "memory-note")
+            || !(tagged_value || matches!(row.kind.as_str(), "button" | "toggle" | "text" | "password" | "textarea" | "details" | "identity" | "contacts-item" | "meter" | "memory-note"))
             // Filters' toolbar paints its own title and buttons, measured there
             || (self.tab_id() == settings::page::FILTERS && matches!(row.key.as_str(), filters::NEW | "server.rule.toolbar"))
         {
             return 0;
         }
         let rect = self.form.rect_of_row(fi);
-        let control = self.form.control_rect(fi);
-        if control.w <= 0.0 { return 0; }
         let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
+        let control = if tagged_value {
+            let value = p.measure(Face::Ui, 13.0, &row.text).ceil().min((rect.w - 80.0).max(0.0));
+            Rect::new(rect.right() - pad - value, rect.y, value, rect.h)
+        } else { self.form.control_rect(fi) };
+        if control.w <= 0.0 { return 0; }
         let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
         let pill = self.form.slot_rect(fi, Slot::Pill);
         let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
@@ -4713,7 +4723,7 @@ impl Page {
     /// Where the text of the label standing above its control at row `i` (a `wrapped-label`,
     /// `wrapped-above` or `wrapped-memory` row, the first of its block) is painted: its left
     /// edge, its top and its height (with a long choice or a help line under it and an
-    /// Advanced tag's line). It ends [`STACK_GAP`] above its control.
+    /// Advanced tag's line). It ends [`STACK_BOTTOM`] over the end of its rows, next to its control.
     fn stacked_text(&self, p: &mut Painter, i: usize) -> Option<(f32, f32, f32)> {
         let row = self.rows.get(i)?;
         let count = row.index.max(1) as usize;
@@ -4730,11 +4740,9 @@ impl Page {
             h += 3.0 + p.paragraph_height_wrapped(Face::Ui, size, w, &row.desc, wrap);
         }
         let tag = owner.map_or(0.0, |r| self.stacked_tag_room(r));
-        // the control's top, or where a control would stand in its row
-        let control = self.form_index(i + count).map(|fi| self.form.control_rect(fi)).filter(|c| c.h > 0.0)
-            .map(|c| c.y).or_else(|| self.row_rect_of(i + count).map(|r| r.y + rd::ROW_PAD_Y));
-        let top = match control {
-            Some(y) => (y - STACK_GAP - h - tag).max(block.y + 1.0),
+        // the end of its rows: where its control's row starts
+        let top = match self.row_rect_of(i + count) {
+            Some(owner) => (owner.y - STACK_BOTTOM - h - tag).max(block.y + 1.0),
             None => block.y + STACK_TOP,
         };
         Some((x, top, h + tag))
@@ -7781,7 +7789,9 @@ mod tests {
                     paint(&mut page, &mut painter, open_h);
                     if tab == settings::page::AI {
                         assert!(page.window_rect(page.ai_save).bottom() <= open_h);
-                        assert!(page.form.body_rect().h >= 60.0);
+                        // a control's room above Save, or what the title (whole at rest) leaves
+                        let room = page.ai_save.y - 10.0 - page.title_end - 2.0;
+                        assert!(page.form.body_rect().h + 0.5 >= 60.0_f32.min(room), "{size}: {:?} for {room}", page.form.body_rect());
                     }
                     let i = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
                     assert_eq!(page.open_lines(i), Act::Redraw);

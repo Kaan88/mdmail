@@ -627,8 +627,12 @@ fn a_large_header_wraps_and_scrolls_away_with_the_rows() {
         let before = page.form.body_rect();
         assert!(page.form_heading.together.is_some(), "{tab}: too little room under the header for two rows");
         if tab == settings::page::AI {
-            // its Save footer keeps a control's room above it; the header shows whole lines
-            assert!(before.h >= 60.0 - 0.5, "{tab}: the rows keep some room ({before:?})");
+            // it opens with its title whole above the rows (it used to open with none at 200%:
+            // the rows' room came first); the rows keep the rest above its Save footer, a
+            // control's room wherever the title leaves that
+            assert!(before.y + 0.5 >= page.title_end && page.title_end > 0.0, "{tab}: the title shows whole at rest ({before:?}, title to {})", page.title_end);
+            let room = page.ai_save.y - 10.0 - page.title_end - 2.0;
+            assert!(before.h + 0.5 >= 60.0_f32.min(room), "{tab}: the rows keep the room the title leaves ({before:?}, {room})");
         } else {
             // round 2 (look M02): at first display no room is kept for the rows at the
             // header's cost: the whole header shows, or (taller than the page) fills it
@@ -990,7 +994,9 @@ fn a_stacked_label_is_dim_while_its_control_is_unavailable() {
             let label = i - layout.label_rows;
             scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, label);
             let r = page.row_rect_of(label).unwrap();
-            let text = scale_rect(Rect::new(r.x + 14.0, r.y + 2.0, (r.w - 28.0).max(1.0), 22.0), page.zoom);
+            // where the stacked label stands in its rows (`stacked_text`)
+            let (_, top, _) = page.stacked_text(&mut Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, page.zoom), label).unwrap();
+            let text = scale_rect(Rect::new(r.x + 14.0, top, (r.w - 28.0).max(1.0), 18.0), page.zoom);
             assert!(super::tests::rect_has_rgb(&bmp, 520, 480, text, pal.faint, 24), "{font} dark={dark}: the label is drawn dim");
             assert!(!super::tests::rect_has_rgb(&bmp, 520, 480, text, pal.text, 4), "{font} dark={dark}: the label is not in full text colour");
             checked += 1;
@@ -1295,6 +1301,12 @@ fn an_api_key_field_and_its_test_button_stay_in_their_card() {
             // where the button cannot follow the field, it stands under it and still tests
             let pal = crate::ui::metrics::Colours::new(false).pal;
             let mut bmp = mdshared_text::Bitmap::new(w, h);
+            if page.form_heading.together.is_some() {
+                // a header that scrolls with the rows makes way first, as the pointer's wheel does
+                let body = page.form.body_rect();
+                page.wheel(body.cx(), body.cy(), 1000.0);
+                paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+            }
             for key in page.tests_below.clone() {
                 let test = ai::key_test(&key).unwrap();
                 let i = page.rows.iter().position(|r| r.key == test).expect("Test connection under the field");
