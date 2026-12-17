@@ -2021,6 +2021,11 @@ impl Page {
         Some((find(Action::Edit)?, find(Action::More)?, find(Action::Visible)?))
     }
 
+    /// Where calendar card `i`'s name starts (after its grip and colour).
+    pub(super) fn calendar_name_x(&self, i: usize) -> Option<f32> {
+        self.calendar.hits.iter().find(|(h, _)| h.row == i && h.action == Action::Color).map(|(_, r)| r.right() + 5.0)
+    }
+
     /// Where calendar card `i` (with its own rows) was painted.
     pub(super) fn calendar_card_rect(&self, i: usize) -> Option<Rect> {
         self.calendar.cards.iter().find(|(row, _)| *row == i).map(|(_, r)| *r)

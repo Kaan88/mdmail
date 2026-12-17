@@ -282,3 +282,188 @@ fn m07_a_wrong_custom_colour_is_said_beside_its_field() {
     assert!(matches!(p.apply(i as u32, FormValue::Text("#112233".into())), Act::Applied(_)));
     assert_eq!(p.field_error(settings::ACCENT_CUSTOM_KEY), None);
 }
+
+/// M02 (Calendar, Filters): New calendar and New filter are the first row after their list's
+/// heading, the form's own button rows ("Create a …" / "New …"), as every list page's New
+/// (Calendar's was a button the page painted in its own heading, Filters' a toolbar beside a
+/// "Your filters" title that was itself a button row).
+#[test]
+fn m02_new_calendar_and_new_filter_are_the_first_row_of_their_box() {
+    let _scope = settings::CacheScope::new();
+    for (tab, heading, key, label, text) in [
+        (settings::page::CALENDAR, "Your calendars  \u{b7}  3", calendar::NEW, "Create a calendar", "New calendar"),
+        (settings::page::FILTERS, "Your filters  \u{b7}  5", filters::NEW, "Create a filter", "New filter"),
+    ] {
+        let mut p = super::tests::white_boxes_fixture_page(tab);
+        for drawn in [false, true] {
+            if drawn { paint(&mut p); }
+            let i = p.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{tab}: no {key}"));
+            let section = p.rows[..i].iter().rposition(|r| !r.kind.starts_with("wrapped-")).expect("a row before it");
+            assert_eq!((p.rows[section].kind.as_str(), p.rows[section].label.as_str()), ("section", heading), "{tab}: {key} right after its heading");
+            assert_eq!((p.rows[i].kind.as_str(), p.rows[i].label.as_str(), p.rows[i].text.as_str()), ("button", label, text), "{tab}");
+            assert!(p.rows.iter().all(|r| r.kind != "calendar-heading"), "{tab}: no heading of the page's own");
+        }
+    }
+}
+
+/// M03 (Calendar, Filters): every calendar and filter row shows its Edit and ⋯ without a
+/// hover, inside its card, Edit before ⋯ before the switch at the right; on the name's line
+/// only while the name keeps 90 px, else on a line of their own under it; never over the name
+/// or the switch. In the real window, smallest and wide, light and dark, 100% and 200% text.
+/// (Calendar showed a strip of icons only on hover; Filters an icon strip on hover.)
+#[test]
+fn m03_calendar_and_filter_rows_show_edit_and_more_without_a_hover() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let mut failures = Vec::new();
+    for (w, h) in [(520u32, 480u32), (1280, 800)] {
+        for dark in [false, true] {
+            for font in ["medium", "huge"] {
+                for tab in [settings::page::CALENDAR, settings::page::FILTERS] {
+                    let m = super::window_tests::window_metrics(font);
+                    let mut p = super::tests::white_boxes_fixture_page(tab);
+                    let pal = crate::ui::metrics::Colours::new(dark).pal;
+                    let mut bmp = super::window_tests::draw_in_window(&mut p, &mut gfx, w, h, dark, &m);
+                    let case = format!("{tab} {w}x{h} {font} dark {dark}");
+                    let kind = if tab == settings::page::CALENDAR { "calendar-card" } else { "rule" };
+                    let mut checked = 0;
+                    // every row in the box, each scrolled into view in turn: its name's line, then
+                    // its last line (a narrow card's buttons)
+                    let keys: Vec<String> = p.rows.iter().filter(|r| r.kind == kind).map(|r| r.key.clone()).collect();
+                    for key in keys {
+                        let at = |p: &Page| p.rows.iter().position(|r| r.kind == kind && r.key == key).unwrap();
+                        let i = at(&p);
+                        super::window_tests::scroll_into_view(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+                        let i = at(&p);
+                        let last = i + p.rows[i + 1..].iter().take_while(|r| r.kind.contains("space") || r.kind == "wrapped-help").count();
+                        super::window_tests::scroll_into_view(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m, last);
+                        let i = at(&p);
+                        let body = p.form.body_rect();
+                        let (buttons, card, name_x) = if tab == settings::page::CALENDAR {
+                            (p.calendar_buttons(i), p.calendar_card_rect(i), p.calendar_name_x(i))
+                        } else {
+                            (p.filter_buttons(i), p.filter_card_rect(i), p.filter_name_x(i))
+                        };
+                        let (Some((edit, more, switch)), Some(card), Some(name_x)) = (buttons, card, name_x) else {
+                            failures.push(format!("{case}: {key}: Edit, ⋯ or its card not drawn without a hover"));
+                            continue;
+                        };
+                        let head = p.row_rect_of(i).unwrap();
+                        let inside = |r: Rect| r.y >= body.y - 0.5 && r.bottom() <= body.bottom() + 0.5;
+                        if !(inside(head) && inside(edit) && inside(more)) { continue; }
+                        checked += 1;
+                        for (name, r) in [("Edit", edit), ("⋯", more)] {
+                            if r.x < card.x || r.right() > card.right() || r.y < card.y || r.bottom() > card.bottom() + 0.5 {
+                                failures.push(format!("{case}: {key}: {name} {r:?} outside its card {card:?}"));
+                            }
+                        }
+                        if !(edit.right() <= more.x && (edit.cy() - more.cy()).abs() < 0.5) { failures.push(format!("{case}: {key}: Edit {edit:?} then ⋯ {more:?}")); }
+                        if (switch.right() - (card.right() - mdshared_ui::settings::INLINE_ROW_PAD_X)).abs() > 0.5 { failures.push(format!("{case}: {key}: the switch {switch:?} not at the right of {card:?}")); }
+                        let on_name_line = (edit.cy() - head.cy()).abs() < 0.5;
+                        if on_name_line {
+                            // the name keeps its room before Edit, and ⋯ ends before the switch
+                            if edit.x - 6.0 - 4.0 - name_x < 90.0 - 0.5 { failures.push(format!("{case}: {key}: the name has {} px before Edit {edit:?}", edit.x - 10.0 - name_x)); }
+                            if more.right() > switch.x - 8.0 { failures.push(format!("{case}: {key}: ⋯ {more:?} runs into the switch {switch:?}")); }
+                        } else if edit.y < head.bottom() - 1.0 || edit.y < switch.bottom() {
+                            failures.push(format!("{case}: {key}: Edit {edit:?} under neither the name's line {head:?} nor the switch {switch:?}"));
+                        }
+                    }
+                    if checked == 0 { failures.push(format!("{case}: no row in view to check")); }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// M03: a calendar's ⋯ menu is Default reminders…, Change colour…, Set as default (not for the
+/// default), Move up and Move down where it can go, then the red Delete calendar… last (not for
+/// the default); a filter's is Move up and Move down (enabled where it can go), then the red
+/// Delete filter… last. The page's own steps act through `row_menu_key`, the rest are the
+/// row's buttons (Delete through the shared dialog).
+#[test]
+fn m03_row_menus_list_their_steps_with_the_red_delete_last() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CALENDAR);
+    paint(&mut p);
+    let cards: Vec<(String, bool)> = p.rows.iter().filter(|r| r.kind == "calendar-card")
+        .map(|r| (r.key.strip_prefix("calset:").unwrap().to_string(), r.index == 1)).collect();
+    assert_eq!(cards, [("a".to_string(), true), ("b".into(), false), ("c".into(), false)]);
+    for (n, (id, default)) in cards.iter().enumerate() {
+        let menu = p.calendar_menu(id);
+        let mut want = vec![
+            (format!("calendar.menu.reminders:{id}"), "Default reminders\u{2026}", false),
+            (format!("calendar.menu.colour:{id}"), "Change colour\u{2026}", false),
+        ];
+        if !default { want.push((format!("server.cal.default:{id}"), "Set as default", false)); }
+        if n > 0 { want.push((format!("calendar.menu.up:{id}"), "Move up", false)); }
+        if n + 1 < cards.len() { want.push((format!("calendar.menu.down:{id}"), "Move down", false)); }
+        if !default { want.push((format!("server.cal.delete:{id}"), "Delete calendar\u{2026}", true)); }
+        assert_eq!(menu.iter().map(|(k, l, _, _, d)| (k.clone(), *l, *d)).collect::<Vec<_>>(), want, "calendar {id}");
+        assert!(menu.iter().all(|(_, _, _, enabled, _)| *enabled), "calendar {id}: every item it lists can be done");
+        let red: Vec<_> = menu.iter().filter(|(.., danger)| *danger).collect();
+        assert!(red.len() == usize::from(!default) && (red.is_empty() || menu.last().unwrap().4), "calendar {id}: the red delete is last, and only one");
+    }
+    // the page's own steps: the colour editor, the order (Move down of the first)
+    assert_eq!(p.row_menu_key("calendar.menu.colour:b"), Some(Act::Redraw));
+    assert_eq!(p.calendar_editor(), Some((calendar::Editor::Color, "b")));
+    p.calendar_cancel_editor();
+    assert!(matches!(p.row_menu_key("calendar.menu.down:a"), Some(Act::CalendarSave(k, _)) if k == "server.cal.order"));
+    // the rest are the row's buttons: Delete is asked by the shared dialog
+    assert_eq!(p.row_menu_key("server.cal.delete:b"), None);
+    assert!(p.delete_question("server.cal.delete:b", false).is_some());
+
+    let p = super::tests::white_boxes_fixture_page(settings::page::FILTERS);
+    let rules: Vec<String> = p.rows.iter().filter(|r| r.kind == "rule").map(|r| r.key.clone()).collect();
+    assert!(rules.len() >= 3);
+    for (n, id) in rules.iter().enumerate() {
+        let menu: Vec<_> = p.filter_menu(id).into_iter().map(|(k, l, _, enabled, danger)| (k, l, enabled, danger)).collect();
+        assert_eq!(menu, [
+            (format!("server.rule.up:{id}"), "Move up", n > 0, false),
+            (format!("server.rule.down:{id}"), "Move down", n + 1 < rules.len(), false),
+            (format!("server.rule.delete:{id}"), "Delete filter\u{2026}", true, true),
+        ], "filter {id}");
+    }
+}
+
+/// M03: the keyboard reaches every row's Edit and menu: on a focused filter Enter is Edit and
+/// Shift+F10 its ⋯ menu; on a focused calendar Left and Right move between Edit and ⋯, Enter
+/// presses the ringed one, Shift+F10 is the menu and Delete asks (the default is kept); Alt+Up
+/// and Alt+Down still move both.
+#[test]
+fn m03_the_keyboard_reaches_edit_and_the_row_menu() {
+    let _scope = settings::CacheScope::new();
+    let shift = Mods { shift: true, ..Default::default() };
+    let alt = Mods { alt: true, ..Default::default() };
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FILTERS);
+    paint(&mut p);
+    let i = p.rows.iter().position(|r| r.kind == "rule").unwrap();
+    let id = p.rows[i].key.clone();
+    assert!(p.form.focus_row(p.control_id(i)));
+    assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Button(format!("server.rule.edit:{id}")));
+    assert_eq!(p.key(&KeyName::F(10), shift, None), Act::Button(format!("{}{id}", filters::MORE)));
+    assert_eq!(p.key_with_repeat(&KeyName::F(10), shift, None, true), Act::None, "a held key opens it once");
+    assert_eq!(p.key(&KeyName::Down, alt, None), Act::Button(format!("server.rule.down:{id}")));
+    assert_eq!(p.key(&KeyName::Delete, alt, None), Act::Button(format!("server.rule.delete:{id}")));
+
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CALENDAR);
+    paint(&mut p);
+    let focus = |p: &mut Page, key: &str| {
+        let i = p.rows.iter().position(|r| r.key == key).unwrap();
+        assert!(p.form.focus_row(p.control_id(i)));
+    };
+    focus(&mut p, "calset:b");
+    assert_eq!(p.key(&KeyName::F(10), shift, None), Act::Button(format!("{}b", calendar::MORE)));
+    assert_eq!(p.key(&KeyName::Right, Mods::default(), None), Act::Redraw);
+    assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Button(format!("{}b", calendar::MORE)), "Right rings ⋯");
+    assert_eq!(p.key(&KeyName::Left, Mods::default(), None), Act::Redraw);
+    assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::Button("server.cal.delete:b".into()));
+    focus(&mut p, "calset:a");
+    assert_eq!(p.key(&KeyName::Delete, Mods::default(), None), Act::Redraw, "the default calendar is not deleted");
+    assert!(matches!(p.key(&KeyName::Down, alt, None), Act::CalendarSave(k, _) if k == "server.cal.order"));
+    let token = p.calendar_save_token().unwrap();
+    p.calendar_save_finished(&token, &Ok(()));
+    focus(&mut p, "calset:b");
+    assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Redraw, "Enter on the ringed Edit");
+    assert_eq!(p.calendar_editor(), Some((calendar::Editor::Edit, "b")));
+}

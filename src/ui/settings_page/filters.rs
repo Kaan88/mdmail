@@ -1442,6 +1442,11 @@ impl Page {
         Some((find(Action::Edit)?, find(Action::More)?, find(Action::Toggle)?))
     }
 
+    /// Where filter card `i`'s name starts (after its grip and number).
+    pub(super) fn filter_name_x(&self, i: usize) -> Option<f32> {
+        self.filters.hits.iter().find(|(h, _)| h.row == i && h.action == Action::Grip).map(|(_, r)| r.right() + 3.0 + 25.0)
+    }
+
     /// Where filter card `i` (with its foot line, as one part of the box) was painted.
     pub(super) fn filter_card_rect(&self, i: usize) -> Option<Rect> {
         self.filters.cards.iter().find(|c| c.row == i).map(|c| c.painted(c.rect))

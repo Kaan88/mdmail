@@ -335,7 +335,7 @@ fn advanced_off_hides_settings_by_key_not_by_their_words() {
 }
 
 /// Scrolls `page` (drawn in the window) until row `i` is wholly in view, drawing it again.
-fn scroll_into_view(page: &mut Page, bmp: &mut mdshared_text::Bitmap, gfx: &mut Gfx, w: u32, h: u32, pal: &Palette, m: &Metrics, i: usize) {
+pub(super) fn scroll_into_view(page: &mut Page, bmp: &mut mdshared_text::Bitmap, gfx: &mut Gfx, w: u32, h: u32, pal: &Palette, m: &Metrics, i: usize) {
     // a header that scrolls with the rows makes way first when the rows have no room for the
     // row (200% text in the smallest window), as the pointer's wheel does
     if let (Some(r), true) = (page.row_rect_of(i), page.form_heading.together.is_some()) {
