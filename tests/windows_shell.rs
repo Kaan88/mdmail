@@ -67,6 +67,52 @@ fn start_demo_with_data(scratch: Option<&Path>, data: &str) -> (Demo, BufReader<
 }
 
 fn start_demo_with_options(scratch: Option<&Path>, data: &str, options: &[(&str, &str)]) -> (Demo, BufReader<TcpStream>) {
+    warm_up_webview2();
+    launch_demo(scratch, data, options)
+}
+
+/// WebView2's first start on a cold machine (a fresh GitHub runner: the runtime's files never
+/// read since boot) takes most of the 15 s the window gives a page to start (`Timer::WebStart`),
+/// and longer when several start at once. The binary's first tests (the first four by name, all
+/// started together) then failed at "WebView2 did not finish starting" in two of three 0.18.0
+/// runs, and took 15 to 18 s instead of a few in the runs that passed. So the binary starts one
+/// page first, alone, with the time it needs (a start the window gives up on is tried again),
+/// and no test's demo starts before it is done: a test's own 15 s then times the window, not a
+/// cold disk. What it took is written to the test output (`stderr` itself, not captured).
+fn warm_up_webview2() {
+    static WARM: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    WARM.get_or_init(|| {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(120);
+        let mut tries = Vec::new();
+        let outcome = loop {
+            let begun = Instant::now();
+            // a launch that fails is the test's to report, not the warm-up's
+            let attempt = std::panic::catch_unwind(|| -> Value {
+                let scratch = Scratch::new("warm-webview2");
+                let (_demo, mut io) = launch_demo(Some(&scratch.0), "1", &[("MDMAIL_WEBVIEW", "layers")]);
+                assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+                loop {
+                    let reader: Value = serde_json::from_str(&command(&mut io, "reader")).unwrap();
+                    if reader["web"]["starting"].is_null() || Instant::now() >= deadline { return reader["web"].clone(); }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let ms = begun.elapsed().as_millis();
+            match attempt {
+                Ok(web) if web["made"] == true => { tries.push(format!("ready in {ms} ms")); break "ready"; }
+                Ok(web) if web["error"].is_null() && web["starting"].is_null() => { tries.push(format!("no page started: {web}")); break "not needed"; }
+                Ok(web) => tries.push(format!("not ready after {ms} ms: {}", web["error"])),
+                Err(_) => tries.push(format!("the demo failed after {ms} ms")),
+            }
+            if Instant::now() >= deadline || tries.len() >= 5 { break "never ready"; }
+        };
+        let _ = writeln!(std::io::stderr(), "windows_shell: WebView2 warm-up {outcome} after {} ms ({})",
+            started.elapsed().as_millis(), tries.join("; "));
+    });
+}
+
+fn launch_demo(scratch: Option<&Path>, data: &str, options: &[(&str, &str)]) -> (Demo, BufReader<TcpStream>) {
     let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
     let mut app = Command::new(env!("CARGO_BIN_EXE_mdmail"));
     app
@@ -1195,9 +1241,33 @@ fn detached_compact_composer_at_minimum_size_keeps_send_note_and_more() {
     let menu = composer_state(&mut test.io);
     let labels = menu["layout"]["menu_rows"].as_array().unwrap();
     assert!(labels.contains(&json!("Send later")) && !labels.contains(&json!("Pop out")));
+    // Down lights the first row, Send later. The popout is a real window: the screen's own
+    // pointer (where it rests on a runner) lights the row under it when Windows tells the window
+    // it moved (a window opening or closing under it, as other tests' windows do), and Down then
+    // goes on from that row; so with a row lit before Down, Down steps on until Send later is lit
+    let lit = |test: &mut PointerDemo| -> (Value, Value) {
+        let state = composer_state(&mut test.io);
+        (state["layout"]["menu_lit"].clone(), state)
+    };
+    let (before, _) = lit(&mut test);
     test.send("composer popout-key Down");
+    let (mut now, mut state) = lit(&mut test);
+    if !before.is_null() {
+        for _ in 0..labels.len() {
+            if now == "Send later" || state["layout"]["menu_rows"].is_null() { break; }
+            test.send("composer popout-key Down");
+            (now, state) = lit(&mut test);
+        }
+    }
+    assert_eq!(now, "Send later", "Down lit Send later in the open menu (lit before Down: {before}): {state}");
     test.send("composer popout-key Enter");
-    assert_eq!(composer_state(&mut test.io)["dialog"], "Schedule send");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = composer_state(&mut test.io);
+        if state["dialog"] == "Schedule send" { break; }
+        assert!(Instant::now() < deadline, "Enter on Send later opened Schedule send: {state}");
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }
 
 #[test]

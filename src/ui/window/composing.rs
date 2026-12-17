@@ -3762,6 +3762,8 @@ impl Shell {
                     }).collect::<Vec<_>>());
                     if let Some(menu) = self.menu.as_ref().map(|menu| menu.root()) {
                         state["layout"]["menu_rows"] = serde_json::json!(menu.items.iter().map(|item| &item.label).collect::<Vec<_>>());
+                        // the row the keyboard or the pointer lit (Enter chooses it)
+                        state["layout"]["menu_lit"] = serde_json::json!(menu.hover.and_then(|i| menu.items.get(i)).map(|item| &item.label));
                         state["style_menu"] = serde_json::json!(menu.items.iter().enumerate()
                             .filter(|(_, item)| matches!(item.id, Pick::ComposeFormat(_)))
                             .map(|(i, item)| serde_json::json!({
