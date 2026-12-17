@@ -5,7 +5,9 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
-## Unreleased
+## 0.18.0 — 2026-12-17
+
+Switching between messages you've opened no longer flashes an empty body; every Settings page now looks and works the same way, from New and Edit to deleting and saving; mail stays light in the light theme; and wide mails stay inside their card.
 
 - Settings: deleting anything asks the same way on every page: one question that names the item and says what else goes, with Cancel first and selected and a red Delete (Remove for a contact category, which only leaves your contacts). Folders, tags, calendars, address books, filters, sender addresses, masked addresses, app passwords, API keys and public keys no longer turn their row into a question, ask for a second click or make you open the menu again. Changing a folder's role and turning encryption at rest on or off ask a question too, instead of a second click.
 - Settings: one press of Create makes an app password, an API key, a public key or a masked address, as it does a folder or an address book.
