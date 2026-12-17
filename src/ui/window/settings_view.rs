@@ -829,7 +829,8 @@ impl Shell {
         };
         let (c, srv) = (client.clone(), self.srv.clone());
         let tab = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
-        self.status = "Saving\u{2026}".as_info();
+        let words = self.fm.settings_job_words.take().unwrap_or(crate::server_settings::JobWords::SAVE);
+        self.status = words.running.as_info();
         // one write at a time, in the order made: two filter changes each rebuild the whole Sieve
         // script, so a later one must not reach the server first
         let parts = sp::server_parts(&tab);
@@ -861,11 +862,11 @@ impl Shell {
                 }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
-                    // Restore and Load more are not saves
-                    Ok(()) if tab == crate::settings::page::RECOVERY => String::new().as_info(),
-                    Ok(()) => Status::success("Saved."),
+                    // what the press did (a restore requested, more loaded, an address copied)
+                    Ok(()) if words.done.is_empty() => String::new().as_info(),
+                    Ok(()) => Status::success(words.done),
                     Err(e) if e.starts_with("Not saved:") => Status::error(e),
-                    Err(e) => Status::error(format!("Not saved: {e}")),
+                    Err(e) => Status::error(format!("{}: {e}", words.failed)),
                 };
                 if let Some(p) = sh.settings_page.as_mut() {
                     // the save's own editor, matched by its token on whatever page is shown
@@ -1744,6 +1745,7 @@ impl Shell {
                 if waiting {
                     self.status = sp::SERVER_WAIT.as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
+                    self.fm.settings_job_words = Some(crate::server_settings::JobWords::of(k));
                     self.settings_server_job(job, None, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
                     p.load();

@@ -244,3 +244,22 @@ fn m03_rows_show_edit_and_a_menu_with_a_red_delete_last() {
     assert_eq!(composing::more_items(template).and_then(|i| i.last().cloned()),
         Some(Item::new(0, "Delete\u{2026}").icon(crate::ui::icons::DELETE).danger()));
 }
+
+/// M15: a press's progress words name what it does: Restore requests a restore, Load more
+/// loads, Copy copies (the page says "Address copied."), and only a write says Saving… and
+/// Saved. (Every server job said Saving… and Not saved.)
+#[test]
+fn m15_progress_words_name_the_real_action() {
+    use crate::server_settings::JobWords;
+    let restore = JobWords::of("server.restore:12");
+    assert_eq!((restore.running, restore.done, restore.failed), ("Requesting the restore\u{2026}", "Restore requested.", "Not restored"));
+    let more = JobWords::of("server.recover.more");
+    assert_eq!((more.running, more.done), ("Loading more\u{2026}", ""));
+    for quiet in ["server.masked.copy:m1", "server.masked.open:m1", "server.masked.next"] {
+        let w = JobWords::of(quiet);
+        assert!(w.running.is_empty() && w.done.is_empty(), "{quiet} says nothing of saving");
+    }
+    assert_eq!(JobWords::of("server.cal.default:b"), JobWords::SAVE);
+    let view = include_str!("../window/settings_view.rs");
+    assert!(view.contains("JobWords::of(k)") && !view.contains("tab == crate::settings::page::RECOVERY => String::new()"));
+}

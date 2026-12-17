@@ -2180,6 +2180,30 @@ pub(crate) fn vacation_draft_dirty(k: &Cache) -> bool {
     })
 }
 
+/// What a Settings press's server job says while it runs, when it went through and when it
+/// failed (Phase 3, M15: progress words name the real action, as Filters' "Script saved and
+/// active." does). A press that only changes what the page shows says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobWords { pub running: &'static str, pub done: &'static str, pub failed: &'static str }
+
+impl JobWords {
+    pub const SAVE: JobWords = JobWords { running: "Saving\u{2026}", done: "Saved.", failed: "Not saved" };
+
+    pub fn of(key: &str) -> JobWords {
+        if key.starts_with("server.restore:") {
+            JobWords { running: "Requesting the restore\u{2026}", done: "Restore requested.", failed: "Not restored" }
+        } else if key == "server.recover.more" {
+            JobWords { running: "Loading more\u{2026}", done: "", failed: "Could not load more" }
+        } else if key.starts_with("server.masked.copy:") || key.starts_with("server.masked.open:")
+            || matches!(key, "server.masked.prev" | "server.masked.next" | "server.masked.refresh" | "server.masked.new" | "server.masked.cancel") {
+            // the page says what happened (Address copied.) or only shows another part
+            JobWords { running: "", done: "", failed: "Not done" }
+        } else {
+            JobWords::SAVE
+        }
+    }
+}
+
 /// The Save of the form open on `page` (an address, a template, a new masked address, a new
 /// app password or API key), typed into or not: what Ctrl+S presses there.
 pub fn open_form_save(cache: &Shared, page: &str) -> Option<&'static str> {

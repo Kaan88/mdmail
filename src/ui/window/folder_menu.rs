@@ -259,6 +259,9 @@ pub struct FolderUi {
     /// goes on when they are all done.
     pub(super) settings_writes: usize,
     pub(super) settings_write_failed: bool,
+    /// The words of the next Settings server job (`server_settings::JobWords`), set by the
+    /// press that starts it; a save's when none was set.
+    pub(super) settings_job_words: Option<crate::server_settings::JobWords>,
     pub(super) settings_after: Option<AfterSave>,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
