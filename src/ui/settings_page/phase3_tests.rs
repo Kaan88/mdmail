@@ -1262,3 +1262,89 @@ fn a_filters_name_is_whole_on_a_narrow_card() {
         }
     }
 }
+
+/// A fake server that keeps the Inbox's metadata (templates) and counts its writes.
+fn template_store() -> (crate::jmap::Client, std::sync::Arc<std::sync::Mutex<(serde_json::Map<String, Value>, usize)>>) {
+    let store = std::sync::Arc::new(std::sync::Mutex::new((serde_json::Map::new(), 0usize)));
+    let kept = store.clone();
+    let client = crate::jmap::Client::fake("https://mail.example.test", "A",
+        &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], move |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|c| {
+                let m = c[0].as_str().unwrap_or("");
+                let mut s = kept.lock().unwrap();
+                let answer = match m {
+                    "Mailbox/get" => json!({"state": "s1", "list": [{"id": "mb1", "name": "Inbox", "role": "inbox", "metadata": Value::Object(s.0.clone())}]}),
+                    "Mailbox/set" => {
+                        s.1 += 1;
+                        for (k, v) in c[1]["update"]["mb1"].as_object().into_iter().flatten() {
+                            let key = k.strip_prefix("metadata/").unwrap_or(k).to_string();
+                            if v.is_null() { s.0.remove(&key); } else { s.0.insert(key, v.clone()); }
+                        }
+                        json!({"updated": {"mb1": null}})
+                    }
+                    _ => json!({}),
+                };
+                json!([m, answer, c[2]])
+            }).collect())
+        });
+    (client, store)
+}
+
+/// Review follow-up: a new template changed while it was being created (the editor kept open)
+/// is not created twice by its next Save: the form becomes the new template's, so the second
+/// Save (its button or Ctrl+S) updates it. Unchanged, the editor closes after the create, as
+/// the filter editor does after its save.
+#[test]
+fn a_new_template_saved_again_after_its_create_is_updated_not_created_twice() {
+    let _scope = settings::CacheScope::new();
+    let (server, store) = template_store();
+    let templates = |store: &std::sync::Mutex<(serde_json::Map<String, Value>, usize)>| -> Vec<Value> {
+        store.lock().unwrap().0.iter().filter(|(k, _)| k.starts_with("org.bulwarkmail.template.")).map(|(_, v)| v.clone()).collect()
+    };
+    // created and edited while the create is on its way
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    press_local(&mut p, composing::NEW);
+    type_into(&mut p, "server.tpl.name", "Weekly");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    let create = crate::server_settings::button("server.tpl.create", &cache).expect("the first Save");
+    type_into(&mut p, "server.tpl.subject", "Status for {{date}}");
+    apply_queued(&mut p);
+    create(&server, &cache).expect("created");
+    let made = templates(&store);
+    assert_eq!(made.len(), 1, "one template created");
+    let id = made[0]["id"].as_str().unwrap().to_string();
+    {
+        let k = cache.lock().unwrap();
+        assert_eq!(k.tpl_edit, id, "the open form is now the new template's");
+        assert_eq!(k.tpl_subject, "Status for {{date}}", "with the change typed meanwhile");
+    }
+    p.load();
+    assert!(p.rows.iter().any(|r| r.key == "server.tpl.create" && r.text == "Save changes"), "its Save saves changes");
+    // the second Save updates it
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    let update = crate::server_settings::button("server.tpl.create", &cache).expect("the second Save");
+    update(&server, &cache).expect("updated");
+    let after = templates(&store);
+    assert_eq!(after.len(), 1, "still one template: {after:?}");
+    assert_eq!(after[0]["id"], id.as_str(), "the same one");
+    assert_eq!(after[0]["subject"], "Status for {{date}}", "the second Save wrote the change");
+    assert_eq!(store.lock().unwrap().1, 2, "two writes: the create, then the update");
+    assert!(!cache.lock().unwrap().tpl_open && cache.lock().unwrap().tpl_edit.is_empty(), "saved unchanged: the editor closed");
+
+    // unchanged while it was created: the editor closes at once, nothing left to save again
+    let (server, store) = template_store();
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    press_local(&mut p, composing::NEW);
+    type_into(&mut p, "server.tpl.name", "Daily");
+    p.key(&KeyName::Char('s'), ctrl(), None);
+    apply_queued(&mut p);
+    crate::server_settings::button("server.tpl.create", &cache).expect("Save")(&server, &cache).expect("created");
+    assert!(!cache.lock().unwrap().tpl_open && cache.lock().unwrap().tpl_edit.is_empty(), "the editor closed");
+    assert!(crate::server_settings::button("server.tpl.create", &cache).is_none() || templates(&store).len() == 1);
+    p.load();
+    assert!(p.rows.iter().all(|r| r.key != "server.tpl.create"), "no Save to press again");
+    assert_eq!(templates(&store).len(), 1);
+}

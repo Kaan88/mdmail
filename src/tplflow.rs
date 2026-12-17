@@ -323,8 +323,8 @@ pub fn save_fields(c: &crate::jmap::Client, f: &templates::Fields, dropped: bool
         return Err("This server keeps no metadata, so it cannot store templates (Stalwart 1.0 or later does).".into());
     }
     match templates::save(c, None, f) {
-        Ok(()) if dropped => Ok("Saved as template (images are not saved in templates)".into()),
-        Ok(()) => Ok("Saved as template".into()),
+        Ok(_) if dropped => Ok("Saved as template (images are not saved in templates)".into()),
+        Ok(_) => Ok("Saved as template".into()),
         Err(e) => Err(format!("Template not saved: {e}")),
     }
 }

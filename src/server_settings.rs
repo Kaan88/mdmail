@@ -2131,8 +2131,19 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
             if k.tpl_saving == Some(generation) { k.tpl_saving = None; }
             match res {
-                // only when the form still holds what was saved (the user may have moved to another template)
-                Ok(()) => { if k.tpl_gen == generation { clear_tpl_form(&mut k); } Ok(()) }
+                // the form still holds what was saved: the editor closes, as a filter's does
+                Ok(_) if k.tpl_gen == generation => { clear_tpl_form(&mut k); Ok(()) }
+                // a new template changed while it was being created (the editor kept open): the
+                // form is now that template's, so its next Save updates it rather than creating
+                // a second one
+                Ok(saved) if old.is_none() && k.tpl_open && k.tpl_edit.is_empty() => {
+                    k.tpl_edit = saved["id"].as_str().unwrap_or_default().to_string();
+                    k.tpl_old = Some(saved.clone());
+                    if !k.templates.iter().any(|t| t["id"] == saved["id"]) { k.templates.push(saved); }
+                    Ok(())
+                }
+                // the user moved to another template meanwhile: its form stays as it is
+                Ok(_) => Ok(()),
                 Err(e) => { k.tpl_error = e.clone(); Err(e) }
             }
         }));
