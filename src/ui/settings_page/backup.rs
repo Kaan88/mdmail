@@ -1,33 +1,22 @@
-//! Presentation for Settings > Backup & sync (round 3 mockup `docs/mockups/rd-settings-backup-sync.html`):
-//! a left-aligned column of white section boxes, an icon before each section heading, the
+//! Settings > Backup & sync (round 3 mockup `docs/mockups/rd-settings-backup-sync.html`): the
 //! "This device only" switches as an Advanced section the sidebar's "Show advanced settings"
-//! hides, and the sync account's drop-down wide enough for its addresses. What the rows are and
-//! what they do stay with `Settings::rows` (`"sync"`), `Page::apply` and the window's
-//! `settings_button` (sync now, passphrase, upload again, export, import, mail files).
+//! hides, and a section left with no rows going with its heading. The column, the boxes, the
+//! headings and their icons, and the sync account's drop-down are every page's (`registry`). What
+//! the rows are and what they do stay with `Settings::rows` (`"sync"`), `Page::apply` and the
+//! window's `settings_button` (sync now, passphrase, upload again, export, import, mail files).
 
-use super::{catalog, Page, SettingRow, WrappedSetting, DROPDOWN_CHROME, FORM_HELP_SIZE};
-use crate::settings;
-use crate::ui::icons;
-use mdshared_ui::gfx::{mix, Face, Painter, Rect, Wrap};
-use mdshared_ui::theme::Palette;
+use super::SettingRow;
 
-pub(super) const COLUMN: f32 = 720.0;
 /// The status row: the first line of the last sync's note, the whole note in View details.
 pub(super) const STATUS: &str = "deviceSync.status";
 /// The Advanced section of the per-section "this device only" switches.
 pub(super) const THIS_DEVICE_ONLY: &str = "This device only";
 const ONLY_PREFIX: &str = "deviceSync.only.";
 
-pub(super) fn handles(id: &str) -> bool { id == settings::page::BACKUP }
-
 /// The rows the mockup marks Advanced: the "This device only" heading and its switches.
 pub(super) fn advanced(row: &SettingRow) -> bool {
     if row.kind == "section" { return row.label == THIS_DEVICE_ONLY; }
     row.key.starts_with(ONLY_PREFIX)
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced(row));
 }
 
 /// The page's rows as the mockup shows them: outside a search, a section left with no rows
@@ -43,147 +32,20 @@ pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, searching: bool) {
     rows.retain(|_| keep.next().unwrap_or(true));
 }
 
-/// One drop-down width for the page (its only drop-down is the sync account): wide enough for
-/// the longest address so none is cut short, at least the mockups' 200, and leaving the label
-/// its room beside it. An address too long even then wraps (`wrap_row`).
-pub(super) fn dropdown_width(p: &mut Painter, rows: &[SettingRow], width: f32) -> Option<f32> {
-    let widest = rows.iter().filter(|r| r.kind == "select").flat_map(|r| &r.options)
-        .map(|option| p.measure(Face::Ui, 13.0, option).ceil() + DROPDOWN_CHROME).reduce(f32::max)?;
-    Some(widest.max(200.0).min((width * 0.6).floor().max(200.0)).min(super::dropdown_room(width)))
-}
-
-/// A row's layout: help wraps as on the other redesigned pages (the status row's too, an action
-/// the shared wrap does not take); the sync account stays a drop-down and, when an address is too
-/// long for it, shows its choice on lines of its own above a Change button; a label too long to
-/// stand beside its switch, field or button (large text in a narrow window) goes on lines of its
-/// own above it instead of being cut short.
-pub(super) fn wrap_row(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize, width: f32) -> Option<WrappedSetting> {
-    if row.kind == "select" { return account_choice(page, p, row, width); }
-    let help = if row.kind == "details" {
-        let mut action = row.clone();
-        action.kind = "button".into();
-        page.wrap_boxed_help(p, &action, fi)
-    } else {
-        page.wrap_boxed_help(p, row, fi)
-    };
-    if !matches!(row.kind.as_str(), "toggle" | "text" | "password" | "button" | "details") || row.label.is_empty() { return help; }
-    let rect = page.form.rect_of_row(fi);
-    let control = page.form.control_rect(fi);
-    let room = control.x - rect.x - indent(&row.key) - LABEL_GAP;
-    if control.w <= 0.0 || p.measure(Face::Ui, 13.5, &row.label).ceil() <= room { return help; }
-    let lines = p.paragraph_height_wrapped(Face::Ui, 13.0, (width - 30.0).max(1.0), &row.label, Wrap::Anywhere);
-    let mut layout = help.unwrap_or(WrappedSetting {
-        key: row.key.clone(), label_rows: 0, help_rows: 0, pad_help: false, dropdown: false, above_control: false, wrap_choice: false,
-    });
-    layout.label_rows = ((lines + 6.0) / 30.0).ceil() as usize;
-    Some(layout)
-}
-
-/// The space the form keeps between a row's label and its control (`mdshared_ui::settings`, an
-/// inline row's label width): a label wider than the room left by it is cut short.
-pub(super) const LABEL_GAP: f32 = 12.0;
-
-fn indent(key: &str) -> f32 {
-    if catalog::dependency(key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X }
-}
-
-fn account_choice(page: &Page, p: &mut Painter, row: &SettingRow, width: f32) -> Option<WrappedSetting> {
-    let control = dropdown_width(p, std::slice::from_ref(row), width).unwrap_or(200.0);
-    let indent = if catalog::dependency(&row.key).is_some() { 16.0 } else { 0.0 };
-    let side = (width - control - 42.0 - indent).max(0.0);
-    let label_fits = p.measure(Face::Ui, 13.5, &row.label) <= side;
-    let wrap_choice = row.options.iter().any(|option| p.measure(Face::Ui, 13.0, option) > control - DROPDOWN_CHROME);
-    let help = page.wrapped_help(row);
-    let help_fits = p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= side;
-    let mut layout = WrappedSetting {
-        key: row.key.clone(), label_rows: 0, help_rows: 0, pad_help: false, dropdown: true, above_control: false, wrap_choice,
-    };
-    if !wrap_choice && label_fits && help_fits { return Some(layout); }
-    let height = |p: &mut Painter, text: &str, size: f32, room: f32| p.paragraph_height_wrapped(Face::Ui, size, room.max(1.0), text, Wrap::Anywhere);
-    let note_rows = |h: f32| ((h + 6.0) / 30.0).ceil() as usize;
-    if !label_fits || wrap_choice {
-        // room for the longest address, so picking another does not move the control
-        let value = if wrap_choice {
-            3.0 + row.options.iter().map(|option| height(p, option, 13.0, width - 30.0)).fold(0.0, f32::max)
-        } else { 0.0 };
-        layout.label_rows = note_rows(height(p, &row.label, 13.0, width - 30.0) + value);
-    }
-    if !help.is_empty() {
-        (layout.help_rows, layout.pad_help) = super::boxed_help_rows(height(p, &help, FORM_HELP_SIZE, width - 30.0 - indent));
-    }
-    Some(layout)
-}
-
-/// The sync account is a drop-down as in the mockup, even with one address (the toolkit would
-/// show a short list as segments), unless its choice wraps above a Change button.
-pub(super) fn decorate(page: &mut Page) {
-    let Some(i) = page.rows.iter().position(|r| r.kind == "select" && r.key == crate::device_sync::ACCOUNT) else { return };
-    if page.wrapped_for_row(&page.rows[i]).is_some_and(|layout| layout.wrap_choice) { return; }
-    // the form's id: a row that depends on another carries the child mark (`form_row`)
-    let Some(id) = super::form_row(page.control_id(i), &page.rows[i]).and_then(|row| row.id()) else { return };
-    page.form.show_as_dropdown(id);
-}
-
-fn icon(label: &str) -> Option<&'static str> {
-    Some(match label {
-        "Device sync" => icons::CLOUD,
-        "Devices" | THIS_DEVICE_ONLY => icons::MONITOR,
-        "Backup" => icons::DOWNLOAD,
-        "Mail files" => icons::ARCHIVE,
-        _ => return None,
-    })
-}
-
-/// Section headings as the mockup draws them: the icon before the title, and the Advanced tag
-/// after "This device only". The form has drawn the heading already; this paints its title line
-/// again. They look the same while a drop-down is open: only what the open menu may cover is left
-/// alone (`Page::draw_clear_of_popup`), so the menu stays on top.
-pub(super) fn draw_sections(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
-    page.draw_clear_of_popup(p, body, |p, area| draw_headings(page, p, pal, area));
-}
-
-fn draw_headings(page: &Page, p: &mut Painter, pal: &Palette, area: Rect) {
-    let clip = p.clip(area);
-    for (i, row) in page.rows.iter().enumerate() {
-        if row.kind != "section" { continue; }
-        let icon = icon(&row.label);
-        let advanced = row.label == THIS_DEVICE_ONLY;
-        if icon.is_none() && !advanced { continue; }
-        let Some(rect) = page.row_rect_of(i) else { continue };
-        if rect.bottom() < area.y || rect.y > area.bottom() { continue; }
-        let wrapped = page.is_wrapped_help(row);
-        let (x, right) = (rect.x, rect.right());
-        p.fill(Rect::new(rect.x, rect.y, rect.w, if wrapped { 20.0 } else { rect.h }), pal.page);
-        let y = rect.y + 9.5;
-        let label_x = match icon {
-            Some(icon) => {
-                p.icon(icon, 16.0, x + 8.0, y, pal.muted);
-                x + 23.0
-            }
-            None => x,
-        };
-        let title_w = p.measure(Face::Semibold, 14.0, &row.label).ceil();
-        p.text(Face::Semibold, 14.0, label_x, y, &row.label, pal.text, (right - label_x).max(0.0));
-        if advanced {
-            let tag_w = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-            let tag = Rect::new(label_x + title_w + 9.0, y - 8.0, tag_w, 16.0);
-            if tag.right() <= right {
-                p.rbox(tag, 4.0, mix(pal.page, pal.accent, 0.12));
-                p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
-            }
-        }
-        let desc = page.section_desc(row);
-        if !desc.is_empty() && !wrapped {
-            p.text(Face::Ui, 12.0, x, y + 18.0, &desc, pal.muted, (right - x).max(0.0));
-        }
-    }
-    p.restore(clip);
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{advanced, icon, COLUMN, STATUS, THIS_DEVICE_ONLY};
+    use super::{advanced, STATUS, THIS_DEVICE_ONLY};
+    use super::super::registry::{self, metrics::COLUMN};
+
+    /// Whether `heading` has its own icon in the page's entry (not the page's).
+    fn icon(heading: &str) -> Option<&'static str> {
+        registry::spec(settings::page::BACKUP).icons.iter().find(|(name, _)| *name == heading).map(|(_, icon)| *icon)
+    }
+
+    fn indent(key: &str) -> f32 {
+        if catalog::dependency(key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X }
+    }
     use mdshared_ui::gfx::Face;
     use crate::device_sync::{TestView, TEST_VIEW};
 
@@ -516,8 +378,9 @@ mod tests {
                 let title = Rect::new(rect.x, rect.y, rect.w, 20.0);
                 if title.bottom() <= body.y || title.y >= body.bottom() { continue; }
                 let outside = |r: Rect| r.right() <= menu.x - 2.0 || r.x >= menu.right() + 2.0 || r.bottom() <= menu.y - 2.0 || r.y >= menu.bottom() + 2.0;
-                // the icon, the title and the tag look as they did before the menu opened
-                let left = Rect::new(title.x, title.y, (menu.x - 2.0 - title.x).min(title.w), title.h);
+                // the icon, the title and the tag look as they did before the menu opened, all
+                // of the heading but where the menu's shadow falls (16 px round it)
+                let left = Rect::new(title.x, title.y, (menu.x - 16.0 - title.x).min(title.w), title.h);
                 if left.w > 0.0 && (outside(title) || left.right() <= menu.x - 2.0) {
                     assert_eq!(pixels(&before, w, h, left), pixels(&after, w, h, left), "dark={dark} {}: heading changed while the menu is open", section.label);
                 }
@@ -607,11 +470,11 @@ mod tests {
                             let Some(fi) = page.form_index(i) else { continue };
                             let rect = page.form.rect_of_row(fi);
                             let control = page.form.control_rect(fi);
-                            let left = super::indent(&row.key);
-                            let room = control.x - rect.x - left - super::LABEL_GAP;
+                            let left = indent(&row.key);
+                            let room = control.x - rect.x - left - LABEL_GAP;
                             let layout = page.wrapped_for_row(row);
                             if layout.is_none_or(|l| l.label_rows == 0) && control.w > 0.0 {
-                                let label = mp.measure(Face::Ui, 13.5, &row.label);
+                                let label = mp.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label);
                                 assert!(label <= room + 0.5, "{case}: label of {} is {label} px in {room} px", row.key);
                             }
                             let help = if matches!(row.kind.as_str(), "button" | "details") { action_help(row) } else { page.wrapped_help(row) };
@@ -665,13 +528,60 @@ mod tests {
                 assert!(icon(&row.label).is_some(), "{}: every heading has its icon", row.label);
                 let rect = page.row_rect_of(i).unwrap();
                 assert!(ink_near(&bmp, w, h, Rect::new(rect.x, rect.y + 1.0, 17.0, 17.0), pal.muted, 40), "dark={dark} {}: icon", row.label);
-                assert!(ink_near(&bmp, w, h, Rect::new(rect.x + 23.0, rect.y + 2.0, 12.0, 15.0), pal.text, 30), "dark={dark} {}: title after the icon", row.label);
+                let inset = registry::TITLE_INSET;
+                assert!(ink_near(&bmp, w, h, Rect::new(rect.x + inset, rect.y + 2.0, 12.0, 15.0), pal.text, 30), "dark={dark} {}: title after the icon", row.label);
                 let mut measure = mdshared_text::Bitmap::new(1, 1);
                 let title = Painter::new(&mut measure, &mut gfx, 1.0).measure(Face::Semibold, 14.0, &row.label).ceil();
-                let after = Rect::new(rect.x + 23.0 + title + 8.0, rect.y + 1.0, 70.0, 17.0);
+                let after = Rect::new(rect.x + inset + title + 8.0, rect.y + 1.0, 70.0, 17.0);
                 assert_eq!(ink_near(&bmp, w, h, after, pal.accent, 40), row.label == THIS_DEVICE_ONLY, "dark={dark} {}: Advanced tag", row.label);
             }
         }
+    }
+
+    /// Round 2 review: a long sync status (its first line and how many more) wraps under its
+    /// View details button instead of being cut to one line, in the real 520×480 and 1280×800
+    /// windows, at normal and large text.
+    #[test]
+    fn a_long_sync_status_wraps_whole_in_the_real_window() {
+        let _scope = settings::CacheScope::new();
+        Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
+        Settings::put(crate::device_sync::ACCOUNT, Some(json!("robin")));
+        view("Preferences synced. AI API keys are locked until the passphrase is entered on this device.\nMail files were skipped.",
+            &[("This computer", 0)], &[("robin", ROBIN)], false);
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let mut checked = 0;
+        for (w, h) in super::super::window_tests::WINDOWS {
+            for font in super::super::window_tests::TEXT_SIZES {
+                let m = super::super::window_tests::window_metrics(font);
+                let mut page = page();
+                super::super::window_tests::draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+                let case = format!("{w}x{h} {font}");
+                let i = page.row_by_key(settings::page::BACKUP, STATUS).expect("the status row");
+                let row = &page.rows[i];
+                let help = action_help(row);
+                assert!(help.contains("more in View details"), "{case}: {help:?}");
+                let fi = page.form_index(i).unwrap();
+                let rect = page.form.rect_of_row(fi);
+                let control = page.form.control_rect(fi);
+                let mut scratch = mdshared_text::Bitmap::new(1, 1);
+                let mut p = Painter::new(&mut scratch, &mut gfx, page.zoom);
+                match page.wrapped_for_row(row).filter(|l| l.help_rows > 0) {
+                    Some(l) => {
+                        // whole, in the rows reserved under the row
+                        let first = page.row_rect_of(i + 1).unwrap();
+                        let last = page.row_rect_of(i + l.help_rows).unwrap();
+                        let height = p.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE, (first.w - 28.0).max(1.0), &help, mdshared_ui::gfx::Wrap::Anywhere);
+                        assert!(first.y + height <= last.bottom() + 0.5, "{case}: the status ends inside its rows");
+                        checked += 1;
+                    }
+                    None => {
+                        let room = control.x - rect.x - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0;
+                        assert!(p.measure(Face::Ui, FORM_HELP_SIZE, &help) <= room + 0.5, "{case}: the status is cut on one line ({room} px)");
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "the status wraps in the smallest window");
     }
 
     #[test]

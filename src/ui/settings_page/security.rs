@@ -7,15 +7,9 @@ use mdshared_ui::controls::button;
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::theme::Palette;
 
-pub(super) const COLUMN_W: f32 = 720.0;
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    let mut own_client = false;
-    rows.retain(|row| {
-        if row.kind == "section" { own_client = row.label == "Your own sign-in client"; }
-        !own_client
-    });
-}
+/// The Advanced section: your own sign-in client (hidden with its rows while Show advanced
+/// settings is off: `registry`).
+pub(super) const OWN_CLIENT: &str = "Your own sign-in client";
 
 pub(super) fn search_rows(rows: Vec<SettingRow>, q: &str, sections: &[&str]) -> Vec<SettingRow> {
     if catalog::search_words(q) == ["sign", "in", "again"]
@@ -88,17 +82,6 @@ pub(super) fn field_after(action: &str) -> Option<&'static str> {
     })
 }
 
-fn icon(label: &str) -> Option<&'static str> {
-    Some(match label {
-        "Use your mail in other apps" => icons::MONITOR,
-        "App passwords" | "API keys" => icons::KEY,
-        "Masked addresses" => icons::MAIL,
-        "Encryption at rest" => icons::LOCK,
-        "Stalwart admin" => icons::SHIELD,
-        _ => return None,
-    })
-}
-
 fn left_of_control(form: &Form, index: usize, row: Rect) -> f32 {
     let control = form.control_rect(index);
     if control.w > 0.0 { control.x } else { row.right() - 12.0 }
@@ -166,30 +149,7 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             sign_in_badge(p, pal, row, page.form.control_rect(index), data);
         }
         if data.kind == "section" {
-            let advanced = data.label == "Your own sign-in client";
-            let icon = icon(&data.label);
-            if !advanced && icon.is_none() { continue; }
-            let wrapped = page.is_wrapped_help(data);
-            let right = row.right();
-            let x = row.x;
-            let w = (right - x).max(0.0);
-            p.fill(Rect::new(row.x, row.y, row.w, if wrapped { 20.0 } else { row.h }), pal.page);
-            let y = row.y + 9.5;
-            let label_x = if let Some(icon) = icon {
-                p.icon(icon, 16.0, x + 8.0, y, pal.muted);
-                x + 23.0
-            } else { x };
-            let title_w = p.measure(Face::Semibold, 14.0, &data.label);
-            p.text(Face::Semibold, 14.0, label_x, y, &data.label, pal.text, (right - label_x).max(0.0));
-            if advanced && label_x + title_w + 76.0 < right {
-                let tag = Rect::new(label_x + title_w + 9.0, y - 8.0, 61.0, 16.0);
-                p.rbox(tag, 4.0, mix(pal.page, pal.accent, 0.12));
-                p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
-            }
-            let desc = page.section_desc(data);
-            if !desc.is_empty() && !wrapped {
-                p.text(Face::Ui, 12.0, x, y + 18.0, &desc, pal.muted, w);
-            }
+            // its heading is the pages' one (`Page::draw_section_headings`)
         } else if data.key == "server.sec.shown" {
             let green = green(pal);
             let fill = mix(card, green, 0.13);
@@ -198,9 +158,10 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let w = (control.x - row.x - 43.0).max(0.0);
             let (value_y, desc_y) = if stacked { (row.cy() - 8.0, row.cy() + 8.0) } else { (row.cy(), row.cy() + 15.0) };
             p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 19.0, if stacked { value_y } else { row.cy() - 15.0 }, green);
-            if !stacked { p.text(Face::Semibold, 13.5, row.x + 35.0, row.cy() - 15.0, &data.label, green, w); }
+            if !stacked { p.text(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, row.x + 35.0, row.cy() - 15.0, &data.label, green, w); }
             p.text(Face::Mono, 13.0, row.x + 35.0, value_y, &data.text, pal.text, w);
-            p.text(Face::Ui, 11.5, row.x + 35.0, desc_y, &data.desc, pal.muted, w);
+            // the warning once: the rows under it hold it when it wraps (`wrap_form_help`)
+            if !page.is_wrapped_help(data) { p.text(Face::Ui, 11.5, row.x + 35.0, desc_y, &data.desc, pal.muted, w); }
         } else if credential_panel(&data.key) || matches!(data.key.as_str(), "server.sec.secret.copy" | "server.sec.secret.done") {
             let success = data.key.starts_with("server.sec.secret.");
             let fill = mix(card, if success { green(pal) } else { pal.accent }, if success { 0.13 } else { 0.07 });
@@ -234,10 +195,12 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             if let Some((label, value)) = data.label.split_once(": ") {
                 let x = row.x + 14.0;
                 let right = left_of_control(&page.form, index, row);
-                let field = Rect::new(x + 167.0, row.cy() - 14.0, (right - x - 173.0).max(0.0), 28.0);
+                // the pages' field height and label face (`registry::metrics`)
+                let fh = super::rd::CONTROL_H;
+                let field = Rect::new(x + 167.0, (row.cy() - fh / 2.0).round(), (right - x - 173.0).max(0.0), fh);
                 p.fill(Rect::new(row.x + 1.0, row.y + 1.0, (right - row.x - 4.0).max(0.0), row.h - 2.0), card);
                 let y = row.cy() - if data.desc.is_empty() { 0.0 } else { 7.0 };
-                p.text(Face::Semibold, 12.0, x, y, label, pal.text, 161.0);
+                p.text(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, x, y, label, pal.text, 161.0);
                 if !data.desc.is_empty() { p.text(Face::Ui, 11.5, x, y + 15.0, &data.desc, pal.muted, 161.0); }
                 p.frame(field, 5.0, pal.field, pal.line);
                 p.text(Face::Mono, 12.0, field.x + 9.0, field.cy(), value, pal.text, (field.w - 18.0).max(0.0));
@@ -270,4 +233,16 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
 
 pub(super) fn copy_row(key: &str) -> Option<(String, Slot)> {
     key.strip_prefix("server.masked.copy:").map(|id| (format!("server.masked.open:{id}"), Slot::Pill))
+}
+
+/// The create buttons of the credential forms: unavailable until a name is typed.
+pub(super) fn decorate(page: &mut Page) {
+    let pending = page.pending.as_ref().map(|t| (t.key.clone(), t.text.clone()));
+    for i in 0..page.rows.len() {
+        let row = &page.rows[i];
+        let empty = empty_credential(pending.as_ref().map(|(k, t)| (k.as_str(), t.as_str())), &page.rows, &row.key);
+        if !empty && !is_create(&row.key) { continue; }
+        let Some(id) = super::form_row(page.control_id(i), row).and_then(|r| r.id()) else { continue };
+        page.form.set_disabled(id, empty.then(|| "Enter a name to create it.".into()));
+    }
 }

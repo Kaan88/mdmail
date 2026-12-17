@@ -7,7 +7,6 @@ use mdshared_ui::{cursor::Cursor, gfx::Rgb, tooltip::Over};
 use serde_json::Map;
 use std::sync::Arc;
 
-pub(super) const COLUMN: f32 = 720.0;
 const HEADING: &str = "calendar.new";
 const DAYS: &str = "calendar.working-days";
 pub(super) const SAVE: &str = "calendar.save";
@@ -154,6 +153,9 @@ pub(super) struct View {
     day: usize,
     card_action: usize,
     focus: Option<String>,
+    /// Whether the cards were last painted too narrow for their Up and Down actions (they are
+    /// then left out of the keyboard's action sequence too).
+    arrows_hidden: bool,
 }
 
 impl View {
@@ -187,6 +189,12 @@ impl View {
     fn arrow_availability(&self, key: &str) -> (bool, bool) {
         let position = self.position(key);
         (position.is_some_and(|index| index > 0), position.is_some_and(|index| index + 1 < self.order.len()))
+    }
+
+    /// The Up and Down actions a card shows: available, and drawn (`arrows_hidden`).
+    fn arrows_shown(&self, key: &str) -> (bool, bool) {
+        let (up, down) = self.arrow_availability(key);
+        (up && !self.arrows_hidden, down && !self.arrows_hidden)
     }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -320,10 +328,6 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
         row.key.as_str(),
         "calendarMonthTimedEvents" | "calendarFreeScroll" | "calendarHoverPreview" | "calendar.link.caldav"
     )
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced(row));
 }
 
 /// Build the searchable rows before disclosure or the Advanced switch removes anything.
@@ -1031,6 +1035,11 @@ impl Page {
             return None;
         }
         let hit = self.calendar.at(x, y);
+        // the heading is the page's own: only its painted New calendar acts there (the form's
+        // button under it stays where the toolkit placed it, unseen, when New calendar stacks)
+        if hit.is_none() && self.calendar_heading_area().is_some_and(|area| area.contains(x, y)) {
+            return Some(Act::None);
+        }
         let row =
             hit.map(|h| h.row).or_else(|| self.calendar.cards.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i))?;
         self.kb = false;
@@ -1039,10 +1048,10 @@ impl Page {
             self.calendar.day =
                 self.rows.iter().filter(|r| r.kind == "calendar-day").position(|r| r.key == self.rows[row].key).unwrap_or(0);
             if let Some(i) = self.row_by_key(settings::page::CALENDAR, DAYS) {
-                self.form.focus_row(self.control_id(i));
+                self.focus_in_place(self.control_id(i));
             }
         } else {
-            self.form.focus_row(self.control_id(row));
+            self.focus_in_place(self.control_id(row));
         }
         self.calendar.pointer = Some((x, y));
         if hit.is_some_and(|h| h.action == Action::Grip) {
@@ -1090,7 +1099,8 @@ impl Page {
         let row = self.form_row_index(self.form.focus_id()?)?;
         let setting = self.rows.get(row)?;
         if setting.kind == "calendar-card" {
-            let mut actions = card_actions(setting, self.calendar.arrow_availability(&setting.key));
+            // the actions drawn on the card, in order (Up and Down are left out when not drawn)
+            let mut actions = card_actions(setting, self.calendar.arrows_shown(&setting.key));
             let count = actions.clone().count();
             let action = match key {
                 KeyName::Up if mods.alt => Action::Up,
@@ -1166,7 +1176,12 @@ impl Page {
         if self.calendar.drag.is_some() {
             return Some(Cursor::Grabbing);
         }
-        self.calendar.at(x, y).map(|hit| if hit.action == Action::Grip { Cursor::Grab } else { Cursor::Hand })
+        match self.calendar.at(x, y) {
+            Some(hit) => Some(if hit.action == Action::Grip { Cursor::Grab } else { Cursor::Hand }),
+            // the heading's blank parts: the arrow (not the hand of the form's unseen button)
+            None if self.calendar.body.contains(x, y) && self.calendar_heading_area().is_some_and(|a| a.contains(x, y)) => Some(Cursor::Default),
+            None => None,
+        }
     }
 
     pub(in crate::ui) fn calendar_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
@@ -1191,11 +1206,6 @@ impl Page {
         let small = m.text_small;
         let line_gap = calendar_line_gap(p, text, small);
         let clip = p.clip(body);
-        for (i, _) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
-            if self.row_rect_of(i).is_some_and(|rect| rect.bottom() > body.y && rect.y < body.bottom()) {
-                self.draw_advanced_tag(p, pal, i);
-            }
-        }
         if !self.calendar_mode() {
             p.restore(clip);
             return;
@@ -1221,22 +1231,40 @@ impl Page {
             let mut starts_group = false;
             if row.kind == "calendar-card" {
                 starts_group = i == 0 || self.rows[i - 1].kind != "calendar-card";
+                let first = i - self.rows[..i].iter().rev().take_while(|r| r.kind == "calendar-card").count();
+                let count = self.rows[first..].iter().take_while(|r| r.kind == "calendar-card").count();
+                // the section's one box (`registry`): the CalDAV row after the calendars is in
+                // the same outline, a divider apart, not a box of its own
+                let joined = self.caldav_after(first + count);
                 let ends_group = self.rows.get(i + 1).is_none_or(|next| next.kind != "calendar-card");
                 let top = rect.y + if starts_group { 2.0 } else { 0.0 };
-                let bottom = rect.bottom() - if ends_group { 2.0 } else { 0.0 };
+                let bottom = rect.bottom() - if ends_group && !joined { 2.0 } else { 0.0 };
                 card_row = Rect::new(col.x, top, col.w, (bottom - top).max(0.0));
                 self.calendar.cards.push((i, card_row));
                 if starts_group {
-                    let count = self.rows[i..].iter().take_while(|r| r.kind == "calendar-card").count();
                     let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
                     if last.bottom() > body.y && rect.y < body.bottom() {
-                        p.fill(Rect::new(col.x, rect.y - 2.0, col.w, last.bottom() - rect.y + 4.0), pal.page);
-                        let group = Rect::new(col.x, top, col.w, (last.bottom() - 2.0 - top).max(0.0));
-                        super::draw_card_box(p, group, card, pal.line);
+                        if joined {
+                            // the box's top and sides down to the CalDAV row, which the form's box ends
+                            p.fill(Rect::new(col.x, rect.y - 2.0, col.w, 2.0 + (top - rect.y)), pal.page);
+                            let open = p.clip(Rect::new(col.x, top, col.w, (last.bottom() - top).max(0.0)));
+                            super::draw_card_box(p, Rect::new(col.x, top, col.w, last.bottom() - top + 2.0 * CARD_RADIUS), card, pal.line);
+                            p.restore(open);
+                            p.fill(Rect::new(col.x + 1.0, last.bottom() - 1.0, (col.w - 2.0).max(0.0), 1.0), pal.line);
+                        } else {
+                            p.fill(Rect::new(col.x, rect.y - 2.0, col.w, last.bottom() - rect.y + 4.0), pal.page);
+                            let group = Rect::new(col.x, top, col.w, (last.bottom() - 2.0 - top).max(0.0));
+                            super::draw_card_box(p, group, card, pal.line);
+                        }
                     }
                 }
             }
-            if rect.bottom() <= body.y || rect.y >= body.bottom() {
+            // the heading reaches over its description's own rows when that wraps
+            let reach = if row.kind == "calendar-heading" {
+                self.wrapped_for_row(row).filter(|l| l.help_rows > 0)
+                    .and_then(|l| self.row_rect_of(i + l.help_rows)).map_or(rect.bottom(), |last| last.bottom())
+            } else { rect.bottom() };
+            if reach <= body.y || rect.y >= body.bottom() {
                 continue;
             }
             let pointer = self.calendar.pointer.filter(|&(x, y)| body.contains(x, y));
@@ -1245,10 +1273,10 @@ impl Page {
                 "calendar-heading" => {
                     p.fill(Rect::new(col.x, rect.y - 2.0, col.w, rect.h + 4.0), pal.page);
                     let wrapped_desc = self.wrapped_for(&row.key).is_some_and(|l| l.help_rows > 0);
-                    let title = if count == 0 { row.label.clone() } else { format!("{}  {count}", row.label) };
-                    let w = (p.measure(Face::Ui, text, &row.text) + 23.0).min(col.w * 0.46);
-                    let heading_y = if wrapped_desc { cy } else { cy - 9.0 };
-                    let button_rect = Rect::new(col.right() - w, heading_y - 13.0, w, 26.0);
+                    let title = heading_title(row, count);
+                    // the title, its count and New calendar measured together (`heading_layout`)
+                    let layout = heading_layout(p, &title, &row.text, rect.y, col);
+                    let button_rect = layout.button;
                     let hit = Hit { row: i, action: Action::New };
                     button::draw(
                         p,
@@ -1265,11 +1293,17 @@ impl Page {
                     if focused {
                         mdshared_ui::focus::draw_ring(p, pal, button_rect, 5.0);
                     }
-                    let width = (button_rect.x - col.x - 10.0).max(0.0);
-                    p.text(Face::Semibold, text + 1.0, col.x, heading_y, &title, pal.text, width);
-                    if !wrapped_desc {
-                        let desc = self.section_desc(row);
-                        p.text(Face::Ui, small, col.x, cy + 13.0, &desc, pal.muted, col.w);
+                    // the pages' one heading, with its icon (`registry::paint_heading`)
+                    let icon = self.spec().section_icon(row);
+                    super::registry::paint_heading(p, pal, layout.title, icon, &title, pal.text, false);
+                    let desc = self.section_desc(row);
+                    // under the title and the button; on more lines in the rows after the
+                    // heading's own when it does not fit there (`wrap_form_help`)
+                    if wrapped_desc {
+                        p.paragraph_wrapped(Face::Ui, 12.0, col.x, layout.desc_top, (col.w - 4.0).max(1.0), &desc, pal.muted, mdshared_ui::gfx::Wrap::Anywhere);
+                    } else {
+                        let line = p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &desc);
+                        p.text(Face::Ui, 12.0, col.x, layout.desc_top + line / 2.0, &desc, pal.muted, col.w);
                     }
                     self.calendar.hits.push((hit, button_rect));
                 }
@@ -1352,7 +1386,9 @@ impl Page {
                     }
                     let grip = Rect::new(card_row.x + 4.0, cy - 12.0, 21.0, 24.0);
                     let dot = Rect::new(grip.right() + 3.0, cy - 11.0, 22.0, 22.0);
-                    let switch = Rect::new(card_row.right() - 44.0, cy - 10.0, 36.0, 20.0);
+                    // the pages' one switch, where the form puts its own (14 px in)
+                    let (sw, sh) = (super::registry::metrics::SWITCH_W, super::registry::metrics::SWITCH_H);
+                    let switch = Rect::new(card_row.right() - mdshared_ui::settings::INLINE_ROW_PAD_X - sw, (cy - sh / 2.0).round(), sw, sh);
                     let rgb = swatch(&row.text, pal.accent);
                     p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
                     p.rbox(Rect::new(dot.cx() - 7.0, cy - 7.0, 14.0, 14.0), 7.0, rgb);
@@ -1363,6 +1399,15 @@ impl Page {
                             .map(|(action, rect)| (Hit { row: i, action }, rect)),
                     );
                     let mut right = switch.x - 3.0;
+                    self.calendar.arrows_hidden = card_row.w < 390.0;
+                    // in a narrow card the actions take the card's second line, so its name keeps
+                    // its first line whole
+                    let name_x = dot.right() + 5.0;
+                    let icon_w = if card_row.w < 310.0 { 19.0 } else { 24.0 };
+                    let actions_w = icon_w * (if row.index == 0 { 4.0 } else { 2.0 } + if card_row.w >= 390.0 { 2.0 } else { 0.0 });
+                    let below = (hovered || focused) && !grabbed && right - actions_w - name_x < CARD_NAME_MIN;
+                    let action_cy = if below { cy + 12.0 } else { cy };
+                    let name_right = right;
                     if (hovered || focused) && !grabbed {
                         let (up, down) = self.calendar.arrow_availability(&row.key);
                         for (action, icon, shown, enabled) in [
@@ -1376,8 +1421,9 @@ impl Page {
                             if !shown {
                                 continue;
                             }
-                            let w = if card_row.w < 310.0 { 19.0 } else { 24.0 };
-                            let r = Rect::new(right - w, cy - 12.0, w, 24.0);
+                            let w = icon_w;
+                            let ih = if below { 20.0 } else { 24.0 };
+                            let r = Rect::new(right - w, action_cy - ih / 2.0, w, ih);
                             if enabled && pointer.is_some_and(|(x, y)| r.contains(x, y)) {
                                 p.rbox(r, 4.0, pal.on);
                             }
@@ -1388,7 +1434,7 @@ impl Page {
                             right = r.x;
                         }
                         if focused {
-                            let mut actions = card_actions(row, (up, down));
+                            let mut actions = card_actions(row, self.calendar.arrows_shown(&row.key));
                             if let Some(selected) = actions.nth(self.calendar.card_action % actions.clone().count()) {
                                 if let Some((_, r)) =
                                     self.calendar.hits.iter().find(|(hit, _)| hit.row == i && hit.action == selected)
@@ -1398,8 +1444,11 @@ impl Page {
                             }
                         }
                     }
-                    let x = dot.right() + 5.0;
-                    let width = (right - x - 4.0).max(0.0);
+                    let x = name_x;
+                    // the name to the switch when the actions are on the second line; the state
+                    // line up to the actions
+                    let width = (if below { name_right } else { right } - x - 4.0).max(0.0);
+                    let state_width = (right - x - 4.0).max(0.0);
                     let state = if row.index == 1 {
                         if row.on {
                             "Default"
@@ -1412,14 +1461,16 @@ impl Page {
                         ""
                     };
                     let ink = if row.on && !grabbed { pal.text } else { pal.muted };
-                    p.text(Face::Semibold, text, x, if state.is_empty() { cy } else { cy - line_gap * 0.5 }, &row.label, ink, width);
+                    p.text(Face::Semibold, text, x, if state.is_empty() && !below { cy } else { cy - line_gap * 0.5 }, &row.label, ink, width);
                     if !state.is_empty() {
-                        p.text(Face::Ui, small, x, cy + line_gap * 0.5, state, pal.muted, width);
+                        p.text(Face::Ui, small, x, cy + line_gap * 0.5, state, pal.muted, if below { state_width } else { width });
                     }
                 }
             }
         }
-        if let Some(rect) = caldav_after_cards.filter(|r| r.bottom() > body.y && r.y < body.bottom()) {
+        if let Some(rect) = caldav_after_cards.filter(|r| r.bottom() > body.y && r.y < body.bottom())
+            .filter(|_| !self.rows.iter().enumerate().any(|(i, r)| r.kind == "calendar-card" && self.caldav_after(i + 1)))
+        {
             let caldav_card = Rect::new(col.x, rect.y + 1.0, col.w, rect.h);
             super::draw_card_top_edge(p, pal, caldav_card, card);
         }
@@ -1928,5 +1979,125 @@ mod tests {
         let before = order_of(&spaced);
         let ids = moved(&before, "c", 0).unwrap();
         assert_eq!(reorder_patch(&spaced, &before, "c", &ids), Ok(json!({"c":{"sortOrder":4}})));
+    }
+}
+
+impl Page {
+    /// Whether the CalDAV row (or the label standing above it) is row `i`: what follows the
+    /// calendars directly, in their box.
+    fn caldav_after(&self, i: usize) -> bool {
+        self.rows[i.min(self.rows.len())..].iter().find(|r| !r.kind.starts_with("wrapped-"))
+            .is_some_and(|r| r.key == "calendar.link.caldav")
+            && self.rows.get(i).is_some_and(|r| r.key == "calendar.link.caldav" || r.kind == "wrapped-label")
+    }
+}
+
+/// The calendar heading's title: "Your calendars" and how many.
+pub(super) fn heading_title(row: &SettingRow, count: usize) -> String {
+    if count == 0 { row.label.clone() } else { format!("{}  {count}", row.label) }
+}
+
+/// Where the calendar heading's parts go in column `col` from `top`: its title (the rect
+/// `registry::paint_heading` takes), its New calendar button, and where its description starts.
+pub(super) struct HeadingLayout {
+    pub title: Rect,
+    pub button: Rect,
+    pub desc_top: f32,
+}
+
+/// The title with its count, and the button, measured together: on one line while the title
+/// fits beside the button; else the title (wrapped in the column) and the button under it. The
+/// description starts 4 px under both.
+pub(super) fn heading_layout(p: &mut Painter, title: &str, button_text: &str, top: f32, col: Rect) -> HeadingLayout {
+    use super::registry::{self, metrics};
+    let bh = metrics::INLINE_BUTTON_H;
+    let bw = (p.measure(Face::Ui, Metrics::DEFAULT.text, button_text) + 23.0).ceil().min(col.w);
+    let beside = (col.w - bw - 10.0).max(0.0);
+    let (one, _) = registry::heading_layout(p, title, beside, false);
+    if beside > registry::TITLE_INSET && one <= metrics::HEADING_LINE + 0.5 {
+        let line = bh.max(metrics::HEADING_LINE);
+        let cy = top + 1.0 + line / 2.0;
+        return HeadingLayout {
+            title: Rect::new(col.x, cy - metrics::HEADING_LINE / 2.0, beside, metrics::HEADING_LINE),
+            button: Rect::new(col.right() - bw, (cy - bh / 2.0).round(), bw, bh),
+            desc_top: top + 1.0 + line + 4.0,
+        };
+    }
+    let (h, _) = registry::heading_layout(p, title, col.w, false);
+    let title = Rect::new(col.x, top + 2.0, col.w, metrics::HEADING_LINE);
+    let button = Rect::new(col.x, (top + 2.0 + h + 6.0).round(), bw, bh);
+    HeadingLayout { title, button, desc_top: button.bottom() + 4.0 }
+}
+
+impl Page {
+    /// How many rows after its own the calendar heading `row` needs in a column `width` wide:
+    /// its title and button (one line, or the title and the button under it), then its
+    /// description (`heading_layout`), beyond its own row.
+    pub(super) fn calendar_heading_rows(&self, p: &mut Painter, row: &SettingRow, width: f32) -> usize {
+        let col = Rect::new(0.0, 0.0, width, 0.0);
+        let layout = heading_layout(p, &heading_title(row, self.calendar.order.len()), &row.text, 0.0, col);
+        let desc = self.section_desc(row);
+        let fits = p.measure(Face::Ui, 12.0, &desc).ceil() <= (width - 4.0).max(1.0);
+        let desc_h = if desc.is_empty() { 0.0 } else if fits { p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &desc) }
+            else { p.paragraph_height_wrapped(Face::Ui, 12.0, (width - 4.0).max(1.0), &desc, mdshared_ui::gfx::Wrap::Anywhere) };
+        let need = layout.desc_top + desc_h + 4.0 - super::rd::CONTROL_ROW;
+        if need <= 0.0 { 0 } else { (need / 38.0).ceil() as usize }
+    }
+}
+
+/// The least room a calendar's name keeps on its card's line beside its actions.
+const CARD_NAME_MIN: f32 = 90.0;
+
+#[cfg(test)]
+impl Page {
+    /// The action buttons drawn on calendar card `i` (its hover or focus actions).
+    pub(super) fn calendar_action_rects(&self, i: usize) -> Vec<Rect> {
+        self.calendar.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Color | Action::Visible | Action::Day | Action::New))
+            .map(|(_, r)| *r).collect()
+    }
+}
+
+impl Page {
+    /// Where the calendar heading is drawn: its own row and the rows its title, button and
+    /// description take after it (`calendar_heading_rows`).
+    pub(super) fn calendar_heading_area(&self) -> Option<Rect> {
+        let i = self.rows.iter().position(|r| r.kind == "calendar-heading")?;
+        let first = self.row_rect_of(i)?;
+        let rows = self.wrapped_for_row(&self.rows[i]).map_or(0, |l| l.help_rows);
+        let last = self.row_rect_of(i + rows).unwrap_or(first);
+        Some(Rect::new(first.x, first.y, first.w, last.bottom() - first.y))
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    /// Where New calendar was painted (and is pressed).
+    pub(super) fn calendar_new_rect(&self) -> Option<Rect> {
+        self.calendar.hits.iter().find(|(h, _)| h.action == Action::New).map(|(_, r)| *r)
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    /// The keyboard's current action on calendar card `i`, and whether it is drawn there.
+    pub(super) fn calendar_focused_action_drawn(&self, i: usize) -> (String, bool) {
+        let row = &self.rows[i];
+        let mut actions = card_actions(row, self.calendar.arrows_shown(&row.key));
+        let count = actions.clone().count();
+        let Some(action) = actions.nth(self.calendar.card_action % count.max(1)) else { return (String::new(), false) };
+        (format!("{action:?}"), self.calendar.hits.iter().any(|(h, _)| h.row == i && h.action == action))
+    }
+
+    /// How many actions the keyboard steps through on calendar card `i`.
+    pub(super) fn calendar_keyboard_actions(&self, i: usize) -> usize {
+        card_actions(&self.rows[i], self.calendar.arrows_shown(&self.rows[i].key)).count()
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    /// Whether the editor for a new calendar is open.
+    pub(super) fn calendar_new_editor_open(&self) -> bool {
+        self.calendar.panel.as_ref().is_some_and(|panel| panel.editor == Editor::New)
     }
 }

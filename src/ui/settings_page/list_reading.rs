@@ -1,25 +1,17 @@
-//! Presentation for Settings > Message list and Settings > Reading (round 3 mockups
-//! `docs/mockups/rd-settings-message-list.html` and `rd-settings-reading.html`): a left-aligned
-//! column of white section boxes, an icon before each section heading, and the Advanced sections
-//! (Retention, Message engine) hidden while "Show advanced settings" is off. The rows, their
-//! controls and what a change does stay with `Settings::rows` and the shared form.
+//! Settings > Message list and Settings > Reading (round 3 mockups
+//! `docs/mockups/rd-settings-message-list.html` and `rd-settings-reading.html`): which of their
+//! rows are Advanced (Retention, Message engine: hidden while "Show advanced settings" is off)
+//! and which of their choices take the measured layout. The column, the boxes, the headings and
+//! their icons are every page's (`registry`); the rows, their controls and what a change does
+//! stay with `Settings::rows` and the shared form.
 
-use super::{catalog, Page, SettingRow, WrappedSetting};
+use super::SettingRow;
 use crate::settings;
-use crate::ui::icons;
-use mdshared_ui::gfx::{mix, Face, Painter, Rect};
-use mdshared_ui::theme::Palette;
-
-pub(super) const COLUMN: f32 = 720.0;
 
 /// The section of Message list that holds the two retention fields (`settings.rs` layout).
 pub(crate) const RETENTION: &str = "Retention";
 /// Reading's section of the Servo reader's engine choice (builds with `servo-reader`).
 pub(crate) const ENGINE: &str = "Message engine";
-
-pub(super) fn handles(id: &str) -> bool {
-    matches!(id, settings::page::MESSAGE_LIST | settings::page::READING)
-}
 
 fn advanced_section(label: &str) -> bool { matches!(label, RETENTION | ENGINE) }
 
@@ -30,157 +22,11 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
     settings::is_retention_key(&row.key) || row.key == settings::MESSAGE_ENGINE_KEY
 }
 
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced(row));
-}
-
-/// The choices of these pages that are not numbers. They take the page's quantity layout: segments
-/// while they fit beside the label, else a drop-down; a label or a choice too long for the row
-/// wraps instead of being cut short.
-pub(super) fn choice_setting(key: &str) -> bool {
-    matches!(key,
-        "mvInboxType" | "hoverActionsMode" | "hoverActionsCorner" | "deleteAction" | "archiveMode"
-        | "searchDefaultScope" | "messageSpacing" | "mailAttachmentAction" | "filenameSpaceReplacement"
-        | "postExportAction" | settings::MESSAGE_ENGINE_KEY)
-}
-
-/// One width for every drop-down on these pages, wide enough for the longest choice ("All folders
-/// except Spam and Trash") so no choice is cut short, and never wider than the column allows.
-pub(super) fn dropdown_width(p: &mut Painter, rows: &[SettingRow], width: f32) -> Option<f32> {
-    let widest = rows.iter().filter(|r| r.kind == "select").flat_map(|r| &r.options)
-        .map(|option| p.measure(Face::Ui, 13.0, option).ceil() + super::DROPDOWN_CHROME).reduce(f32::max)?;
-    Some(widest.max(200.0).min(super::dropdown_room(width)))
-}
-
-const LABEL_SIZE: f32 = 13.5;
-const LABEL_HELP_GAP: f32 = 3.0;
-const SWITCH_ROW_H: f32 = 39.0;
-const WRAP: mdshared_ui::gfx::Wrap = mdshared_ui::gfx::Wrap::Words;
-
-/// A switch row whose label is too long to stand beside its switch on one line (large text in a
-/// narrow window): the label's left inset and the room it has before the switch.
-pub(super) fn long_label(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize) -> Option<(f32, f32)> {
-    if row.kind != "toggle" { return None; }
-    let rect = page.form.rect_of_row(fi);
-    let control = page.form.control_rect(fi);
-    if control.w <= 0.0 { return None; }
-    let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
-    // the toolkit's 12 px between a label and its control
-    let room = (control.x - rect.x - left - super::LABEL_GAP).max(1.0);
-    (p.measure(Face::Ui, LABEL_SIZE, &row.label) > room).then_some((left, room))
-}
-
-/// A switch row's layout: its help wraps as on the other redesigned pages. A label too long for
-/// one line wraps beside the switch (`draw_long_labels`): its first line stays in the switch's
-/// row and the rest, then the help, take the wrapped rows under it, so no line is cut short and
-/// no empty band opens between the label and its switch.
-pub(super) fn wrap_row(page: &Page, p: &mut Painter, row: &SettingRow, fi: usize, _width: f32) -> Option<WrappedSetting> {
-    let help_layout = page.wrap_boxed_help(p, row, fi);
-    let Some((left, room)) = long_label(page, p, row, fi) else { return help_layout };
-    let rect = page.form.rect_of_row(fi);
-    let line = p.paragraph_height(Face::Ui, LABEL_SIZE, f32::INFINITY, &row.label);
-    let label = p.paragraph_height_wrapped(Face::Ui, LABEL_SIZE, room, &row.label, WRAP);
-    let help = page.wrapped_help(row);
-    let help_h = if help.is_empty() { 0.0 } else {
-        let width = (rect.w - left - mdshared_ui::settings::INLINE_ROW_PAD_X).max(1.0);
-        LABEL_HELP_GAP + p.paragraph_height_wrapped(Face::Ui, super::FORM_HELP_SIZE, width, &help, mdshared_ui::gfx::Wrap::Anywhere)
-    };
-    // what the switch's row has under its first line already counts; the row's height without
-    // its help line (`form_style`: a 28 px switch, 5.5 above and below), not the height it has
-    // now, so the layout is the same from the first frame
-    let below = label - line + help_h - (SWITCH_ROW_H - line) / 2.0 + super::WRAPPED_HELP_BOTTOM;
-    let (help_rows, pad_help) = super::boxed_help_rows(below.max(1.0));
-    Some(WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows, pad_help, dropdown: false, above_control: false, wrap_choice: false })
-}
-
-/// Paints the labels `wrap_row` wrapped beside their switch, and the help under them, over the
-/// switch row's one-line label and the wrapped rows that follow it.
-fn draw_long_labels(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
-    let card = super::card_fill(pal);
-    for (i, row) in page.rows.iter().enumerate() {
-        let Some(fi) = page.form_index(i) else { continue };
-        let Some((left, room)) = long_label(page, p, row, fi) else { continue };
-        let Some(layout) = page.wrapped_for_row(row).filter(|l| l.help_rows > 0) else { continue };
-        let rect = page.form.rect_of_row(fi);
-        let last = page.row_rect_of(i + layout.help_rows).unwrap_or(rect);
-        if last.bottom() <= body.y || rect.y >= body.bottom() { continue; }
-        let control = page.form.control_rect(fi);
-        let x = rect.x + left;
-        p.fill(Rect::new(rect.x + 1.0, rect.y + 1.0, (control.x - rect.x - 5.0).max(0.0), (rect.h - 2.0).max(0.0)), card);
-        p.fill(Rect::new(rect.x + 1.0, rect.bottom() - 1.0, (rect.w - 2.0).max(0.0), (last.bottom() - rect.bottom()).max(0.0)), card);
-        let line = p.paragraph_height(Face::Ui, LABEL_SIZE, f32::INFINITY, &row.label);
-        let top = rect.cy() - line / 2.0;
-        let ink = if page.disabled.contains(&row.key) { pal.muted } else { pal.text };
-        p.paragraph_wrapped(Face::Ui, LABEL_SIZE, x, top, room, &row.label, ink, WRAP);
-        let help = page.wrapped_help(row);
-        if !help.is_empty() {
-            let label = p.paragraph_height_wrapped(Face::Ui, LABEL_SIZE, room, &row.label, WRAP);
-            let width = (rect.w - left - mdshared_ui::settings::INLINE_ROW_PAD_X).max(1.0);
-            p.paragraph_wrapped(Face::Ui, super::FORM_HELP_SIZE, x, top + label + LABEL_HELP_GAP, width, &help, pal.muted, mdshared_ui::gfx::Wrap::Anywhere);
-        }
-    }
-}
-
-fn icon(label: &str) -> Option<&'static str> {
-    Some(match label {
-        "Display" => icons::LIST,
-        "Quick actions" => icons::LIGHTNING,
-        "Deleting & archiving" => icons::ARCHIVE,
-        "Loading & search" => icons::SEARCH,
-        "Opening messages" => icons::MAIL,
-        "Message display" => icons::EYE,
-        "Attachments" => icons::CLIP,
-        "Downloads" => icons::DOWNLOAD,
-        _ => return None,
-    })
-}
-
-/// Section headings as the mockups draw them: the icon before the title, and the Advanced tag
-/// after an advanced section's title. The form has laid out and drawn the heading already; this
-/// paints over its title line only, so a description the page wrapped below stays as it is.
-pub(super) fn draw_sections(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
-    let clip = p.clip(body);
-    draw_long_labels(page, p, pal, body);
-    for (i, row) in page.rows.iter().enumerate() {
-        if row.kind != "section" { continue; }
-        let icon = icon(&row.label);
-        let advanced = advanced_section(&row.label);
-        if icon.is_none() && !advanced { continue; }
-        let Some(rect) = page.row_rect_of(i) else { continue };
-        if rect.bottom() < body.y || rect.y > body.bottom() { continue; }
-        let wrapped = page.is_wrapped_help(row);
-        let (x, right) = (rect.x, rect.right());
-        p.fill(Rect::new(rect.x, rect.y, rect.w, if wrapped { 20.0 } else { rect.h }), pal.page);
-        let y = rect.y + 9.5;
-        let label_x = match icon {
-            Some(icon) => {
-                p.icon(icon, 16.0, x + 8.0, y, pal.muted);
-                x + 23.0
-            }
-            None => x,
-        };
-        let title_w = p.measure(Face::Semibold, 14.0, &row.label).ceil();
-        p.text(Face::Semibold, 14.0, label_x, y, &row.label, pal.text, (right - label_x).max(0.0));
-        if advanced {
-            let tag_w = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-            let tag = Rect::new(label_x + title_w + 9.0, y - 8.0, tag_w, 16.0);
-            if tag.right() <= right {
-                p.rbox(tag, 4.0, mix(pal.page, pal.accent, 0.12));
-                p.text(Face::Semibold, 10.0, tag.x + 6.0, y, "Advanced", pal.accent, tag.w - 12.0);
-            }
-        }
-        let desc = page.section_desc(row);
-        if !desc.is_empty() && !wrapped {
-            p.text(Face::Ui, 12.0, x, y + 18.0, &desc, pal.muted, (right - x).max(0.0));
-        }
-    }
-    p.restore(clip);
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{advanced, icon, COLUMN, ENGINE, RETENTION};
+    use super::{advanced, ENGINE, RETENTION};
+    use super::super::registry::{self, metrics::COLUMN};
 
     fn page(tab: &str) -> Page {
         let mut page = Page::new(false, settings::Account {
@@ -295,23 +141,16 @@ mod tests {
                             let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
                             let room = control.x - rect.x - left - 6.0;
                             let layout = page.wrapped_for_row(row);
-                            let label = mp.measure(Face::Ui, 13.5, &row.label);
+                            let label = mp.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label);
                             if row.kind == "toggle" && label > room + 0.5 {
-                                // wrapped beside the switch: the label and its help end inside the rows under it
+                                // as on every page: a label too long for its switch's row stands above the switch
                                 let l = layout.unwrap_or_else(|| panic!("{case}: {} is cut short", row.key));
-                                assert!(l.label_rows == 0 && l.help_rows > 0, "{case}: {} wraps beside its switch", row.key);
-                                let (left, room) = super::long_label(&page, &mut mp, row, fi).unwrap();
-                                let line = mp.paragraph_height(Face::Ui, 13.5, f32::INFINITY, &row.label);
-                                let mut end = rect.cy() - line / 2.0 + mp.paragraph_height_wrapped(Face::Ui, 13.5, room, &row.label, super::WRAP);
-                                let help = page.wrapped_help(row);
-                                if !help.is_empty() {
-                                    end += super::LABEL_HELP_GAP + mp.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE,
-                                        rect.w - left - mdshared_ui::settings::INLINE_ROW_PAD_X, &help, mdshared_ui::gfx::Wrap::Anywhere);
-                                }
-                                let last = page.row_rect_of(i + l.help_rows).unwrap();
-                                assert!(end <= last.bottom() + 0.5, "{case}: {} ends at {end}, its rows at {}", row.key, last.bottom());
-                                // the switch's row starts the label: no empty band above the switch
-                                assert!(page.rows[i - 1].kind != "wrapped-label", "{case}: {} stacked above its switch", row.key);
+                                assert!(l.label_rows > 0 && page.rows[i - l.label_rows].kind == "wrapped-label", "{case}: {} stacks above its switch", row.key);
+                                // and the wrapped label ends inside the rows reserved for it, above the switch
+                                let first = i - l.label_rows;
+                                let (_, top, h) = page.stacked_text(&mut mp, first).unwrap();
+                                assert!(top >= page.row_rect_of(first).unwrap().y && top + h <= rect.y + 0.5,
+                                    "{case}: {}'s label ({top}+{h}) leaves its rows (to {})", row.key, rect.y);
                                 continue;
                             }
                             if layout.is_none_or(|l| l.label_rows == 0) {
@@ -369,7 +208,7 @@ mod tests {
         // font turns the segments into a drop-down, which leaves the label its room); never cut
         let i = page.row_by_key(settings::page::READING, "mailAttachmentAction").unwrap();
         let (row, control) = { let fi = page.form_index(i).unwrap(); (page.form.rect_of_row(fi), page.form.control_rect(fi)) };
-        let label = Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
+        let label = Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &page.rows[i].label);
         let beside = label + crate::ui::settings_page::LABEL_GAP <= control.x - row.x - mdshared_ui::settings::INLINE_ROW_PAD_X;
         let stacked = page.wrapped_for("mailAttachmentAction").is_some_and(|l| l.label_rows > 0);
         assert!(stacked || (beside && !page.form.is_segmented(page.form_index(i).unwrap())), "narrow: the label goes above its choice or fits beside its drop-down");
@@ -443,9 +282,10 @@ mod tests {
                         let px = [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]];
                         (0..3).any(|c| px[c].abs_diff(pal.page[c]) > 40)
                     }));
-                    let label_x = if icon(&row.label).is_some() { rect.x + 23.0 } else { rect.x };
+                    // every heading has its icon (`registry`), the title after it
+                    let label_x = rect.x + registry::TITLE_INSET;
                     assert!(ink, "{tab} {}: nothing before the title", row.label);
-                    assert_eq!(title_at_edge, icon(&row.label).is_none(), "{tab} {}: icon", row.label);
+                    assert!(!title_at_edge, "{tab} {}: icon", row.label);
                     assert!(ink_near(&bmp, w, h, Rect::new(label_x, rect.y + 2.0, 12.0, 15.0), pal.text, 30), "{tab} {}: title", row.label);
                     let mut measure = mdshared_text::Bitmap::new(1, 1);
                     let title = Painter::new(&mut measure, &mut gfx, 1.0).measure(Face::Semibold, 14.0, &row.label).ceil();

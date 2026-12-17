@@ -5,11 +5,11 @@ use crate::server_settings::{Cache, VACATION_DRAFT_FIRST, row, sel, vac_current,
 use crate::rte::{html, layout, model};
 
 // Empty in-card note rows reserve vertical space inside the section's white box.
-const SPACE_HEIGHT: f32 = 34.0;
+/// A note row's height, as the form makes it (`registry::metrics`).
+const SPACE_HEIGHT: f32 = super::rd::NOTE_ROW;
 const PREVIEW_INSET: f32 = 14.0;
 const PREVIEW_TEXT_PAD: f32 = 12.0;
 
-pub(super) const COLUMN: f32 = 720.0;
 const SUBJECT: &str = "server.vacation.subject";
 const TEXT: &str = "server.vacation.textBody";
 const HTML: &str = "server.vacation.htmlBody";
@@ -163,8 +163,11 @@ impl Preview {
 
     fn draw(&self, p: &mut Painter, pal: &Palette, frame: Rect, size: f32) {
         p.frame(frame, 6.0, pal.pane, pal.line);
-        p.text(Face::Ui, size - 2.0, frame.x + 12.0, frame.y + 16.0, "Subject", pal.muted, 45.0);
-        p.text(Face::Semibold, size, frame.x + 62.0, frame.y + 16.0, &self.subject, pal.text, (frame.w - 74.0).max(0.0));
+        // the word measured, the subject after it
+        let word = p.measure(Face::Ui, size - 2.0, "Subject").ceil();
+        p.text(Face::Ui, size - 2.0, frame.x + 12.0, frame.y + 16.0, "Subject", pal.muted, word);
+        let x = frame.x + 12.0 + word + 8.0;
+        p.text(Face::Semibold, size, x, frame.y + 16.0, &self.subject, pal.text, (frame.right() - 12.0 - x).max(0.0));
         p.fill(Rect::new(frame.x + 12.0, frame.y + 32.0, (frame.w - 24.0).max(0.0), 1.0), pal.line);
         let Some(doc) = &self.doc else { return };
         let x = frame.x + PREVIEW_TEXT_PAD;
@@ -199,10 +202,6 @@ fn preview_html(text: &str, html: &str) -> String {
         crate::vacation::text_to_paragraph_html(if text.trim().is_empty() { "No message yet." } else { text })
     } else { allowed };
     crate::mailview::sanitize_mail_html_opts(&body, false)
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced_key(&row.key));
 }
 
 pub(super) fn advanced_key(key: &str) -> bool { key == HTML }
@@ -468,15 +467,6 @@ impl Page {
                         else { "Write your automatic reply…" };
                     draw_text(p, pal, frame.inset(7.0), m.text, text);
                 }
-                if row.key == HTML {
-                    let x = r.x + 22.0 + p.measure(Face::Ui, 13.5, &row.label);
-                    let pw = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-                    let tag = Rect::new(x, r.cy() - if caption == i { 15.5 } else { 8.0 }, pw, 16.0);
-                    if tag.right() < r.right() - 78.0 {
-                        p.rbox(tag, 4.0, pal.on);
-                        p.text(Face::Semibold, 10.0, tag.x + 6.0, tag.cy(), "Advanced", pal.accent, pw - 12.0);
-                    }
-                }
             } else if matches!(row.key.as_str(), SUBJECT | FORWARD_TO | "server.vacation.fromDate" | "server.vacation.toDate") {
                 if let Some(control) = self.control_rect_of(i, None) {
                     let left = Rect::new(r.x + 11.0, r.y + 3.0, (control.x - r.x - 22.0).max(0.0), r.h - 6.0);
@@ -484,12 +474,17 @@ impl Page {
                     let clip = p.clip(left);
                     p.fill(left, card);
                     let label_y = if wrapped { left.cy() } else { left.y + 11.0 };
-                    // a label too long for the row stands above it (`Page::label_rows`)
-                    if !self.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0) {
-                        p.text(Face::Ui, 13.0, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
+                    // a label too long for the row, with its Unsaved badge, stands above it
+                    // (`Page::label_rows`, `vacation_label_room`)
+                    let stacked = self.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0);
+                    if !stacked {
+                        p.text(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
                     }
                     if self.forward_draft(row).is_some() {
-                        draw_badge(p, Rect::new(left.x + 72.0, label_y - 9.0, 56.0, 17.0), pal.text,
+                        // after the label, measured; at the front of the row when the label stands above
+                        let x = left.x + 3.0 + if stacked { 0.0 } else { p.measure(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, &row.label).ceil() + 8.0 };
+                        let w = badge_width(p, "Unsaved");
+                        draw_badge(p, Rect::new(x, label_y - 9.0, w, 17.0), pal.text,
                             super::super::tokens::warn_fill(pal.dark), "Unsaved");
                     }
                     if !wrapped {
@@ -503,8 +498,10 @@ impl Page {
             } else if matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) {
                 if let Some(control) = self.control_rect_of(i, None) {
                     let fill = if row.on { mdshared_ui::gfx::mix(card, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
-                    draw_badge(p, Rect::new(control.x - 55.0, control.cy() - 9.0, 47.0, 18.0),
-                        pal.muted, fill, if row.on { "Active" } else { "Off" });
+                    // before the switch, in the room the label leaves it (`status_badge_room`)
+                    let text = if row.on { "Active" } else { "Off" };
+                    let w = badge_width(p, text);
+                    draw_badge(p, Rect::new(control.x - 8.0 - w, control.cy() - 9.0, w, 18.0), pal.muted, fill, text);
                 }
             } else if matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE) {
                 let panel = Rect::new(full.x + 1.0, full.y, (unsaved_left - full.x - 1.0).max(0.0), full.h);
@@ -524,9 +521,11 @@ impl Page {
                 }
                 if row.key == SAVE_MESSAGE {
                     p.text(Face::Semibold, 13.0, panel.x + 14.0, panel.cy() - 7.0, &row.label, pal.text, panel.w - 24.0);
-                    if panel.w >= 200.0 {
-                        draw_badge(p, Rect::new(panel.x + 129.0, panel.cy() - 16.0, 61.0, 18.0),
-                            pal.text, super::super::tokens::warn_fill(pal.dark), "Not saved");
+                    // after the label, measured, where it fits
+                    let x = panel.x + 14.0 + p.measure(Face::Semibold, 13.0, &row.label).ceil() + 8.0;
+                    let w = badge_width(p, "Not saved");
+                    if x + w <= panel.right() - 10.0 {
+                        draw_badge(p, Rect::new(x, panel.cy() - 16.0, w, 18.0), pal.text, super::super::tokens::warn_fill(pal.dark), "Not saved");
                     }
                 }
                 p.text(Face::Ui, 11.5, panel.x + 14.0, panel.cy() + 9.0, &row.desc, pal.muted, panel.w - 24.0);
@@ -590,6 +589,28 @@ fn draw_text(p: &mut Painter, pal: &Palette, r: Rect, size: f32, text: &str) {
 }
 
 
+
+/// A badge's width: its word (10.5 semibold) and 8 px either side.
+fn badge_width(p: &mut Painter, text: &str) -> f32 {
+    p.measure(Face::Semibold, 10.5, text).ceil() + 16.0
+}
+
+impl Page {
+    /// The room a row's label leaves on Out of office: its Active/Off badge before its switch
+    /// (`status_badge_room`) and an Unsaved badge after a forwarding address being typed; 0 on
+    /// other pages.
+    pub(super) fn vacation_label_room(&self, p: &mut Painter, row: &SettingRow) -> f32 {
+        if self.tab_id() != settings::page::VACATION { return 0.0; }
+        status_badge_room(p, row) + if self.forward_draft(row).is_some() { badge_width(p, "Unsaved") + 8.0 } else { 0.0 }
+    }
+}
+
+/// The room an automatic reply's or forwarding's Active/Off badge takes before its switch
+/// (its widest word and 8 px), which the row's label leaves it; 0 for other rows.
+pub(super) fn status_badge_room(p: &mut Painter, row: &SettingRow) -> f32 {
+    if !matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) { return 0.0; }
+    badge_width(p, "Active").max(badge_width(p, "Off")) + 8.0
+}
 
 fn draw_badge(p: &mut Painter, rect: Rect, ink: [u8; 3], fill: [u8; 3], text: &str) {
     p.rbox(rect, rect.h * 0.5, fill);
