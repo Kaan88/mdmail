@@ -1,0 +1,136 @@
+# The Servo engine library that releases ship (engines/servo, docs/RELEASING.md). Built and tested
+# from scratch, with no Actions cache, on pushes to main that change the engine (or by hand on main),
+# and kept for 90 days as an artifact named by the engine folder's git tree hash.
+#
+# release.yml takes an engine from here only when the artifact's name carries its own checkout's
+# tree hash and it was uploaded by a push or manual run of this file on main in this repository
+# (tools/find-servo-engine.sh); otherwise the release builds the engine itself, as before. So a
+# release still restores nothing a pull request or the Upstream run could have written (review F1),
+# and the engine is built once per change instead of on every release (about 50 minutes on Windows
+# and macOS).
+#
+# servo-engine.yml stays the engine's CI (pull requests, with caches); nothing of it reaches a release.
+name: Servo engine build
+on:
+  push:
+    branches: [main]
+    paths: ["engines/servo/**", ".github/workflows/servo-engine-build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: servo-engine-build
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The artifacts' name prefix; release.yml looks for the same. Bump it to build a new engine for an
+  # unchanged engines/servo (a new Rust, a new runner image).
+  SERVO_ENGINE_ARTIFACT: servo-engine-v1
+
+jobs:
+  windows:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The engine's tree hash
+        id: tree
+        shell: bash
+        run: echo "hash=$(git rev-parse HEAD:engines/servo)" >> "$GITHUB_OUTPUT"
+      # as release.yml builds it when it finds no stored engine
+      - name: Build and test the Servo message engine
+        working-directory: engines/servo
+        shell: pwsh
+        env:
+          # short paths: Servo's build trees are deep (mozjs wants the folder named target)
+          CARGO_TARGET_DIR: D:\target
+          # aws-lc-sys without NASM on the runner
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+          # mozangle runs bindgen on ANGLE's headers with the runner's libclang, which is older than
+          # the Clang the Visual Studio STL asks for
+          BINDGEN_EXTRA_CLANG_ARGS: "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+        run: |
+          cargo build --release --locked -j 4
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo test --release --locked -j 4
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Collect the Servo engine DLLs
+        shell: pwsh
+        run: |
+          $d = "$env:RUNNER_TEMP\mdmail-servo"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item D:\target\release\mdmail_servo.dll $d\
+          Get-ChildItem -Recurse D:\target\release\build -Include libEGL.dll,libGLESv2.dll | Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName $d\ -Force }
+          foreach ($f in 'mdmail_servo.dll', 'libEGL.dll', 'libGLESv2.dll') {
+            if (-not (Test-Path -LiteralPath (Join-Path $d $f) -PathType Leaf)) { throw "missing $f in $d" }
+          }
+          Get-ChildItem $d | Format-Table Name, Length
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.SERVO_ENGINE_ARTIFACT }}-windows-${{ steps.tree.outputs.hash }}
+          path: ${{ runner.temp }}\mdmail-servo
+          retention-days: 90
+          if-no-files-found: error
+
+  linux:
+    if: github.ref == 'refs/heads/main'
+    # release.yml's runner: the AppImage and .deb carry this library, so the same glibc
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build dependencies (release.yml's)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang cmake hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev squashfs-tools libegl1 libegl-mesa0 libgl1-mesa-dri
+      - name: The engine's tree hash
+        id: tree
+        run: echo "hash=$(git rev-parse HEAD:engines/servo)" >> "$GITHUB_OUTPUT"
+      - name: Build and test the Servo message engine
+        working-directory: engines/servo
+        run: |
+          export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          cargo build --release --locked -j 4
+          cargo test --release --locked -j 4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.SERVO_ENGINE_ARTIFACT }}-linux-${{ steps.tree.outputs.hash }}
+          path: engines/servo/target/release/libmdmail_servo.so
+          retention-days: 90
+          if-no-files-found: error
+
+  macos:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The engine's tree hash
+        id: tree
+        run: echo "hash=$(git rev-parse HEAD:engines/servo)" >> "$GITHUB_OUTPUT"
+      - name: Build and test the Servo message engine
+        working-directory: engines/servo
+        run: |
+          test "$(uname -m)" = arm64
+          cargo build --release --locked -j 4
+          cargo test --release --locked -j 4
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.SERVO_ENGINE_ARTIFACT }}-macos-${{ steps.tree.outputs.hash }}
+          path: engines/servo/target/release/libmdmail_servo.dylib
+          retention-days: 90
+          if-no-files-found: error

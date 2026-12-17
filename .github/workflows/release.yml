@@ -16,11 +16,17 @@ on:
 # Only publish can write (review F24). The other jobs run third-party build tools and keep no
 # credentials. No Actions cache: a release must not restore anything another workflow (pull
 # requests, the scheduled Upstream run with Bulwark's code) could have written (review F1).
+# The one thing taken from another run is the Servo engine library, and only from a push or manual
+# run of servo-engine-build.yml on main (cache-free) whose artifact names this checkout's
+# engines/servo tree hash (tools/find-servo-engine.sh, with a read-only token in that step and the
+# download alone); without one the job builds and tests the engine itself.
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # servo-engine-build.yml's artifact prefix
+  SERVO_ENGINE_ARTIFACT: servo-engine-v1
 
 jobs:
   changelog:
@@ -43,6 +49,9 @@ jobs:
   windows:
     needs: changelog
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - run: git config --global core.longpaths true
       - uses: actions/checkout@v7
@@ -56,7 +65,22 @@ jobs:
           v="${GITHUB_REF_NAME#v}"
           sed -i "0,/^version = \".*\"/s//version = \"${v}\"/" Cargo.toml
           grep -m1 '^version' Cargo.toml
+      - name: The stored Servo engine, when main built this one
+        id: engine
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/find-servo-engine.sh windows
+      - name: Download the stored Servo engine
+        if: steps.engine.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.engine.outputs.name }}
+          run-id: ${{ steps.engine.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}\mdmail-servo
       - name: Build and test the Servo message engine
+        if: steps.engine.outputs.run-id == ''
         working-directory: engines/servo
         shell: pwsh
         env:
@@ -74,11 +98,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Collect the Servo engine DLLs
         shell: pwsh
+        env:
+          BUILT: ${{ steps.engine.outputs.run-id == '' }}
         run: |
           $d = "$env:RUNNER_TEMP\mdmail-servo"
-          New-Item -ItemType Directory -Force $d | Out-Null
-          Copy-Item D:\target\release\mdmail_servo.dll $d\
-          Get-ChildItem -Recurse D:\target\release\build -Include libEGL.dll,libGLESv2.dll | Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName $d\ -Force }
+          if ($env:BUILT -eq 'true') {
+            New-Item -ItemType Directory -Force $d | Out-Null
+            Copy-Item D:\target\release\mdmail_servo.dll $d\
+            Get-ChildItem -Recurse D:\target\release\build -Include libEGL.dll,libGLESv2.dll | Sort-Object LastWriteTime | ForEach-Object { Copy-Item $_.FullName $d\ -Force }
+          }
+          # the same three files, built here or stored; nothing else goes into the installer and zip
+          $extra = @(Get-ChildItem $d | Where-Object Name -notin 'mdmail_servo.dll', 'libEGL.dll', 'libGLESv2.dll')
+          if ($extra) { throw "unexpected files in ${d}: $($extra.Name -join ', ')" }
           foreach ($f in 'mdmail_servo.dll', 'libEGL.dll', 'libGLESv2.dll') {
             if (-not (Test-Path -LiteralPath (Join-Path $d $f) -PathType Leaf)) { throw "missing $f in $d" }
           }
@@ -147,6 +178,9 @@ jobs:
   linux:
     needs: changelog
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -160,12 +194,31 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           sed -i "0,/^version = \".*\"/s//version = \"${v}\"/" Cargo.toml
+      - name: The stored Servo engine, when main built this one
+        id: engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/find-servo-engine.sh linux
+      - name: Download the stored Servo engine
+        if: steps.engine.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.engine.outputs.name }}
+          run-id: ${{ steps.engine.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: engines/servo/target/release
       - name: Build and test the Servo message engine
+        if: steps.engine.outputs.run-id == ''
         working-directory: engines/servo
         run: |
           export XDG_RUNTIME_DIR=/tmp/xdg; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
           cargo build --release --locked -j 4
           cargo test --release --locked -j 4
+      - name: The Servo engine library is there
+        run: |
+          # an artifact keeps no file mode: the library as cargo leaves it
+          chmod 755 engines/servo/target/release/libmdmail_servo.so
+          ls -l engines/servo/target/release/libmdmail_servo.so
       - name: Test
         env:
           MDMAIL_SERVO_LIBRARY: ${{ github.workspace }}/engines/servo/target/release/libmdmail_servo.so
@@ -189,6 +242,9 @@ jobs:
   macos:
     needs: changelog
     runs-on: macos-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -199,11 +255,30 @@ jobs:
           test "$(uname -m)" = arm64
           v="${GITHUB_REF_NAME#v}"
           sed -i '' "s/^version = \".*\"/version = \"${v}\"/" Cargo.toml
+      - name: The stored Servo engine, when main built this one
+        id: engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/find-servo-engine.sh macos
+      - name: Download the stored Servo engine
+        if: steps.engine.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ steps.engine.outputs.name }}
+          run-id: ${{ steps.engine.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: engines/servo/target/release
       - name: Build and test the Servo message engine
+        if: steps.engine.outputs.run-id == ''
         working-directory: engines/servo
         run: |
           cargo build --release --locked -j 4
           cargo test --release --locked -j 4
+      - name: The Servo engine library is there
+        run: |
+          # an artifact keeps no file mode: the library as cargo leaves it
+          chmod 755 engines/servo/target/release/libmdmail_servo.dylib
+          ls -l engines/servo/target/release/libmdmail_servo.dylib
       - name: Test
         env:
           MDMAIL_SERVO_LIBRARY: ${{ github.workspace }}/engines/servo/target/release/libmdmail_servo.dylib
