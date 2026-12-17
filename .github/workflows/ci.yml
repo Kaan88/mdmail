@@ -23,7 +23,9 @@ jobs:
       fail-fast: false
       matrix:
         # macOS only on main and manual runs: PRs skip it (the account's macOS runners are few).
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest","ubuntu-22.04"]') || fromJSON('["windows-latest","ubuntu-22.04","macos-latest"]') }}
+        # Match local PR tests. Main builds the AppImage on the oldest supported glibc
+        # and smoke-tests that same binary in the Ubuntu 22.04 container below.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest","ubuntu-26.04"]') || fromJSON('["windows-latest","ubuntu-22.04","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -35,7 +37,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev xvfb xauth squashfs-tools python3-pil
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev xvfb xauth squashfs-tools python3-pil
       - name: Apple Silicon check
         if: runner.os == 'macOS'
         run: |
