@@ -1507,7 +1507,10 @@ impl Page {
         registry::spec(tab).inline.is_some_and(|edits| (edits.dirty)(self))
     }
 
+    /// The changed inline editor's Save (the unsaved question's, a save of every draft): one
+    /// whose change is gone meanwhile writes nothing. Ctrl+S presses it changed or not.
     pub(super) fn save_inline_editor(&mut self) -> Act {
+        if !self.inline_editor_dirty() { return Act::None; }
         self.spec().inline.map_or(Act::None, |edits| (edits.save)(self))
     }
 
