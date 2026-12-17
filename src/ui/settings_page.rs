@@ -856,7 +856,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), Back, PageAccount, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced, VacationEdit(usize) }
+enum SetHit { Nav(usize), Back, PageAccount, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced, VacationEdit(usize), EditorClose }
 
 #[derive(Default)]
 struct AccountHeading {
@@ -984,6 +984,11 @@ pub struct Page {
     ai_split: ai_split::Split,
     ai_reveal_focus: Option<u32>,
     ai_save: Rect,
+    /// The × at a dedicated editor's heading (the template editor's; the filter editor keeps
+    /// its own), where it was drawn and is pressed.
+    editor_close: Rect,
+    /// The row a dedicated editor was opened from (a filter, a template, or its New button).
+    editor_opener: Option<String>,
     filters: filters::FilterList,
     contacts_view: contacts::View,
     editor_ids: std::collections::HashMap<String, u32>,
@@ -1013,7 +1018,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), key_show_below: false, title_end: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), editor_close: Rect::default(), editor_opener: None, filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
             search_return: None, last_text: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -1190,10 +1195,44 @@ impl Page {
         self.shows_page_account().then(|| format!("For {}", self.account.email))
     }
 
+    /// The template editor is open: the page is only it, in its panel (`composing::prepare_rows`).
+    pub(super) fn template_editor_open(&self) -> bool {
+        self.tab_id() == settings::page::COMPOSING && self.rows.iter().any(|r| r.key == composing::EDITOR_HEADING)
+    }
+
+    /// The row of page `id` a dedicated editor opening now was opened from.
+    fn dedicated_editor_opener(&self, id: &str) -> Option<String> {
+        let k = self.srv.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        match id {
+            settings::page::FILTERS => Some(k.rule_editor.as_ref().and_then(|e| e.id()).map_or_else(|| filters::NEW.to_string(), str::to_string)),
+            settings::page::COMPOSING => Some(if k.tpl_edit.is_empty() { composing::NEW.to_string() } else { format!("server.tpl.edit:{}", k.tpl_edit) }),
+            _ => None,
+        }
+    }
+
+    /// A dedicated editor (a filter's, a template's) is open.
+    pub(super) fn dedicated_editor_open(&self) -> bool {
+        self.filter_editor_open() || self.template_editor_open()
+    }
+
+    /// The template editor's × at its heading's right, as the filter editor's (`draw_filters`).
+    fn draw_editor_close(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
+        self.editor_close = Rect::default();
+        if !self.template_editor_open() || self.dropdown_open() { return; }
+        let Some(r) = self.rows.iter().position(|r| r.key == composing::EDITOR_HEADING).and_then(|i| self.row_rect_of(i)) else { return };
+        let rect = Rect::new(r.right() - registry::CLOSE_ROOM + 4.0, r.y, 28.0, 23.0);
+        let clip = p.clip(body);
+        if self.press.is(&SetHit::EditorClose) { p.rbox(rect, super::tokens::RADIUS, pal.hover); }
+        p.icon(super::icons::CROSS, 14.0, rect.cx(), rect.cy(), pal.muted);
+        p.restore(clip);
+        let y = rect.y.max(body.y);
+        self.editor_close = Rect::new(rect.x, y, rect.w, (rect.bottom().min(body.bottom()) - y).max(0.0));
+    }
+
     pub(super) fn header_account_anchor(&self) -> Option<Rect> {
         let r = self.account_heading.chooser;
         (r.w > 0.0 && self.shows_page_account() && !self.in_list() && self.lines.is_none()
-            && !self.filter_editor_open()).then_some(r)
+            && !self.dedicated_editor_open()).then_some(r)
     }
 
     pub(super) fn toggle_account_addresses(&mut self) {
@@ -1305,10 +1344,13 @@ impl Page {
         if let Some(reason) = self.hidden_reason(&id).filter(|_| !self.accounts_only) {
             small_pages::unavailable(&id, reason, &mut rows);
         }
-        let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
+        let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| registry::editor_heading(&r.key));
         let editor_changed = is_editor(&self.rows) != is_editor(&rows);
         // the filter editor closed (Cancel, Discard, or its Save went through)
         let filter_closed = editor_changed && is_editor(&self.rows);
+        // a dedicated editor opening: the row it was opened from, for the way back (M06: the
+        // list keeps its place and the keyboard goes back to that row, as Contacts' does)
+        if editor_changed && is_editor(&rows) { self.editor_opener = self.dedicated_editor_opener(&id); }
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
@@ -1353,6 +1395,10 @@ impl Page {
         self.restore_draft();
         // a filter opened from a search result: the result shows again
         if filter_closed && id == settings::page::FILTERS { self.return_to_search(); }
+        // back from a dedicated editor: the row it was opened from, focused and in view
+        if filter_closed {
+            if let Some(key) = self.editor_opener.take().filter(|_| self.query.is_empty()) { self.reveal_form_control(key); }
+        }
     }
 
     /// The open editor, when typed into (or saving), is put aside for its row; otherwise it closes.
@@ -3060,6 +3106,7 @@ impl Page {
             if self.header_account_anchor().is_some_and(|r| r.contains(x, y)) { return Some(SetHit::PageAccount); }
             if let Some(i) = self.vacation_editor_at(x, y) { return Some(SetHit::VacationEdit(i)); }
             if let Some(hit) = self.ai_split.at(x, y) { return Some(SetHit::AiSplit(hit)); }
+            if self.template_editor_open() && self.editor_close.contains(x, y) { return Some(SetHit::EditorClose); }
         }
         (self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y)).then_some(SetHit::AiSave)
     }
@@ -3071,6 +3118,7 @@ impl Page {
             SetHit::Back => { self.show_list(); Act::Redraw }
             SetHit::PageAccount => { self.flush_deferred(); Act::Button("settings.account".into()) }
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
+            SetHit::EditorClose => { self.flush_deferred(); Act::Button(composing::CANCEL.into()) }
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.lines_secondary(),
@@ -3164,6 +3212,11 @@ impl Page {
             };
         }
         if let Some(action) = self.filter_key(key, mods, repeat) { return action; }
+        // the template editor, as the filter editor: Escape is its Cancel (asking first when typed)
+        if *key == KeyName::Escape && self.template_editor_open() && !self.dropdown_open() && self.lines.is_none() {
+            self.flush_deferred();
+            return if repeat { Act::None } else { Act::Button(composing::CANCEL.into()) };
+        }
         if *key == KeyName::Escape && self.folder_cancel_pointer() { return Act::Redraw; }
         if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.tab_id() == settings::page::FOLDERS {
             // a changed folder or tag asks Save / Discard / Cancel; an unchanged one closes
@@ -3365,7 +3418,7 @@ impl Page {
         if let Some(action) = self.filter_press(x, y) { return action; }
         if self.folder_press(x, y) { return Act::Redraw; }
         if let Some(action) = self.calendar_press(x, y) { return action; }
-        if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_))) { self.press.arm(hit); }
+        if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_) | SetHit::EditorClose)) { self.press.arm(hit); }
         else { self.press.cancel(); }
         // a press beside the card closes an open dropdown, never the view: the card is the page
         self.kb = false;
@@ -3970,7 +4023,8 @@ impl Page {
         let folders = self.tab_id() == settings::page::FOLDERS;
         let vacation = self.tab_id() == settings::page::VACATION;
         let calendar = self.tab_id() == settings::page::CALENDAR;
-        let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
+        // a dedicated editor (a filter's, a template's) is drawn in its panel over the page
+        let filter_editor = self.lines.is_none() && (filters && self.filter_editor_open() || self.template_editor_open());
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         let (column_x, column_w) = self.form_column_span(page, pad);
         let column_right = column_x + column_w;
@@ -4359,6 +4413,7 @@ impl Page {
         });
         // the meters cover the form's empty buttons: never over an open menu
         self.draw_clear_of_popup(p, body, |p, _| self.draw_meters(p, pal, body));
+        self.draw_editor_close(p, pal, body);
         if let Some(index) = self.match_flash.filter(|_| !self.dropdown_open()) {
             let strength = anim.value("settings-search-result", 0.0, fluent::MOVE);
             if strength > 0.0 {
@@ -4585,7 +4640,8 @@ impl Page {
                 dropdown: false, above_control: false, wrap_choice: false });
         }
         let inline_editor = row.kind == "textarea" && self.tab_id() == settings::page::VACATION && vacation::inline_editor(&row.key);
-        let trusted_list = row.kind == "textarea" && self.tab_id() == settings::page::PRIVACY;
+        // (the template editor's Body: its placeholders wrap in the editor's panel)
+        let trusted_list = row.kind == "textarea" && matches!(self.tab_id(), settings::page::PRIVACY | settings::page::COMPOSING);
         let own_help = self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row);
         let (label_rows, pad_label) = if own_help { (0, false) } else { self.label_rows(p, row, fi) };
         if !(inline_editor || trusted_list || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "details" | "text" | "password" | "meter" | "identity" | "contacts-item"))

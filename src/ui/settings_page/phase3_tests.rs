@@ -105,3 +105,84 @@ fn l02_one_word_per_command() {
         }
     }
 }
+
+/// Item 11 (owner, 2026-12-16): an email template is written in its own editor, as a filter is:
+/// the page is only the editor in its panel, with a × and Escape for the way back (both its
+/// Cancel, asking first when typed), Ctrl+S its Save; Delete stays in the list row's ⋯ menu.
+/// (The template form used to open inside the Composing page, under the list.)
+#[test]
+fn item11_a_template_has_its_own_editor_like_a_filter() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::composing::tests::page();
+    assert!(p.rows.iter().any(|r| r.label == "Writing"), "the page, before");
+    crate::server_settings::button("server.tpl.edit:t1", p.srv.as_ref().unwrap());
+    p.load();
+    assert!(p.template_editor_open());
+    assert_eq!(p.rows.first().map(|r| r.key.as_str()), Some(composing::EDITOR_HEADING));
+    assert!(!p.rows.iter().any(|r| r.kind == "section" && r.key != composing::EDITOR_HEADING), "nothing of the page around the editor");
+    assert!(p.rows.iter().any(|r| r.key == "server.tpl.name") && p.rows.iter().any(|r| r.key == "server.tpl.create"));
+    paint(&mut p);
+    // the × at its heading, pressed where it shows
+    let close = p.editor_close;
+    assert!(close.w > 0.0, "the × is drawn");
+    let heading = p.row_rect_of(0).unwrap();
+    assert!(close.right() <= heading.right() + 0.5 && close.x > heading.cx(), "at the heading's right ({close:?} in {heading:?})");
+    p.press(close.cx(), close.cy(), Mods::default(), 1);
+    assert_eq!(p.release(close.cx(), close.cy()), Act::Button(composing::CANCEL.into()));
+    assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Button(composing::CANCEL.into()));
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    // Cancel: back to the list, the template's row focused
+    crate::server_settings::button(composing::CANCEL, p.srv.as_ref().unwrap());
+    p.load();
+    assert!(!p.template_editor_open() && p.rows.iter().any(|r| r.label == "Writing"));
+    paint(&mut p);
+    let row = p.row_by_key(settings::page::COMPOSING, "server.tpl.edit:t1").expect("the template's row");
+    assert_eq!(p.form.focus_id(), p.form_id(row), "the keyboard is back on the template it opened");
+    // Delete is still the row's ⋯ menu item, asked about by the one dialog
+    assert!(composing::more_items(&p.rows[row]).is_some());
+}
+
+/// M06: back from the filter editor, the list keeps the filter in view and the keyboard on it
+/// (it used to start again at the top, the first category focused).
+#[test]
+fn m06_closing_the_filter_editor_returns_to_its_filter() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = super::window_tests::window_metrics("medium");
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FILTERS);
+    super::window_tests::draw_in_window(&mut p, &mut gfx, 520, 480, false, &m);
+    crate::server_settings::button("server.rule.edit:disk", p.srv.as_ref().unwrap());
+    p.load();
+    assert!(p.filter_editor_open());
+    super::window_tests::draw_in_window(&mut p, &mut gfx, 520, 480, false, &m);
+    crate::server_settings::button("server.rule.close", p.srv.as_ref().unwrap());
+    p.load();
+    assert!(!p.filter_editor_open());
+    super::window_tests::draw_in_window(&mut p, &mut gfx, 520, 480, false, &m);
+    let row = p.rows.iter().position(|r| r.kind == "rule" && r.key == "disk").expect("the filter");
+    assert_eq!(p.form.focus_id(), p.form_id(row), "the keyboard is on the filter it edited");
+    let (rect, body) = (p.row_rect_of(row).unwrap(), p.form.body_rect());
+    assert!(rect.y >= body.y - 0.5 && rect.bottom() <= body.bottom() + 0.5, "the filter {rect:?} is in view {body:?}");
+}
+
+/// The template editor in the real window, smallest and wide, light and dark, 100% and 200%
+/// text: no label cut short or under its control, and its × drawn.
+#[test]
+fn item11_the_template_editor_fits_every_window() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    for (w, h) in [(520u32, 480u32), (1280, 800)] {
+        for dark in [false, true] {
+            for font in ["medium", "huge"] {
+                let m = super::window_tests::window_metrics(font);
+                let mut p = super::composing::tests::page();
+                crate::server_settings::button("server.tpl.edit:t1", p.srv.as_ref().unwrap());
+                p.load();
+                super::window_tests::draw_in_window(&mut p, &mut gfx, w, h, dark, &m);
+                assert!(p.template_editor_open() && p.editor_close.w > 0.0, "{w}x{h} {font}: the editor and its ×");
+                let problems = super::window_tests::label_problems(&p, &mut gfx, (w, h));
+                assert!(problems.is_empty(), "{w}x{h} {font} dark {dark}: {problems:?}");
+            }
+        }
+    }
+}

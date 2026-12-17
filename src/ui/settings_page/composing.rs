@@ -14,6 +14,11 @@ const TEMPLATES_DESC: &str = "Reusable messages you can insert from the composer
 const EDIT: &str = "server.tpl.edit:";
 const DELETE: &str = "server.tpl.delete:";
 pub(super) const NEW: &str = "server.tpl.new";
+/// The template editor's heading (its section, keyed): while it is there the page is only the
+/// editor, drawn as the filter editor is (owner, 2026-12-16).
+pub(super) const EDITOR_HEADING: &str = "server.tpl.heading";
+/// The editor's Cancel (its ×, Escape and the unsaved question go through it).
+pub(super) const CANCEL: &str = "server.tpl.cancel";
 pub(super) const EMPTY: &str = "No templates yet.";
 pub(super) const UNAVAILABLE: &str = "This server keeps no metadata. Templates require Stalwart 1.0 or later.";
 pub(super) const SIGNED_OUT: &str = "Sign in to manage templates.";
@@ -26,6 +31,19 @@ pub(super) const DROPDOWNS: [&str; 3] = ["defaultReplyMode", "replyIdentityMatch
 /// becomes the Delete… item of its row (`controls`, `action`).
 pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, signed_out: bool) {
     rows.retain(|r| !r.key.starts_with(DELETE));
+    // a template being written or edited: its own editor, like a filter's, with nothing of the
+    // page around it; Cancel (or ×, or Escape) goes back to the list
+    if let Some(at) = rows.iter().position(|r| r.kind == "section" && matches!(r.label.as_str(), "Edit template" | "New template")) {
+        let end = rows[at..].iter().position(|r| r.key == CANCEL).map_or(rows.len(), |i| at + i + 1);
+        rows.truncate(end);
+        rows.drain(..at);
+        rows[0].key = EDITOR_HEADING.into();
+        for r in rows.iter_mut().filter(|r| r.key == "server.tpl.category") {
+            r.label = "Category (optional)".into();
+            r.desc.clear();
+        }
+        return;
+    }
     let Some(head) = rows.iter().position(|r| r.kind == "section" && r.label == TEMPLATES) else {
         // no server to keep them (signed out): the section says how to reach them
         if signed_out {
@@ -530,6 +548,10 @@ pub(super) mod tests {
             let head = page.rows.iter().find(|r| r.kind == "section" && r.label == "Edit template").unwrap();
             assert_eq!(page.section_desc(head), "", "synced={synced}");
             assert!(page.scope_notes.keys().all(|k| !k.starts_with("server.tpl.")), "synced={synced}");
+            // the editor is the page while it is open (Phase 3); the list says it, back from it
+            assert!(!page.rows.iter().any(|r| r.kind == "section" && r.label == TEMPLATES), "synced={synced}");
+            server::button(CANCEL, page.srv.as_ref().unwrap());
+            page.load();
             let templates = page.rows.iter().find(|r| r.kind == "section" && r.label == TEMPLATES).unwrap();
             assert!(page.section_desc(templates).ends_with("Saved in your account\u{2019}s Inbox metadata."));
         }

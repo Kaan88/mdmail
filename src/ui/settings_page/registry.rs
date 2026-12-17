@@ -447,7 +447,13 @@ pub(super) fn paint_heading(p: &mut Painter, pal: &Palette, rect: Rect, icon: &s
 
 /// A section heading's width for its title: the filter editor's heading keeps room for its ×.
 pub(super) fn heading_width(row: &SettingRow, w: f32) -> f32 {
-    if row.key == "server.rule.heading" { (w - CLOSE_ROOM).max(1.0) } else { w }
+    if editor_heading(&row.key) { (w - CLOSE_ROOM).max(1.0) } else { w }
+}
+
+/// Whether `key` is the heading of a dedicated editor (a filter's, a template's): the page
+/// is then only that editor, in its panel, with a × at the heading.
+pub(super) fn editor_heading(key: &str) -> bool {
+    matches!(key, "server.rule.heading" | composing::EDITOR_HEADING)
 }
 
 /// The room the filter editor's × takes at its heading's right (`draw_filters`).

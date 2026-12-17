@@ -2251,7 +2251,8 @@ fn render_phase3_pages() {
         let mut page = white_boxes_fixture_page(id);
         open(&mut page);
         page.load();
-        let bmp = draw_in_window(&mut page, &mut gfx, 1280, 2400, false, &m);
+        let mut bmp = draw_in_window(&mut page, &mut gfx, 1280, 2400, false, &m);
+        paint_in_window(&mut page, &mut bmp, &mut gfx, 1280, 2400, &crate::ui::metrics::Colours::new(false).pal, &m);
         crate::ui::shot::write_png(&out.join(format!("p3e-{name}.png")), 1280, 2400, &bmp.pixels).unwrap();
     }
 }
