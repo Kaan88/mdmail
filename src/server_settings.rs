@@ -663,6 +663,13 @@ fn fwd_unsaved(k: &Cache) -> bool {
         && k.fwd_to != stored.and_then(|x| x["to"].as_str()).unwrap_or("")
 }
 
+/// The template form shows `f` (a template as stored).
+fn set_tpl_form(k: &mut Cache, f: &crate::templates::Fields) {
+    (k.tpl_name, k.tpl_subject, k.tpl_body, k.tpl_category, k.tpl_html, k.tpl_fav) =
+        (f.name.clone(), f.subject.clone(), f.body.clone(), f.category.clone(), f.html, f.favorite);
+    (k.tpl_to, k.tpl_cc, k.tpl_bcc) = (f.to.join(", "), f.cc.join(", "), f.bcc.join(", "));
+}
+
 fn clear_tpl_form(k: &mut Cache) {
     k.tpl_open = false;
     k.tpl_close_due = None;
@@ -2175,12 +2182,10 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if k.tpl_edit == id { return None; }
         if let Some(t) = k.templates.iter().find(|t| t["id"] == id).cloned() {
-            let f = crate::templates::fields_of(&t);
             k.tpl_edit = id.to_string();
             k.tpl_gen += 1;
             k.tpl_session += 1;
-            (k.tpl_name, k.tpl_subject, k.tpl_body, k.tpl_category, k.tpl_html, k.tpl_fav) = (f.name, f.subject, f.body, f.category, f.html, f.favorite);
-            (k.tpl_to, k.tpl_cc, k.tpl_bcc) = (f.to.join(", "), f.cc.join(", "), f.bcc.join(", "));
+            set_tpl_form(&mut k, &crate::templates::fields_of(&t));
             k.tpl_error.clear();
             k.tpl_old = Some(t);
         }
@@ -2229,6 +2234,11 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
                 } => {
                     k.tpl_edit = saved["id"].as_str().unwrap_or_default().to_string();
                     k.tpl_old = Some(saved.clone());
+                    k.tpl_error.clear();
+                    // the form is the template as stored (a name or category trimmed, an HTML
+                    // body cleaned), so it compares as saved and the editor can close: only when
+                    // nothing was typed since the save left (`tpl_gen`), which stays as typed
+                    if k.tpl_gen == generation { set_tpl_form(&mut k, &crate::templates::fields_of(&saved)); }
                     match k.templates.iter_mut().find(|t| t["id"] == saved["id"]) {
                         Some(t) => *t = saved,
                         None => k.templates.push(saved),

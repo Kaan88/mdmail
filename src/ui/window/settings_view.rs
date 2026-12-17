@@ -3293,6 +3293,74 @@ mod tests {
         }
     }
 
+    /// The template server of the template tests: every write goes through.
+    fn template_server() -> crate::jmap::Client {
+        use serde_json::json;
+        crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    let m = c[0].as_str().unwrap_or("");
+                    json!([m, if m == "Mailbox/get" { json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}) } else { json!({"updated": {"mb1": null}}) }, c[2]])
+                }).collect())
+            })
+    }
+
+    /// Review round 7: a template the server stores differently from the form (a name and a
+    /// category with spaces around them trimmed, an HTML body the sanitiser cleans) closes once
+    /// saved, with no unsaved question afterwards and no earlier failure left on it: the form
+    /// takes the stored template as its saved state. It stayed open and unsaved for good. Typing
+    /// that reached the form while the save was on its way is kept, as typed.
+    #[test]
+    fn r7_a_template_stored_differently_from_its_form_closes_cleanly_once_saved() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let cases: [(&str, &[(&str, serde_json::Value)]); 2] = [
+            ("spaces", &[("server.tpl.name", json!("Weekly ")), ("server.tpl.category", json!(" Ops "))]),
+            ("HTML", &[("server.tpl.name", json!("Weekly")), ("server.tpl.html", json!(true)),
+                ("server.tpl.body", json!("<p>Hi <b>there</b></p><script>alert(1)</script>"))]),
+        ];
+        for (case, fields) in cases {
+            for typed_meanwhile in [false, true] {
+                let what = format!("{case}: typed meanwhile={typed_meanwhile}");
+                let mut page = sp::test_pages::ended_form("template");
+                let cache = page.srv.clone().unwrap();
+                cache.lock().unwrap().tpl_error = "This template is too big for the server.".into();
+                for (field, value) in fields { assert!(crate::server_settings::edit(field, value, &cache).is_none(), "{what}"); }
+                page.load();
+                let mut sh = shell_showing(page);
+                sh.srv = cache.clone();
+                let login = sh.rec_account();
+                sh.settings_page.as_mut().unwrap().login = Some(login);
+                let job = crate::server_settings::button("server.tpl.create", &cache).expect("the Save");
+                if typed_meanwhile { assert!(crate::server_settings::edit("server.tpl.subject", &json!("Status"), &cache).is_none()); }
+                job(&template_server(), &cache).expect("created");
+                {
+                    let k = cache.lock().unwrap();
+                    let stored = k.templates.iter().find(|t| t["name"] == "Weekly").unwrap_or_else(|| panic!("{what}: stored trimmed"));
+                    if case == "HTML" { assert!(!stored["body"].as_str().unwrap().contains("script"), "{what}: the body was cleaned"); }
+                    else { assert_eq!(stored["category"], "Ops", "{what}"); }
+                    assert!(k.tpl_error.is_empty(), "{what}: no earlier failure left: {}", k.tpl_error);
+                }
+                let closed = sh.settings_settle_template();
+                let k = cache.lock().unwrap();
+                if typed_meanwhile {
+                    // its typing kept as typed: still open and unsaved
+                    assert!(!closed && k.tpl_open, "{what}");
+                    assert_eq!((k.tpl_subject.as_str(), k.tpl_name.as_str()), ("Status", fields[0].1.as_str().unwrap()), "{what}: as typed");
+                    drop(k);
+                    assert!(crate::server_settings::unsaved_forms(&cache).iter().any(|f| f.save == "server.tpl.create"), "{what}");
+                    continue;
+                }
+                assert!(closed && !k.tpl_open && k.tpl_edit.is_empty(), "{what}: closed");
+                assert!(k.tpl_error.is_empty(), "{what}");
+                drop(k);
+                assert!(crate::server_settings::unsaved_forms(&cache).is_empty(), "{what}: nothing unsaved");
+                assert!(!sh.settings_quit_asks(), "{what}: a quit asks nothing");
+                assert!(sh.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false) && sh.fm.ask.is_none(), "{what}: leaving asks nothing");
+            }
+        }
+    }
+
     fn shell_on_the_reply() -> super::Shell {
         use super::*;
         let mut shell = Shell::new(true);
