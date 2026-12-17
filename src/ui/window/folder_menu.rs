@@ -283,6 +283,9 @@ pub struct FolderUi {
     /// dialog's answer: when it goes through, an editor of the item deleted goes with it.
     pub(super) settings_job_deletes: Option<String>,
     pub(super) settings_after: Option<AfterSave>,
+    /// The template editor (its `tpl_session`) whose close or replacement the question's Save
+    /// is saving: the press asked about goes on only on that editor (`settings_template_held`).
+    pub(super) settings_tpl_session: Option<u64>,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,

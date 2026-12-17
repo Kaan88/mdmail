@@ -590,6 +590,8 @@ impl Shell {
             SaveChoice::Save => match if let SettingsLeave::Inline { editor, .. } = &then {
                 self.settings_commit_typing();
                 self.fm.settings_write_failed = false;
+                self.fm.settings_tpl_session = template_target(editor)
+                    .then(|| self.settings_cache().lock().unwrap_or_else(|e| e.into_inner()).tpl_session);
                 let act = self.settings_page.as_mut().map_or(Act::None, |p| p.save_editor(editor));
                 self.settings_act(cx, act);
                 self.settings_inline_verdict(editor)
@@ -716,6 +718,13 @@ impl Shell {
                 if *then == SettingsLeave::Quit { self.settings_quit_stays(); }
                 return None;
             }
+            // typing the template editor took while its Save was on its way is never closed,
+            // replaced or quit over: the check that keeps the editor open after its save
+            // (`settle_template_save`, which ran just before) keeps it here too
+            if self.settings_template_held(then) {
+                self.status = "Your template has changes typed while it was saved. They are kept.".as_warning();
+                return Some((after, false));
+            }
             if let SettingsLeave::Inline { editor, .. } = then {
                 if !self.inline_destination_current(then) { return None; }
                 let editor = editor.clone();
@@ -723,6 +732,23 @@ impl Shell {
             }
         }
         Some((after, self.settings_verdict() == Some(true)))
+    }
+
+    /// Whether the leave `then` waiting on a Save must not go on over the template editor: it
+    /// holds typing its form has not taken (a field being typed in, the body's own editor), or
+    /// the close asked about was another template editor's (`settings_tpl_session`), not the
+    /// one open now. A leave about another page's editor is not held.
+    pub(super) fn settings_template_held(&mut self, then: &SettingsLeave) -> bool {
+        let session = self.fm.settings_tpl_session.take();
+        let template = match then {
+            SettingsLeave::Inline { editor, .. } => template_target(editor),
+            _ => true,
+        };
+        if !template { return false; }
+        if self.settings_page.as_ref().is_some_and(Page::template_editor_busy) { return true; }
+        let k = self.settings_cache();
+        let k = k.lock().unwrap_or_else(|e| e.into_inner());
+        session.is_some_and(|s| s != k.tpl_session && (k.tpl_open || !k.tpl_edit.is_empty()))
     }
 
     fn settings_continue(&mut self, cx: &mut Cx<'_, Msg>, then: SettingsLeave) {
@@ -2744,6 +2770,11 @@ fn diagnostic_rows(page: &sp::Page) -> String {
         }, r.label)).collect::<Vec<_>>().join(" | ")
 }
 
+/// Whether the question about `editor` is the template editor's (its Save is the template's).
+fn template_target(editor: &sp::InlineEditorTarget) -> bool {
+    matches!(editor, sp::InlineEditorTarget::CloseForm { save: "server.tpl.create", .. } | sp::InlineEditorTarget::ReplaceForm { save: "server.tpl.create", .. })
+}
+
 /// What goes on after the discard question of a discard-only form (`Ask::SettingsDiscard`).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DiscardNext {
@@ -3357,6 +3388,51 @@ mod tests {
                 assert!(crate::server_settings::unsaved_forms(&cache).is_empty(), "{what}: nothing unsaved");
                 assert!(!sh.settings_quit_asks(), "{what}: a quit asks nothing");
                 assert!(sh.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false) && sh.fm.ask.is_none(), "{what}: leaving asks nothing");
+            }
+        }
+    }
+
+    /// Review round 7: Save from the template's close question (its Cancel), or from the quit
+    /// question, then typing in the template before the save ends: the close or the quit
+    /// waiting on the save does not go on (it pressed Cancel over the typing, or quit), and
+    /// the editor stays with the typing. Without typing, it goes on as before.
+    #[test]
+    fn r7_typing_while_the_question_s_template_save_runs_keeps_the_editor() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        for quit in [false, true] {
+            for typing in [true, false] {
+                let what = format!("quit={quit} typing={typing}");
+                let mut page = sp::test_pages::ended_form("template");
+                let cache = page.srv.clone().unwrap();
+                assert!(crate::server_settings::edit("server.tpl.name", &json!("Weekly"), &cache).is_none());
+                page.load();
+                let mut sh = shell_showing(page);
+                sh.srv = cache.clone();
+                let login = sh.rec_account();
+                sh.settings_page.as_mut().unwrap().login = Some(login.clone());
+                let then = if quit { SettingsLeave::Quit } else {
+                    let editor = sp::InlineEditorTarget::ReplaceForm { page: settings::page::COMPOSING, save: "server.tpl.create", then: "server.tpl.cancel".into(), closes: true };
+                    SettingsLeave::Inline { editor, login: Some(login) }
+                };
+                // what the question's Save leaves behind: its write on its way, the leave waiting
+                if !quit { sh.fm.settings_tpl_session = Some(cache.lock().unwrap().tpl_session); }
+                let job = crate::server_settings::button("server.tpl.create", &cache).expect("the Save");
+                sh.settings_write_started();
+                sh.fm.settings_after = Some(AfterSave::Leave(then.clone()));
+                job(&template_server(), &cache).expect("created");
+                if typing { sp::test_pages::type_into(sh.settings_page.as_mut().unwrap(), "server.tpl.subject", "Status"); }
+                // the job's answer (the editor settled), then its write's end
+                assert_eq!(sh.settings_settle_template(), !typing, "{what}");
+                let (after, went) = sh.settings_write_ended(true).expect("the leave was waiting");
+                assert_eq!(after, AfterSave::Leave(then), "{what}");
+                assert_eq!(went, !typing, "{what}: goes on only without typing");
+                if typing {
+                    let page = sh.settings_page.as_ref().unwrap();
+                    assert!(page.template_editor_busy(), "{what}: its typing");
+                    assert!(cache.lock().unwrap().tpl_open, "{what}");
+                }
             }
         }
     }
