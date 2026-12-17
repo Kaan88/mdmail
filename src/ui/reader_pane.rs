@@ -3740,42 +3740,55 @@ mod tests {
         let cols = Colours::new(false);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         // (window, pane): 520 wide has the list or the message; 1280 has the pane (~740) or the message alone
+        for text_scale in [1.0_f32, 2.0] {
+        let m = Metrics { text_scale, text: Metrics::DEFAULT.text * text_scale, text_small: Metrics::DEFAULT.text_small * text_scale,
+            text_subject: Metrics::DEFAULT.text_subject * text_scale, text_body: Metrics::DEFAULT.text_body * text_scale, ..Metrics::DEFAULT };
         for (w, h) in [(520.0_f32, 480.0_f32), (416.0, 480.0), (740.0, 800.0), (1280.0, 800.0)] {
-            for conv in [true, false] {
+            // x 0: the reader alone; x 300: the reader pane beside a list (a split pane)
+            for (ax, conv, wide) in [(0.0_f32, true, true), (0.0, false, true), (300.0, true, true), (300.0, false, true), (0.0, true, false), (0.0, false, false), (300.0, true, false)] {
                 let mut rd = Reader::new();
                 let seq = rd.opening("wide", Some(&msg), &["robin@example.net".into()]);
                 assert!(rd.landed(seq, "wide", Ok(&msg), &["robin@example.net".into()], true));
                 rd.html = true;
                 rd.shown = Shown::Ready;
                 rd.show_still = false;
-                rd.test_wide = true;
+                rd.test_wide = wide;
                 if conv {
                     let cards = ["earlier", "wide"].map(|id| tv::Card { id: id.into(), ..Default::default() });
                     rd.conv = Some(Conv::new(cards.to_vec(), "wide"));
                 }
-                let mut bmp = mdshared_text::Bitmap::new(w as u32, h as u32);
+                let mut bmp = mdshared_text::Bitmap::new((ax + w) as u32, h as u32);
                 let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
                 let look = Look {
                     toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
                     pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
                     blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
                 };
-                draw(&mut p, &cols, &Metrics::DEFAULT, Rect::new(0.0, 0.0, w, h), &mut rd, &look, &senders);
+                draw(&mut p, &cols, &m, Rect::new(ax, 0.0, w, h), &mut rd, &look, &senders);
+                let view = rd.geo.view;
+                let vw = view.w;
                 let pad = if conv { 20.0 } else { 24.0 };
                 let b = rd.geo.body;
-                let what = format!("{w}x{h} conv={conv}: body {b:?}");
-                // the slot is wider than the text column's, and inside the card's inner area
-                let inner = if conv { pad + 15.0 } else { pad / 2.0 };
-                assert!(b.x >= inner - 0.01 && b.right() <= w - inner + 0.01, "{what}");
-                assert!(b.w > 80.0, "{what}");
-                if conv {
-                    // never over the frame's border (1 px) at pad
-                    assert!(b.x > pad + 1.0 && b.right() < w - pad - 1.0, "{what}");
-                }
+                let what = format!("{w}x{h} x={ax} scale={text_scale} conv={conv} wide={wide}: body {b:?} view {view:?}");
+                let expect = if wide {
+                    // the card's inner area (border and padding left out) in a conversation, the reader less its margin otherwise
+                    if conv { (pad + 15.0, vw - 2.0 * (pad + 15.0)) } else { (pad / 2.0, vw - pad) }
+                } else {
+                    // the text column, and the page's own margin to its left
+                    let bx = if conv { pad + 59.0 } else { m.body_x.min((vw / 4.0).max(pad)) };
+                    let bw = if conv { (vw - bx - (pad + 15.0)).max(80.0) } else { (vw - bx - pad).max(40.0) };
+                    (bx - WEB_MARGIN, bw + WEB_MARGIN)
+                };
+                assert!((b.x - expect.0).abs() < 0.01 && (b.w - expect.1).abs() < 0.01, "{what}: expected x {} w {}", expect.0, expect.1);
                 let slot = rd.web_slot().unwrap_or_else(|| panic!("{what}: no page slot"));
-                assert!(slot.x >= rd.geo.view.x && slot.right() <= rd.geo.view.right() + 0.01, "{what}: slot {slot:?}");
-                assert!(slot.x >= inner - 0.01 && slot.right() <= w - inner + 0.01, "{what}: slot {slot:?}");
+                assert!((slot.x - (view.x + expect.0)).abs() < 0.01 && (slot.w - expect.1).abs() < 0.01, "{what}: slot {slot:?}");
+                if conv {
+                    // never over the frame's 1 px border at pad
+                    assert!(slot.x > view.x + pad + 1.0 && slot.right() < view.right() - pad - 1.0, "{what}: slot {slot:?}");
+                }
+                assert!(slot.x >= view.x && slot.right() <= view.right() + 0.01, "{what}: slot {slot:?}");
             }
+        }
         }
         assert_eq!(wide_slot(true, 20.0, 600.0, 10.0, 50.0), Rect::new(35.0, 10.0, 530.0, 50.0));
     }

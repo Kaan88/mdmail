@@ -485,6 +485,8 @@ merge.
 - **Tests:** `avatars::tests::gravatar_on_asks_for_the_photo_once_and_falls_back_to_initials` fails
   when the suite runs one test at a time and passes in a normal run; the cause isn't traced yet.
 
+- **Wide pages (PR #131 review):** an earlier expanded conversation card does not use the wide flag, so its page stays in the text column (28 px narrower than the open card's wide slot) and is contained. A width-only change with no height change may not report wide (`mailview.rs` `m()` posts only when the height changed). There is no defensive clamp for a reader narrower than about 150 px.
+
 ## Later (0.14.0 release review, 2026-12-13)
 
 Whole-release reviews by z.ai and GPT Sol of `v0.13.0...main`, checked against the code. The owner

@@ -46,7 +46,7 @@ fn drop_client_point(at: (i32, i32), origin: (i32, i32), scale: f32, size: (f32,
     (x >= 0.0 && y >= 0.0 && x < size.0 && y < size.1).then_some((x, y))
 }
 
-/// Whether the page on screen is wider than the body column (it gets the reader's full width).
+/// Whether the page on screen is wider than the body column (it gets the card's inner width in a conversation, the reader's width otherwise).
 pub fn page_wide() -> bool { let w = WIDE_OF.load(Ordering::Relaxed); w != 0 && w == SHOWN.load(Ordering::Relaxed) }
 
 /// The page height of the show on screen, once the shell measured it.
