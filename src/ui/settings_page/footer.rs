@@ -73,7 +73,7 @@ pub(super) fn join(rows: &mut Vec<SettingRow>) -> Vec<Footer> {
 }
 
 /// The verbs a commit's short caption keeps.
-const VERBS: [&str; 4] = ["Save", "Create", "Add", "Change"];
+const VERBS: [&str; 5] = ["Save", "Create", "Add", "Change", "Use"];
 
 /// A commit's caption for a narrow footer: its verb alone ("Create masked address" → "Create",
 /// "Save changes" → "Save"), or a caption that asks first without its ellipsis ("Turn on…" →
@@ -229,6 +229,8 @@ mod tests {
         assert_eq!(short_caption("Change password"), Some("Change"));
         assert_eq!(short_caption("Create"), None);
         assert_eq!(short_caption("Turn on\u{2026}"), Some("Turn on"));
-        assert_eq!(short_caption("Use template"), None);
+        // Out of office's template picker (its footer at 520x480 and 200% text)
+        assert_eq!(short_caption("Use template"), Some("Use"));
+        assert_eq!(short_caption("Use"), None);
     }
 }

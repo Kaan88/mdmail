@@ -1029,15 +1029,17 @@ pub fn form_save(st: &State, form: &'static str) -> Option<&'static str> {
         // setting it up turns it on; managing it turns it off
         "server.sec.totp.confirm" => if st.totp.is_some() { Some(form) } else { st.totp_manage.then_some("server.sec.totp.disable") },
         "server.sec.client.save" => st.own_client_ready().then_some(form),
+        "server.sec.enc.enable" => st.enc_pick.is_some().then_some(form),
         _ => Some(form),
     }
 }
 
 /// The security forms open now (a new app password or API key, the password change, two-step
-/// sign-in), each by its Save.
+/// sign-in, turning on encryption at rest with a picked key), each by its Save.
 pub fn open_forms(st: &State) -> Vec<&'static str> {
     [(st.app_form.open, "server.sec.app.create"), (st.key_form.open, "server.sec.key.create"),
-        (st.password_form, "server.sec.pw.change"), (st.totp.is_some() || st.totp_manage, "server.sec.totp.confirm")]
+        (st.password_form, "server.sec.pw.change"), (st.totp.is_some() || st.totp_manage, "server.sec.totp.confirm"),
+        (st.enc_pick.is_some(), "server.sec.enc.enable")]
         .into_iter().filter(|(open, _)| *open).filter_map(|(_, form)| form_save(st, form)).collect()
 }
 

@@ -94,6 +94,53 @@ pub(crate) mod test_pages {
         let i = p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{}: no row {key}", p.tab_id()));
         assert!(p.form.focus_row(p.control_id(i)), "{key}: focusable");
     }
+
+    /// Every form of `phase3_tests::ENDED_FORMS`: its name, its commit's key and its Cancel's.
+    pub(crate) fn ended_forms() -> Vec<(&'static str, &'static str, &'static str)> {
+        super::phase3_tests::ENDED_FORMS.iter().map(|f| (f.name, f.commit, f.cancel)).collect()
+    }
+
+    /// Focuses text row `key` of `p` and types `text` into it, as the keyboard does.
+    pub(crate) fn type_into(p: &mut Page, key: &str, text: &str) {
+        focus(p, key);
+        let id = p.control_id(p.row_by_key(p.tab_id(), key).unwrap());
+        p.outcome(Outcome::Changed { id, value: FormValue::Text(text.into()) });
+    }
+
+    /// Types a name into a credential form's name field (its Create waits for one).
+    pub(crate) fn name_credential(p: &mut Page, commit: &str) {
+        if let Some(field) = commit.strip_suffix(".create").filter(|k| k.starts_with("server.sec.")) {
+            type_into(p, &format!("{field}.desc"), "Laptop");
+        }
+    }
+
+    /// The field of the form whose commit is row `commit`: the nearest one above it a key
+    /// reaches (a text, a password, a switch or a choice with choices), `None` for a form
+    /// without one.
+    pub(crate) fn field_of(p: &Page, commit: &str) -> Option<String> {
+        let i = p.row_by_key(p.tab_id(), commit)?;
+        p.rows[..i].iter().rev().take_while(|r| r.kind != "section" || r.key.is_empty() && r.label.is_empty())
+            .find(|r| !r.key.is_empty() && matches!(r.kind.as_str(), "text" | "password" | "toggle" | "select")
+                && !(r.kind == "select" && r.options.is_empty()))
+            .map(|r| r.key.clone())
+    }
+
+    /// Presses footer `key`'s `slot` (its Cancel or its commit) by the keyboard, as the m04
+    /// tests do: the act it gives.
+    pub(crate) fn press_footer(p: &mut Page, key: &str, slot: Slot) -> Act {
+        lay_out(p);
+        let fi = p.form_index(p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{key}: no row"))).unwrap();
+        let id = p.form.rows()[fi].id().unwrap();
+        assert!(p.form.focus_row(id));
+        let back = Mods { shift: slot == Slot::Cancel, ..Default::default() };
+        for _ in 0..3 {
+            if p.form.focus_slot() == Some((id, slot)) { break; }
+            p.form.key(&KeyName::Tab, back, None);
+        }
+        assert_eq!(p.form.focus_slot(), Some((id, slot)), "{key}");
+        let o = p.form.key(&KeyName::Enter, Mods::default(), None);
+        p.outcome(o)
+    }
 }
 
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
@@ -1904,12 +1951,23 @@ impl Page {
         self.update_form_rows(self.rows.clone(), true);
     }
 
-    fn update_form_rows(&mut self, mut rows: Vec<SettingRow>, reflow: bool) {
+    /// The rows shown given again, changed in place (a row's kind, the spaces of a panel): their
+    /// forms' Cancel rows are in their footers already, which stay as they are.
+    pub(super) fn set_shown_rows(&mut self, rows: Vec<SettingRow>) {
+        self.update_form_rows_joined(rows, false, true);
+    }
+
+    fn update_form_rows(&mut self, rows: Vec<SettingRow>, reflow: bool) {
+        self.update_form_rows_joined(rows, reflow, reflow);
+    }
+
+    /// `joined`: the rows' Cancel rows are in the footers already (the rows shown, given again).
+    fn update_form_rows_joined(&mut self, mut rows: Vec<SettingRow>, reflow: bool, joined: bool) {
         let tab = self.tab_id().to_string();
         let same_page = self.form_tab == Some(self.tab);
         rows.retain(|row| !row.kind.starts_with("wrapped-"));
         // every form ends with one footer row: Cancel, then its commit (`footer`)
-        if !reflow {
+        if !joined {
             let footers = footer::join(&mut rows);
             if footers != self.footers {
                 self.footer_fit.decided.clear();
@@ -3267,6 +3325,10 @@ impl Page {
         if let Some(edits) = self.spec().inline.filter(|edits| (edits.open)(self)) { return Some((edits.save)(self)); }
         let focused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone());
         let save = self.srv.as_ref().and_then(|cache| crate::server_settings::open_form_save(cache, self.tab_id(), focused.as_deref()));
+        // the page's own part of the commit first, as its press does (Use template closes the picker)
+        if let Some(act) = save.filter(|_| self.tab_id() == settings::page::VACATION).and_then(|save| self.vacation_action(save, None)) {
+            return Some(act);
+        }
         // no form open: the key is taken (no other shortcut runs from a Settings page)
         Some(save.map_or(Act::Redraw, |save| Act::Button(save.into())))
     }

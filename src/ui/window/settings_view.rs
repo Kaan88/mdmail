@@ -2818,6 +2818,117 @@ mod tests {
         }
     }
 
+    fn ctrl_s() -> super::KeyPress {
+        use super::*;
+        KeyPress { name: Some(KeyName::Char('s')), mods: Mods { ctrl: true, ..Mods::default() }, text: None, repeat: false }
+    }
+
+    /// Ctrl+S through the window's key dispatcher, the keyboard on row `focus` of `page`: the act.
+    fn ctrl_s_on(page: super::Page, focus: &str) -> (super::Shell, super::Act) {
+        use super::*;
+        let mut page = page;
+        sp::test_pages::focus(&mut page, focus);
+        let mut sh = shell_showing(page);
+        let SettingsKey::Act(act) = sh.settings_key(&ctrl_s()) else { panic!("{focus}: Ctrl+S did not reach the page") };
+        (sh, act)
+    }
+
+    /// Review blocker: Ctrl+S in every form a page can show is that form's own commit, the
+    /// keyboard in one of its fields or on its footer, as its commit's press is (encryption at
+    /// rest was missing: Ctrl+S did nothing there, or created the masked address open beside
+    /// it).
+    #[test]
+    fn ctrl_s_in_every_footer_form_is_its_own_commit() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        let _scope = settings::CacheScope::new();
+        let forms = sp::test_pages::ended_forms();
+        assert!(forms.len() >= 15);
+        for (name, commit, _) in forms {
+            let open = || {
+                let mut p = sp::test_pages::ended_form(name);
+                sp::test_pages::name_credential(&mut p, commit);
+                // a calendar is made only with a name
+                if name == "calendar" {
+                    let field = p.rows.iter().find(|r| r.kind == "text").map(|r| r.key.clone()).expect("the name field");
+                    sp::test_pages::type_into(&mut p, &field, "Gym");
+                }
+                sp::test_pages::lay_out(&mut p);
+                p
+            };
+            let pressed = sp::test_pages::press_footer(&mut open(), commit, Slot::Button);
+            assert!(!matches!(pressed, Act::None | Act::Redraw | Act::Unused | Act::Say(_)), "{name}: its commit acts: {pressed:?}");
+            let field = sp::test_pages::field_of(&open(), commit).unwrap_or_else(|| panic!("{name}: no field"));
+            for focus in [field.as_str(), commit] {
+                let (_, act) = ctrl_s_on(open(), focus);
+                assert_eq!(act, pressed, "{name}: Ctrl+S on {focus}");
+            }
+        }
+    }
+
+    /// Review blocker: with several forms open on one page, the keyboard decides which one
+    /// Ctrl+S saves: Security with all its forms open, Out of office with its template picker,
+    /// its typed message (the reply switched meanwhile) and a typed forwarding address.
+    #[test]
+    fn ctrl_s_saves_the_form_the_keyboard_is_in_among_several_open() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let security = || {
+            let mut p = sp::test_pages::ended_form("encryption");
+            let cache = p.srv.clone().unwrap();
+            for open in ["server.sec.app.new", "server.sec.key.new", "server.masked.new", "server.sec.pw.open", "server.sec.totp.start"] {
+                assert!(crate::server_settings::button(open, &cache).is_none(), "{open} opens on the page");
+            }
+            p.load();
+            sp::test_pages::name_credential(&mut p, "server.sec.app.create");
+            sp::test_pages::name_credential(&mut p, "server.sec.key.create");
+            p
+        };
+        for (field, commit) in [("server.sec.app.desc", "server.sec.app.create"), ("server.sec.key.desc", "server.sec.key.create"),
+            ("server.masked.newsite", "server.masked.create"), ("server.sec.pw.cur", "server.sec.pw.change"),
+            ("server.sec.totp.code", "server.sec.totp.confirm"), ("server.sec.enc.append", "server.sec.enc.enable"),
+            ("server.sec.enc.spam", "server.sec.enc.enable"), ("server.sec.enc.enable", "server.sec.enc.enable")] {
+            let (_, act) = ctrl_s_on(security(), field);
+            assert_eq!(act, Act::Button(commit.into()), "Security: Ctrl+S on {field}");
+        }
+        // encryption's Turn on… asks first, as its press does: the window's careful question
+        let (mut sh, act) = ctrl_s_on(security(), "server.sec.enc.append");
+        let Act::Button(key) = act else { unreachable!() };
+        let masked = sh.settings_page.as_ref().unwrap().srv.as_ref().unwrap().lock().unwrap().masked.len();
+        assert!(sh.ask_settings_confirm(&key), "asked");
+        let Some(super::super::folder_menu::Ask::SettingsConfirm { title, action, .. }) = sh.fm.ask.clone() else { panic!("the careful question: {:?}", sh.fm.ask) };
+        assert_eq!((title.as_str(), action), ("Turn on encryption at rest?", "Turn on"));
+        assert_eq!(sh.settings_page.as_ref().unwrap().srv.as_ref().unwrap().lock().unwrap().masked.len(), masked, "no masked address made");
+        // the window's press of a button asks before anything runs
+        let view = include_str!("settings_view.rs");
+        let button = view.split("pub(super) fn settings_button(").nth(1).unwrap().split('\n').nth(1).unwrap();
+        assert!(button.contains("self.ask_settings_delete(key) || self.ask_settings_confirm(key)"), "{button}");
+
+        // Out of office: the picker, the message typed while the reply switched, a forwarding address
+        let vacation = || {
+            let mut p = sp::test_pages::ended_form("out-of-office template");
+            let cache = p.srv.clone().unwrap();
+            assert!(crate::server_settings::edit("server.vacation.subject", &json!("Back Monday"), &cache).is_none());
+            let on = cache.lock().unwrap().vacation.as_ref().unwrap()["isEnabled"] == true;
+            let _ = crate::server_settings::edit("server.vacation.isEnabled", &json!(!on), &cache);
+            let _ = crate::server_settings::edit("server.vacation.forwardTo", &json!("desk@example.com"), &cache);
+            p.load();
+            p
+        };
+        for (field, commit) in [("server.vacation.template", "server.vacation.useTemplate"), ("server.vacation.subject", "server.vacation.saveMessage"),
+            ("server.vacation.saveMessage", "server.vacation.saveMessage"), ("server.vacation.discardMessage", "server.vacation.saveMessage"),
+            ("server.vacation.saveAndSwitch", "server.vacation.saveAndSwitch"), ("server.vacation.forwardTo", "server.vacation.forwardSave")] {
+            let (sh, act) = ctrl_s_on(vacation(), field);
+            assert_eq!(act, Act::Button(commit.into()), "Out of office: Ctrl+S on {field}");
+            if commit == "server.vacation.useTemplate" {
+                let mut sh = sh;
+                let p = sh.settings_page.as_mut().unwrap();
+                p.load();
+                assert!(p.rows.iter().all(|r| r.key != commit), "the picker closes, as its Use template does");
+            }
+        }
+    }
+
     /// The automation's `settings press KEY` on a form: its commit key presses the footer's
     /// commit and its Cancel key the footer's Cancel, as the pointer does (windows_shell: the
     /// Cancel keys were no rows any more, and a commit's press landed between its footer's two

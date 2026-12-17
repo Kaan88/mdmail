@@ -937,7 +937,7 @@ pub(super) struct EndedForm { pub name: &'static str, pub commit: &'static str, 
 /// Every Settings form that ends with Cancel and a commit (owner, 2026-12-17), from every page
 /// that has one: the inline editors (a folder, a tag, an address book, a calendar) and the
 /// forms of the server's settings.
-pub(super) const ENDED_FORMS: [EndedForm; 13] = [
+pub(super) const ENDED_FORMS: [EndedForm; 15] = [
     EndedForm { name: "address", commit: "server.ident.save", cancel: "server.ident.cancel" },
     EndedForm { name: "app password", commit: "server.sec.app.create", cancel: "server.sec.app.cancel" },
     EndedForm { name: "API key", commit: "server.sec.key.create", cancel: "server.sec.key.cancel" },
@@ -945,6 +945,8 @@ pub(super) const ENDED_FORMS: [EndedForm; 13] = [
     EndedForm { name: "password", commit: "server.sec.pw.change", cancel: "server.sec.pw.cancel" },
     EndedForm { name: "two-step sign-in", commit: "server.sec.totp.confirm", cancel: "server.sec.totp.cancel" },
     EndedForm { name: "encryption", commit: "server.sec.enc.enable", cancel: "server.sec.enc.cancel" },
+    EndedForm { name: "two-step sign-in off", commit: "server.sec.totp.disable", cancel: "server.sec.totp.cancel" },
+    EndedForm { name: "out-of-office template", commit: "server.vacation.useTemplate", cancel: "vacation.templateCancel" },
     EndedForm { name: "filter", commit: "server.rule.save", cancel: "server.rule.close" },
     EndedForm { name: "template", commit: "server.tpl.create", cancel: "server.tpl.cancel" },
     EndedForm { name: "folder", commit: "server.folder.create", cancel: folders::CANCEL },
@@ -978,6 +980,18 @@ pub(super) fn open_ended_form(name: &str) -> Page {
         "password" => security("server.sec.pw.open"),
         "two-step sign-in" => security("server.sec.totp.start"),
         "encryption" => security("server.sec.enc.pick:k1"),
+        "two-step sign-in off" => {
+            let p = fixture(settings::page::SECURITY);
+            p.srv.as_ref().unwrap().lock().unwrap().sec.otp_enabled = true;
+            srv(&p, "server.sec.totp.manage");
+            p
+        }
+        "out-of-office template" => {
+            let mut p = fixture(settings::page::VACATION);
+            p.load();
+            assert_eq!(p.vacation_action("vacation.templateToggle", None), Some(Act::Redraw));
+            p
+        }
         "filter" => { let p = fixture(settings::page::FILTERS); srv(&p, "server.rule.new"); p }
         "template" => { let p = super::composing::tests::page(); srv(&p, "server.tpl.new"); p }
         "folder" => {
@@ -1122,6 +1136,11 @@ fn m04_a_footers_cancel_and_commit_press_the_forms_own_keys() {
         if form.name == "calendar" {
             assert_eq!(act, Act::Redraw, "nothing typed: the editor closes");
             assert!(!p.calendar_editing());
+        } else if form.name == "out-of-office template" {
+            // the picker is the page's own: its Cancel closes it there
+            assert_eq!(act, Act::Redraw);
+            p.load();
+            assert!(p.row_by_key(p.tab_id(), form.commit).is_none(), "the picker closed");
         } else {
             assert_eq!(act, Act::Button(form.cancel.into()), "{}: Cancel presses the form's Cancel", form.name);
         }
@@ -1347,4 +1366,25 @@ fn a_new_template_saved_again_after_its_create_is_updated_not_created_twice() {
     p.load();
     assert!(p.rows.iter().all(|r| r.key != "server.tpl.create"), "no Save to press again");
     assert_eq!(templates(&store).len(), 1);
+}
+
+/// Review: Out of office's template picker ends with one Cancel, its footer's (Cancel | Use
+/// template), in every window: the toggle above it, which became a second "Cancel" while the
+/// picker was open, is gone until the picker closes, then is "Use template…" again.
+#[test]
+fn the_template_picker_shows_one_cancel() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    for (w, h) in super::window_tests::WINDOWS {
+        let mut p = open_ended_form("out-of-office template");
+        super::window_tests::draw_in_window(&mut p, &mut gfx, w, h, false, &Metrics::DEFAULT);
+        assert!(p.rows.iter().all(|r| r.key != "vacation.templateToggle" && r.text != "Cancel"), "{w}x{h}: a Cancel above the picker");
+        let footer = p.footer_of("server.vacation.useTemplate").unwrap_or_else(|| panic!("{w}x{h}: the picker's footer"));
+        assert_eq!((footer.cancel.as_str(), footer.cancel_text.as_str()), ("vacation.templateCancel", "Cancel"));
+        assert_eq!(p.footer_press("server.vacation.useTemplate", Some(Slot::Cancel)), Some(Act::Redraw));
+        super::window_tests::draw_in_window(&mut p, &mut gfx, w, h, false, &Metrics::DEFAULT);
+        let toggle = p.rows.iter().find(|r| r.key == "vacation.templateToggle").expect("the toggle is back");
+        assert_eq!(toggle.text, "Use template\u{2026}");
+        assert!(p.footer_of("server.vacation.useTemplate").is_none() && p.rows.iter().all(|r| r.key != "server.vacation.useTemplate"));
+    }
 }

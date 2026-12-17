@@ -2255,9 +2255,15 @@ fn form_of_row(key: &str) -> Option<&'static str> {
         _ if field("server.sec.pw.", &["open"]) => "server.sec.pw.change",
         "server.sec.totp.pw" | "server.sec.totp.code" | "server.sec.totp.copy" | "server.sec.totp.confirm" | "server.sec.totp.disable" | "server.sec.totp.cancel" => "server.sec.totp.confirm",
         "server.sec.pk.desc" | "server.sec.pk.key" | "server.sec.pk.add" => "server.sec.pk.add",
+        // encryption at rest: its Turn on… asks first (the window's careful question)
+        "server.sec.enc.append" | "server.sec.enc.spam" | "server.sec.enc.enable" | "server.sec.enc.cancel" => "server.sec.enc.enable",
         "server.sec.client.id" | "server.sec.client.secret" | "server.sec.client.remove-secret" | "server.sec.client.save" => "server.sec.client.save",
-        "server.vacation.subject" | "server.vacation.textBody" | "server.vacation.htmlBody" | "server.vacation.template" | "server.vacation.useTemplate"
-            | "server.vacation.discardMessage" | "server.vacation.saveMessage" | "server.vacation.saveAndSwitch" => "server.vacation.saveMessage",
+        // the template picker's commit is its Use template
+        "server.vacation.template" | "server.vacation.useTemplate" => "server.vacation.useTemplate",
+        // the message and the reply's switch are saved together only by their own button
+        "server.vacation.saveAndSwitch" => "server.vacation.saveAndSwitch",
+        "server.vacation.subject" | "server.vacation.textBody" | "server.vacation.htmlBody"
+            | "server.vacation.discardMessage" | "server.vacation.saveMessage" => "server.vacation.saveMessage",
         "server.vacation.forwardTo" | "server.vacation.forwardSave" | "server.vacation.forwardDiscard" => "server.vacation.forwardSave",
         _ => return None,
     })
@@ -2272,8 +2278,10 @@ fn form_save_now(k: &Cache, form: &'static str) -> Option<&'static str> {
         "server.ident.save" => (k.id_form.is_some() && !k.id_busy).then_some(form),
         // one save at a time (`button`)
         "server.tpl.create" => ((k.tpl_open || !k.tpl_edit.is_empty()) && k.tpl_saving.is_none()).then_some(form),
-        // the reply switched while the message was typed: its Save confirms both, as on the page
-        "server.vacation.saveMessage" => vac_current(k).then(|| if vac_switch_pending(k) { "server.vacation.saveAndSwitch" } else { form }),
+        // the message's own Save: the reply's switch waits for its own button (an explicit choice)
+        "server.vacation.saveMessage" => vac_current(k).then_some(form),
+        "server.vacation.saveAndSwitch" => (vac_current(k) && vac_switch_pending(k)).then_some(form),
+        "server.vacation.useTemplate" => (vac_current(k) && !k.demo).then_some(form),
         "server.vacation.forwardSave" => vac_current(k).then_some(form),
         _ => Some(form),
     }
@@ -2297,6 +2305,9 @@ fn open_forms(cache: &Shared, page: &str) -> Vec<&'static str> {
         if is_open && !known { out.push(save); }
     }
     out.iter_mut().for_each(|f| if *f == MASKED_CREATE { *f = "server.masked.create"; });
+    // Ctrl+S outside the message saves the message alone: the reply's switch goes with it only
+    // by its own button (the leave question's Save still sends both)
+    out.iter_mut().for_each(|f| if *f == "server.vacation.saveAndSwitch" { *f = "server.vacation.saveMessage"; });
     out.into_iter().filter_map(|f| form_save_now(&k, f)).collect()
 }
 

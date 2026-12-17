@@ -253,11 +253,15 @@ impl Page {
         let live = rows.iter().any(|r| r.key == REPLY_ON || r.key == SUBJECT || r.key == USE_TEMPLATE);
         let template_open = self.vacation_view.templates || searching || !live;
         let template_exists = rows.iter().any(|r| r.key == TEMPLATE);
+        let picker_open = self.vacation_view.templates && !searching && rows.iter().any(|r| r.key == USE_TEMPLATE);
         let mut visible = Vec::new();
         for mut row in rows.drain(..) {
             let key = row.key.clone();
             if row.kind == "section" && row.label == "Message" && template_exists {
                 visible.push(row);
+                // the open picker ends with its own Cancel and Use template (its footer): no
+                // second Cancel above it, as a New form has no New while it is open
+                if picker_open { continue; }
                 let button_text = if searching { "Templates" } else if template_open { "Cancel" } else { "Use template…" };
                 visible.push(super::row_of("button", TEMPLATE_TOGGLE.into(), "Message template",
                     "Start from a built-in out-of-office message.", button_text));
@@ -338,7 +342,7 @@ impl Page {
             if row.kind != self.rows[i].kind {
                 let mut rows = self.rows.clone();
                 rows[i] = row;
-                self.set_form_rows(rows);
+                self.set_shown_rows(rows);
             }
         }
         if let Some(i) = self.row_by_key(settings::page::VACATION, PREVIEW_PANEL) {
@@ -351,7 +355,7 @@ impl Page {
                 let mut spaces = Vec::new();
                 append_space(&mut spaces, PREVIEW_PANEL, reserve - 1);
                 rows.splice(i + 1..end, spaces);
-                self.set_form_rows(rows);
+                self.set_shown_rows(rows);
             }
         }
         if let Some(key) = self.vacation_view.pending_focus.take() {
