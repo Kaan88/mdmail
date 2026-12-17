@@ -110,6 +110,11 @@ pub struct Cache {
     /// Bumped whenever the template editor opens (New, a template's Edit) or closes: a save
     /// that finishes later hands its template only to the editor it was started from.
     pub tpl_session: u64,
+    /// A template save went through for the editor and form as they were then (its
+    /// `tpl_session` and `tpl_gen`): the editor holds the template as stored, and the window
+    /// closes it once the page is read again, unless it was typed into meanwhile, a field still
+    /// holds typing or the body's editor is open ([`settle_template_save`]).
+    pub tpl_close_due: Option<(u64, u64)>,
     pub rules: Vec<Value>,
     pub rules_locked: bool,
     pub rules_compact: bool,
@@ -600,6 +605,7 @@ fn fwd_unsaved(k: &Cache) -> bool {
 
 fn clear_tpl_form(k: &mut Cache) {
     k.tpl_open = false;
+    k.tpl_close_due = None;
     k.tpl_old = None;
     k.tpl_gen += 1;
     k.tpl_session += 1;
@@ -2126,7 +2132,17 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             // one save at a time: a second press (or Ctrl+S) while it is on its way would
             // create the template twice
             if k.tpl_saving.is_some() { return None; }
-            if !k.tpl_edit.is_empty() && k.tpl_old.is_none() { return Some(Box::new(|_, k: &Shared| { let e = "This template is no longer in the list; reload and try again.".to_string(); k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) })); }
+            if !k.tpl_edit.is_empty() && k.tpl_old.is_none() {
+                let session = k.tpl_session;
+                return Some(Box::new(move |_, k: &Shared| {
+                    let e = "This template is no longer in the list; reload and try again.".to_string();
+                    // said on the editor it was pressed in; another one open meanwhile keeps its
+                    // own line (the window's status says it)
+                    let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
+                    if k.tpl_session == session { k.tpl_error = e.clone(); }
+                    Err(e)
+                }));
+            }
             (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen, k.tpl_session)
         };
         cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_saving = Some(generation);
@@ -2139,13 +2155,14 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             if k.tpl_saving == Some(generation) { k.tpl_saving = None; }
             let same_editor = k.tpl_session == session;
             match res {
-                // the form still holds what was saved: the editor closes, as a filter's does
-                Ok(_) if same_editor && k.tpl_gen == generation => { clear_tpl_form(&mut k); Ok(()) }
-                // the template changed while it was saved (typed in, still being typed: the
-                // page counts that too, `template_typed`), the editor kept open: it is now the
-                // template as stored. A new one becomes that template, so its next Save updates
-                // it rather than creating a second; an edited one checks its next Save against
-                // this save, not against the copy it was opened with
+                // the editor is now the template as stored. A new one becomes that template, so
+                // its next Save updates it rather than creating a second; an edited one checks
+                // its next Save against this save, not against the copy it was opened with.
+                // Whether it closes (as a filter's does) is the window's to decide once the page
+                // is read again, against the editor as it is then (`settle_template_save`):
+                // typing between this answer and that read, a field still being typed in and
+                // the body's own editor keep it open (closing it here dropped them). Changed
+                // while it was saved (`template_typed`): it stays open, nothing to decide.
                 Ok(saved) if same_editor && match &old {
                     None => k.tpl_open && k.tpl_edit.is_empty(),
                     Some(_) => saved["id"].as_str().is_some_and(|id| k.tpl_edit == id),
@@ -2156,12 +2173,18 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
                         Some(t) => *t = saved,
                         None => k.templates.push(saved),
                     }
+                    k.tpl_close_due = (k.tpl_gen == generation).then_some((session, generation));
                     Ok(())
                 }
                 // another editor is open meanwhile (this one closed, another template or a new
                 // one opened): it stays as it is
                 Ok(_) => Ok(()),
-                Err(e) => { k.tpl_error = e.clone(); Err(e) }
+                // the failure is said on its own editor; another one open meanwhile keeps its
+                // own line, and the window's status says it (`JobWords::SAVE`: Not saved: …)
+                Err(e) => {
+                    if same_editor { k.tpl_error = e.clone(); }
+                    Err(e)
+                }
             }
         }));
     }
@@ -2341,6 +2364,19 @@ fn open_forms(cache: &Shared, page: &str) -> Vec<&'static str> {
 /// the caret is in the field): a save on its way leaves the editor open, as for typing it has.
 pub fn template_typed(cache: &Shared) {
     cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_gen += 1;
+}
+
+/// A template's save went through and the page was read again (on the window's thread, after
+/// the save's job and its read): the editor closes, as a filter's does, only when it is still
+/// the one saved, nothing reached its form since, and `editing` is false (the page holds typing
+/// in one of its fields, or the body's own editor is open, its typing in that editor alone).
+/// Otherwise it stays open as the template stored, its typing kept. Answers whether it closed.
+pub fn settle_template_save(cache: &Shared, editing: bool) -> bool {
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((session, generation)) = k.tpl_close_due.take() else { return false };
+    if editing || k.tpl_session != session || k.tpl_gen != generation || tpl_dirty(&k) { return false; }
+    clear_tpl_form(&mut k);
+    true
 }
 
 /// A template's save on its way (`tpl_saving`), over when its job ends or is dropped without
@@ -4017,6 +4053,9 @@ mod tests {
         button("server.tpl.create", &shared).expect("the template's Save")(&c, &shared).unwrap();
         assert!(log.lock().unwrap().iter().any(|(m, _)| m == "Mailbox/set"));
         assert!(!unsaved(&shared));
+        // the window's step once the page was read again: nothing typed, it closes
+        assert!(settle_template_save(&shared, false));
+        assert!(!shared.lock().unwrap().tpl_open && !unsaved(&shared));
         // an edit opened unchanged is nothing; typed into, Discard drops it and closes the form
         shared.lock().unwrap().templates = vec![json!({"id": "t1", "name": "Weekly", "subject": "Status", "body": "Hello"})];
         button("server.tpl.edit:t1", &shared);

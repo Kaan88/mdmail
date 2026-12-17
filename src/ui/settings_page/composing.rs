@@ -19,6 +19,8 @@ pub(super) const NEW: &str = "server.tpl.new";
 pub(super) const EDITOR_HEADING: &str = "server.tpl.heading";
 /// The editor's Cancel (its ×, Escape and the unsaved question go through it).
 pub(super) const CANCEL: &str = "server.tpl.cancel";
+/// The template's body: a multi-line row, typed in its own editor (`Lines`).
+pub(super) const BODY: &str = "server.tpl.body";
 pub(super) const EMPTY: &str = "No templates yet.";
 pub(super) const UNAVAILABLE: &str = "This server keeps no metadata. Templates require Stalwart 1.0 or later.";
 pub(super) const SIGNED_OUT: &str = "Sign in to manage templates.";

@@ -907,6 +907,9 @@ impl Shell {
                     Err(e) if e.starts_with("Not saved:") => Status::error(e),
                     Err(e) => Status::error(format!("{}: {e}", words.failed)),
                 };
+                // a template saved: its editor closes now that the page was read again, unless
+                // it holds typing (`settle_template_save`)
+                sh.settings_settle_template();
                 if let Some(p) = sh.settings_page.as_mut() {
                     // the save's own editor, matched by its token on whatever page is shown
                     if let Some((text, save)) = script {
@@ -931,6 +934,14 @@ impl Shell {
                 cx.request_redraw_all();
             });
         });
+    }
+
+    /// A Settings job's answer landed after the page was read again: a template whose save went
+    /// through closes its editor, unless the editor holds typing its form has not taken (a
+    /// field being typed in, the body's own editor open). True when it closed.
+    pub(super) fn settings_settle_template(&mut self) -> bool {
+        let editing = self.settings_page.as_ref().is_some_and(Page::template_editor_busy);
+        crate::server_settings::settle_template_save(&self.srv, editing)
     }
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
@@ -3133,6 +3144,34 @@ mod tests {
     }
 
     /// A shell in Settings on Out of office, the reply read into the server cache.
+    /// Review round 6, B1: the window closes a saved template's editor only after the page was
+    /// read again, and not while it holds typing (`settings_settle_template`, after the job).
+    #[test]
+    fn b1_the_window_closes_a_saved_template_only_without_typing() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let server = || crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    let m = c[0].as_str().unwrap_or("");
+                    json!([m, if m == "Mailbox/get" { json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}) } else { json!({"updated": {"mb1": null}}) }, c[2]])
+                }).collect())
+            });
+        for typing in [true, false] {
+            let mut page = sp::test_pages::ended_form("template");
+            let cache = page.srv.clone().unwrap();
+            assert!(crate::server_settings::edit("server.tpl.name", &json!("Weekly"), &cache).is_none());
+            page.load();
+            let mut sh = shell_showing(page);
+            sh.srv = cache.clone();
+            crate::server_settings::button("server.tpl.create", &cache).expect("the Save")(&server(), &cache).expect("created");
+            if typing { sp::test_pages::type_into(sh.settings_page.as_mut().unwrap(), "server.tpl.subject", "Status"); }
+            assert_eq!(sh.settings_settle_template(), !typing, "typing={typing}");
+            let k = cache.lock().unwrap();
+            assert_eq!(k.tpl_open, typing, "typing={typing}");
+        }
+    }
+
     fn shell_on_the_reply() -> super::Shell {
         use super::*;
         let mut shell = Shell::new(true);

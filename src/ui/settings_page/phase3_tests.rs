@@ -747,6 +747,13 @@ fn template_server() -> crate::jmap::Client {
         })
 }
 
+/// The window's step once a save's job ended and the page was read again
+/// (`Shell::settings_settle_template`): a template saved closes its editor unless the page
+/// holds typing for it. True when it closed.
+fn settle(p: &Page) -> bool {
+    crate::server_settings::settle_template_save(p.srv.as_ref().unwrap(), p.template_editor_busy())
+}
+
 /// Presses `key` on the server page as the window does for a press with no server job.
 fn press_local(p: &mut Page, key: &str) {
     assert!(crate::server_settings::button(key, p.srv.as_ref().unwrap()).is_none(), "{key} changes only the page");
@@ -795,6 +802,7 @@ fn s2_s6_a_template_opened_from_a_search_comes_back_to_it() {
     apply_queued(&mut p);
     let job = crate::server_settings::button("server.tpl.create", &cache).expect("the template's Save");
     job(&template_server(), &cache).expect("saved");
+    assert!(settle(&p), "nothing typed since: it closes once the page was read again");
     p.load();
     assert!(!p.template_editor_open());
     assert_eq!(p.query, "follow-up", "a saved template returns to the result");
@@ -1367,6 +1375,7 @@ fn a_new_template_saved_again_after_its_create_is_updated_not_created_twice() {
     assert_eq!(after[0]["subject"], "Status for {{date}}", "the second Save wrote the change");
     let set = ("Mailbox/set".to_string(), vec![id.clone()]);
     assert_eq!(store.lock().unwrap().sets, [set.clone(), set], "two writes of the one id: the create, then the update");
+    assert!(settle(&p), "the window closes it once the page was read again");
     assert!(!cache.lock().unwrap().tpl_open && cache.lock().unwrap().tpl_edit.is_empty(), "saved unchanged: the editor closed");
 
     // unchanged while it was created: the editor closes at once, nothing left to save again
@@ -1378,6 +1387,7 @@ fn a_new_template_saved_again_after_its_create_is_updated_not_created_twice() {
     p.key(&KeyName::Char('s'), ctrl(), None);
     apply_queued(&mut p);
     crate::server_settings::button("server.tpl.create", &cache).expect("Save")(&server, &cache).expect("created");
+    assert!(settle(&p), "the window closes it once the page was read again");
     assert!(!cache.lock().unwrap().tpl_open && cache.lock().unwrap().tpl_edit.is_empty(), "the editor closed");
     // a Save pressed again (the window's stale press) runs, if it is a job at all: still one template
     if let Some(again) = crate::server_settings::button("server.tpl.create", &cache) { let _ = again(&server, &cache); }
@@ -1582,4 +1592,165 @@ fn closing_an_editor_opened_from_a_search_focuses_its_own_result() {
     press_local(&mut p, composing::CANCEL);
     paint(&mut p);
     assert_eq!(focused_key(&p), first, "the first match");
+}
+
+/// The template store holding template t1, and the Composing page editing it with its subject
+/// changed and its Save pressed: the save's job (not run yet).
+fn t1_saving() -> (Page, crate::server_settings::Shared, crate::jmap::Client, std::sync::Arc<std::sync::Mutex<TemplateServer>>, crate::security::Job) {
+    let (server, store) = template_store();
+    let stored = json!({"id": "t1", "name": "Project follow-up", "subject": "Follow-up on {{project}}", "category": "Work", "body": "Hi",
+        "createdAt": "2026-12-01T09:00:00Z", "updatedAt": "2026-12-01T09:00:00Z"});
+    store.lock().unwrap().meta.insert("org.bulwarkmail.template.t1".into(), stored.clone());
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    cache.lock().unwrap().templates = vec![stored];
+    p.load();
+    press_local(&mut p, "server.tpl.edit:t1");
+    type_into(&mut p, "server.tpl.subject", "Follow-up: {{project}}");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    let save = crate::server_settings::button("server.tpl.create", &cache).expect("the Save");
+    (p, cache, server, store, save)
+}
+
+/// The stored t1, as the server has it now.
+fn stored_t1(store: &std::sync::Mutex<TemplateServer>) -> Value { store.lock().unwrap().meta["org.bulwarkmail.template.t1"].clone() }
+
+/// Review round 6, B1: typing in the template editor after its save went through and before
+/// the page was read again (the window's refresh after the write) is kept: the editor stays
+/// open as the template stored, with the typing that reached its form and the typing still in
+/// a field, and its next Save writes both. The job used to close the editor at once: the
+/// typing then went into a closed form and the refresh dropped the editor and its text.
+#[test]
+fn b1_typing_between_a_template_save_and_the_pages_refresh_is_kept() {
+    let _scope = settings::CacheScope::new();
+    let (mut p, cache, server, store, save) = t1_saving();
+    // the write went through (the job), and before the read that follows it on the queue:
+    save(&server, &cache).expect("saved");
+    assert_eq!(stored_t1(&store)["subject"], "Follow-up: {{project}}");
+    // a field typed and left (its text reaches the form), another still being typed in
+    type_into(&mut p, "server.tpl.category", "Clients");
+    apply_queued(&mut p);
+    type_into(&mut p, "server.tpl.to", "team@example.com");
+    assert!(p.pending.as_ref().is_some_and(|t| t.key == "server.tpl.to"), "still in its field");
+    // the read of the page after the write (`queue_settings_write`'s `load_parts`)
+    crate::server_settings::load("composing", &server, &cache);
+    // then the job's answer on the window's thread
+    assert!(!settle(&p), "typed since its save: the editor stays");
+    p.load();
+    assert!(p.template_editor_open());
+    {
+        let k = cache.lock().unwrap();
+        assert_eq!(k.tpl_edit, "t1", "still t1's editor");
+        assert_eq!(k.tpl_category, "Clients", "the typing that reached the form");
+    }
+    let text = |p: &Page, key: &str| p.rows.iter().find(|r| r.key == key).map(|r| r.text.clone());
+    assert_eq!(text(&p, "server.tpl.name").as_deref(), Some("Project follow-up"));
+    assert_eq!(text(&p, "server.tpl.to").as_deref(), Some("team@example.com"), "the typing still in its field");
+    assert!(crate::server_settings::unsaved_forms(&cache).iter().any(|f| f.save == "server.tpl.create"), "asked about before leaving");
+    // its next Save writes both, as an update of t1 (checked against the save before)
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    crate::server_settings::button("server.tpl.create", &cache).expect("the second Save")(&server, &cache).expect("updated");
+    let t1 = stored_t1(&store);
+    assert_eq!((t1["category"].as_str(), t1["defaultRecipients"]["to"].clone()), (Some("Clients"), json!(["team@example.com"])), "{t1}");
+
+    // nothing typed between the save and the read: the editor closes then
+    let (p, cache, server, _store, save) = t1_saving();
+    save(&server, &cache).expect("saved");
+    assert!(cache.lock().unwrap().tpl_edit == "t1", "open until the page was read again");
+    crate::server_settings::load("composing", &server, &cache);
+    assert!(settle(&p), "closed after the read");
+    assert!(cache.lock().unwrap().tpl_edit.is_empty());
+}
+
+/// Review round 6, B1: the body's own editor (its typing stays in that editor, not the form)
+/// open while the template's save goes through keeps the editor open: its Done then puts the
+/// text in the form (it said "the row is no longer on this page" once the save had closed the
+/// form under it), and the next Save writes it.
+#[test]
+fn b1_the_body_editor_open_while_its_template_saves_keeps_its_text() {
+    let _scope = settings::CacheScope::new();
+    let (mut p, cache, server, store, save) = t1_saving();
+    // the body opens in its own editor and is typed in, by its text area
+    let body = p.row_by_key(settings::page::COMPOSING, composing::BODY).expect("the body row");
+    p.open_lines(body);
+    let typed = "Hi {{recipient_name}},\nhere is the update.";
+    {
+        let l = p.lines.as_mut().expect("the body's editor");
+        assert_eq!(l.key, composing::BODY);
+        l.area.select_all();
+        assert!(l.area.insert(typed));
+        assert!(l.dirty());
+    }
+    assert_eq!(cache.lock().unwrap().tpl_body, "Hi", "in the editor alone");
+    // the save goes through, the page is read again, the answer lands
+    save(&server, &cache).expect("saved");
+    crate::server_settings::load("composing", &server, &cache);
+    assert!(!settle(&p), "the body's editor is open: the template's stays");
+    p.load();
+    assert!(p.template_editor_open() && p.lines.as_ref().is_some_and(|l| l.area.text() == typed));
+    // Done puts the text in the form
+    match p.close_lines(true) {
+        Act::Server(key, value) => { crate::server_settings::edit(&key, &value, &cache); }
+        other => panic!("Done did not reach the form: {other:?}"),
+    }
+    assert!(p.lines.is_none());
+    assert_eq!(cache.lock().unwrap().tpl_body, typed);
+    assert!(crate::server_settings::unsaved_forms(&cache).iter().any(|f| f.save == "server.tpl.create"));
+    // and its Save writes it
+    p.load();
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    crate::server_settings::button("server.tpl.create", &cache).expect("the second Save")(&server, &cache).expect("updated");
+    assert_eq!(stored_t1(&store)["body"], typed);
+
+    // put aside on another page, the body's editor keeps its template open too
+    let (mut p, cache, server, _store, save) = t1_saving();
+    let body = p.row_by_key(settings::page::COMPOSING, composing::BODY).unwrap();
+    p.open_lines(body);
+    p.lines.as_mut().unwrap().area.insert(" there");
+    assert!(p.open_id(settings::page::GENERAL));
+    assert!(p.lines.is_none() && p.drafts.iter().any(|d| d.key == composing::BODY), "put aside");
+    save(&server, &cache).expect("saved");
+    assert!(!settle(&p), "its draft keeps the template open");
+    assert_eq!(cache.lock().unwrap().tpl_edit, "t1");
+}
+
+/// Review round 6, S1: a template save that fails says so on the editor it was pressed in only:
+/// another editor open meanwhile keeps its own line clear (the failure goes to the window's
+/// status line as "Not saved: …", `JobWords::SAVE`).
+#[test]
+fn s1_a_failed_template_save_is_said_only_on_its_own_editor() {
+    let _scope = settings::CacheScope::new();
+    let refusing = || crate::jmap::Client::fake("https://mail.example.test", "A",
+        &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], |_| Err("Connection closed".into()));
+    // its own editor: the reason on it
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    press_local(&mut p, "server.tpl.edit:t1");
+    type_into(&mut p, "server.tpl.subject", "Changed");
+    p.key(&KeyName::Char('s'), ctrl(), None);
+    apply_queued(&mut p);
+    let failed = crate::server_settings::button("server.tpl.create", &cache).expect("the Save")(&refusing(), &cache);
+    assert!(failed.is_err());
+    assert!(!cache.lock().unwrap().tpl_error.is_empty(), "said on its editor");
+    // another editor opened meanwhile (closed, a New template): its line stays clear
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    press_local(&mut p, "server.tpl.edit:t1");
+    type_into(&mut p, "server.tpl.subject", "Changed");
+    p.key(&KeyName::Char('s'), ctrl(), None);
+    apply_queued(&mut p);
+    let save = crate::server_settings::button("server.tpl.create", &cache).expect("the Save");
+    press_local(&mut p, composing::CANCEL);
+    press_local(&mut p, composing::NEW);
+    type_into(&mut p, "server.tpl.name", "Second");
+    apply_queued(&mut p);
+    let failed = save(&refusing(), &cache);
+    assert!(failed.as_ref().is_err_and(|e| !e.is_empty()), "the window says it: {failed:?}");
+    assert_eq!(crate::server_settings::JobWords::of("server.tpl.create").failed, "Not saved");
+    let k = cache.lock().unwrap();
+    assert!(k.tpl_error.is_empty(), "not on the other editor: {:?}", k.tpl_error);
+    assert_eq!(k.tpl_name, "Second");
 }

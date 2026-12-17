@@ -1283,6 +1283,17 @@ impl Page {
         self.tab_id() == settings::page::COMPOSING && self.rows.iter().any(|r| r.key == composing::EDITOR_HEADING)
     }
 
+    /// The template editor holds typing its form has not taken yet: a field still being typed
+    /// in (or its typing queued for the window), or the body's own editor open, shown or put
+    /// aside (its typing stays in that editor until its Done). A save that went through then
+    /// leaves the editor open (`server_settings::settle_template_save`).
+    pub(in crate::ui) fn template_editor_busy(&self) -> bool {
+        let template = |key: &str| key.starts_with("server.tpl.");
+        self.pending.as_ref().is_some_and(|t| template(&t.key))
+            || self.deferred.iter().any(|a| matches!(a, Act::Server(key, _) if template(key)))
+            || self.lines.iter().chain(self.drafts.iter()).any(|l| l.key == composing::BODY)
+    }
+
     /// The row of page `id` a dedicated editor opening now was opened from.
     fn dedicated_editor_opener(&self, id: &str) -> Option<String> {
         let k = self.srv.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
