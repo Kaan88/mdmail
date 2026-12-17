@@ -1051,17 +1051,43 @@ fn a_filter_warning_wraps_with_its_fix_under_it() {
             let case = format!("{w}x{h} {font}");
             let extra = page.warning_extra(&rule);
             assert_eq!(extra > 0, layout.stacked, "{case}: a wrapped warning has spaces of its own");
-            let warning_row = i + usize::from(rule.filter_summary.is_some()) + 1 + extra;
+            // a name too long for its line wraps into spaces of its own, above the summary and
+            // the warning (`filter_name_rows`), as the card lays them out
+            let names = page.filter_name_extra(&rule);
+            let warning_row = i + usize::from(rule.filter_summary.is_some()) + 1 + extra + names;
             scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, warning_row);
-            let head = page.row_rect_of(i).unwrap();
-            let top = if rule.filter_summary.is_some() { head.bottom() + 40.0 } else { head.bottom() + 2.0 };
+            // the banner's top, under the card's head, its name's spaces and its summary
+            let banner_top = |page: &Page| {
+                let head = page.row_rect_of(i).unwrap().bottom() + names as f32 * page.filter_space_pitch();
+                if rule.filter_summary.is_some() { head + 40.0 } else { head + 2.0 }
+            };
+            let top = banner_top(&page);
             let room = page.row_rect_of(warning_row).unwrap().bottom() - top - 8.0;
             assert!(room + 0.5 >= layout.height, "{case}: the banner has {room} px for {} px", layout.height);
             if layout.stacked {
                 stacked += 1;
-                // Move above it, in the accent, on the banner's last line
-                let band = scale_rect(Rect::new(col.x + 20.0, top + layout.height - 22.0, 120.0, 18.0), page.zoom);
-                assert!(super::tests::rect_has_rgb(&bmp, w, h, band, pal.accent, 40), "{case}: Move above it under the warning");
+                // Move above it, in the accent, on the banner's last line, in view: the band is
+                // inside the banner, so no other text can lend it the accent's colour (a band
+                // above the body once passed on the ClearType fringes of the page's black title).
+                // The spaces come in whole rows, so the banner can end well above its last space:
+                // the line itself is scrolled into view.
+                let body = page.form.body_rect();
+                let line_at = |top: f32| Rect::new(col.x + 20.0, top + layout.height - 22.0, 120.0_f32.min(col.w - 40.0), 18.0);
+                let line = line_at(top);
+                if line.y < body.y || line.bottom() > body.bottom() {
+                    let dy = if line.y < body.y { line.y - body.y - 8.0 } else { line.bottom() - body.bottom() + 8.0 };
+                    page.form.wheel(body.cx(), body.cy(), dy);
+                    paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+                }
+                let top = banner_top(&page);
+                let note = Rect::new(col.x + 10.0, top, col.w - 20.0, layout.height);
+                let line = line_at(top);
+                let body = page.form.body_rect();
+                assert!(line.y >= body.y && line.bottom() <= body.bottom(), "{case}: Move above it's line {line:?} is in view in {body:?}");
+                let fix = page.filter_fix_rect(i).expect("Move above it is drawn");
+                assert!((fix.bottom() - (note.bottom() - 5.0)).abs() < 0.5 && fix.x >= note.x && fix.right() <= note.right(),
+                    "{case}: Move above it ({fix:?}) is pressed on the banner's last line ({note:?})");
+                assert!(super::tests::rect_has_rgb(&bmp, w, h, scale_rect(line, page.zoom), pal.accent, 40), "{case}: Move above it under the warning");
             }
         }
     }
