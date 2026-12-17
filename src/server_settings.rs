@@ -107,6 +107,9 @@ pub struct Cache {
     /// The template form's Save is on its way, for the form as it was then (`tpl_gen`); its
     /// answer clears this, and typing after it counts as unsaved again.
     pub tpl_saving: Option<u64>,
+    /// Bumped whenever the template editor opens (New, a template's Edit) or closes: a save
+    /// that finishes later hands its template only to the editor it was started from.
+    pub tpl_session: u64,
     pub rules: Vec<Value>,
     pub rules_locked: bool,
     pub rules_compact: bool,
@@ -599,6 +602,7 @@ fn clear_tpl_form(k: &mut Cache) {
     k.tpl_open = false;
     k.tpl_old = None;
     k.tpl_gen += 1;
+    k.tpl_session += 1;
     k.tpl_edit.clear(); k.tpl_name.clear(); k.tpl_subject.clear(); k.tpl_body.clear(); k.tpl_category.clear();
     k.tpl_to.clear(); k.tpl_cc.clear(); k.tpl_bcc.clear(); k.tpl_html = false; k.tpl_fav = false; k.tpl_error.clear();
 }
@@ -2090,7 +2094,9 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
     }
     // the New template form opens on this page only (nothing goes to the server)
     if key == "server.tpl.new" {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_open = true;
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !k.tpl_open { k.tpl_session += 1; }
+        k.tpl_open = true;
         return None;
     }
     if key == "server.tpl.cancel" {
@@ -2106,6 +2112,7 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             let f = crate::templates::fields_of(&t);
             k.tpl_edit = id.to_string();
             k.tpl_gen += 1;
+            k.tpl_session += 1;
             (k.tpl_name, k.tpl_subject, k.tpl_body, k.tpl_category, k.tpl_html, k.tpl_fav) = (f.name, f.subject, f.body, f.category, f.html, f.favorite);
             (k.tpl_to, k.tpl_cc, k.tpl_bcc) = (f.to.join(", "), f.cc.join(", "), f.bcc.join(", "));
             k.tpl_error.clear();
@@ -2114,13 +2121,13 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         return None;
     }
     if key == "server.tpl.create" {
-        let (old, f, generation) = {
+        let (old, f, generation, session) = {
             let k = cache.lock().unwrap_or_else(|e| e.into_inner());
             // one save at a time: a second press (or Ctrl+S) while it is on its way would
             // create the template twice
             if k.tpl_saving.is_some() { return None; }
             if !k.tpl_edit.is_empty() && k.tpl_old.is_none() { return Some(Box::new(|_, k: &Shared| { let e = "This template is no longer in the list; reload and try again.".to_string(); k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) })); }
-            (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen)
+            (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen, k.tpl_session)
         };
         cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_saving = Some(generation);
         let saving = TemplateSave { cache: cache.clone(), generation };
@@ -2130,19 +2137,29 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             let res = crate::templates::save(c, old.as_ref(), &f);
             let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
             if k.tpl_saving == Some(generation) { k.tpl_saving = None; }
+            let same_editor = k.tpl_session == session;
             match res {
                 // the form still holds what was saved: the editor closes, as a filter's does
-                Ok(_) if k.tpl_gen == generation => { clear_tpl_form(&mut k); Ok(()) }
-                // a new template changed while it was being created (the editor kept open): the
-                // form is now that template's, so its next Save updates it rather than creating
-                // a second one
-                Ok(saved) if old.is_none() && k.tpl_open && k.tpl_edit.is_empty() => {
+                Ok(_) if same_editor && k.tpl_gen == generation => { clear_tpl_form(&mut k); Ok(()) }
+                // the template changed while it was saved (typed in, still being typed: the
+                // page counts that too, `template_typed`), the editor kept open: it is now the
+                // template as stored. A new one becomes that template, so its next Save updates
+                // it rather than creating a second; an edited one checks its next Save against
+                // this save, not against the copy it was opened with
+                Ok(saved) if same_editor && match &old {
+                    None => k.tpl_open && k.tpl_edit.is_empty(),
+                    Some(_) => saved["id"].as_str().is_some_and(|id| k.tpl_edit == id),
+                } => {
                     k.tpl_edit = saved["id"].as_str().unwrap_or_default().to_string();
                     k.tpl_old = Some(saved.clone());
-                    if !k.templates.iter().any(|t| t["id"] == saved["id"]) { k.templates.push(saved); }
+                    match k.templates.iter_mut().find(|t| t["id"] == saved["id"]) {
+                        Some(t) => *t = saved,
+                        None => k.templates.push(saved),
+                    }
                     Ok(())
                 }
-                // the user moved to another template meanwhile: its form stays as it is
+                // another editor is open meanwhile (this one closed, another template or a new
+                // one opened): it stays as it is
                 Ok(_) => Ok(()),
                 Err(e) => { k.tpl_error = e.clone(); Err(e) }
             }
@@ -2318,6 +2335,12 @@ fn open_forms(cache: &Shared, page: &str) -> Vec<&'static str> {
     // by its own button (the leave question's Save still sends both)
     out.iter_mut().for_each(|f| if *f == "server.vacation.saveAndSwitch" { *f = "server.vacation.saveMessage"; });
     out.into_iter().filter_map(|f| form_save_now(&k, f)).collect()
+}
+
+/// Typing in the template editor that has not reached the form yet (the page holds it while
+/// the caret is in the field): a save on its way leaves the editor open, as for typing it has.
+pub fn template_typed(cache: &Shared) {
+    cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_gen += 1;
 }
 
 /// A template's save on its way (`tpl_saving`), over when its job ends or is dropped without

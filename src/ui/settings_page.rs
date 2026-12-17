@@ -3013,6 +3013,11 @@ impl Page {
                 }
                 if key == account::SEARCH_FOLDERS { return self.apply(id, FormValue::Text(t)); }
                 if self.tab_id() == settings::page::CONTACTS { return self.apply(id, FormValue::Text(t)); }
+                // a template's typing not applied yet is a change to the form as well: a save
+                // on its way then keeps the editor open (its answer would close it, dropping it)
+                if key.starts_with("server.tpl.") {
+                    if let Some(cache) = &self.srv { crate::server_settings::template_typed(cache); }
+                }
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 self.update_security_create();
                 Act::Redraw
