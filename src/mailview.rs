@@ -227,7 +227,9 @@ var de=gDE.call(d);if(gSW.call(de)>gCW.call(de)+1)h+=Math.max(0,gCH.call(f)-gCH.
 // (the slot is placed on whole device pixels and can come out a pixel short of it)
 var over=content?0:gSH.call(de)-gCH.call(de);if(over>0)h=Math.max(h,Math.max(asked,gCH.call(f))+over);
 return Math.ceil(h)}catch(e){return 0}}
-// wider than the view (a fixed-width newsletter): the reader gives it its full width
+// only the vertical position is synced (the reader scrolls a conversation's page): the page's own sideways pan stays
+function vTo(f,y){var e=gDE.call(f.contentDocument);f.contentWindow.scrollTo(gSL.call(e)||0,y)}
+// wider than the view (a fixed-width newsletter): the reader gives it the card's inner width in a conversation, its full width otherwise
 function wide(f){try{var e=gDE.call(f.contentDocument);return gSW.call(e)>gCW.call(e)+1?1:0}catch(e){return 0}}
 // the page's own background (posted with ready: the ground of a layer's slot, win_layer.rs): the
 // body's, else the root's, else the frame's own (the colour the app asked for)
@@ -328,7 +330,7 @@ var r=b.getBoundingClientRect(),p=gBCR.call(b._pre);if(r.width<20||r.width>140||
 return r.left>=p.left&&r.right<=p.right&&r.top>=p.top&&r.top<p.bottom&&(r.bottom<=p.bottom||p.height<r.height+6)&&blockShows(b._pre)}catch(e){return false}}
 addEventListener('resize',function(){if(cbox)requestAnimationFrame(codePlace)});
 // a conversation's page has no vertical scrollbar of its own (the reader scrolls it) and stands where at() put it
-function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');f.contentWindow.scrollTo(0,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
+function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');vTo(f,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
 // a new show: the message on screen goes from view at once (and the frames still fading out
 // under it), so nothing of it shows while the next one lays out or fades in. The next one fades
 // in from the page's own ground, never over the message before (fix/reader-open-flash); the
@@ -360,7 +362,7 @@ else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
-at:function(y,keep){tipHide();atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
+at:function(y,keep){tipHide();atY=y;if(!cur||!conv)return;try{vTo(cur,y)}catch(e){}
 var f=cur;if(keep){f._keepAnch=1;f._af=0}else{f._keepAnch=0;if(y<=1){f._anch=null}else{if(!f._anch)f._anch=capAnch(f.contentDocument);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)})}}}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
 // the same message shown again (images allowed, new colours, a conversation's fill): the frame on
@@ -829,11 +831,11 @@ pub(crate) fn has_remote_stylesheet(html: &str) -> bool {
 
 /// One attribute of a start tag as written: its lowercase name, where it starts and ends (value
 /// included) and where its name ends.
-struct TagAttr { name: String, start: usize, name_end: usize, end: usize }
+pub(crate) struct TagAttr { pub(crate) name: String, pub(crate) start: usize, pub(crate) name_end: usize, pub(crate) end: usize }
 
 impl TagAttr {
     /// The value without its quotes (empty for none), as written.
-    fn value<'a>(&self, html: &'a str) -> &'a str {
+    pub(crate) fn value<'a>(&self, html: &'a str) -> &'a str {
         let rest = html[self.name_end..self.end].trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
         let Some(v) = rest.strip_prefix('=') else { return "" };
         let v = v.trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
@@ -847,7 +849,7 @@ impl TagAttr {
 /// The attributes of the start tag whose name ends at `from`, split as the HTML tokenizer does
 /// (as `sanitize_pass` does), and the index of the `>` that ends the tag. `None` when the text
 /// ends first.
-fn tag_attrs(s: &str, from: usize) -> Option<(Vec<TagAttr>, usize)> {
+pub(crate) fn tag_attrs(s: &str, from: usize) -> Option<(Vec<TagAttr>, usize)> {
     let b = s.as_bytes();
     let mut attrs = Vec::new();
     let mut p = from;
@@ -2101,6 +2103,15 @@ mod blocked_image_tests {
 #[cfg(test)]
 mod gtk_post_tests {
     use super::{stamp_post, PLAIN_POST, SHELL_JS};
+
+    #[test]
+    fn syncing_the_vertical_position_keeps_the_pages_sideways_pan() {
+        // a wide page in a conversation is panned sideways by the user; the reader's vertical sync
+        // (`at`, `ov`) must not snap it back to 0
+        assert!(SHELL_JS.contains("function vTo(f,y){var e=gDE.call(f.contentDocument);f.contentWindow.scrollTo(gSL.call(e)||0,y)}"));
+        assert!(SHELL_JS.contains("vTo(f,atY)") && SHELL_JS.contains("vTo(cur,y)"));
+        assert!(!SHELL_JS.contains("scrollTo(0,y)") && !SHELL_JS.contains("scrollTo(0,atY)"));
+    }
 
     #[test]
     fn both_shell_scripts_post_with_the_token_on_linux() {
