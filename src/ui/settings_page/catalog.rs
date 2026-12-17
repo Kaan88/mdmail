@@ -665,9 +665,10 @@ pub(super) fn section_id(page_id: &str, row: &SettingRow) -> String {
         return super::account::DETAILS.into();
     }
     if page_id == settings::page::CALENDAR
-        && (row.kind == "calendar-heading"
+        && (row.key == "calendar.your-calendars"
             || row.key == "calendar.new"
-            || matches!(row.label.as_str(), "Calendars" | "Your calendars"))
+            || matches!(row.label.as_str(), "Calendars" | "Your calendars")
+            || row.label.starts_with("Your calendars  \u{b7}  "))
     {
         return "calendar.your-calendars".into();
     }

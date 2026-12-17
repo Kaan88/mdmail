@@ -46,7 +46,7 @@ pub(crate) fn rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
     if k.vac_off_failed && v["isEnabled"] != true && f.includes_vacation {
         // switching off reached the server, but the filters script still includes its vacation
         // script (an edit not written yet is not a failure: the script still has it until then)
-        out.push(row("button", "server.vacation.retry", "Still running", "The reply is off here, but the filters script still sends it: switching it off there did not go through. It is tried again with your next change.", "Try again", false));
+        out.push(row("button", "server.vacation.retry", "Still running", "The reply is off here, but the filters script still sends it: switching it off there did not go through. It is tried again with your next change.", "Retry", false));
     }
     if f.not_running {
         out.push(row("value", "", "Not running yet", "Forwarding or reply recipients are stored, but the server's own vacation script took over. Switch the reply off and on to set it right.", "", false));
@@ -253,11 +253,15 @@ impl Page {
         let live = rows.iter().any(|r| r.key == REPLY_ON || r.key == SUBJECT || r.key == USE_TEMPLATE);
         let template_open = self.vacation_view.templates || searching || !live;
         let template_exists = rows.iter().any(|r| r.key == TEMPLATE);
+        let picker_open = self.vacation_view.templates && !searching && rows.iter().any(|r| r.key == USE_TEMPLATE);
         let mut visible = Vec::new();
         for mut row in rows.drain(..) {
             let key = row.key.clone();
             if row.kind == "section" && row.label == "Message" && template_exists {
                 visible.push(row);
+                // the open picker ends with its own Cancel and Use template (its footer): no
+                // second Cancel above it, as a New form has no New while it is open
+                if picker_open { continue; }
                 let button_text = if searching { "Templates" } else if template_open { "Cancel" } else { "Use template…" };
                 visible.push(super::row_of("button", TEMPLATE_TOGGLE.into(), "Message template",
                     "Start from a built-in out-of-office message.", button_text));
@@ -320,6 +324,32 @@ impl Page {
         }
     }
 
+    /// The out-of-office message holds edits not saved (its subject or text typed, in its
+    /// fields or in the text's open editor): Use template, pressed or by Ctrl+S, asks before it
+    /// replaces them (Replace / Cancel).
+    pub(crate) fn vacation_message_changed(&self) -> bool {
+        self.lines.as_ref().is_some_and(|l| l.tab == settings::page::VACATION && inline_editor(&l.key) && l.dirty())
+            || self.srv.as_ref().is_some_and(|cache| {
+                let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                crate::server_settings::vac_current(&k) && crate::server_settings::vacation_draft_dirty(&k)
+            })
+    }
+
+    /// Use template is asked about first: the picker stays open, the keyboard on its Use template.
+    pub(crate) fn vacation_keep_picker(&mut self) {
+        self.vacation_view.templates = true;
+        self.vacation_view.pending_focus = Some(USE_TEMPLATE);
+        self.load();
+    }
+
+    /// Use template was answered Replace: the picker closes as its press closes it, the
+    /// keyboard on Save message; the text's editor, when open, goes with the text it held.
+    pub(crate) fn vacation_template_replaced(&mut self) {
+        self.vacation_view.templates = false;
+        self.vacation_view.pending_focus = Some(SAVE_MESSAGE);
+        if self.lines.as_ref().is_some_and(|l| l.tab == settings::page::VACATION && inline_editor(&l.key)) { self.lines = None; }
+    }
+
     pub(crate) fn vacation_reveal_unsaved(&mut self) {
         self.vacation_view.pending_focus = Some(SAVE_AND_SWITCH);
     }
@@ -338,7 +368,7 @@ impl Page {
             if row.kind != self.rows[i].kind {
                 let mut rows = self.rows.clone();
                 rows[i] = row;
-                self.set_form_rows(rows);
+                self.set_shown_rows(rows);
             }
         }
         if let Some(i) = self.row_by_key(settings::page::VACATION, PREVIEW_PANEL) {
@@ -351,7 +381,7 @@ impl Page {
                 let mut spaces = Vec::new();
                 append_space(&mut spaces, PREVIEW_PANEL, reserve - 1);
                 rows.splice(i + 1..end, spaces);
-                self.set_form_rows(rows);
+                self.set_shown_rows(rows);
             }
         }
         if let Some(key) = self.vacation_view.pending_focus.take() {

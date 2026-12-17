@@ -177,6 +177,22 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
                     p.text(Face::Semibold, 13.0, x, row.cy() - if help.is_empty() { 0.0 } else { 8.0 }, &data.label, pal.text, w);
                 }
                 if !help.is_empty() { p.text(Face::Ui, 11.5, x, row.cy() + 8.0, &help, pal.muted, w); }
+            } else if page.footer_of(&data.key).is_some() {
+                // the form's footer (`footer`): Cancel then Create, drawn by the form; the tint
+                // between them, and a Create that waits for a name drawn as unavailable
+                let (cancel, commit) = (page.form.slot_rect(index, Slot::Cancel), page.form.slot_rect(index, Slot::Button));
+                if cancel.w > 0.0 && cancel.cy() == commit.cy() && commit.x > cancel.right() {
+                    p.fill(Rect::new(cancel.right(), commit.y, commit.x - cancel.right(), commit.h), fill);
+                }
+                if let Some(reason) = page.footer_held(&data.key) {
+                    // the reason where it fits whole (pressing Create says it too)
+                    let w = (cancel.x.min(commit.x) - x - 7.0).max(0.0);
+                    if p.measure(Face::Ui, 11.5, reason) <= w { p.text(Face::Ui, 11.5, x, row.cy(), reason, pal.muted, w); }
+                    let caption = super::footer::short_caption(&data.text).filter(|_| page.footer_short(&data.key)).unwrap_or(&data.text);
+                    button::draw(p, pal, commit, caption, button::Kind::Primary, button::Look {
+                        disabled: true, focused: page.kb && page.form.focus_slot() == Some((id, Slot::Button)), ..Default::default()
+                    });
+                }
             } else if is_create(&data.key) || data.key == "server.sec.secret.done" {
                 let disabled = page.form.disabled_reason(id).is_some();
                 if let Some(reason) = page.form.disabled_reason(id) {
@@ -205,11 +221,6 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
                 p.frame(field, 5.0, pal.field, pal.line);
                 p.text(Face::Mono, 12.0, field.x + 9.0, field.cy(), value, pal.text, (field.w - 18.0).max(0.0));
             }
-        } else if data.key.starts_with("server.sec.revoke.") && data.on {
-            let w = (left_of_control(&page.form, index, row) - row.x - 8.0).max(0.0);
-            let help = if page.is_wrapped_help(data) { "" } else { &data.desc };
-            note(p, pal, Rect::new(row.x, row.y, w, row.h), if stacked { "" } else { &data.label }, help,
-                mix(card, pal.danger, 0.11), tokens::danger_ink(pal));
         } else if data.key.starts_with("server.masked.open:") && !page.is_wrapped_help(data) {
             // Keep the toolkit's Copy and Edit stops. The bottom line is the list's metadata,
             // in the order of the row's help; once that help wraps under the row, the wrapped
@@ -235,7 +246,8 @@ pub(super) fn copy_row(key: &str) -> Option<(String, Slot)> {
     key.strip_prefix("server.masked.copy:").map(|id| (format!("server.masked.open:{id}"), Slot::Pill))
 }
 
-/// The create buttons of the credential forms: unavailable until a name is typed.
+/// The create buttons of the credential forms: unavailable until a name is typed (their footer
+/// row stays enabled for its Cancel and holds the reason: `Page::hold_footers`).
 pub(super) fn decorate(page: &mut Page) {
     let pending = page.pending.as_ref().map(|t| (t.key.clone(), t.text.clone()));
     for i in 0..page.rows.len() {

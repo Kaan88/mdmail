@@ -8,7 +8,6 @@ use crate::server_settings::BookChange;
 use crate::{settings, ui::icons};
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::menu::{Item, MarkedItem};
-use mdshared_ui::theme::Palette;
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -16,12 +15,11 @@ pub(crate) const CARDDAV: &str = "contacts.carddav";
 const NEW_BOOK: &str = "contacts.manage.newBook";
 const NEW_NAME: &str = "server.book.newname";
 const SAVE: &str = "contacts.manage.save";
-const CONFIRM: &str = "contacts.manage.confirm";
 const CANCEL: &str = "contacts.manage.cancel";
 const CATEGORY: &str = "contacts.manage.category:";
 const CATEGORY_NAME: &str = "contacts.manage.categoryName";
 const RENAME_CATEGORY: &str = "contacts.manage.rename:";
-const REMOVE_CATEGORY: &str = "contacts.manage.remove:";
+pub(crate) const REMOVE_CATEGORY: &str = "contacts.manage.remove:";
 
 #[derive(Default)]
 pub(super) struct View {
@@ -30,7 +28,20 @@ pub(super) struct View {
     original: String,
     reveal: Option<String>,
     saving: Option<std::sync::Arc<()>>,
+    /// What the write under way is to the editor: its own Save, or another change (a delete,
+    /// a Remove, Set as default) that ends only an editor of the item it deletes.
+    write: Option<Owner>,
     feedback: Option<(String, bool, bool)>,
+}
+
+/// The editor a write belongs to ([`View::write`]).
+#[derive(Clone, PartialEq, Eq)]
+enum Owner {
+    /// The open editor's own Save (Create, a rename): it closes when the write goes through.
+    EditorSave,
+    /// Any other change: an editor open on another item keeps its typing; one open on the
+    /// item deleted (`Some`) closes when the delete goes through.
+    Other(Option<Editor>),
 }
 
 impl View {
@@ -38,16 +49,29 @@ impl View {
         self.saving.is_some()
     }
 
-    /// An editor (a name, a delete question) is open.
+    /// The open editor's own Save is on its way (a delete of another item is not its write).
+    fn editor_saving(&self) -> bool {
+        self.saving() && !matches!(self.write, Some(Owner::Other(_)))
+    }
+
+    /// A name editor is open.
     pub(super) fn editing(&self) -> bool { self.editor.is_some() }
 
     pub(super) fn draft_save(&self) -> Option<&'static str> {
-        if self.saving() || self.draft == self.original { return None; }
+        if self.editor_saving() || self.draft == self.original { return None; }
         match self.editor.as_ref()? {
             Editor::NewBook => Some("server.book.create"),
             Editor::RenameBook(_) | Editor::RenameCategory(_) => Some(SAVE),
-            _ => None,
         }
+    }
+
+    /// The open editor's Save, changed or not (Ctrl+S): `None` while its own save is on its way.
+    pub(super) fn editor_save(&self) -> Option<&'static str> {
+        if self.editor_saving() { return None; }
+        Some(match self.editor.as_ref()? {
+            Editor::NewBook => "server.book.create",
+            Editor::RenameBook(_) | Editor::RenameCategory(_) => SAVE,
+        })
     }
 
     /// What the unsaved name is, for the list of drafts a Save or Discard covers.
@@ -61,7 +85,7 @@ impl View {
     }
 
     pub(super) fn retain_draft(&mut self) {
-        if self.draft_save().is_none() && !self.saving() {
+        if self.draft_save().is_none() && !self.editor_saving() {
             self.editor = None;
             self.draft.clear();
         }
@@ -69,25 +93,25 @@ impl View {
     }
 
     pub(super) fn discard_draft(&mut self) {
-        if !self.saving() { *self = Self::default(); }
+        if self.editor_saving() { return; }
+        // a delete of another item still on its way keeps its token for its answer
+        *self = Self { saving: self.saving.take(), write: self.write.take(), ..Self::default() };
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Editor {
     NewBook,
     RenameBook(String),
-    DeleteBook { id: String, name: String },
     RenameCategory(String),
-    RemoveCategory { name: String, members: BTreeSet<String> },
 }
 
 impl Editor {
     fn anchor(&self) -> String {
         match self {
             Self::NewBook => NEW_BOOK.into(),
-            Self::RenameBook(id) | Self::DeleteBook { id, .. } => format!("bookset:{id}"),
-            Self::RenameCategory(name) | Self::RemoveCategory { name, .. } => format!("{CATEGORY}{name}"),
+            Self::RenameBook(id) => format!("bookset:{id}"),
+            Self::RenameCategory(name) => format!("{CATEGORY}{name}"),
         }
     }
 
@@ -96,7 +120,6 @@ impl Editor {
             Self::NewBook => Some(NEW_NAME.into()),
             Self::RenameBook(id) => Some(format!("server.book.rename:{id}")),
             Self::RenameCategory(_) => Some(CATEGORY_NAME.into()),
-            _ => None,
         }
     }
 
@@ -180,7 +203,7 @@ impl Page {
                 }
             }
             if cache.as_ref().unwrap().books.is_empty() {
-                out.push(row("value", "contacts.emptyBooks", "No address books yet", "", ""));
+                out.push(row("value", "contacts.emptyBooks", "No address books yet.", "", ""));
             }
         } else {
             if cache.is_none() {
@@ -274,7 +297,7 @@ impl Page {
         }
         match snapshot {
             Some(Ok(s)) if s.counts().is_empty() => {
-                out.push(row("value", "contacts.emptyCategories", "No categories in use", "", ""))
+                out.push(row("value", "contacts.emptyCategories", "No categories in use.", "", ""))
             }
             Some(Ok(snapshot)) => {
                 let mut categories: Vec<_> = snapshot.counts().iter().collect();
@@ -315,45 +338,30 @@ impl Page {
         let Some(editor) = self.contacts_view.editor.as_ref().filter(|e| e.anchor() == anchor) else {
             return false;
         };
-        if let Some(field) = editor.field() {
-            let label = if field == CATEGORY_NAME {
-                "Category name"
-            } else {
-                "Address book name"
-            };
-            out.push(row("text", &field, label, "", &self.contacts_view.draft));
-            let (title, help, button) = match editor {
-                Editor::NewBook => ("Create address book", "", "Create"),
-                Editor::RenameBook(_) => ("Rename address book", "", "Save"),
-                Editor::RenameCategory(_) => (
-                    "Rename category",
-                    "Updates the category on every contact that uses it.",
-                    "Save",
-                ),
-                _ => unreachable!(),
-            };
-            let key = if matches!(editor, Editor::NewBook) {
-                "server.book.create"
-            } else {
-                SAVE
-            };
-            out.push(row("button", key, title, help, button));
+        let field = editor.field().unwrap_or_default();
+        let label = if field == CATEGORY_NAME {
+            "Category name"
         } else {
-            let (title, help, button) = match editor {
-                Editor::DeleteBook { name, .. } => (
-                    format!("Delete “{name}”?"),
-                    "This also deletes all contacts in the address book.".into(),
-                    "Delete",
-                ),
-                Editor::RemoveCategory { name, members } => (
-                    format!("Remove “{name}”?"),
-                    format!("Removes from {}. Keeps all contacts.", categories::contact_count(members.len())),
-                    "Remove",
-                ),
-                _ => unreachable!(),
-            };
-            out.push(row("button", CONFIRM, &title, &help, button));
-        }
+            "Address book name"
+        };
+        out.push(row("text", &field, label, "", &self.contacts_view.draft));
+        let (title, help, button) = match editor {
+            Editor::NewBook => ("Create address book", "", "Create"),
+            Editor::RenameBook(_) => ("Rename address book", "", "Save"),
+            Editor::RenameCategory(_) => (
+                "Rename category",
+                "Updates the category on every contact that uses it.",
+                "Save",
+            ),
+        };
+        let key = if matches!(editor, Editor::NewBook) {
+            "server.book.create"
+        } else {
+            SAVE
+        };
+        out.push(row("button", key, title, help, button));
+        // the form ends with Cancel then its commit, in one row (`footer`)
+        out.push(super::footer::cancel_row(CANCEL));
         anchor != NEW_BOOK
     }
 
@@ -367,14 +375,6 @@ impl Page {
                 controls = controls.pill("Default");
             }
             return Some(controls);
-        }
-        if matches!(row.key.as_str(), CONFIRM | SAVE | "server.book.create") {
-            return Some(
-                controls
-                    .pill(if row.key == CONFIRM { "Keep" } else { "Cancel" })
-                    .pill_pressable(true)
-                    .button(row.text.clone()),
-            );
         }
         if row.key == CARDDAV {
             // its Advanced tag is the pages' own (`Page::draw_advanced_tag`), measured with the label
@@ -407,15 +407,12 @@ impl Page {
         true
     }
 
+    /// Enter in the editor's name field: the name stays, nothing is written (every form's
+    /// rule: Save or Ctrl+S writes).
     pub(super) fn contact_editor_enter(&self) -> Option<Act> {
         let field = self.contacts_view.editor.as_ref()?.field()?;
         let i = self.row_by_key(settings::page::CONTACTS, &field)?;
-        (self.form.focused_text_id() == Some(self.control_id(i))).then(|| {
-            if !self.contacts_can_save() {
-                return Act::Redraw;
-            }
-            Act::Button(if field == NEW_NAME { "server.book.create" } else { SAVE }.into())
-        })
+        (self.form.focused_text_id() == Some(self.control_id(i))).then_some(Act::Redraw)
     }
 
     pub(super) fn close_contacts_editor(&mut self) -> bool {
@@ -424,7 +421,7 @@ impl Page {
         }
         if let Some(editor) = self.contacts_view.editor.take() {
             self.contacts_view.draft.clear();
-            self.return_to_search();
+            self.return_to_search(None);
             self.focus_contact_control(editor.anchor());
             true
         } else {
@@ -456,7 +453,7 @@ impl Page {
         let same = self.contacts_view.editor.as_ref() == Some(&editor);
         if !same && self.contacts_view.draft_save().is_some() { return Err(ActionError::ReplaceEditor); }
         self.leave_search_for_editor();
-        let focus = editor.field().unwrap_or_else(|| CONFIRM.into());
+        let focus = editor.field().unwrap_or_default();
         if !same {
             self.contacts_view.editor = Some(editor);
             self.contacts_view.original.clone_from(&name);
@@ -476,7 +473,7 @@ impl Page {
             self.close_contacts_editor();
             return Ok(None);
         }
-        if matches!(key, SAVE | CONFIRM | "server.book.create") {
+        if matches!(key, SAVE | "server.book.create") {
             return self.contacts_submit(key).map_err(ActionError::Message);
         }
         let cache = self.srv.clone().ok_or("Sign in to manage your contacts.")?;
@@ -498,33 +495,16 @@ impl Page {
             match action {
                 "rename" => (Editor::RenameBook(id.into()), name),
                 "default" if book["isDefault"] != true => return Ok(Some(Write::Book(BookChange::Default(id.into())))),
-                "delete" if book["isDefault"] != true => (Editor::DeleteBook { id: id.into(), name }, String::new()),
+                // a delete is asked about by the shared dialog first (`contacts_delete_question`)
+                "delete" => return Ok(None),
                 _ => return Err("Choose a non-default address book.".into()),
             }
         } else if let Some(name) = key
             .strip_prefix(CATEGORY)
             .or_else(|| key.strip_prefix(RENAME_CATEGORY))
-            .or_else(|| key.strip_prefix(REMOVE_CATEGORY))
         {
-            let members = k
-                .contact_categories
-                .as_ref()
-                .and_then(|s| s.as_ref().ok())
-                .filter(|_| !self.server_loading)
-                .map(|s| s.members(name))
-                .filter(|ids| !ids.is_empty())
-                .ok_or("This category is no longer available.")?;
-            if key.starts_with(REMOVE_CATEGORY) {
-                (
-                    Editor::RemoveCategory {
-                        name: name.into(),
-                        members,
-                    },
-                    String::new(),
-                )
-            } else {
-                (Editor::RenameCategory(name.into()), name.into())
-            }
+            self.category_members(&k, name).ok_or("This category is no longer available.")?;
+            (Editor::RenameCategory(name.into()), name.into())
         } else {
             return Ok(None);
         };
@@ -545,22 +525,22 @@ impl Page {
                 old: old.clone(),
                 new: name,
             }),
-            (Editor::DeleteBook { id, name }, CONFIRM) => Write::Book(BookChange::Delete {
-                id: id.clone(),
-                name: name.clone(),
-            }),
-            (Editor::RemoveCategory { name, members }, CONFIRM) => Write::Category(Change::Remove {
-                name: name.clone(),
-                members: members.clone(),
-            }),
             _ => return Err("Enter a different name before saving.".into()),
         };
         Ok(Some(write))
     }
 
-    pub(crate) fn contacts_write_started(&mut self) -> std::sync::Arc<()> {
+    /// A write goes out: the editor it belongs to is remembered ([`Owner`]), so its answer
+    /// closes only that editor.
+    pub(crate) fn contacts_write_started(&mut self, write: &Write) -> std::sync::Arc<()> {
         let save = std::sync::Arc::new(());
         self.contacts_view.saving = Some(save.clone());
+        self.contacts_view.write = Some(match write {
+            Write::Book(BookChange::Create(_) | BookChange::Rename { .. }) | Write::Category(Change::Rename { .. }) => Owner::EditorSave,
+            Write::Book(BookChange::Delete { id, .. }) => Owner::Other(Some(Editor::RenameBook(id.clone()))),
+            Write::Category(Change::Remove { name, .. }) => Owner::Other(Some(Editor::RenameCategory(name.clone()))),
+            Write::Book(BookChange::Default(_)) => Owner::Other(None),
+        });
         self.contacts_view.feedback = None;
         self.load();
         save
@@ -581,7 +561,19 @@ impl Page {
         }
         self.contacts_view.saving = None;
         self.contacts_view.feedback = Some((text.into(), ok, category));
-        let closes = ok || partial || self.contacts_view.editor.as_ref().is_some_and(|e| e.field().is_none());
+        if let Some(Owner::Other(deleted)) = self.contacts_view.write.take() {
+            // a delete, a Remove or Set as default: an editor open on another item keeps its
+            // typing; one open on the item deleted goes with it
+            let gone = (ok || partial) && deleted.is_some() && self.contacts_view.editor == deleted;
+            if gone {
+                self.contacts_view.editor = None;
+                self.contacts_view.draft.clear();
+            }
+            self.load();
+            if gone { self.return_to_search(None); }
+            return;
+        }
+        let closes = ok || partial;
         if closes {
             self.contacts_view.reveal = self.contacts_view.editor.as_ref().map(Editor::anchor);
             self.contacts_view.editor = None;
@@ -589,29 +581,65 @@ impl Page {
         }
         self.load();
         // a saved editor opened from a search returns to its result, as Cancel does
-        if closes && ok { self.return_to_search(); }
+        if closes && ok { self.return_to_search(None); }
     }
 
-    pub(super) fn draw_contacts_accents(&self, p: &mut Painter, pal: &Palette, body: Rect) {
-        let clip = p.clip(body);
-        for (i, row) in self.rows.iter().enumerate() {
-            let Some(rect) = self.row_rect_of(i).filter(|r| r.bottom() > body.y && r.y < body.bottom()) else {
-                continue;
+    fn category_members(&self, k: &crate::server_settings::Cache, name: &str) -> Option<BTreeSet<String>> {
+        k.contact_categories.as_ref().and_then(|s| s.as_ref().ok()).filter(|_| !self.server_loading)
+            .map(|s| s.members(name)).filter(|ids| !ids.is_empty())
+    }
+
+    /// The shared delete dialog's words for an address book's Delete or a category's Remove
+    /// (title, what it does, the red action, the contacts a Remove saw); `Err`: why not now.
+    pub(super) fn contacts_delete_question(&self, key: &str) -> Option<Result<(String, String, &'static str, Option<String>), String>> {
+        let book = key.strip_prefix("server.book.delete:");
+        let category = key.strip_prefix(REMOVE_CATEGORY);
+        if book.is_none() && category.is_none() { return None; }
+        if self.contacts_view.saving.is_some() { return Some(Err("Saving changes\u{2026}".into())); }
+        let Some(cache) = self.srv.as_ref() else { return Some(Err("Sign in to manage your contacts.".into())) };
+        let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = book {
+            let Some(book) = k.books.iter().find(|b| b["id"] == id).filter(|_| self.server_ready || k.demo) else {
+                return Some(Err("The address book is unavailable. Reload the list and try again.".into()));
             };
-            if row.key == CONFIRM {
-                p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
-            }
+            if book["isDefault"] == true { return Some(Err("Choose a non-default address book.".into())); }
+            let name = book["name"].as_str().unwrap_or("Address book");
+            return Some(Ok((format!("Delete address book \u{201c}{name}\u{201d}?"),
+                "This also deletes all contacts in the address book.".into(), "Delete", None)));
         }
-        p.restore(clip);
+        let name = category?;
+        let Some(members) = self.category_members(&k, name) else { return Some(Err("This category is no longer available.".into())) };
+        Some(Ok((format!("Remove category \u{201c}{name}\u{201d}?"),
+            format!("Removes it from {}. Keeps all contacts.", categories::contact_count(members.len())), "Remove",
+            Some(serde_json::to_string(&members).unwrap_or_default()))))
+    }
+
+    /// The write the delete dialog's answer runs: the book deleted, or the category taken off
+    /// the contacts the question named (`state`).
+    pub(crate) fn contacts_confirmed_write(&self, key: &str, state: Option<&str>) -> Result<Write, String> {
+        if self.tab_id() != settings::page::CONTACTS || self.contacts_view.saving.is_some() {
+            return Err("The settings changed. Check the item and try again.".into());
+        }
+        let cache = self.srv.as_ref().ok_or("Sign in to manage your contacts.")?;
+        let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = key.strip_prefix("server.book.delete:") {
+            let book = k.books.iter().find(|b| b["id"] == id && b["isDefault"] != true)
+                .ok_or("The address book is unavailable. Reload the list and try again.")?;
+            return Ok(Write::Book(BookChange::Delete { id: id.into(), name: book["name"].as_str().unwrap_or("Address book").into() }));
+        }
+        let name = key.strip_prefix(REMOVE_CATEGORY).ok_or("Nothing to remove.")?;
+        let members: BTreeSet<String> = state.and_then(|s| serde_json::from_str(s).ok()).ok_or("This category is no longer available.")?;
+        Ok(Write::Category(Change::Remove { name: name.into(), members }))
     }
 }
 
 /// A category's or an address book's "⋯" menu (none for the default book).
 pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
     if row.kind != "contacts-item" { return Vec::new(); }
-    if row.key.starts_with(CATEGORY) { return vec![Item::new((), "Remove category").danger()]; }
+    // the red action last, its dialog asks first (the ellipsis)
+    if row.key.starts_with(CATEGORY) { return vec![Item::new((), "Remove category\u{2026}").icon(icons::DELETE).danger()]; }
     if row.on { return Vec::new(); }
-    vec![Item::new((), "Set as default").icon(icons::STAR).into(), Item::new((), "Delete address book").danger()]
+    vec![Item::new((), "Set as default").icon(icons::STAR).into(), Item::new((), "Delete address book\u{2026}").icon(icons::DELETE).danger()]
 }
 
 pub(super) fn decorate_action(form: &mut Form, id: u32, key: &str, saving: bool) {
@@ -631,7 +659,6 @@ pub(super) fn decorate_action(form: &mut Form, id: u32, key: &str, saving: bool)
 pub(super) fn action(row: &SettingRow, press: Option<(Slot, Option<usize>)>) -> Act {
     let Some(press) = press else { return Act::None };
     match press {
-        (Slot::Pill, _) if matches!(row.key.as_str(), CONFIRM | SAVE | "server.book.create") => Act::Button(CANCEL.into()),
         (Slot::More, Some(0)) if row.key.starts_with(CATEGORY) => {
             Act::Button(format!("{REMOVE_CATEGORY}{}", &row.key[CATEGORY.len()..]))
         }
@@ -645,7 +672,7 @@ pub(super) fn action(row: &SettingRow, press: Option<(Slot, Option<usize>)>) -> 
 }
 
 pub(super) fn custom_action(row: &SettingRow) -> bool {
-    row.kind == "contacts-item" || matches!(row.key.as_str(), CONFIRM | SAVE | "server.book.create")
+    row.kind == "contacts-item" || matches!(row.key.as_str(), SAVE | "server.book.create")
 }
 
 fn preview(group: bool, surname: bool) -> String {
@@ -666,11 +693,11 @@ fn preview(group: bool, surname: bool) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::contacts::categories::Snapshot;
 
-    fn page() -> Page {
+    pub(in crate::ui::settings_page) fn page() -> Page {
         let mut page = Page::new(false, settings::Account::default());
         let cache = crate::server_settings::Shared::default();
         {
@@ -770,14 +797,13 @@ mod tests {
     }
 
     #[test]
-    fn address_book_editors_stay_inline_and_delete_requires_confirmation() {
+    fn address_book_editors_stay_inline_and_delete_asks_the_shared_dialog() {
         let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let _scope = settings::CacheScope::new();
         let mut page = page();
-        assert!(page.contacts_action("server.book.delete:main").is_err());
+        assert!(page.contacts_delete_question("server.book.delete:main").unwrap().is_err());
         assert!(page.contacts_action("server.book.default:main").is_err());
-        assert!(page.contacts_action("server.book.delete:missing").is_err());
-        assert!(page.contacts_action(CONFIRM).unwrap().is_none());
+        assert!(page.contacts_delete_question("server.book.delete:missing").unwrap().is_err());
         page.contacts_action(NEW_BOOK).unwrap();
         assert_eq!(index(&page, NEW_NAME), index(&page, NEW_BOOK) + 1);
         assert!(page.contacts_action("server.book.create").is_err());
@@ -795,13 +821,18 @@ mod tests {
         page.contacts_action("server.book.rename:work").unwrap();
         assert_eq!(index(&page, "server.book.rename:work"), work);
         assert_eq!(page.rows[work].text, "Work");
-        page.contacts_action("server.book.delete:work").unwrap();
-        let confirm = &page.rows[index(&page, CONFIRM)];
-        assert_eq!(confirm.label, "Delete “Work”?");
-        assert!(confirm.desc.contains("deletes all contacts"));
-        assert!(matches!(action(confirm, Some((Slot::Pill, None))), Act::Button(k) if k == CANCEL));
+        page.contacts_action(CANCEL).unwrap();
+        // Delete never deletes from the row nor turns the row into a question: the shared dialog
+        // asks, and its answer writes
+        let rows = page.rows.len();
+        assert!(page.contacts_action("server.book.delete:work").unwrap().is_none());
+        assert_eq!(page.rows.len(), rows, "no inline question");
+        assert!(!page.rows.iter().any(|r| r.text == "Keep" || r.label.starts_with("Delete")));
+        let (title, body, verb, _) = page.contacts_delete_question("server.book.delete:work").unwrap().unwrap();
+        assert_eq!((title.as_str(), verb), ("Delete address book \u{201c}Work\u{201d}?", "Delete"));
+        assert!(body.contains("deletes all contacts"));
         assert!(
-            matches!(page.contacts_action(CONFIRM), Ok(Some(Write::Book(BookChange::Delete { id, name }))) if id == "work" && name == "Work")
+            matches!(page.contacts_confirmed_write("server.book.delete:work", None), Ok(Write::Book(BookChange::Delete { id, name })) if id == "work" && name == "Work")
         );
         assert!(
             matches!(page.contacts_action("server.book.default:work"), Ok(Some(Write::Book(BookChange::Default(id)))) if id == "work")
@@ -826,11 +857,11 @@ mod tests {
             panic!("missing menu action")
         };
         assert!(page.contacts_action(&remove).unwrap().is_none());
-        let confirm = &page.rows[index(&page, CONFIRM)];
-        assert_eq!(confirm.label, "Remove “Family”?");
-        assert!(confirm.desc.contains("2 contacts"));
+        let (title, body, verb, state) = page.contacts_delete_question(&remove).unwrap().unwrap();
+        assert_eq!((title.as_str(), verb), ("Remove category \u{201c}Family\u{201d}?", "Remove"));
+        assert!(body.contains("2 contacts"));
         assert!(
-            matches!(page.contacts_action(CONFIRM), Ok(Some(Write::Category(Change::Remove { name, members })))
+            matches!(page.contacts_confirmed_write(&remove, state.as_deref()), Ok(Write::Category(Change::Remove { name, members }))
             if name == "Family" && members == BTreeSet::from(["one".into(), "two".into()]))
         );
         assert!(!page.rows.iter().any(|r| r.key == CARDDAV));
@@ -845,7 +876,11 @@ mod tests {
             page.outcome(super::super::Outcome::Changed { id, value: super::super::FormValue::Text("Relatives".into()) }),
             Act::Redraw
         );
-        assert_eq!(page.key(&super::super::KeyName::Enter, super::super::Mods::default(), None), Act::Button(SAVE.into()));
+        // Enter takes the name and writes nothing (every form's rule); Ctrl+S saves it, as Save does
+        assert_eq!(page.key(&super::super::KeyName::Enter, super::super::Mods::default(), None), Act::Redraw);
+        assert!(page.contacts_view.draft_save().is_some(), "still typed, not written");
+        let ctrl = super::super::Mods { ctrl: true, ..Default::default() };
+        assert_eq!(page.key(&super::super::KeyName::Char('s'), ctrl, None), Act::Button(SAVE.into()));
         assert!(
             matches!(page.contacts_action(SAVE), Ok(Some(Write::Category(Change::Rename { old, new })))
             if old == "Family" && new == "Relatives")

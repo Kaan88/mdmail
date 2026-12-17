@@ -7,9 +7,16 @@ use mdshared_ui::{cursor::Cursor, gfx::Rgb, tooltip::Over};
 use serde_json::Map;
 use std::sync::Arc;
 
-const HEADING: &str = "calendar.new";
+/// The calendars' section heading ("Your calendars  ·  N"), keyed as its storage note's section.
+const HEADING: &str = "calendar.your-calendars";
+/// New calendar: the first row of the calendars' box, a form row (Phase 3, M02).
+pub(super) const NEW: &str = "calendar.new";
+/// A calendar's ⋯ menu press (the window opens it under [`Page::calendar_more_anchor`]).
+pub(in crate::ui) const MORE: &str = "calendar.more:";
 const DAYS: &str = "calendar.working-days";
 pub(super) const SAVE: &str = "calendar.save";
+/// The editor's Cancel: its footer's Cancel (`footer`), asking first when the editor changed.
+pub(super) const CANCEL: &str = "calendar.cancel";
 pub(super) const COLOR: &str = "calendar.draft.color";
 const HEX: &str = "calendar.draft.hex";
 const NAME: &str = "server.cal.newname";
@@ -52,6 +59,7 @@ enum Action {
     Grip,
     Color,
     Edit,
+    More,
     Reminders,
     Default,
     Delete,
@@ -67,7 +75,8 @@ impl Action {
             Self::New => "New calendar",
             Self::Grip => "Drag to reorder. Use Alt+Up or Alt+Down on a focused calendar.",
             Self::Color => "Change colour",
-            Self::Edit => "Edit calendar",
+            Self::Edit => "Edit calendar (Enter)",
+            Self::More => "Reminders, colour, default, order or delete (Shift+F10)",
             Self::Reminders => "Default reminders",
             Self::Default => "Set as default",
             Self::Delete => "Delete calendar",
@@ -91,7 +100,6 @@ pub enum Editor {
     Edit,
     Color,
     Reminders,
-    Delete,
 }
 
 struct Panel {
@@ -117,7 +125,6 @@ impl Editor {
             Self::Edit => format!("server.cal.rename:{id}"),
             Self::Reminders => "calendar.add-alert:0".into(),
             Self::Color => COLOR.into(),
-            Self::Delete => SAVE.into(),
         }
     }
 }
@@ -153,9 +160,6 @@ pub(super) struct View {
     day: usize,
     card_action: usize,
     focus: Option<String>,
-    /// Whether the cards were last painted too narrow for their Up and Down actions (they are
-    /// then left out of the keyboard's action sequence too).
-    arrows_hidden: bool,
 }
 
 impl View {
@@ -186,15 +190,10 @@ impl View {
         self.order.iter().position(|(key, _)| key == id)
     }
 
+    /// Whether the calendar of card `key` can move up, and down.
     fn arrow_availability(&self, key: &str) -> (bool, bool) {
         let position = self.position(key);
         (position.is_some_and(|index| index > 0), position.is_some_and(|index| index + 1 < self.order.len()))
-    }
-
-    /// The Up and Down actions a card shows: available, and drawn (`arrows_hidden`).
-    fn arrows_shown(&self, key: &str) -> (bool, bool) {
-        let (up, down) = self.arrow_availability(key);
-        (up && !self.arrows_hidden, down && !self.arrows_hidden)
     }
 
     pub(super) fn cancel(&mut self) -> bool {
@@ -399,6 +398,9 @@ pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
 
 /// A calendar's Name and Colour in search results (`search_results`): they open its editors.
 pub(super) const SEARCH_EDIT: &str = "calendar.edit:";
+/// The keys of a calendar row's ⋯ menu items that are the page's own steps
+/// (`Page::row_menu_key`): `calendar.menu.<reminders|colour|up|down>:<id>`.
+pub(super) const MENU_PREFIX: &str = "calendar.menu.";
 const SEARCH_COLOUR: &str = "calendar.colour:";
 
 /// A search shows New calendar as the one button that opens the page's own editor (with its
@@ -443,10 +445,12 @@ impl Page {
                 if calendars.is_empty() && !loading && source.as_ref().is_some_and(|k| k.error.is_empty()) {
                     row.desc = "Create a calendar to organise your events.".into();
                 }
-                row.kind = "calendar-heading".into();
+                // the pages' one heading (with its icon), then New calendar as the box's first
+                // row, a form row as every list page's New (Phase 3, M02), its editor under it
                 row.key = HEADING.into();
-                row.text = Action::New.title().into();
+                if !calendars.is_empty() { row.label = format!("{}  \u{b7}  {}", row.label, calendars.len()); }
                 out.push(row);
+                out.push(button(NEW, "Create a calendar", "", Action::New.title()));
                 if let Some(panel) = panel.filter(|p| p.editor == Editor::New) {
                     self.calendar.panel_rows(&mut out, panel, account_caption.as_deref());
                 }
@@ -514,12 +518,6 @@ impl View {
             None => description.into(),
         };
         match editor {
-            Editor::Delete => {
-                out.push(section(
-                    &format!("Delete calendar “{name}”?"),
-                    &caption("This also deletes all events in the calendar."),
-                ));
-            }
             Editor::Reminders => {
                 out.push(section(
                     &format!("Default reminders for {name}"),
@@ -601,33 +599,17 @@ impl View {
         let action = match editor {
             _ if self.saving.is_some() => "Saving…",
             Editor::New => "Create",
-            Editor::Delete => "Delete calendar",
             _ => "Save",
         };
         out.push(button(SAVE, "", "", action));
+        // the form ends with Cancel then its Save, in one row (`footer`)
+        out.push(super::footer::cancel_row(CANCEL));
     }
 }
 
-fn card_actions(row: &SettingRow, (up, down): (bool, bool)) -> impl Iterator<Item = Action> + Clone {
-    let is_default = row.index == 1;
-    [
-        Action::Edit,
-        Action::Reminders,
-        Action::Color,
-        Action::Visible,
-        Action::Default,
-        Action::Delete,
-        Action::Up,
-        Action::Down,
-    ]
-    .into_iter()
-    .filter(move |action| match action {
-        Action::Default | Action::Delete => !is_default,
-        Action::Up => up,
-        Action::Down => down,
-        _ => true,
-    })
-}
+/// A calendar card's buttons, as Left and Right step through them: its Edit, then its ⋯ menu
+/// (Phase 3, M03: the rest are in the menu).
+const CARD_BUTTONS: [Action; 2] = [Action::Edit, Action::More];
 
 impl Page {
     fn calendar_waits(&self) -> bool {
@@ -717,9 +699,6 @@ impl Page {
                 let Some(cal) = cache.calendars.iter().find(|cal| cal["id"] == id) else {
                     return Act::Say(CHANGED.into());
                 };
-                if editor == Editor::Delete && cal["isDefault"] == true {
-                    return Act::Say(CHANGED.into());
-                }
                 cal.clone()
             };
             (cache.sec.epoch, before)
@@ -730,6 +709,16 @@ impl Page {
         self.calendar.focus = Some(editor.focus(id));
         self.load();
         Act::Redraw
+    }
+
+    /// Calendar `id` was deleted: an editor open on it goes with it, its typing too; an editor
+    /// of any other calendar stays.
+    pub(in crate::ui) fn calendar_forget_deleted(&mut self, id: &str) {
+        if self.calendar.saving.is_some() || !self.calendar.panel.as_ref().is_some_and(|p| p.id == id) { return; }
+        self.calendar.panel = None;
+        self.calendar.error.clear();
+        self.calendar.focus = Some(HEADING.into());
+        self.return_to_search(None);
     }
 
     pub(super) fn calendar_cancel_editor(&mut self) -> Act {
@@ -743,9 +732,9 @@ impl Page {
             return;
         }
         if let Some(panel) = self.calendar.panel.take() {
-            self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
+            self.calendar.focus = Some(if panel.id.is_empty() { NEW.into() } else { format!("calset:{}", panel.id) });
             self.calendar.error.clear();
-            self.return_to_search();
+            self.return_to_search(None);
         }
     }
 
@@ -810,21 +799,36 @@ impl Page {
         Some(Act::Redraw)
     }
 
-    pub(super) fn calendar_action(&mut self, key: &str, slot: Option<Slot>) -> Option<Act> {
+    pub(super) fn calendar_action(&mut self, key: &str) -> Option<Act> {
         if self.tab_id() != settings::page::CALENDAR {
             return None;
         }
-        if matches!(key, HEADING | "server.cal.create") {
+        if matches!(key, NEW | "server.cal.create") {
             return Some(self.calendar_open(Editor::New, ""));
         }
-        if key == SAVE {
+        // a calendar's ⋯ menu: its reminders, its colour, its order (`calendar_menu`)
+        if let Some((step, id)) = key.strip_prefix(MENU_PREFIX).and_then(|k| k.split_once(':')) {
+            let action = match step {
+                "reminders" => Action::Reminders,
+                "colour" => Action::Color,
+                "up" => Action::Up,
+                "down" => Action::Down,
+                _ => return None,
+            };
+            let Some(row) = self.rows.iter().position(|r| r.kind == "calendar-card" && r.key == format!("calset:{id}")) else {
+                return Some(Act::Say(CHANGED.into()));
+            };
+            return Some(self.calendar_activate(Hit { row, action }));
+        }
+        if key == CANCEL {
             // Cancel on a changed calendar asks as Escape does (Save / Discard / Cancel)
-            if slot == Some(Slot::Pill) && self.calendar_draft_dirty() {
+            if self.calendar_draft_dirty() {
                 self.flush_deferred();
                 return Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar));
             }
-            return Some(if slot == Some(Slot::Pill) { self.calendar_cancel_editor() } else { self.calendar_save() });
+            return Some(self.calendar_cancel_editor());
         }
+        if key == SAVE { return Some(self.calendar_save()); }
         if let Some(group) = key.strip_prefix("calendar.add-alert:").and_then(|s| s.parse::<usize>().ok()) {
             if self.calendar.saving.is_some() {
                 return Some(Act::Redraw);
@@ -850,8 +854,9 @@ impl Page {
             self.calendar.focus = Some(format!("calset:{id}"));
             return Some(Act::Redraw);
         }
-        if let Some(id) = key.strip_prefix("server.cal.delete:") {
-            return Some(self.calendar_open(Editor::Delete, id));
+        // a delete is asked about by the shared dialog the window opens for the key
+        if key.starts_with("server.cal.delete:") {
+            return Some(Act::Button(key.into()));
         }
         if let Some(id) = key.strip_prefix("calset:").or_else(|| key.strip_prefix(SEARCH_EDIT)) {
             return Some(self.calendar_open(Editor::Edit, id));
@@ -877,11 +882,6 @@ impl Page {
         };
         if cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch != panel.epoch {
             return Act::Say(CHANGED.into());
-        }
-        if panel.editor == Editor::Delete {
-            let (key, epoch) = (format!("server.cal.delete:{}", panel.id), panel.epoch);
-            self.calendar_cancel_editor();
-            return Act::CalendarDelete { key, epoch };
         }
         let name = panel.draft["name"].as_str().unwrap_or("").trim();
         let raw_color = panel.draft["color"].as_str().unwrap_or("");
@@ -968,8 +968,8 @@ impl Page {
         if let Err(error) = result {
             self.calendar.error = error.clone();
         } else if let Some(panel) = self.calendar.panel.take() {
-            self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
-            self.return_to_search();
+            self.calendar.focus = Some(if panel.id.is_empty() { NEW.into() } else { format!("calset:{}", panel.id) });
+            self.return_to_search(None);
         }
     }
 
@@ -997,9 +997,6 @@ impl Page {
             let on = row.on;
             return self.apply(self.control_id(hit.row), FormValue::Bool(!on));
         }
-        if hit.action == Action::New {
-            return self.calendar_open(Editor::New, "");
-        }
         let Some(id) = row.key.strip_prefix("calset:").map(str::to_string) else {
             return Act::None;
         };
@@ -1011,9 +1008,11 @@ impl Page {
         }
         match hit.action {
             Action::Edit => self.calendar_open(Editor::Edit, &id),
+            // the row's ⋯ menu, the window's (`calendar_menu`)
+            Action::More => Act::Button(format!("{MORE}{id}")),
             Action::Color => self.calendar_open(Editor::Color, &id),
             Action::Reminders => self.calendar_open(Editor::Reminders, &id),
-            Action::Delete => self.calendar_open(Editor::Delete, &id),
+            Action::Delete => Act::Button(format!("server.cal.delete:{id}")),
             Action::Default => Act::Button(format!("server.cal.default:{id}")),
             Action::Visible => Act::Server(format!("server.cal.visible:{id}"), json!(!row.on)),
             Action::Up | Action::Down => {
@@ -1035,11 +1034,6 @@ impl Page {
             return None;
         }
         let hit = self.calendar.at(x, y);
-        // the heading is the page's own: only its painted New calendar acts there (the form's
-        // button under it stays where the toolkit placed it, unseen, when New calendar stacks)
-        if hit.is_none() && self.calendar_heading_area().is_some_and(|area| area.contains(x, y)) {
-            return Some(Act::None);
-        }
         let row =
             hit.map(|h| h.row).or_else(|| self.calendar.cards.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i))?;
         self.kb = false;
@@ -1082,7 +1076,8 @@ impl Page {
     }
 
     pub(super) fn calendar_key(&mut self, key: &KeyName, mods: Mods, repeat: bool) -> Option<Act> {
-        if !self.calendar_mode() || self.dropdown_open() || mods.ctrl || mods.shift {
+        // (Shift only with F10: a card's menu)
+        if !self.calendar_mode() || self.dropdown_open() || mods.ctrl || (mods.shift && *key != KeyName::F(10)) {
             return None;
         }
         if *key == KeyName::Escape {
@@ -1099,10 +1094,12 @@ impl Page {
         let row = self.form_row_index(self.form.focus_id()?)?;
         let setting = self.rows.get(row)?;
         if setting.kind == "calendar-card" {
-            // the actions drawn on the card, in order (Up and Down are left out when not drawn)
-            let mut actions = card_actions(setting, self.calendar.arrows_shown(&setting.key));
-            let count = actions.clone().count();
+            // its buttons, Edit and ⋯ (`CARD_BUTTONS`): Left and Right move between them, Enter
+            // presses the one ringed; Shift+F10 is its menu, Delete asks to delete it (not the
+            // default), Space shows or hides it, Alt+Up and Alt+Down move it
+            let count = CARD_BUTTONS.len();
             let action = match key {
+                KeyName::F(10) if mods.shift && !mods.alt => Action::More,
                 KeyName::Up if mods.alt => Action::Up,
                 KeyName::Down if mods.alt => Action::Down,
                 KeyName::Left | KeyName::Right if !mods.alt => {
@@ -1112,9 +1109,10 @@ impl Page {
                     return Some(Act::Redraw);
                 }
                 KeyName::Enter if mods.alt => Action::Edit,
+                KeyName::Delete if setting.index == 1 => return Some(Act::Redraw),
                 KeyName::Delete => Action::Delete,
                 KeyName::Space => Action::Visible,
-                KeyName::Enter => actions.nth(self.calendar.card_action % count)?,
+                KeyName::Enter => CARD_BUTTONS[self.calendar.card_action % count],
                 _ => return None,
             };
             self.kb = true;
@@ -1138,9 +1136,6 @@ impl Page {
         None
     }
 
-    pub(super) fn calendar_controls(&self, row: &SettingRow) -> Option<RowControls> {
-        (row.key == SAVE).then(|| RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true))
-    }
 
     pub(super) fn calendar_decorate(&mut self) {
         let Some(row) = self.rows.iter().position(|r| r.key == COLOR) else {
@@ -1176,12 +1171,7 @@ impl Page {
         if self.calendar.drag.is_some() {
             return Some(Cursor::Grabbing);
         }
-        match self.calendar.at(x, y) {
-            Some(hit) => Some(if hit.action == Action::Grip { Cursor::Grab } else { Cursor::Hand }),
-            // the heading's blank parts: the arrow (not the hand of the form's unseen button)
-            None if self.calendar.body.contains(x, y) && self.calendar_heading_area().is_some_and(|a| a.contains(x, y)) => Some(Cursor::Default),
-            None => None,
-        }
+        self.calendar.at(x, y).map(|hit| if hit.action == Action::Grip { Cursor::Grab } else { Cursor::Hand })
     }
 
     pub(in crate::ui) fn calendar_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
@@ -1210,7 +1200,8 @@ impl Page {
             p.restore(clip);
             return;
         }
-        let count = self.calendar.order.len();
+        let groups = self.calendar_groups();
+        let edit_w = button::width(p, EDIT_WORD, button::Kind::Secondary);
         let mut caldav_after_cards = None;
         for (i, row) in self.rows.iter().enumerate() {
             if row.key == "calendar.link.caldav" {
@@ -1220,7 +1211,7 @@ impl Page {
                     .map(|(top, own)| Rect::new(own.x, top.y, own.w, own.bottom() - top.y));
                 continue;
             }
-            if !matches!(row.kind.as_str(), "calendar-card" | "calendar-heading" | "calendar-days") {
+            if !matches!(row.kind.as_str(), "calendar-card" | "calendar-days") {
                 continue;
             }
             let Some(rect) = self.row_rect_of(i) else {
@@ -1229,84 +1220,48 @@ impl Page {
             let focused = focus == Some(self.control_id(i));
             let mut card_row = rect;
             let mut starts_group = false;
+            // a narrow card's own row under it, for its Edit and ⋯ (`card_actions_below`)
+            let own_end = self.calendar_card_end(i);
+            let below = row.kind == "calendar-card" && own_end > i + 1;
             if row.kind == "calendar-card" {
-                starts_group = i == 0 || self.rows[i - 1].kind != "calendar-card";
-                let first = i - self.rows[..i].iter().rev().take_while(|r| r.kind == "calendar-card").count();
-                let count = self.rows[first..].iter().take_while(|r| r.kind == "calendar-card").count();
+                let (first, end) = groups.iter().copied().find(|&(first, end)| (first..end).contains(&i)).unwrap_or((i, own_end));
+                starts_group = i == first;
                 // the section's one box (`registry`): the CalDAV row after the calendars is in
                 // the same outline, a divider apart, not a box of its own
-                let joined = self.caldav_after(first + count);
-                let ends_group = self.rows.get(i + 1).is_none_or(|next| next.kind != "calendar-card");
-                let top = rect.y + if starts_group { 2.0 } else { 0.0 };
-                let bottom = rect.bottom() - if ends_group && !joined { 2.0 } else { 0.0 };
+                let joined = self.caldav_after(end);
+                // and New calendar, the box's first row, above them: the calendars go on in its
+                // box, a divider under it (Phase 3, M02), not in a box of their own
+                let under_new = self.rows[..first].iter().rev().find(|r| !r.kind.starts_with("wrapped-")).is_some_and(|r| r.key == NEW);
+                let ends_group = own_end == end;
+                let tail = self.row_rect_of(own_end - 1).unwrap_or(rect);
+                let top = rect.y + if starts_group && !under_new { 2.0 } else { 0.0 };
+                let bottom = tail.bottom() - if ends_group && !joined { 2.0 } else { 0.0 };
                 card_row = Rect::new(col.x, top, col.w, (bottom - top).max(0.0));
                 self.calendar.cards.push((i, card_row));
                 if starts_group {
-                    let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
+                    let last = self.row_rect_of(end - 1).unwrap_or(rect);
                     if last.bottom() > body.y && rect.y < body.bottom() {
-                        if joined {
-                            // the box's top and sides down to the CalDAV row, which the form's box ends
-                            p.fill(Rect::new(col.x, rect.y - 2.0, col.w, 2.0 + (top - rect.y)), pal.page);
-                            let open = p.clip(Rect::new(col.x, top, col.w, (last.bottom() - top).max(0.0)));
-                            super::draw_card_box(p, Rect::new(col.x, top, col.w, last.bottom() - top + 2.0 * CARD_RADIUS), card, pal.line);
-                            p.restore(open);
-                            p.fill(Rect::new(col.x + 1.0, last.bottom() - 1.0, (col.w - 2.0).max(0.0), 1.0), pal.line);
-                        } else {
-                            p.fill(Rect::new(col.x, rect.y - 2.0, col.w, last.bottom() - rect.y + 4.0), pal.page);
-                            let group = Rect::new(col.x, top, col.w, (last.bottom() - 2.0 - top).max(0.0));
-                            super::draw_card_box(p, group, card, pal.line);
-                        }
+                        // the page around the box's own rounded ends (the form's box goes on
+                        // through an open end)
+                        if !under_new { p.fill(Rect::new(col.x, rect.y - 2.0, col.w, 2.0 + (top - rect.y)), pal.page); }
+                        if !joined { p.fill(Rect::new(col.x, top, col.w, last.bottom() + 2.0 - top), pal.page); }
+                        let box_top = if under_new { top - 2.0 * CARD_RADIUS } else { top };
+                        let box_bottom = if joined { last.bottom() + 2.0 * CARD_RADIUS } else { last.bottom() - 2.0 };
+                        let shown = Rect::new(col.x, top, col.w, ((if joined { last.bottom() } else { box_bottom }) - top).max(0.0));
+                        let open = p.clip(shown);
+                        super::draw_card_box(p, Rect::new(col.x, box_top, col.w, (box_bottom - box_top).max(0.0)), card, pal.line);
+                        p.restore(open);
+                        // the CalDAV row after the calendars is in the same outline, a divider apart
+                        if joined { p.fill(Rect::new(col.x + 1.0, last.bottom() - 1.0, (col.w - 2.0).max(0.0), 1.0), pal.line); }
                     }
                 }
             }
-            // the heading reaches over its description's own rows when that wraps
-            let reach = if row.kind == "calendar-heading" {
-                self.wrapped_for_row(row).filter(|l| l.help_rows > 0)
-                    .and_then(|l| self.row_rect_of(i + l.help_rows)).map_or(rect.bottom(), |last| last.bottom())
-            } else { rect.bottom() };
-            if reach <= body.y || rect.y >= body.bottom() {
+            if card_row.bottom().max(rect.bottom()) <= body.y || rect.y >= body.bottom() {
                 continue;
             }
             let pointer = self.calendar.pointer.filter(|&(x, y)| body.contains(x, y));
             let cy = rect.cy();
             match row.kind.as_str() {
-                "calendar-heading" => {
-                    p.fill(Rect::new(col.x, rect.y - 2.0, col.w, rect.h + 4.0), pal.page);
-                    let wrapped_desc = self.wrapped_for(&row.key).is_some_and(|l| l.help_rows > 0);
-                    let title = heading_title(row, count);
-                    // the title, its count and New calendar measured together (`heading_layout`)
-                    let layout = heading_layout(p, &title, &row.text, rect.y, col);
-                    let button_rect = layout.button;
-                    let hit = Hit { row: i, action: Action::New };
-                    button::draw(
-                        p,
-                        pal,
-                        button_rect,
-                        &row.text,
-                        button::Kind::Secondary,
-                        button::Look {
-                            pressed: self.calendar.press.is(&hit),
-                            hovered: pointer.is_some_and(|(x, y)| button_rect.contains(x, y)),
-                            ..Default::default()
-                        },
-                    );
-                    if focused {
-                        mdshared_ui::focus::draw_ring(p, pal, button_rect, 5.0);
-                    }
-                    // the pages' one heading, with its icon (`registry::paint_heading`)
-                    let icon = self.spec().section_icon(row);
-                    super::registry::paint_heading(p, pal, layout.title, icon, &title, pal.text, false);
-                    let desc = self.section_desc(row);
-                    // under the title and the button; on more lines in the rows after the
-                    // heading's own when it does not fit there (`wrap_form_help`)
-                    if wrapped_desc {
-                        p.paragraph_wrapped(Face::Ui, 12.0, col.x, layout.desc_top, (col.w - 4.0).max(1.0), &desc, pal.muted, mdshared_ui::gfx::Wrap::Anywhere);
-                    } else {
-                        let line = p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &desc);
-                        p.text(Face::Ui, 12.0, col.x, layout.desc_top + line / 2.0, &desc, pal.muted, col.w);
-                    }
-                    self.calendar.hits.push((hit, button_rect));
-                }
                 "calendar-days" => {
                     p.fill(Rect::new(rect.x + 1.0, rect.y + 1.0, (rect.w - 2.0).max(0.0), (rect.h - 2.0).max(0.0)), card);
                     let inner_x = rect.x + 14.0;
@@ -1398,57 +1353,33 @@ impl Page {
                             .into_iter()
                             .map(|(action, rect)| (Hit { row: i, action }, rect)),
                     );
-                    let mut right = switch.x - 3.0;
-                    self.calendar.arrows_hidden = card_row.w < 390.0;
-                    // in a narrow card the actions take the card's second line, so its name keeps
-                    // its first line whole
                     let name_x = dot.right() + 5.0;
-                    let icon_w = if card_row.w < 310.0 { 19.0 } else { 24.0 };
-                    let actions_w = icon_w * (if row.index == 0 { 4.0 } else { 2.0 } + if card_row.w >= 390.0 { 2.0 } else { 0.0 });
-                    let below = (hovered || focused) && !grabbed && right - actions_w - name_x < CARD_NAME_MIN;
-                    let action_cy = if below { cy + 12.0 } else { cy };
-                    let name_right = right;
-                    if (hovered || focused) && !grabbed {
-                        let (up, down) = self.calendar.arrow_availability(&row.key);
-                        for (action, icon, shown, enabled) in [
-                            (Action::Delete, icons::DELETE, row.index == 0, true),
-                            (Action::Default, icons::STAR, row.index == 0, true),
-                            (Action::Reminders, icons::BELL, true, true),
-                            (Action::Edit, icons::EDIT, true, true),
-                            (Action::Down, icons::DOWN, card_row.w >= 390.0, down),
-                            (Action::Up, icons::UP, card_row.w >= 390.0, up),
-                        ] {
-                            if !shown {
-                                continue;
-                            }
-                            let w = icon_w;
-                            let ih = if below { 20.0 } else { 24.0 };
-                            let r = Rect::new(right - w, action_cy - ih / 2.0, w, ih);
-                            if enabled && pointer.is_some_and(|(x, y)| r.contains(x, y)) {
-                                p.rbox(r, 4.0, pal.on);
-                            }
-                            p.icon(icon, 13.0, r.cx(), r.cy(), if enabled { pal.text } else { pal.muted });
-                            if enabled {
-                                self.calendar.hits.push((Hit { row: i, action }, r));
-                            }
-                            right = r.x;
+                    // a visible Edit and the ⋯ menu before the switch (Phase 3, M03: as every list
+                    // row); a narrow card has them on its own row under its name, at its right
+                    let bh = super::registry::metrics::INLINE_BUTTON_H;
+                    let tail = self.row_rect_of(own_end - 1).unwrap_or(rect);
+                    let action_cy = if below { tail.cy().min(card_row.bottom() - 4.0 - bh / 2.0) } else { cy };
+                    let more_right = if below { card_row.right() - mdshared_ui::settings::INLINE_ROW_PAD_X } else { switch.x - 10.0 };
+                    let more = Rect::new(more_right - MORE_W, (action_cy - bh / 2.0).round(), MORE_W, bh);
+                    let edit = Rect::new(more.x - 6.0 - edit_w, more.y, edit_w, bh);
+                    let ringed = CARD_BUTTONS[self.calendar.card_action % CARD_BUTTONS.len()];
+                    for (action, r) in [(Action::More, more), (Action::Edit, edit)] {
+                        let hit = Hit { row: i, action };
+                        let hot = !grabbed && pointer.is_some_and(|(x, y)| r.contains(x, y));
+                        let look = button::Look { hovered: hot, pressed: self.calendar.press.is(&hit), ..Default::default() };
+                        if action == Action::More {
+                            button::draw(p, pal, r, "", button::Kind::Subtle, look);
+                            p.icon(mdshared_ui::glyph::MORE, 16.0, r.cx(), r.cy(), pal.text);
+                        } else {
+                            button::draw(p, pal, r, EDIT_WORD, button::Kind::Secondary, look);
                         }
-                        if focused {
-                            let mut actions = card_actions(row, self.calendar.arrows_shown(&row.key));
-                            if let Some(selected) = actions.nth(self.calendar.card_action % actions.clone().count()) {
-                                if let Some((_, r)) =
-                                    self.calendar.hits.iter().find(|(hit, _)| hit.row == i && hit.action == selected)
-                                {
-                                    mdshared_ui::focus::draw_ring(p, pal, *r, 4.0);
-                                }
-                            }
-                        }
+                        if self.calendar.drag.is_none() { self.calendar.hits.push((hit, r)); }
+                        if focused && ringed == action { mdshared_ui::focus::draw_ring(p, pal, r, 4.0); }
                     }
+                    // the name and its state up to the buttons, or to the switch on a narrow card
+                    let right = if below { switch.x - 8.0 } else { edit.x - 6.0 };
                     let x = name_x;
-                    // the name to the switch when the actions are on the second line; the state
-                    // line up to the actions
-                    let width = (if below { name_right } else { right } - x - 4.0).max(0.0);
-                    let state_width = (right - x - 4.0).max(0.0);
+                    let width = (right - x - 4.0).max(0.0);
                     let state = if row.index == 1 {
                         if row.on {
                             "Default"
@@ -1461,9 +1392,9 @@ impl Page {
                         ""
                     };
                     let ink = if row.on && !grabbed { pal.text } else { pal.muted };
-                    p.text(Face::Semibold, text, x, if state.is_empty() && !below { cy } else { cy - line_gap * 0.5 }, &row.label, ink, width);
+                    p.text(Face::Semibold, text, x, if state.is_empty() { cy } else { cy - line_gap * 0.5 }, &row.label, ink, width);
                     if !state.is_empty() {
-                        p.text(Face::Ui, small, x, cy + line_gap * 0.5, state, pal.muted, if below { state_width } else { width });
+                        p.text(Face::Ui, small, x, cy + line_gap * 0.5, state, pal.muted, width);
                     }
                 }
             }
@@ -1649,7 +1580,11 @@ mod tests {
         let _prefs = CacheScope::new();
         let mut page = page();
         let keys: Vec<_> = page.rows.iter().map(|r| r.key.as_str()).collect();
-        assert!(keys.iter().position(|&k| k == HEADING) < keys.iter().position(|&k| k == "calendarViewMode"));
+        // the heading, then New calendar as its box's first row, before the views
+        let heading = keys.iter().position(|&k| k == HEADING).expect("the heading");
+        assert_eq!(page.rows[heading].kind, "section");
+        assert_eq!(keys.get(heading + 1), Some(&NEW));
+        assert!(Some(heading) < keys.iter().position(|&k| k == "calendarViewMode"));
         assert_eq!(
             page.rows
                 .iter()
@@ -1680,10 +1615,14 @@ mod tests {
         ] {
             assert!(keys.contains(&key), "{key}");
         }
-        assert_eq!(page.calendar_open(Editor::Delete, "a"), Act::Say(CHANGED.into()));
-        assert_eq!(page.calendar_open(Editor::Delete, "b"), Act::Redraw);
-        assert!(page.rows.iter().any(|r| r.desc == "This also deletes all events in the calendar."));
-        assert!(matches!(page.calendar_save(), Act::CalendarDelete { key, .. } if key == "server.cal.delete:b"));
+        // Delete is the shared dialog's: the row's press only names the key, the page keeps its rows
+        let rows = page.rows.len();
+        assert_eq!(page.calendar_action("server.cal.delete:b"), Some(Act::Button("server.cal.delete:b".into())));
+        assert_eq!(page.rows.len(), rows);
+        assert!(page.calendar.panel.is_none(), "no inline question");
+        assert!(page.delete_question("server.cal.delete:a", false).is_none(), "the default calendar is not deleted");
+        let q = page.delete_question("server.cal.delete:b", false).unwrap().unwrap();
+        assert_eq!(q.body, "This also deletes all events in the calendar.");
         page.server_ready = false;
         page.load();
         assert_eq!(page.calendar_open(Editor::New, ""), Act::Say(SERVER_WAIT.into()));
@@ -1694,7 +1633,7 @@ mod tests {
         page.srv = None;
         page.load();
         assert!(page.rows.iter().any(|r| r.desc.starts_with("Sign in to an account")));
-        assert!(!page.rows.iter().any(|r| r.key == HEADING));
+        assert!(!page.rows.iter().any(|r| r.key == HEADING || r.key == NEW));
     }
 
     #[test]
@@ -1800,9 +1739,9 @@ mod tests {
             assert!(page.row_by_key("calendar", key).is_some(), "{query}: {key}");
         }
         page.server_ready = false;
-        assert_eq!(page.calendar_action("calendar.reminders:a", None), Some(Act::Say(SERVER_WAIT.into())));
+        assert_eq!(page.calendar_action("calendar.reminders:a"), Some(Act::Say(SERVER_WAIT.into())));
         page.server_ready = true;
-        assert_eq!(page.calendar_action("calendar.reminders:a", None), Some(Act::Redraw));
+        assert_eq!(page.calendar_action("calendar.reminders:a"), Some(Act::Redraw));
         assert!(page.query.is_empty() && !page.rows.iter().any(advanced));
         assert!(page.row_by_key("calendar", "calendar.add-alert:0").is_some());
     }
@@ -1815,7 +1754,7 @@ mod tests {
         assert_eq!(page.calendar_save(), Act::Redraw);
         assert!(page.calendar.panel.is_none());
         page.calendar_open(Editor::Reminders, "a");
-        page.calendar_action("calendar.add-alert:0", None);
+        page.calendar_action("calendar.add-alert:0");
         page.apply(control(&page, "calendar.alert:0:keep"), FormValue::Choice(1));
         let Act::CalendarSave(key, data) = page.calendar_save() else {
             panic!("timed write");
@@ -1852,47 +1791,71 @@ mod tests {
         assert_eq!(crate::reminders::offset_ms(ALL_DAY[1].1), Some(-15 * 60 * 60 * 1000));
     }
 
+    /// Phase 3 (M03): a card's other actions are its ⋯ menu, which follows its place: Set as
+    /// default and the red Delete… last only for a calendar that is not the default, Move up
+    /// and Move down always, unavailable where they cannot go (they were a hover strip of icons).
     #[test]
-    fn calendar_row_arrows_follow_each_cards_position() {
+    fn calendar_menus_follow_each_cards_position() {
         let _prefs = CacheScope::new();
         let mut page = page();
         draw(&mut page, 900);
+        let items = |page: &Page, id| page.calendar_menu(id).into_iter().map(|(key, label, _, enabled, danger)| (key, label, enabled, danger)).collect::<Vec<_>>();
+        let item = |key: &str, label, danger| (key.to_string(), label, true, danger);
+        // Move up and Move down are always there, unavailable where they cannot apply (a
+        // stable menu, as a filter's)
+        let off = |key: &str, label| (key.to_string(), label, false, false);
+        assert_eq!(items(&page, "a"), [
+            item("calendar.menu.reminders:a", "Default reminders\u{2026}", false),
+            item("calendar.menu.colour:a", "Change colour\u{2026}", false),
+            off("calendar.menu.up:a", "Move up"),
+            item("calendar.menu.down:a", "Move down", false),
+        ], "the default calendar, first");
+        assert_eq!(items(&page, "b"), [
+            item("calendar.menu.reminders:b", "Default reminders\u{2026}", false),
+            item("calendar.menu.colour:b", "Change colour\u{2026}", false),
+            item("server.cal.default:b", "Set as default", false),
+            item("calendar.menu.up:b", "Move up", false),
+            item("calendar.menu.down:b", "Move down", false),
+            item("server.cal.delete:b", "Delete calendar\u{2026}", true),
+        ], "a calendar in the middle");
+        assert_eq!(items(&page, "c"), [
+            item("calendar.menu.reminders:c", "Default reminders\u{2026}", false),
+            item("calendar.menu.colour:c", "Change colour\u{2026}", false),
+            item("server.cal.default:c", "Set as default", false),
+            item("calendar.menu.up:c", "Move up", false),
+            off("calendar.menu.down:c", "Move down"),
+            item("server.cal.delete:c", "Delete calendar\u{2026}", true),
+        ], "the last calendar");
+        assert!(page.calendar_menu("gone").is_empty());
 
-        let arrow = |page: &Page, key: &str, action| {
-            page.calendar
-                .hits
-                .iter()
-                .find(|(hit, _)| page.rows[hit.row].key == key && hit.action == action)
-                .map(|(_, rect)| *rect)
-        };
-        for (key, up, down) in [("calset:a", false, true), ("calset:b", true, true), ("calset:c", true, false)] {
-            let row = page.row_by_key("calendar", key).unwrap();
-            let rect = page.row_rect_of(row).unwrap();
-            page.pointer_move(rect.cx(), rect.cy());
-            draw(&mut page, 900);
-            assert_eq!(arrow(&page, key, Action::Up).is_some(), up, "Up on {key}");
-            assert_eq!(arrow(&page, key, Action::Down).is_some(), down, "Down on {key}");
-        }
-
+        // the ⋯ press asks the window for the menu, which opens under the button
+        let row = page.row_by_key("calendar", "calset:b").unwrap();
+        let (_, more, _) = page.calendar_buttons(row).expect("Edit and ⋯ drawn without a hover");
+        assert_eq!(page.calendar_more_anchor("b"), Some(page.window_rect(more)));
+        page.press(more.cx(), more.cy(), Mods::default(), 1);
+        assert_eq!(page.release(more.cx(), more.cy()), Act::Button(format!("{MORE}b")));
+        // Left from Edit wraps to ⋯, Shift+F10 is the menu too
         assert!(page.form.focus_row(control(&page, "calset:a")));
-        page.key(&KeyName::Left, Mods::default(), None); // Edit wraps to Down.
-        page.key(&KeyName::Left, Mods::default(), None); // The unavailable Up is skipped.
-        assert_eq!(
-            page.key(&KeyName::Enter, Mods::default(), None),
-            Act::Server("server.cal.visible:a".into(), json!(false))
-        );
+        assert_eq!(page.key(&KeyName::Left, Mods::default(), None), Act::Redraw);
+        assert_eq!(page.key(&KeyName::Enter, Mods::default(), None), Act::Button(format!("{MORE}a")));
+        assert_eq!(page.key(&KeyName::F(10), Mods { shift: true, ..Mods::default() }, None), Act::Button(format!("{MORE}a")));
+        // the default calendar is not deleted from the keyboard either
+        assert_eq!(page.key(&KeyName::Delete, Mods::default(), None), Act::Redraw);
 
-        let rect = page.row_rect_of(page.row_by_key("calendar", "calset:b").unwrap()).unwrap();
-        page.pointer_move(rect.cx(), rect.cy());
-        draw(&mut page, 900);
-        let up = arrow(&page, "calset:b", Action::Up).unwrap();
-        page.press(up.cx(), up.cy(), Mods::default(), 1);
-        let Act::CalendarSave(key, data) = page.release(up.cx(), up.cy()) else {
-            panic!("second-row Up must save a reorder");
+        // the menu's own steps: reminders and colour open their editors, Move up saves the order
+        assert_eq!(page.row_menu_key("calendar.menu.reminders:b"), Some(Act::Redraw));
+        assert_eq!(page.calendar.panel.as_ref().map(|p| (p.editor, p.id.as_str())), Some((Editor::Reminders, "b")));
+        page.calendar_cancel_editor();
+        assert_eq!(page.row_menu_key("calendar.menu.colour:c"), Some(Act::Redraw));
+        assert_eq!(page.calendar.panel.as_ref().map(|p| (p.editor, p.id.as_str())), Some((Editor::Color, "c")));
+        page.calendar_cancel_editor();
+        let Some(Act::CalendarSave(key, data)) = page.row_menu_key("calendar.menu.up:b") else {
+            panic!("the second calendar's Move up must save a reorder");
         };
         assert_eq!(key, "server.cal.order");
         assert_eq!(data["id"], "b");
         assert_eq!(data["gap"], 0);
+        assert_eq!(page.row_menu_key("server.cal.default:b"), None, "the window presses it as the row's button");
     }
 
     #[test]
@@ -1992,112 +1955,113 @@ impl Page {
     }
 }
 
-/// The calendar heading's title: "Your calendars" and how many.
-pub(super) fn heading_title(row: &SettingRow, count: usize) -> String {
-    if count == 0 { row.label.clone() } else { format!("{}  {count}", row.label) }
-}
-
-/// Where the calendar heading's parts go in column `col` from `top`: its title (the rect
-/// `registry::paint_heading` takes), its New calendar button, and where its description starts.
-pub(super) struct HeadingLayout {
-    pub title: Rect,
-    pub button: Rect,
-    pub desc_top: f32,
-}
-
-/// The title with its count, and the button, measured together: on one line while the title
-/// fits beside the button; else the title (wrapped in the column) and the button under it. The
-/// description starts 4 px under both.
-pub(super) fn heading_layout(p: &mut Painter, title: &str, button_text: &str, top: f32, col: Rect) -> HeadingLayout {
-    use super::registry::{self, metrics};
-    let bh = metrics::INLINE_BUTTON_H;
-    let bw = (p.measure(Face::Ui, Metrics::DEFAULT.text, button_text) + 23.0).ceil().min(col.w);
-    let beside = (col.w - bw - 10.0).max(0.0);
-    let (one, _) = registry::heading_layout(p, title, beside, false);
-    if beside > registry::TITLE_INSET && one <= metrics::HEADING_LINE + 0.5 {
-        let line = bh.max(metrics::HEADING_LINE);
-        let cy = top + 1.0 + line / 2.0;
-        return HeadingLayout {
-            title: Rect::new(col.x, cy - metrics::HEADING_LINE / 2.0, beside, metrics::HEADING_LINE),
-            button: Rect::new(col.right() - bw, (cy - bh / 2.0).round(), bw, bh),
-            desc_top: top + 1.0 + line + 4.0,
-        };
-    }
-    let (h, _) = registry::heading_layout(p, title, col.w, false);
-    let title = Rect::new(col.x, top + 2.0, col.w, metrics::HEADING_LINE);
-    let button = Rect::new(col.x, (top + 2.0 + h + 6.0).round(), bw, bh);
-    HeadingLayout { title, button, desc_top: button.bottom() + 4.0 }
-}
-
 impl Page {
-    /// How many rows after its own the calendar heading `row` needs in a column `width` wide:
-    /// its title and button (one line, or the title and the button under it), then its
-    /// description (`heading_layout`), beyond its own row.
-    pub(super) fn calendar_heading_rows(&self, p: &mut Painter, row: &SettingRow, width: f32) -> usize {
-        let col = Rect::new(0.0, 0.0, width, 0.0);
-        let layout = heading_layout(p, &heading_title(row, self.calendar.order.len()), &row.text, 0.0, col);
-        let desc = self.section_desc(row);
-        let fits = p.measure(Face::Ui, 12.0, &desc).ceil() <= (width - 4.0).max(1.0);
-        let desc_h = if desc.is_empty() { 0.0 } else if fits { p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &desc) }
-            else { p.paragraph_height_wrapped(Face::Ui, 12.0, (width - 4.0).max(1.0), &desc, mdshared_ui::gfx::Wrap::Anywhere) };
-        let need = layout.desc_top + desc_h + 4.0 - super::rd::CONTROL_ROW;
-        if need <= 0.0 { 0 } else { (need / 38.0).ceil() as usize }
+    /// The row after calendar card `i` and its own rows (a narrow card's row for its buttons,
+    /// `card_actions_below`).
+    fn calendar_card_end(&self, i: usize) -> usize {
+        let own = self.rows.get(i + 1..).unwrap_or_default().iter()
+            .take_while(|r| matches!(r.kind.as_str(), "wrapped-help" | "wrapped-space")).count();
+        i + 1 + own
+    }
+
+    /// The runs of calendar cards one after another (one box each): the first card's row and
+    /// the row after the last card's own rows.
+    fn calendar_groups(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.rows.len() {
+            if self.rows[i].kind != "calendar-card" { i += 1; continue; }
+            let first = i;
+            while self.rows.get(i).is_some_and(|r| r.kind == "calendar-card") { i = self.calendar_card_end(i); }
+            out.push((first, i));
+        }
+        out
+    }
+
+    /// Where calendar `id`'s ⋯ button is, in the window's pixels: the menu opens under it.
+    pub(in crate::ui) fn calendar_more_anchor(&self, id: &str) -> Option<Rect> {
+        let key = format!("calset:{id}");
+        let row = self.rows.iter().position(|r| r.kind == "calendar-card" && r.key == key)?;
+        self.calendar.hits.iter().find(|(h, _)| h.row == row && h.action == Action::More).map(|(_, r)| self.window_rect(*r))
+    }
+
+    /// Calendar `id`'s ⋯ menu: Default reminders…, Change colour…, Set as default (not for the
+    /// default calendar), Move up and Move down (unavailable where it cannot go), then the red Delete calendar…
+    /// last (not for the default calendar; the shared dialog asks first). Each item: the key it
+    /// presses, its words, its icon, whether it is enabled and whether it is the red delete.
+    pub(in crate::ui) fn calendar_menu(&self, id: &str) -> Vec<(String, &'static str, &'static str, bool, bool)> {
+        let key = format!("calset:{id}");
+        let Some(row) = self.rows.iter().find(|r| r.kind == "calendar-card" && r.key == key) else { return vec![] };
+        let is_default = row.index == 1;
+        let (up, down) = self.calendar.arrow_availability(&key);
+        let mut items = vec![
+            (format!("{MENU_PREFIX}reminders:{id}"), "Default reminders\u{2026}", icons::BELL, true, false),
+            (format!("{MENU_PREFIX}colour:{id}"), "Change colour\u{2026}", icons::PALETTE, true, false),
+        ];
+        if !is_default { items.push((format!("server.cal.default:{id}"), "Set as default", icons::STAR, true, false)); }
+        // always listed, unavailable where the calendar cannot go (a stable menu, as a filter's)
+        items.push((format!("{MENU_PREFIX}up:{id}"), "Move up", icons::UP, up, false));
+        items.push((format!("{MENU_PREFIX}down:{id}"), "Move down", icons::DOWN, down, false));
+        if !is_default { items.push((format!("server.cal.delete:{id}"), "Delete calendar\u{2026}", icons::DELETE, true, true)); }
+        items
     }
 }
 
-/// The least room a calendar's name keeps on its card's line beside its actions.
+/// Whether a calendar card `w` wide puts its Edit and ⋯ on a row of its own under its name: its
+/// grip and colour, Edit, ⋯ and its switch would leave its name less than `CARD_NAME_MIN` on its
+/// line.
+pub(super) fn card_actions_below(p: &mut Painter, w: f32) -> bool {
+    let edit_w = button::width(p, EDIT_WORD, button::Kind::Secondary);
+    // grip, colour, then the name's 4 px, Edit, ⋯ and the switch 14 px in
+    let fixed = 4.0 + 21.0 + 3.0 + 22.0 + 5.0 + 4.0 + 6.0 + edit_w + 6.0 + MORE_W + 10.0
+        + super::registry::metrics::SWITCH_W + mdshared_ui::settings::INLINE_ROW_PAD_X;
+    w - fixed < CARD_NAME_MIN
+}
+
+/// A calendar row's ⋯ button (as a filter's) and its Edit's word.
+const MORE_W: f32 = 32.0;
+const EDIT_WORD: &str = "Edit";
+
+/// The least room a calendar's name keeps on its card's line beside its buttons.
 const CARD_NAME_MIN: f32 = 90.0;
 
 #[cfg(test)]
 impl Page {
-    /// The action buttons drawn on calendar card `i` (its hover or focus actions).
+    /// The buttons drawn on calendar card `i`: its ⋯ and its Edit.
     pub(super) fn calendar_action_rects(&self, i: usize) -> Vec<Rect> {
-        self.calendar.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Color | Action::Visible | Action::Day | Action::New))
+        self.calendar.hits.iter().filter(|(h, _)| h.row == i && matches!(h.action, Action::Edit | Action::More))
             .map(|(_, r)| *r).collect()
     }
-}
 
-impl Page {
-    /// Where the calendar heading is drawn: its own row and the rows its title, button and
-    /// description take after it (`calendar_heading_rows`).
-    pub(super) fn calendar_heading_area(&self) -> Option<Rect> {
-        let i = self.rows.iter().position(|r| r.kind == "calendar-heading")?;
-        let first = self.row_rect_of(i)?;
-        let rows = self.wrapped_for_row(&self.rows[i]).map_or(0, |l| l.help_rows);
-        let last = self.row_rect_of(i + rows).unwrap_or(first);
-        Some(Rect::new(first.x, first.y, first.w, last.bottom() - first.y))
-    }
-}
-
-#[cfg(test)]
-impl Page {
-    /// Where New calendar was painted (and is pressed).
-    pub(super) fn calendar_new_rect(&self) -> Option<Rect> {
-        self.calendar.hits.iter().find(|(h, _)| h.action == Action::New).map(|(_, r)| *r)
-    }
-}
-
-#[cfg(test)]
-impl Page {
-    /// The keyboard's current action on calendar card `i`, and whether it is drawn there.
-    pub(super) fn calendar_focused_action_drawn(&self, i: usize) -> (String, bool) {
-        let row = &self.rows[i];
-        let mut actions = card_actions(row, self.calendar.arrows_shown(&row.key));
-        let count = actions.clone().count();
-        let Some(action) = actions.nth(self.calendar.card_action % count.max(1)) else { return (String::new(), false) };
-        (format!("{action:?}"), self.calendar.hits.iter().any(|(h, _)| h.row == i && h.action == action))
+    /// Calendar card `i`'s Edit, ⋯ and switch, where they were drawn.
+    pub(super) fn calendar_buttons(&self, i: usize) -> Option<(Rect, Rect, Rect)> {
+        let find = |action| self.calendar.hits.iter().find(|(h, _)| h.row == i && h.action == action).map(|(_, r)| *r);
+        Some((find(Action::Edit)?, find(Action::More)?, find(Action::Visible)?))
     }
 
-    /// How many actions the keyboard steps through on calendar card `i`.
-    pub(super) fn calendar_keyboard_actions(&self, i: usize) -> usize {
-        card_actions(&self.rows[i], self.calendar.arrows_shown(&self.rows[i].key)).count()
+    /// Where calendar card `i`'s name starts (after its grip and colour).
+    pub(super) fn calendar_name_x(&self, i: usize) -> Option<f32> {
+        self.calendar.hits.iter().find(|(h, _)| h.row == i && h.action == Action::Color).map(|(_, r)| r.right() + 5.0)
     }
-}
 
-#[cfg(test)]
-impl Page {
+    /// Where calendar card `i` (with its own rows) was painted.
+    pub(super) fn calendar_card_rect(&self, i: usize) -> Option<Rect> {
+        self.calendar.cards.iter().find(|(row, _)| *row == i).map(|(_, r)| *r)
+    }
+
+    /// The button the keyboard rings on calendar card `i` ("Edit" or "More"), and where it is drawn.
+    pub(super) fn calendar_ringed_button(&self, i: usize) -> (String, Option<Rect>) {
+        let action = CARD_BUTTONS[self.calendar.card_action % CARD_BUTTONS.len()];
+        (format!("{action:?}"), self.calendar.hits.iter().find(|(h, _)| h.row == i && h.action == action).map(|(_, r)| *r))
+    }
+
     /// Whether the editor for a new calendar is open.
     pub(super) fn calendar_new_editor_open(&self) -> bool {
         self.calendar.panel.as_ref().is_some_and(|panel| panel.editor == Editor::New)
+    }
+
+    /// Which editor is open, and for which calendar.
+    pub(super) fn calendar_editor(&self) -> Option<(Editor, &str)> {
+        self.calendar.panel.as_ref().map(|panel| (panel.editor, panel.id.as_str()))
     }
 }

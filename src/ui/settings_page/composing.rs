@@ -14,6 +14,13 @@ const TEMPLATES_DESC: &str = "Reusable messages you can insert from the composer
 const EDIT: &str = "server.tpl.edit:";
 const DELETE: &str = "server.tpl.delete:";
 pub(super) const NEW: &str = "server.tpl.new";
+/// The template editor's heading (its section, keyed): while it is there the page is only the
+/// editor, drawn as the filter editor is (owner, 2026-12-16).
+pub(super) const EDITOR_HEADING: &str = "server.tpl.heading";
+/// The editor's Cancel (its ×, Escape and the unsaved question go through it).
+pub(super) const CANCEL: &str = "server.tpl.cancel";
+/// The template's body: a multi-line row, typed in its own editor (`Lines`).
+pub(super) const BODY: &str = "server.tpl.body";
 pub(super) const EMPTY: &str = "No templates yet.";
 pub(super) const UNAVAILABLE: &str = "This server keeps no metadata. Templates require Stalwart 1.0 or later.";
 pub(super) const SIGNED_OUT: &str = "Sign in to manage templates.";
@@ -26,6 +33,19 @@ pub(super) const DROPDOWNS: [&str; 3] = ["defaultReplyMode", "replyIdentityMatch
 /// becomes the Delete… item of its row (`controls`, `action`).
 pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, signed_out: bool) {
     rows.retain(|r| !r.key.starts_with(DELETE));
+    // a template being written or edited: its own editor, like a filter's, with nothing of the
+    // page around it; Cancel (or ×, or Escape) goes back to the list
+    if let Some(at) = rows.iter().position(|r| r.kind == "section" && matches!(r.label.as_str(), "Edit template" | "New template")) {
+        let end = rows[at..].iter().position(|r| r.key == CANCEL).map_or(rows.len(), |i| at + i + 1);
+        rows.truncate(end);
+        rows.drain(..at);
+        rows[0].key = EDITOR_HEADING.into();
+        for r in rows.iter_mut().filter(|r| r.key == "server.tpl.category") {
+            r.label = "Category (optional)".into();
+            r.desc.clear();
+        }
+        return;
+    }
     let Some(head) = rows.iter().position(|r| r.kind == "section" && r.label == TEMPLATES) else {
         // no server to keep them (signed out): the section says how to reach them
         if signed_out {
@@ -40,6 +60,11 @@ pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, signed_out: bool) {
     let empty = rows[head].desc.starts_with("No templates yet.");
     rows[head].desc = TEMPLATES_DESC.into();
     if empty { rows.insert(head + 1, row_of("value", String::new(), EMPTY, "", "")); }
+    // New in one place on every list page: the first row of its box (Phase 3, M02)
+    if let Some(at) = rows.iter().position(|r| r.key == NEW).filter(|&at| at > head + 1) {
+        let new = rows.remove(at);
+        rows.insert(head + 1, new);
+    }
     for r in rows.iter_mut() {
         if r.kind == "value" && r.label == "This server keeps no metadata" {
             r.label = UNAVAILABLE.into();
@@ -209,9 +234,11 @@ pub(super) mod tests {
         editor.load();
         let keys = row_keys(&editor);
         for key in ["server.tpl.name", "server.tpl.category", "server.tpl.subject", "server.tpl.html", "server.tpl.body",
-            "server.tpl.to", "server.tpl.cc", "server.tpl.bcc", "server.tpl.fav", "server.tpl.create", "server.tpl.cancel"] {
+            "server.tpl.to", "server.tpl.cc", "server.tpl.bcc", "server.tpl.fav", "server.tpl.create"] {
             assert!(keys.contains(&key), "{key} is missing from the template form");
         }
+        // its Cancel is the Save row's footer (`footer`)
+        assert_eq!(editor.footer_of("server.tpl.create").map(|f| f.cancel.as_str()), Some(CANCEL));
         let category = editor.rows.iter().find(|r| r.key == "server.tpl.category").unwrap();
         assert_eq!(category.label, "Category (optional)");
         assert_eq!(editor.rows.iter().find(|r| r.key == "server.tpl.create").unwrap().text, "Save changes");
@@ -237,8 +264,10 @@ pub(super) mod tests {
         page.srv.as_ref().unwrap().lock().unwrap().templates.clear();
         page.load();
         let at = page.rows.iter().position(|r| r.label == EMPTY).expect("the empty list says so in its box");
-        assert_eq!(page.rows[at - 1].label, TEMPLATES);
-        assert_eq!(page.rows[at - 1].desc, TEMPLATES_DESC, "the heading's line is not prefixed");
+        // New template is the box's first row (Phase 3, M02), the empty note under it
+        assert_eq!(page.rows[at - 1].key, NEW);
+        assert_eq!(page.rows[at - 2].label, TEMPLATES);
+        assert_eq!(page.rows[at - 2].desc, TEMPLATES_DESC, "the heading's line is not prefixed");
         assert!(is_plain_note(&page.rows[at]));
 
         page.srv.as_ref().unwrap().lock().unwrap().tpl_state = 2;
@@ -530,6 +559,10 @@ pub(super) mod tests {
             let head = page.rows.iter().find(|r| r.kind == "section" && r.label == "Edit template").unwrap();
             assert_eq!(page.section_desc(head), "", "synced={synced}");
             assert!(page.scope_notes.keys().all(|k| !k.starts_with("server.tpl.")), "synced={synced}");
+            // the editor is the page while it is open (Phase 3); the list says it, back from it
+            assert!(!page.rows.iter().any(|r| r.kind == "section" && r.label == TEMPLATES), "synced={synced}");
+            server::button(CANCEL, page.srv.as_ref().unwrap());
+            page.load();
             let templates = page.rows.iter().find(|r| r.kind == "section" && r.label == TEMPLATES).unwrap();
             assert!(page.section_desc(templates).ends_with("Saved in your account\u{2019}s Inbox metadata."));
         }

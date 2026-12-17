@@ -15,6 +15,8 @@ use std::{borrow::Cow, sync::Arc};
 
 pub(super) const CODE: &str = "server.sieve.text";
 pub(super) const NEW: &str = "server.rule.new";
+/// A filter's ⋯ menu press (the window opens it under [`Page::filter_more_anchor`]).
+pub(crate) const MORE: &str = "filters.more:";
 const DETAILS: &str = "server.rule.details";
 const REORDER_HINT: &str = "Drag to change the order";
 const GRIP: &str = "M5 4h.1M5 8h.1M5 12h.1M10 4h.1M10 8h.1M10 12h.1";
@@ -22,7 +24,7 @@ const REORDER: Motion = fluent::MOVE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    New, Code, Close, Grip, Toggle, Up, Down, Edit, Delete, Above, ConfirmDelete, CancelDelete, Card,
+    Close, Grip, Toggle, Up, Down, Edit, More, Delete, Above, Card,
 }
 
 impl Action {
@@ -30,18 +32,15 @@ impl Action {
 
     fn title(self) -> &'static str {
         match self {
-            Self::New => "New filter",
-            Self::Code => "Edit as code (Sieve)",
             Self::Close => "Close filter editor",
             Self::Grip => "Drag to reorder. Use Alt+Up or Alt+Down to move the focused filter.",
             Self::Toggle => "Enable or skip this filter",
             Self::Up => "Move up",
             Self::Down => "Move down",
-            Self::Edit => "Edit (Alt+Enter)",
+            Self::Edit => "Edit (Enter)",
+            Self::More => "Move up, move down or delete (Shift+F10)",
             Self::Delete => "Delete (Alt+Delete)",
             Self::Above => "Move above it",
-            Self::ConfirmDelete => "Delete",
-            Self::CancelDelete => "Cancel",
             Self::Card => "",
         }
     }
@@ -115,43 +114,6 @@ struct Landing {
     drop: Option<DropPreview>,
 }
 
-struct DeleteQuestion {
-    key: String,
-    epoch: u64,
-    state: String,
-}
-
-#[derive(Clone, Copy)]
-struct ToolbarMetrics {
-    new_w: f32,
-    code_w: f32,
-    extra_rows: usize,
-}
-
-impl ToolbarMetrics {
-    fn compute(p: &mut Painter, bar_w: f32, text: f32, title: &str, has_new: bool, has_code: bool) -> Self {
-        // the pages' one heading: its icon, then the title (`registry::paint_heading`)
-        let title_w = super::registry::TITLE_INSET + p.measure(Face::Semibold, super::registry::metrics::HEADING_TITLE, title);
-        let max_btn = (bar_w - 6.0).max(0.0);
-        let new_w = if has_new { (p.measure(Face::Semibold, text, Action::New.title()) + 36.0).min(max_btn) } else { 0.0 };
-        let code_w = if has_code { (p.measure(Face::Ui, text, Action::Code.title()) + 24.0).min(max_btn) } else { 0.0 };
-        let buttons_w = match (has_new, has_code) {
-            (true, true) => new_w + 6.0 + code_w,
-            (true, false) => new_w,
-            (false, true) => code_w,
-            (false, false) => 0.0,
-        };
-        let extra_rows = if buttons_w == 0.0 || 3.0 + title_w + 12.0 + buttons_w + 4.0 <= bar_w {
-            0
-        } else if buttons_w <= max_btn {
-            1
-        } else {
-            2
-        };
-        Self { new_w, code_w, extra_rows }
-    }
-}
-
 #[derive(Default)]
 pub(super) struct FilterList {
     body: Rect,
@@ -164,14 +126,23 @@ pub(super) struct FilterList {
     pending_drop: Option<Arc<()>>,
     lifted: Option<Id>,
     seed: Vec<(Id, f32)>,
-    delete: Option<DeleteQuestion>,
     summary_tips: Vec<(usize, &'static str, Rect, String)>,
-    pub(super) toolbar_extra_rows: usize,
-    toolbar_title: Option<Rect>,
+    /// The top and bottom of the filters' one box, as painted.
+    box_ends: Option<(f32, f32)>,
+    /// The first filter's slot top when the "Show each filter's conditions" row is right above
+    /// it: the form's 1 px line between the two rows is that filter's line.
+    under_details: Option<f32>,
     reorder_hint: Option<Rect>,
+    /// The spaces each filter's wrapped name takes after its own, by its key (`wrap_form_help`).
+    name_rows: Vec<(String, usize)>,
 }
 
 impl FilterList {
+    /// The spaces filter `key`'s wrapped name takes after its card's own.
+    pub(super) fn name_rows(&self, key: &str) -> usize {
+        self.name_rows.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n)
+    }
+
     #[cfg(test)]
     pub(super) fn card_rects(&self) -> Vec<Rect> {
         self.cards.iter().map(|c| c.rect).collect()
@@ -305,15 +276,35 @@ impl FilterList {
         });
         (lifted.then_some(source.track), ghost)
     }
-
-    pub(super) fn confirming(&self, id: &str) -> bool {
-        self.delete.as_ref().is_some_and(|question| question.key == format!("server.rule.delete:{id}"))
-    }
-
-    pub(super) fn dismiss_delete(&mut self) -> bool { self.delete.take().is_some() }
 }
 
 impl Page {
+    /// A ⋯ menu item that is the page's own step rather than a row's button (a calendar's
+    /// reminders, colour and order); `None` for a key the window presses as a button.
+    pub(in crate::ui) fn row_menu_key(&mut self, key: &str) -> Option<Act> {
+        if key.starts_with(super::calendar::MENU_PREFIX) { return self.calendar_action(key); }
+        None
+    }
+
+    /// Where filter `id`'s ⋯ button is, in the window's pixels: the menu opens under it.
+    pub(in crate::ui) fn filter_more_anchor(&self, id: &str) -> Option<Rect> {
+        let row = self.rows.iter().position(|r| r.kind == "rule" && r.key == id)?;
+        self.filters.hits.iter().find(|(h, _)| h.row == row && h.action == Action::More).map(|(_, r)| self.window_rect(*r))
+    }
+
+    /// Filter `id`'s ⋯ menu: Move up and Move down where it can go, then the red Delete… (the
+    /// shared dialog asks first): each item the key it presses.
+    pub(in crate::ui) fn filter_menu(&self, id: &str) -> Vec<(String, &'static str, &'static str, bool, bool)> {
+        let Some(row) = self.rows.iter().find(|r| r.kind == "rule" && r.key == id) else { return vec![] };
+        let (number, count) = (row.index as usize, self.rows.iter().filter(|r| r.kind == "rule").count());
+        let pending = self.filter_drop_pending();
+        vec![
+            (format!("server.rule.up:{id}"), "Move up", icons::UP, number > 0 && !pending, false),
+            (format!("server.rule.down:{id}"), "Move down", icons::DOWN, number + 1 < count && !pending, false),
+            (format!("server.rule.delete:{id}"), "Delete filter\u{2026}", icons::DELETE, true, true),
+        ]
+    }
+
     pub(super) fn filter_size_input(&self, key: &str) -> bool {
         let Some(index) = key.strip_prefix("server.rule.condition.value:") else { return false };
         let field = format!("server.rule.condition.field:{index}");
@@ -412,38 +403,20 @@ impl Page {
         let Some(row) = self.rows.get(hit.row) else { return Act::None };
         match hit.action {
             Action::Grip | Action::Card => Act::Redraw,
-            Action::New => Act::Button(NEW.into()),
-            Action::Code => self.open_lines(hit.row),
             Action::Close => { self.flush_deferred(); Act::Button("server.rule.close".into()) }
             Action::Toggle => Act::Server(format!("server.rule.toggle:{}", row.key), serde_json::json!(!row.on)),
             Action::Up => Act::Button(format!("server.rule.up:{}", row.key)),
             Action::Down => Act::Button(format!("server.rule.down:{}", row.key)),
             Action::Edit => Act::Button(format!("server.rule.edit:{}", row.key)),
+            // the row's ⋯ menu (Move up, Move down, a red Delete… last), the window's
+            Action::More => Act::Button(format!("{MORE}{}", row.key)),
+            // the shared delete dialog asks first, naming the filter (`Page::delete_question`)
             Action::Delete => {
                 let key = format!("server.rule.delete:{}", row.key);
                 if self.waits_for_key(&key) { return Act::Say(self.wait_text().into()); }
-                let Some(cache) = self.srv.as_ref() else { return Act::None };
-                if crate::server_settings::delete_prompt(&key, cache).is_none() { return Act::None; }
-                let st = cache.lock().unwrap_or_else(|e| e.into_inner());
-                let question = crate::server_settings::rule_delete_state(&key, &st)
-                    .map(|state| DeleteQuestion { key, epoch: st.sec.epoch, state });
-                drop(st);
-                self.filters.delete = question;
-                self.load();
-                Act::Redraw
+                Act::Button(key)
             }
             Action::Above => Act::Button(format!("server.rule.above:{}", row.key)),
-            Action::CancelDelete => {
-                self.filters.dismiss_delete();
-                self.load();
-                Act::Redraw
-            }
-            Action::ConfirmDelete => {
-                if !self.filters.confirming(&row.key) { return Act::None; }
-                let question = self.filters.delete.take().unwrap();
-                self.load();
-                Act::FilterDelete { key: question.key, epoch: question.epoch, state: question.state }
-            }
         }
     }
 
@@ -461,13 +434,22 @@ impl Page {
         }
         if !self.filter_card_list() { return None; }
         if *key == KeyName::Escape && self.filters.cancel() { return Some(Act::Redraw); }
-        if *key == KeyName::Escape && self.filters.dismiss_delete() {
-            self.load();
-            return Some(Act::Redraw);
-        }
         if mods.ctrl && mods.shift && !mods.alt && matches!(key, KeyName::Char('e' | 'E')) {
             let row = self.rows.iter().position(|r| r.key == CODE)?;
             return Some(if repeat { Act::None } else { self.open_lines(row) });
+        }
+        // a focused filter: Enter is its Edit, Shift+F10 its ⋯ menu, as the row's buttons
+        if !mods.alt && !mods.ctrl {
+            let row = self.form.focus_id().and_then(|id| self.form_row_index(id)).filter(|&r| self.rows[r].kind == "rule");
+            let action = match key {
+                KeyName::Enter if !mods.shift => Some(Action::Edit),
+                KeyName::F(10) if mods.shift => Some(Action::More),
+                _ => None,
+            };
+            if let (Some(row), Some(action)) = (row, action) {
+                self.kb = true;
+                return Some(if repeat { Act::None } else { self.filter_activate(Hit { action, row }) });
+            }
         }
         if !mods.alt || mods.ctrl || mods.shift { return None; }
         let row = self.form.focus_id().and_then(|id| self.form_row_index(id))?;
@@ -476,7 +458,6 @@ impl Page {
             KeyName::Up => Action::Up,
             KeyName::Down => Action::Down,
             KeyName::Enter => Action::Edit,
-            KeyName::Delete if self.filters.confirming(&self.rows[row].key) => Action::ConfirmDelete,
             KeyName::Delete => Action::Delete,
             _ => return None,
         };
@@ -512,46 +493,11 @@ impl Page {
         Some(Over { key: format!("{FILTER_SUMMARY_TIP}{row}-{label}"), text: text.clone(), anchor: *anchor })
     }
 
-    pub(super) fn fit_filter_toolbar(&mut self, p: &mut Painter, bar_w: f32, text: f32) {
-        let extra = if self.filter_card_list() && !self.filter_editor_open() {
-            let code = self.rows.iter().position(|r| r.key == CODE);
-            let new = self.rows.iter().position(|r| r.key == NEW);
-            let toolbar = new.or_else(|| self.rows.iter().position(|r| r.key == "server.rule.toolbar"));
-            if toolbar.is_some() {
-                let count = self.rows.iter().filter(|r| r.kind == "rule").count();
-                let title = self.filter_toolbar_title(new.is_some(), count);
-                ToolbarMetrics::compute(p, bar_w, text, &title, new.is_some(), code.is_some()).extra_rows
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        if self.filters.toolbar_extra_rows != extra {
-            self.filters.toolbar_extra_rows = extra;
-            self.reflow_form();
-        }
-    }
-
-    fn filter_toolbar_title(&self, has_new: bool, count: usize) -> String {
-        if has_new { format!("Your filters  {count}") } else { "Your filters".into() }
-    }
-
-    fn draw_toolbar_button(&mut self, p: &mut Painter, pal: &Palette, row: usize, action: Action, rect: Rect) {
-        let hit = Hit { action, row };
-        let hovered = self.filters.pointer.is_some_and(|(x, y)| rect.contains(x, y));
-        let kind = if action == Action::New { button::Kind::Primary } else { button::Kind::Secondary };
-        button::draw(p, pal, rect, action.title(), kind, button::Look { hovered, pressed: self.filters.press.is(&hit), ..Default::default() });
-        if self.kb && self.form.focus_id() == Some(self.control_id(row)) { mdshared_ui::focus::draw_ring(p, pal, rect, 5.0); }
-        self.filters.hits.push((hit, rect));
-    }
-
     pub(super) fn draw_filters(&mut self, p: &mut Painter, pal: &Palette, text: f32, small: f32, anim: &mut Animator) {
         self.filters.cards.clear();
         self.filters.hits.clear();
         self.filters.summary_tips.clear();
         self.filters.lifted = None;
-        self.filters.toolbar_title = None;
         self.filters.reorder_hint = None;
         if !self.filter_card_list() { return; }
         let body = self.form.body_rect();
@@ -573,58 +519,19 @@ impl Page {
             p.restore(clip);
             return;
         }
-        let code = self.rows.iter().position(|r| r.key == CODE);
-        let new = self.rows.iter().position(|r| r.key == NEW);
-        let toolbar = new.or_else(|| self.rows.iter().position(|r| r.key == "server.rule.toolbar"));
+        // New filter is the first row of the filters' box, a form row as every list page's New
+        // (Phase 3, M02); "Your filters" is the section's heading
         let count = self.rows.iter().filter(|r| r.kind == "rule").count();
         let col = self.form.column_rect();
-        if let Some(toolbar_i) = toolbar {
-            if let Some(head) = self.row_rect_of(toolbar_i) {
-                let extra = self.filters.toolbar_extra_rows;
-                let tail = self.row_rect_of(toolbar_i + extra).unwrap_or(head);
-                let bar = Rect::new(col.x, head.y - 2.0, col.w, tail.bottom() - head.y + 4.0);
-                p.fill(bar, pal.page);
-                let title = self.filter_toolbar_title(new.is_some(), count);
-                let metrics = ToolbarMetrics::compute(p, bar.w, text, &title, new.is_some(), code.is_some());
-                let stacked = extra > 0 || metrics.extra_rows > 0;
-                if !stacked {
-                    let buttons = [(new, Action::New, metrics.new_w), (code, Action::Code, metrics.code_w)];
-                    let mut right = bar.right();
-                    for (row, action, width) in buttons {
-                        let Some(row) = row else { continue };
-                        let bh = super::registry::metrics::INLINE_BUTTON_H;
-                        let rect = Rect::new(right - width, (head.cy() - bh / 2.0).round(), width, bh);
-                        self.draw_toolbar_button(p, pal, row, action, rect);
-                        right = rect.x - 6.0;
-                    }
-                    let max_w = (right - bar.x - 8.0).max(0.0);
-                    self.paint_filters_heading(p, pal, bar.x, head.cy(), max_w, &title);
-                    self.filters.toolbar_title = Some(Rect::new(bar.x, head.cy() - (text + 1.0) * 0.6, max_w, (text + 1.0) * 1.2));
-                } else {
-                    let title_cy = head.y + 15.0;
-                    let title_max_w = bar.w.max(0.0);
-                    self.paint_filters_heading(p, pal, bar.x, title_cy, title_max_w, &title);
-                    self.filters.toolbar_title = Some(Rect::new(bar.x, title_cy - (text + 1.0) * 0.6, title_max_w, (text + 1.0) * 1.2));
-                    let buttons = [(new, Action::New, metrics.new_w), (code, Action::Code, metrics.code_w)];
-                    let two_rows = extra >= 2 || metrics.extra_rows >= 2;
-                    let mut x = bar.x;
-                    let mut y = head.y + 32.0;
-                    for (row, action, width) in buttons {
-                        let Some(row) = row else { continue };
-                        let bh = super::registry::metrics::INLINE_BUTTON_H;
-                        let rect = Rect::new(x, y, width, bh);
-                        self.draw_toolbar_button(p, pal, row, action, rect);
-                        if two_rows { y += bh + 6.0; } else { x = rect.right() + 6.0; }
-                    }
-                }
-            }
-        }
+        // the conditions row is the box's second row, a line under New filter (no top of its own)
+        let details_joined = self.details_joined();
         if let Some(row) = self.rows.iter().position(|r| r.key == DETAILS) {
             if let Some(rect) = self.row_rect_of(row) {
                 let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 2.0);
                 let fill = card_fill(pal);
-                draw_card_top_edge(p, pal, details_card, fill);
-                draw_card_bottom_edge(p, pal, details_card, fill);
+                if !details_joined { draw_card_top_edge(p, pal, details_card, fill); }
+                // the filters go on in the same box under it
+                if !self.rows.iter().any(|r| r.kind == "rule") { draw_card_bottom_edge(p, pal, details_card, fill); }
                 let toggle = self.form_index(row).map(|i| self.form.control_rect(i)).unwrap_or_default();
                 let label_w = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &self.rows[row].label);
                 let hint_w = p.measure(Face::Ui, small, REORDER_HINT);
@@ -643,20 +550,27 @@ impl Page {
             let Some(head) = self.row_rect_of(i) else { continue };
             let details = rule.filter_summary.is_some();
             let warn = !rule.text.is_empty();
-            let confirming = self.filters.confirming(&rule.key);
             // a warning too long for one line takes the spaces after its own (`warning_rows`);
             // a narrow card's line for its actions comes last (`filter_actions_below`)
             let actions_line = usize::from(filter_actions_below(col.w));
-            let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule);
-            let tail = self.row_rect_of(warning_row + usize::from(confirming) + actions_line).unwrap_or(head);
+            // a name too long for its line wraps into spaces of its own too (`filter_name_rows`)
+            let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule) + self.filter_name_extra(rule);
+            let tail = self.row_rect_of(warning_row + actions_line).unwrap_or(head);
             let warning_bottom = self.row_rect_of(warning_row).unwrap_or(head).bottom();
-            let rect = Rect::new(col.x, head.y + 4.0, col.w, (tail.bottom() - head.y - 8.0).max(0.0));
+            // the filters sit in one white box, a 1 px line between them (owner, 2026-12-16)
+            let rect = Rect::new(col.x, head.y, col.w, (tail.bottom() - head.y).max(0.0));
             let number = rule.index as usize;
             let surface = Rect::new(col.x, head.y, col.w, tail.bottom() - head.y);
             let track = Id::new(("filter-card", rule.key.as_str()));
             self.filters.cards.push(Card { row: i, slot: number, number, track, head, tail, warning_bottom, rect, surface, offset: 0.0 });
         }
 
+        // one box: each filter reaches the next one's top (the form keeps a pixel between rows)
+        for k in 1..self.filters.cards.len() {
+            let next = self.filters.cards[k].rect.y;
+            let card = &mut self.filters.cards[k - 1];
+            if next > card.rect.bottom() && next - card.rect.bottom() < 4.0 { card.rect.h = next - card.rect.y; }
+        }
         let reordering = self.filter_reordering();
         let (lifted, ghost) = if reordering { self.filters.position_cards(anim) } else { (None, None) };
         self.filters.lifted = lifted;
@@ -670,6 +584,14 @@ impl Page {
             p.rbox_a(ghost, CARD_RADIUS, pal.accent, 0.16);
         }
         let lifted_card = lifted.and_then(|id| self.filters.cards.iter().copied().find(|card| card.track == id));
+        // the box's ends: the topmost and bottommost filters where they are painted (a filter
+        // lifted out of the box has its own)
+        let placed = self.filters.cards.iter().filter(|c| Some(c.track) != lifted).map(|c| c.painted(c.rect));
+        let ends = placed.fold(None, |ends: Option<(f32, f32)>, r| Some(ends.map_or((r.y, r.bottom()), |(t, b)| (t.min(r.y), b.max(r.bottom())))));
+        // the box begins with the "Show each filter's conditions" row above the filters
+        let details_top = self.rows.iter().position(|r| r.key == DETAILS).and_then(|row| self.row_rect_of(row)).map(|r| r.y);
+        self.filters.box_ends = ends.map(|(top, bottom)| (details_top.map_or(top, |d| d.min(top)), bottom));
+        self.filters.under_details = details_top.and(self.filters.cards.first().map(|c| c.surface.y));
         for index in 0..self.filters.cards.len() {
             let card = self.filters.cards[index];
             if Some(card.track) != lifted {
@@ -683,8 +605,8 @@ impl Page {
             if let Some(rect) = self.row_rect_of(row) {
                 let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 1.0);
                 let fill = card_fill(pal);
-                draw_card_top_edge(p, pal, details_card, fill);
-                draw_card_bottom_edge(p, pal, details_card, fill);
+                if !details_joined { draw_card_top_edge(p, pal, details_card, fill); }
+                if self.filters.cards.is_empty() { draw_card_bottom_edge(p, pal, details_card, fill); }
             }
         }
         p.restore(clip);
@@ -703,7 +625,7 @@ impl Page {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_filter_card(&mut self, p: &mut Painter, pal: &Palette, text: f32, small: f32, count: usize, card: Card, lifted: bool, reordering: bool) {
+    fn draw_filter_card(&mut self, p: &mut Painter, pal: &Palette, text: f32, small: f32, _count: usize, card: Card, lifted: bool, reordering: bool) {
         let Card { row: i, number, .. } = card;
         let rule = &self.rows[i];
         let rect = card.painted(card.rect);
@@ -719,44 +641,59 @@ impl Page {
         let line = if focused || lifted { pal.accent } else if hovered { pal.popup_line } else { pal.line };
         let ink = if rule.on { pal.text } else { pal.muted };
         if !reordering {
-            p.fill(Rect::new(card.surface.x, card.surface.y - 1.0, card.surface.w, card.surface.h + 2.0), pal.page);
+            // the form's rows under the filter cleared, not the filter above it in the box
+            p.fill(Rect::new(card.surface.x, rect.y, card.surface.w, rect.h.max(card.surface.h)), pal.page);
         }
-        if lifted { p.shadow(rect, CARD_RADIUS, pal.dark); }
-        draw_card_box(p, rect, fill, line);
+        if lifted {
+            p.shadow(rect, CARD_RADIUS, pal.dark);
+            draw_card_box(p, rect, fill, line);
+        } else {
+            self.draw_filter_box_part(p, pal, rect, fill, hovered, focused);
+        }
 
         let cy = head.cy();
         let grip = Rect::new(rect.x + 6.0, cy - 12.0, 22.0, 24.0);
         p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
-        // the pages' one switch (`registry::metrics`)
-        let (sw, sh) = (super::registry::metrics::SWITCH_W, super::registry::metrics::SWITCH_H);
-        let switch = Rect::new(grip.right() + 3.0, (cy - sh / 2.0).round(), sw, sh);
-        toggle::draw_toggle(p, pal, switch, &Toggle::new(rule.on), toggle::Look::default());
         if !pending { self.filters.hits.push((Hit { action: Action::Grip, row: i }, grip)); }
-        self.filters.hits.push((Hit { action: Action::Toggle, row: i }, switch));
-        let nx = switch.right() + 10.0;
-        let name_x = nx + 25.0;
-        let mut right = rect.right() - 8.0;
-        // a narrow card: its actions and its delete question take a line of their own at its
-        // foot (`filter_actions_below`), so its number and name keep their line
+        // a visible Edit, the ⋯ menu and the row's switch at its right, as every list row
+        // (Phase 3, M03); a narrow card puts the three on a line of their own at its foot
+        // (`filter_actions_below`), so its number and name have their line to themselves
         let below = filter_actions_below(rect.w);
-        let action_cy = if below { tail.cy().min(rect.bottom() - 15.0) } else { cy };
-        let name_right = right;
-        if (hovered || focused) && !dragging && !self.filters.confirming(&rule.key) {
-            let actions = [(Action::Delete, icons::DELETE, true), (Action::Edit, icons::EDIT, true),
-                (Action::Down, icons::DOWN, number + 1 < count), (Action::Up, icons::UP, number > 0)];
-            for (action, icon, enabled) in actions {
-                let r = Rect::new(right - 25.0, action_cy - 12.0, 25.0, 24.0);
-                let enabled = enabled && !(pending && action.reorders());
-                let hot = self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
-                if hot && enabled { p.rbox(r, tokens::RADIUS, pal.hover); }
-                p.icon(icon, 14.0, r.cx(), r.cy(), if enabled { pal.text } else { mix(pal.muted, fill, 0.55) });
-                if enabled { self.filters.hits.push((Hit { action, row: i }, r)); }
-                right = r.x - 1.0;
+        let action_cy = if below { tail.cy().min(rect.bottom() - 19.0) } else { cy };
+        let (sw, sh) = (super::registry::metrics::SWITCH_W, super::registry::metrics::SWITCH_H);
+        let switch = Rect::new(rect.right() - 14.0 - sw, (action_cy - sh / 2.0).round(), sw, sh);
+        toggle::draw_toggle(p, pal, switch, &Toggle::new(rule.on), toggle::Look::default());
+        self.filters.hits.push((Hit { action: Action::Toggle, row: i }, switch));
+        let nx = grip.right() + 3.0;
+        let name_x = nx + 25.0;
+        let bh = super::registry::metrics::INLINE_BUTTON_H;
+        let more = Rect::new(switch.x - 10.0 - MORE_W, (action_cy - bh / 2.0).round(), MORE_W, bh);
+        let edit_w = button::width(p, EDIT_WORD, button::Kind::Secondary);
+        let edit = Rect::new(more.x - 6.0 - edit_w, more.y, edit_w, bh);
+        for (action, r) in [(Action::More, more), (Action::Edit, edit)] {
+            let hit = Hit { action, row: i };
+            let hot = !dragging && self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
+            let look = button::Look { hovered: hot, pressed: self.filters.press.is(&hit), ..Default::default() };
+            if action == Action::More {
+                button::draw(p, pal, r, "", button::Kind::Subtle, look);
+                p.icon(mdshared_ui::glyph::MORE, 16.0, r.cx(), r.cy(), pal.text);
+            } else {
+                button::draw(p, pal, r, EDIT_WORD, button::Kind::Secondary, look);
             }
+            if !dragging { self.filters.hits.push((hit, r)); }
         }
-        if below { right = name_right; }
         p.text(Face::Ui, small, nx, cy, &(number + 1).to_string(), pal.muted, 23.0);
-        p.text(Face::Semibold, text, name_x, cy, &rule.label, ink, (right - name_x - 4.0).max(0.0));
+        // the name whole: on its line while it fits (`filter_name_room`), else wrapped at its
+        // words, the lines under it in its card's spaces, the rest of the card under them
+        let room = filter_name_room(p, rect.w);
+        let line_h = p.paragraph_height(Face::Semibold, text, f32::INFINITY, &rule.label);
+        if p.measure(Face::Semibold, text, &rule.label) <= room {
+            p.text(Face::Semibold, text, name_x, cy, &rule.label, ink, room);
+        } else {
+            p.paragraph(Face::Semibold, text, name_x, cy - line_h / 2.0, room, &rule.label, ink);
+        }
+        let shift = self.filter_name_extra(rule) as f32 * self.filter_space_pitch();
+        let head = Rect::new(head.x, head.y, head.w, head.h + shift);
         if let Some(summary) = &rule.filter_summary {
             let left = (nx - 1.0).min(rect.x + rect.w * 0.23);
             for (label, spans, cy) in [("If", &summary.conditions, head.bottom() + 1.0), ("Then", &summary.actions, head.bottom() + 20.0)] {
@@ -794,27 +731,41 @@ impl Page {
                 self.filters.hits.push((Hit { action: Action::Above, row: i }, fix));
             }
         }
-        if self.filters.confirming(&rule.key) {
-            let mut right = rect.right() - 10.0;
-            let cy = tail.cy().min(rect.bottom() - 19.0);
-            for (action, kind) in [(Action::ConfirmDelete, button::Kind::Destructive), (Action::CancelDelete, button::Kind::Secondary)] {
-                let w = (p.measure(Face::Ui, small, action.title()) + 24.0).max(60.0);
-                let h = super::registry::metrics::INLINE_BUTTON_H;
-                let r = Rect::new(right - w, (cy - h / 2.0).round(), w, h);
-                let hit = Hit { action, row: i };
-                let hovered = self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
-                button::draw(p, pal, r, action.title(), kind, button::Look { hovered, pressed: self.filters.press.is(&hit), ..Default::default() });
-                self.filters.hits.push((hit, r));
-                right = r.x - 6.0;
-            }
-            let title = format!("Delete “{}”? It will stop acting on incoming mail.", rule.label);
-            if below {
-                // the question on the line above its buttons, the card's width
-                let line = self.row_rect_of(i).map_or(28.0, |h| h.h).min(tail.h.max(1.0));
-                p.text(Face::Ui, small, rect.x + 12.0, cy - line, &title, pal.text, (rect.w - 24.0).max(0.0));
-            } else {
-                p.text(Face::Ui, small, rect.x + 12.0, cy, &title, pal.text, (right - rect.x - 16.0).max(0.0));
-            }
+    }
+}
+
+impl Page {
+    /// Whether the "Show each filter's conditions" row follows New filter in the filters' box
+    /// (the box's first row, Phase 3 M02): it is then a row of the box, not the box's top.
+    fn details_joined(&self) -> bool {
+        let Some(details) = self.rows.iter().position(|r| r.key == DETAILS) else { return false };
+        self.rows[..details].iter().rev().find(|r| !r.kind.starts_with("wrapped-")).is_some_and(|r| r.key == NEW)
+    }
+
+    /// Filter `rect`'s part of the filters' one white box: its sides, the box's rounded top or
+    /// bottom when it is at an end, and the 1 px line above it otherwise; a hovered filter is
+    /// tinted, a focused one ringed in the accent inside the box.
+    fn draw_filter_box_part(&self, p: &mut Painter, pal: &Palette, rect: Rect, fill: mdshared_ui::gfx::Rgb, hovered: bool, focused: bool) {
+        let (top, bottom) = self.filters.box_ends.unwrap_or((rect.y, rect.bottom()));
+        let first = (rect.y - top).abs() < 0.5;
+        let last = (rect.bottom() - bottom).abs() < 0.5;
+        let r = CARD_RADIUS;
+        // the box's frame, cut to this filter: rounded only where the box ends
+        let above = if first { 0.0 } else { 2.0 * r };
+        let below = if last { 0.0 } else { 2.0 * r };
+        let frame = Rect::new(rect.x, rect.y - above, rect.w, rect.h + above + below);
+        let clip = p.clip(rect);
+        p.frame(frame, r, if hovered { mix(fill, pal.text, 0.03) } else { fill }, pal.line);
+        p.restore(clip);
+        // the 1 px line above each filter; the first's is the form's line under the "Show each
+        // filter's" row, a pixel above it (redrawn: a reorder clears the rows under the cards)
+        if !first {
+            let top_slot = self.filters.under_details.is_some_and(|y| (rect.y - y).abs() < 0.5);
+            p.fill(Rect::new(rect.x, rect.y - if top_slot { 1.0 } else { 0.0 }, rect.w, 1.0), pal.line);
+        }
+        if focused {
+            let ring = Rect::new(rect.x + 1.0, rect.y + 1.0, (rect.w - 2.0).max(0.0), (rect.h - 2.0).max(0.0));
+            p.outline(ring, tokens::RADIUS, pal.accent);
         }
     }
 }
@@ -843,7 +794,28 @@ impl Page {
         if rule.kind != "rule" { return 0; }
         // (a narrow card's line for its actions is not its warning's: `filter_actions_below`)
         let actions_line = usize::from(filter_actions_below(self.form.column_rect().w));
-        self.wrapped_for(&rule.key).map_or(0, |layout| layout.help_rows.saturating_sub(actions_line))
+        self.wrapped_for(&rule.key).map_or(0, |layout| layout.help_rows.saturating_sub(actions_line + self.filter_name_extra(rule)))
+    }
+
+    /// The spaces a rule's wrapped name takes after its own (`filter_name_rows`), 0 for none.
+    pub(super) fn filter_name_extra(&self, rule: &crate::ui_types::SettingRow) -> usize {
+        if rule.kind != "rule" || self.wrapped_for(&rule.key).is_none() { return 0; }
+        self.filters.name_rows.iter().find(|(k, _)| *k == rule.key).map_or(0, |(_, n)| *n)
+    }
+
+    /// A filter card's space's pitch: its height and the gap the form keeps after a heading row.
+    pub(super) fn filter_space_pitch(&self) -> f32 {
+        self.rows.iter().position(|r| r.kind == "filter-space")
+            .and_then(|i| self.row_rect_of(i)).map_or(41.0, |r| r.h + mdshared_ui::settings::INLINE_GROUP_GAP)
+    }
+
+    /// Measures each filter's name on its card `width` wide (`filter_name_rows`), for the
+    /// spaces `wrap_form_help` gives it.
+    pub(super) fn measure_filter_names(&mut self, p: &mut Painter, width: f32) {
+        let space = self.filter_space_pitch();
+        let size = crate::ui::metrics::Metrics::DEFAULT.text;
+        self.filters.name_rows = self.rows.iter().filter(|r| r.kind == "rule")
+            .map(|r| (r.key.clone(), filter_name_rows(p, &r.label, width, size, space))).filter(|(_, n)| *n > 0).collect();
     }
 
     /// How many spaces after its own a rule's warning needs at column width `width` (with its
@@ -1077,30 +1049,32 @@ mod tests {
         }
     }
 
+    /// Phase 3 (M03): a filter's Edit, ⋯ and switch are drawn without a hover, left to right,
+    /// the switch at the card's right; the gaps between them (over the form's row beneath) take
+    /// no press and toggle nothing, and the painted switch is the one that toggles.
     #[test]
-    fn click_between_card_actions_does_not_toggle_the_hidden_switch() {
-        let shared = Shared::default();
-        {
-            let mut cache = shared.lock().unwrap();
-            cache.demo = true;
-            cache.rules = crate::rule_settings::demo_rules();
-        }
+    fn click_between_card_buttons_does_not_toggle_the_row_beneath() {
+        let shared = demo();
         let mut page = page_with_cache(&shared);
         let (i, card) = {
             let card = &page.filters.cards[0];
             (card.row, card.rect)
         };
-        page.pointer_move(card.cx(), card.y + 10.0);
-        draw(&mut page);
-        let old_switch = page.control_rect_of(i, None).unwrap();
-        let action_rect = |action| page.filters.hits.iter().find(|(h, _)| h.row == i && h.action == action).unwrap().1;
-        let gutter = (action_rect(Action::Edit).right() + action_rect(Action::Delete).x) / 2.0;
-        let y = old_switch.cy();
-        assert!(old_switch.contains(gutter, y), "the hidden switch occupies the gutter");
-        assert!(page.filters.at(gutter, y).is_none());
-        assert_eq!(page.press(gutter, y, Mods::default(), 1), Act::Redraw);
-        assert_eq!(page.release(gutter, y), Act::Redraw);
-        assert!(matches!(page.form.value(page.control_id(i)), Some(FormValue::Bool(true))));
+        // no pointer over the card: its buttons are drawn all the same
+        assert!(page.filters.pointer.is_none());
+        let action_rect = |page: &Page, action| page.filters.hits.iter().find(|(h, _)| h.row == i && h.action == action).unwrap().1;
+        let (edit, more, switch) = (action_rect(&page, Action::Edit), action_rect(&page, Action::More), action_rect(&page, Action::Toggle));
+        assert!(edit.right() < more.x && more.right() < switch.x, "Edit {edit:?}, ⋯ {more:?}, switch {switch:?} in order");
+        assert!((switch.right() - (card.right() - 14.0)).abs() < 0.5, "the switch {switch:?} at the card's right {card:?}");
+        let y = edit.cy();
+        for gutter in [(edit.right() + more.x) / 2.0, (more.right() + switch.x) / 2.0] {
+            assert!(page.filters.at(gutter, y).is_none(), "the gap at {gutter} is no button");
+            assert_eq!(page.press(gutter, y, Mods::default(), 1), Act::Redraw);
+            assert_eq!(page.release(gutter, y), Act::Redraw);
+            assert!(matches!(page.form.value(page.control_id(i)), Some(FormValue::Bool(true))), "the gap at {gutter} toggled the filter");
+        }
+        page.press(switch.cx(), switch.cy(), Mods::default(), 1);
+        assert_eq!(page.release(switch.cx(), switch.cy()), Act::Server("server.rule.toggle:reviews".into(), json!(false)));
         assert_eq!(page.key(&KeyName::Space, Mods::default(), None),
             Act::Server("server.rule.toggle:reviews".into(), json!(false)));
     }
@@ -1117,14 +1091,15 @@ mod tests {
         run(&mut page, &shared, action);
         assert_eq!(shared.lock().unwrap().rules[0]["id"], "family");
 
+        // the ⋯ menu's Move down (Phase 3, M03: the row's other actions are in its menu)
         draw(&mut page);
-        let grip = hit_rect(&page, "family", Action::Grip);
-        page.pointer_move(grip.cx(), grip.cy());
-        draw(&mut page);
-        let arrow = hit_rect(&page, "family", Action::Down);
-        page.press(arrow.cx(), arrow.cy(), Mods::default(), 1);
-        let action = page.release(arrow.cx(), arrow.cy());
-        run(&mut page, &shared, action);
+        let more = hit_rect(&page, "family", Action::More);
+        page.press(more.cx(), more.cy(), Mods::default(), 1);
+        assert_eq!(page.release(more.cx(), more.cy()), Act::Button(format!("{MORE}family")));
+        let (key, label, _, enabled, _) = page.filter_menu("family").into_iter().nth(1).unwrap();
+        assert_eq!((key.as_str(), label, enabled), ("server.rule.down:family", "Move down", true));
+        assert_eq!(page.row_menu_key(&key), None, "the window presses it as the row's button");
+        run(&mut page, &shared, Act::Button(key));
         assert_eq!(shared.lock().unwrap().rules[1]["id"], "family");
 
         draw(&mut page);
@@ -1147,14 +1122,12 @@ mod tests {
         assert!(page.rows.iter().find(|r| r.key == "disk").unwrap().text.is_empty());
 
         draw(&mut page);
-        let grip = hit_rect(&page, "family", Action::Grip);
-        page.pointer_move(grip.cx(), grip.cy());
-        draw(&mut page);
-        let arrow = hit_rect(&page, "family", Action::Up);
-        page.press(arrow.cx(), arrow.cy(), Mods::default(), 1);
-        let action = page.release(arrow.cx(), arrow.cy());
-        assert_eq!(action, Act::Button("server.rule.up:family".into()));
-        run(&mut page, &shared, action);
+        let more = hit_rect(&page, "family", Action::More);
+        page.press(more.cx(), more.cy(), Mods::default(), 1);
+        assert_eq!(page.release(more.cx(), more.cy()), Act::Button(format!("{MORE}family")));
+        let (key, label, _, enabled, _) = page.filter_menu("family").into_iter().next().unwrap();
+        assert_eq!((key.as_str(), label, enabled), ("server.rule.up:family", "Move up", true));
+        run(&mut page, &shared, Act::Button(key));
         let cache = shared.lock().unwrap();
         assert_eq!(cache.rules[0]["id"], "family");
         assert_eq!(cache.script_text, crate::sieve::generate(&cache.rules, ""));
@@ -1395,7 +1368,10 @@ mod tests {
     }
 
     #[test]
-    fn filters_toolbar_stacks_and_reorder_hint_never_overlaps_at_narrow_and_wide_widths() {
+    /// Phase 3 (M02): "Your filters" is the list's heading and New filter the first row of its
+    /// box, a form row as every list page's New (it was a primary button in a toolbar beside
+    /// the heading); the reorder hint never overlaps the conditions row's label or switch.
+    fn new_filter_is_the_first_row_and_the_reorder_hint_never_overlaps() {
         use crate::settings::{self, Settings};
         use crate::ui::metrics::{Colours, Metrics};
 
@@ -1404,10 +1380,9 @@ mod tests {
         let mut gfx = crate::ui::settings_page::test_gfx();
         for dark in [false, true] {
             let pal = Colours::new(dark).pal;
-            for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large")] {
+            for (scale_label, font_size) in [("100%", "normal"), ("150%", "xx-large"), ("200%", "huge")] {
                 let mut metrics = Metrics::DEFAULT;
                 metrics.apply_readability(&Settings::with_prefs(json!({"fontSize": font_size}).as_object().unwrap().clone()));
-                let base_text = metrics.text / metrics.text_scale;
                 let base_small = metrics.text_small / metrics.text_scale;
                 for (win_w, win_h) in [(1280_u32, 800_u32), (520_u32, 480_u32)] {
                     let mut page = Page::new(false, settings::Account::default());
@@ -1419,71 +1394,33 @@ mod tests {
                     let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
                     let area = Rect::new(104.0, 40.0, win_w as f32 - 104.0, win_h as f32 - 40.0);
                     page.draw(&mut p, &pal, area, &metrics, false, &mut Animator::new());
-
-                    let col = page.form.column_rect();
                     let count = page.rows.iter().filter(|r| r.kind == "rule").count();
-                    let title_text = format!("Your filters  {count}");
-                    let title = page.filters.toolbar_title.expect("toolbar title rect");
-                    let new_btn = hit_rect(&page, NEW, Action::New);
-                    let code_btn = hit_rect(&page, CODE, Action::Code);
+                    let heading = page.rows.iter().position(|r| r.kind == "section" && r.key == "server.rule.toolbar").expect("the list's heading");
+                    assert_eq!(page.rows[heading].label, format!("Your filters  \u{b7}  {count}"));
+                    let new = page.rows.iter().position(|r| r.key == NEW).expect("New filter");
+                    assert_eq!((page.rows[new].kind.as_str(), page.rows[new].label.as_str(), page.rows[new].text.as_str()),
+                        ("button", "Create a filter", "New filter"));
+                    // right after the heading: only its own label, when it stands above its button
+                    let stacked = page.wrapped_for(NEW).map_or(0, |l| l.label_rows);
+                    assert_eq!(new, heading + 1 + stacked, "{win_w}x{win_h} {scale_label}: New filter is the box's first row");
+                    assert!(page.rows[heading + 1..new].iter().all(|r| r.kind == "wrapped-label" && r.label == "Create a filter"),
+                        "{win_w}x{win_h} {scale_label}: {:?} between the heading and New filter", &page.rows[heading + 1..new]);
+                    let col = page.form.column_rect();
+                    let control = page.form.control_rect(page.form_index(new).unwrap());
+                    assert!(control.x >= col.x && control.right() <= col.right() + 0.5,
+                        "{win_w}x{win_h} {scale_label} dark={dark}: New filter {control:?} outside the column {col:?}");
+                    // the conditions row is next in the same box, a line under New filter
+                    let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details toggle");
+                    assert!(page.rows[new + 1..details_i].iter().all(|r| r.kind.starts_with("wrapped-")), "{win_w}x{win_h} {scale_label}: New filter, then the conditions row");
+                    assert!(page.details_joined());
+
                     let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details toggle");
                     let details_rect = page.row_rect_of(details_i).expect("details row rect");
                     let toggle_rect = page.form.control_rect(page.form_index(details_i).unwrap());
-
                     p.scale = metrics.text_scale;
-                    let title_w = p.measure(Face::Semibold, base_text + 1.0, &title_text);
-                    let new_text_w = p.measure(Face::Semibold, base_text, Action::New.title());
-                    let code_text_w = p.measure(Face::Ui, base_text, Action::Code.title());
                     let details_label_w = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &page.rows[details_i].label);
                     let hint_w = p.measure(Face::Ui, base_small, REORDER_HINT);
                     p.scale = 1.0;
-
-                    // B2: Heading is never squeezed and buttons stay within the column without overlapping.
-                    assert!(title.w >= title_w,
-                        "{win_w}x{win_h} {scale_label} dark={dark}: heading {title_text:?} squeezed ({} < {title_w})", title.w);
-                    for (name, btn, text_w) in [("New", new_btn, new_text_w), ("Code", code_btn, code_text_w)] {
-                        assert!(btn.x >= col.x && btn.right() <= col.right(),
-                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: {btn:?} outside column {col:?}");
-                        assert!(btn.w >= text_w + 16.0,
-                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: button width {} squeezes text {text_w}", btn.w);
-                        assert!(btn.bottom() <= details_rect.y + 1.0,
-                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: {btn:?} overlaps details row {details_rect:?}");
-                        let overlaps_title = !(btn.right() <= title.x || btn.x >= title.right()
-                            || btn.bottom() <= title.y || btn.y >= title.bottom());
-                        assert!(!overlaps_title,
-                            "{name} at {win_w}x{win_h} {scale_label} dark={dark}: {btn:?} overlaps heading {title:?}");
-                    }
-                    let buttons_overlap = !(new_btn.right() <= code_btn.x || new_btn.x >= code_btn.right()
-                        || new_btn.bottom() <= code_btn.y || new_btn.y >= code_btn.bottom());
-                    assert!(!buttons_overlap,
-                        "{win_w}x{win_h} {scale_label} dark={dark}: buttons overlap: new={new_btn:?}, code={code_btn:?}");
-
-                    if win_w == 520 && font_size == "xx-large" {
-                        assert!(page.filters.toolbar_extra_rows > 0,
-                            "520x480 150% dark={dark}: expected stacked toolbar actions");
-                    } else if win_w == 1280 {
-                        assert_eq!(page.filters.toolbar_extra_rows, 0,
-                            "1280x800 {scale_label} dark={dark}: toolbar should stay inline");
-                    }
-                    if page.filters.toolbar_extra_rows > 0 {
-                        assert!(new_btn.y >= title.bottom() && code_btn.y >= title.bottom(),
-                            "{win_w}x{win_h} {scale_label} dark={dark}: actions should stack beneath heading {title:?}: new={new_btn:?} code={code_btn:?}");
-                    } else {
-                        assert!(title.right() <= code_btn.x && code_btn.right() <= new_btn.x,
-                            "{win_w}x{win_h} {scale_label} dark={dark}: inline toolbar ordering broken: title={title:?} code={code_btn:?} new={new_btn:?}");
-                    }
-                    // Toolbar actions remain clickable through the window-to-form coordinate round-trip.
-                    let new_win = page.window_rect(new_btn);
-                    let (nx, ny) = page.form_point(new_win.cx(), new_win.cy());
-                    assert_eq!(page.press(nx, ny, Mods::default(), 1), Act::Redraw);
-                    assert_eq!(page.release(nx, ny), Act::Button(NEW.into()));
-                    let code_win = page.window_rect(code_btn);
-                    let (cx, cy) = page.form_point(code_win.cx(), code_win.cy());
-                    assert_eq!(page.press(cx, cy, Mods::default(), 1), Act::Redraw);
-                    assert_eq!(page.release(cx, cy), Act::Redraw);
-                    assert!(page.lines.is_some(), "{win_w}x{win_h} {scale_label} dark={dark}: Code button did not open Sieve editor");
-
-                    // B1: Reorder hint is measured against the conditions toggle label and hidden when it does not fit.
                     let label_end = details_rect.x + 14.0 + details_label_w;
                     if let Some(hint) = page.filters.reorder_hint {
                         assert!(hint.x >= label_end + 8.0,
@@ -1497,103 +1434,9 @@ mod tests {
                     let fits = details_rect.x + 14.0 + details_label_w + 12.0 + hint_w <= toggle_rect.x - 10.0;
                     assert_eq!(page.filters.reorder_hint.is_some(), fits,
                         "{win_w}x{win_h} {scale_label} dark={dark}: the reorder hint shows exactly when space allows");
-                    if win_w != 1280 {
-                        assert!(page.filters.reorder_hint.is_none(),
-                            "520x480 {scale_label} dark={dark}: expected reorder hint hidden when it would overlap label");
-                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn filters_toolbar_reflow_preserves_toggle_values_and_focus_by_stable_key() {
-        use crate::settings::{self, Settings};
-        use crate::ui::metrics::{Colours, Metrics};
-
-        let shared = demo();
-        {
-            let mut cache = shared.lock().unwrap();
-            cache.filters_loaded = true;
-            cache.rules_compact = false;
-            // Mixed enabled/disabled rules with the first rule disabled.
-            for (i, rule) in cache.rules.iter_mut().enumerate() {
-                rule["enabled"] = json!(i % 2 == 1);
-            }
-        }
-        let expected_rules: Vec<(String, bool)> = shared.lock().unwrap().rules.iter()
-            .map(|r| (r["id"].as_str().unwrap().to_string(), r["enabled"] == true))
-            .collect();
-        assert!(!expected_rules[0].1, "first rule must be disabled for this regression test");
-
-        let pal = Colours::new(false).pal;
-        let mut gfx = crate::ui::settings_page::test_gfx();
-        let normal = Metrics::DEFAULT;
-        let mut scaled = Metrics::DEFAULT;
-        scaled.apply_readability(&Settings::with_prefs(json!({"fontSize": "xx-large"}).as_object().unwrap().clone()));
-
-        let assert_values = |page: &Page, stage: &str| {
-            let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details row");
-            assert_eq!(page.form.value(page.control_id(details_i)), Some(FormValue::Bool(true)),
-                "{stage}: details toggle value corrupted across reflow");
-            for (id, enabled) in &expected_rules {
-                let i = page.rows.iter().position(|r| r.key == *id).expect("rule row");
-                assert_eq!(page.form.value(page.control_id(i)), Some(FormValue::Bool(*enabled)),
-                    "{stage}: rule {id:?} toggle value corrupted across reflow");
-            }
-        };
-
-        // 1. Opening directly at 520x480 / 150% triggers toolbar stacking on first draw.
-        let mut narrow_page = Page::new(false, settings::Account::default());
-        narrow_page.srv = Some(shared.clone());
-        narrow_page.server_ready = true;
-        narrow_page.single = true;
-        assert!(narrow_page.open_id(settings::page::FILTERS));
-        let mut bmp_narrow = mdshared_text::Bitmap::new(520, 480);
-        narrow_page.draw(&mut Painter::new(&mut bmp_narrow, &mut gfx, 1.0), &pal,
-            Rect::new(104.0, 40.0, 520.0 - 104.0, 480.0 - 40.0), &scaled, false, &mut Animator::new());
-        assert!(narrow_page.filters.toolbar_extra_rows > 0, "expected stacked toolbar at 520x480 / 150%");
-        assert_values(&narrow_page, "open narrow 150%");
-
-        // 2. Resizing wide -> narrow (150%) -> wide keeps focus on the same rule and preserves all toggle values.
-        let mut page = Page::new(false, settings::Account::default());
-        page.srv = Some(shared.clone());
-        page.server_ready = true;
-        assert!(page.open_id(settings::page::FILTERS));
-        let mut bmp_wide = mdshared_text::Bitmap::new(1280, 800);
-        let wide_area = Rect::new(104.0, 40.0, 1280.0 - 104.0, 800.0 - 40.0);
-        let narrow_area = Rect::new(104.0, 40.0, 520.0 - 104.0, 480.0 - 40.0);
-        page.draw(&mut Painter::new(&mut bmp_wide, &mut gfx, 1.0), &pal, wide_area, &normal, false, &mut Animator::new());
-        assert_eq!(page.filters.toolbar_extra_rows, 0);
-        assert_values(&page, "initial wide");
-
-        let focus_target = expected_rules[1].0.clone();
-        let target_row = page.rows.iter().position(|r| r.key == focus_target).unwrap();
-        assert!(page.form.focus_row(page.control_id(target_row)));
-
-        page.single = true;
-        page.draw(&mut Painter::new(&mut bmp_narrow, &mut gfx, 1.0), &pal, narrow_area, &scaled, false, &mut Animator::new());
-        assert!(page.filters.toolbar_extra_rows > 0);
-        assert_values(&page, "after resize to narrow 150%");
-        let focused_narrow = page.form.focus_id().and_then(|id| page.form_row_index(id)).map(|i| page.rows[i].key.as_str());
-        assert_eq!(focused_narrow, Some(focus_target.as_str()), "focus moved to another row when stacking toolbar");
-
-        page.single = false;
-        page.draw(&mut Painter::new(&mut bmp_wide, &mut gfx, 1.0), &pal, wide_area, &normal, false, &mut Animator::new());
-        assert_eq!(page.filters.toolbar_extra_rows, 0);
-        assert_values(&page, "after resize back to wide 100%");
-        let focused_wide = page.form.focus_id().and_then(|id| page.form_row_index(id)).map(|i| page.rows[i].key.as_str());
-        assert_eq!(focused_wide, Some(focus_target.as_str()), "focus moved to another row when unstacking toolbar");
-    }
-}
-
-impl Page {
-    /// The filter list's heading ("Your filters  5"), centred on `cy`: the pages' one heading.
-    fn paint_filters_heading(&self, p: &mut Painter, pal: &Palette, x: f32, cy: f32, w: f32, title: &str) {
-        let line = super::registry::metrics::HEADING_LINE;
-        let heading = crate::ui_types::SettingRow { kind: "section".into(), label: "Server rules".into(), ..Default::default() };
-        let icon = self.spec().section_icon(&heading);
-        super::registry::paint_heading(p, pal, Rect::new(x, cy - line / 2.0, w, line), icon, title, pal.text, false);
     }
 }
 
@@ -1605,23 +1448,66 @@ impl Page {
     }
 }
 
-/// Whether a filter card `w` wide puts its actions (and its delete question's buttons) on a line
-/// of their own at its foot: its grip, switch and number, then its four actions, would leave its
-/// name less than `FILTER_NAME_MIN` on its line.
+/// Whether a filter card `w` wide puts its Edit and ⋯ on a line of their own at its foot: its
+/// grip and number, Edit, ⋯ and its switch would leave its name less than `FILTER_NAME_MIN` on
+/// its line.
 pub(super) fn filter_actions_below(w: f32) -> bool {
-    let fixed = 6.0 + 22.0 + 3.0 + super::rd::SWITCH_W + 10.0 + 25.0 + 8.0;
-    w - fixed - 4.0 * 25.0 < FILTER_NAME_MIN
+    // grip, number, then Edit (about its least width), ⋯ and the switch
+    let fixed = 6.0 + 22.0 + 3.0 + 25.0 + 4.0 + EDIT_LEAST + 6.0 + MORE_W + 10.0 + super::rd::SWITCH_W + 14.0;
+    w - fixed < FILTER_NAME_MIN
 }
+
+/// The width a filter's name has on its card `w` wide: from after its grip and number to Edit,
+/// ⋯ and the switch, or (a narrow card, `filter_actions_below`: they are on its foot line) to
+/// the card's padding.
+pub(super) fn filter_name_room(p: &mut Painter, w: f32) -> f32 {
+    let lead = 6.0 + 22.0 + 3.0 + 25.0;
+    let tail = if filter_actions_below(w) { 14.0 + 4.0 } else {
+        14.0 + super::rd::SWITCH_W + 10.0 + MORE_W + 6.0 + button::width(p, EDIT_WORD, button::Kind::Secondary) + 6.0 + 4.0
+    };
+    (w - lead - tail).max(1.0)
+}
+
+/// The spaces (`space` apart) a filter's name `name` takes after its card's own on a card `w`
+/// wide in `size`: none while it fits its line, else enough for its wrapped lines.
+pub(super) fn filter_name_rows(p: &mut Painter, name: &str, w: f32, size: f32, space: f32) -> usize {
+    let room = filter_name_room(p, w);
+    if p.measure(Face::Semibold, size, name) <= room { return 0; }
+    let line = p.paragraph_height(Face::Semibold, size, f32::INFINITY, name).max(1.0);
+    let extra = p.paragraph_height(Face::Semibold, size, room, name) - line;
+    if extra <= 0.0 { 0 } else { (extra / space.max(1.0)).ceil() as usize }
+}
+
+/// A filter row's ⋯ button, as the form's (`TRAILING_MORE_W`), and its Edit's word and least width.
+const MORE_W: f32 = 32.0;
+const EDIT_WORD: &str = "Edit";
+const EDIT_LEAST: f32 = 60.0;
 
 /// The least room a filter's name keeps on its card's line beside its actions.
 const FILTER_NAME_MIN: f32 = 90.0;
 
 #[cfg(test)]
 impl Page {
-    /// The action buttons drawn on filter card `i` (its hover actions, its delete buttons).
+    /// The action buttons drawn on filter card `i`: its ⋯ and its Edit.
     pub(super) fn filter_action_rects(&self, i: usize) -> Vec<Rect> {
         self.filters.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Toggle | Action::Close | Action::Above))
             .map(|(_, r)| *r).collect()
+    }
+
+    /// Filter card `i`'s Edit, ⋯ and switch, where they were drawn.
+    pub(super) fn filter_buttons(&self, i: usize) -> Option<(Rect, Rect, Rect)> {
+        let find = |action| self.filters.hits.iter().find(|(h, _)| h.row == i && h.action == action).map(|(_, r)| *r);
+        Some((find(Action::Edit)?, find(Action::More)?, find(Action::Toggle)?))
+    }
+
+    /// Where filter card `i`'s name starts (after its grip and number).
+    pub(super) fn filter_name_x(&self, i: usize) -> Option<f32> {
+        self.filters.hits.iter().find(|(h, _)| h.row == i && h.action == Action::Grip).map(|(_, r)| r.right() + 3.0 + 25.0)
+    }
+
+    /// Where filter card `i` (with its foot line, as one part of the box) was painted.
+    pub(super) fn filter_card_rect(&self, i: usize) -> Option<Rect> {
+        self.filters.cards.iter().find(|c| c.row == i).map(|c| c.painted(c.rect))
     }
 }
 

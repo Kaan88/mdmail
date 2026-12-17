@@ -53,16 +53,16 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # by commit. This pin includes the reader's in-step composition layer resizing and moves the
 # resize band away from the right and bottom scrollbars (toolkit pull request 393).
 # mdshared-app at the same commit for the backdrop type the host takes.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "780564926642d9516696e4f52f39a5b34ef49cda", features = ["host", "host-shadow", "client-margin", "a11y"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "780564926642d9516696e4f52f39a5b34ef49cda" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c6d34ee05203eb58b08e9de756d025731683f18c", features = ["host", "host-shadow", "client-margin", "a11y"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c6d34ee05203eb58b08e9de756d025731683f18c" }
 # the picture type the toolkit's tray takes (mdshared-ui does not re-export it); same commit
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "780564926642d9516696e4f52f39a5b34ef49cda" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c6d34ee05203eb58b08e9de756d025731683f18c" }
 # an .md file's preview rendered by the toolkit's own Markdown renderer (mdview's page:
 # mdshared-md-core parses, mdshared-md-render lays out and draws); same commit. The separate
 # `mdview-engine` binary that draws SVG, TeX and Mermaid is not shipped here: without it those
 # show as placeholders (the renderer's README), so the engine is not a dependency.
-mdshared-md-core = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "780564926642d9516696e4f52f39a5b34ef49cda" }
-mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "780564926642d9516696e4f52f39a5b34ef49cda" }
+mdshared-md-core = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c6d34ee05203eb58b08e9de756d025731683f18c" }
+mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c6d34ee05203eb58b08e9de756d025731683f18c" }
 # The window's own type for a size asked for and a move seen (src/ui/window.rs): the version and
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
@@ -93,7 +93,7 @@ wry = { version = "=0.57.2", default-features = false }
 webview2-com = "=0.39.1"
 # The message pages as composition layers (src/ui/webview/win_layer.rs): the toolkit's feature
 # `layers` (Windows only: macOS and Linux keep the build they had), at the commit above.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "780564926642d9516696e4f52f39a5b34ef49cda", features = ["layers"] }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "c6d34ee05203eb58b08e9de756d025731683f18c", features = ["layers"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "=0.18.2", optional = true }

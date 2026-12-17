@@ -3922,6 +3922,7 @@ impl Shell {
                 }
                 return;
             }
+            Pick::SettingsKey(key) => return self.settings_row_menu_pick(cx, &key),
             Pick::SettingsTag { login, tag, choice } => return self.settings_tag_pick(cx, &login, &tag, choice),
             Pick::SearchDate(date) => return self.pick_search_date(cx, date),
             Pick::Admin(i) => return self.admin_range(cx, i),

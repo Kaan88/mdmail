@@ -1,6 +1,6 @@
 //! The AI settings page's rows: three tabs (Connections, Assistant, Memory & history). The
 //! Connections tab lists every connection (the starred one is the default) and shows the
-//! selected connection's details: type, preset, address, key, model, Test, Make default, its
+//! selected connection's details: type, preset, address, key, model, Test, Set as default, its
 //! models in the panel's menu, and Remove. A search shows every tab's and connection's rows, so a
 //! match anywhere is found; editing a connection's row selects it.
 use crate::assistant::{
@@ -248,7 +248,8 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
             let open = !view.all && selected.as_deref() == Some(c.id.as_str());
             rows.push(row("button", &format!("{SELECT}{}", c.id), &format!("{}{star}", c.label()), &summary(c, true), if open { "Editing" } else { "Edit" }));
         }
-        rows.push(row("button", ADD, "Add connection", "", "Add"));
+        // the noun stays at every width (Phase 3, M02)
+        rows.push(row("button", ADD, "Add a connection", "", "Add connection"));
         for c in &s.connections {
             if view.all || selected.as_deref() == Some(c.id.as_str()) { rows.extend(connection_rows(s, c, default.as_deref() == Some(c.id.as_str()))); }
         }
@@ -297,7 +298,7 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
         }
     }
     rows.push(row("button", &format!("{MAKE_DEFAULT}{}", c.id), "Default connection",
-        "Used unless you select another service in the assistant.", if is_default { "Default ★" } else { "Make default" }));
+        "Used unless you select another service in the assistant.", if is_default { "Default ★" } else { "Set as default" }));
     if c.kind != Kind::OpenAi {
         let note = "Use the checkboxes to control which models appear. If none are selected, the default stays available.";
         rows.push(row("section", "", "Models in the panel’s menu", note, ""));

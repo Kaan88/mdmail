@@ -96,10 +96,9 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx, window: (u32, u32)) -> 
         }
         // cards and headings the page paints itself, over the form's label, with their own fit:
         // only the label check is theirs (their buttons and menus are checked above)
-        if matches!(row.kind.as_str(), "account-card" | "calendar-heading" | "calendar-days" | "calendar-card" | "folder-card" | "tag-card") { continue; }
-        // a filter's card paints its own name over its row (`draw_filter_card`), and the filter
-        // list's toolbar its own title and buttons, measured there (`ToolbarMetrics`)
-        if row.kind == "rule" || (page.tab_id() == settings::page::FILTERS && matches!(row.key.as_str(), super::filters::NEW | "server.rule.toolbar")) { continue; }
+        if matches!(row.kind.as_str(), "account-card" | "calendar-days" | "calendar-card" | "folder-card" | "tag-card") { continue; }
+        // a filter's card paints its own name over its row (`draw_filter_card`)
+        if row.kind == "rule" { continue; }
         if label.trim().is_empty() { continue; }
         let child = catalog::dependency(&row.key).is_some();
         let label_x = rect.x + if child { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
@@ -336,7 +335,7 @@ fn advanced_off_hides_settings_by_key_not_by_their_words() {
 }
 
 /// Scrolls `page` (drawn in the window) until row `i` is wholly in view, drawing it again.
-fn scroll_into_view(page: &mut Page, bmp: &mut mdshared_text::Bitmap, gfx: &mut Gfx, w: u32, h: u32, pal: &Palette, m: &Metrics, i: usize) {
+pub(super) fn scroll_into_view(page: &mut Page, bmp: &mut mdshared_text::Bitmap, gfx: &mut Gfx, w: u32, h: u32, pal: &Palette, m: &Metrics, i: usize) {
     // a header that scrolls with the rows makes way first when the rows have no room for the
     // row (200% text in the smallest window), as the pointer's wheel does
     if let (Some(r), true) = (page.row_rect_of(i), page.form_heading.together.is_some()) {
@@ -1160,15 +1159,25 @@ fn a_long_title_word_wraps_and_the_account_chooser_scrolls_with_the_header() {
 /// label keeps its help in the control's row while it fits there (Recover's long file name kept
 /// its details 19 px further down, under Restore).
 #[test]
-fn the_filters_toolbar_is_not_stacked_and_a_stacked_name_keeps_its_details() {
+fn new_filter_is_a_form_row_and_a_stacked_name_keeps_its_details() {
     let _scope = settings::CacheScope::new();
     let mut gfx = test_gfx();
     for font in ["medium", "xx-large", "huge"] {
         let m = window_metrics(font);
         let mut page = white_boxes_fixture_page(settings::page::FILTERS);
         draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
-        assert!(page.wrapped_for(super::filters::NEW).is_none_or(|l| l.label_rows == 0), "{font}: the toolbar's title is its own");
-        assert!(!page.rows.iter().any(|r| r.kind == "wrapped-label" && r.label == "Your filters"), "{font}: no second title");
+        // "Your filters" is the section's heading, painted once by the pages' heading painter
+        let heading = page.rows.iter().position(|r| r.kind == "section" && r.key == "server.rule.toolbar").expect("the list's heading");
+        assert!(page.rows[heading].label.starts_with("Your filters  \u{b7}  "), "{font}: {:?}", page.rows[heading].label);
+        assert!(!page.rows.iter().any(|r| r.kind.starts_with("wrapped-") && r.label.starts_with("Your filters")), "{font}: no second title");
+        // New filter is the form's own button row ("Create a filter"), measured as every row:
+        // its label beside the button, or above it in the rows right after the heading
+        let new = page.rows.iter().position(|r| r.key == super::filters::NEW).expect("New filter");
+        let stacked = page.wrapped_for(super::filters::NEW).map_or(0, |l| l.label_rows);
+        assert_eq!(new, heading + 1 + stacked, "{font}: New filter is the box's first row");
+        if font == "huge" { assert!(stacked > 0, "huge: \"Create a filter\" stands above New filter in the smallest window"); }
+        let problems: Vec<_> = label_problems(&page, &mut gfx, (520, 480)).into_iter().filter(|p| p.contains(super::filters::NEW)).collect();
+        assert!(problems.is_empty(), "{font}: {problems:?}");
     }
     let m = window_metrics("medium");
     let mut page = super::small_pages::tests::recover_page("items");
@@ -1841,11 +1850,12 @@ fn the_filter_editors_fields_stay_in_their_cards() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Round 3 review: the calendar heading's title (with its count) and New calendar stand above
-/// its description at every size: the title wraps or the button goes under it, and the
-/// description starts under both, in rows reserved for it.
+/// Phase 3 (M02): the calendars' heading is the pages' one section heading ("Your calendars  ·
+/// N", its icon and description painted as every section's), and New calendar the first row of
+/// its box, a form row ("Create a calendar" / New calendar) measured as every row (it was a
+/// button the page painted beside the heading's title), at every window and text size.
 #[test]
-fn the_calendar_heading_stands_above_its_description() {
+fn the_calendar_heading_is_a_section_and_new_calendar_its_first_row() {
     let _scope = settings::CacheScope::new();
     let mut gfx = test_gfx();
     let mut failures = Vec::new();
@@ -1854,78 +1864,78 @@ fn the_calendar_heading_stands_above_its_description() {
             let m = window_metrics(font);
             let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
             draw_in_window(&mut page, &mut gfx, w, h, false, &m);
-            let i = page.rows.iter().position(|r| r.kind == "calendar-heading").expect("the heading");
-            let rect = page.row_rect_of(i).unwrap();
-            let cards = page.rows.iter().filter(|r| r.kind == "calendar-card").count();
-            let title = super::calendar::heading_title(&page.rows[i], cards);
-            let mut scratch = mdshared_text::Bitmap::new(1, 1);
-            let mut p = Painter::new(&mut scratch, &mut gfx, page.zoom);
-            let col = page.form.column_rect();
-            let layout = super::calendar::heading_layout(&mut p, &title, &page.rows[i].text, rect.y, col);
-            let (title_h, _) = super::registry::heading_layout(&mut p, &title, layout.title.w, false);
             let case = format!("{w}x{h} {font}");
-            if layout.title.y + title_h > layout.desc_top + 0.5 { failures.push(format!("{case}: the title ends at {} under the description's top {}", layout.title.y + title_h, layout.desc_top)); }
-            if layout.button.bottom() > layout.desc_top + 0.5 { failures.push(format!("{case}: the button ends at {} under the description's top {}", layout.button.bottom(), layout.desc_top)); }
-            if layout.button.x < col.x - 0.5 || layout.button.right() > col.right() + 0.5 { failures.push(format!("{case}: the button {:?} leaves the column {col:?}", layout.button)); }
-            // the title and the button do not overlap
-            let title_box = Rect::new(layout.title.x, layout.title.y, layout.title.w, title_h);
-            if title_box.right() > layout.button.x + 0.5 && layout.button.y < title_box.bottom() - 0.5 && title_box.y < layout.button.bottom() - 0.5 {
-                failures.push(format!("{case}: the title {title_box:?} runs under the button {:?}", layout.button));
-            }
-            // the description ends inside its rows
-            let desc = page.section_desc(&page.rows[i]);
-            let width = (col.w - 4.0).max(1.0);
-            let desc_h = if p.measure(Face::Ui, 12.0, &desc).ceil() <= width { p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &desc) }
-                else { p.paragraph_height_wrapped(Face::Ui, 12.0, width, &desc, mdshared_ui::gfx::Wrap::Anywhere) };
-            let rows = page.wrapped_for_row(&page.rows[i]).map_or(0, |l| l.help_rows);
-            let end = page.row_rect_of(i + rows).unwrap().bottom();
-            if layout.desc_top + desc_h > end + 0.5 { failures.push(format!("{case}: the description ends at {} past its rows' end {end}", layout.desc_top + desc_h)); }
+            let cards = page.rows.iter().filter(|r| r.kind == "calendar-card").count();
+            let i = page.rows.iter().position(|r| r.kind == "section" && r.label.starts_with("Your calendars")).expect("the heading");
+            assert_eq!(page.rows[i].label, format!("Your calendars  \u{b7}  {cards}"), "{case}");
+            assert_eq!(super::registry::spec(settings::page::CALENDAR).section_icon(&page.rows[i]), crate::ui::icons::CALENDAR, "{case}: its icon");
+            // its description's own rows (when it wraps), then New calendar and its label above it
+            let desc_rows = page.wrapped_for_row(&page.rows[i]).map_or(0, |l| l.help_rows);
+            let new = page.rows.iter().position(|r| r.key == super::calendar::NEW).expect("New calendar");
+            assert_eq!((page.rows[new].kind.as_str(), page.rows[new].label.as_str(), page.rows[new].text.as_str()), ("button", "Create a calendar", "New calendar"), "{case}");
+            let stacked = page.wrapped_for(super::calendar::NEW).map_or(0, |l| l.label_rows);
+            if new != i + 1 + desc_rows + stacked { failures.push(format!("{case}: New calendar is row {new}, not the box's first after the heading {i}")); }
+            // in its card's padding and under the heading's rows
+            let fi = page.form_index(new).unwrap();
+            let (rect, control) = (page.form.rect_of_row(fi), page.form.control_rect(fi));
+            let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
+            if control.x < rect.x + pad - 0.5 || control.right() > rect.right() - pad + 0.5 { failures.push(format!("{case}: New calendar {control:?} leaves its card {rect:?}")); }
+            let heading_end = page.row_rect_of(i + desc_rows).unwrap().bottom();
+            if control.y < heading_end - 0.5 { failures.push(format!("{case}: New calendar {control:?} under the heading's rows ending at {heading_end}")); }
+            let problems: Vec<_> = label_problems(&page, &mut gfx, (w, h)).into_iter().filter(|p| p.contains(super::calendar::NEW)).collect();
+            failures.extend(problems.into_iter().map(|p| format!("{case}: {p}")));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Round 3 review: hovering a calendar or a filter in a narrow card keeps its name: the
-/// actions take the card's second line (a calendar) or a line of their own at its foot (a
-/// filter), under the name's line, at 200% text in the smallest window.
+/// Phase 3 (M03): a calendar's Edit and ⋯ are drawn without a hover; in a narrow card (200%
+/// text in the smallest window) they take a row of their own under its name, inside the card,
+/// so the name keeps its line. A filter's take a line of their own at its foot; its Delete is
+/// its ⋯ menu's red last item (or Alt+Delete), asked by the shared dialog, never on the card.
 #[test]
 fn narrow_cards_keep_their_name_beside_their_actions() {
     let _scope = settings::CacheScope::new();
     let mut gfx = test_gfx();
     let m = window_metrics("huge");
     let pal = crate::ui::metrics::Colours::new(false).pal;
-    // a calendar that is not the default (all its actions)
+    // a calendar that is not the default
     let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
     let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
-    let i = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "calendar-card").map(|(i, _)| i).nth(1).expect("a second calendar");
+    let key = page.rows.iter().filter(|r| r.kind == "calendar-card").nth(1).expect("a second calendar").key.clone();
+    let i = page.rows.iter().position(|r| r.key == key).unwrap();
     scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, i);
     let rect = page.row_rect_of(i).unwrap();
-    page.calendar_pointer(rect.cx(), rect.cy());
-    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-    let actions = page.calendar_action_rects(i);
-    assert!(!actions.is_empty(), "the actions show on hover");
-    // on the card's second line: under the name's line (its middle above the card's)
-    for r in &actions { assert!(r.cy() > rect.cy() + 2.0, "calendar action {r:?} on the name's line of {rect:?}"); }
+    let card = page.calendar_card_rect(i).expect("the card");
+    let (edit, more, switch) = page.calendar_buttons(i).expect("Edit and ⋯ show without a hover");
+    assert_eq!(page.rows[i + 1].kind, "wrapped-help", "the card's own row for its buttons");
+    // on the card's own row under the name's: Edit, then ⋯, at the card's right, in the card
+    for r in [edit, more] {
+        assert!(r.y >= rect.bottom() - 1.0 && r.bottom() <= card.bottom() + 0.5 && r.x >= card.x && r.right() <= card.right(),
+            "calendar button {r:?} on the name's line {rect:?} or outside the card {card:?}");
+    }
+    assert!(edit.right() < more.x && (more.right() - (card.right() - mdshared_ui::settings::INLINE_ROW_PAD_X)).abs() < 0.5, "Edit {edit:?}, then ⋯ {more:?} at the right");
+    assert!(switch.cy() < rect.bottom() && switch.right() <= card.right(), "the switch {switch:?} stays on the name's line");
     // a filter
     let mut page = white_boxes_fixture_page(settings::page::FILTERS);
     let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
     let i = page.rows.iter().position(|r| r.kind == "rule").expect("a filter");
     scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, i);
     let head = page.row_rect_of(i).unwrap();
-    page.pointer_move(head.cx(), head.cy());
+    let (edit, more, _) = page.filter_buttons(i).expect("the filter's Edit and ⋯ show without a hover");
+    for r in [edit, more] { assert!(r.y >= head.bottom() - 1.0, "filter button {r:?} on the name's line {head:?}"); }
+    // its Delete is the ⋯ menu's red last item, asked by the shared dialog (the window's): the
+    // card keeps its buttons and grows no question line
+    let key = page.rows[i].key.clone();
+    page.press(more.cx(), more.cy(), Mods::default(), 1);
+    assert_eq!(page.release(more.cx(), more.cy()), Act::Button(format!("{}{key}", super::filters::MORE)));
+    let menu = page.filter_menu(&key);
+    assert_eq!(menu.last().map(|(k, label, _, enabled, danger)| (k.as_str(), *label, *enabled, *danger)),
+        Some((format!("server.rule.delete:{key}").as_str(), "Delete filter\u{2026}", true, true)));
+    assert_eq!(page.key(&KeyName::Delete, Mods { alt: true, ..Default::default() }, None), Act::Button(format!("server.rule.delete:{key}")));
+    let rows = page.rows.len();
     paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-    let actions = page.filter_action_rects(i);
-    assert!(!actions.is_empty(), "the filter's actions show on hover");
-    for r in &actions { assert!(r.y >= head.bottom() - 1.0, "filter action {r:?} on the name's line {head:?}"); }
-    // its delete question: Delete and Cancel on the card's foot line, the question the card's
-    // width on the line above them (it had ~18 px beside the buttons)
-    let delete = *actions.iter().max_by(|a, b| a.right().total_cmp(&b.right())).unwrap();
-    page.press(delete.cx(), delete.cy(), Mods::default(), 1);
-    page.release(delete.cx(), delete.cy());
-    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-    let buttons = page.filter_action_rects(i);
-    assert_eq!(buttons.len(), 2, "Delete and Cancel ({buttons:?})");
-    for r in &buttons { assert!(r.y >= head.bottom() - 1.0, "delete button {r:?} on the name's line {head:?}"); }
+    assert_eq!(page.rows.len(), rows, "no question rows on the card");
 }
 
 /// Round 3 review: a section heading on more lines stays painted while its first line has
@@ -2081,7 +2091,7 @@ fn a_new_credentials_warning_is_painted_once() {
     assert!(wrapped > 0, "the warning wraps in the smallest window");
 }
 
-/// Round 4 review: pressing a filter's Edit or Delete in a tall card whose heading has
+/// Round 4 review: pressing a filter's Edit or ⋯ in a tall card whose heading has
 /// scrolled above the view keeps the rows still until the release (the press used to scroll
 /// the heading into view, and the release missed), at 200% text in the smallest window, with a
 /// repaint between the press and the release as in the app.
@@ -2091,8 +2101,8 @@ fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
     let mut gfx = test_gfx();
     let m = window_metrics("huge");
     let pal = crate::ui::metrics::Colours::new(false).pal;
-    // the card's actions right to left: Delete, Edit, Down, Up
-    for (which, name) in [(1usize, "Edit"), (0, "Delete")] {
+    // the card's buttons on its foot line: Edit, then ⋯
+    for (which, name) in [(0usize, "Edit"), (1, "⋯")] {
     let mut page = white_boxes_fixture_page(settings::page::FILTERS);
     let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
     let i = page.rows.iter().position(|r| r.kind == "rule" && !r.text.is_empty()).expect("a filter with a warning");
@@ -2108,16 +2118,14 @@ fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
         page.form.wheel(body.cx(), body.cy(), delta);
         paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
     }
-    // hover the card's visible part: its actions on their own line at its foot; then the rows
+    // the card's buttons on their own line at its foot (shown without a hover); the rows
     // scrolled until that line is at the bottom of the view
     let mut edit = Rect::default();
     for _ in 0..6 {
-        let (head, body) = (page.row_rect_of(i).unwrap(), page.form.body_rect());
-        page.pointer_move(head.cx(), body.y + 6.0);
-        paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-        let actions = page.filter_action_rects(i);
-        assert!(actions.len() >= 2, "the actions show ({actions:?})");
-        edit = actions[which];
+        let body = page.form.body_rect();
+        let (e, more, _) = page.filter_buttons(i).expect("Edit and ⋯ are drawn");
+        assert!(e.right() < more.x && (e.cy() - more.cy()).abs() < 0.5, "Edit {e:?}, then ⋯ {more:?} on one line");
+        edit = [e, more][which];
         let delta = edit.bottom() + 4.0 - body.bottom();
         if delta <= 0.0 { break; }
         page.form.wheel(body.cx(), body.cy(), delta);
@@ -2131,25 +2139,22 @@ fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
     paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
     assert_eq!(page.form.scroll(), scroll, "{name}: the press does not scroll the rows");
     let act = page.release(edit.cx(), edit.cy());
-    if which == 1 {
+    if which == 0 {
         assert_eq!(act, Act::Button(format!("server.rule.edit:{key}")), "the release opens the filter");
     } else {
-        // the delete question: only its Delete and Cancel left on the card
-        paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-        let buttons = page.filter_action_rects(i);
-        assert_eq!(buttons.len(), 2, "the release asks to delete the filter ({act:?}, {buttons:?})");
+        // the release asks the window for the row's menu (its last item the red Delete…)
+        assert_eq!(act, Act::Button(format!("{}{key}", super::filters::MORE)), "the release opens the filter's menu");
     }
     }
 }
 
-/// Round 4 review: with New calendar under the heading's title, the form's own button (left
-/// where the toolkit placed it, unseen) does not act: a press there does nothing; the painted
-/// button opens the editor.
+/// Phase 3 (M02): New calendar is the form's own button row, pressed where the form draws it
+/// (there is no painted button over an unseen one): it opens the New editor, whose rows come
+/// right under it, at every window and text size.
 #[test]
-fn the_calendar_heading_acts_only_through_its_painted_button() {
+fn new_calendar_opens_its_editor_right_under_it() {
     let _scope = settings::CacheScope::new();
     let mut gfx = test_gfx();
-    let mut stacked = 0;
     for (w, h) in WINDOWS {
         for font in TEXT_SIZES {
             let m = window_metrics(font);
@@ -2157,44 +2162,28 @@ fn the_calendar_heading_acts_only_through_its_painted_button() {
             let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
             let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
             let case = format!("{w}x{h} {font}");
-            // the heading in the rows' view: at 200% the page's header first scrolls away
-            let in_view = |page: &Page| page.calendar_new_rect().is_some_and(|r| {
-                let body = page.form.body_rect();
-                r.y >= body.y - 0.5 && r.bottom() <= body.bottom() + 0.5
-            });
-            if !in_view(&page) {
-                let body = page.form.body_rect();
-                page.wheel(body.cx(), body.cy(), 10_000.0);
-                paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
-                let body = page.form.body_rect();
-                page.form.wheel(body.cx(), body.cy(), -10_000.0);
-                paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
-            }
-            assert!(in_view(&page), "{case}: New calendar is in view");
-            let i = page.rows.iter().position(|r| r.kind == "calendar-heading").unwrap();
-            let unseen = page.form.control_rect(page.form_index(i).unwrap());
-            let area = page.calendar_heading_area().unwrap();
-            let painted = page.calendar_new_rect().expect("New calendar is painted");
-            // every point of the form's button off the painted one is dead
-            if unseen.w > 0.0 && !painted.contains(unseen.cx(), unseen.cy()) && area.contains(unseen.cx(), unseen.cy()) {
-                stacked += 1;
-                assert_eq!(page.press(unseen.cx(), unseen.cy(), Mods::default(), 1), Act::None, "{case}: the unseen button does not take the press");
-                let released = page.release(unseen.cx(), unseen.cy());
-                assert!(matches!(released, Act::None | Act::Redraw), "{case}: nor the release ({released:?})");
-                assert!(!page.calendar_new_editor_open(), "{case}: no editor opened");
-            }
+            let new = page.rows.iter().position(|r| r.key == super::calendar::NEW).expect("New calendar");
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, new);
+            let new = page.rows.iter().position(|r| r.key == super::calendar::NEW).unwrap();
+            let control = page.control_rect_of(new, None).unwrap_or_else(|| panic!("{case}: New calendar in view"));
             assert!(!page.calendar_new_editor_open(), "{case}: no editor before New calendar");
-            page.press(painted.cx(), painted.cy(), Mods::default(), 1);
+            page.press(control.cx(), control.cy(), Mods::default(), 1);
             paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
-            page.release(painted.cx(), painted.cy());
+            page.release(control.cx(), control.cy());
             assert!(page.calendar_new_editor_open(), "{case}: New calendar opens its editor");
+            paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+            // the editor's heading and its name field right under New calendar
+            let new = page.rows.iter().position(|r| r.key == super::calendar::NEW).unwrap();
+            let next: Vec<_> = page.rows[new + 1..].iter().filter(|r| !r.kind.starts_with("wrapped-")).take(2)
+                .map(|r| (r.kind.as_str(), r.label.as_str())).collect();
+            assert_eq!(next, [("section", "New calendar"), ("text", "Calendar name")], "{case}");
         }
     }
-    assert!(stacked > 0, "New calendar stacks in the smallest window");
 }
 
-/// Round 4 review: the keyboard steps only through the actions a calendar card shows: in a
-/// card too narrow for Up and Down they are left out, so the focus is always on a drawn action.
+/// Phase 3 (M03): Left and Right move the keyboard's ring between a calendar card's Edit and
+/// ⋯, both always drawn, and wrap; Enter presses the ringed one: Edit opens the card's editor,
+/// ⋯ asks the window for its menu.
 #[test]
 fn a_calendar_cards_keyboard_actions_are_the_drawn_ones() {
     let _scope = settings::CacheScope::new();
@@ -2206,21 +2195,139 @@ fn a_calendar_cards_keyboard_actions_are_the_drawn_ones() {
             let pal = crate::ui::metrics::Colours::new(false).pal;
             let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
             let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
-            let i = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "calendar-card").map(|(i, _)| i).nth(1).expect("a second calendar");
+            let key = page.rows.iter().filter(|r| r.kind == "calendar-card").nth(1).expect("a second calendar").key.clone();
+            let i = page.rows.iter().position(|r| r.key == key).unwrap();
             scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+            let i = page.rows.iter().position(|r| r.key == key).unwrap();
             assert!(page.form.focus_row(page.control_id(i)));
             page.kb = true;
             paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
-            let i = page.rows.iter().position(|r| r.key == page.rows[i].key).unwrap();
-            let count = page.calendar_keyboard_actions(i);
-            if page.row_rect_of(i).is_some_and(|r| r.w < 390.0) { narrow += 1; }
-            for step in 0..count {
-                let (action, drawn) = page.calendar_focused_action_drawn(i);
-                assert!(drawn, "{w}x{h} {font}: step {step}: the focus is on {action}, which is not drawn");
-                page.key(&KeyName::Right, Mods::default(), None);
+            let i = page.rows.iter().position(|r| r.key == key).unwrap();
+            if page.rows.get(i + 1).is_some_and(|r| r.kind == "wrapped-help") { narrow += 1; }
+            let case = format!("{w}x{h} {font}");
+            let mut ringed = Vec::new();
+            for (step, keyname) in [KeyName::Right, KeyName::Right, KeyName::Left].into_iter().enumerate() {
+                let (button, drawn) = page.calendar_ringed_button(i);
+                assert!(drawn.is_some(), "{case}: step {step}: the ring is on {button}, which is not drawn");
+                ringed.push(button);
+                assert_eq!(page.key(&keyname, Mods::default(), None), Act::Redraw);
                 paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+            }
+            ringed.push(page.calendar_ringed_button(i).0);
+            assert_eq!(ringed, ["Edit", "More", "Edit", "More"], "{case}: Right, Right (wraps), Left");
+            let id = key.strip_prefix("calset:").unwrap();
+            assert_eq!(page.key(&KeyName::Enter, Mods::default(), None), Act::Button(format!("{}{id}", super::calendar::MORE)), "{case}: Enter on ⋯");
+            page.key(&KeyName::Left, Mods::default(), None);
+            assert_eq!(page.key(&KeyName::Enter, Mods::default(), None), Act::Redraw, "{case}: Enter on Edit");
+            assert_eq!(page.calendar_editor(), Some((super::calendar::Editor::Edit, id)), "{case}: Edit opened the card's editor");
+        }
+    }
+    assert!(narrow > 0, "some card has its buttons on a row of their own");
+}
+
+/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes every page whole (a tall 1280 window), light, and
+/// the editors Phase 3 unified, for the review of one pattern per task.
+#[test]
+fn render_phase3_pages() {
+    let _scope = settings::CacheScope::new();
+    let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = window_metrics("medium");
+    for def in settings::PAGES.iter() {
+        let mut page = white_boxes_fixture_page(def.id);
+        let bmp = draw_in_window(&mut page, &mut gfx, 1280, 2400, false, &m);
+        crate::ui::shot::write_png(&out.join(format!("p3-{}.png", def.id)), 1280, 2400, &bmp.pixels).unwrap();
+    }
+    // the lists whose rows Phase 3 gave Edit and a ⋯ menu, in the smallest window at 200% text
+    // and dark at 150%
+    for (id, w, h, dark, font) in [(settings::page::CALENDAR, 520, 480, false, "huge"), (settings::page::FILTERS, 520, 480, false, "huge"),
+        (settings::page::CALENDAR, 1280, 800, true, "xx-large"), (settings::page::FILTERS, 1280, 800, true, "xx-large")] {
+        let mut page = white_boxes_fixture_page(id);
+        let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, dark, &window_metrics(font));
+        // the list's first rows in view (its heading at the top)
+        if let Some(i) = page.rows.iter().position(|r| r.kind == "calendar-card" || r.kind == "rule") {
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &window_metrics(font), i);
+        }
+        crate::ui::shot::write_png(&out.join(format!("p3l-{id}-{w}-{font}{}.png", if dark { "-dark" } else { "" })), w, h, &bmp.pixels).unwrap();
+    }
+    // the editors, open
+    let srv = |page: &Page, key: &str| { crate::server_settings::button(key, page.srv.as_ref().unwrap()); };
+    let editors: [(&str, &str, &dyn Fn(&mut Page)); 7] = [
+        ("contacts-rename", settings::page::CONTACTS, &|p: &mut Page| { let _ = p.contacts_action("server.book.rename:work"); }),
+        ("folders-rename", settings::page::FOLDERS, &|p: &mut Page| { p.folders_editor(super::folders::Editor::RenameFolder { id: "p".into(), name: "Projects".into() }, "server.folder.rename:p"); }),
+        ("calendar-new", settings::page::CALENDAR, &|p: &mut Page| { p.calendar_open(super::calendar::Editor::New, ""); }),
+        ("account-address", settings::page::ACCOUNT, &|p: &mut Page| { srv(p, "server.ident.new"); p.toggle_account_addresses(); }),
+        ("security-app", settings::page::SECURITY, &|p: &mut Page| { srv(p, "server.sec.app.new"); }),
+        ("filter-editor", settings::page::FILTERS, &|p: &mut Page| { srv(p, "server.rule.new"); }),
+        ("composing-new", settings::page::COMPOSING, &|p: &mut Page| { srv(p, "server.tpl.new"); }),
+    ];
+    for (name, id, open) in editors {
+        let mut page = white_boxes_fixture_page(id);
+        open(&mut page);
+        page.load();
+        let mut bmp = draw_in_window(&mut page, &mut gfx, 1280, 2400, false, &m);
+        paint_in_window(&mut page, &mut bmp, &mut gfx, 1280, 2400, &crate::ui::metrics::Colours::new(false).pal, &m);
+        crate::ui::shot::write_png(&out.join(format!("p3e-{name}.png")), 1280, 2400, &bmp.pixels).unwrap();
+    }
+    // AI Assistant's Save at the right of its form's column, its words to its left (M04)
+    for (w, h, font) in [(1280u32, 800u32, "medium"), (520, 480, "huge")] {
+        let mut page = ai_connections_page();
+        page.ai_feedback.insert(ai::SAVE.into(), ("Address changed. Re-enter the API key for this address.".into(), None));
+        let bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &window_metrics(font));
+        crate::ui::shot::write_png(&out.join(format!("p3f-ai-{w}-{font}.png")), w, h, &bmp.pixels).unwrap();
+    }
+    // every form's end (M04): its footer in view, wide and in the smallest window at 200% text
+    for form in &super::phase3_tests::ENDED_FORMS {
+        for (w, h, font, dark) in [(1280u32, 800u32, "medium", false), (520, 480, "huge", false), (520, 480, "huge", true)] {
+            let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut page = super::phase3_tests::open_ended_form(form.name);
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
+            if let Some(i) = page.row_by_key(page.tab_id(), form.commit) {
+                scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+            }
+            let name = form.name.replace(' ', "-");
+            crate::ui::shot::write_png(&out.join(format!("p3f-{name}-{w}-{font}{}.png", if dark { "-dark" } else { "" })), w, h, &bmp.pixels).unwrap();
+        }
+    }
+}
+
+/// Phase 3 (owner, 2026-12-16): the filters sit in one white box with a 1 px line between them,
+/// like the other lists, not in separate cards with page between them; in the real window,
+/// wide and smallest, light and dark, at 100% and 200% text.
+#[test]
+fn the_filters_are_one_box_with_a_line_between_them() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    for (w, h) in [(1280u32, 800u32), (520, 480)] {
+        for dark in [false, true] {
+            for font in ["medium", "huge"] {
+                let m = window_metrics(font);
+                let pal = crate::ui::metrics::Colours::new(dark).pal;
+                let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+                let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
+                // the second filter in view, with the line above it
+                let second = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "rule").map(|(i, _)| i).nth(1).expect("two filters");
+                scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, second);
+                let cards = page.filters.card_rects();
+                assert!(cards.len() >= 2, "{w}x{h} {font}: the fixture's filters ({cards:?})");
+                let body = page.form.body_rect();
+                let mut checked = 0;
+                for pair in cards.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    assert!((a.bottom() - b.y).abs() < 0.5, "{w}x{h} {font}: a gap between filters {a:?} and {b:?}");
+                    if b.y - 4.0 < body.y || b.y + 2.0 > body.bottom() { continue; }
+                    // (in the window's pixels: the page draws zoomed at 200% text)
+                    let probe = page.window_rect(Rect::new(b.cx() - 20.0, b.y, 40.0, 1.0));
+                    assert!(ink_in(&bmp, w, h, probe, pal.line, 8), "{w}x{h} {font} dark {dark}: the line between filters at {b:?}");
+                    let above = page.window_rect(Rect::new(b.cx() - 20.0, b.y - 3.0, 40.0, 2.0));
+                    assert!(!ink_in(&bmp, w, h, above, pal.page, 0) || pal.page == card_fill(&pal),
+                        "{w}x{h} {font} dark {dark}: page background between filters at {b:?}");
+                    checked += 1;
+                }
+                assert!(checked > 0, "{w}x{h} {font}: no two filters in view to check");
             }
         }
     }
-    assert!(narrow > 0, "some card is too narrow for Up and Down");
 }

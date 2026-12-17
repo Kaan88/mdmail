@@ -14,8 +14,45 @@ const ASSISTANT_CHECK_FEEDBACK_TIMER: &str = "mdmail.field.settings-assistant-re
 const ASSISTANT_FEEDBACK_LIFE: Duration = Duration::from_secs(6);
 const ASSISTANT_SAVED_TIMER: &str = "mdmail.field.settings-assistant-saved";
 
-fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool) -> bool {
-    *name == KeyName::Escape && !status.is_empty() && !popup_open
+/// Escape clears the status line when nothing on the page takes it first: an open menu, or a
+/// dedicated editor (a filter's, a template's), whose Escape is its Cancel.
+fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool, editor_open: bool) -> bool {
+    *name == KeyName::Escape && !status.is_empty() && !popup_open && !editor_open
+}
+
+/// The automation's `settings press N|KEY`: the row and the control (`None`: the row's one) it
+/// presses. An AI connection's test key is its Test button; a copy key its row's copy control;
+/// a form's commit key its footer's commit, and its Cancel key (the Cancel row the footer took
+/// in) its footer's Cancel, as the pointer presses them (the middle of a footer's two buttons
+/// is neither).
+fn probe_press_target(page: &Page, arg: &str) -> Option<(usize, Option<mdshared_ui::settings::Slot>)> {
+    use mdshared_ui::settings::Slot;
+    if let Some(i) = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg)) { return Some((i, Some(Slot::Button))); }
+    let copy = page.security_copy_control(arg).or_else(|| {
+        if arg != "server.vacation.forwardSave" { return None; }
+        let index = page.row_by_key(page.tab_id(), "server.vacation.forwardSave")?;
+        (page.rows[index].kind == "vacation-forward-save")
+            .then(|| page.row_by_key(page.tab_id(), "server.vacation.forwardTo").map(|i| (i, Slot::Button))).flatten()
+    });
+    if let Some((i, slot)) = copy { return Some((i, Some(slot))); }
+    let i = arg.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == arg));
+    let Some(i) = i else { return page.footer_with_cancel(arg).map(|i| (i, Some(Slot::Cancel))) };
+    let footer = page.rows.get(i).is_some_and(|r| page.footer_with_commit(&r.key));
+    Some((i, footer.then_some(Slot::Button)))
+}
+
+/// What a key on the Settings page comes to ([`Shell::settings_key`]).
+pub(super) enum SettingsKey {
+    /// Not the page's: the window has it.
+    Window,
+    /// Taken, nothing to draw.
+    Taken,
+    /// Taken: draw the window again (`true`) or the content.
+    Redraw(bool),
+    /// A text row's edit menu, at a window point.
+    EditMenu(Vec<Item<mdshared_ui::textarea::MenuAction>>, (f32, f32)),
+    /// The page's answer.
+    Act(Act),
 }
 
 /// The settings that change how a message list row reads: a change builds the rows again.
@@ -322,6 +359,17 @@ impl Shell {
         if !anywhere && self.view != RailItem::Settings { return true; }
         // a field typed into and not left yet (an AI connection's name) is part of the form
         self.settings_commit_typing();
+        // a changed password change, two-step form, encryption choice, New app password or New
+        // API key is never saved on the way out: Discard / Keep editing first, one form at a
+        // time (its Discard comes back here); the question's Save never creates a secret
+        if let Some(form) = self.settings_page.as_ref().and_then(Page::discard_only_unsaved) {
+            if self.fm.ask.is_some() {
+                self.status = "Answer the open question first; your Settings changes are not saved yet.".as_warning();
+            } else {
+                self.ask_settings_discard(form, "", Some((then, anywhere)));
+            }
+            return false;
+        }
         // every draft is asked about on leaving Settings, the inline ones too (a new folder,
         // calendar or address book); moving between Settings pages never asks
         if !self.settings_page.as_ref().is_some_and(Page::has_unsaved) { return true; }
@@ -383,7 +431,110 @@ impl Shell {
     pub(super) fn settings_quit_asks(&mut self) -> bool {
         self.settings_drop_foreign_drafts();
         self.settings_commit_typing();
-        self.settings_page.as_ref().is_some_and(|p| p.has_unsaved())
+        self.settings_page.as_ref().is_some_and(|p| p.has_unsaved() || p.discard_only_unsaved().is_some())
+    }
+
+    /// A press that would drop typing in a form asks first (`true` when it asked): Cancel or
+    /// Escape on a changed password change, two-step form or encryption choice (or a new setup,
+    /// another key picked) asks Discard / Keep editing, never Save; Use template (its button
+    /// or Ctrl+S) over a message with edits not saved asks Replace / Cancel, the picker kept
+    /// open until the answer; Cancel on a changed address, template, masked address, app
+    /// password or API key, or opening another one, asks Save / Discard / Cancel, as
+    /// everywhere. The press goes on after the answer.
+    pub(super) fn ask_settings_form(&mut self, key: &str) -> bool {
+        if let Some(form) = self.settings_page.as_ref().and_then(|p| p.form_discard_only(key)) {
+            self.ask_settings_discard(form, key, None);
+            return true;
+        }
+        if key == "server.vacation.useTemplate" && self.settings_page.as_ref().is_some_and(Page::vacation_message_changed) {
+            let (account, epoch) = { let cache = self.settings_cache(); let k = cache.lock().unwrap_or_else(|e| e.into_inner()); (k.vac_account.clone(), k.vac_epoch) };
+            if let Some(p) = self.settings_page.as_mut() { p.vacation_keep_picker(); }
+            self.menu = None;
+            self.ask_open(super::folder_menu::Ask::VacationReplace { account, epoch });
+            return true;
+        }
+        if let Some(target) = self.settings_page.as_ref().and_then(|p| p.form_replacing(key)) {
+            self.ask_replace_settings_editor(target);
+            return true;
+        }
+        false
+    }
+
+    /// The server pages' cache the Settings page shows (the demo's own, else the session's).
+    pub(super) fn settings_cache(&self) -> crate::server_settings::Shared {
+        self.settings_page.as_ref().and_then(|p| p.srv.clone()).unwrap_or_else(|| self.srv.clone())
+    }
+
+    /// Closing or replacing a changed form no generic Save may commit (the password change,
+    /// two-step sign-in, turning on encryption at rest) asks Discard / Keep editing, Keep
+    /// editing first and focused; its Discard goes on with the press `key`, or with `leave`.
+    pub(super) fn ask_settings_discard(&mut self, form: &'static str, key: &str, leave: Option<(SettingsLeave, bool)>) {
+        let epoch = self.settings_cache().lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
+        self.menu = None;
+        self.ask_open(super::folder_menu::Ask::SettingsDiscard { key: key.into(), form, leave, epoch });
+    }
+
+    /// [`answer_settings_discard`](Self::answer_settings_discard) without the window: Discard
+    /// (`discard`) clears and closes the form and answers what goes on (the press asked about,
+    /// or the leave); Keep editing puts the keyboard back in the form (a quit stays).
+    pub(super) fn settings_discard_answered(&mut self, key: &str, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64, discard: bool) -> DiscardNext {
+        let cache = self.settings_cache();
+        let same = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch;
+        // no press and no leave: an account change asked (it waits in the dock's pending change)
+        let account = key.is_empty() && leave.is_none();
+        if !discard || !same {
+            if leave.as_ref().is_some_and(|(then, _)| then.ends_app()) { self.settings_quit_stays(); }
+            if account { self.settings_discard_drop_account(); }
+            if !same {
+                self.status = "The account changed: nothing was discarded.".as_warning();
+            } else if self.view == RailItem::Settings {
+                self.focus.focus(Fid::Settings);
+                let (_, _, field) = crate::server_settings::discard_only_words(&cache, form);
+                if let Some(p) = self.settings_page.as_mut() { p.refocus_form(field); }
+            }
+            return DiscardNext::Nothing;
+        }
+        crate::server_settings::discard_only_form(&cache, form);
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        match leave {
+            Some((then, anywhere)) => DiscardNext::Leave(then, anywhere),
+            None if account => DiscardNext::Account,
+            None => DiscardNext::Press(key.to_string()),
+        }
+    }
+
+    /// The discard question's answer: Discard goes on with the press, the leave or the account
+    /// change that asked (a leave or an account change asks again about what else is unsaved,
+    /// by its own question).
+    pub(super) fn answer_settings_discard(&mut self, cx: &mut Cx<'_, Msg>, key: &str, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64, discard: bool) {
+        match self.settings_discard_answered(key, form, leave, epoch, discard) {
+            DiscardNext::Press(key) => self.settings_button(cx, &key),
+            DiscardNext::Leave(then, anywhere) => {
+                let go = if then.ends_app() { self.settings_ready_to_end(cx, then.clone()) } else { self.settings_may_leave(then.clone(), anywhere) };
+                if go { self.settings_continue(cx, then); }
+            }
+            DiscardNext::Account => self.settings_discard_resume_account(cx),
+            DiscardNext::Nothing => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Out of office's Use template answered Replace: the template fills the message, if the
+    /// reply is still the one asked about (`account`, `epoch`). True when it did.
+    pub(super) fn vacation_replace_confirmed(&mut self, account: &str, epoch: u64) -> bool {
+        let cache = self.settings_cache();
+        let same = {
+            let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            k.vac_account == account && k.vac_epoch == epoch && crate::server_settings::vac_current(&k)
+        };
+        if !same || self.view != RailItem::Settings {
+            self.status = "The out-of-office reply was read again. Choose the template again.".as_warning();
+            return false;
+        }
+        if let Some(p) = self.settings_page.as_mut() { p.vacation_template_replaced(); }
+        let _ = crate::server_settings::button("server.vacation.useTemplate", &cache);
+        if let Some(p) = self.settings_page.as_mut() { p.local_press_done("server.vacation.useTemplate"); }
+        true
     }
 
     /// The text field being typed in is committed as leaving it would (an AI field goes into
@@ -439,6 +590,8 @@ impl Shell {
             SaveChoice::Save => match if let SettingsLeave::Inline { editor, .. } = &then {
                 self.settings_commit_typing();
                 self.fm.settings_write_failed = false;
+                self.fm.settings_tpl_session = template_target(editor)
+                    .then(|| self.settings_cache().lock().unwrap_or_else(|e| e.into_inner()).tpl_session);
                 let act = self.settings_page.as_mut().map_or(Act::None, |p| p.save_editor(editor));
                 self.settings_act(cx, act);
                 self.settings_inline_verdict(editor)
@@ -565,6 +718,13 @@ impl Shell {
                 if *then == SettingsLeave::Quit { self.settings_quit_stays(); }
                 return None;
             }
+            // typing the template editor took while its Save was on its way is never closed,
+            // replaced or quit over: the check that keeps the editor open after its save
+            // (`settle_template_save`, which ran just before) keeps it here too
+            if self.settings_template_held(then) {
+                self.status = "Your template has changes typed while it was saved. They are kept.".as_warning();
+                return Some((after, false));
+            }
             if let SettingsLeave::Inline { editor, .. } = then {
                 if !self.inline_destination_current(then) { return None; }
                 let editor = editor.clone();
@@ -572,6 +732,23 @@ impl Shell {
             }
         }
         Some((after, self.settings_verdict() == Some(true)))
+    }
+
+    /// Whether the leave `then` waiting on a Save must not go on over the template editor: it
+    /// holds typing its form has not taken (a field being typed in, the body's own editor), or
+    /// the close asked about was another template editor's (`settings_tpl_session`), not the
+    /// one open now. A leave about another page's editor is not held.
+    pub(super) fn settings_template_held(&mut self, then: &SettingsLeave) -> bool {
+        let session = self.fm.settings_tpl_session.take();
+        let template = match then {
+            SettingsLeave::Inline { editor, .. } => template_target(editor),
+            _ => true,
+        };
+        if !template { return false; }
+        if self.settings_page.as_ref().is_some_and(Page::template_editor_busy) { return true; }
+        let k = self.settings_cache();
+        let k = k.lock().unwrap_or_else(|e| e.into_inner());
+        session.is_some_and(|s| s != k.tpl_session && (k.tpl_open || !k.tpl_edit.is_empty()))
     }
 
     fn settings_continue(&mut self, cx: &mut Cx<'_, Msg>, then: SettingsLeave) {
@@ -585,7 +762,6 @@ impl Shell {
                 match editor {
                     InlineEditorTarget::Contact(key) | InlineEditorTarget::Folder(key)
                     | InlineEditorTarget::ReplaceForm { then: key, .. } => self.settings_button(cx, key),
-                    InlineEditorTarget::FolderRole { role, target } => self.folder_role_choice(cx, role.clone(), target.clone()),
                     InlineEditorTarget::Calendar(kind, id) => {
                         if let Some(page) = self.settings_page.as_mut() {
                             let act = page.calendar_open(*kind, id);
@@ -818,6 +994,9 @@ impl Shell {
     }
 
     fn settings_server_job_for(&mut self, job: crate::security::Job, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>, folder: Option<Arc<()>>, calendar: Option<Arc<()>>) {
+        // what the press that started it set: for this job only, even when it does not run
+        let words = self.fm.settings_job_words.take().unwrap_or(crate::server_settings::JobWords::SAVE);
+        let deletes = self.fm.settings_job_deletes.take();
         let Session::Live { client, .. } = &self.session else {
             self.status = "Not in the demo: this is saved on the server.".as_warning();
             if let (Some(p), Some((_, save))) = (self.settings_page.as_mut(), script) { p.finish_script_save(&save, None); }
@@ -830,7 +1009,7 @@ impl Shell {
         };
         let (c, srv) = (client.clone(), self.srv.clone());
         let tab = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
-        self.status = "Saving\u{2026}".as_info();
+        self.status = words.running.as_info();
         // one write at a time, in the order made: two filter changes each rebuild the whole Sieve
         // script, so a later one must not reach the server first
         let parts = sp::server_parts(&tab);
@@ -862,22 +1041,32 @@ impl Shell {
                 }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
-                    // Restore and Load more are not saves
-                    Ok(()) if tab == crate::settings::page::RECOVERY => String::new().as_info(),
-                    Ok(()) => Status::success("Saved."),
+                    // what the press did (a restore requested, more loaded, an address copied)
+                    Ok(()) if words.done.is_empty() => String::new().as_info(),
+                    Ok(()) => Status::success(words.done),
                     Err(e) if e.starts_with("Not saved:") => Status::error(e),
-                    Err(e) => Status::error(format!("Not saved: {e}")),
+                    Err(e) => Status::error(format!("{}: {e}", words.failed)),
                 };
+                // a template saved: its editor closes now that the page was read again, unless
+                // it holds typing (`settle_template_save`)
+                sh.settings_settle_template();
                 if let Some(p) = sh.settings_page.as_mut() {
                     // the save's own editor, matched by its token on whatever page is shown
                     if let Some((text, save)) = script {
                         p.finish_script_save(&save, ok.then_some(text.as_str()));
                     }
                     if let Some(drop) = filter_drop { p.filter_drop_finished(&drop); }
+                    // a delete the dialog asked about: an editor of the item deleted goes with it
+                    if let Some(key) = deletes.as_deref().filter(|_| ok) { p.forget_deleted(key); }
                     if let Some(token) = folder {
                         if p.folders_view.saving.as_ref().is_some_and(|save| Arc::ptr_eq(save, &token)) {
                             p.folders_view.saving = None;
-                            if ok { p.close_folders_editor(); }
+                            // a delete the dialog asked about ends only an editor of what it deleted
+                            match std::mem::take(&mut p.folders_view.deleting) {
+                                Some(ids) if ok => p.forget_deleted_folders(&ids),
+                                None if ok => { p.close_folders_editor(); }
+                                _ => {}
+                            }
                         }
                     }
                     if p.tab_id() == tab { p.load(); }
@@ -885,6 +1074,14 @@ impl Shell {
                 cx.request_redraw_all();
             });
         });
+    }
+
+    /// A Settings job's answer landed after the page was read again: a template whose save went
+    /// through closes its editor, unless the editor holds typing its form has not taken (a
+    /// field being typed in, the body's own editor open). True when it closed.
+    pub(super) fn settings_settle_template(&mut self) -> bool {
+        let editing = self.settings_page.as_ref().is_some_and(Page::template_editor_busy);
+        crate::server_settings::settle_template_save(&self.srv, editing)
     }
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
@@ -905,12 +1102,6 @@ impl Shell {
             Act::Close => if self.settings_may_leave(SettingsLeave::Close, false) { self.leave_settings(); if self.switch_view(RailItem::Mail) { cx.request_redraw_all(); } },
             Act::Say(s) => self.status = if s == sp::SERVER_WAIT { s.as_info() } else { s.as_warning() },
             Act::Button(key) => self.settings_button(cx, &key),
-            Act::IdentAction { key, asks } => {
-                self.settings_button(cx, &key);
-                if asks { self.status = "Open the menu and choose Delete again to delete this address.".as_info(); }
-            }
-            Act::FilterDelete { key, epoch, state } => self.settings_delete(cx, &key, epoch, Some(state)),
-            Act::CalendarDelete { key, epoch } => self.settings_delete(cx, &key, epoch, None),
             Act::CalendarSave(key, data) => {
                 if let Some(token) = self.settings_page.as_ref().and_then(Page::calendar_save_token) {
                     let job = sp::calendar::write(&key, data);
@@ -1141,33 +1332,108 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, rule_state: Option<String>) {
+    /// Every Settings delete press comes here first: the one dialog asks (Composing's template
+    /// delete: the item named, Cancel first and focused, a red Delete or Remove), or the reason
+    /// it cannot be deleted now is said. `true` when `key` was a delete press.
+    pub(super) fn ask_settings_delete(&mut self, key: &str) -> bool {
+        let demo = matches!(self.session, Session::Demo { .. });
+        let Some(question) = self.settings_page.as_ref().and_then(|p| p.delete_question(key, demo)) else { return false };
+        match question {
+            Ok(q) => self.ask_open(super::folder_menu::Ask::SettingsDelete { key: key.into(), title: q.title, body: q.body, verb: q.verb, epoch: q.epoch, state: q.state }),
+            Err(why) => self.status = why.as_warning(),
+        }
+        true
+    }
+
+    /// A press that needs consent but deletes nothing asks the careful question first (Cancel
+    /// first and focused), never a second, timed press. `true` when asked.
+    pub(super) fn ask_settings_confirm(&mut self, key: &str) -> bool {
+        let Some(what) = key.strip_prefix("server.sec.") else { return false };
+        let Some(cache) = self.settings_page.as_ref().and_then(|p| p.srv.clone()) else { return false };
+        let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((title, body, action)) = crate::security::confirm_prompt(&k.sec, what) else { return false };
+        let epoch = k.sec.epoch;
+        drop(k);
+        self.ask_open(super::folder_menu::Ask::SettingsConfirm { key: key.into(), title: title.into(), body: body.into(), action, epoch });
+        true
+    }
+
+    /// The careful question's answer: the press runs once, for the account it was asked on.
+    pub(super) fn settings_confirmed(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64) {
+        let job = self.settings_page.as_ref().filter(|_| self.view == RailItem::Settings).and_then(|p| p.srv.as_ref()).and_then(|cache| {
+            let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if k.sec.epoch != epoch { return None; }
+            crate::security::confirmed_button(&mut k.sec, key.strip_prefix("server.sec.")?)
+        });
+        match job {
+            Some(job) => self.settings_server_job(job, None, None),
+            None => self.status = "The settings changed. Check the item and try again.".as_warning(),
+        }
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        cx.request_redraw_all();
+    }
+
+    /// The delete dialog's answer (its Delete or Remove): the page's write for `key`, when the
+    /// account and the item are still the ones asked about.
+    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, state: Option<String>) {
+        if self.answer_settings_delete(key, epoch, state) { self.folders_changed(cx); }
+        cx.request_redraw_all();
+    }
+
+    /// [`settings_delete`](Self::settings_delete) without the window: `true` when folders or
+    /// tags changed here at once (the folder list is then told). A write of the delete ends
+    /// only the editor of what it deleted; every other editor keeps its typing.
+    pub(super) fn answer_settings_delete(&mut self, key: &str, epoch: u64, state: Option<String>) -> bool {
         // the AI page's own deletes: a saved note (by its text) or a saved chat
         let local = key.strip_prefix(MEMORY_NOTE).map(|note| (true, note)).or_else(|| key.strip_prefix(sp::CHAT_DELETE).map(|id| (false, id)));
         if let Some((note, what)) = local {
-            let Some(page) = self.settings_page.as_mut().filter(|_| self.view == RailItem::Settings) else { return };
+            let Some(page) = self.settings_page.as_mut().filter(|_| self.view == RailItem::Settings) else { return false };
             self.status = match (note, if note { page.delete_memory_note(what) } else { page.delete_chat(what) }) {
                 (true, Ok(())) => Status::success("Deleted the note."),
                 (false, Ok(())) => Status::success("Deleted the chat."),
                 (true, Err(e)) => Status::error(format!("Could not delete the note: {e}")),
                 (false, Err(e)) => Status::error(format!("Could not delete the chat: {e}")),
             };
-            cx.request_redraw_all();
-            return;
+            return false;
         }
         let cache = self.settings_page.as_ref().and_then(|p| p.srv.as_ref());
-        if let Some(cache) = cache.filter(|c| self.view == RailItem::Settings && c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch) {
-            let job = match rule_state {
+        let current = self.view == RailItem::Settings
+            && cache.is_none_or(|c| c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch);
+        // a tag leaves the list on this computer
+        if let Some(id) = key.strip_prefix(sp::delete::TAG).filter(|_| current) {
+            return self.remove_tag_definition(id);
+        }
+        // a folder with the subfolders its question named
+        if let Some(id) = key.strip_prefix(sp::delete::FOLDER).filter(|_| current && state.is_some()) {
+            match sp::delete::folder_subtree(state.as_deref()) {
+                Some(subtree) => return self.delete_settings_folder(id.to_string(), subtree),
+                None => self.status = "The settings changed. Check the item and try again.".as_warning(),
+            }
+            return false;
+        }
+        // an address book or a category: the page's own write, with its feedback in the list
+        if current && (key.starts_with("server.book.delete:") || key.starts_with(sp::contacts::REMOVE_CATEGORY)) {
+            match self.settings_page.as_ref().map(|p| p.contacts_confirmed_write(key, state.as_deref())) {
+                Some(Ok(write)) => self.contacts_settings_write(write),
+                Some(Err(e)) => self.status = e.as_warning(),
+                None => {}
+            }
+            return false;
+        }
+        if let Some(cache) = cache.filter(|_| current) {
+            let job = match state.filter(|_| key.starts_with("server.rule.delete:")) {
                 Some(state) => crate::server_settings::confirmed_rule_delete(key, cache, state),
                 None => crate::server_settings::confirmed_delete(key, cache),
             };
             if let Some(job) = job {
+                self.fm.settings_job_words = Some(crate::server_settings::JobWords::DELETE);
+                self.fm.settings_job_deletes = Some(key.to_string());
                 self.settings_server_job(job, None, None);
-                return;
+                return false;
             }
         }
         self.status = "The settings changed. Check the item and try again.".as_warning();
-        cx.request_redraw_all();
+        false
     }
 
     fn contacts_settings_write(&mut self, write: sp::contacts::Write) {
@@ -1180,8 +1446,12 @@ impl Shell {
         let Some(page) = self.settings_page.as_mut() else { return };
         let c = client.clone();
         let srv = self.srv.clone();
-        let save = page.contacts_write_started();
-        self.status = "Saving changes…".as_info();
+        let save = page.contacts_write_started(&write);
+        self.status = match &write {
+            Write::Book(crate::server_settings::BookChange::Delete { .. }) => "Deleting\u{2026}",
+            Write::Category(Change::Remove { .. }) => "Removing\u{2026}",
+            _ => "Saving changes\u{2026}",
+        }.as_info();
         self.settings_write_started();
         server_queue(Box::new(move || {
             let follow = match &write {
@@ -1254,6 +1524,42 @@ impl Shell {
         if changed { page.load(); cx.request_redraw_all(); }
     }
 
+    /// A filter's or a calendar's ⋯ menu for its `MORE` press `key`, under its button: a
+    /// filter's Move up, Move down, then the red Delete filter… (`Page::filter_menu`); a
+    /// calendar's Default reminders…, Change colour…, Set as default, Move up, Move down,
+    /// then the red Delete calendar… last (`Page::calendar_menu`). `false` when `key` is no
+    /// such press or its row is gone.
+    pub(super) fn settings_row_menu(&mut self, key: &str, high_contrast: bool) -> bool {
+        let Some(page) = self.settings_page.as_ref() else { return false };
+        let (menu, anchor) = if let Some(id) = key.strip_prefix(sp::filters::MORE).filter(|_| page.tab_id() == crate::settings::page::FILTERS) {
+            (page.filter_menu(id), page.filter_more_anchor(id))
+        } else if let Some(id) = key.strip_prefix(sp::calendar::MORE).filter(|_| page.tab_id() == crate::settings::page::CALENDAR) {
+            (page.calendar_menu(id), page.calendar_more_anchor(id))
+        } else { return false };
+        let Some(anchor) = anchor else { return false };
+        let items: Vec<MarkedItem<Pick>> = menu.into_iter().map(|(key, label, icon, enabled, danger)| {
+            let item = Item::new(Pick::SettingsKey(key), label).icon(icon).enabled(enabled);
+            if danger { item.sep().danger() } else { item.into() }
+        }).collect();
+        if items.is_empty() { return false; }
+        // its right edge on the button's
+        let mut menu = Menu::new_marked(items, anchor.right(), anchor.bottom() + 4.0, true).around(anchor);
+        menu.set_high_contrast(high_contrast);
+        self.menu = Some(menu.into());
+        true
+    }
+
+    /// An item of a Settings row's ⋯ menu: its key pressed, as a row's button (a delete asks
+    /// the shared dialog first), or the page's own step (a calendar's reminders, colour, order).
+    pub(super) fn settings_row_menu_pick(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if let Some(act) = self.settings_page.as_mut().and_then(|p| p.row_menu_key(key)) {
+            self.settings_act(cx, act);
+        } else {
+            self.settings_button(cx, key);
+        }
+        cx.request_redraw_all();
+    }
+
     fn settings_tag_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == crate::settings::page::FOLDERS) else { return };
         let key = format!("tag.rename:{id}");
@@ -1286,6 +1592,7 @@ impl Shell {
     }
 
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if self.ask_settings_delete(key) || self.ask_settings_confirm(key) || self.ask_settings_form(key) { cx.request_redraw_all(); return; }
         if self.folders_page_button(cx, key) { return; }
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
@@ -1397,8 +1704,9 @@ impl Shell {
                 cx.request_redraw_all();
             }
             k if let Some(id) = k.strip_prefix("tag.menu:") => self.settings_tag_menu(cx, id),
-            // deleting asks first (`Ask::TagDelete`): the list only, never the messages
-            k if k.starts_with("tag.delete:") => self.ask_open(super::folder_menu::Ask::TagDelete(k["tag.delete:".len()..].to_string())),
+            k if k.starts_with(sp::filters::MORE) || k.starts_with(sp::calendar::MORE) => {
+                if self.settings_row_menu(k, cx.high_contrast()) { cx.request_redraw_all(); }
+            }
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
                 let (draft, login) = (draft.to_owned(), login.to_owned());
@@ -1457,16 +1765,16 @@ impl Shell {
             // deleting a saved note or chat asks first, naming it (Cancel is focused, Delete red)
             k if k.starts_with("memory.delete") => {
                 let Some(note) = self.settings_page.as_ref().and_then(|p| p.memory_note(k)).map(str::to_string) else { return };
-                self.ask_open(super::folder_menu::Ask::SettingsDelete { key: format!("{MEMORY_NOTE}{note}"),
-                    title: format!("Delete the note \u{201c}{}\u{201d}?", short_name(&note)),
-                    body: "The assistant stops sending it with your chats. This cannot be undone.", epoch: 0, rule_state: None });
+                self.ask_open(super::folder_menu::Ask::settings_delete(format!("{MEMORY_NOTE}{note}"),
+                    format!("Delete the note \u{201c}{}\u{201d}?", short_name(&note)),
+                    "The assistant stops sending it with your chats. This cannot be undone.", 0, None));
                 cx.request_redraw_all();
             }
             k if let Some(id) = k.strip_prefix(sp::CHAT_DELETE) => {
                 let Some(title) = self.settings_page.as_ref().and_then(|p| p.chat_title(id)).map(str::to_string) else { return };
-                self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(),
-                    title: format!("Delete the chat \u{201c}{}\u{201d}?", short_name(&title)),
-                    body: "Its transcript is deleted from this account\u{2019}s chat history. This cannot be undone.", epoch: 0, rule_state: None });
+                self.ask_open(super::folder_menu::Ask::settings_delete(k.into(),
+                    format!("Delete the chat \u{201c}{}\u{201d}?", short_name(&title)),
+                    "Its transcript is deleted from this account\u{2019}s chat history. This cannot be undone.", 0, None));
                 cx.request_redraw_all();
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
@@ -1485,12 +1793,6 @@ impl Shell {
                 let Some(account) = self.accounts.get(self.active).cloned() else { return; };
                 let two_step = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.otp_enabled;
                 self.repair_account_for(cx, &account, Some(dock::RepairReturn { tab: crate::settings::page::SECURITY, hint: None, two_step, sso: false }));
-            }
-            // Cancel on a changed address, template or masked-address description, or opening
-            // another one: Save / Discard / Cancel first, as everywhere; the press goes on after
-            k if let Some(target) = self.settings_page.as_ref().and_then(|p| p.form_replacing(k)) => {
-                self.ask_replace_settings_editor(target);
-                cx.request_redraw_all();
             }
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
@@ -1678,22 +1980,18 @@ impl Shell {
             }
             k if k.starts_with("server.signin.again") => self.sign_in_again_for_scopes(cx),
             k if k.starts_with("server.") => {
+                // a delete was asked about before this (`ask_settings_delete`)
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
-                // Demo snapshots can show the confirmation even though there is no live write.
-                let prompt = self.settings_page.as_ref().filter(|_| !waiting || matches!(self.session, Session::Demo { .. })).and_then(|p| p.srv.as_ref()).and_then(|cache| {
-                    let (title, body) = crate::server_settings::delete_prompt(k, cache)?;
-                    let st = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    Some((title, body, st.sec.epoch, crate::server_settings::rule_delete_state(k, &st)))
-                });
-                if let Some((title, body, epoch, rule_state)) = prompt {
-                    self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch, rule_state });
-                } else if waiting {
+                if waiting {
                     self.status = sp::SERVER_WAIT.as_info();
+                } else if k == "server.tpl.create" && crate::server_settings::template_saving(&self.srv) {
+                    // one save at a time: a second would create the template twice
+                    self.status = "Saving\u{2026}".as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
+                    self.fm.settings_job_words = Some(crate::server_settings::JobWords::of(k));
                     self.settings_server_job(job, None, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
-                    p.load();
-                    p.security_action_done(k);
+                    p.local_press_done(k);
                 }
             }
             _ => {
@@ -2069,16 +2367,6 @@ impl Shell {
         if let Event::Press { x, y, .. } = *event {
             if ours(x, y) { page.find_focus = false; }
         }
-        // Shift+F10 on a text row: its edit menu, under the row
-        if let Event::Key(ref k) = *event {
-            if keyed && k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt {
-                let anchor = page.edit_menu_anchor().map(|r| page.window_rect(r));
-                if let (Some(items), Some(r)) = (page.edit_menu(None), anchor) {
-                    self.open_edit_menu(cx, items, (r.x + 8.0, r.bottom()));
-                    return true;
-                }
-            }
-        }
         // the text rows' presses, drags and releases go the shaped route (caret where the pointer is)
         let (now, mods, scale) = (cx.now(), cx.mods(), cx.scale() * zoom);
         let act = match *event {
@@ -2099,7 +2387,8 @@ impl Shell {
                     let in_lines = page.lines_area(self.m.text / zoom, scale).is_some_and(|a| a.rect.contains(x, y));
                     let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) }
                         else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) || page.folder_hit(x, y).is_some() { Some(Cursor::Hand) }
-                        else { page.nav_cursor(x, y).or_else(|| page.calendar_cursor(x, y)).or_else(|| page.filter_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
+                        else { page.nav_cursor(x, y).or_else(|| page.calendar_cursor(x, y)).or_else(|| page.filter_cursor(x, y))
+                            .or_else(|| page.editor_close_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }
                 if a == Act::None { return ours(x, y); }
@@ -2146,19 +2435,19 @@ impl Shell {
                 return true;
             }
             // keys only while the keyboard is on the page (not on the rail, the tree or the search)
-            Event::Key(ref k) if self.focus.focused() == Some(Fid::Settings) => {
-                let Some(name) = k.name.clone() else { return false };
-                let combo_key = page.combo_activation_key(&name, k.mods);
-                // Leave the other function keys with the window.
-                if matches!(name, KeyName::F(_)) && !combo_key { return false; }
-                if name == KeyName::Escape && page.cancel_filter_drag() {
-                    cx.request_redraw(content);
+            Event::Key(ref k) if keyed => match self.settings_key(k) {
+                SettingsKey::Window => return false,
+                SettingsKey::Taken => return true,
+                SettingsKey::Redraw(all) => {
+                    if all { cx.request_redraw_all() } else { cx.request_redraw(content) }
                     return true;
                 }
-                if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
-                if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
-                page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat)
-            }
+                SettingsKey::EditMenu(items, at) => {
+                    self.open_edit_menu(cx, items, at);
+                    return true;
+                }
+                SettingsKey::Act(a) => a,
+            },
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
                 let Some(c) = t.chars().next() else { return true };
                 page.key_with_repeat(&KeyName::Char(c), Mods::default(), Some(t), false)
@@ -2168,6 +2457,34 @@ impl Shell {
         if act == Act::Unused { return false; }
         self.settings_act(cx, act);
         true
+    }
+
+    /// A key while the keyboard is on the page (not on the rail, the tree or the search): what
+    /// the window does with it. Shift+F10 (and the Menu key, which the window turns into it) on
+    /// a text row opens its edit menu; elsewhere it goes to the page, which opens a focused
+    /// filter's or calendar's ⋯ menu (`Act::Button` of its `MORE` key). The other function
+    /// keys stay with the window.
+    pub(super) fn settings_key(&mut self, k: &KeyPress) -> SettingsKey {
+        let Some(page) = self.settings_page.as_mut() else { return SettingsKey::Window };
+        let Some(name) = k.name.clone() else { return SettingsKey::Window };
+        let menu_key = super::is_shift_f10(k);
+        // Shift+F10 on a text row: its edit menu, under the row
+        if menu_key {
+            let anchor = page.edit_menu_anchor().map(|r| page.window_rect(r));
+            if let (Some(items), Some(r)) = (page.edit_menu(None), anchor) {
+                return SettingsKey::EditMenu(items, (r.x + 8.0, r.bottom()));
+            }
+        }
+        let combo_key = page.combo_activation_key(&name, k.mods);
+        // Leave the other function keys with the window.
+        if matches!(name, KeyName::F(_)) && !combo_key && !menu_key { return SettingsKey::Window; }
+        if name == KeyName::Escape && page.cancel_filter_drag() { return SettingsKey::Redraw(false); }
+        if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open(), page.dedicated_editor_open()) {
+            self.status.clear();
+            return SettingsKey::Redraw(true);
+        }
+        if k.repeat && (combo_key || page.repeats_activation(&name)) { return SettingsKey::Taken; }
+        SettingsKey::Act(page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat))
     }
 
     /// What the page did without the window hearing it (a search or a page change flushed a
@@ -2302,14 +2619,7 @@ impl Shell {
             // presses the row's control where it is drawn (after a frame); folder controls
             // also accept their key so a probe does not depend on the account's folder order
             "press" => {
-                let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg));
-                let copy = page.security_copy_control(arg).or_else(|| {
-                    if arg != "server.vacation.forwardSave" { return None; }
-                    let index = page.row_by_key(page.tab_id(), "server.vacation.forwardSave")?;
-                    (page.rows[index].kind == "vacation-forward-save")
-                        .then(|| page.row_by_key(page.tab_id(), "server.vacation.forwardTo").map(|i| (i, mdshared_ui::settings::Slot::Button))).flatten()
-                });
-                let Some(i) = test_key.or_else(|| copy.map(|(i, _)| i)).or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
+                let Some((i, slot)) = probe_press_target(page, arg) else {
                     return "usage: settings press N|KEY".into();
                 };
                 // an address row: its Edit button (a tag's card: its Edit)
@@ -2318,7 +2628,6 @@ impl Shell {
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
                 }
-                let slot = test_key.map(|_| mdshared_ui::settings::Slot::Button).or_else(|| copy.map(|(_, slot)| slot));
                 // a control out of view is scrolled to first, as nav does: only a drawn one is pressed
                 let Some(r) = page.control_rect_of(i, slot) else {
                     if page.reveal_control_of(i, slot) {
@@ -2459,6 +2768,24 @@ fn diagnostic_rows(page: &sp::Page) -> String {
             _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
             _ => r.text.clone(),
         }, r.label)).collect::<Vec<_>>().join(" | ")
+}
+
+/// Whether the question about `editor` is the template editor's (its Save is the template's).
+fn template_target(editor: &sp::InlineEditorTarget) -> bool {
+    matches!(editor, sp::InlineEditorTarget::CloseForm { save: "server.tpl.create", .. } | sp::InlineEditorTarget::ReplaceForm { save: "server.tpl.create", .. })
+}
+
+/// What goes on after the discard question of a discard-only form (`Ask::SettingsDiscard`).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DiscardNext {
+    /// Kept editing, or the account changed meanwhile.
+    Nothing,
+    /// The press that asked (the form's Cancel, a new setup, another key picked).
+    Press(String),
+    /// The leave that asked, and whether it was asked from any view.
+    Leave(SettingsLeave, bool),
+    /// The account change that asked (switching, adding, signing out, removing).
+    Account,
 }
 
 /// Reports a Settings write as done when it goes: with the job's own outcome once the job ran
@@ -2605,7 +2932,511 @@ mod tests {
         assert!(manage.contains("repair_login"));
     }
 
+    /// A shell in Settings showing `page`, the keyboard on it.
+    fn shell_showing(page: super::sp::Page) -> super::Shell {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.settings_page = Some(page);
+        sh.view = RailItem::Settings;
+        sh.focus.focus(Fid::Settings);
+        sh
+    }
+
+    /// The labels of the window's open menu.
+    fn menu_labels(sh: &super::Shell) -> Vec<String> {
+        sh.menu.as_ref().expect("a menu is open").root().items.iter().map(|i| i.label.replace('&', "")).collect()
+    }
+
+    /// Review blocker: on a focused filter or calendar card Shift+F10, and the Menu key the
+    /// window turns into it, reach the page through the window's key dispatcher and open the
+    /// row's ⋯ menu (the window kept every function key that was not a combo's, so both did
+    /// nothing).
+    #[test]
+    fn shift_f10_and_the_menu_key_open_a_focused_filter_or_calendar_cards_menu() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let shift_f10 = KeyPress { name: Some(KeyName::F(10)), mods: Mods { shift: true, ..Mods::default() }, text: None, repeat: false };
+        let Event::Key(menu_key) = super::super::menu_key_as_shift_f10(Event::MenuKey { mods: Mods::default(), repeat: false }) else { panic!("not a key") };
+        let mut filters = sp::test_pages::page(settings::page::FILTERS);
+        sp::test_pages::lay_out(&mut filters);
+        let rule = filters.rows.iter().find(|r| r.kind == "rule").map(|r| r.key.clone()).expect("a filter card");
+        let filter_menu = ["Move up", "Move down", "Delete filter\u{2026}"];
+        let calendar_menu = ["Default reminders\u{2026}", "Change colour\u{2026}", "Set as default", "Move up", "Move down", "Delete calendar\u{2026}"];
+        for (page_id, card, labels) in [(settings::page::FILTERS, rule.as_str(), &filter_menu[..]), (settings::page::CALENDAR, "calset:b", &calendar_menu[..])] {
+            for (what, key) in [("Shift+F10", &shift_f10), ("the Menu key", &menu_key)] {
+                let mut page = sp::test_pages::page(page_id);
+                sp::test_pages::focus(&mut page, card);
+                let mut sh = shell_showing(page);
+                let SettingsKey::Act(act) = sh.settings_key(key) else { panic!("{page_id} {what}: the window kept the key") };
+                let Act::Button(more) = act else { panic!("{page_id} {what}: {act:?}") };
+                assert!(sh.menu.is_none());
+                assert!(sh.settings_row_menu(&more, false), "{page_id} {what}: {more} opens the row's menu");
+                assert_eq!(menu_labels(&sh), labels, "{page_id} {what}");
+                // a held key opens it once
+                let mut held = key.clone();
+                held.repeat = true;
+                assert!(!matches!(sh.settings_key(&held), SettingsKey::Act(Act::Button(_)) | SettingsKey::Window), "{page_id} {what}: held");
+            }
+        }
+    }
+
+    fn ctrl_s() -> super::KeyPress {
+        use super::*;
+        KeyPress { name: Some(KeyName::Char('s')), mods: Mods { ctrl: true, ..Mods::default() }, text: None, repeat: false }
+    }
+
+    /// Ctrl+S through the window's key dispatcher, the keyboard on row `focus` of `page`: the act.
+    fn ctrl_s_on(page: super::Page, focus: &str) -> (super::Shell, super::Act) {
+        use super::*;
+        let mut page = page;
+        sp::test_pages::focus(&mut page, focus);
+        let mut sh = shell_showing(page);
+        let SettingsKey::Act(act) = sh.settings_key(&ctrl_s()) else { panic!("{focus}: Ctrl+S did not reach the page") };
+        (sh, act)
+    }
+
+    /// Review blocker: Ctrl+S in every form a page can show is that form's own commit, the
+    /// keyboard in one of its fields or on its footer, as its commit's press is (encryption at
+    /// rest was missing: Ctrl+S did nothing there, or created the masked address open beside
+    /// it).
+    #[test]
+    fn ctrl_s_in_every_footer_form_is_its_own_commit() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        let _scope = settings::CacheScope::new();
+        let forms = sp::test_pages::ended_forms();
+        assert!(forms.len() >= 15);
+        for (name, commit, _) in forms {
+            let open = || {
+                let mut p = sp::test_pages::ended_form(name);
+                sp::test_pages::name_credential(&mut p, commit);
+                // a calendar is made only with a name
+                if name == "calendar" {
+                    let field = p.rows.iter().find(|r| r.kind == "text").map(|r| r.key.clone()).expect("the name field");
+                    sp::test_pages::type_into(&mut p, &field, "Gym");
+                }
+                sp::test_pages::lay_out(&mut p);
+                p
+            };
+            let pressed = sp::test_pages::press_footer(&mut open(), commit, Slot::Button);
+            assert!(!matches!(pressed, Act::None | Act::Redraw | Act::Unused | Act::Say(_)), "{name}: its commit acts: {pressed:?}");
+            let field = sp::test_pages::field_of(&open(), commit).unwrap_or_else(|| panic!("{name}: no field"));
+            for focus in [field.as_str(), commit] {
+                let (_, act) = ctrl_s_on(open(), focus);
+                assert_eq!(act, pressed, "{name}: Ctrl+S on {focus}");
+            }
+        }
+    }
+
+    /// Review blocker: with several forms open on one page, the keyboard decides which one
+    /// Ctrl+S saves: Security with all its forms open, Out of office with its template picker,
+    /// its typed message (the reply switched meanwhile) and a typed forwarding address.
+    #[test]
+    fn ctrl_s_saves_the_form_the_keyboard_is_in_among_several_open() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let security = || {
+            let mut p = sp::test_pages::ended_form("encryption");
+            let cache = p.srv.clone().unwrap();
+            for open in ["server.sec.app.new", "server.sec.key.new", "server.masked.new", "server.sec.pw.open", "server.sec.totp.start"] {
+                assert!(crate::server_settings::button(open, &cache).is_none(), "{open} opens on the page");
+            }
+            p.load();
+            sp::test_pages::name_credential(&mut p, "server.sec.app.create");
+            sp::test_pages::name_credential(&mut p, "server.sec.key.create");
+            p
+        };
+        for (field, commit) in [("server.sec.app.desc", "server.sec.app.create"), ("server.sec.key.desc", "server.sec.key.create"),
+            ("server.masked.newsite", "server.masked.create"), ("server.sec.pw.cur", "server.sec.pw.change"),
+            ("server.sec.totp.code", "server.sec.totp.confirm"), ("server.sec.enc.append", "server.sec.enc.enable"),
+            ("server.sec.enc.spam", "server.sec.enc.enable"), ("server.sec.enc.enable", "server.sec.enc.enable")] {
+            let (_, act) = ctrl_s_on(security(), field);
+            assert_eq!(act, Act::Button(commit.into()), "Security: Ctrl+S on {field}");
+        }
+        // encryption's Turn on… asks first, as its press does: the window's careful question
+        let (mut sh, act) = ctrl_s_on(security(), "server.sec.enc.append");
+        let Act::Button(key) = act else { unreachable!() };
+        let masked = sh.settings_page.as_ref().unwrap().srv.as_ref().unwrap().lock().unwrap().masked.len();
+        assert!(sh.ask_settings_confirm(&key), "asked");
+        let Some(super::super::folder_menu::Ask::SettingsConfirm { title, action, .. }) = sh.fm.ask.clone() else { panic!("the careful question: {:?}", sh.fm.ask) };
+        assert_eq!((title.as_str(), action), ("Turn on encryption at rest?", "Turn on"));
+        assert_eq!(sh.settings_page.as_ref().unwrap().srv.as_ref().unwrap().lock().unwrap().masked.len(), masked, "no masked address made");
+        // the window's press of a button asks before anything runs
+        let view = include_str!("settings_view.rs");
+        let button = view.split("pub(super) fn settings_button(").nth(1).unwrap().split('\n').nth(1).unwrap();
+        assert!(button.contains("self.ask_settings_delete(key) || self.ask_settings_confirm(key)"), "{button}");
+
+        // Out of office: the picker, the message typed while the reply switched, a forwarding address
+        let vacation = || {
+            let mut p = sp::test_pages::ended_form("out-of-office template");
+            let cache = p.srv.clone().unwrap();
+            assert!(crate::server_settings::edit("server.vacation.subject", &json!("Back Monday"), &cache).is_none());
+            let on = cache.lock().unwrap().vacation.as_ref().unwrap()["isEnabled"] == true;
+            let _ = crate::server_settings::edit("server.vacation.isEnabled", &json!(!on), &cache);
+            let _ = crate::server_settings::edit("server.vacation.forwardTo", &json!("desk@example.com"), &cache);
+            p.load();
+            p
+        };
+        for (field, commit) in [("server.vacation.template", "server.vacation.useTemplate"), ("server.vacation.subject", "server.vacation.saveMessage"),
+            ("server.vacation.saveMessage", "server.vacation.saveMessage"), ("server.vacation.discardMessage", "server.vacation.saveMessage"),
+            ("server.vacation.saveAndSwitch", "server.vacation.saveAndSwitch"), ("server.vacation.forwardTo", "server.vacation.forwardSave")] {
+            let (sh, act) = ctrl_s_on(vacation(), field);
+            assert_eq!(act, Act::Button(commit.into()), "Out of office: Ctrl+S on {field}");
+            if commit == "server.vacation.useTemplate" {
+                let mut sh = sh;
+                let p = sh.settings_page.as_mut().unwrap();
+                p.load();
+                assert!(p.rows.iter().all(|r| r.key != commit), "the picker closes, as its Use template does");
+            }
+        }
+    }
+
+    /// A fake server that records every call it is sent and answers `answer(method)`.
+    fn recording_server(answer: fn(&str) -> serde_json::Value) -> (crate::jmap::Client, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = log.clone();
+        let mut client = crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"], move |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    kept.lock().unwrap().push(c.clone());
+                    let m = c[0].as_str().unwrap_or("");
+                    serde_json::json!([m, answer(m), c[2]])
+                }).collect())
+            });
+        client.session["accounts"]["A"]["accountCapabilities"][crate::security::CAPABILITIES[0]] = serde_json::json!({});
+        (client, log)
+    }
+
+    /// The page's typing queued by a key (`take_deferred`), applied as the window applies it.
+    fn apply_typing(sh: &mut super::Shell) {
+        let page = sh.settings_page.as_mut().unwrap();
+        let cache = page.srv.clone().unwrap();
+        for act in page.take_deferred() {
+            let super::Act::Server(key, value) = act else { panic!("not an edit: {act:?}") };
+            let _ = crate::server_settings::edit(&key, &value, &cache);
+        }
+    }
+
+    /// Review A6: a footer's commit, by its press or Ctrl+S, goes all the way: the page's check,
+    /// the window's question where it asks one, and the request the server is sent, for an app
+    /// password, an address and turning on encryption at rest (a template's: the template tests).
+    #[test]
+    fn a_footers_commit_reaches_its_check_question_and_server_request() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        let _scope = settings::CacheScope::new();
+        // an app password: a name first (said on the page), then one create with that name
+        let mut page = sp::test_pages::ended_form("app password");
+        assert_eq!(sp::test_pages::press_footer(&mut page, "server.sec.app.create", Slot::Button), Act::Say("Enter a name to create it.".into()));
+        let cache = page.srv.clone().unwrap();
+        sp::test_pages::type_into(&mut page, "server.sec.app.desc", "Laptop");
+        let (client, log) = recording_server(|m| if m == "x:AppPassword/set" { json!({"created": {"new": {"id": "ap1", "secret": "s3cret-value"}}}) } else { json!({}) });
+        cache.lock().unwrap().sec.owner = client.state_key();
+        let (mut sh, act) = ctrl_s_on(page, "server.sec.app.desc");
+        assert_eq!(act, Act::Button("server.sec.app.create".into()));
+        apply_typing(&mut sh);
+        assert!(!sh.ask_settings_delete("server.sec.app.create") && !sh.ask_settings_confirm("server.sec.app.create"), "nothing to ask");
+        crate::server_settings::button("server.sec.app.create", &cache).expect("a server job")(&client, &cache).expect("created");
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!((calls[0][0].as_str(), &calls[0][1]["create"]["new"]["description"]), (Some("x:AppPassword/set"), &json!("Laptop")));
+        assert_eq!(cache.lock().unwrap().sec.shown.as_ref().map(|s| s.secret.as_str()), Some("s3cret-value"), "shown once");
+
+        // an address: a bad email is refused with its reason and nothing sent; a good one is created
+        let mut page = sp::test_pages::ended_form("address");
+        let cache = page.srv.clone().unwrap();
+        sp::test_pages::type_into(&mut page, "server.ident.f.email", "not-an-address");
+        let (client, log) = recording_server(|m| if m == "Identity/set" { json!({"created": {"new-identity": {"id": "i9"}}}) } else { json!({}) });
+        cache.lock().unwrap().owner = client.state_key();
+        let (mut sh, act) = ctrl_s_on(page, "server.ident.f.email");
+        assert_eq!(act, Act::Button("server.ident.save".into()));
+        apply_typing(&mut sh);
+        assert!(!sh.ask_settings_delete("server.ident.save") && !sh.ask_settings_confirm("server.ident.save"));
+        let refused = crate::server_settings::button("server.ident.save", &cache).expect("the refusal")(&client, &cache);
+        assert!(refused.as_ref().is_err_and(|e| !e.is_empty()), "{refused:?}");
+        assert!(log.lock().unwrap().is_empty(), "nothing sent");
+        let _ = crate::server_settings::edit("server.ident.f.email", &json!("robin@example.com"), &cache);
+        crate::server_settings::button("server.ident.save", &cache).expect("the save")(&client, &cache).expect("created");
+        let calls = log.lock().unwrap().clone();
+        let set: Vec<_> = calls.iter().filter(|c| c[0] == "Identity/set").collect();
+        assert_eq!(set.len(), 1, "{calls:?}");
+        assert_eq!(set[0][1]["create"]["new-identity"]["email"], "robin@example.com");
+
+        // encryption at rest: Ctrl+S asks the careful question; its answer sends the setting
+        let page = sp::test_pages::ended_form("encryption");
+        let cache = page.srv.clone().unwrap();
+        let (client, log) = recording_server(|m| if m == "x:AccountSettings/set" { json!({"updated": {"singleton": null}}) } else { json!({}) });
+        cache.lock().unwrap().sec.owner = client.state_key();
+        let (mut sh, act) = ctrl_s_on(page, "server.sec.enc.append");
+        let Act::Button(key) = act else { panic!("{act:?}") };
+        assert!(sh.ask_settings_confirm(&key), "asked first");
+        assert!(log.lock().unwrap().is_empty(), "nothing sent before the answer");
+        let job = crate::security::confirmed_button(&mut cache.lock().unwrap().sec, "enc.enable").expect("the answer's job");
+        job(&client, &cache).expect("turned on");
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0][0], "x:AccountSettings/set");
+        assert_eq!(calls[0][1]["update"]["singleton"]["encryptionAtRest"]["publicKey"], "k1");
+    }
+
+    /// Escape through the window's key dispatcher: the act.
+    fn escape_in(sh: &mut super::Shell) -> super::Act {
+        use super::*;
+        let escape = KeyPress { name: Some(KeyName::Escape), mods: Mods::default(), text: None, repeat: false };
+        match sh.settings_key(&escape) { SettingsKey::Act(act) => act, _ => panic!("Escape did not reach the page") }
+    }
+
+    /// Review: Escape on the server forms (Account's address, Change password, Two-step, New app
+    /// password, New API key, Turn on encryption, New masked address, Out of office's template
+    /// picker) is their footer's Cancel: after it puts back text being typed, a second Escape
+    /// cancels (it did nothing). A clean form closes; a changed one asks Save / Discard /
+    /// Cancel where its Cancel does (the address, the masked address).
+    #[test]
+    fn escape_is_the_footers_cancel_on_every_server_form() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        let _scope = settings::CacheScope::new();
+        let forms = [("address", "server.ident.f.name", "server.ident.save", "server.ident.cancel"),
+            ("password", "server.sec.pw.cur", "server.sec.pw.change", "server.sec.pw.cancel"),
+            ("two-step sign-in", "server.sec.totp.code", "server.sec.totp.confirm", "server.sec.totp.cancel"),
+            ("two-step sign-in off", "server.sec.totp.code", "server.sec.totp.disable", "server.sec.totp.cancel"),
+            ("app password", "server.sec.app.desc", "server.sec.app.create", "server.sec.app.cancel"),
+            ("API key", "server.sec.key.desc", "server.sec.key.create", "server.sec.key.cancel"),
+            ("encryption", "server.sec.enc.append", "server.sec.enc.enable", "server.sec.enc.cancel"),
+            ("masked address", "server.masked.newsite", "server.masked.create", "server.masked.cancel")];
+        for (name, field, commit, cancel) in forms {
+            for focus in [field, commit] {
+                // clean: its Cancel, which closes it
+                let mut page = sp::test_pages::ended_form(name);
+                sp::test_pages::focus(&mut page, focus);
+                let mut sh = shell_showing(page);
+                assert_eq!(escape_in(&mut sh), Act::Button(cancel.into()), "{name}: Escape on {focus}");
+                let page = sh.settings_page.as_mut().unwrap();
+                assert!(page.form_replacing(cancel).is_none(), "{name}: nothing typed, nothing asked");
+                assert!(crate::server_settings::button(cancel, page.srv.as_ref().unwrap()).is_none());
+                page.load();
+                assert!(page.row_by_key(page.tab_id(), commit).is_none(), "{name}: closed");
+            }
+            // typing: the first Escape puts the text back, the second is Cancel
+            if field.ends_with("append") { continue; }
+            let mut page = sp::test_pages::ended_form(name);
+            sp::test_pages::type_into(&mut page, field, "Robin");
+            let mut sh = shell_showing(page);
+            assert_eq!(escape_in(&mut sh), Act::Redraw, "{name}: the typing goes");
+            assert!(sh.settings_page.as_ref().unwrap().rows.iter().any(|r| r.key == field && r.text != "Robin"));
+            assert_eq!(escape_in(&mut sh), Act::Button(cancel.into()), "{name}: then Cancel");
+        }
+        // a changed address or masked address: Escape asks Save / Discard / Cancel, as Cancel does
+        for (name, field, cancel) in [("address", "server.ident.f.name", "server.ident.cancel"), ("masked address", "server.masked.newsite", "server.masked.cancel")] {
+            let mut page = sp::test_pages::ended_form(name);
+            let cache = page.srv.clone().unwrap();
+            let _ = crate::server_settings::edit(field, &json!("Robin"), &cache);
+            page.load();
+            sp::test_pages::focus(&mut page, field);
+            let mut sh = shell_showing(page);
+            assert_eq!(escape_in(&mut sh), Act::Button(cancel.into()), "{name}");
+            let target = sh.settings_page.as_ref().unwrap().form_replacing(cancel).unwrap_or_else(|| panic!("{name}: changed, so its Cancel asks"));
+            sh.ask_replace_settings_editor(target);
+            assert!(matches!(sh.fm.ask, Some(Ask::SaveEditor(_))), "{name}: {:?}", sh.fm.ask);
+        }
+        // the keyboard outside every form, one open: its Cancel; two open: nothing to choose
+        let mut page = sp::test_pages::ended_form("address");
+        let outside = page.rows.iter().find(|r| r.key.starts_with("server.ident.edit:")).map(|r| r.key.clone()).expect("an address row");
+        sp::test_pages::focus(&mut page, &outside);
+        assert_eq!(escape_in(&mut shell_showing(page)), Act::Button("server.ident.cancel".into()), "the one open form");
+        let mut page = sp::test_pages::ended_form("app password");
+        assert!(crate::server_settings::button("server.sec.key.new", page.srv.as_ref().unwrap()).is_none());
+        page.load();
+        sp::test_pages::focus(&mut page, "server.sec.pk.desc");
+        assert!(!matches!(escape_in(&mut shell_showing(page)), Act::Button(_)), "in a form without a footer: no Cancel");
+        // Out of office's template picker: its Cancel closes it on the page
+        let mut page = sp::test_pages::ended_form("out-of-office template");
+        sp::test_pages::focus(&mut page, "server.vacation.template");
+        let mut sh = shell_showing(page);
+        assert_eq!(escape_in(&mut sh), Act::Redraw);
+        let page = sh.settings_page.as_mut().unwrap();
+        page.load();
+        assert!(page.rows.iter().all(|r| r.key != "server.vacation.useTemplate"), "the picker closed");
+    }
+
+    /// The automation's `settings press KEY` on a form: its commit key presses the footer's
+    /// commit and its Cancel key the footer's Cancel, as the pointer does (windows_shell: the
+    /// Cancel keys were no rows any more, and a commit's press landed between its footer's two
+    /// buttons, pressing nothing).
+    #[test]
+    fn the_automations_press_reaches_a_footers_commit_and_its_cancel_by_their_keys() {
+        use super::*;
+        use crate::ui::settings_page::folders::Editor;
+        let _scope = settings::CacheScope::new();
+        let press = |page: &mut Page, key: &str| -> Act {
+            // laid out as the window shows it (a long help adds rows)
+            sp::test_pages::lay_out(page);
+            let (i, slot) = probe_press_target(page, key).unwrap_or_else(|| panic!("{key}: no target"));
+            if page.control_rect_of(i, slot).is_none() {
+                assert!(page.reveal_control_of(i, slot), "{key}: scrolled to");
+                sp::test_pages::lay_out(page);
+            }
+            let r = page.control_rect_of(i, slot).unwrap_or_else(|| panic!("{key}: drawn"));
+            let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
+            let b = page.release(r.cx(), r.cy());
+            if matches!(b, Act::None | Act::Redraw) { a } else { b }
+        };
+        for (form, key) in [("filter", "server.rule.close"), ("filter", "server.rule.save"), ("masked address", "server.masked.cancel"),
+            ("app password", "server.sec.app.cancel"), ("address", "server.ident.cancel")] {
+            let mut page = sp::test_pages::ended_form(form);
+            assert_eq!(press(&mut page, key), Act::Button(key.into()), "{form}: {key}");
+        }
+        // a folder's or a tag's Save: its footer's commit
+        let mut page = sp::test_pages::page(settings::page::FOLDERS);
+        assert!(page.folders_editor(Editor::RenameFolder { id: "p".into(), name: "Projects".into() }, "server.folder.rename:p"));
+        page.load();
+        assert_eq!(press(&mut page, sp::folders::SAVE), Act::Button(sp::folders::SAVE.into()));
+        assert!(probe_press_target(&page, "no.such.key").is_none(), "an unknown key is the usage");
+    }
+
     /// A shell in Settings on Out of office, the reply read into the server cache.
+    /// Review round 6, B1: the window closes a saved template's editor only after the page was
+    /// read again, and not while it holds typing (`settings_settle_template`, after the job).
+    #[test]
+    fn b1_the_window_closes_a_saved_template_only_without_typing() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let server = || crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    let m = c[0].as_str().unwrap_or("");
+                    json!([m, if m == "Mailbox/get" { json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}) } else { json!({"updated": {"mb1": null}}) }, c[2]])
+                }).collect())
+            });
+        for typing in [true, false] {
+            let mut page = sp::test_pages::ended_form("template");
+            let cache = page.srv.clone().unwrap();
+            assert!(crate::server_settings::edit("server.tpl.name", &json!("Weekly"), &cache).is_none());
+            page.load();
+            let mut sh = shell_showing(page);
+            sh.srv = cache.clone();
+            crate::server_settings::button("server.tpl.create", &cache).expect("the Save")(&server(), &cache).expect("created");
+            if typing { sp::test_pages::type_into(sh.settings_page.as_mut().unwrap(), "server.tpl.subject", "Status"); }
+            assert_eq!(sh.settings_settle_template(), !typing, "typing={typing}");
+            let k = cache.lock().unwrap();
+            assert_eq!(k.tpl_open, typing, "typing={typing}");
+        }
+    }
+
+    /// The template server of the template tests: every write goes through.
+    fn template_server() -> crate::jmap::Client {
+        use serde_json::json;
+        crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    let m = c[0].as_str().unwrap_or("");
+                    json!([m, if m == "Mailbox/get" { json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}) } else { json!({"updated": {"mb1": null}}) }, c[2]])
+                }).collect())
+            })
+    }
+
+    /// Review round 7: a template the server stores differently from the form (a name and a
+    /// category with spaces around them trimmed, an HTML body the sanitiser cleans) closes once
+    /// saved, with no unsaved question afterwards and no earlier failure left on it: the form
+    /// takes the stored template as its saved state. It stayed open and unsaved for good. Typing
+    /// that reached the form while the save was on its way is kept, as typed.
+    #[test]
+    fn r7_a_template_stored_differently_from_its_form_closes_cleanly_once_saved() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let cases: [(&str, &[(&str, serde_json::Value)]); 2] = [
+            ("spaces", &[("server.tpl.name", json!("Weekly ")), ("server.tpl.category", json!(" Ops "))]),
+            ("HTML", &[("server.tpl.name", json!("Weekly")), ("server.tpl.html", json!(true)),
+                ("server.tpl.body", json!("<p>Hi <b>there</b></p><script>alert(1)</script>"))]),
+        ];
+        for (case, fields) in cases {
+            for typed_meanwhile in [false, true] {
+                let what = format!("{case}: typed meanwhile={typed_meanwhile}");
+                let mut page = sp::test_pages::ended_form("template");
+                let cache = page.srv.clone().unwrap();
+                cache.lock().unwrap().tpl_error = "This template is too big for the server.".into();
+                for (field, value) in fields { assert!(crate::server_settings::edit(field, value, &cache).is_none(), "{what}"); }
+                page.load();
+                let mut sh = shell_showing(page);
+                sh.srv = cache.clone();
+                let login = sh.rec_account();
+                sh.settings_page.as_mut().unwrap().login = Some(login);
+                let job = crate::server_settings::button("server.tpl.create", &cache).expect("the Save");
+                if typed_meanwhile { assert!(crate::server_settings::edit("server.tpl.subject", &json!("Status"), &cache).is_none()); }
+                job(&template_server(), &cache).expect("created");
+                {
+                    let k = cache.lock().unwrap();
+                    let stored = k.templates.iter().find(|t| t["name"] == "Weekly").unwrap_or_else(|| panic!("{what}: stored trimmed"));
+                    if case == "HTML" { assert!(!stored["body"].as_str().unwrap().contains("script"), "{what}: the body was cleaned"); }
+                    else { assert_eq!(stored["category"], "Ops", "{what}"); }
+                    assert!(k.tpl_error.is_empty(), "{what}: no earlier failure left: {}", k.tpl_error);
+                }
+                let closed = sh.settings_settle_template();
+                let k = cache.lock().unwrap();
+                if typed_meanwhile {
+                    // its typing kept as typed: still open and unsaved
+                    assert!(!closed && k.tpl_open, "{what}");
+                    assert_eq!((k.tpl_subject.as_str(), k.tpl_name.as_str()), ("Status", fields[0].1.as_str().unwrap()), "{what}: as typed");
+                    drop(k);
+                    assert!(crate::server_settings::unsaved_forms(&cache).iter().any(|f| f.save == "server.tpl.create"), "{what}");
+                    continue;
+                }
+                assert!(closed && !k.tpl_open && k.tpl_edit.is_empty(), "{what}: closed");
+                assert!(k.tpl_error.is_empty(), "{what}");
+                drop(k);
+                assert!(crate::server_settings::unsaved_forms(&cache).is_empty(), "{what}: nothing unsaved");
+                assert!(!sh.settings_quit_asks(), "{what}: a quit asks nothing");
+                assert!(sh.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false) && sh.fm.ask.is_none(), "{what}: leaving asks nothing");
+            }
+        }
+    }
+
+    /// Review round 7: Save from the template's close question (its Cancel), or from the quit
+    /// question, then typing in the template before the save ends: the close or the quit
+    /// waiting on the save does not go on (it pressed Cancel over the typing, or quit), and
+    /// the editor stays with the typing. Without typing, it goes on as before.
+    #[test]
+    fn r7_typing_while_the_question_s_template_save_runs_keeps_the_editor() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        for quit in [false, true] {
+            for typing in [true, false] {
+                let what = format!("quit={quit} typing={typing}");
+                let mut page = sp::test_pages::ended_form("template");
+                let cache = page.srv.clone().unwrap();
+                assert!(crate::server_settings::edit("server.tpl.name", &json!("Weekly"), &cache).is_none());
+                page.load();
+                let mut sh = shell_showing(page);
+                sh.srv = cache.clone();
+                let login = sh.rec_account();
+                sh.settings_page.as_mut().unwrap().login = Some(login.clone());
+                let then = if quit { SettingsLeave::Quit } else {
+                    let editor = sp::InlineEditorTarget::ReplaceForm { page: settings::page::COMPOSING, save: "server.tpl.create", then: "server.tpl.cancel".into(), closes: true };
+                    SettingsLeave::Inline { editor, login: Some(login) }
+                };
+                // what the question's Save leaves behind: its write on its way, the leave waiting
+                if !quit { sh.fm.settings_tpl_session = Some(cache.lock().unwrap().tpl_session); }
+                let job = crate::server_settings::button("server.tpl.create", &cache).expect("the Save");
+                sh.settings_write_started();
+                sh.fm.settings_after = Some(AfterSave::Leave(then.clone()));
+                job(&template_server(), &cache).expect("created");
+                if typing { sp::test_pages::type_into(sh.settings_page.as_mut().unwrap(), "server.tpl.subject", "Status"); }
+                // the job's answer (the editor settled), then its write's end
+                assert_eq!(sh.settings_settle_template(), !typing, "{what}");
+                let (after, went) = sh.settings_write_ended(true).expect("the leave was waiting");
+                assert_eq!(after, AfterSave::Leave(then), "{what}");
+                assert_eq!(went, !typing, "{what}: goes on only without typing");
+                if typing {
+                    let page = sh.settings_page.as_ref().unwrap();
+                    assert!(page.template_editor_busy(), "{what}: its typing");
+                    assert!(cache.lock().unwrap().tpl_open, "{what}");
+                }
+            }
+        }
+    }
+
     fn shell_on_the_reply() -> super::Shell {
         use super::*;
         let mut shell = Shell::new(true);
@@ -2762,28 +3593,52 @@ mod tests {
     }
 
     #[test]
-    fn escape_dismisses_an_armed_menu_before_clearing_status() {
+    fn escape_dismisses_an_open_menu_before_clearing_status() {
         use super::*;
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
         assert!(page.open_id("addresses"));
         let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
-        page.rows[i].options.push(crate::server_settings::IDENT_ARMED.into());
         page.form.show_with_controls(page.control_id(i), mdshared_ui::settings::RowControls::new().more_items_full([
-            Item::new((), "Set as primary").into(), Item::new((), "Click again to delete").danger()
+            Item::new((), "Set as primary").into(), Item::new((), "Delete\u{2026}").danger()
         ]));
         let mut bmp = mdshared_text::Bitmap::new(1280, 1200);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
             Rect::new(0.0, 0.0, 1280.0, 1200.0), true);
         assert_eq!(page.open_identity_menu(i), Act::Redraw);
-        for status in ["Saved.", "Open the menu and choose Delete again to delete this address."] {
-            assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open()));
+        for status in ["Saved.", "Not saved: the server refused."] {
+            assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open(), false));
         }
         assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(!page.dropdown_open());
-        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open()));
+        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), false));
     }
+    /// Review S6: with a dedicated editor open (a template's, a filter's), Escape is its Cancel
+    /// before it clears the status line; the template's opening used to leave "Saved." there,
+    /// which took the first Escape.
+    #[test]
+    fn escape_closes_an_open_editor_before_it_clears_the_status() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        let cache = crate::server_settings::demo_identities();
+        { let mut k = cache.lock().unwrap(); k.tpl_state = 1; k.templates = vec![json!({"id": "t1", "name": "Follow-up"})]; }
+        page.srv = Some(cache.clone());
+        assert!(page.open_id(settings::page::COMPOSING));
+        page.server_ready = true;
+        page.load();
+        assert!(crate::server_settings::button("server.tpl.edit:t1", &cache).is_none(), "opening it is no server job");
+        page.local_press_done("server.tpl.edit:t1");
+        assert!(page.dedicated_editor_open());
+        assert!(!escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), page.dedicated_editor_open()));
+        assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Button("server.tpl.cancel".into()));
+        assert!(crate::server_settings::button("server.tpl.cancel", &cache).is_none());
+        page.local_press_done("server.tpl.cancel");
+        assert!(!page.dedicated_editor_open());
+        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), page.dedicated_editor_open()));
+    }
+
     /// A client of a fake server: Identity/set answers `set`, everything else `{}`.
     fn identity_server(set: serde_json::Value) -> std::sync::Arc<crate::jmap::Client> {
         std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A",
@@ -3115,15 +3970,554 @@ mod tests {
         use super::*;
         let view = include_str!("settings_view.rs");
         let arms = view.split("k if k.starts_with(\"memory.delete\") => {").nth(1).unwrap().split("k if k.starts_with(crate::shared_mail::ACTION)").next().unwrap();
-        assert!(arms.matches("Ask::SettingsDelete").count() == 2 && !arms.contains("delete_memory") && !arms.contains("chat_archive::remove"), "{arms}");
+        assert!(arms.matches("Ask::settings_delete").count() == 2 && !arms.contains("delete_memory") && !arms.contains("chat_archive::remove"), "{arms}");
         assert_eq!(super::short_name("Use a short greeting."), "Use a short greeting.");
         assert!(super::short_name(&"x".repeat(80)).ends_with('\u{2026}'));
         let shell = Shell::new(true);
-        let ask = super::super::folder_menu::Ask::SettingsDelete { key: "memory.note:Hi".into(), title: "Delete the note \u{201c}Hi\u{201d}?".into(),
-            body: "The assistant stops sending it with your chats. This cannot be undone.", epoch: 0, rule_state: None };
+        let ask = super::super::folder_menu::Ask::settings_delete("memory.note:Hi".into(), "Delete the note \u{201c}Hi\u{201d}?".into(),
+            "The assistant stops sending it with your chats. This cannot be undone.", 0, None);
         let (_, _, action) = shell.ask_words(&ask);
         assert_eq!(action, "Delete");
         assert_eq!(ask.tone(), crate::ui::confirm::Tone::Destructive);
+    }
+
+    /// Phase 3 (M01): every page's delete goes through the one dialog, Composing's template
+    /// delete: the item named in its title, Cancel first and focused (Escape and a first Enter
+    /// answer Cancel), the red Delete (Remove for a category) on the right. No press deletes,
+    /// and no page turns a row into its own question.
+    #[test]
+    fn every_settings_delete_asks_the_one_dialog_with_cancel_focused() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        use crate::ui::confirm::{Choice, Key, Tone};
+        let _scope = crate::settings::CacheScope::new();
+        let login = "phase3-delete-test";
+        let mut defs = vec![];
+        crate::tags::add_path(&mut defs, "Clients", "blue").unwrap();
+        crate::tags::save_for(login, &defs);
+        let tag = crate::tags::defs_for(login)[0].id.clone();
+        let cache = crate::server_settings::demo_identities();
+        {
+            let mut k = cache.lock().unwrap();
+            k.calendars = vec![json!({"id":"home","name":"Home","isDefault":true}), json!({"id":"rev","name":"Review"})];
+            k.books = vec![json!({"id":"main","name":"Personal","isDefault":true}), json!({"id":"work","name":"Work"})];
+            k.templates = vec![json!({"id":"t1","name":"Follow-up"})];
+            k.rules = vec![json!({"id":"news","name":"Newsletters"})];
+            k.mailboxes = vec![json!({"id":"in","role":"inbox","name":"Inbox"}), json!({"id":"p","name":"Projects"}),
+                json!({"id":"c","name":"Clients","parentId":"p"})];
+            k.masked = vec![crate::masked::Masked { id: "m1".into(), email: "x7@mask.example".into(), for_domain: None, description: None, enabled: true }];
+            k.sec.app_passwords = vec![crate::security::Credential { id: "a1".into(), description: "Phone".into(), created_at: None, expires_at: None, allowed_ips: vec![] }];
+            k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(vec![
+                json!({"id":"c1","keywords":{"Family":true},"addressBookIds":{"main":true}})])));
+        }
+        let cases: [(&str, String, &str, &str); 12] = [
+            (crate::settings::page::CALENDAR, "server.cal.delete:rev".into(), "Delete calendar \u{201c}Review\u{201d}?", "Delete"),
+            (crate::settings::page::CONTACTS, "server.book.delete:work".into(), "Delete address book \u{201c}Work\u{201d}?", "Delete"),
+            (crate::settings::page::CONTACTS, "contacts.manage.remove:Family".into(), "Remove category \u{201c}Family\u{201d}?", "Remove"),
+            (crate::settings::page::COMPOSING, "server.tpl.delete:t1".into(), "Delete template \u{201c}Follow-up\u{201d}?", "Delete"),
+            (crate::settings::page::FILTERS, "server.rule.delete:news".into(), "Delete filter \u{201c}Newsletters\u{201d}?", "Delete"),
+            (crate::settings::page::FOLDERS, "server.folder.delete:p".into(), "Delete folder \u{201c}Projects\u{201d}?", "Delete"),
+            // a subfolder by its whole path (review S5)
+            (crate::settings::page::FOLDERS, "server.folder.delete:c".into(), "Delete folder \u{201c}Projects / Clients\u{201d}?", "Delete"),
+            (crate::settings::page::FOLDERS, format!("tag.delete:{tag}"), "Delete tag \u{201c}Clients\u{201d}?", "Delete"),
+            // addresses sharing an email told apart by their names (review S5)
+            (crate::settings::page::ACCOUNT, "server.ident.delete:i2".into(), "Delete address \u{201c}Robin (work) <robin@example.com>\u{201d}?", "Delete"),
+            (crate::settings::page::SECURITY, "server.masked.delete:m1".into(), "Delete masked address \u{201c}x7@mask.example\u{201d}?", "Delete"),
+            (crate::settings::page::SECURITY, "server.sec.revoke.app:a1".into(), "Delete app password \u{201c}Phone\u{201d}?", "Delete"),
+            (crate::settings::page::FOLDERS, "server.folder.delete:in".into(), "", ""),
+        ];
+        for (page_id, key, title, verb) in cases {
+            let mut sh = Shell::new(true);
+            let mut page = Page::new(false, crate::settings::Account::default());
+            page.login = Some(login.into());
+            page.srv = Some(cache.clone());
+            assert!(page.open_id(page_id), "{page_id}");
+            page.server_ready = true;
+            page.load();
+            let rows = page.rows.clone();
+            sh.settings_page = Some(page);
+            let asked = sh.ask_settings_delete(&key);
+            if title.is_empty() {
+                // a standard folder is never deleted: said, not asked
+                assert!(asked && sh.fm.ask.is_none() && !sh.status.is_empty(), "{key}: refused with a reason");
+                continue;
+            }
+            assert!(asked, "{key} is a delete press");
+            let ask = sh.fm.ask.clone().unwrap_or_else(|| panic!("{key}: no dialog"));
+            let Ask::SettingsDelete { title: asked_title, .. } = &ask else { panic!("{key}: not the one delete dialog: {ask:?}") };
+            assert_eq!(asked_title, title, "{key}");
+            let (_, body, action) = sh.ask_words(&ask);
+            assert_eq!(action, verb, "{key}");
+            assert!(!body.is_empty(), "{key}: says what goes");
+            assert_eq!(ask.tone(), Tone::Destructive, "{key}: a red action");
+            assert_eq!(sh.fm.ask_focus, Choice::Cancel, "{key}: Cancel is focused");
+            assert_eq!(Choice::Cancel.on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel)));
+            assert_eq!(Choice::Cancel.on_key(&KeyName::Escape, false), Some(Key::Answer(Choice::Cancel)));
+            // asking changed nothing on the page: no inline question, no Keep
+            let page = sh.settings_page.as_ref().unwrap();
+            assert_eq!(page.rows.len(), rows.len(), "{key}: the page grew a question");
+            assert!(!page.rows.iter().any(|r| r.text == "Keep" || r.text.contains("Click again") || r.text == "Delete permanently"), "{key}");
+        }
+    }
+
+    /// Review S3/S7: the delete dialog answered in the window. Deleting another tag keeps the
+    /// open tag editor and its typing; deleting the tag being edited ends its editor, so no
+    /// invisible draft is left; a press asked about again on a changed account runs nothing.
+    #[test]
+    fn answering_the_delete_dialog_ends_only_the_editor_of_what_it_deleted() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        use crate::ui::settings_page::folders::Editor;
+        let _scope = crate::settings::CacheScope::new();
+        let login = "s3-delete-test";
+        let mut defs = vec![];
+        crate::tags::add_path(&mut defs, "Clients", "blue").unwrap();
+        crate::tags::add_path(&mut defs, "Receipts", "green").unwrap();
+        crate::tags::save_for(login, &defs);
+        let defs = crate::tags::defs_for(login);
+        let id = |label: &str| defs.iter().find(|t| t.label == label).unwrap().id.clone();
+        let (clients, receipts) = (id("Clients"), id("Receipts"));
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.login = Some(login.into());
+        page.srv = Some(crate::server_settings::demo_identities());
+        assert!(page.open_id(crate::settings::page::FOLDERS));
+        page.server_ready = true;
+        page.load();
+        let field = format!("tag.rename:{clients}");
+        assert!(page.folders_editor(Editor::EditTag { id: clients.clone(), name: "Clients".into(), colour: "blue".into() }, &field));
+        let i = page.row_by_key(crate::settings::page::FOLDERS, &field).expect("the tag's name field");
+        page.apply(page.control_id(i), mdshared_ui::settings::Value::Text("Customers".into()));
+        assert!(page.folder_draft_changed());
+        sh.settings_page = Some(page);
+        sh.view = RailItem::Settings;
+        let answer = |sh: &mut Shell, key: &str| {
+            assert!(sh.ask_settings_delete(key), "{key} asks");
+            let Some(Ask::SettingsDelete { key, epoch, state, .. }) = sh.fm.ask.take() else { panic!("{key}: the one delete dialog") };
+            sh.answer_settings_delete(&key, epoch, state)
+        };
+        assert!(answer(&mut sh, &format!("tag.delete:{receipts}")), "the folder list is told");
+        let page = sh.settings_page.as_ref().unwrap();
+        assert!(!crate::tags::defs_for(login).iter().any(|t| t.id == receipts), "Receipts is deleted");
+        assert!(matches!(&page.folders_view.editor, Some(Editor::EditTag { id, .. }) if *id == clients), "the Clients editor stays");
+        assert!(page.folder_draft_changed(), "with its typing");
+        assert!(page.rows.iter().any(|r| r.key == field && r.text == "Customers"), "shown as typed");
+        assert!(answer(&mut sh, &format!("tag.delete:{clients}")));
+        let page = sh.settings_page.as_ref().unwrap();
+        assert!(page.folders_view.editor.is_none() && !page.has_unsaved(), "the deleted tag's editor is gone, nothing left unsaved");
+        assert!(!page.rows.iter().any(|r| r.key == field));
+        // a calendar delete in the demo: nothing is written (no server), the editor stays
+        let mut page = Page::new(false, crate::settings::Account::default());
+        let cache = crate::server_settings::demo_identities();
+        cache.lock().unwrap().calendars = vec![json!({"id":"home","name":"Home","isDefault":true}), json!({"id":"rev","name":"Review"})];
+        page.srv = Some(cache);
+        assert!(page.open_id(crate::settings::page::CALENDAR));
+        page.server_ready = true;
+        page.load();
+        assert_eq!(page.calendar_open(sp::calendar::Editor::Edit, "rev"), Act::Redraw);
+        sh.settings_page = Some(page);
+        assert!(!answer(&mut sh, "server.cal.delete:rev"));
+        assert!(sh.status.contains("Not in the demo"), "{}", sh.status);
+        assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "the delete's words go with it");
+
+        // asked, then the account changed before the answer (its epoch moved): nothing runs
+        let mut defs = crate::tags::defs_for(login);
+        crate::tags::add_path(&mut defs, "Invoices", "red").unwrap();
+        crate::tags::save_for(login, &defs);
+        let invoices = crate::tags::defs_for(login).into_iter().find(|t| t.label == "Invoices").unwrap().id;
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.login = Some(login.into());
+        let cache = crate::server_settings::demo_identities();
+        page.srv = Some(cache.clone());
+        assert!(page.open_id(crate::settings::page::FOLDERS));
+        page.server_ready = true;
+        page.load();
+        sh.settings_page = Some(page);
+        let key = format!("tag.delete:{invoices}");
+        assert!(sh.ask_settings_delete(&key));
+        let Some(Ask::SettingsDelete { key, epoch, state, .. }) = sh.fm.ask.take() else { panic!("the one delete dialog") };
+        cache.lock().unwrap().sec.epoch += 1;
+        assert!(!sh.answer_settings_delete(&key, epoch, state), "nothing to tell the folder list");
+        assert!(crate::tags::defs_for(login).iter().any(|t| t.id == invoices), "the tag is kept: the answer was for another account");
+    }
+
+    /// Review N4: a delete the dialog asked about says Deleting… while it runs (it said Saving…).
+    #[test]
+    fn a_confirmed_delete_says_deleting() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        let _scope = crate::settings::CacheScope::new();
+        let mut sh = Shell::new(true);
+        let client = std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"],
+            |calls| Ok(calls.as_array().unwrap().iter().map(|c| json!([c[0], {}, c[2]])).collect())));
+        sh.session = Session::Live { client };
+        let cache = crate::server_settings::demo_identities();
+        cache.lock().unwrap().calendars = vec![json!({"id":"home","name":"Home","isDefault":true}), json!({"id":"rev","name":"Review"})];
+        sh.srv = cache.clone();
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.srv = Some(cache);
+        assert!(page.open_id(crate::settings::page::CALENDAR));
+        page.server_ready = true;
+        page.load();
+        sh.settings_page = Some(page);
+        sh.view = RailItem::Settings;
+        assert!(sh.ask_settings_delete("server.cal.delete:rev"));
+        let Some(Ask::SettingsDelete { key, epoch, state, .. }) = sh.fm.ask.take() else { panic!("the one delete dialog") };
+        assert!(!sh.answer_settings_delete(&key, epoch, state));
+        assert_eq!(sh.status.to_string(), "Deleting\u{2026}");
+        assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "taken by its job");
+    }
+
+    /// The key a press act presses.
+    fn pressed_key(act: super::Act) -> String {
+        match act { super::Act::Button(key) => key, other => panic!("not a press: {other:?}") }
+    }
+
+    /// Review round 6, B2: Escape or Cancel on a New app password or New API key whose name,
+    /// expiry and allowed addresses reached the form asks Save / Discard / Cancel, as the New
+    /// masked address does (it closed at once and dropped them); Discard closes it cleared, its
+    /// Save is its Create. Unchanged, it closes at once.
+    #[test]
+    fn b2_a_changed_app_password_or_api_key_asks_before_it_closes() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        use super::super::folder_menu::Ask;
+        let _scope = settings::CacheScope::new();
+        for (name, p, label) in [("app password", "app", "New app password"), ("API key", "key", "New API key")] {
+            let (create, cancel, ips) = (format!("server.sec.{p}.create"), format!("server.sec.{p}.cancel"), format!("server.sec.{p}.ips"));
+            for by_escape in [true, false] {
+                let how = if by_escape { "Escape" } else { "Cancel" };
+                let mut page = sp::test_pages::ended_form(name);
+                let cache = page.srv.clone().unwrap();
+                assert!(crate::server_settings::button(&format!("server.sec.{p}.more"), &cache).is_none());
+                for (field, text) in [("desc", "Laptop"), ("expires", "2027-01-31"), ("ips", "10.0.0.5")] {
+                    assert!(crate::server_settings::edit(&format!("server.sec.{p}.{field}"), &json!(text), &cache).is_none());
+                }
+                page.load();
+                let mut sh = if by_escape {
+                    sp::test_pages::focus(&mut page, &ips);
+                    let mut sh = shell_showing(page);
+                    assert_eq!(pressed_key(escape_in(&mut sh)), cancel, "{name}: {how}");
+                    sh
+                } else {
+                    assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, &create, Slot::Cancel)), cancel, "{name}: {how}");
+                    shell_showing(page)
+                };
+                assert!(sh.ask_settings_form(&cancel), "{name}: {how} asks");
+                assert!(matches!(sh.fm.ask, Some(Ask::SaveEditor(_))), "{name}: {how}: {:?}", sh.fm.ask);
+                let Some((SettingsLeave::Inline { editor, .. }, _)) = sh.fm.settings_leave.clone() else { panic!("{name}: the form's question") };
+                assert!(editor.closes(), "{name}: about closing it");
+                let (_, body, _) = sh.ask_words(&Ask::SaveEditor(super::super::folder_menu::EditorKind::Settings));
+                assert_eq!(body, "Save or discard your changes before closing this editor.");
+                let page = sh.settings_page.as_mut().unwrap();
+                assert!(page.editor_dirty(&editor), "{name}: {how}: the question is about its typing");
+                assert!(!page.unsaved_list().iter().any(|l| l.starts_with(label)), "{name}: never in what leaving's Save covers: {:?}", page.unsaved_list());
+                assert_eq!(page.save_editor(&editor), Act::Button(create.clone()), "{name}: the question's Save is its Create");
+                page.discard_editor(&editor);
+                let k = cache.lock().unwrap();
+                assert!(!crate::security::open_forms(&k.sec).iter().any(|f| *f == create), "{name}: {how}: Discard closed it");
+                let fields = if p == "app" { [&k.sec.app_desc, &k.sec.app_expires, &k.sec.app_ips] } else { [&k.sec.key_desc, &k.sec.key_expires, &k.sec.key_ips] };
+                assert!(fields.iter().all(|f| f.is_empty()), "{name}: cleared");
+            }
+            // unchanged: its Cancel closes it at once
+            let mut page = sp::test_pages::ended_form(name);
+            sp::test_pages::focus(&mut page, &format!("server.sec.{p}.desc"));
+            let mut sh = shell_showing(page);
+            assert_eq!(pressed_key(escape_in(&mut sh)), cancel);
+            assert!(!sh.ask_settings_form(&cancel) && sh.fm.ask.is_none(), "{name}: nothing typed, nothing asked");
+        }
+    }
+
+    /// Review round 6, B2: Escape or Cancel on a changed password change, two-step form (set up
+    /// or turned off) or encryption choice asks Discard / Keep editing, Keep editing first and
+    /// focused, and never Save (a generic Save must not change a password or turn on
+    /// encryption). Keep editing leaves it as typed, the keyboard back in it; Discard closes it
+    /// cleared. They closed at once, dropping what was typed. Unchanged, they close at once.
+    #[test]
+    fn b2_a_changed_password_two_step_or_encryption_form_asks_discard_or_keep_editing() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        use super::super::folder_menu::Ask;
+        use crate::ui::confirm::{Choice, Tone};
+        let _scope = settings::CacheScope::new();
+        let forms: [(&str, &str, &str, &str, &[(&str, serde_json::Value)]); 4] = [
+            ("password", "server.sec.pw.change", "server.sec.pw.change", "server.sec.pw.cancel",
+                &[("server.sec.pw.cur", json!("old-secret")), ("server.sec.pw.new", json!("new-secret-1")), ("server.sec.pw.confirm", json!("new-secret-1"))]),
+            ("two-step sign-in", "server.sec.totp.confirm", "server.sec.totp.confirm", "server.sec.totp.cancel",
+                &[("server.sec.totp.pw", json!("old-secret")), ("server.sec.totp.code", json!("123456"))]),
+            ("two-step sign-in off", "server.sec.totp.disable", "server.sec.totp.confirm", "server.sec.totp.cancel",
+                &[("server.sec.totp.pw", json!("old-secret")), ("server.sec.totp.code", json!("123456"))]),
+            ("encryption", "server.sec.enc.enable", "server.sec.enc.enable", "server.sec.enc.cancel",
+                &[("server.sec.enc.append", json!(true)), ("server.sec.enc.spam", json!(true))]),
+        ];
+        for (name, commit, form, cancel, fields) in forms {
+            let last = fields.last().unwrap().0;
+            for by_escape in [true, false] {
+                let how = if by_escape { "Escape" } else { "Cancel" };
+                let mut page = sp::test_pages::ended_form(name);
+                let cache = page.srv.clone().unwrap();
+                for (field, value) in fields { assert!(crate::server_settings::edit(field, value, &cache).is_none()); }
+                page.load();
+                let mut sh = if by_escape {
+                    sp::test_pages::focus(&mut page, last);
+                    let mut sh = shell_showing(page);
+                    assert_eq!(pressed_key(escape_in(&mut sh)), cancel, "{name}: {how}");
+                    sh
+                } else {
+                    assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, commit, Slot::Cancel)), cancel, "{name}: {how}");
+                    shell_showing(page)
+                };
+                assert!(sh.ask_settings_form(cancel), "{name}: {how} asks");
+                let ask = sh.fm.ask.clone().unwrap();
+                let Ask::SettingsDiscard { key, form: asked, leave, epoch } = ask.clone() else { panic!("{name}: {how}: {ask:?}") };
+                assert_eq!((key.as_str(), asked, leave), (cancel, form, None), "{name}: {how}");
+                assert!(sh.fm.settings_leave.is_none(), "{name}: not the Save / Discard / Cancel question");
+                // Keep editing, then Discard; no Save
+                let (title, body, action) = sh.ask_words(&ask);
+                assert_eq!((ask.cancel_label(), action), ("Keep editing", "Discard"), "{name}");
+                assert_eq!((ask.tone(), ask.tone().default_choice()), (Tone::Destructive, Choice::Cancel), "{name}: Keep editing first and focused");
+                let d = crate::ui::confirm::dialog_with(&title, &body, ask.cancel_label(), action, ask.tone());
+                assert_eq!(d.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Keep editing", "Discard"], "{name}");
+                assert!(!format!("{title} {body}").contains("Save"), "{name}: {title} {body}");
+                // Keep editing: as typed, the keyboard back in the form
+                sh.fm.ask = None;
+                assert_eq!(sh.settings_discard_answered(&key, asked, None, epoch, false), DiscardNext::Nothing);
+                assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some(form), "{name}: {how}: kept");
+                let back = if form == "server.sec.enc.enable" { "server.sec.enc.append" } else if by_escape { last } else { fields[0].0 };
+                assert_eq!(sp::test_pages::focused_key(sh.settings_page.as_mut().unwrap()).as_deref(), Some(back), "{name}: {how}: back in the form");
+                // Discard: closed, cleared, and the press goes on
+                assert!(sh.ask_settings_form(cancel));
+                let Some(Ask::SettingsDiscard { key, form: asked, epoch, .. }) = sh.fm.ask.take() else { panic!("{name}: asked again") };
+                assert_eq!(sh.settings_discard_answered(&key, asked, None, epoch, true), DiscardNext::Press(cancel.into()));
+                assert!(crate::server_settings::discard_only_unsaved(&cache).is_none(), "{name}: {how}: discarded");
+                let page = sh.settings_page.as_mut().unwrap();
+                page.load();
+                assert!(page.row_by_key(settings::page::SECURITY, commit).is_none(), "{name}: {how}: closed");
+                let k = cache.lock().unwrap();
+                let left = [&k.sec.pw_cur, &k.sec.pw_new, &k.sec.pw_confirm, &k.sec.totp_pw, &k.sec.totp_code];
+                assert!(left.iter().all(|t| t.is_empty()) && !k.sec.enc_append && !k.sec.enc_spam, "{name}: {how}: cleared");
+                assert!(!k.sec.busy, "{name}: nothing sent");
+            }
+            // unchanged: its Cancel closes it at once
+            let mut page = sp::test_pages::ended_form(name);
+            sp::test_pages::focus(&mut page, last);
+            let mut sh = shell_showing(page);
+            assert_eq!(pressed_key(escape_in(&mut sh)), cancel);
+            assert!(!sh.ask_settings_form(cancel) && sh.fm.ask.is_none(), "{name}: nothing typed, nothing asked");
+        }
+    }
+
+    /// Review round 6, B2: leaving Settings (or quitting) with a changed password change,
+    /// two-step form and encryption choice asks Discard / Keep editing about each, one at a
+    /// time, before the Save / Discard / Cancel question about the rest: none of them is in
+    /// what that question's Save presses, so leaving never changes a password, turns two-step
+    /// sign-in on or turns on encryption. Keep editing stays.
+    #[test]
+    fn b2_leaving_settings_never_commits_a_password_two_step_or_encryption_change() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        let _scope = settings::CacheScope::new();
+        let mut page = sp::test_pages::ended_form("encryption");
+        let cache = page.srv.clone().unwrap();
+        for open in ["server.sec.app.new", "server.sec.pw.open", "server.sec.totp.start"] {
+            assert!(crate::server_settings::button(open, &cache).is_none(), "{open} opens on the page");
+        }
+        for (field, value) in [("server.sec.pw.cur", json!("old-secret")), ("server.sec.pw.new", json!("new-secret-1")), ("server.sec.pw.confirm", json!("new-secret-1")),
+            ("server.sec.totp.pw", json!("old-secret")), ("server.sec.totp.code", json!("123456")), ("server.sec.enc.append", json!(true)),
+            ("server.sec.app.desc", json!("Laptop"))] {
+            assert!(crate::server_settings::edit(field, &value, &cache).is_none());
+        }
+        page.load();
+        let mut sh = shell_showing(page);
+        let login = sh.rec_account();
+        sh.settings_page.as_mut().unwrap().login = Some(login);
+        assert!(crate::server_settings::unsaved_forms(&cache).is_empty(), "the leave question's Save presses none of them");
+        assert!(sh.settings_quit_asks(), "a quit asks too");
+        // a quit: the question says it is never saved; Keep editing stays
+        assert!(!sh.settings_may_leave(SettingsLeave::Quit, true));
+        let ask = sh.fm.ask.take().unwrap();
+        let (_, body, _) = sh.ask_words(&ask);
+        assert!(body.ends_with("It is never saved when mdmail quits."), "{body}");
+        let Ask::SettingsDiscard { key, form, leave, epoch } = ask else { panic!("{ask:?}") };
+        assert_eq!((form, leave.clone()), ("server.sec.pw.change", Some((SettingsLeave::Quit, true))));
+        assert_eq!(sh.settings_discard_answered(&key, form, leave, epoch, false), DiscardNext::Nothing);
+        assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some("server.sec.pw.change"), "kept");
+        // leaving: each asked in turn (the app password last), then nothing is left to ask about
+        let leave = SettingsLeave::Rail(RailItem::Mail);
+        let page = sh.settings_page.as_mut().unwrap();
+        // the Save / Discard / Cancel question's Save, had it been asked, presses none of them
+        page.begin_save();
+        let mut pressed = vec![];
+        while let Some(act) = page.save_next_draft() { if let Act::Button(key) = act { pressed.push(key); } }
+        page.end_save();
+        assert!(pressed.is_empty(), "{pressed:?}");
+        let mut asked = vec![];
+        while !sh.settings_may_leave(leave.clone(), false) {
+            let Some(Ask::SettingsDiscard { key, form, leave: then, epoch }) = sh.fm.ask.take() else { panic!("{:?}", sh.fm.ask) };
+            asked.push(form);
+            assert_eq!(sh.settings_discard_answered(&key, form, then, epoch, true), DiscardNext::Leave(leave.clone(), false));
+        }
+        assert!(sh.fm.ask.is_none() && !matches!(sh.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))));
+        assert_eq!(asked, crate::security::LEAVE_DISCARD_ONLY[..4], "each, one at a time");
+        let k = cache.lock().unwrap();
+        assert!(!k.sec.busy && !k.sec.otp_enabled && k.sec.enc_pick.is_none() && k.sec.pw_new.is_empty() && k.sec.shown.is_none());
+        assert!(k.sec.app_desc.is_empty() && !crate::security::open_forms(&k.sec).contains(&"server.sec.app.create"), "the app password discarded, never created");
+    }
+
+    /// Review round 7: leaving Settings or quitting with a typed New app password or New API key
+    /// asks Discard / Keep editing (Keep editing first and focused, no Save), as for a password
+    /// change, and creates nothing: no Save / Discard / Cancel question whose Save pressed its
+    /// Create (the secret, shown once, then waited on a page being left), no server request.
+    /// Keep editing stays (a quit stays too); Discard clears it and the leave goes on.
+    #[test]
+    fn r7_leaving_or_quitting_with_a_new_app_password_or_api_key_creates_nothing() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        use crate::ui::confirm::{Choice, Tone};
+        let _scope = settings::CacheScope::new();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = requests.clone();
+        let server = crate::jmap::Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"], move |calls| {
+            seen.lock().unwrap().push(calls.to_string());
+            Ok(vec![])
+        });
+        for (name, p, noun) in [("app password", "app", "app password"), ("API key", "key", "API key")] {
+            let create = format!("server.sec.{p}.create");
+            for (then, anywhere) in [(SettingsLeave::Rail(RailItem::Mail), false), (SettingsLeave::Close, false), (SettingsLeave::Quit, true)] {
+                let case = format!("{name}: {then:?}");
+                let mut page = sp::test_pages::ended_form(name);
+                let cache = page.srv.clone().unwrap();
+                for (field, text) in [("desc", "Laptop"), ("expires", "2027-01-31")] {
+                    assert!(crate::server_settings::edit(&format!("server.sec.{p}.{field}"), &json!(text), &cache).is_none());
+                }
+                page.load();
+                let mut sh = shell_showing(page);
+                let login = sh.rec_account();
+                sh.settings_page.as_mut().unwrap().login = Some(login);
+                assert!(sh.settings_quit_asks(), "{case}: a quit asks");
+                assert!(!sh.settings_page.as_ref().unwrap().has_unsaved(), "{case}: not in what a generic Save covers");
+                // Keep editing: stays, as typed
+                assert!(!sh.settings_may_leave(then.clone(), anywhere), "{case}: asks");
+                let ask = sh.fm.ask.take().expect("a question");
+                let Ask::SettingsDiscard { key, form, leave, epoch } = ask.clone() else { panic!("{case}: {ask:?}") };
+                assert_eq!((key.as_str(), form, leave.clone()), ("", create.as_str(), Some((then.clone(), anywhere))), "{case}");
+                let (title, body, action) = sh.ask_words(&ask);
+                assert_eq!(title, format!("Discard the new {noun}?"), "{case}");
+                assert!(body.contains(&format!("No {noun} is created.")) && !body.contains("Save"), "{case}: {body}");
+                assert_eq!((ask.cancel_label(), action), ("Keep editing", "Discard"), "{case}");
+                assert_eq!((ask.tone(), ask.tone().default_choice()), (Tone::Destructive, Choice::Cancel), "{case}: Keep editing first and focused");
+                assert_eq!(sh.settings_discard_answered(&key, form, leave, epoch, false), DiscardNext::Nothing, "{case}");
+                assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some(form), "{case}: kept");
+                assert_eq!(sp::test_pages::focused_key(sh.settings_page.as_mut().unwrap()), Some(format!("server.sec.{p}.desc")), "{case}: back in the form");
+                // what the Save / Discard / Cancel question's Save would press: nothing of it
+                let page = sh.settings_page.as_mut().unwrap();
+                page.begin_save();
+                let mut pressed = vec![];
+                while let Some(act) = page.save_next_draft() { if let Act::Button(key) = act { pressed.push(key); } }
+                page.end_save();
+                for key in &pressed {
+                    if let Some(job) = crate::server_settings::button(key, &cache) { let _ = job(&server, &cache); }
+                }
+                assert!(pressed.is_empty(), "{case}: {pressed:?}");
+                // Discard: cleared and closed, and the leave goes on with nothing more to ask
+                assert!(!sh.settings_may_leave(then.clone(), anywhere), "{case}: asks again");
+                let Some(Ask::SettingsDiscard { key, form, leave, epoch }) = sh.fm.ask.take() else { panic!("{case}: asked again") };
+                assert_eq!(sh.settings_discard_answered(&key, form, leave, epoch, true), DiscardNext::Leave(then.clone(), anywhere), "{case}");
+                assert!(sh.settings_may_leave(then.clone(), anywhere), "{case}: nothing left");
+                assert!(!matches!(sh.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))) && sh.fm.settings_leave.is_none(), "{case}");
+                assert!(!sh.settings_quit_asks(), "{case}");
+                assert_eq!(sh.fm.settings_writes, 0, "{case}: no write started");
+                let k = cache.lock().unwrap();
+                assert!(!k.sec.busy && k.sec.shown.is_none(), "{case}: nothing created");
+                assert!(!crate::security::open_forms(&k.sec).iter().any(|f| *f == create), "{case}: closed");
+            }
+        }
+        assert!(requests.lock().unwrap().is_empty(), "no server request: {:?}", requests.lock().unwrap());
+    }
+
+    /// Review round 6, S2: Out of office's Use template over a message with edits not saved asks
+    /// Replace / Cancel first (Cancel first and focused), by its button and by Ctrl+S; the picker
+    /// stays open until the answer. Replace fills the message from the template. An unchanged
+    /// message is replaced at once, as before.
+    #[test]
+    fn s2_use_template_over_a_changed_message_asks_first() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        use super::super::folder_menu::Ask;
+        use crate::ui::confirm::{Choice, Tone};
+        let _scope = settings::CacheScope::new();
+        let open = |changed: bool| {
+            let mut page = sp::test_pages::ended_form("out-of-office template");
+            let cache = page.srv.clone().unwrap();
+            if changed {
+                let _ = crate::server_settings::edit("server.vacation.subject", &json!("Back Monday"), &cache);
+                let _ = crate::server_settings::edit("server.vacation.textBody", &json!("I am away until Monday."), &cache);
+            }
+            page.load();
+            (page, cache)
+        };
+        let subject = |cache: &crate::server_settings::Shared| cache.lock().unwrap().vac_message.as_ref().map(|m| m["subject"].as_str().unwrap_or("").to_string());
+        const USE: &str = "server.vacation.useTemplate";
+        for by_key in [false, true] {
+            let how = if by_key { "Ctrl+S" } else { "Use template" };
+            let (mut page, cache) = open(true);
+            let mut sh = if by_key {
+                let (sh, act) = ctrl_s_on(page, "server.vacation.template");
+                assert_eq!(pressed_key(act), USE, "{how}");
+                sh
+            } else {
+                assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, USE, Slot::Button)), USE, "{how}");
+                shell_showing(page)
+            };
+            assert!(sh.ask_settings_form(USE), "{how}: asked");
+            let ask = sh.fm.ask.take().unwrap();
+            let (_, _, action) = sh.ask_words(&ask);
+            assert_eq!((ask.cancel_label(), action, ask.tone(), ask.tone().default_choice()), ("Cancel", "Replace", Tone::Careful, Choice::Cancel), "{how}");
+            assert_eq!(subject(&cache).as_deref(), Some("Back Monday"), "{how}: nothing replaced before the answer");
+            let page = sh.settings_page.as_mut().unwrap();
+            page.load();
+            assert!(page.rows.iter().any(|r| r.key == USE), "{how}: the picker stays open");
+            // Replace
+            let Ask::VacationReplace { account, epoch } = ask else { panic!("{how}: {ask:?}") };
+            assert!(sh.vacation_replace_confirmed(&account, epoch));
+            let now = subject(&cache).unwrap_or_default();
+            assert!(!now.is_empty() && now != "Back Monday", "{how}: the template's: {now:?}");
+            let page = sh.settings_page.as_mut().unwrap();
+            page.load();
+            assert!(page.rows.iter().all(|r| r.key != USE), "{how}: the picker closed");
+        }
+        // unchanged: no question, as before
+        let (mut page, cache) = open(false);
+        assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, USE, Slot::Button)), USE);
+        let mut sh = shell_showing(page);
+        assert!(!sh.ask_settings_form(USE) && sh.fm.ask.is_none());
+        assert!(subject(&cache).is_none(), "nothing typed");
+    }
+
+    /// Review round 6, S3: the leave question's list names a turn on or off waiting for the
+    /// out-of-office message's Save (its Save sends both); a message alone is listed as before.
+    #[test]
+    fn s3_the_leave_question_names_the_reply_turning_on_or_off_with_the_message() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        let _scope = settings::CacheScope::new();
+        for (was_on, words) in [(false, "Out-of-office message and turning the reply on (Out of office)"),
+            (true, "Out-of-office message and turning the reply off (Out of office)")] {
+            let mut shell = shell_on_the_reply();
+            let srv = shell.srv.clone();
+            srv.lock().unwrap().vacation.as_mut().unwrap()["isEnabled"] = json!(was_on);
+            let _ = crate::server_settings::edit("server.vacation.subject", &json!("Back Monday"), &srv);
+            assert_eq!(crate::server_settings::unsaved_forms(&srv)[0].label, "Out-of-office message", "the message alone");
+            let _ = crate::server_settings::edit("server.vacation.isEnabled", &json!(!was_on), &srv);
+            assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false));
+            let (_, body, _) = shell.ask_words(&Ask::SaveEditor(EditorKind::Settings));
+            assert!(body.contains(&format!("\u{2022} {words}")), "{body}");
+            let page = shell.settings_page.as_mut().unwrap();
+            page.begin_save();
+            let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the message's Save") };
+            assert_eq!(key, "server.vacation.saveAndSwitch", "its Save sends both, as listed");
+        }
     }
 
     #[test]

@@ -359,15 +359,15 @@ fn now_iso() -> String { chrono::Utc::now().to_rfc3339_opts(chrono::SecondsForma
 
 /// Create (`old` None) or update a template: the whole entry is written, so another Bulwark
 /// device picks it up by its newer `updatedAt`.
-pub fn save(c: &Client, old: Option<&Value>, f: &Fields) -> Result<(), String> {
+pub fn save(c: &Client, old: Option<&Value>, f: &Fields) -> Result<Value, String> {
     if !supported(c) { return Err("This server keeps no metadata, so it cannot store templates (Stalwart 1.0 or later does).".into()); }
     let t = build(old, f, &now_iso(), new_id)?;
     let id = t["id"].as_str().unwrap_or("").to_string();
     if !valid_key(&format!("template.{id}")) { return Err("This template's id cannot be a metadata key.".into()); }
     let inbox = inbox(c)?;
     let Some(old) = old else {
-        let (_, bad) = c.update("Mailbox/set", &c.account, vec![(inbox, json!({ format!("metadata/{NS}.template.{id}"): t }))])?;
-        return if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) };
+        let (_, bad) = c.update("Mailbox/set", &c.account, vec![(inbox, json!({ format!("metadata/{NS}.template.{id}"): t.clone() }))])?;
+        return if bad.is_empty() { Ok(t) } else { Err(bad.join("; ")) };
     };
     // an edit: the server's copy must still be the one this edit started from, and the write
     // carries the state that was checked (ifInState), so a Bulwark edit in between is not lost
@@ -380,7 +380,7 @@ pub fn save(c: &Client, old: Option<&Value>, f: &Fields) -> Result<(), String> {
         if r[0][1]["type"] == "stateMismatch" { return Err("This template was changed elsewhere; reload and try again.".into()); }
         return Err(crate::jmap::method_error(&r[0][1]));
     }
-    match r[0][1]["notUpdated"].get(&inbox) { Some(err) => Err(crate::jmap::set_error(err)), None => Ok(()) }
+    match r[0][1]["notUpdated"].get(&inbox) { Some(err) => Err(crate::jmap::set_error(err)), None => Ok(t) }
 }
 
 /// Delete: remove the entry and record a tombstone so other Bulwark devices drop it too.

@@ -173,6 +173,22 @@ pub fn role_name(role: &str) -> &str {
 
 /// Assigning Trash, Spam or Archive always asks. Clearing a standard role, replacing any
 /// existing role, or moving a standard delivery role from another folder also asks.
+/// Folder `id`'s path as a question names it: its parents' names and its own, joined by
+/// " / " (Projects / Clients). `None` for a folder not in `list`.
+pub fn display_path(list: &[Value], id: &str) -> Option<String> {
+    let mut names = vec![];
+    let mut at = Some(id.to_string());
+    while let Some(id) = at {
+        let m = list.iter().find(|m| m["id"].as_str() == Some(id.as_str()))?;
+        names.push(m["name"].as_str().unwrap_or("").to_string());
+        at = m["parentId"].as_str().map(str::to_string);
+        // a loop in the parents
+        if names.len() > list.len() { break; }
+    }
+    names.reverse();
+    Some(names.join(" / "))
+}
+
 pub fn role_needs_confirm(list: &[Value], id: &str, role: Option<&str>) -> bool {
     let own = role_of(list, id);
     if own == role { return false; }

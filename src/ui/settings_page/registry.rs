@@ -89,10 +89,10 @@ pub(super) struct PageSpec {
     /// settings (its icon and words); `None` for the storage line of where its settings are kept.
     pub statement: Option<(&'static str, &'static str)>,
     /// Whether the page edits in place (rows it saves itself: a book, a folder, a calendar),
-    /// so its unsaved edits count with the settings' when leaving. The number is the page's
-    /// place in the save run's list (Contacts 0, Folders 1, Calendar 2); the run takes them
-    /// from its end (`save_next_draft` pops), so they are saved Calendar, Folders, Contacts.
-    pub inline_edits: Option<u8>,
+    /// and how its open editor is asked about, saved (its Save, Ctrl+S, the unsaved question's
+    /// Save), discarded and focused again: one entry, so a page with an editor cannot miss its
+    /// unsaved-changes handling.
+    pub inline: Option<&'static InlineEdits>,
     /// Whether the page keeps its focused row across a reload of its rows (a server refresh).
     pub keeps_focus: bool,
     /// The content column at most ([`metrics::COLUMN`] on every page).
@@ -122,6 +122,37 @@ pub(super) struct PageSpec {
     pub draw: fn(&mut Page, &mut Painter, &Palette, &mut DrawCx),
 }
 
+/// A page's editor that opens in its rows ([`PageSpec::inline`]).
+pub(super) struct InlineEdits {
+    /// The page's place in the save run's list (Contacts 0, Folders 1, Calendar 2); the run
+    /// takes them from its end (`save_next_draft` pops), so they are saved Calendar, Folders,
+    /// Contacts.
+    pub order: u8,
+    /// The open editor holds a change its Save would write.
+    pub dirty: fn(&Page) -> bool,
+    /// An editor is open in the rows, changed or not (Ctrl+S then presses its Save).
+    pub open: fn(&Page) -> bool,
+    /// What its Save does, changed or not (also Ctrl+S, and the unsaved question's Save): an
+    /// unchanged or empty one says why, as its button does.
+    pub save: fn(&mut Page) -> Act,
+    /// Closes it without its change (the unsaved question's Discard).
+    pub discard: fn(&mut Page),
+    /// Puts the keyboard back in its field (the unsaved question's Cancel).
+    pub refocus: fn(&mut Page),
+}
+
+fn contacts_save(page: &mut Page) -> Act { page.contacts_view.editor_save().map_or(Act::None, |key| Act::Button(key.into())) }
+fn contacts_discard(page: &mut Page) { page.contacts_view.discard_draft(); page.load(); }
+fn folders_save(page: &mut Page) -> Act { page.folder_editor_save().map_or(Act::None, |key| Act::Button(key.into())) }
+fn folders_discard(page: &mut Page) { page.discard_folder_draft(); page.load(); }
+
+const CONTACTS_INLINE: InlineEdits = InlineEdits { order: 0, dirty: |p| p.contacts_view.draft_save().is_some(), open: |p| p.contacts_view.editing(),
+    save: contacts_save, discard: contacts_discard, refocus: Page::refocus_contact_editor };
+const FOLDERS_INLINE: InlineEdits = InlineEdits { order: 1, dirty: |p| p.folder_draft_save().is_some(), open: |p| p.folders_view.editor.is_some(),
+    save: folders_save, discard: folders_discard, refocus: Page::refocus_folder_editor };
+const CALENDAR_INLINE: InlineEdits = InlineEdits { order: 2, dirty: Page::calendar_draft_dirty, open: Page::calendar_editing,
+    save: Page::calendar_save, discard: |p| { p.calendar_cancel_editor(); }, refocus: Page::refocus_calendar_editor };
+
 fn none(_: &SettingRow) -> bool { false }
 fn no_prepare(_: &mut Page, _: &mut Vec<SettingRow>) {}
 fn no_controls(_: &Page, _: &SettingRow) -> Option<RowControls> { None }
@@ -133,7 +164,7 @@ const PLAIN: PageSpec = PageSpec {
     subtitle: "",
     icon: icons::GEAR,
     statement: None,
-    inline_edits: None,
+    inline: None,
     keeps_focus: false,
     column: metrics::COLUMN,
     advanced: none,
@@ -170,7 +201,6 @@ fn calendar_prepare(page: &mut Page, rows: &mut Vec<SettingRow>) { page.calendar
 fn security_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { let _ = page; security::controls(row) }
 fn contacts_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { page.contacts_controls(row) }
 fn folders_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { page.folder_controls(row) }
-fn calendar_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { page.calendar_controls(row) }
 fn composing_controls(_: &Page, row: &SettingRow) -> Option<RowControls> { composing::controls(row) }
 
 fn security_decorate(page: &mut Page) { security::decorate(page); }
@@ -203,10 +233,6 @@ fn calendar_draw(page: &mut Page, p: &mut Painter, pal: &Palette, cx: &mut DrawC
     let glide = cx.anim.animates();
     let m = cx.m;
     page.draw_clear_of_popup_mut(p, cx.body, |page, p, _| page.draw_calendar(p, pal, m, glide));
-}
-fn contacts_draw(page: &mut Page, p: &mut Painter, pal: &Palette, cx: &mut DrawCx) {
-    let body = cx.body;
-    page.draw_clear_of_popup(p, body, |p, _| page.draw_contacts_accents(p, pal, body));
 }
 
 // ---- section icons ----
@@ -294,7 +320,7 @@ pub(super) const SPECS: &[PageSpec] = &[
     PageSpec { id: settings::page::PRIVACY, subtitle: "Control what messages can load and when mdmail sends receipts.", icon: icons::EYE_OFF, advanced: privacy_advanced, icons: PRIVACY_ICONS,
         dropdowns: &["readReceiptResponse"], ..PLAIN },
     PageSpec { id: settings::page::NOTIFICATIONS, subtitle: "Choose the mail and calendar alerts you receive.", icon: icons::BELL, icons: NOTIFICATIONS_ICONS, ..PLAIN },
-    PageSpec { id: settings::page::GENERAL, subtitle: "", icon: icons::GEAR, icons: GENERAL_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::GENERAL, subtitle: "Choose how dates and times are shown.", icon: icons::GEAR, icons: GENERAL_ICONS, ..PLAIN },
     PageSpec { id: settings::page::DESKTOP, subtitle: "Control how mdmail starts and handles links on this computer.", icon: icons::MONITOR, icons: DESKTOP_ICONS, ..PLAIN },
     // the mockups' Density is four segments wherever they fit; Theme is its pictures
     PageSpec { id: settings::page::APPEARANCE, subtitle: "Choose the theme, accent and layout of mdmail.", icon: icons::PALETTE, advanced: look_pages::advanced, icons: APPEARANCE_ICONS,
@@ -305,7 +331,7 @@ pub(super) const SPECS: &[PageSpec] = &[
     // Composing's three short choices are drop-downs, as the mockup draws them
     PageSpec { id: settings::page::COMPOSING, subtitle: "Set up writing, replies and checks before sending.", icon: icons::EDIT, advanced: composing::advanced, icons: COMPOSING_ICONS,
         dropdowns: &composing::DROPDOWNS, controls: composing_controls, ..PLAIN },
-    PageSpec { id: settings::page::FOLDERS, inline_edits: Some(1), subtitle: "Manage your folders, sidebar appearance, and the tags saved with your messages.", icon: icons::FOLDER, advanced: folders_advanced, icons: FOLDERS_ICONS,
+    PageSpec { id: settings::page::FOLDERS, inline: Some(&FOLDERS_INLINE), subtitle: "Manage your folders, sidebar appearance, and the tags saved with your messages.", icon: icons::FOLDER, advanced: folders_advanced, icons: FOLDERS_ICONS,
         controls: folders_controls, draw: folders_draw, ..PLAIN },
     PageSpec { id: settings::page::FILTERS, keeps_focus: true, subtitle: "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.", icon: icons::FILTER, icons: FILTERS_ICONS, draw: filters_draw, ..PLAIN },
     PageSpec { id: settings::page::VACATION, keeps_focus: true, subtitle: "Set an automatic reply and forward mail while you\u{2019}re away.", icon: icons::REPLY, advanced: vacation_advanced, icons: VACATION_ICONS,
@@ -313,11 +339,11 @@ pub(super) const SPECS: &[PageSpec] = &[
     PageSpec { id: settings::page::RECOVERY, subtitle: "Restore items your mail server still has after permanent deletion.", icon: icons::DELETE, icons: RECOVERY_ICONS,
         statement: Some((icons::CLOUD, "Recoverable items live in your mail server\u{2019}s archive.")), ..PLAIN },
     // a calendar's colour is its swatches
-    PageSpec { id: settings::page::CALENDAR, keeps_focus: true, inline_edits: Some(2), subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
-        own_choices: &[calendar::COLOR], prepare: calendar_prepare, controls: calendar_controls,
+    PageSpec { id: settings::page::CALENDAR, keeps_focus: true, inline: Some(&CALENDAR_INLINE), subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
+        own_choices: &[calendar::COLOR], prepare: calendar_prepare,
         decorate: calendar_decorate, draw: calendar_draw, ..PLAIN },
-    PageSpec { id: settings::page::CONTACTS, inline_edits: Some(0), subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
-        controls: contacts_controls, decorate: contacts_decorate, draw: contacts_draw, ..PLAIN },
+    PageSpec { id: settings::page::CONTACTS, inline: Some(&CONTACTS_INLINE), subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
+        controls: contacts_controls, decorate: contacts_decorate, ..PLAIN },
     PageSpec { id: settings::page::FILES, subtitle: "Set the default view for browsing your Files.", icon: icons::FOLDER_OPEN, icons: FILES_ICONS, ..PLAIN },
     // its tab strip and connection list take the mockup's wide column (`metrics::WIDE_COLUMN`);
     // its forms the one column
@@ -325,7 +351,7 @@ pub(super) const SPECS: &[PageSpec] = &[
     // the sync account is a drop-down even with one address
     PageSpec { id: settings::page::BACKUP, subtitle: "Share settings between devices or save a copy yourself.", icon: icons::ARCHIVE, advanced: backup::advanced, icons: BACKUP_ICONS,
         dropdowns: &[crate::device_sync::ACCOUNT], prepare: backup_prepare, ..PLAIN },
-    PageSpec { id: settings::page::TROUBLESHOOTING, subtitle: "", icon: icons::RELOAD, icons: TROUBLESHOOTING_ICONS,
+    PageSpec { id: settings::page::TROUBLESHOOTING, subtitle: "Fix problems by refreshing or resetting what this computer keeps.", icon: icons::RELOAD, icons: TROUBLESHOOTING_ICONS,
         statement: Some((icons::MONITOR, "These actions work on this computer\u{2019}s cached data and settings.")), ..PLAIN },
     PageSpec { id: settings::page::ABOUT, subtitle: "Version and update settings for mdmail.", icon: icons::INFO, icons: ABOUT_ICONS,
         statement: Some((icons::MONITOR, "Kept on this computer.")), ..PLAIN },
@@ -423,7 +449,22 @@ pub(super) fn paint_heading(p: &mut Painter, pal: &Palette, rect: Rect, icon: &s
 
 /// A section heading's width for its title: the filter editor's heading keeps room for its ×.
 pub(super) fn heading_width(row: &SettingRow, w: f32) -> f32 {
-    if row.key == "server.rule.heading" { (w - CLOSE_ROOM).max(1.0) } else { w }
+    if editor_heading(&row.key) { (w - CLOSE_ROOM).max(1.0) } else { w }
+}
+
+/// Whether `key` is the heading of a dedicated editor (a filter's, a template's): the page
+/// is then only that editor, in its panel, with a × at the heading.
+pub(super) fn editor_heading(key: &str) -> bool {
+    editor_page(key).is_some()
+}
+
+/// The page whose dedicated editor has heading `key`.
+pub(super) fn editor_page(key: &str) -> Option<&'static str> {
+    match key {
+        "server.rule.heading" => Some(settings::page::FILTERS),
+        composing::EDITOR_HEADING => Some(settings::page::COMPOSING),
+        _ => None,
+    }
 }
 
 /// The room the filter editor's × takes at its heading's right (`draw_filters`).

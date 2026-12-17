@@ -332,6 +332,9 @@ pub enum Pick {
     Edit(mdshared_ui::textarea::MenuAction),
     SettingsAccount(String),
     SettingsTag { login: String, tag: String, choice: usize },
+    /// An item of a Settings row's ⋯ menu the window opened (a filter's, a calendar's): the
+    /// press of its settings key.
+    SettingsKey(String),
     SearchDate(Option<u8>),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),

@@ -99,8 +99,26 @@ pub enum Ask {
     SavedSearchDelete { login: String, id: String, name: String },
     /// Pending synced settings would be lost by the Sign out (`sign_out`) or Remove just asked.
     LoseSettings { login: crate::oauth::LoginId, count: usize, sign_out: bool },
-    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
+    /// The one delete question of Settings (Composing's template delete): the item named in
+    /// `title`, Cancel first and focused, the red `verb` (Delete, or Remove for what is only
+    /// taken off) on the right. `state`: what the page saw when it asked (a filter script's
+    /// state, a folder's subtree, a category's contacts), checked again on the answer.
+    SettingsDelete { key: String, title: String, body: String, verb: &'static str, epoch: u64, state: Option<String> },
     SettingsReset,
+    /// A Settings press that needs consent but deletes nothing (encryption at rest on or off):
+    /// the careful question, Cancel first and focused, as Troubleshooting's Reset.
+    SettingsConfirm { key: String, title: String, body: String, action: &'static str, epoch: u64 },
+    /// Closing or replacing a changed form no generic Save may commit (the password change,
+    /// two-step sign-in, turning on encryption at rest; on leaving, quitting or changing
+    /// accounts a typed New app password or New API key too; `form`, by its commit): Discard,
+    /// or Keep editing first and focused, never Save. Its Discard goes on with the press `key`
+    /// (its Cancel, a new setup, another key picked), with `leave` (leaving Settings or
+    /// quitting, and whether it was asked from any view), or, `key` empty and no `leave`, with
+    /// the account change asked about (`dock`'s pending change). `epoch`: the security page's.
+    SettingsDiscard { key: String, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64 },
+    /// Out of office's Use template over a message with edits not saved (Replace, Cancel first
+    /// and focused), for the reply of `account` as read then (`epoch`).
+    VacationReplace { account: String, epoch: u64 },
     /// Cancelling the held send of list row `row` (its `submission`).
     CancelSend { row: String, submission: String },
     A11yReset,
@@ -153,6 +171,11 @@ pub enum AfterSave {
 }
 
 impl Ask {
+    /// The Settings delete question with its Delete (`SettingsDelete`).
+    pub(super) fn settings_delete(key: String, title: String, body: impl Into<String>, epoch: u64, state: Option<String>) -> Ask {
+        Ask::SettingsDelete { key, title, body: body.into(), verb: "Delete", epoch, state }
+    }
+
     fn default_choice(&self) -> crate::ui::confirm::Choice { self.tone().default_choice() }
 
     /// Whether this confirmation question belongs to the active composer (and therefore draws in
@@ -162,7 +185,13 @@ impl Ask {
     }
 
     /// The cancel button's words: "Cancel" unless that would read like the action.
-    pub(super) fn cancel_label(&self) -> &'static str { if matches!(self, Ask::CancelSend { .. }) { "Keep scheduled" } else { "Cancel" } }
+    pub(super) fn cancel_label(&self) -> &'static str {
+        match self {
+            Ask::CancelSend { .. } => "Keep scheduled",
+            Ask::SettingsDiscard { .. } => "Keep editing",
+            _ => "Cancel",
+        }
+    }
 
     /// The action's role (V3): red only for delete, discard, empty and remove; a dangerous
     /// question that is not a deletion keeps Cancel as its accented default (D8); an ordinary
@@ -172,14 +201,14 @@ impl Ask {
         match self {
             Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
             | Ask::Recovered(_) | Ask::RemoveLogin { sign_out: false, .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
-            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving
+            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving | Ask::SettingsDiscard { .. }
             | Ask::QuitDraft(_) | Ask::QuitDiscardDraft(_) => Destructive,
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, archive_label, .. } => if permanent.is_empty() && (action == "archive" || archive_label.is_some()) { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } | Ask::RetryForward { .. } => Plain,
             Ask::RemoveLogin { sign_out: true, .. } | Ask::MergeContacts { .. } | Ask::EditableDraftCopy(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
-            | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
+            | Ask::SettingsReset | Ask::SettingsConfirm { .. } | Ask::VacationReplace { .. } | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
             | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } | Ask::MarkRead { .. } => Careful,
         }
     }
@@ -231,7 +260,7 @@ pub struct FolderUi {
     empty_request: u64,
     /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
     ask_at: Option<std::time::Instant>,
-    ask_focus: crate::ui::confirm::Choice,
+    pub(super) ask_focus: crate::ui::confirm::Choice,
     save_focus: crate::ui::confirm::SaveChoice,
     ask_hover: Option<AskHit>,
     ask_press: crate::ui::press::Press<AskHit>,
@@ -247,7 +276,16 @@ pub struct FolderUi {
     /// goes on when they are all done.
     pub(super) settings_writes: usize,
     pub(super) settings_write_failed: bool,
+    /// The words of the next Settings server job (`server_settings::JobWords`), set by the
+    /// press that starts it; a save's when none was set.
+    pub(super) settings_job_words: Option<crate::server_settings::JobWords>,
+    /// The delete press (its key) the next Settings server job runs, set by the delete
+    /// dialog's answer: when it goes through, an editor of the item deleted goes with it.
+    pub(super) settings_job_deletes: Option<String>,
     pub(super) settings_after: Option<AfterSave>,
+    /// The template editor (its `tpl_session`) whose close or replacement the question's Save
+    /// is saving: the press asked about goes on only on that editor (`settings_template_held`).
+    pub(super) settings_tpl_session: Option<u64>,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
@@ -687,6 +725,14 @@ impl Shell {
     }
 
     pub(super) fn delete_tag_definition(&mut self, cx: &mut Cx<'_, Msg>, id: &str) -> bool {
+        let removed = self.remove_tag_definition(id);
+        if removed { self.folders_changed(cx); }
+        removed
+    }
+
+    /// [`delete_tag_definition`](Self::delete_tag_definition) before the folder list is told:
+    /// the tag leaves the list, and a Settings editor of it goes with it (any other stays).
+    pub(super) fn remove_tag_definition(&mut self, id: &str) -> bool {
         let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
         let mut defs = crate::tags::defs_for(&login);
         if let Err(e) = crate::tags::remove(&mut defs, id) {
@@ -695,8 +741,10 @@ impl Shell {
         }
         crate::tags::save_for(&login, &defs);
         self.status = "Tag deleted".into();
-        if let Some(p) = self.settings_page.as_mut() { p.load(); }
-        self.folders_changed(cx);
+        if let Some(p) = self.settings_page.as_mut() {
+            p.forget_deleted_tag(id);
+            p.load();
+        }
         true
     }
 
@@ -1154,9 +1202,25 @@ impl Shell {
             }
             Ask::RemoveOldSignIns => ("Remove old saved sign-ins?".into(),
                 "This removes the previous saved sign-ins from this device. Your current accounts and backed-up data are kept.".into(), "Remove"),
-            Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
+            Ask::SettingsDelete { title, body, verb, .. } => (title.clone(), body.clone(), verb),
             Ask::ClaudeExecutable(path) => ("Approve this Claude executable?".into(),
                 format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
+            Ask::SettingsConfirm { title, body, action, .. } => (title.clone(), body.clone(), action),
+            Ask::SettingsDiscard { key, form, leave, .. } => {
+                let (title, body, _) = crate::server_settings::discard_only_words(&self.settings_cache(), form);
+                // a New app password or API key is never created on the way out
+                let done = if form.ends_with(".create") { "created" } else { "saved" };
+                let when = match leave {
+                    None if key.is_empty() => format!(" It is never {done} when you change accounts."),
+                    None => String::new(),
+                    Some((SettingsLeave::Quit, _)) => format!(" It is never {done} when mdmail quits."),
+                    Some((SettingsLeave::Update, _)) => format!(" It is never {done} when mdmail restarts to update."),
+                    Some(_) => format!(" It is never {done} when you leave Settings."),
+                };
+                (title.into(), format!("{body}{when}"), "Discard")
+            }
+            Ask::VacationReplace { .. } => ("Replace your message with the template?".into(),
+                "The subject and message you typed are not saved. The template takes their place.".into(), "Replace"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "This restores the defaults and turns Settings sync back on. Other devices can receive the defaults on their next sync.".into(), "Reset"),
             Ask::A11yReset => ("Reset accessibility settings?".into(),
@@ -1292,6 +1356,8 @@ impl Shell {
             return self.retention_answer(cx, account, role, folder, days, revision, yes);
         }
         if matches!(a, Ask::RepeatUnconfirmedSend) { return self.answer_repeat_send(cx, yes); }
+        // Keep editing is an answer too: the keyboard goes back to the form, a quit stays
+        if let Ask::SettingsDiscard { key, form, leave, epoch } = a { return self.answer_settings_discard(cx, &key, form, leave, epoch, yes); }
         if matches!(a, Ask::ClaudeExecutable(_)) {
             if let Some(reply) = self.fm.claude_reply.take() { let _ = reply.send(yes); }
             return cx.request_redraw_all();
@@ -1365,8 +1431,10 @@ impl Shell {
             Ask::RemoveLogin { login, sign_out, .. } => self.remove_login_asked(cx, &login, sign_out),
             Ask::RemoveOldSignIns => self.remove_old_signins(cx),
             Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
-            Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
+            Ask::SettingsDelete { key, epoch, state, .. } => self.settings_delete(cx, &key, epoch, state),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::SettingsConfirm { key, epoch, .. } => self.settings_confirmed(cx, &key, epoch),
+            Ask::VacationReplace { account, epoch } => { self.vacation_replace_confirmed(&account, epoch); }
             Ask::A11yReset => self.a11y_reset(cx),
             Ask::SettingsImport => self.settings_import(cx),
             Ask::DeviceSyncReupload => crate::device_sync::reupload(),
@@ -1398,7 +1466,8 @@ impl Shell {
                 }
             }
             Ask::CancelSend { row, submission } => self.cancel_send_confirmed(cx, row, submission),
-            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::QuitDraft(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
+            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::QuitDraft(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend
+            | Ask::SettingsDiscard { .. } => {}
         }
         cx.request_redraw_all();
     }
@@ -2227,8 +2296,9 @@ mod careful_tests {
             (Ask::RemoveLogin { login: login(), count: 2, sign_out: true }, Tone::Careful),
             (Ask::RemoveOldSignIns, Tone::Destructive),
             (Ask::LoseSettings { login: login(), count: 1, sign_out: true }, Tone::Careful),
-            (Ask::SettingsDelete { key: "k".into(), title: "Delete this rule?".into(), body: "It goes.", epoch: 0, rule_state: None }, Tone::Destructive),
+            (Ask::settings_delete("k".into(), "Delete this rule?".into(), "It goes.", 0, None), Tone::Destructive),
             (Ask::SettingsReset, Tone::Careful),
+            (Ask::SettingsConfirm { key: "server.sec.enc.disable".into(), title: "Turn off?".into(), body: String::new(), action: "Turn off", epoch: 0 }, Tone::Careful),
             (Ask::CancelSend { row: "r".into(), submission: "s".into() }, Tone::Careful),
             (Ask::A11yReset, Tone::Careful),
             (Ask::SettingsImport, Tone::Plain),

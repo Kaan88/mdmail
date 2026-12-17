@@ -32,9 +32,11 @@ pub(in crate::ui) mod calendar;
 mod catalog;
 mod composing;
 pub(crate) mod contacts;
-mod filters;
+pub(crate) mod delete;
+pub(crate) mod filters;
 mod list_reading;
 pub(crate) mod folders;
+mod footer;
 mod look_pages;
 mod registry;
 mod small_pages;
@@ -44,6 +46,8 @@ mod security;
 pub(crate) mod vacation;
 #[cfg(test)]
 mod flows_tests;
+#[cfg(test)]
+mod phase3_tests;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
@@ -64,6 +68,95 @@ pub(crate) fn test_gfx() -> mdshared_ui::gfx::Gfx {
     match fonts {
         Some(fonts) => mdshared_ui::gfx::Gfx::with_fonts(fonts),
         None => mdshared_ui::gfx::Gfx::new(),
+    }
+}
+
+/// Whether the tests draw with DejaVu Sans: named in `MDMAIL_TEST_UI_FONTS`, or the system's
+/// fonts on Linux (its runners draw the interface with DejaVu Sans).
+#[cfg(test)]
+pub(crate) fn test_fonts_are_dejavu() -> bool {
+    match std::env::var("MDMAIL_TEST_UI_FONTS").ok().filter(|l| !l.trim().is_empty()) {
+        Some(list) => list.to_ascii_lowercase().contains("dejavusans"),
+        None => cfg!(target_os = "linux"),
+    }
+}
+
+/// The pages' test fixtures for the window's tests, which drive keys through its dispatcher.
+#[cfg(test)]
+pub(crate) mod test_pages {
+    use super::*;
+
+    /// Page `tab_id` with the shared fixture account's settings.
+    pub(crate) fn page(tab_id: &str) -> Page { super::tests::white_boxes_fixture_page(tab_id) }
+
+    /// Lays `p` out as the window does (focus and the menus' anchors need its rows placed).
+    pub(crate) fn lay_out(p: &mut Page) {
+        let mut gfx = test_gfx();
+        super::window_tests::draw_in_window(p, &mut gfx, 1280, 800, false, &Metrics::DEFAULT);
+    }
+
+    /// The page with form `name` of `phase3_tests::ENDED_FORMS` open.
+    pub(crate) fn ended_form(name: &str) -> Page { super::phase3_tests::open_ended_form(name) }
+
+    /// Focuses row `key` of `p` (laid out first).
+    pub(crate) fn focus(p: &mut Page, key: &str) {
+        lay_out(p);
+        let i = p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{}: no row {key}", p.tab_id()));
+        assert!(p.form.focus_row(p.control_id(i)), "{key}: focusable");
+    }
+
+    /// The key of the row the keyboard is on, `p` laid out first (a control asked to be focused
+    /// is focused by its layout).
+    pub(crate) fn focused_key(p: &mut Page) -> Option<String> {
+        lay_out(p);
+        p.form.focus_id().and_then(|id| p.form_row_index(id)).and_then(|i| p.rows.get(i)).map(|r| r.key.clone())
+    }
+
+    /// Every form of `phase3_tests::ENDED_FORMS`: its name, its commit's key and its Cancel's.
+    pub(crate) fn ended_forms() -> Vec<(&'static str, &'static str, &'static str)> {
+        super::phase3_tests::ENDED_FORMS.iter().map(|f| (f.name, f.commit, f.cancel)).collect()
+    }
+
+    /// Focuses text row `key` of `p` and types `text` into it, as the keyboard does.
+    pub(crate) fn type_into(p: &mut Page, key: &str, text: &str) {
+        focus(p, key);
+        let id = p.control_id(p.row_by_key(p.tab_id(), key).unwrap());
+        p.outcome(Outcome::Changed { id, value: FormValue::Text(text.into()) });
+    }
+
+    /// Types a name into a credential form's name field (its Create waits for one).
+    pub(crate) fn name_credential(p: &mut Page, commit: &str) {
+        if let Some(field) = commit.strip_suffix(".create").filter(|k| k.starts_with("server.sec.")) {
+            type_into(p, &format!("{field}.desc"), "Laptop");
+        }
+    }
+
+    /// The field of the form whose commit is row `commit`: the nearest one above it a key
+    /// reaches (a text, a password, a switch or a choice with choices), `None` for a form
+    /// without one.
+    pub(crate) fn field_of(p: &Page, commit: &str) -> Option<String> {
+        let i = p.row_by_key(p.tab_id(), commit)?;
+        p.rows[..i].iter().rev().take_while(|r| r.kind != "section" || r.key.is_empty() && r.label.is_empty())
+            .find(|r| !r.key.is_empty() && matches!(r.kind.as_str(), "text" | "password" | "toggle" | "select")
+                && !(r.kind == "select" && r.options.is_empty()))
+            .map(|r| r.key.clone())
+    }
+
+    /// Presses footer `key`'s `slot` (its Cancel or its commit) by the keyboard, as the m04
+    /// tests do: the act it gives.
+    pub(crate) fn press_footer(p: &mut Page, key: &str, slot: Slot) -> Act {
+        lay_out(p);
+        let fi = p.form_index(p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{key}: no row"))).unwrap();
+        let id = p.form.rows()[fi].id().unwrap();
+        assert!(p.form.focus_row(id));
+        let back = Mods { shift: slot == Slot::Cancel, ..Default::default() };
+        for _ in 0..3 {
+            if p.form.focus_slot() == Some((id, slot)) { break; }
+            p.form.key(&KeyName::Tab, back, None);
+        }
+        assert_eq!(p.form.focus_slot(), Some((id, slot)), "{key}");
+        let o = p.form.key(&KeyName::Enter, Mods::default(), None);
+        p.outcome(o)
     }
 }
 
@@ -285,7 +378,7 @@ fn action_help(r: &SettingRow) -> String {
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
         "details" if r.key == backup::STATUS => r.desc.clone(),
         "button" | "meter" | "identity" | "account-card" | "memory-note" | "contacts-item"
-        | "folder-card" | "tag-card" | "calendar-days" | "calendar-heading" => r.desc.clone(),
+        | "folder-card" | "tag-card" | "calendar-days" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -301,25 +394,25 @@ fn assistant_save_ink(pal: &Palette, ok: Option<bool>) -> mdshared_ui::gfx::Rgb 
 }
 
 fn identity_items(flags: &[String]) -> Vec<MarkedItem<()>> {
-    use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
+    use crate::server_settings::{IDENT_DELETE, IDENT_SET_PRIMARY};
     let has = |f: &str| flags.iter().any(|x| x == f);
     let mut items = Vec::new();
     if has(IDENT_SET_PRIMARY) {
         items.push(Item::new((), "Set as primary").icon(crate::ui::icons::STAR).into());
     }
-    items.push(Item::new((), if has(IDENT_ARMED) { "Click again to delete" } else { "Delete" })
-        .icon(crate::ui::icons::DELETE).enabled(has(IDENT_DELETE)).danger());
+    // the row's red Delete, last: the shared delete dialog asks first (`server_settings::delete_prompt`)
+    items.push(Item::new((), "Delete\u{2026}").icon(crate::ui::icons::DELETE).enabled(has(IDENT_DELETE)).danger());
     items
 }
 
 fn identity_action(row: &SettingRow, item: usize) -> Act {
-    use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
+    use crate::server_settings::{IDENT_DELETE, IDENT_SET_PRIMARY};
     let Some(id) = row.key.strip_prefix("server.ident.edit:") else { return Act::None };
     let has = |f: &str| row.options.iter().any(|x| x == f);
     if item == 0 && has(IDENT_SET_PRIMARY) {
-        Act::IdentAction { key: format!("server.ident.primary:{id}"), asks: false }
+        Act::Button(format!("server.ident.primary:{id}"))
     } else if item == usize::from(has(IDENT_SET_PRIMARY)) && has(IDENT_DELETE) {
-        Act::IdentAction { key: format!("server.ident.delete:{id}"), asks: !has(IDENT_ARMED) }
+        Act::Button(format!("server.ident.delete:{id}"))
     } else { Act::None }
 }
 
@@ -328,7 +421,6 @@ fn identity_action(row: &SettingRow, item: usize) -> Act {
 pub enum InlineEditorTarget {
     Contact(String),
     Folder(String),
-    FolderRole { role: String, target: Option<String> },
     Calendar(calendar::Editor, String),
     CloseCalendar,
     /// Closing a changed editor (Escape, Cancel, ×): asked about like the calendar's, never dropped.
@@ -348,7 +440,7 @@ impl InlineEditorTarget {
     pub(super) fn page(&self) -> &str {
         match self {
             Self::Contact(_) | Self::CloseContact => settings::page::CONTACTS,
-            Self::Folder(_) | Self::FolderRole { .. } | Self::CloseFolder => settings::page::FOLDERS,
+            Self::Folder(_) | Self::CloseFolder => settings::page::FOLDERS,
             Self::Calendar(..) | Self::CloseCalendar => settings::page::CALENDAR,
             Self::CloseLines(tab) => tab,
             Self::CloseForm { page, .. } | Self::ReplaceForm { page, .. } => page,
@@ -376,11 +468,6 @@ pub enum Act {
     Applied(String),
     /// A key the page does not use: the window's shortcuts may have it.
     Unused,
-    /// An address action and whether deletion needs a second confirmation.
-    IdentAction { key: String, asks: bool },
-    /// A filter's inline delete question was accepted for this script state.
-    FilterDelete { key: String, epoch: u64, state: String },
-    CalendarDelete { key: String, epoch: u64 },
     CalendarSave(String, Value),
     ReplaceInline(InlineEditorTarget),
     /// A change on a server-backed page (`server_settings::edit`): the window writes it.
@@ -567,9 +654,9 @@ struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, fo
     /// The search an editor was opened from: given back when the save ends.
     search_return: Option<(String, String)> }
 
-/// The pages that edit in place, in their saving order (`PageSpec::inline_edits`).
+/// The pages that edit in place, in their saving order (`PageSpec::inline`).
 fn inline_pages() -> impl Iterator<Item = &'static str> {
-    let mut pages: Vec<(u8, &'static str)> = registry::SPECS.iter().filter_map(|s| s.inline_edits.map(|order| (order, s.id))).collect();
+    let mut pages: Vec<(u8, &'static str)> = registry::SPECS.iter().filter_map(|s| s.inline.map(|i| (i.order, s.id))).collect();
     pages.sort_by_key(|&(order, _)| order);
     pages.into_iter().map(|(_, id)| id)
 }
@@ -725,7 +812,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "account-card" if account::card_is_static(r) => Row::text(VALUE_ID | id, r.label.clone(), String::new()).help(r.desc.clone()),
         "identity" | "account-card" | "contacts-item" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
-        "button" | "folder-card" | "tag-card" | "calendar-heading" | "calendar-card" | "calendar-days" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
+        "button" | "folder-card" | "tag-card" | "calendar-card" | "calendar-days" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
         // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
         // server", `Form::show_as_note`). Their ids are their own (`VALUE_ID`, `NOTE_ID`): the
@@ -859,7 +946,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), Back, PageAccount, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced, VacationEdit(usize) }
+enum SetHit { Nav(usize), Back, PageAccount, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, Advanced, VacationEdit(usize), EditorClose }
 
 #[derive(Default)]
 struct AccountHeading {
@@ -987,6 +1074,14 @@ pub struct Page {
     ai_split: ai_split::Split,
     ai_reveal_focus: Option<u32>,
     ai_save: Rect,
+    /// The × at a dedicated editor's heading (the template editor's; the filter editor keeps
+    /// its own), where it was drawn and is pressed.
+    editor_close: Rect,
+    /// The pointer is over that × (its hover pill, as the filter editor's).
+    editor_close_hover: bool,
+    /// The row a dedicated editor was opened from (a filter, a template, or its New button),
+    /// and its page (`load`).
+    editor_opener: Option<(String, String)>,
     filters: filters::FilterList,
     contacts_view: contacts::View,
     editor_ids: std::collections::HashMap<String, u32>,
@@ -1004,6 +1099,12 @@ pub struct Page {
     /// The text field the keyboard was last in (its page and key), before a press or a key took
     /// it elsewhere (a Cancel clicked, Tab to a button): keep editing puts the keyboard back there.
     last_text: Option<(String, String)>,
+    /// The forms' footers on the page: each commit row and the Cancel it took in (`footer::join`).
+    footers: Vec<footer::Footer>,
+    /// Which footers take their short caption, as measured (`Page::fit_footers`).
+    footer_fit: footer::Fit,
+    /// The footers whose commit its page disabled, and why (`Page::hold_footers`).
+    footer_hold: Vec<(String, String)>,
 }
 
 impl Page {
@@ -1016,8 +1117,8 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), key_show_below: false, title_end: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
-            search_return: None, last_text: None };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), editor_close: Rect::default(), editor_close_hover: false, editor_opener: None, filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
+            search_return: None, last_text: None, footers: Vec::new(), footer_fit: Default::default(), footer_hold: Vec::new() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -1095,7 +1196,8 @@ impl Page {
 
     pub(super) fn window_tip(&self, x: f32, y: f32) -> Option<mdshared_ui::tooltip::Over<String>> {
         let (x, y) = self.form_point(x, y);
-        let mut tip = self.folder_tip(x, y).or_else(|| self.calendar_tip(x, y)).or_else(|| self.filter_tip(x, y))?;
+        let mut tip = self.folder_tip(x, y).or_else(|| self.calendar_tip(x, y)).or_else(|| self.filter_tip(x, y))
+            .or_else(|| self.editor_close_tip(x, y))?;
         tip.anchor = self.window_rect(tip.anchor);
         Some(tip)
     }
@@ -1193,10 +1295,71 @@ impl Page {
         self.shows_page_account().then(|| format!("For {}", self.account.email))
     }
 
+    /// The template editor is open: the page is only it, in its panel (`composing::prepare_rows`).
+    pub(super) fn template_editor_open(&self) -> bool {
+        self.tab_id() == settings::page::COMPOSING && self.rows.iter().any(|r| r.key == composing::EDITOR_HEADING)
+    }
+
+    /// The template editor holds typing its form has not taken yet: a field still being typed
+    /// in (or its typing queued for the window), or the body's own editor open, shown or put
+    /// aside (its typing stays in that editor until its Done). A save that went through then
+    /// leaves the editor open (`server_settings::settle_template_save`).
+    pub(in crate::ui) fn template_editor_busy(&self) -> bool {
+        let template = |key: &str| key.starts_with("server.tpl.");
+        self.pending.as_ref().is_some_and(|t| template(&t.key))
+            || self.deferred.iter().any(|a| matches!(a, Act::Server(key, _) if template(key)))
+            || self.lines.iter().chain(self.drafts.iter()).any(|l| l.key == composing::BODY)
+    }
+
+    /// The row of page `id` a dedicated editor opening now was opened from.
+    fn dedicated_editor_opener(&self, id: &str) -> Option<String> {
+        let k = self.srv.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        match id {
+            settings::page::FILTERS => Some(k.rule_editor.as_ref().and_then(|e| e.id()).map_or_else(|| filters::NEW.to_string(), str::to_string)),
+            settings::page::COMPOSING => Some(if k.tpl_edit.is_empty() { composing::NEW.to_string() } else { format!("server.tpl.edit:{}", k.tpl_edit) }),
+            _ => None,
+        }
+    }
+
+    /// A dedicated editor (a filter's, a template's) is open.
+    pub(in crate::ui) fn dedicated_editor_open(&self) -> bool {
+        self.filter_editor_open() || self.template_editor_open()
+    }
+
+    /// The template editor's × at its heading's right, as the filter editor's (`draw_filters`).
+    fn draw_editor_close(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
+        self.editor_close = Rect::default();
+        if !self.template_editor_open() || self.dropdown_open() { return; }
+        let Some(r) = self.rows.iter().position(|r| r.key == composing::EDITOR_HEADING).and_then(|i| self.row_rect_of(i)) else { return };
+        let rect = Rect::new(r.right() - registry::CLOSE_ROOM + 4.0, r.y, 28.0, 23.0);
+        let clip = p.clip(body);
+        if self.press.is(&SetHit::EditorClose) || self.editor_close_hover { p.rbox(rect, super::tokens::RADIUS, pal.hover); }
+        p.icon(super::icons::CROSS, 14.0, rect.cx(), rect.cy(), pal.muted);
+        p.restore(clip);
+        let y = rect.y.max(body.y);
+        self.editor_close = Rect::new(rect.x, y, rect.w, (rect.bottom().min(body.bottom()) - y).max(0.0));
+    }
+
+    /// The template editor's × under the pointer.
+    fn over_editor_close(&self, x: f32, y: f32) -> bool {
+        self.template_editor_open() && !self.dropdown_open() && self.editor_close.contains(x, y)
+    }
+
+    /// The hand over the template editor's ×, as over the filter editor's (`filter_cursor`).
+    pub(in crate::ui) fn editor_close_cursor(&self, x: f32, y: f32) -> Option<mdshared_ui::cursor::Cursor> {
+        self.over_editor_close(x, y).then_some(mdshared_ui::cursor::Cursor::Hand)
+    }
+
+    /// The template editor's ×'s tooltip, as the filter editor's (`filter_tip`).
+    fn editor_close_tip(&self, x: f32, y: f32) -> Option<mdshared_ui::tooltip::Over<String>> {
+        self.over_editor_close(x, y).then(|| mdshared_ui::tooltip::Over {
+            key: "settings-editor-close".into(), text: "Close template editor".into(), anchor: self.editor_close })
+    }
+
     pub(super) fn header_account_anchor(&self) -> Option<Rect> {
         let r = self.account_heading.chooser;
         (r.w > 0.0 && self.shows_page_account() && !self.in_list() && self.lines.is_none()
-            && !self.filter_editor_open()).then_some(r)
+            && !self.dedicated_editor_open()).then_some(r)
     }
 
     pub(super) fn toggle_account_addresses(&mut self) {
@@ -1308,14 +1471,23 @@ impl Page {
         if let Some(reason) = self.hidden_reason(&id).filter(|_| !self.accounts_only) {
             small_pages::unavailable(&id, reason, &mut rows);
         }
-        let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
-        let editor_changed = is_editor(&self.rows) != is_editor(&rows);
-        // the filter editor closed (Cancel, Discard, or its Save went through)
-        let filter_closed = editor_changed && is_editor(&self.rows);
+        // the dedicated editor shown (a filter's, a template's), by its heading's key: going
+        // straight from one to the other is a change too (review N3)
+        let editor_of = |rows: &[SettingRow]| rows.iter().find(|r| registry::editor_heading(&r.key)).map(|r| r.key.clone());
+        let (was_editor, is_editor) = (editor_of(&self.rows), editor_of(&rows));
+        let editor_changed = was_editor != is_editor;
+        // the editor of this page closed (Cancel, Discard, or its Save went through; another
+        // page shown leaves it as it is): the row it was opened from
+        let editor_closed = editor_changed && is_editor.is_none()
+            && was_editor.as_deref().and_then(registry::editor_page) == Some(id.as_str());
+        let opener = if editor_closed { self.editor_opener.take().filter(|(page, _)| *page == id).map(|(_, key)| key) } else { None };
+        // a dedicated editor opening: the row it was opened from, for the way back (M06: the
+        // list keeps its place and the keyboard goes back to that row, as Contacts' does)
+        if editor_changed && is_editor.is_some() { self.editor_opener = self.dedicated_editor_opener(&id).map(|key| (id.clone(), key)); }
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
-        if id == settings::page::FILTERS && !is_editor(&rows) {
+        if id == settings::page::FILTERS && is_editor.is_none() {
             if self.query.is_empty() {
                 let mut cards = Vec::new();
                 for mut row in rows {
@@ -1324,7 +1496,6 @@ impl Page {
                     if row.key == filters::CODE { row.kind = "filter-code".into(); }
                     let spaces = if row.kind == "rule" {
                         usize::from(row.filter_summary.is_some()) + usize::from(!row.text.is_empty())
-                            + usize::from(self.filters.confirming(&row.key))
                     } else { 0 };
                     cards.push(row);
                     cards.extend((0..spaces).map(|_| SettingRow { kind: "filter-space".into(), ..Default::default() }));
@@ -1355,8 +1526,11 @@ impl Page {
             self.form.jump_to_category(0);
         }
         self.restore_draft();
-        // a filter opened from a search result: the result shows again
-        if filter_closed && id == settings::page::FILTERS { self.return_to_search(); }
+        // a filter or a template opened from a search result: the result shows again, the
+        // keyboard on the one it was opened from
+        if editor_closed { self.return_to_search(opener.clone()); }
+        // back from a dedicated editor: the row it was opened from, focused and in view
+        if let Some(key) = opener.filter(|_| self.query.is_empty()) { self.reveal_form_control(key); }
     }
 
     /// The open editor, when typed into (or saving), is put aside for its row; otherwise it closes.
@@ -1438,32 +1612,18 @@ impl Page {
     }
 
     fn inline_dirty_on(&self, tab: &str) -> bool {
-        match tab {
-            settings::page::CONTACTS => self.contacts_view.draft_save().is_some(),
-            settings::page::FOLDERS => self.folder_draft_save().is_some(),
-            settings::page::CALENDAR => self.calendar_draft_dirty(),
-            _ => false,
-        }
+        registry::spec(tab).inline.is_some_and(|edits| (edits.dirty)(self))
     }
 
+    /// The changed inline editor's Save (the unsaved question's, a save of every draft): one
+    /// whose change is gone meanwhile writes nothing. Ctrl+S presses it changed or not.
     pub(super) fn save_inline_editor(&mut self) -> Act {
-        let save = match self.tab_id() {
-            settings::page::CONTACTS => self.contacts_view.draft_save(),
-            settings::page::FOLDERS => self.folder_draft_save(),
-            settings::page::CALENDAR => return self.calendar_save(),
-            _ => None,
-        };
-        save.map_or(Act::None, |key| Act::Button(key.into()))
+        if !self.inline_editor_dirty() { return Act::None; }
+        self.spec().inline.map_or(Act::None, |edits| (edits.save)(self))
     }
 
     pub(super) fn discard_inline_editor(&mut self) {
-        match self.tab_id() {
-            settings::page::CONTACTS => self.contacts_view.discard_draft(),
-            settings::page::FOLDERS => self.discard_folder_draft(),
-            settings::page::CALENDAR => { self.calendar_cancel_editor(); return; }
-            _ => {}
-        }
-        self.load();
+        if let Some(edits) = self.spec().inline { (edits.discard)(self); }
     }
 
     /// Whether the editor a Save / Discard / Cancel question is about still holds unsaved typing.
@@ -1471,7 +1631,7 @@ impl Page {
         match target {
             InlineEditorTarget::CloseLines(_) => self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none()),
             InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => self.srv.as_ref()
-                .is_some_and(|c| crate::server_settings::unsaved_forms(c).iter().any(|f| f.save == *save)),
+                .is_some_and(|c| crate::server_settings::form_unsaved(c, save)),
             _ => self.inline_editor_dirty(),
         }
     }
@@ -1492,7 +1652,7 @@ impl Page {
             InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => {
                 if let Some(cache) = &self.srv { crate::server_settings::discard_form(cache, save); }
                 self.load();
-                self.return_to_search();
+                self.return_to_search(None);
             }
             // closing takes the editor and its typing (the search it came from shows again)
             InlineEditorTarget::CloseFolder => { self.close_folders_editor(); }
@@ -1508,15 +1668,12 @@ impl Page {
         self.find_focus = false;
         self.press.cancel();
         if self.lines.is_some() { return; }
-        match self.tab_id() {
-            settings::page::FOLDERS => self.refocus_folder_editor(),
-            settings::page::CONTACTS => self.refocus_contact_editor(),
-            settings::page::CALENDAR => self.refocus_calendar_editor(),
-            // a server form (a filter, a template, an address): the field typed in last, when the
-            // press that asked (its Cancel) took the keyboard to a button
-            tab => if let Some((_, key)) = self.last_text.clone().filter(|(page, key)| page == tab && self.row_by_key(tab, key).is_some()) {
-                self.reveal_form_control(key);
-            },
+        if let Some(edits) = self.spec().inline { return (edits.refocus)(self); }
+        // a server form (a filter, a template, an address): the field typed in last, when the
+        // press that asked (its Cancel) took the keyboard to a button
+        let tab = self.tab_id();
+        if let Some((_, key)) = self.last_text.clone().filter(|(page, key)| page == tab && self.row_by_key(tab, key).is_some()) {
+            self.reveal_form_control(key);
         }
     }
 
@@ -1536,6 +1693,35 @@ impl Page {
         let (page, save) = crate::server_settings::form_replaced_by(cache, key)?;
         let closes = crate::server_settings::press_closes_form(cache, key);
         (page == self.tab_id()).then(|| InlineEditorTarget::ReplaceForm { page, save, then: key.to_string(), closes })
+    }
+
+    /// A press on Password & sign-in that would drop a changed password change, two-step
+    /// form or encryption choice (its Cancel, Escape's Cancel, a new setup, another key
+    /// picked): the form, asked Discard / Keep editing first (never Save).
+    pub(in crate::ui) fn form_discard_only(&self, key: &str) -> Option<&'static str> {
+        if self.tab_id() != settings::page::SECURITY { return None; }
+        crate::server_settings::discard_only_replaced_by(self.srv.as_ref()?, key)
+    }
+
+    /// The first changed discard-only form, a typed New app password or New API key included
+    /// (leaving Settings, quitting or changing accounts asks Discard / Keep editing about it first).
+    pub(in crate::ui) fn discard_only_unsaved(&self) -> Option<&'static str> {
+        crate::server_settings::discard_only_unsaved(self.srv.as_ref()?)
+    }
+
+    /// Keep editing a discard-only form: its page shown, the keyboard back in the field typed
+    /// in last when it is one of the form's, else in `field`, its first.
+    pub(in crate::ui) fn refocus_form(&mut self, field: &str) {
+        self.find_focus = false;
+        self.press.cancel();
+        if self.tab_id() != settings::page::SECURITY {
+            self.open_id(settings::page::SECURITY);
+        }
+        let prefix = field.rsplit_once('.').map_or(field, |(p, _)| p);
+        let last = self.last_text.clone().filter(|(page, key)| page == settings::page::SECURITY
+            && key.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'))).map(|(_, key)| key);
+        self.load();
+        self.reveal_form_control(last.unwrap_or_else(|| field.to_string()));
     }
 
     /// Escape, Cancel or × on the multi-line editor: a changed text asks Save / Discard / Cancel
@@ -1559,7 +1745,7 @@ impl Page {
     /// The editor opened from a search result closed (Cancel, Discard or a Save that went
     /// through): the result shows again, unless another search was typed meanwhile or another
     /// page is shown. During a save of every draft it waits for the save's end (`end_save`).
-    pub(super) fn return_to_search(&mut self) {
+    pub(super) fn return_to_search(&mut self, opener: Option<String>) {
         if self.save_run.is_some() { return; }
         let Some((q, page)) = self.search_return.take() else { return };
         if !self.query.is_empty() || page != self.tab_id() { return; }
@@ -1568,6 +1754,12 @@ impl Page {
         self.search(&q);
         // the result is on the page the editor was on
         if self.tab != tab && self.shown.contains(&tab) { self.open(tab); }
+        // the keyboard on the result the editor was opened from, by its key, while the results
+        // still show it (the first match otherwise, as a search does)
+        if let Some(key) = opener.filter(|key| self.rows.iter().any(|r| r.key == *key)) {
+            self.reveal_match = false;
+            self.reveal_form_control(key);
+        }
     }
 
     /// Discards every unsaved edit (the asked Discard, or an account change).
@@ -1670,7 +1862,11 @@ impl Page {
         self.load();
         // the search an editor came from: back once that editor closed in this save
         self.search_return = run.search_return;
-        if self.search_return.as_ref().is_some_and(|(_, page)| !self.editor_open_on(page)) { self.return_to_search(); }
+        if self.search_return.as_ref().is_some_and(|(_, page)| !self.editor_open_on(page)) {
+            // the row the closed editor was opened from (its reload above asked for it)
+            let opener = self.security_focus.take();
+            self.return_to_search(opener);
+        }
     }
 
     /// Whether page `page`'s inline editor (folder or tag, address book, calendar, filter) is open.
@@ -1805,7 +2001,7 @@ impl Page {
     }
 
     fn wrapped_help(&self, row: &SettingRow) -> String {
-        if matches!(row.kind.as_str(), "section" | "calendar-heading") {
+        if row.kind == "section" {
             return self.section_desc(row);
         }
         let help = if matches!(row.kind.as_str(), "textarea" | "details") { action_help(row) }
@@ -1823,10 +2019,30 @@ impl Page {
         self.update_form_rows(self.rows.clone(), true);
     }
 
-    fn update_form_rows(&mut self, mut rows: Vec<SettingRow>, reflow: bool) {
+    /// The rows shown given again, changed in place (a row's kind, the spaces of a panel): their
+    /// forms' Cancel rows are in their footers already, which stay as they are.
+    pub(super) fn set_shown_rows(&mut self, rows: Vec<SettingRow>) {
+        self.update_form_rows_joined(rows, false, true);
+    }
+
+    fn update_form_rows(&mut self, rows: Vec<SettingRow>, reflow: bool) {
+        self.update_form_rows_joined(rows, reflow, reflow);
+    }
+
+    /// `joined`: the rows' Cancel rows are in the footers already (the rows shown, given again).
+    fn update_form_rows_joined(&mut self, mut rows: Vec<SettingRow>, reflow: bool, joined: bool) {
         let tab = self.tab_id().to_string();
         let same_page = self.form_tab == Some(self.tab);
         rows.retain(|row| !row.kind.starts_with("wrapped-"));
+        // every form ends with one footer row: Cancel, then its commit (`footer`)
+        if !joined {
+            let footers = footer::join(&mut rows);
+            if footers != self.footers {
+                self.footer_fit.decided.clear();
+                self.footer_fit.short.retain(|k| footers.iter().any(|f| f.commit == *k));
+            }
+            self.footers = footers;
+        }
         for layout in &self.wrapped {
             if let Some(i) = rows.iter().position(|row| self.wrap_key(row).as_deref() == Some(layout.key.as_str())) {
                 if rows[i].kind == "rule" {
@@ -1836,7 +2052,7 @@ impl Page {
                     rows.splice(at..at, (0..layout.help_rows).map(|_| SettingRow { kind: "wrapped-filter-space".into(), ..Default::default() }));
                     continue;
                 }
-                let section_tag = if matches!(rows[i].kind.as_str(), "section" | "calendar-heading") { "section" } else { "" };
+                let section_tag = if rows[i].kind == "section" { "section" } else { "" };
                 let block = |kind: &str, count: usize, text: &str, help: &str| {
                     let mut row = row_of(kind, String::new(), text, help, section_tag);
                     let padded = if kind == "wrapped-help" { layout.pad_help } else { layout.pad_label && kind != "wrapped-help" };
@@ -1876,18 +2092,6 @@ impl Page {
                     let shown = self.editor_ids.get(key).is_some_and(|&id| self.form.is_secret_shown(id));
                     rows.insert(i + 1, row_of("wrapped-ai-show", format!("{key}#show"), "", "", if shown { "Hide" } else { "Show" }));
                 }
-            }
-        }
-        if tab == settings::page::FILTERS && self.query.is_empty()
-            && !rows.iter().any(|r| r.key == "server.rule.heading")
-            && self.filters.toolbar_extra_rows > 0
-        {
-            let toolbar = rows.iter().position(|r| r.key == filters::NEW)
-                .or_else(|| rows.iter().position(|r| r.key == "server.rule.toolbar"));
-            if let Some(i) = toolbar {
-                let extra = (0..self.filters.toolbar_extra_rows)
-                    .map(|_| row_of("wrapped-filter-toolbar", String::new(), "", "", ""));
-                rows.splice(i + 1..i + 1, extra);
             }
         }
         if !same_page { self.editor_ids.clear(); }
@@ -1931,8 +2135,6 @@ impl Page {
                 || (old.key.is_empty() && old.label != new.label)
         });
         if !same_page {
-            self.filters.dismiss_delete();
-            self.filters.toolbar_extra_rows = 0;
         }
         if !same_page || ids_changed || self.rows.len() != rows.len() {
             let keep_landing = same_page && tab == settings::page::FILTERS && self.query.is_empty()
@@ -2301,6 +2503,29 @@ impl Page {
         Ok(())
     }
 
+    /// The controls of action row `row`: an address's Edit, Primary pill and menu, the page's
+    /// own (`PageSpec::controls`), and a form's end, Cancel then its commit (`footer`), on every
+    /// page. None (`RowControls::new()`) for a plain action row.
+    pub(super) fn action_controls(&self, row: &SettingRow) -> RowControls {
+        let has = |f: &str| row.options.iter().any(|x| x == f);
+        let mut c = RowControls::new();
+        if row.kind == "account-card" {
+            c = account::card_controls(row);
+        } else if row.kind == "identity" {
+            c = c.button(row.text.clone());
+            if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
+            if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
+        }
+        if let Some(controls) = (self.spec().controls)(self, row) { c = controls; }
+        if let Some(controls) = self.footer_controls(row) { c = controls; }
+        if row.kind == "wrapped-ai-show" {
+            // the word follows the key above it however it was shown or hidden (this
+            // button, Ctrl+Shift+U, the keys hidden on a reload)
+            c = c.button(row.text.clone());
+        }
+        c
+    }
+
     /// What the inline form draws beyond its rows: each group's description under its heading,
     /// the theme as cards and the mail layout as previews (the mockups' appearance page).
     fn decorate(&mut self) {
@@ -2373,21 +2598,7 @@ impl Page {
             // rows have their mark taken off: marks are kept by
             // id through `set_rows`
             if matches!(control, Some(Row::Action { .. })) {
-                let has = |f: &str| row.options.iter().any(|x| x == f);
-                let mut c = RowControls::new();
-                if row.kind == "account-card" {
-                    c = account::card_controls(row);
-                } else if row.kind == "identity" {
-                    c = c.button(row.text.clone());
-                    if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
-                    if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
-                }
-                if let Some(controls) = (self.spec().controls)(self, row) { c = controls; }
-                if row.kind == "wrapped-ai-show" {
-                    // the word follows the key above it however it was shown or hidden (this
-                    // button, Ctrl+Shift+U, the keys hidden on a reload)
-                    c = c.button(row.text.clone());
-                }
+                let c = self.action_controls(row);
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
             if is_ai_model(&row.key) && row.kind == "text" {
@@ -2419,6 +2630,7 @@ impl Page {
             }
         }
         (self.spec().decorate)(self);
+        self.hold_footers();
         // a measured choice's presentation (`wrap_form_help`), on every page: segments while
         // they fit, else a drop-down (the toolkit would choose by its own threshold)
         for layout in self.wrapped.iter().filter(|layout| !layout.wrap_choice) {
@@ -2869,6 +3081,11 @@ impl Page {
                 }
                 if key == account::SEARCH_FOLDERS { return self.apply(id, FormValue::Text(t)); }
                 if self.tab_id() == settings::page::CONTACTS { return self.apply(id, FormValue::Text(t)); }
+                // a template's typing not applied yet is a change to the form as well: a save
+                // on its way then keeps the editor open (its answer would close it, dropping it)
+                if key.starts_with("server.tpl.") {
+                    if let Some(cache) = &self.srv { crate::server_settings::template_typed(cache); }
+                }
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 self.update_security_create();
                 Act::Redraw
@@ -2880,7 +3097,9 @@ impl Page {
                 let Some(key) = self.form_row_index(id).map(|i| self.rows[i].key.clone()) else { return Act::None };
                 let tab = self.tab_id().to_string();
                 self.flush_deferred();
-                if let Some(action) = self.calendar_action(&key, press.as_ref().map(|press| press.slot)) { return action; }
+                // a form's footer: its Cancel presses the Cancel's key, a held commit says why
+                if let Some(action) = self.footer_press(&key, press.as_ref().map(|press| press.slot)) { return action; }
+                if let Some(action) = self.calendar_action(&key) { return action; }
                 if tab == settings::page::VACATION && self.row_by_key(&tab, &key).is_some() {
                     if let Some(act) = self.vacation_action(&key, press) { return act; }
                 }
@@ -2956,10 +3175,10 @@ impl Page {
             "server.sec.key.desc" => "server.sec.key.create",
             _ => return,
         };
-        if let Some(i) = self.rows.iter().position(|row| row.key == key) {
-            let why = pending.text.trim().is_empty().then(|| "Enter a name to create it.".into());
-            self.form.set_disabled(self.control_id(i), why);
-        }
+        let why = pending.text.trim().is_empty().then(|| "Enter a name to create it.".into());
+        // its footer's Cancel still answers: the reason is held for the commit (`footer`), the
+        // other credential's reason kept as it is
+        self.hold_footer(key, why);
     }
 
     /// A live page whose server data has not been read since it was shown.
@@ -3085,6 +3304,7 @@ impl Page {
             if self.header_account_anchor().is_some_and(|r| r.contains(x, y)) { return Some(SetHit::PageAccount); }
             if let Some(i) = self.vacation_editor_at(x, y) { return Some(SetHit::VacationEdit(i)); }
             if let Some(hit) = self.ai_split.at(x, y) { return Some(SetHit::AiSplit(hit)); }
+            if self.template_editor_open() && self.editor_close.contains(x, y) { return Some(SetHit::EditorClose); }
         }
         (self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y)).then_some(SetHit::AiSave)
     }
@@ -3096,6 +3316,7 @@ impl Page {
             SetHit::Back => { self.show_list(); Act::Redraw }
             SetHit::PageAccount => { self.flush_deferred(); Act::Button("settings.account".into()) }
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
+            SetHit::EditorClose => { self.flush_deferred(); Act::Button(composing::CANCEL.into()) }
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.lines_secondary(),
@@ -3160,6 +3381,50 @@ impl Page {
         self.key_with_repeat(key, mods, typed, false)
     }
 
+    /// The one key rule of every Settings form (Phase 3, M05): Ctrl+S saves the form the page has
+    /// open, its typing included, as its own Save does: an editor in the rows (a folder, a tag,
+    /// an address book, a calendar), changed or not, or a server form (an address, a template,
+    /// a masked address): the form the keyboard is in, else the only one open
+    /// (`server_settings::open_form_save`); the filter editor, AI Assistant and the text
+    /// editors keep their own. The field's last typing goes first: it is queued
+    /// (`take_deferred`), and the window applies it before the Save it returns. Enter in a
+    /// field only takes the field's text; Escape closes, asking first when something is typed.
+    fn form_save_key(&mut self, key: &KeyName, mods: Mods, repeat: bool) -> Option<Act> {
+        if !mods.ctrl || mods.alt || mods.shift || !matches!(key, KeyName::Char('s' | 'S')) || self.dropdown_open() { return None; }
+        if repeat { return Some(Act::None); }
+        self.flush_deferred();
+        if let Some(edits) = self.spec().inline.filter(|edits| (edits.open)(self)) { return Some((edits.save)(self)); }
+        let focused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone());
+        let save = self.srv.as_ref().and_then(|cache| crate::server_settings::open_form_save(cache, self.tab_id(), focused.as_deref()));
+        // the page's own part of the commit first, as its press does (Use template closes the picker)
+        if let Some(act) = save.filter(|_| self.tab_id() == settings::page::VACATION).and_then(|save| self.vacation_action(save, None)) {
+            return Some(act);
+        }
+        // no form open: the key is taken (no other shortcut runs from a Settings page)
+        Some(save.map_or(Act::Redraw, |save| Act::Button(save.into())))
+    }
+
+    /// Escape on a page with a form: the footer's Cancel of the form the keyboard is in
+    /// (`server_settings::form_commit`, the map Ctrl+S goes by), or of the page's one footer
+    /// while the keyboard is in no form. `None`: no footer to cancel (a form without one, as
+    /// the out-of-office message's, or none open).
+    fn escape_cancel(&mut self) -> Option<Act> {
+        let focused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone());
+        let in_form = focused.as_deref().and_then(|k| {
+            if self.footer_of(k).is_some() { return Some(k.to_owned()); }
+            self.srv.as_ref().and_then(|cache| crate::server_settings::form_commit(cache, k)).map(str::to_owned)
+        });
+        let commit = match in_form {
+            Some(commit) => commit,
+            None => match self.footers.as_slice() {
+                [only] => only.commit.clone(),
+                _ => return None,
+            },
+        };
+        if self.rows.iter().all(|r| r.key != commit) { return None; }
+        self.footer_press(&commit, Some(Slot::Cancel))
+    }
+
     /// One pane wide with the list showing: no page is on screen, so its rows get no key or
     /// pointer (a background read may have filled the form again).
     fn in_list(&self) -> bool { self.single && (self.back_list || self.find_focus) }
@@ -3174,6 +3439,11 @@ impl Page {
             };
         }
         if let Some(action) = self.filter_key(key, mods, repeat) { return action; }
+        // the template editor, as the filter editor: Escape is its Cancel (asking first when typed)
+        if *key == KeyName::Escape && self.template_editor_open() && !self.dropdown_open() && self.lines.is_none() {
+            self.flush_deferred();
+            return if repeat { Act::None } else { Act::Button(composing::CANCEL.into()) };
+        }
         if *key == KeyName::Escape && self.folder_cancel_pointer() { return Act::Redraw; }
         if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.tab_id() == settings::page::FOLDERS {
             // a changed folder or tag asks Save / Discard / Cancel; an unchanged one closes
@@ -3190,6 +3460,9 @@ impl Page {
                 KeyName::Escape if !repeat => self.cancel_lines(),
                 KeyName::Escape => Act::None,
                 KeyName::Enter if mods.ctrl && !self.lines.as_ref().is_some_and(|l| l.key.starts_with("chat.view.")) => self.close_lines(true),
+                // Ctrl+S keeps the text as its Save or Done does, as in every form
+                KeyName::Char('s' | 'S') if mods.ctrl && !mods.alt && !self.lines.as_ref().is_some_and(|l| l.key.starts_with("chat.view.")) =>
+                    if repeat { Act::None } else { self.close_lines(true) },
                 _ => Act::Unused,
             };
         }
@@ -3213,6 +3486,7 @@ impl Page {
                 }
             }
         }
+        if let Some(act) = self.form_save_key(key, mods, repeat) { return act; }
         // Ctrl+PageUp / PageDown: the page before or after
         if mods.ctrl && matches!(key, KeyName::PageUp | KeyName::PageDown) {
             let n = self.shown.len();
@@ -3249,6 +3523,8 @@ impl Page {
         if !repeat && !self.dropdown_open() && self.tab_id() == settings::page::CONTACTS {
             if *key == KeyName::Escape && self.contacts_view.draft_save().is_some() { return Act::ReplaceInline(InlineEditorTarget::CloseContact); }
             if *key == KeyName::Escape && self.close_contacts_editor() { return Act::Redraw; }
+            // Enter takes the name only (as in a folder's or a calendar's editor); Save or
+            // Ctrl+S writes it
             if *key == KeyName::Enter {
                 if let Some(act) = self.contact_editor_enter() { return act; }
             }
@@ -3269,6 +3545,11 @@ impl Page {
             if let Some(p) = self.pending.take() { self.refused.retain(|x| !(x.tab == p.tab && x.key == p.key)); }
             self.load();
             return Act::Redraw;
+        }
+        // Escape in a form, or with the keyboard outside every form while one is open: the
+        // form's Cancel, as its footer's (a changed form asks first where its Cancel does)
+        if !repeat && *key == KeyName::Escape && !self.dropdown_open() {
+            if let Some(act) = self.escape_cancel() { return act; }
         }
         self.kb = true;
         if let Some(action) = self.ai_split_key(key, mods, repeat) { return action; }
@@ -3369,7 +3650,7 @@ impl Page {
         if let Some(action) = self.filter_press(x, y) { return action; }
         if self.folder_press(x, y) { return Act::Redraw; }
         if let Some(action) = self.calendar_press(x, y) { return action; }
-        if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_))) { self.press.arm(hit); }
+        if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_) | SetHit::EditorClose)) { self.press.arm(hit); }
         else { self.press.cancel(); }
         // a press beside the card closes an open dropdown, never the view: the card is the page
         self.kb = false;
@@ -3469,7 +3750,9 @@ impl Page {
         let account = self.header_account_anchor().is_some_and(|r| r.contains(x, y));
         let account_changed = std::mem::replace(&mut self.account_heading.hovered, account) != account;
         let folder = self.folder_pointer(x, y);
-        self.ai_split.pointer_move(x, y) || changed || card || account_changed || folder
+        let close = self.over_editor_close(x, y);
+        let close_changed = std::mem::replace(&mut self.editor_close_hover, close) != close;
+        self.ai_split.pointer_move(x, y) || changed || card || account_changed || folder || close_changed
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -3515,6 +3798,16 @@ impl Page {
         if rect.w <= 0.0 || rect.h <= 0.0 || body.h <= 0.0 { return false; }
         let dy = reveal_delta(rect, body);
         dy != 0.0 && self.wheel(body.cx(), body.cy(), dy)
+    }
+
+    /// A server page's press that changed only the page (a form opened or closed, a template
+    /// opened in its editor): the page shows it, the keyboard where the press leads. A
+    /// template's editor is the page's own, as a filter's: a search it was opened from shows
+    /// again when it closes (`load`).
+    pub(in crate::ui) fn local_press_done(&mut self, key: &str) {
+        if key == composing::NEW || key.starts_with("server.tpl.edit:") { self.leave_search_for_editor(); }
+        self.load();
+        self.security_action_done(key);
     }
 
     pub(super) fn security_action_done(&mut self, key: &str) {
@@ -3974,7 +4267,8 @@ impl Page {
         let folders = self.tab_id() == settings::page::FOLDERS;
         let vacation = self.tab_id() == settings::page::VACATION;
         let calendar = self.tab_id() == settings::page::CALENDAR;
-        let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
+        // a dedicated editor (a filter's, a template's) is drawn in its panel over the page
+        let filter_editor = self.lines.is_none() && (filters && self.filter_editor_open() || self.template_editor_open());
         let pad = PAGE_PAD.min(page.w * 0.06).round();
         let (column_x, column_w) = self.form_column_span(page, pad);
         let column_right = column_x + column_w;
@@ -4196,21 +4490,13 @@ impl Page {
             pal
         };
         self.layout_ai_split(body.w, m.text_scale);
-        if self.tab_id() == crate::settings::page::AI {
+        // AI Assistant's Save, under its form: the strip is kept here, the button placed once
+        // the form's column is known (below)
+        let ai_footer = (self.tab_id() == crate::settings::page::AI).then(|| {
             body.h = (body.h - AI_FOOTER).max(0.0);
             p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
-            // the pages' one button height, 8 px above and below
-            let rect = Rect::new(body.x, body.bottom() + (AI_FOOTER - rd::INLINE_BUTTON_H) / 2.0, 72.0, rd::INLINE_BUTTON_H);
-            self.ai_save = rect;
-            button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look { pressed: self.press.is(&SetHit::AiSave), ..Default::default() });
-            if self.kb && !self.find_focus && self.ai_form_has_focus() && self.form.focus_on_close() {
-                mdshared_ui::focus::draw_ring(p, pal, rect, 5.0);
-            }
-            if let Some((message, ok)) = self.ai_feedback.get(ai::SAVE) {
-                let ink = assistant_save_ink(pal, *ok);
-                p.text(Face::Ui, m.text, rect.right() + 12.0, rect.cy(), message, ink, (page.right() - rect.right() - 24.0).max(0.0));
-            }
-        }
+            (body.x, body.bottom())
+        });
         if self.ai_split.wide {
             // the tab strip and the connections beside their details take the wide column on
             // every tab; the forms under it the page's one column (below)
@@ -4223,7 +4509,6 @@ impl Page {
         // The form's text field is `rd::FIELD_W` wide inside its row's padding and the card's
         // 1 px edges: the width-aware fields once that would not fit the row's insides.
         let fit_text_fields = form_width < rd::FIELD_W + 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X + 2.0;
-        self.fit_filter_toolbar(p, form_width, m.text);
         let field_width_changed = fit_text_fields != self.fit_text_fields;
         let restore = field_width_changed.then(|| (self.form.focus_id(), self.form.scroll()));
         if form_width != self.form_width || field_width_changed {
@@ -4237,6 +4522,7 @@ impl Page {
             self.fit_text_fields = fit_text_fields;
             if calendar { self.calendar_decorate(); }
         }
+        if let Some((left, top)) = ai_footer { self.draw_ai_save(p, pal, m, body, left, top); }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
         // move by the toolkit's own motion (`Form::draw_animated`)
         // named by the page and the filter: another page's rows at the same index start at rest
@@ -4250,6 +4536,7 @@ impl Page {
         style.dropdown_width = Some(dropdown_w);
         self.form.set_style(style);
         if vacation { self.vacation_layout(p, body, m.text); }
+        self.fit_footers(p, body);
         self.wrap_form_help(p, body, form_width, fit_text_fields, dropdown_w);
         if let Some((focus, scroll)) = restore {
             self.form.layout(p, body);
@@ -4363,6 +4650,7 @@ impl Page {
         });
         // the meters cover the form's empty buttons: never over an open menu
         self.draw_clear_of_popup(p, body, |p, _| self.draw_meters(p, pal, body));
+        self.draw_editor_close(p, pal, body);
         if let Some(index) = self.match_flash.filter(|_| !self.dropdown_open()) {
             let strength = anim.value("settings-search-result", 0.0, fluent::MOVE);
             if strength > 0.0 {
@@ -4397,10 +4685,34 @@ impl Page {
             && !(self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row))
     }
 
+    /// AI Assistant's Save in the strip under its form (`top` its line, `left` the page body's
+    /// edge): the primary button at the right of the form's column, where every form's commit
+    /// is (`footer`), its words on how the save went to its left, never past the strip's start.
+    fn draw_ai_save(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, body: Rect, left: f32, top: f32) {
+        let w = button::width(p, "Save", button::Kind::Primary).max(72.0).round();
+        // the rows' right padding inside their box's 1 px edge (`Form`'s inline rows)
+        let right = body.x + self.form_width - 1.0 - mdshared_ui::settings::INLINE_ROW_PAD_X;
+        let x = (right - w).max(left).round();
+        // the pages' one button height, 8 px above and below
+        let rect = Rect::new(x, top + (AI_FOOTER - rd::INLINE_BUTTON_H) / 2.0, w, rd::INLINE_BUTTON_H);
+        self.ai_save = rect;
+        button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look { pressed: self.press.is(&SetHit::AiSave), ..Default::default() });
+        if self.kb && !self.find_focus && self.ai_form_has_focus() && self.form.focus_on_close() {
+            mdshared_ui::focus::draw_ring(p, pal, rect, 5.0);
+        }
+        if let Some((message, ok)) = self.ai_feedback.get(ai::SAVE) {
+            let ink = assistant_save_ink(pal, *ok);
+            let room = (rect.x - 12.0 - left).max(0.0);
+            let shown = p.measure(Face::Ui, m.text, message).ceil().min(room);
+            p.text(Face::Ui, m.text, rect.x - 12.0 - shown, rect.cy(), message, ink, room);
+        }
+    }
+
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, dropdown_w: f32) {
         let spec = self.spec();
         // The form knows how much space its controls take, including trailing buttons and field suffixes.
         self.form.layout(p, body);
+        if self.filter_card_list() { self.measure_filter_names(p, width); }
         let mut form_rows = 0;
         let layout: Vec<_> = self.rows.iter().filter_map(|row| {
             let fi = form_rows;
@@ -4417,8 +4729,10 @@ impl Page {
                 // a space's pitch: its height and the gap the form keeps after a heading row
                 let space = self.rows.iter().position(|r| r.kind == "filter-space")
                     .and_then(|i| self.row_rect_of(i)).map_or(41.0, |r| r.h + mdshared_ui::settings::INLINE_GROUP_GAP);
-                // and a line of its own for its actions and delete buttons on a narrow card
-                let extra = self.warning_rows(p, row, width, space) + usize::from(filters::filter_actions_below(width));
+                // its name's lines when it wraps (`filters::filter_name_rows`), and a line of its
+                // own for its Edit, ⋯ and switch on a narrow card
+                let names = self.filters.name_rows(&row.key);
+                let extra = self.warning_rows(p, row, width, space) + names + usize::from(filters::filter_actions_below(width));
                 return (extra > 0).then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: extra,
                     pad_help: false, pad_label: false, dropdown: false, above_control: false, wrap_choice: false });
             }
@@ -4501,14 +4815,13 @@ impl Page {
                 });
             }
             let above_control = match self.tab_id() {
-                settings::page::CALENDAR if row.kind == "calendar-heading" => {
-                    // the heading's title, button and description measured as it paints them
-                    // (`calendar::heading_layout`): the rows after its own that the rest takes
-                    let help_rows = self.calendar_heading_rows(p, row, width);
-                    return (help_rows > 0).then(|| WrappedSetting {
+                settings::page::CALENDAR if row.kind == "calendar-card" => {
+                    // a narrow card's Edit and ⋯ take a row of their own under its name
+                    // (`calendar::card_actions_below`)
+                    return calendar::card_actions_below(p, width).then(|| WrappedSetting {
                         key: row.key.clone(),
                         label_rows: 0,
-                        help_rows,
+                        help_rows: 1,
                         pad_help: false, pad_label: false,
                         dropdown: false,
                         above_control: false,
@@ -4589,7 +4902,8 @@ impl Page {
                 dropdown: false, above_control: false, wrap_choice: false });
         }
         let inline_editor = row.kind == "textarea" && self.tab_id() == settings::page::VACATION && vacation::inline_editor(&row.key);
-        let trusted_list = row.kind == "textarea" && self.tab_id() == settings::page::PRIVACY;
+        // (the template editor's Body: its placeholders wrap in the editor's panel)
+        let trusted_list = row.kind == "textarea" && matches!(self.tab_id(), settings::page::PRIVACY | settings::page::COMPOSING);
         let own_help = self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row);
         let (label_rows, pad_label) = if own_help { (0, false) } else { self.label_rows(p, row, fi) };
         if !(inline_editor || trusted_list || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "details" | "text" | "password" | "meter" | "identity" | "contacts-item"))
@@ -4654,8 +4968,6 @@ impl Page {
         let tagged_value = row.kind == "value" && !row.text.is_empty() && self.shows_advanced_tag(row);
         if row.label.trim().is_empty()
             || !(tagged_value || matches!(row.kind.as_str(), "button" | "toggle" | "text" | "password" | "textarea" | "details" | "identity" | "contacts-item" | "meter" | "memory-note"))
-            // Filters' toolbar paints its own title and buttons, measured there
-            || (self.tab_id() == settings::page::FILTERS && matches!(row.key.as_str(), filters::NEW | "server.rule.toolbar"))
         {
             return (0, false);
         }
@@ -4919,8 +5231,8 @@ impl Page {
                 _ => continue,
             };
             if note_rows == 0 && is_card_wrapped(row) != in_card { continue; }
-            // the calendar heading paints its own description (`draw_calendar`)
-            if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading" { continue; }
+            // a narrow calendar card's row for its buttons is the card's (`draw_calendar`)
+            if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-card" { continue; }
             // an account card paints its own wrapped caption (`account::draw_rows`)
             if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "account-card" { continue; }
             let Some(rect) = self.row_rect_of(i) else { continue; };
@@ -5109,7 +5421,7 @@ mod tests {
 
     #[test]
     fn identity_overflow_keyboard_actions_and_confirmation() {
-        use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_MORE, IDENT_SET_PRIMARY};
+        use crate::server_settings::{IDENT_DELETE, IDENT_MORE, IDENT_SET_PRIMARY};
         let mut page = Page::new(false, settings::Account::default());
         page.rows = vec![SettingRow { kind: "identity".into(), key: "server.ident.edit:alias".into(),
             label: "Alias".into(), text: "Edit".into(),
@@ -5127,12 +5439,15 @@ mod tests {
         page.form.key_with_repeat(&KeyName::Tab, plain, None, false);
         assert_eq!(page.form.focus_slot(), Some((0, Slot::More)));
         assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Redraw);
-        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::IdentAction { key: "server.ident.primary:alias".into(), asks: false });
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Button("server.ident.primary:alias".into()));
         assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Redraw);
         page.key(&KeyName::Down, plain, None);
-        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::IdentAction { key: "server.ident.delete:alias".into(), asks: true });
-        page.rows[0].options.push(IDENT_ARMED.into());
-        assert_eq!(identity_action(&page.rows[0], 1), Act::IdentAction { key: "server.ident.delete:alias".into(), asks: false });
+        // Delete is asked about once, by the shared dialog the window opens for this key: no
+        // second trip through the menu
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Button("server.ident.delete:alias".into()));
+        let items = identity_items(&page.rows[0].options);
+        assert_eq!(items.last(), Some(&Item::new((), "Delete\u{2026}").icon(crate::ui::icons::DELETE).enabled(true).danger()),
+            "a red Delete… is the menu's last item");
         page.rows[0].options.retain(|v| v != IDENT_DELETE);
         assert_eq!(identity_action(&page.rows[0], 1), Act::None);
     }
@@ -5236,7 +5551,7 @@ mod tests {
         menu.place_in(&mut Painter::new(&mut bmp, &mut gfx, 1.0), bounds);
         let first = menu.row_rect(0);
         page.press(first.cx(), first.cy(), Mods::default(), 1);
-        assert_eq!(page.release(first.cx(), first.cy()), Act::IdentAction { key: "server.ident.primary:i2".into(), asks: false });
+        assert_eq!(page.release(first.cx(), first.cy()), Act::Button("server.ident.primary:i2".into()));
         assert_eq!(page.form.focus_slot(), Some((id, Slot::More)));
         page.load();
         assert_eq!(page.form.focus_slot(), Some((id, Slot::More)));
@@ -6295,7 +6610,7 @@ mod tests {
         }
         page.srv = Some(cache.clone());
         assert!(page.open_id(settings::page::CALENDAR));
-        let cal_sec = row_of("calendar-heading", "calendar.new".into(), "Your calendars", "Manage calendars on this account.", "New calendar");
+        let cal_sec = page.rows.iter().find(|r| r.kind == "section" && r.label.starts_with("Your calendars")).cloned().expect("the calendars' heading");
         // With 8 account calendars and sync off, the page statement stays local and "Your calendars"
         // gets one section-level note; view/hour rows do not repeat "Only on this computer.".
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
@@ -6715,27 +7030,28 @@ mod tests {
                         "{name} dark={dark} {w}x{h} {size}: statement overlaps body ({stmt:?} vs {body:?}) with a header that does not scroll");
 
                     // M3 + L5: At 520x480 with 150% text, Calendar's combined section description wraps into
-                    // reserved rows with ink inside its own bounds and stays clear of the New calendar button and first card.
+                    // reserved rows with ink inside its own bounds and stays clear of the New calendar row and first card.
                     if name == "calendar" && w == 520 && size == "xx-large" {
-                        let heading_i = page.rows.iter().position(|r| r.kind == "calendar-heading").unwrap();
+                        let heading_i = page.rows.iter().position(|r| r.kind == "section" && r.label.starts_with("Your calendars")).unwrap();
                         let help_i = heading_i + 1;
                         assert_eq!(page.rows[help_i].kind, "wrapped-help", "dark={dark}: Calendar section description should wrap at 520x480 xx-large");
                         assert!(page.rows[help_i].label.starts_with("Saved with your account. "));
                         let count = page.rows[help_i].index as usize;
-                        // it starts under the title and the button (`calendar::heading_layout`)
-                        // and goes on into its own rows
+                        // it starts under the heading's title, as every section's
+                        // (`registry::heading_layout`), and goes on into its own rows
                         let heading = page.row_rect_of(heading_i).unwrap();
-                        let cards = page.rows.iter().filter(|r| r.kind == "calendar-card").count();
-                        let title = calendar::heading_title(&page.rows[heading_i], cards);
-                        let mut scratch = mdshared_text::Bitmap::new(1, 1);
-                        let layout = calendar::heading_layout(&mut Painter::new(&mut scratch, &mut gfx, zoom), &title, &page.rows[heading_i].text, heading.y, page.form.column_rect());
-                        let first = scale_rect(Rect::new(heading.x, layout.desc_top, heading.w, heading.h), zoom);
+                        let first = scale_rect(Rect::new(heading.x, heading.y + 21.0, heading.w, heading.h), zoom);
                         let last = scale_rect(page.row_rect_of(help_i + count - 1).unwrap(), zoom);
                         let desc_rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
                         assert!(has_ink_in(&bmp, w, h, desc_rect, &pal), "dark={dark}: no ink painted inside wrapped Calendar description {desc_rect:?}");
+                        // then New calendar, the box's first row (its label may stand above it), then the calendars
+                        let new_i = page.rows.iter().position(|r| r.key == calendar::NEW).unwrap();
+                        assert!(page.rows[help_i + count..new_i].iter().all(|r| r.kind == "wrapped-label"), "dark={dark}: New calendar follows the description");
+                        let new_rect = scale_rect(page.row_rect_of(help_i + count).unwrap(), zoom);
+                        assert!(new_rect.y >= last.bottom() - 1.0, "dark={dark}: New calendar overlaps wrapped description ({new_rect:?} vs {last:?})");
                         let card_i = page.rows.iter().position(|r| r.kind == "calendar-card").unwrap();
                         let card_rect = scale_rect(page.row_rect_of(card_i).unwrap(), zoom);
-                        assert!(card_rect.y >= last.bottom() - 1.0, "dark={dark}: first calendar card overlaps wrapped description ({card_rect:?} vs {last:?})");
+                        assert!(card_rect.y >= scale_rect(page.row_rect_of(new_i).unwrap(), zoom).bottom() - 1.0, "dark={dark}: first calendar card overlaps New calendar ({card_rect:?})");
                     }
                 }
             }
@@ -8179,7 +8495,7 @@ mod tests {
         let add = page.row_by_key(settings::page::AI, ai::ADD).unwrap();
         let add_row = &page.rows[add];
         assert!(add_row.desc.is_empty() && (page.wrapped_for_row(add_row).is_none()
-            || page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add connection")));
+            || page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add a connection")));
 
         page.ai_view.tab = ai::Tab::Memory;
         page.load();
@@ -8696,7 +9012,8 @@ b@x.org
         let _scope = settings::CacheScope::new();
         assert_eq!(subtitle(settings::page::PRIVACY), "Control what messages can load and when mdmail sends receipts.");
         assert_eq!(subtitle(settings::page::NOTIFICATIONS), "Choose the mail and calendar alerts you receive.");
-        assert_eq!(subtitle(settings::page::GENERAL), "");
+        // Phase 3 (L03): every page has its one purpose sentence (the mockup left this one out)
+        assert_eq!(subtitle(settings::page::GENERAL), "Choose how dates and times are shown.");
         assert_eq!(subtitle(settings::page::DESKTOP), "Control how mdmail starts and handles links on this computer.");
         let labels = |tab: &str| -> Vec<String> {
             white_boxes_fixture_page(tab).rows.iter().filter(|r| !is_card_wrapped(r)).map(|r| r.label.clone()).collect()
