@@ -140,7 +140,7 @@ pub(super) mod tests {
                         // the control where the form laid it out, in view or scrolled away
                         // (`control_rect_of` is empty for a row out of view, which no label fits beside)
                         let control = page.form.control_rect(page.form_index(i).unwrap());
-                        let fits = painter.measure(Face::Ui, 13.5, &row.label).ceil() <= control.x - rect.x - pad - 12.0;
+                        let fits = painter.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label).ceil() <= control.x - rect.x - pad - 12.0;
                         let wrapped = page.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0);
                         assert!(fits || wrapped, "{case}: {:?} is cut short", row.label);
                     }

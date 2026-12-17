@@ -153,6 +153,12 @@ fn form_style(pal: Option<&Palette>) -> Style {
     // already (no inset)
     style.row_pad_y = Some(rd::ROW_PAD_Y);
     style.row_pad_y_help = Some(rd::ROW_PAD_Y_HELP);
+    // round 3's controls, switch, label and least row (`registry::metrics`)
+    style.row_min_h = Some(rd::ROW_MIN);
+    style.control_h = Some(rd::CONTROL_H);
+    style.switch_size = Some((rd::SWITCH_W, rd::SWITCH_H));
+    style.label_face = Some((rd::LABEL_FACE, rd::LABEL_SIZE));
+    style.text_w = Some(rd::FIELD_W);
     // kit `.set-row .ctl .dropdown { min-width: 200px }`
     style.dropdown_width = Some(rd::DROPDOWN_MIN);
     // a layout preview's label area 34 high (the mock), one more than the toolkit's 16 + 6 + 11
@@ -1821,7 +1827,8 @@ impl Page {
     fn wrap_key<'a>(&self, row: &'a SettingRow) -> Option<std::borrow::Cow<'a, str>> {
         if !row.key.is_empty() {
             Some(row.key.as_str().into())
-        } else if matches!(row.kind.as_str(), "section" | "value") && !row.label.is_empty() {
+        } else if !row.label.is_empty() && !row.kind.starts_with("wrapped-") {
+            // a row without a key (a usage meter, a note) is named by its kind and words
             Some(format!("{}:{}", row.kind, row.label).into())
         } else {
             None
@@ -4253,7 +4260,7 @@ impl Page {
         let form_width = (body.w - SCROLLBAR_LANE).clamp(1.0, self.column_limit());
         // The toolkit's fixed text control is 230 px wide with a 14 px right inset. Use the
         // width-aware inline controls once that would put the field outside the column.
-        let fit_text_fields = form_width < 244.0;
+        let fit_text_fields = form_width < rd::FIELD_W + mdshared_ui::settings::INLINE_ROW_PAD_X;
         self.fit_filter_toolbar(p, form_width, m.text);
         let field_width_changed = fit_text_fields != self.fit_text_fields;
         let restore = field_width_changed.then(|| (self.form.focus_id(), self.form.scroll()));
@@ -4468,10 +4475,10 @@ impl Page {
                 let segments_fit = segments + 4.0 <= width - 2.0 - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X;
                 let dropdown = select && (forced_dropdown || natural_dropdown || !segments_fit);
                 let control = if dropdown { dropdown_w } else if select { segments + 4.0 }
-                    else if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
+                    else if fit_text_fields { (width * 0.46).clamp(64.0, rd::FIELD_W) } else { rd::FIELD_W };
                 let indent = if catalog::dependency(key).is_some() { 16.0 } else { 0.0 };
                 let side = (width - control - 42.0 - indent).max(0.0);
-                let label_fits = p.measure(Face::Ui, 13.5, &row.label) + self.advanced_tag_room(p, row) <= side;
+                let label_fits = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label) + self.advanced_tag_room(p, row) <= side;
                 let wrap_choice = dropdown && row.options.iter()
                     .any(|option| p.measure(Face::Ui, 13.0, option) > control - DROPDOWN_CHROME);
                 let help = self.wrapped_help(row);
@@ -4480,8 +4487,14 @@ impl Page {
                     return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, pad_help: false, pad_label: false, dropdown, above_control: false, wrap_choice });
                 }
                 // Reserve room for the longest wrapped value, so changing the choice doesn't move the control.
+                // measured in the width the stacked label is painted in (`stacked_text`): the
+                // row's insides, from a dependent row's indent
+                let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
+                let label_left = if catalog::dependency(key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
+                let label_w = (width - label_left - pad).max(1.0);
+                let stacked_h = |p: &mut Painter, text: &str| p.paragraph_height_wrapped(Face::Ui, 13.0, label_w, text, mdshared_ui::gfx::Wrap::Anywhere);
                 let value_height = if wrap_choice {
-                    3.0 + row.options.iter().map(|option| height(p, option, 13.0)).fold(0.0, f32::max)
+                    3.0 + row.options.iter().map(|option| stacked_h(p, option)).fold(0.0, f32::max)
                 } else { 0.0 };
                 let (help_rows, pad_help) = if help.is_empty() {
                     (0, false)
@@ -4491,7 +4504,8 @@ impl Page {
                 };
                 // a stacked label's Advanced tag has its own line under it (`draw_advanced_tag`)
                 let (label_rows, pad_label) = if label_fits && !wrap_choice { (0, false) }
-                    else { stacked_rows(height(p, &row.label, 13.0) + value_height + self.stacked_tag_room(row)) };
+                    else { stacked_rows(p.paragraph_height_wrapped(rd::LABEL_FACE, rd::LABEL_SIZE, label_w, &row.label, mdshared_ui::gfx::Wrap::Anywhere)
+                        + value_height + self.stacked_tag_room(row)) };
                 return Some(WrappedSetting {
                     key: row.key.clone(),
                     label_rows,
@@ -4556,18 +4570,19 @@ impl Page {
                 "button" if above_control => action_width(p, &row.text),
                 "textarea" if above_control => action_width(p, "Edit…"),
                 "memory-note" => action_width(p, "Delete"),
-                "text" | "password" => if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 },
+                "text" | "password" => if fit_text_fields { (width * 0.46).clamp(64.0, rd::FIELD_W) } else { rd::FIELD_W },
                 "value" => 0.0,
                 "select" if above_control && (dropdown || row.options.len() > 4 || choices > 330.0) => 200.0,
                 _ => choices.max(42.0),
             };
             let side = (width - control - 48.0).max(0.0);
-            let stack_label = p.measure(Face::Ui, 13.0, &row.label) > side;
+            let stack_label = p.measure(rd::LABEL_FACE, rd::LABEL_SIZE, &row.label) > side;
             let help = self.wrapped_help(row);
             let wrap_help = stack_label || p.measure(Face::Ui, 12.0, &help) > side;
             let blocks = stacked_rows;
             if above_control {
-                let (label_rows, pad_label) = blocks(height(p, &row.label, 13.0) + if help.is_empty() { 0.0 } else { height(p, &help, 12.0) + 3.0 });
+                let label_h = p.paragraph_height_wrapped(rd::LABEL_FACE, rd::LABEL_SIZE, (width - 30.0).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere);
+                let (label_rows, pad_label) = blocks(label_h + if help.is_empty() { 0.0 } else { height(p, &help, 12.0) + 3.0 });
                 return wrap_help.then(|| WrappedSetting {
                     key: row.key.clone(),
                     label_rows,
@@ -4591,7 +4606,7 @@ impl Page {
         // an API key's field, its Show word and its Test connection button: the button goes
         // under the field when the three do not fit in the row's insides
         let button = button::width(p, "Test connection", button::Kind::Secondary).max(80.0);
-        let field = if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
+        let field = if fit_text_fields { (width * 0.46).clamp(64.0, rd::FIELD_W) } else { rd::FIELD_W };
         // the Show word goes under the field too when it would leave the key too little room
         let word = p.measure(Face::Ui, 13.0, "Show").max(p.measure(Face::Ui, 13.0, "Hide")).ceil() + 16.0;
         let show_below = field - word < KEY_TEXT_MIN;
@@ -4692,10 +4707,11 @@ impl Page {
         if control.w <= 0.0 { return (0, false); }
         let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
         let pill = self.form.slot_rect(fi, Slot::Pill);
-        let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
+        let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 }
+            + if self.tab_id() == settings::page::VACATION { vacation::status_badge_room(p, row) } else { 0.0 };
         let beside = control.x - rect.x - left - LABEL_GAP - pill_room;
-        if p.measure(Face::Ui, 13.5, &row.label).ceil() + self.advanced_tag_room(p, row) <= beside { return (0, false); }
-        let height = p.paragraph_height_wrapped(Face::Ui, 13.0, (rect.w - left - pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere)
+        if p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label).ceil() + self.advanced_tag_room(p, row) <= beside { return (0, false); }
+        let height = p.paragraph_height_wrapped(rd::LABEL_FACE, rd::LABEL_SIZE, (rect.w - left - pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere)
             + self.stacked_tag_room(row);
         stacked_rows(height)
     }
@@ -4735,7 +4751,7 @@ impl Page {
         }
         let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
         let inline_help = !self.is_wrapped_help(row) && (!row.desc.is_empty() || self.scope_notes.contains_key(&row.key));
-        let x = left + p.measure(Face::Ui, 13.5, &row.label).ceil() + rd::TAG_GAP;
+        let x = left + p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label).ceil() + rd::TAG_GAP;
         let y = rect.cy() - if inline_help { 7.5 } else { 0.0 };
         let right = match self.form_index(i).map(|fi| self.form.control_rect(fi)).filter(|c| c.w > 0.0) {
             Some(c) => c.x - rd::TAG_GAP,
@@ -4764,7 +4780,7 @@ impl Page {
         let x = block.x + left;
         let w = (block.right() - pad - x).max(1.0);
         let wrap = mdshared_ui::gfx::Wrap::Anywhere;
-        let mut h = p.paragraph_height_wrapped(Face::Ui, 13.0, w, &row.label, wrap);
+        let mut h = p.paragraph_height_wrapped(rd::LABEL_FACE, rd::LABEL_SIZE, w, &row.label, wrap);
         if !row.desc.is_empty() {
             let size = if row.kind == "wrapped-label" { 13.0 } else { 12.0 };
             h += 3.0 + p.paragraph_height_wrapped(Face::Ui, size, w, &row.desc, wrap);
@@ -5017,10 +5033,14 @@ impl Page {
                 let ink = if note == vacation::INVALID_FORWARD { super::tokens::danger_ink(pal) } else { ink };
                 p.paragraph_wrapped(Face::Ui, size, x, y, width, &self.wrapped_help(data), ink, wrap);
             } else {
-                p.paragraph_wrapped(Face::Ui, size, x, y, width, &row.label, ink, wrap);
+                // a label standing above its control in the rows' label face; a note in the text face
+                let face = if matches!(row.kind.as_str(), "wrapped-label" | "wrapped-memory" | "wrapped-above") { rd::LABEL_FACE } else { Face::Ui };
+                let size = if face == rd::LABEL_FACE { rd::LABEL_SIZE } else { size };
+                p.paragraph_wrapped(face, size, x, y, width, &row.label, ink, wrap);
             }
             if !row.desc.is_empty() {
-                let height = p.paragraph_height_wrapped(Face::Ui, size, width, &row.label, wrap);
+                let label_face = if matches!(row.kind.as_str(), "wrapped-label" | "wrapped-memory" | "wrapped-above") { rd::LABEL_FACE } else { Face::Ui };
+                let height = p.paragraph_height_wrapped(label_face, if label_face == rd::LABEL_FACE { rd::LABEL_SIZE } else { size }, width, &row.label, wrap);
                 let (size, ink) = if row.kind == "wrapped-label" { (13.0, label_ink) } else { (12.0, pal.muted) };
                 p.paragraph_wrapped(Face::Ui, size, x, y + height + 3.0, width, &row.desc, ink, wrap);
             }
@@ -7488,7 +7508,7 @@ mod tests {
                 let column = page.form.column_rect();
                 let side = control.x - column.x - 26.0;
                 let Row::Text { label, .. } = &page.form.rows()[form_row] else { panic!("{key} is not editable") };
-                let fits_inline = label == caption && p.measure(Face::Ui, 13.5, caption) <= side;
+                let fits_inline = label == caption && p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, caption) <= side;
                 let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == caption)
                     .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
                 if !(fits_inline || stacked) || control.x < column.x || control.right() > column.right() {
@@ -7545,7 +7565,7 @@ mod tests {
                         let header = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == *label)
                             .filter(|&i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
                         let stacked = header.is_some();
-                        if (!stacked && p.measure(Face::Ui, 13.5, label) > side) || control.x < column.x || control.right() > column.right() {
+                        if (!stacked && p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, label) > side) || control.x < column.x || control.right() > column.right() {
                             failures.push(format!("{key} at {w}px / {size}: clipped label or control ({control:?})"));
                         }
                         if !page.form.is_segmented(i) {
@@ -7608,7 +7628,7 @@ mod tests {
                         let side = control.x - column.x - 26.0;
                         let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == *label)
                             .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
-                        assert!(stacked || p.measure(Face::Ui, 13.5, label) <= side,
+                        assert!(stacked || p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, label) <= side,
                             "{key} at {win_w}x{win_h} {scale_label} dark={dark}: label {label:?} overlaps control {control:?} (side={side})");
                         if !page.form.is_segmented(fi) {
                             for option in &page.rows[row].options {
@@ -8237,7 +8257,7 @@ mod tests {
             assert!(top >= page.row_rect_of(first).unwrap().y && top + h <= control.y, "{}: the label ends above its control", row.key);
         } else {
             let room = control.x - rect.x - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0;
-            assert!(p.measure(Face::Ui, 13.5, &row.label) <= room + 0.5, "{}: the label fits beside its control", row.key);
+            assert!(p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label) <= room + 0.5, "{}: the label fits beside its control", row.key);
         }
         let help = page.wrapped_help(row);
         if help.is_empty() { return; }
@@ -8794,7 +8814,7 @@ b@x.org
         // the label is beside the drop-down exactly when it fits there (measured, not assumed)
         let row = page.row_rect_of(i).unwrap();
         let control = page.form.control_rect(page.form_index(i).unwrap());
-        let label_w = Painter::new(&mut mdshared_text::Bitmap::new(8, 8), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
+        let label_w = Painter::new(&mut mdshared_text::Bitmap::new(8, 8), &mut gfx, 1.0).measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &page.rows[i].label);
         let side = row.w - control.w - 42.0;
         let stacked = layout.is_some_and(|l| l.label_rows > 0);
         if label_w + 2.0 < side { assert!(!stacked, "label {label_w} fits beside the drop-down ({side} px) but is stacked"); }
@@ -9291,7 +9311,7 @@ b@x.org
                 keys.iter().map(|key| {
                     let i = page.row_by_key(tab, key).unwrap_or_else(|| panic!("missing {tab}/{key}"));
                     let rect = page.row_rect_of(i).unwrap();
-                    let label_w = p.measure(Face::Ui, 13.5, &page.rows[i].label);
+                    let label_w = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &page.rows[i].label);
                     let label_end = rect.x + 14.0 + label_w;
                     let has_inline_help = !page.is_wrapped_help(&page.rows[i])
                         && (!page.rows[i].desc.is_empty() || page.scope_notes.contains_key(*key));
@@ -9432,7 +9452,7 @@ b@x.org
                         assert!(page.is_wrapped_help(row) || width <= control - rect.x - 26.0 || help.is_empty(),
                             "{case}: {} help is {width} px beside a control at {control}", row.label);
                         // the label too: it wraps above its control instead of ending in an ellipsis
-                        let label = Painter::new(&mut bmp, &mut gfx, 1.0).measure(Face::Ui, 13.5, &row.label);
+                        let label = Painter::new(&mut bmp, &mut gfx, 1.0).measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label);
                         let badge = if look_pages::advanced(row) { 80.0 } else { 0.0 };
                         let wrapped = page.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0);
                         assert!(wrapped || label + badge <= control - rect.x - 22.0 || control <= rect.x,
@@ -9475,7 +9495,7 @@ b@x.org
             let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
             page.draw_page(&mut p, &pal, Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
             let spots: Vec<_> = page.rows.iter().enumerate().filter(|(_, r)| look_pages::advanced(r) && r.kind != "section" && r.key != "menuShadow").map(|(i, r)| {
-                (r.label.clone(), page.row_rect_of(i).unwrap(), p.measure(Face::Ui, 13.5, &r.label))
+                (r.label.clone(), page.row_rect_of(i).unwrap(), p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &r.label))
             }).collect();
             assert!(!spots.is_empty() || tab == settings::page::APPEARANCE);
             for (label, rect, label_w) in spots {

@@ -620,7 +620,7 @@ impl Page {
                 draw_card_top_edge(p, pal, details_card, fill);
                 draw_card_bottom_edge(p, pal, details_card, fill);
                 let toggle = self.form_index(row).map(|i| self.form.control_rect(i)).unwrap_or_default();
-                let label_w = p.measure(Face::Ui, 13.5, &self.rows[row].label);
+                let label_w = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &self.rows[row].label);
                 let hint_w = p.measure(Face::Ui, small, REORDER_HINT);
                 let min_x = rect.x + 14.0 + label_w + 12.0;
                 let max_right = toggle.x - 10.0;
@@ -1000,7 +1000,7 @@ mod tests {
                 let caption = "Size (bytes)";
                 assert_eq!(page.rows[row].label, caption);
                 let column = page.form.column_rect();
-                let label_fits = painter.measure(Face::Ui, 13.5, caption) <= control.x - column.x - 26.0;
+                let label_fits = painter.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, caption) <= control.x - column.x - 26.0;
                 let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == caption)
                     .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
                 assert!(label_fits || stacked, "{w}px / {size}: the size label overlaps its input");
@@ -1412,7 +1412,7 @@ mod tests {
                     let title_w = p.measure(Face::Semibold, base_text + 1.0, &title_text);
                     let new_text_w = p.measure(Face::Semibold, base_text, Action::New.title());
                     let code_text_w = p.measure(Face::Ui, base_text, Action::Code.title());
-                    let details_label_w = p.measure(Face::Ui, 13.5, &page.rows[details_i].label);
+                    let details_label_w = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &page.rows[details_i].label);
                     let hint_w = p.measure(Face::Ui, base_small, REORDER_HINT);
                     p.scale = 1.0;
 

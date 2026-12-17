@@ -398,7 +398,7 @@ pub(super) mod tests {
                 continue;
             }
             let label_end = r.x + mdshared_ui::settings::INLINE_CHILD_INDENT
-                + Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
+                + Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &page.rows[i].label);
             assert!(any(Rect::new(label_end + 9.0, r.cy() - 8.0, 12.0, 16.0), tag, 16), "{key} has its Advanced pill");
             assert!(!any(Rect::new(label_end + 2.0, r.cy() - 5.0, 4.0, 10.0), tag, 8), "{key}: the pill keeps clear of its label");
         }

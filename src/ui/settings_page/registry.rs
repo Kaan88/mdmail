@@ -21,10 +21,19 @@ pub(super) mod metrics {
     /// The room between the column and the page's right edge, and the scrollbar's lane in it.
     pub const RIGHT_INSET: f32 = 8.0;
     pub const SCROLLBAR_LANE: f32 = 14.0;
-    /// A row's padding above and below (`.rd-row { padding: 11px 14px; min-height: 48px }`): a
-    /// row with the form's 28 px control is 50 high, one with a help line 56.
+    /// A row's padding above and below, and its least height (`.rd-row { padding: 11px 14px;
+    /// min-height: 48px }`): a switch row is 48 high, a row with a 31 px control 53, one with a
+    /// help line 56.
     pub const ROW_PAD_Y: f32 = 11.0;
     pub const ROW_PAD_Y_HELP: f32 = 11.0;
+    pub const ROW_MIN: f32 = 48.0;
+    /// A row's control: drop-downs, segments, fields and buttons (`select, .r3-field
+    /// { min-height: 31px }`), and a field's default width (`.r3-field { width: min(210px, 100%) }`).
+    pub const CONTROL_H: f32 = 31.0;
+    pub const FIELD_W: f32 = 210.0;
+    /// A row's label: 13 px semibold (`.rd-row > .l > b`), beside its control or above it.
+    pub const LABEL_FACE: mdshared_ui::gfx::Face = mdshared_ui::gfx::Face::Semibold;
+    pub const LABEL_SIZE: f32 = 13.0;
     /// The toolkit's least row (a note row holds one line in it).
     const LEAST_ROW: f32 = 34.0;
     /// The toolkit's label line in a row.
@@ -32,9 +41,9 @@ pub(super) mod metrics {
     /// A note row's height (the rows a wrapped label or help paragraph takes): the label line
     /// and the row padding, at least the toolkit's least row.
     pub const NOTE_ROW: f32 = if 2.0 * ROW_PAD_Y + LABEL_LINE > LEAST_ROW { 2.0 * ROW_PAD_Y + LABEL_LINE } else { LEAST_ROW };
-    /// A plain row with a control of the form's (28 px) and a row with a help line.
-    pub const CONTROL_ROW: f32 = 2.0 * ROW_PAD_Y + 28.0;
-    pub const HELP_ROW: f32 = 2.0 * ROW_PAD_Y_HELP + 34.0;
+    /// A plain row with a control and a row with a help line.
+    pub const CONTROL_ROW: f32 = if 2.0 * ROW_PAD_Y + CONTROL_H > ROW_MIN { 2.0 * ROW_PAD_Y + CONTROL_H } else { ROW_MIN };
+    pub const HELP_ROW: f32 = if 2.0 * ROW_PAD_Y_HELP + 34.0 > ROW_MIN { 2.0 * ROW_PAD_Y_HELP + 34.0 } else { ROW_MIN };
     /// A section heading: a 16 px icon, 8 px, then the 14 px semibold title on a 19 px line
     /// (`.rd-sec > header h2 { gap: 8px }`).
     pub const HEADING_ICON: f32 = 16.0;
@@ -49,11 +58,12 @@ pub(super) mod metrics {
     pub const TAG_RADIUS: f32 = 4.0;
     pub const TAG_TINT: f32 = 0.12;
     pub const TAG_GAP: f32 = 8.0;
-    /// Every switch a page draws itself is the form's (the toolkit's form switch).
-    pub const SWITCH_W: f32 = mdshared_ui::toggle::TOGGLE_W;
-    pub const SWITCH_H: f32 = mdshared_ui::toggle::TOGGLE_H;
-    /// Every button a page draws in its rows is as high as the form's own (28 px).
-    pub const INLINE_BUTTON_H: f32 = 28.0;
+    /// Every switch, the form's and those a page draws itself (`.r3-switch { width: 34px;
+    /// height: 18px }`).
+    pub const SWITCH_W: f32 = 34.0;
+    pub const SWITCH_H: f32 = 18.0;
+    /// Every button a page draws in its rows is as high as the form's own.
+    pub const INLINE_BUTTON_H: f32 = CONTROL_H;
     /// A drop-down's least width (kit `.set-row .ctl .dropdown { min-width: 200px }`).
     pub const DROPDOWN_MIN: f32 = 200.0;
     /// The most of a row's inside its control takes (`.rd-row > .c { max-width: 52% }`).
@@ -467,6 +477,5 @@ mod tests {
             assert_eq!(s.column, metrics::COLUMN, "{}", s.id);
         }
         assert_eq!(metrics::COLUMN, 796.0 - 2.0 * 26.0);
-        assert!(metrics::CONTROL_ROW >= 48.0, "a row is at least 48 px high");
     }
 }

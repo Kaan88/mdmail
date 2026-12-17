@@ -474,7 +474,7 @@ mod tests {
                             let room = control.x - rect.x - left - LABEL_GAP;
                             let layout = page.wrapped_for_row(row);
                             if layout.is_none_or(|l| l.label_rows == 0) && control.w > 0.0 {
-                                let label = mp.measure(Face::Ui, 13.5, &row.label);
+                                let label = mp.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label);
                                 assert!(label <= room + 0.5, "{case}: label of {} is {label} px in {room} px", row.key);
                             }
                             let help = if matches!(row.kind.as_str(), "button" | "details") { action_help(row) } else { page.wrapped_help(row) };

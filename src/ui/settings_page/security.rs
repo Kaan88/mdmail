@@ -158,7 +158,7 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             let w = (control.x - row.x - 43.0).max(0.0);
             let (value_y, desc_y) = if stacked { (row.cy() - 8.0, row.cy() + 8.0) } else { (row.cy(), row.cy() + 15.0) };
             p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 19.0, if stacked { value_y } else { row.cy() - 15.0 }, green);
-            if !stacked { p.text(Face::Semibold, 13.5, row.x + 35.0, row.cy() - 15.0, &data.label, green, w); }
+            if !stacked { p.text(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, row.x + 35.0, row.cy() - 15.0, &data.label, green, w); }
             p.text(Face::Mono, 13.0, row.x + 35.0, value_y, &data.text, pal.text, w);
             p.text(Face::Ui, 11.5, row.x + 35.0, desc_y, &data.desc, pal.muted, w);
         } else if credential_panel(&data.key) || matches!(data.key.as_str(), "server.sec.secret.copy" | "server.sec.secret.done") {

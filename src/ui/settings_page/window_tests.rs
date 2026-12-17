@@ -9,8 +9,8 @@ use mdshared_ui::gfx::Gfx;
 
 /// The window sizes the checks run at.
 pub(super) const WINDOWS: [(u32, u32); 2] = [(520, 480), (1280, 800)];
-/// The text sizes the checks run at (100% and 150%).
-pub(super) const TEXT_SIZES: [&str; 2] = ["medium", "xx-large"];
+/// The text sizes the checks run at (100%, 150% and 200%).
+pub(super) const TEXT_SIZES: [&str; 3] = ["medium", "xx-large", "huge"];
 
 /// The window's metrics at text size `font` (`fontSize`), as `Metrics::apply_readability` makes them.
 pub(super) fn window_metrics(font: &str) -> Metrics {
@@ -83,21 +83,27 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx) -> Vec<String> {
         // a key field's Show word and Test connection button follow its box in the row
         let suffix = page.form.slot_rect(fi, Slot::Button);
         let right = if suffix.w > 0.0 { ctrl.right().max(suffix.right()) } else { ctrl.right() };
-        if ctrl.x < rect.x + pad - 0.5 || right > rect.right() - pad + 0.5 {
+        // (a button whose caption alone is wider than its row's insides, at 200% text in the
+        // smallest window, cannot fit in any arrangement: the form's buttons do not wrap their
+        // caption; listed in GAPS)
+        let caption_too_wide = matches!(form_row, Row::Action { .. }) && ctrl.w > rect.w - 2.0 * pad;
+        if !caption_too_wide && (ctrl.x < rect.x + pad - 0.5 || right > rect.right() - pad + 0.5) {
             out.push(format!("{what}: control {ctrl:?} leaves its card's padding {rect:?}"));
         }
         // cards and headings the page paints itself, over the form's label, with their own fit:
         // only the label check is theirs (their buttons and menus are checked above)
         if matches!(row.kind.as_str(), "account-card" | "calendar-heading" | "calendar-days" | "calendar-card" | "folder-card" | "tag-card") { continue; }
-        // a filter's card paints its own name over its row (`draw_filter_card`)
-        if row.kind == "rule" { continue; }
+        // a filter's card paints its own name over its row (`draw_filter_card`), and the filter
+        // list's toolbar its own title and buttons, measured there (`ToolbarMetrics`)
+        if row.kind == "rule" || (page.tab_id() == settings::page::FILTERS && matches!(row.key.as_str(), super::filters::NEW | "server.rule.toolbar")) { continue; }
         if label.trim().is_empty() { continue; }
         let child = catalog::dependency(&row.key).is_some();
         let label_x = rect.x + if child { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
         let pill = page.form.slot_rect(fi, Slot::Pill);
-        let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
+        // Out of office's Active/Off badge before its switch takes the label's room too
+        let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 } + super::vacation::status_badge_room(&mut p, row);
         let room = ctrl.x - 12.0 - label_x - pill_room;
-        let need = p.measure(Face::Ui, 13.5, label) + page.advanced_tag_room(&mut p, row);
+        let need = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, label) + page.advanced_tag_room(&mut p, row);
         if need > room + 0.5 {
             out.push(format!("{what}: label needs {need:.0} px, has {room:.0} beside {ctrl:?}"));
         }
@@ -327,6 +333,15 @@ fn advanced_off_hides_settings_by_key_not_by_their_words() {
 
 /// Scrolls `page` (drawn in the window) until row `i` is wholly in view, drawing it again.
 fn scroll_into_view(page: &mut Page, bmp: &mut mdshared_text::Bitmap, gfx: &mut Gfx, w: u32, h: u32, pal: &Palette, m: &Metrics, i: usize) {
+    // a header that scrolls with the rows makes way first when the rows have no room for the
+    // row (200% text in the smallest window), as the pointer's wheel does
+    if let (Some(r), true) = (page.row_rect_of(i), page.form_heading.together.is_some()) {
+        let body = page.form.body_rect();
+        if r.h > body.h {
+            page.wheel(body.cx(), body.cy(), 10_000.0);
+            paint_in_window(page, bmp, gfx, w, h, pal, m);
+        }
+    }
     for _ in 0..60 {
         let (Some(r), body) = (page.row_rect_of(i), page.form.body_rect()) else { return };
         if r.y >= body.y && r.bottom() <= body.bottom() { return; }
@@ -1290,7 +1305,7 @@ fn an_api_key_field_and_its_test_button_stay_in_their_card() {
     let mut failures = Vec::new();
     let mut keys = 0;
     for (w, h) in WINDOWS {
-        for font in TEXT_SIZES.into_iter().chain(["huge"]) {
+        for font in TEXT_SIZES {
             let m = window_metrics(font);
             let mut page = ai_connections_page();
             draw_in_window(&mut page, &mut gfx, w, h, false, &m);
@@ -1526,11 +1541,23 @@ fn every_row_follows_the_one_row_rule_on_every_page() {
                     if ctrl.h <= 0.0 || rect.h <= 0.0 { continue; }
                     // the toolkit's theme pictures are a row of their own measure
                     if ctrl.h > 40.0 { continue; }
+                    let what = format!("{tab} {w}x{h} {font}: row {fi} ({:?})", page.form_row_index(id).map(|i| page.rows[i].key.as_str()));
                     if rect.h + 0.5 < ctrl.h + 2.0 * super::rd::ROW_PAD_Y {
-                        failures.push(format!("{tab} {w}x{h} {font}: row {fi} is {} high for a {} px control", rect.h, ctrl.h));
+                        failures.push(format!("{what} is {} high for a {} px control", rect.h, ctrl.h));
                     }
-                    if ctrl.h >= 28.0 && rect.h + 0.5 < super::rd::CONTROL_ROW {
-                        failures.push(format!("{tab} {w}x{h} {font}: row {fi} is {} high, under {}", rect.h, super::rd::CONTROL_ROW));
+                    // every row with a control, a switch row too, at least 48 high
+                    if rect.h + 0.5 < super::rd::ROW_MIN {
+                        failures.push(format!("{what} is {} high, under {}", rect.h, super::rd::ROW_MIN));
+                    }
+                    // the controls as round 3 draws them: a 34×18 switch, 31 px drop-downs,
+                    // segments, fields and buttons (a model's check box is its own)
+                    let checkbox = page.form_row_index(id).is_some_and(|i| matches!(page.rows[i].kind.as_str(), "model" | "account-folder"));
+                    match row {
+                        Row::Toggle { .. } if !checkbox && ((ctrl.w - super::rd::SWITCH_W).abs() > 0.5 || (ctrl.h - super::rd::SWITCH_H).abs() > 0.5) =>
+                            failures.push(format!("{what}: switch {ctrl:?}, not {}x{}", super::rd::SWITCH_W, super::rd::SWITCH_H)),
+                        Row::Choice { .. } | Row::Text { .. } | Row::Action { .. } if (ctrl.h - super::rd::CONTROL_H).abs() > 0.5 =>
+                            failures.push(format!("{what}: control {} high, not {}", ctrl.h, super::rd::CONTROL_H)),
+                        _ => {}
                     }
                 }
             }
@@ -1721,4 +1748,56 @@ fn the_address_tag_characters_advanced_section_keeps_its_tag() {
                 "{w}x{h} {font}: My other addresses has its Advanced tag");
         }
     }
+}
+
+/// Round 2 review: a row's label is drawn in round 3's face, 13 px semibold: the ink of
+/// General's "Date format" label ends where that face's measure ends it (not the form's former
+/// 13.5 px regular), and a text field is 210 px wide.
+#[test]
+fn row_labels_take_the_round_three_face_and_fields_their_width() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let m = window_metrics("medium");
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    let mut page = white_boxes_fixture_page(settings::page::GENERAL);
+    let bmp = draw_in_window(&mut page, &mut gfx, 1280, 800, false, &m);
+    let mut scratch = mdshared_text::Bitmap::new(1, 1);
+    let mut p = Painter::new(&mut scratch, &mut gfx, 1.0);
+    // the label the two faces measure farthest apart
+    let i = (0..page.rows.len()).filter(|&i| matches!(page.rows[i].kind.as_str(), "select" | "toggle") && page.row_rect_of(i).is_some())
+        .max_by(|&a, &b| {
+            let d = |i: usize, p: &mut Painter| (p.measure(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, &page.rows[i].label) - p.measure(Face::Ui, 13.5, &page.rows[i].label)).abs();
+            d(a, &mut p).total_cmp(&d(b, &mut p))
+        }).unwrap();
+    let rect = page.row_rect_of(i).unwrap();
+    let label = &page.rows[i].label;
+    let want = p.measure(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, label);
+    let old = p.measure(Face::Ui, 13.5, label);
+    // the label's dark ink on its line (above the help line), against the same words painted
+    // in each face: a semibold label has the weight of the first
+    let dark = |bmp: &mdshared_text::Bitmap, w: u32, r: Rect| -> usize {
+        (r.y as u32..r.bottom() as u32).flat_map(|y| (r.x as u32..r.right() as u32).map(move |x| (x, y))).filter(|&(x, y)| {
+            let k = ((y * w + x) * 4) as usize;
+            (0..3).all(|c| [bmp.pixels[k + 2], bmp.pixels[k + 1], bmp.pixels[k]][c].abs_diff(pal.text[c]) <= 40)
+        }).count()
+    };
+    let x0 = rect.x + mdshared_ui::settings::INLINE_ROW_PAD_X;
+    let drawn = dark(&bmp, 1280, Rect::new(x0, rect.y + 2.0, want.max(old) + 6.0, 27.0));
+    let painted = |face: Face, size: f32, gfx: &mut mdshared_ui::gfx::Gfx| {
+        let mut b = mdshared_text::Bitmap::new(400, 40);
+        b.clear(card_fill(&pal));
+        Painter::new(&mut b, gfx, 1.0).text(face, size, 10.0, 20.0, label, pal.text, 380.0);
+        dark(&b, 400, Rect::new(0.0, 0.0, 400.0, 40.0))
+    };
+    let semibold = painted(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, &mut gfx);
+    let regular = painted(Face::Ui, 13.5, &mut gfx);
+    assert!(semibold.abs_diff(regular) > 4, "the two faces' weights differ ({semibold} / {regular})");
+    assert!(drawn.abs_diff(semibold) < drawn.abs_diff(regular), "{label:?}: {drawn} dark pixels, 13 px semibold {semibold}, 13.5 regular {regular}");
+    let _ = want;
+    // a field: round 3's 210 px
+    let mut page = white_boxes_fixture_page(settings::page::ACCOUNT);
+    draw_in_window(&mut page, &mut gfx, 1280, 800, false, &m);
+    let f = page.rows.iter().position(|r| r.kind == "text").expect("a text field");
+    let field = page.form.control_rect(page.form_index(f).unwrap());
+    assert!((field.w - super::rd::FIELD_W).abs() <= 0.5, "field {field:?}, not {} wide", super::rd::FIELD_W);
 }

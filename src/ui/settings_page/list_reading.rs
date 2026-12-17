@@ -151,7 +151,7 @@ mod tests {
                             let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { mdshared_ui::settings::INLINE_ROW_PAD_X };
                             let room = control.x - rect.x - left - 6.0;
                             let layout = page.wrapped_for_row(row);
-                            let label = mp.measure(Face::Ui, 13.5, &row.label);
+                            let label = mp.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label);
                             if row.kind == "toggle" && label > room + 0.5 {
                                 // as on every page: a label too long for its switch's row stands above the switch
                                 let l = layout.unwrap_or_else(|| panic!("{case}: {} is cut short", row.key));
@@ -218,7 +218,7 @@ mod tests {
         // font turns the segments into a drop-down, which leaves the label its room); never cut
         let i = page.row_by_key(settings::page::READING, "mailAttachmentAction").unwrap();
         let (row, control) = { let fi = page.form_index(i).unwrap(); (page.form.rect_of_row(fi), page.form.control_rect(fi)) };
-        let label = Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
+        let label = Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &page.rows[i].label);
         let beside = label + crate::ui::settings_page::LABEL_GAP <= control.x - row.x - mdshared_ui::settings::INLINE_ROW_PAD_X;
         let stacked = page.wrapped_for("mailAttachmentAction").is_some_and(|l| l.label_rows > 0);
         assert!(stacked || (beside && !page.form.is_segmented(page.form_index(i).unwrap())), "narrow: the label goes above its choice or fits beside its drop-down");

@@ -5,7 +5,8 @@ use crate::server_settings::{Cache, VACATION_DRAFT_FIRST, row, sel, vac_current,
 use crate::rte::{html, layout, model};
 
 // Empty in-card note rows reserve vertical space inside the section's white box.
-const SPACE_HEIGHT: f32 = 34.0;
+/// A note row's height, as the form makes it (`registry::metrics`).
+const SPACE_HEIGHT: f32 = super::rd::NOTE_ROW;
 const PREVIEW_INSET: f32 = 14.0;
 const PREVIEW_TEXT_PAD: f32 = 12.0;
 
@@ -162,8 +163,11 @@ impl Preview {
 
     fn draw(&self, p: &mut Painter, pal: &Palette, frame: Rect, size: f32) {
         p.frame(frame, 6.0, pal.pane, pal.line);
-        p.text(Face::Ui, size - 2.0, frame.x + 12.0, frame.y + 16.0, "Subject", pal.muted, 45.0);
-        p.text(Face::Semibold, size, frame.x + 62.0, frame.y + 16.0, &self.subject, pal.text, (frame.w - 74.0).max(0.0));
+        // the word measured, the subject after it
+        let word = p.measure(Face::Ui, size - 2.0, "Subject").ceil();
+        p.text(Face::Ui, size - 2.0, frame.x + 12.0, frame.y + 16.0, "Subject", pal.muted, word);
+        let x = frame.x + 12.0 + word + 8.0;
+        p.text(Face::Semibold, size, x, frame.y + 16.0, &self.subject, pal.text, (frame.right() - 12.0 - x).max(0.0));
         p.fill(Rect::new(frame.x + 12.0, frame.y + 32.0, (frame.w - 24.0).max(0.0), 1.0), pal.line);
         let Some(doc) = &self.doc else { return };
         let x = frame.x + PREVIEW_TEXT_PAD;
@@ -475,7 +479,10 @@ impl Page {
                         p.text(Face::Ui, 13.0, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
                     }
                     if self.forward_draft(row).is_some() {
-                        draw_badge(p, Rect::new(left.x + 72.0, label_y - 9.0, 56.0, 17.0), pal.text,
+                        // after the label, measured
+                        let x = left.x + 3.0 + p.measure(Face::Ui, 13.0, &row.label).ceil() + 8.0;
+                        let w = badge_width(p, "Unsaved");
+                        draw_badge(p, Rect::new(x, label_y - 9.0, w, 17.0), pal.text,
                             super::super::tokens::warn_fill(pal.dark), "Unsaved");
                     }
                     if !wrapped {
@@ -489,8 +496,10 @@ impl Page {
             } else if matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) {
                 if let Some(control) = self.control_rect_of(i, None) {
                     let fill = if row.on { mdshared_ui::gfx::mix(card, super::super::tokens::SUCCESS, 0.24) } else { pal.field };
-                    draw_badge(p, Rect::new(control.x - 55.0, control.cy() - 9.0, 47.0, 18.0),
-                        pal.muted, fill, if row.on { "Active" } else { "Off" });
+                    // before the switch, in the room the label leaves it (`status_badge_room`)
+                    let text = if row.on { "Active" } else { "Off" };
+                    let w = badge_width(p, text);
+                    draw_badge(p, Rect::new(control.x - 8.0 - w, control.cy() - 9.0, w, 18.0), pal.muted, fill, text);
                 }
             } else if matches!(row.key.as_str(), SAVE_MESSAGE | SAVE_AND_SWITCH | DISCARD_MESSAGE) {
                 let panel = Rect::new(full.x + 1.0, full.y, (unsaved_left - full.x - 1.0).max(0.0), full.h);
@@ -510,9 +519,11 @@ impl Page {
                 }
                 if row.key == SAVE_MESSAGE {
                     p.text(Face::Semibold, 13.0, panel.x + 14.0, panel.cy() - 7.0, &row.label, pal.text, panel.w - 24.0);
-                    if panel.w >= 200.0 {
-                        draw_badge(p, Rect::new(panel.x + 129.0, panel.cy() - 16.0, 61.0, 18.0),
-                            pal.text, super::super::tokens::warn_fill(pal.dark), "Not saved");
+                    // after the label, measured, where it fits
+                    let x = panel.x + 14.0 + p.measure(Face::Semibold, 13.0, &row.label).ceil() + 8.0;
+                    let w = badge_width(p, "Not saved");
+                    if x + w <= panel.right() - 10.0 {
+                        draw_badge(p, Rect::new(x, panel.cy() - 16.0, w, 18.0), pal.text, super::super::tokens::warn_fill(pal.dark), "Not saved");
                     }
                 }
                 p.text(Face::Ui, 11.5, panel.x + 14.0, panel.cy() + 9.0, &row.desc, pal.muted, panel.w - 24.0);
@@ -576,6 +587,18 @@ fn draw_text(p: &mut Painter, pal: &Palette, r: Rect, size: f32, text: &str) {
 }
 
 
+
+/// A badge's width: its word (10.5 semibold) and 8 px either side.
+fn badge_width(p: &mut Painter, text: &str) -> f32 {
+    p.measure(Face::Semibold, 10.5, text).ceil() + 16.0
+}
+
+/// The room an automatic reply's or forwarding's Active/Off badge takes before its switch
+/// (its widest word and 8 px), which the row's label leaves it; 0 for other rows.
+pub(super) fn status_badge_room(p: &mut Painter, row: &SettingRow) -> f32 {
+    if !matches!(row.key.as_str(), REPLY_ON | FORWARD_ON) { return 0.0; }
+    badge_width(p, "Active").max(badge_width(p, "Off")) + 8.0
+}
 
 fn draw_badge(p: &mut Painter, rect: Rect, ink: [u8; 3], fill: [u8; 3], text: &str) {
     p.rbox(rect, rect.h * 0.5, fill);
