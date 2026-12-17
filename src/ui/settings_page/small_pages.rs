@@ -6,26 +6,11 @@ use super::catalog::StorageStatement;
 use crate::settings;
 use crate::ui_types::SettingRow;
 
-/// The pages this module belongs to.
-pub(super) fn handles(id: &str) -> bool {
-    matches!(id, settings::page::RECOVERY | settings::page::TROUBLESHOOTING | settings::page::ABOUT)
-}
-
 /// The line under the title. Recover and Troubleshooting only run actions, so theirs says which
 /// data they act on, not where settings are stored; About keeps the storage line.
 pub(super) fn statement(id: &str) -> Option<StorageStatement> {
-    let (icon, text) = match id {
-        settings::page::RECOVERY => (crate::ui::icons::CLOUD, "Recoverable items live in your mail server\u{2019}s archive."),
-        settings::page::TROUBLESHOOTING => (crate::ui::icons::MONITOR, "These actions work on this computer\u{2019}s cached data and settings."),
-        settings::page::ABOUT => (crate::ui::icons::MONITOR, "Kept on this computer."),
-        _ => return None,
-    };
+    let (icon, text) = super::registry::spec(id).statement?;
     Some(StorageStatement { icon, text: text.into() })
-}
-
-/// How far a wrapped name sits lower in its rows, so it stays close to the line and button it names.
-pub(super) fn label_nudge(id: &str, row: &SettingRow) -> f32 {
-    if handles(id) && row.kind == "wrapped-label" { 10.0 } else { 0.0 }
 }
 
 /// Why this session lacks page `id`, said where a search hit or a link opened it anyway: on
@@ -150,7 +135,7 @@ pub(super) mod tests {
                         // the control where the form laid it out, in view or scrolled away
                         // (`control_rect_of` is empty for a row out of view, which no label fits beside)
                         let control = page.form.control_rect(page.form_index(i).unwrap());
-                        let fits = painter.measure(Face::Ui, 13.5, &row.label).ceil() <= control.x - rect.x - pad - 12.0;
+                        let fits = painter.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label).ceil() <= control.x - rect.x - pad - 12.0;
                         let wrapped = page.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0);
                         assert!(fits || wrapped, "{case}: {:?} is cut short", row.label);
                     }

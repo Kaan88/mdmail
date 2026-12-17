@@ -5,7 +5,6 @@ use crate::ui::{icons, press::Press};
 use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::{Item, MarkedItem}, theme::Palette};
 use serde_json::Value;
 
-pub(super) const COLUMN: f32 = 720.0;
 pub(crate) const FOLDERS_HEADING: &str = "folders.your-folders";
 pub(crate) const TAGS_HEADING: &str = "folders.email-tags";
 pub(crate) const NEW_FOLDER: &str = "folders.new";
@@ -86,15 +85,6 @@ fn search_results(rows: &mut Vec<SettingRow>) {
             else { r.key.strip_prefix("server.folder.rename:").map(|id| (format!("folders.rename:{id}"), "Rename")) };
         if let Some((key, text)) = edit { *r = row("button", &key, &r.label, &r.desc, text); }
     }
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    // the roles' section, its role rows and an inline question about one of them, up to the next section
-    if let Some(roles) = rows.iter().position(|row| row.kind == "section" && row.key == ROLES_SECTION) {
-        let end = rows[roles + 1..].iter().position(|row| row.kind == "section").map_or(rows.len(), |n| roles + 1 + n);
-        rows.drain(roles..end);
-    }
-    rows.retain(|row| row.key != SCAN && !row.key.starts_with(ADOPT) && row.key != "folders.scan.status");
 }
 
 fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str) -> SettingRow {
@@ -587,11 +577,13 @@ impl Page {
         let clip = p.clip(body);
         let fill = card_fill(pal);
         for (index, row) in self.rows.iter().enumerate() {
-            let rect = self.form.rect_of_row(index);
+            // the form's row (a row the form leaves out has none)
+            let Some(fi) = self.form_index(index) else { continue };
+            let rect = self.form.rect_of_row(fi);
             if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
             if matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) {
                 let hover = self.folders_view.pointer.is_some_and(|(x, y)| rect.contains(x, y));
-                let control = self.form.slot_rect(index, if row.kind == FOLDER_CARD { Slot::Button } else { Slot::More });
+                let control = self.form.slot_rect(fi, if row.kind == FOLDER_CARD { Slot::Button } else { Slot::More });
                 let right = if control.w > 0.0 { control.x - 5.0 } else { rect.right() - 10.0 };
                 let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (right - rect.x - 1.0).max(0.0), rect.h - 2.0);
                 p.fill(left, if hover { pal.hover } else { fill });
@@ -656,11 +648,6 @@ impl Page {
                     p.rbox(dot, size, tags::dot_rgb(hue));
                     self.folders_view.hits.push((dot, format!("folders.swatch:{i}"), hue));
                 }
-            } else if row.key == SCAN {
-                self.draw_advanced_tag(p, pal, index);
-            } else if row.key == ROLES_SECTION {
-                let (x, y) = (rect.x + p.measure(Face::Semibold, 14.0, ROLES) + 8.0, rect.y + 9.5);
-                pill(p, pal, x, y, rect.right() - 12.0, "Advanced");
             }
         }
         p.restore(clip);

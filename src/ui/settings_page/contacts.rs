@@ -12,7 +12,6 @@ use mdshared_ui::theme::Palette;
 use serde_json::json;
 use std::collections::BTreeSet;
 
-pub(super) const COLUMN: f32 = 720.0;
 pub(crate) const CARDDAV: &str = "contacts.carddav";
 const NEW_BOOK: &str = "contacts.manage.newBook";
 const NEW_NAME: &str = "server.book.newname";
@@ -126,10 +125,6 @@ impl From<&str> for ActionError {
 
 fn row(kind: &str, key: &str, title: &str, help: &str, text: &str) -> SettingRow {
     row_of(kind, key.into(), title, help, text)
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|r| r.key != CARDDAV);
 }
 
 pub(crate) fn handles(key: &str) -> bool {
@@ -606,7 +601,6 @@ impl Page {
             if row.key == CONFIRM {
                 p.rbox(Rect::new(rect.x + 3.0, rect.y + 5.0, 2.0, rect.h - 10.0), 1.0, pal.danger);
             }
-            if row.key == CARDDAV { self.draw_advanced_tag(p, pal, i); }
         }
         p.restore(clip);
     }
@@ -856,5 +850,15 @@ mod tests {
             matches!(page.contacts_action(SAVE), Ok(Some(Write::Category(Change::Rename { old, new })))
             if old == "Family" && new == "Relatives")
         );
+    }
+}
+
+/// The action rows' icons, and the address-book actions unavailable while a change is saved.
+pub(super) fn decorate(page: &mut Page) {
+    let saving = page.contacts_view.saving();
+    for i in 0..page.rows.len() {
+        if !matches!(super::form_row(page.control_id(i), &page.rows[i]), Some(super::Row::Action { .. })) { continue; }
+        let id = page.control_id(i);
+        decorate_action(&mut page.form, id, &page.rows[i].key, saving);
     }
 }
