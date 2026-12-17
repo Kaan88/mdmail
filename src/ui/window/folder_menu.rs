@@ -109,10 +109,12 @@ pub enum Ask {
     /// the careful question, Cancel first and focused, as Troubleshooting's Reset.
     SettingsConfirm { key: String, title: String, body: String, action: &'static str, epoch: u64 },
     /// Closing or replacing a changed form no generic Save may commit (the password change,
-    /// two-step sign-in, turning on encryption at rest; `form`, by its commit): Discard, or
-    /// Keep editing first and focused, never Save. Its Discard goes on with the press `key`
-    /// (its Cancel, a new setup, another key picked), or with `leave` (leaving Settings or
-    /// quitting, and whether it was asked from any view). `epoch`: the security page's.
+    /// two-step sign-in, turning on encryption at rest; on leaving, quitting or changing
+    /// accounts a typed New app password or New API key too; `form`, by its commit): Discard,
+    /// or Keep editing first and focused, never Save. Its Discard goes on with the press `key`
+    /// (its Cancel, a new setup, another key picked), with `leave` (leaving Settings or
+    /// quitting, and whether it was asked from any view), or, `key` empty and no `leave`, with
+    /// the account change asked about (`dock`'s pending change). `epoch`: the security page's.
     SettingsDiscard { key: String, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64 },
     /// Out of office's Use template over a message with edits not saved (Replace, Cancel first
     /// and focused), for the reply of `account` as read then (`epoch`).
@@ -281,9 +283,6 @@ pub struct FolderUi {
     /// dialog's answer: when it goes through, an editor of the item deleted goes with it.
     pub(super) settings_job_deletes: Option<String>,
     pub(super) settings_after: Option<AfterSave>,
-    /// The leave question's Save creates a new app password or API key: shown once, so once it
-    /// is made Settings stays on it rather than going on (leaving forgets it).
-    pub(super) settings_secret_wait: bool,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
@@ -1204,13 +1203,16 @@ impl Shell {
             Ask::ClaudeExecutable(path) => ("Approve this Claude executable?".into(),
                 format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
             Ask::SettingsConfirm { title, body, action, .. } => (title.clone(), body.clone(), action),
-            Ask::SettingsDiscard { form, leave, .. } => {
+            Ask::SettingsDiscard { key, form, leave, .. } => {
                 let (title, body, _) = crate::server_settings::discard_only_words(&self.settings_cache(), form);
+                // a New app password or API key is never created on the way out
+                let done = if form.ends_with(".create") { "created" } else { "saved" };
                 let when = match leave {
-                    None => "",
-                    Some((SettingsLeave::Quit, _)) => " It is never saved when mdmail quits.",
-                    Some((SettingsLeave::Update, _)) => " It is never saved when mdmail restarts to update.",
-                    Some(_) => " It is never saved when you leave Settings.",
+                    None if key.is_empty() => format!(" It is never {done} when you change accounts."),
+                    None => String::new(),
+                    Some((SettingsLeave::Quit, _)) => format!(" It is never {done} when mdmail quits."),
+                    Some((SettingsLeave::Update, _)) => format!(" It is never {done} when mdmail restarts to update."),
+                    Some(_) => format!(" It is never {done} when you leave Settings."),
                 };
                 (title.into(), format!("{body}{when}"), "Discard")
             }

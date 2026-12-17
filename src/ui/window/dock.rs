@@ -580,15 +580,21 @@ impl Shell {
     }
 
     fn editor_change_prompt(&mut self, change: AccountChange) -> Result<Option<Ask>, &'static str> {
+        self.editor_change_next(change).map(Result::ok)
+    }
+
+    /// The question an account change asks first (the change then waits in `editor_change`),
+    /// or the change itself, back, when nothing is asked about.
+    fn editor_change_next(&mut self, change: AccountChange) -> Result<Result<Ask, AccountChange>, &'static str> {
         if matches!(&change, AccountChange::DuplicateEvent(..)) {
             let page = self.cal.page.as_ref();
             let editor = page.and_then(|p| p.editor.as_ref());
             if self.dock.editor_change.is_some() || page.is_some_and(|p| p.has_ask()) || editor.is_some_and(|e| e.busy) {
                 return Err("Finish editing the event before duplicating it.");
             }
-            if !editor.is_some_and(|e| e.has_unsaved_changes()) { return Ok(None); }
+            if !editor.is_some_and(|e| e.has_unsaved_changes()) { return Ok(Err(change)); }
             self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor: EditorKind::Calendar, change });
-            return Ok(Some(Ask::SaveEditor(EditorKind::Calendar)));
+            return Ok(Ok(Ask::SaveEditor(EditorKind::Calendar)));
         }
         self.settings_drop_foreign_drafts();
         self.settings_commit_typing();
@@ -613,12 +619,19 @@ impl Shell {
             EditorKind::Contact
         } else if calendar.and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.has_unsaved_changes()) {
             EditorKind::Calendar
+        } else if let Some(form) = self.settings_page.as_ref().and_then(|page| page.discard_only_unsaved()) {
+            // a changed password change, two-step form, encryption choice or New app password /
+            // API key is never saved on the way: Discard / Keep editing first, one at a time (its
+            // Discard asks again about what else is unsaved, `settings_discard_resume_account`)
+            let epoch = self.settings_cache().lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
+            self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor: EditorKind::Settings, change });
+            return Ok(Ok(Ask::SettingsDiscard { key: String::new(), form, leave: None, epoch }));
         } else if self.settings_page.as_ref().is_some_and(|page| page.has_unsaved()) {
             // Settings' drafts are this account's: asked here, never applied to the next one
             EditorKind::Settings
-        } else { return Ok(None); };
+        } else { return Ok(Err(change)); };
         self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor, change });
-        Ok(Some(if scope { Ask::DiscardCalendarScope } else { Ask::SaveEditor(editor) }))
+        Ok(Ok(if scope { Ask::DiscardCalendarScope } else { Ask::SaveEditor(editor) }))
     }
 
     /// Esc or Cancel on an editor with unsaved changes: Save, Discard or Cancel (the account-change question).
@@ -699,6 +712,37 @@ impl Shell {
             },
         }
         cx.request_redraw_all();
+    }
+
+    /// The account change's discard question (`Ask::SettingsDiscard` with no press and no
+    /// leave) was answered Keep editing, or the account changed meanwhile: the change is called off.
+    pub(super) fn settings_discard_drop_account(&mut self) {
+        if self.dock.editor_change.as_ref().is_some_and(|p| p.editor == EditorKind::Settings) { self.dock.editor_change = None; }
+    }
+
+    /// The account change's discard question was answered Discard: the change goes on, asking
+    /// first about what else is unsaved (another such form, the Save / Discard / Cancel question).
+    pub(super) fn settings_discard_resume_account(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some(change) = self.settings_discard_account_next() { self.resume_editor_change(cx, change); }
+    }
+
+    /// [`settings_discard_resume_account`](Self::settings_discard_resume_account) without the
+    /// window: the next question opened (the change waits on it), or the change to make now.
+    fn settings_discard_account_next(&mut self) -> Option<AccountChange> {
+        let pending = self.dock.editor_change.take()?;
+        if pending.editor != EditorKind::Settings || pending.source != self.editor_change_source() { return None; }
+        match self.editor_change_next(pending.change) {
+            Ok(Err(change)) => Some(change),
+            Ok(Ok(ask)) => {
+                self.menu = None;
+                self.ask_open(ask);
+                None
+            }
+            Err(message) => {
+                self.status = message.as_warning();
+                None
+            }
+        }
     }
 
     pub(super) fn editor_save_done(&mut self, cx: &mut Cx<'_, Msg>, editor: EditorKind, saved: bool) {
@@ -1401,6 +1445,60 @@ mod tests {
         other.settings_page.as_mut().unwrap().login = Some("someone-else@example.test".into());
         assert!(other.settings_may_leave(super::super::folder_menu::SettingsLeave::Rail(RailItem::Mail), false));
         assert!(!other.settings_page.as_ref().unwrap().has_unsaved());
+    }
+
+    /// Review round 7: switching accounts or signing out with a changed password change and a
+    /// typed New app password asks Discard / Keep editing about each, one at a time, before the
+    /// change (it dropped them without a word); Keep editing calls the change off, Discard goes
+    /// on with it, asking about the next. Nothing is ever created or sent.
+    #[test]
+    fn r7_an_account_change_asks_discard_or_keep_editing_about_discard_only_forms() {
+        let _scope = crate::settings::CacheScope::new();
+        for change in [|| AccountChange::Switch { login: "b@example.test".into(), message: None, settings_tab: None }, || AccountChange::SignOut] {
+            let mut shell = Shell::new(true);
+            shell.session = Session::Demo { account: 0 };
+            let mut page = crate::ui::settings_page::test_pages::ended_form("app password");
+            let cache = page.srv.clone().unwrap();
+            assert!(crate::server_settings::button("server.sec.pw.open", &cache).is_none());
+            for (field, value) in [("server.sec.app.desc", "Laptop"), ("server.sec.pw.cur", "old-secret"), ("server.sec.pw.new", "new-secret-1")] {
+                assert!(crate::server_settings::edit(field, &json!(value), &cache).is_none());
+            }
+            page.load();
+            page.login = Some(shell.rec_account());
+            shell.settings_page = Some(page);
+            shell.view = RailItem::Settings;
+            // Keep editing: the change is called off, the forms as typed
+            let ask = shell.editor_change_prompt(change()).expect("asked").expect("a question");
+            let Ask::SettingsDiscard { key, form, leave, epoch } = ask.clone() else { panic!("{ask:?}") };
+            assert_eq!((key.as_str(), form, &leave), ("", "server.sec.pw.change", &None));
+            let (_, body, _) = shell.ask_words(&ask);
+            assert!(body.ends_with("It is never saved when you change accounts."), "{body}");
+            assert_eq!(shell.settings_discard_answered(&key, form, leave, epoch, false), super::super::settings_view::DiscardNext::Nothing);
+            assert!(shell.dock.editor_change.is_none(), "called off");
+            assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some("server.sec.pw.change"), "kept");
+            // Discard: each in turn, then the change
+            let mut asked = vec![];
+            let mut ask = shell.editor_change_prompt(change()).expect("asked");
+            let made = loop {
+                let Some(Ask::SettingsDiscard { key, form, leave, epoch }) = ask.take() else { panic!("{ask:?}") };
+                asked.push(form);
+                if form == "server.sec.app.create" {
+                    let (_, body, _) = shell.ask_words(&Ask::SettingsDiscard { key: key.clone(), form, leave: leave.clone(), epoch });
+                    assert!(body.contains("No app password is created.") && body.ends_with("It is never created when you change accounts."), "{body}");
+                }
+                assert_eq!(shell.settings_discard_answered(&key, form, leave, epoch, true), super::super::settings_view::DiscardNext::Account);
+                match shell.settings_discard_account_next() {
+                    Some(change) => break change,
+                    None => ask = shell.fm.ask.take(),
+                }
+            };
+            assert!(matches!(made, AccountChange::Switch { .. } | AccountChange::SignOut));
+            assert_eq!(asked, ["server.sec.pw.change", "server.sec.app.create"]);
+            assert!(shell.dock.editor_change.is_none());
+            let k = cache.lock().unwrap();
+            assert!(!k.sec.busy && k.sec.shown.is_none() && k.sec.app_desc.is_empty() && k.sec.pw_new.is_empty(), "nothing created or sent");
+            assert_eq!(shell.fm.settings_writes, 0);
+        }
     }
 
     #[test]

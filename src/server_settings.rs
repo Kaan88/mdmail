@@ -331,15 +331,26 @@ pub fn discard_only_replaced_by(cache: &Shared, key: &str) -> Option<&'static st
     crate::security::discard_only_changed(&k.sec, form).then_some(form)
 }
 
-/// The first discard-only form that is changed (leaving Settings or quitting asks about it
-/// with Discard / Keep editing: none of them is ever in [`unsaved_forms`], whose Save the
-/// leave question presses).
+/// The first form leaving Settings, quitting or changing accounts asks Discard / Keep editing
+/// about (`security::LEAVE_DISCARD_ONLY`: the discard-only forms, then a typed New app password
+/// or New API key): none of them is ever in [`unsaved_forms`], whose Save the leave question
+/// presses, so leaving never changes a password, turns on encryption or creates a secret.
 pub fn discard_only_unsaved(cache: &Shared) -> Option<&'static str> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    crate::security::DISCARD_ONLY.into_iter().find(|form| crate::security::discard_only_changed(&k.sec, form))
+    crate::security::LEAVE_DISCARD_ONLY.into_iter().find(|form| crate::security::discard_only_changed(&k.sec, form))
 }
 
-/// The asked Discard of discard-only form `form`: closed, what was typed cleared.
+/// Whether form `save` (its Save, as [`unsaved_forms`] or [`form_replaced_by`] names it) still
+/// holds typing its Save has not sent: a New app password or New API key too, whose own Cancel
+/// asks Save / Discard / Cancel although no leave question saves it.
+pub fn form_unsaved(cache: &Shared, save: &str) -> bool {
+    if let Some((kind, _, _)) = CREDENTIAL_FORMS.into_iter().find(|(_, _, create)| *create == save) {
+        return crate::security::credential_changed(&cache.lock().unwrap_or_else(|e| e.into_inner()).sec, kind);
+    }
+    unsaved_forms(cache).iter().any(|f| f.save == save)
+}
+
+/// The asked Discard of a form [`discard_only_unsaved`] names: closed, what was typed cleared.
 pub fn discard_only_form(cache: &Shared, form: &str) {
     crate::security::discard_only(&mut cache.lock().unwrap_or_else(|e| e.into_inner()).sec, form);
 }
@@ -2449,10 +2460,10 @@ pub struct UnsavedForm { pub page: &'static str, pub save: &'static str, pub lab
 
 /// What the server pages hold that their own Save has not sent yet: the out-of-office message
 /// (subject and text), a reply change not written, a typed forwarding address, the address
-/// form, the email template form, a masked address's description or a new one, and a typed
-/// New app password or New API key. Only what the cache holds for the account shown; a form
-/// whose save is on its way is not counted. The password change, two-step sign-in and turning
-/// on encryption are never here: no generic Save may commit them ([`discard_only_unsaved`]).
+/// form, the email template form, and a masked address's description or a new one. Only what
+/// the cache holds for the account shown; a form whose save is on its way is not counted. The
+/// password change, two-step sign-in, turning on encryption and a typed New app password or New
+/// API key are never here: no generic Save may commit them ([`discard_only_unsaved`]).
 pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = vec![];
@@ -2490,11 +2501,6 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if masked_create_unsaved(&k) {
         out.push(UnsavedForm { page: crate::settings::page::SECURITY, save: MASKED_CREATE, label: "New masked address" });
     }
-    for ((kind, _, save), label) in CREDENTIAL_FORMS.into_iter().zip(["New app password", "New API key"]) {
-        if crate::security::credential_changed(&k.sec, kind) {
-            out.push(UnsavedForm { page: crate::settings::page::SECURITY, save, label });
-        }
-    }
     out
 }
 
@@ -2521,8 +2527,8 @@ pub fn discard_form(cache: &Shared, save: &str) {
     }
 }
 
-/// Drops what [`unsaved_forms`] reports (the asked Discard, or an account change). A form being
-/// saved is left to its answer.
+/// Drops what [`unsaved_forms`] reports, and a typed New app password or New API key (the asked
+/// Discard, or an account change). A form being saved is left to its answer.
 pub fn discard_unsaved(cache: &Shared) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     k.sec.discard_own_client();

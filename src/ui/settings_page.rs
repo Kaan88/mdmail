@@ -1631,7 +1631,7 @@ impl Page {
         match target {
             InlineEditorTarget::CloseLines(_) => self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none()),
             InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => self.srv.as_ref()
-                .is_some_and(|c| crate::server_settings::unsaved_forms(c).iter().any(|f| f.save == *save)),
+                .is_some_and(|c| crate::server_settings::form_unsaved(c, save)),
             _ => self.inline_editor_dirty(),
         }
     }
@@ -1703,7 +1703,8 @@ impl Page {
         crate::server_settings::discard_only_replaced_by(self.srv.as_ref()?, key)
     }
 
-    /// The first changed discard-only form (leaving Settings asks about it first).
+    /// The first changed discard-only form, a typed New app password or New API key included
+    /// (leaving Settings, quitting or changing accounts asks Discard / Keep editing about it first).
     pub(in crate::ui) fn discard_only_unsaved(&self) -> Option<&'static str> {
         crate::server_settings::discard_only_unsaved(self.srv.as_ref()?)
     }

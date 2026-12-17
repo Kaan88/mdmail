@@ -1065,6 +1065,13 @@ pub fn discard_credential(st: &mut State, kind: Kind) {
 /// Discard / Keep editing only, never Save. Each by its commit, as `form_of_row` names it.
 pub const DISCARD_ONLY: [&str; 3] = ["server.sec.pw.change", "server.sec.totp.confirm", "server.sec.enc.enable"];
 
+/// What leaving Settings, quitting or changing accounts asks Discard / Keep editing about, one
+/// at a time, never Save: the [`DISCARD_ONLY`] forms, then a typed New app password and New
+/// API key (a Save there would create one whose secret is shown once, on a page being left).
+/// Their own Cancel still asks Save / Discard / Cancel, the secret then shown where the user is.
+pub const LEAVE_DISCARD_ONLY: [&str; 5] = ["server.sec.pw.change", "server.sec.totp.confirm", "server.sec.enc.enable",
+    "server.sec.app.create", "server.sec.key.create"];
+
 /// Discard-only form `form` is open and changed: a password or code typed, an encryption
 /// choice switched on (the key picked alone is no change). Not while a job of the page is on
 /// its way (its answer clears the form).
@@ -1074,6 +1081,8 @@ pub fn discard_only_changed(st: &State, form: &str) -> bool {
         "server.sec.pw.change" => st.password_form && [&st.pw_cur, &st.pw_new, &st.pw_confirm, &st.pw_otp].iter().any(|t| !t.is_empty()),
         "server.sec.totp.confirm" => (st.totp.is_some() || st.totp_manage) && (!st.totp_pw.is_empty() || !st.totp_code.is_empty()),
         "server.sec.enc.enable" => st.enc_pick.is_some() && (st.enc_append || st.enc_spam),
+        "server.sec.app.create" => credential_changed(st, Kind::AppPassword),
+        "server.sec.key.create" => credential_changed(st, Kind::ApiKey),
         _ => false,
     }
 }
@@ -1088,6 +1097,10 @@ pub fn discard_only_words(st: &State, form: &str) -> (&'static str, &'static str
             "What you typed is cleared. Two-step sign-in stays on.", "server.sec.totp.pw"),
         "server.sec.totp.confirm" => ("Discard the two-step sign-in setup?",
             "What you typed is cleared. Two-step sign-in stays off.", "server.sec.totp.pw"),
+        "server.sec.app.create" => ("Discard the new app password?",
+            "What you typed is cleared. No app password is created.", "server.sec.app.desc"),
+        "server.sec.key.create" => ("Discard the new API key?",
+            "What you typed is cleared. No API key is created.", "server.sec.key.desc"),
         _ => ("Discard turning on encryption at rest?",
             "Your choices are cleared. Encryption at rest stays as it is.", "server.sec.enc.append"),
     }
@@ -1100,6 +1113,8 @@ pub fn discard_only(st: &mut State, form: &str) {
         "server.sec.pw.change" => { disclosure(st, "pw.cancel"); }
         "server.sec.totp.confirm" => { st.totp = None; st.totp_manage = false; st.totp_pw.clear(); st.totp_code.clear(); }
         "server.sec.enc.enable" => { st.enc_pick = None; st.enc_append = false; st.enc_spam = false; }
+        "server.sec.app.create" => discard_credential(st, Kind::AppPassword),
+        "server.sec.key.create" => discard_credential(st, Kind::ApiKey),
         _ => {}
     }
 }

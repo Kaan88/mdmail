@@ -359,8 +359,9 @@ impl Shell {
         if !anywhere && self.view != RailItem::Settings { return true; }
         // a field typed into and not left yet (an AI connection's name) is part of the form
         self.settings_commit_typing();
-        // a changed password change, two-step form or encryption choice is never saved on the
-        // way out: Discard / Keep editing first, one form at a time (its Discard comes back here)
+        // a changed password change, two-step form, encryption choice, New app password or New
+        // API key is never saved on the way out: Discard / Keep editing first, one form at a
+        // time (its Discard comes back here); the question's Save never creates a secret
         if let Some(form) = self.settings_page.as_ref().and_then(Page::discard_only_unsaved) {
             if self.fm.ask.is_some() {
                 self.status = "Answer the open question first; your Settings changes are not saved yet.".as_warning();
@@ -479,8 +480,11 @@ impl Shell {
     pub(super) fn settings_discard_answered(&mut self, key: &str, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64, discard: bool) -> DiscardNext {
         let cache = self.settings_cache();
         let same = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch;
+        // no press and no leave: an account change asked (it waits in the dock's pending change)
+        let account = key.is_empty() && leave.is_none();
         if !discard || !same {
             if leave.as_ref().is_some_and(|(then, _)| then.ends_app()) { self.settings_quit_stays(); }
+            if account { self.settings_discard_drop_account(); }
             if !same {
                 self.status = "The account changed: nothing was discarded.".as_warning();
             } else if self.view == RailItem::Settings {
@@ -494,12 +498,14 @@ impl Shell {
         if let Some(p) = self.settings_page.as_mut() { p.load(); }
         match leave {
             Some((then, anywhere)) => DiscardNext::Leave(then, anywhere),
+            None if account => DiscardNext::Account,
             None => DiscardNext::Press(key.to_string()),
         }
     }
 
-    /// The discard question's answer: Discard goes on with the press or the leave that asked
-    /// (a leave asks again about what else is unsaved, by its own question).
+    /// The discard question's answer: Discard goes on with the press, the leave or the account
+    /// change that asked (a leave or an account change asks again about what else is unsaved,
+    /// by its own question).
     pub(super) fn answer_settings_discard(&mut self, cx: &mut Cx<'_, Msg>, key: &str, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64, discard: bool) {
         match self.settings_discard_answered(key, form, leave, epoch, discard) {
             DiscardNext::Press(key) => self.settings_button(cx, &key),
@@ -507,6 +513,7 @@ impl Shell {
                 let go = if then.ends_app() { self.settings_ready_to_end(cx, then.clone()) } else { self.settings_may_leave(then.clone(), anywhere) };
                 if go { self.settings_continue(cx, then); }
             }
+            DiscardNext::Account => self.settings_discard_resume_account(cx),
             DiscardNext::Nothing => {}
         }
         cx.request_redraw_all();
@@ -609,8 +616,6 @@ impl Shell {
         if self.settings_page.is_none() { return Some(true); }
         self.settings_commit_typing();
         self.fm.settings_write_failed = false;
-        self.fm.settings_secret_wait = crate::server_settings::unsaved_forms(&self.settings_cache()).iter()
-            .any(|f| matches!(f.save, "server.sec.app.create" | "server.sec.key.create"));
         if let Some(p) = self.settings_page.as_mut() { p.begin_save(); }
         // each draft's act is handled at once: a script's save reads its own editor
         while let Some(a) = self.settings_page.as_mut().and_then(|p| p.save_next_draft()) {
@@ -645,23 +650,7 @@ impl Shell {
     /// are still running.
     pub(super) fn settings_verdict(&mut self) -> Option<bool> {
         let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
-        let verdict = self.settings_write_verdict(kept);
-        // a new app password or API key the Save made is shown once (leaving forgets it):
-        // Settings stays on it, to copy it first
-        if verdict.is_some() && std::mem::take(&mut self.fm.settings_secret_wait) {
-            let shown = self.settings_cache().lock().unwrap_or_else(|e| e.into_inner()).sec.shown.as_ref().map(|s| s.kind);
-            if let Some(kind) = shown {
-                if let Some(p) = self.settings_page.as_mut() { p.open_id(crate::settings::page::SECURITY); p.load(); }
-                if verdict == Some(true) {
-                    self.status = match kind {
-                        crate::security::Kind::AppPassword => "The new app password is ready. Copy it now: it is shown only once.",
-                        crate::security::Kind::ApiKey => "The new API key is ready. Copy it now: it is shown only once.",
-                    }.as_info();
-                }
-                return Some(false);
-            }
-        }
-        verdict
+        self.settings_write_verdict(kept)
     }
 
     fn settings_inline_verdict(&mut self, editor: &sp::InlineEditorTarget) -> Option<bool> {
@@ -2764,6 +2753,8 @@ pub(super) enum DiscardNext {
     Press(String),
     /// The leave that asked, and whether it was asked from any view.
     Leave(SettingsLeave, bool),
+    /// The account change that asked (switching, adding, signing out, removing).
+    Account,
 }
 
 /// Reports a Settings write as done when it goes: with the job's own outcome once the job ran
@@ -4076,7 +4067,8 @@ mod tests {
                 let (_, body, _) = sh.ask_words(&Ask::SaveEditor(super::super::folder_menu::EditorKind::Settings));
                 assert_eq!(body, "Save or discard your changes before closing this editor.");
                 let page = sh.settings_page.as_mut().unwrap();
-                assert!(page.unsaved_list().iter().any(|l| l.starts_with(label)), "{name}: {:?}", page.unsaved_list());
+                assert!(page.editor_dirty(&editor), "{name}: {how}: the question is about its typing");
+                assert!(!page.unsaved_list().iter().any(|l| l.starts_with(label)), "{name}: never in what leaving's Save covers: {:?}", page.unsaved_list());
                 assert_eq!(page.save_editor(&editor), Act::Button(create.clone()), "{name}: the question's Save is its Create");
                 page.discard_editor(&editor);
                 let k = cache.lock().unwrap();
@@ -4196,8 +4188,7 @@ mod tests {
         let mut sh = shell_showing(page);
         let login = sh.rec_account();
         sh.settings_page.as_mut().unwrap().login = Some(login);
-        assert_eq!(crate::server_settings::unsaved_forms(&cache).iter().map(|f| f.save).collect::<Vec<_>>(), ["server.sec.app.create"],
-            "the leave question's Save presses only the app password's Create");
+        assert!(crate::server_settings::unsaved_forms(&cache).is_empty(), "the leave question's Save presses none of them");
         assert!(sh.settings_quit_asks(), "a quit asks too");
         // a quit: the question says it is never saved; Keep editing stays
         assert!(!sh.settings_may_leave(SettingsLeave::Quit, true));
@@ -4208,62 +4199,97 @@ mod tests {
         assert_eq!((form, leave.clone()), ("server.sec.pw.change", Some((SettingsLeave::Quit, true))));
         assert_eq!(sh.settings_discard_answered(&key, form, leave, epoch, false), DiscardNext::Nothing);
         assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some("server.sec.pw.change"), "kept");
-        // leaving: each asked in turn, then the question about the rest
+        // leaving: each asked in turn (the app password last), then nothing is left to ask about
         let leave = SettingsLeave::Rail(RailItem::Mail);
-        let mut asked = vec![];
-        loop {
-            assert!(!sh.settings_may_leave(leave.clone(), false), "it asks");
-            match sh.fm.ask.take() {
-                Some(Ask::SettingsDiscard { key, form, leave: then, epoch }) => {
-                    asked.push(form);
-                    assert_eq!(sh.settings_discard_answered(&key, form, then, epoch, true), DiscardNext::Leave(leave.clone(), false));
-                }
-                Some(Ask::SaveEditor(EditorKind::Settings)) => break,
-                other => panic!("{other:?}"),
-            }
-        }
-        assert_eq!(asked, crate::security::DISCARD_ONLY, "each, one at a time");
         let page = sh.settings_page.as_mut().unwrap();
-        assert_eq!(page.unsaved_list().len(), 1, "{:?}", page.unsaved_list());
-        assert!(page.unsaved_list()[0].starts_with("New app password"));
-        // the question's Save
+        // the Save / Discard / Cancel question's Save, had it been asked, presses none of them
         page.begin_save();
         let mut pressed = vec![];
         while let Some(act) = page.save_next_draft() { if let Act::Button(key) = act { pressed.push(key); } }
         page.end_save();
-        assert_eq!(pressed, ["server.sec.app.create"]);
+        assert!(pressed.is_empty(), "{pressed:?}");
+        let mut asked = vec![];
+        while !sh.settings_may_leave(leave.clone(), false) {
+            let Some(Ask::SettingsDiscard { key, form, leave: then, epoch }) = sh.fm.ask.take() else { panic!("{:?}", sh.fm.ask) };
+            asked.push(form);
+            assert_eq!(sh.settings_discard_answered(&key, form, then, epoch, true), DiscardNext::Leave(leave.clone(), false));
+        }
+        assert!(sh.fm.ask.is_none() && !matches!(sh.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))));
+        assert_eq!(asked, crate::security::LEAVE_DISCARD_ONLY[..4], "each, one at a time");
         let k = cache.lock().unwrap();
-        assert!(!k.sec.busy && !k.sec.otp_enabled && k.sec.enc_pick.is_none() && k.sec.pw_new.is_empty());
+        assert!(!k.sec.busy && !k.sec.otp_enabled && k.sec.enc_pick.is_none() && k.sec.pw_new.is_empty() && k.sec.shown.is_none());
+        assert!(k.sec.app_desc.is_empty() && !crate::security::open_forms(&k.sec).contains(&"server.sec.app.create"), "the app password discarded, never created");
     }
 
-    /// Review round 6, B2: the leave question's Save that creates a new app password stays in
-    /// Settings on Password & sign-in once it is made: the secret is shown once, and leaving
-    /// forgets it.
+    /// Review round 7: leaving Settings or quitting with a typed New app password or New API key
+    /// asks Discard / Keep editing (Keep editing first and focused, no Save), as for a password
+    /// change, and creates nothing: no Save / Discard / Cancel question whose Save pressed its
+    /// Create (the secret, shown once, then waited on a page being left), no server request.
+    /// Keep editing stays (a quit stays too); Discard clears it and the leave goes on.
     #[test]
-    fn b2_a_new_app_password_made_by_the_leave_question_is_shown_before_leaving() {
+    fn r7_leaving_or_quitting_with_a_new_app_password_or_api_key_creates_nothing() {
         use super::*;
-        use super::super::folder_menu::AfterSave;
+        use super::super::folder_menu::{Ask, EditorKind};
+        use crate::ui::confirm::{Choice, Tone};
         let _scope = settings::CacheScope::new();
-        for made in [true, false] {
-            let page = sp::test_pages::ended_form("app password");
-            let cache = page.srv.clone().unwrap();
-            let mut sh = shell_showing(page);
-            assert!(sh.settings_page.as_mut().unwrap().open_id(settings::page::GENERAL));
-            // what `settings_save_unsaved` notes when the run will press a Create
-            sh.fm.settings_secret_wait = true;
-            sh.settings_write_started();
-            sh.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
-            if made {
-                cache.lock().unwrap().sec.shown = Some(crate::security::Shown { label: "Laptop".into(), secret: "s3cret".into(), kind: crate::security::Kind::AppPassword });
-            }
-            let (_, went) = sh.settings_write_ended(true).expect("the leave was waiting");
-            assert_eq!(went, !made, "made={made}");
-            assert!(!sh.fm.settings_secret_wait, "once");
-            if made {
-                assert_eq!(sh.settings_page.as_ref().unwrap().tab_id(), settings::page::SECURITY, "on its page");
-                assert!(sh.status.to_string().contains("Copy it now"), "{}", sh.status);
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = requests.clone();
+        let server = crate::jmap::Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"], move |calls| {
+            seen.lock().unwrap().push(calls.to_string());
+            Ok(vec![])
+        });
+        for (name, p, noun) in [("app password", "app", "app password"), ("API key", "key", "API key")] {
+            let create = format!("server.sec.{p}.create");
+            for (then, anywhere) in [(SettingsLeave::Rail(RailItem::Mail), false), (SettingsLeave::Close, false), (SettingsLeave::Quit, true)] {
+                let case = format!("{name}: {then:?}");
+                let mut page = sp::test_pages::ended_form(name);
+                let cache = page.srv.clone().unwrap();
+                for (field, text) in [("desc", "Laptop"), ("expires", "2027-01-31")] {
+                    assert!(crate::server_settings::edit(&format!("server.sec.{p}.{field}"), &json!(text), &cache).is_none());
+                }
+                page.load();
+                let mut sh = shell_showing(page);
+                let login = sh.rec_account();
+                sh.settings_page.as_mut().unwrap().login = Some(login);
+                assert!(sh.settings_quit_asks(), "{case}: a quit asks");
+                assert!(!sh.settings_page.as_ref().unwrap().has_unsaved(), "{case}: not in what a generic Save covers");
+                // Keep editing: stays, as typed
+                assert!(!sh.settings_may_leave(then.clone(), anywhere), "{case}: asks");
+                let ask = sh.fm.ask.take().expect("a question");
+                let Ask::SettingsDiscard { key, form, leave, epoch } = ask.clone() else { panic!("{case}: {ask:?}") };
+                assert_eq!((key.as_str(), form, leave.clone()), ("", create.as_str(), Some((then.clone(), anywhere))), "{case}");
+                let (title, body, action) = sh.ask_words(&ask);
+                assert_eq!(title, format!("Discard the new {noun}?"), "{case}");
+                assert!(body.contains(&format!("No {noun} is created.")) && !body.contains("Save"), "{case}: {body}");
+                assert_eq!((ask.cancel_label(), action), ("Keep editing", "Discard"), "{case}");
+                assert_eq!((ask.tone(), ask.tone().default_choice()), (Tone::Destructive, Choice::Cancel), "{case}: Keep editing first and focused");
+                assert_eq!(sh.settings_discard_answered(&key, form, leave, epoch, false), DiscardNext::Nothing, "{case}");
+                assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some(form), "{case}: kept");
+                assert_eq!(sp::test_pages::focused_key(sh.settings_page.as_mut().unwrap()), Some(format!("server.sec.{p}.desc")), "{case}: back in the form");
+                // what the Save / Discard / Cancel question's Save would press: nothing of it
+                let page = sh.settings_page.as_mut().unwrap();
+                page.begin_save();
+                let mut pressed = vec![];
+                while let Some(act) = page.save_next_draft() { if let Act::Button(key) = act { pressed.push(key); } }
+                page.end_save();
+                for key in &pressed {
+                    if let Some(job) = crate::server_settings::button(key, &cache) { let _ = job(&server, &cache); }
+                }
+                assert!(pressed.is_empty(), "{case}: {pressed:?}");
+                // Discard: cleared and closed, and the leave goes on with nothing more to ask
+                assert!(!sh.settings_may_leave(then.clone(), anywhere), "{case}: asks again");
+                let Some(Ask::SettingsDiscard { key, form, leave, epoch }) = sh.fm.ask.take() else { panic!("{case}: asked again") };
+                assert_eq!(sh.settings_discard_answered(&key, form, leave, epoch, true), DiscardNext::Leave(then.clone(), anywhere), "{case}");
+                assert!(sh.settings_may_leave(then.clone(), anywhere), "{case}: nothing left");
+                assert!(!matches!(sh.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))) && sh.fm.settings_leave.is_none(), "{case}");
+                assert!(!sh.settings_quit_asks(), "{case}");
+                assert_eq!(sh.fm.settings_writes, 0, "{case}: no write started");
+                let k = cache.lock().unwrap();
+                assert!(!k.sec.busy && k.sec.shown.is_none(), "{case}: nothing created");
+                assert!(!crate::security::open_forms(&k.sec).iter().any(|f| *f == create), "{case}: closed");
             }
         }
+        assert!(requests.lock().unwrap().is_empty(), "no server request: {:?}", requests.lock().unwrap());
     }
 
     /// Review round 6, S2: Out of office's Use template over a message with edits not saved asks
