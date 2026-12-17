@@ -117,6 +117,17 @@ planned, or delete it:
 
 ## Owner todos (2026-12-18)
 
+- **One slow WebView2 start turns HTML mail off until restart (Astra, #137 review: fix in a follow-up
+  release).** `reader_web_start_timeout` sets `rx.web_error` after 15 s (`reading.rs` around 897-921)
+  and `web_ok` (around 809) never tries again, so after a slow cold boot every message shows as text
+  for the rest of the session. Allow a bounded retry on the next message open while keeping the
+  plain-text fallback, with a test for a timeout followed by a successful start.
+- Later (#137 review): the composer test accepts "Send later" already lit by the pointer without
+  proving Down moved (require Down to move away first); `start_live_app` skips `warm_up_webview2`;
+  a failure only at cold start is logged by the warm-up and not failed on its own; GAPS' wording that
+  the runner's cold start takes "most of the 15 s" overstates the measured 6.5 s (concurrent starts
+  are the likely cause, not proven).
+
 - **A single Outlook message is folded whole behind "Show quoted text".** Some Outlook messages put the
   sender's own text, signature included, inside `<div id="divRplyFwdMsg">` as the body's first element,
   with only Outlook's head `<style> P {margin-top:0;margin-bottom:0;} </style>` before it. `fold_range`
