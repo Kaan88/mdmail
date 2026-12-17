@@ -134,6 +134,20 @@ impl Page {
         }
     }
 
+    /// Holds `why` for footer `key`'s commit alone (`None`: it can act), the other footers'
+    /// reasons as they are; a commit that is no footer is disabled for `why` instead.
+    pub(super) fn hold_footer(&mut self, key: &str, why: Option<String>) {
+        let Some(i) = self.rows.iter().position(|row| row.key == key) else { return };
+        let id = self.control_id(i);
+        if self.footer_of(key).is_none() {
+            self.form.set_disabled(id, why);
+            return;
+        }
+        self.form.set_disabled(id, None);
+        self.footer_hold.retain(|(k, _)| k != key);
+        if let Some(why) = why { self.footer_hold.push((key.to_owned(), why)); }
+    }
+
     /// A press on footer row `key`: its Cancel presses the Cancel row's key (as that row's own
     /// button did), its commit says why it cannot act when it is held, else goes on as the
     /// row's press (`None`).

@@ -3102,12 +3102,10 @@ impl Page {
             "server.sec.key.desc" => "server.sec.key.create",
             _ => return,
         };
-        if let Some(i) = self.rows.iter().position(|row| row.key == key) {
-            let why = pending.text.trim().is_empty().then(|| "Enter a name to create it.".into());
-            self.form.set_disabled(self.control_id(i), why);
-            // its footer's Cancel still answers: the reason is held for the commit (`footer`)
-            self.hold_footers();
-        }
+        let why = pending.text.trim().is_empty().then(|| "Enter a name to create it.".into());
+        // its footer's Cancel still answers: the reason is held for the commit (`footer`), the
+        // other credential's reason kept as it is
+        self.hold_footer(key, why);
     }
 
     /// A live page whose server data has not been read since it was shown.

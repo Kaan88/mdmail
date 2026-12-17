@@ -1388,3 +1388,28 @@ fn the_template_picker_shows_one_cancel() {
         assert!(p.footer_of("server.vacation.useTemplate").is_none() && p.rows.iter().all(|r| r.key != "server.vacation.useTemplate"));
     }
 }
+
+/// Review: with New app password and New API key both open and empty, typing the app's name
+/// lets the app password's Create act and keeps the API key's held: its Create still says why
+/// (typing in one used to drop the other's reason, and its Create then skipped the guard).
+#[test]
+fn typing_one_credentials_name_keeps_the_others_held_reason() {
+    let _scope = settings::CacheScope::new();
+    let mut p = open_ended_form("app password");
+    assert!(crate::server_settings::button("server.sec.key.new", p.srv.as_ref().unwrap()).is_none());
+    p.load();
+    paint(&mut p);
+    let why = "Enter a name to create it.";
+    for create in ["server.sec.app.create", "server.sec.key.create"] {
+        assert_eq!(p.footer_held(create), Some(why), "{create}: empty");
+    }
+    type_into(&mut p, "server.sec.app.desc", "Phone");
+    assert_eq!(p.footer_held("server.sec.app.create"), None, "named: it can act");
+    assert_eq!(p.footer_press("server.sec.app.create", Some(Slot::Button)), None, "its press goes on");
+    assert_eq!(p.footer_held("server.sec.key.create"), Some(why), "the API key's reason stays");
+    assert_eq!(p.footer_press("server.sec.key.create", Some(Slot::Button)), Some(Act::Say(why.into())));
+    // emptied again: held again, the other untouched
+    type_into(&mut p, "server.sec.app.desc", " ");
+    assert_eq!(p.footer_held("server.sec.app.create"), Some(why));
+    assert_eq!(p.footer_held("server.sec.key.create"), Some(why));
+}
