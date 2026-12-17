@@ -31,6 +31,19 @@ all of `dist/*`, checks `hub.txt` and both manifests by downloading them again, 
 only then publishes. A stable release is marked latest only when it is the highest
 stable tag.
 
+The Servo engine library (`engines/servo`) is built once per change, not on every
+release. `Servo engine build` (`.github/workflows/servo-engine-build.yml`) builds and
+tests it from scratch, without any Actions cache, on each push to `main` that changes
+`engines/servo`, and keeps it for 90 days as `servo-engine-v1-<system>-<tree hash>`.
+Each release job takes the engine whose name carries its own checkout's
+`git rev-parse HEAD:engines/servo`, and only from a push or manual run of that workflow
+on `main` (`tools/find-servo-engine.sh`). When there is none (the engine changed and its
+build has not finished, or it expired), the release job builds and tests the engine
+itself, which adds about 50 minutes on Windows and macOS. mdmail's own tests with
+`servo-reader` run in every release against the engine it ships. To build a fresh engine
+for an unchanged `engines/servo` (a new Rust or runner image), run the workflow by hand
+on `main`, or change `SERVO_ENGINE_ARTIFACT` in both workflows.
+
 | Platform | Assets | Used for |
 | --- | --- | --- |
 | Windows | `mdmail-Setup-<v>.exe`, `mdmail-<v>-windows-x86_64.zip` (the MSI only with `vars.BUILD_MSI`) | Hub, the in-app updater, manual install |
