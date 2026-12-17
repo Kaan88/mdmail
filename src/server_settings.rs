@@ -1477,6 +1477,9 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             if tab == "addresses" && (k.ids_loaded || !k.identities.is_empty()) {
                 // Bulwark's identity manager: the first is the primary (default) sender
                 out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
+                // New in one place on every list page: the first row of its box (Phase 3, M02), its
+                // form opening there; an address being edited opens its form under the list
+                let add_at = out.len();
                 if list.is_empty() { out.push(row("value", "", "No addresses yet.", "", "", false)); }
                 let reply_only = crate::identities::reply_only_ids(crate::settings::Settings::load().prefs.get(crate::identities::KEY_REPLY_ONLY), &k.owner_key);
                 for (n, i) in list.iter().enumerate() {
@@ -1503,8 +1506,11 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     }
                 }
                 if k.id_busy && k.id_form.is_none() { out.push(row("value", "", "Deleting…", "", "", false)); }
-                if k.id_form.is_none() && !k.id_busy { out.push(row("button", "server.ident.new", "", "", "Add address", false)); }
-                identity_form_rows(&k, &mut out);
+                let adding = k.id_form.as_ref().is_some_and(|x| x.id.is_empty());
+                let mut add = vec![];
+                if k.id_form.is_none() && !k.id_busy { add.push(row("button", "server.ident.new", "Add an address", "Send from another address you own.", "Add address", false)); }
+                if adding { identity_form_rows(&k, &mut add); } else { identity_form_rows(&k, &mut out); }
+                out.splice(add_at..add_at, add);
             }
             // the signatures are edited with their address on Account > Email addresses (Composing links there)
             if tab == "composing" {
@@ -3111,7 +3117,9 @@ mod tests {
         assert_eq!(ids[0].text.as_str(), "Edit");
         // nothing else is a button of its own but Add address
         assert_eq!(keys(&r), ["server.ident.new=Add address"]);
-        assert_eq!(r.last().unwrap().key.as_str(), "server.ident.new");
+        // the first row of its box, as every list page's New (Phase 3, M02)
+        let section = r.iter().position(|x| x.kind == "section" && x.label == "Your addresses").unwrap();
+        assert_eq!(r[section + 1].key.as_str(), "server.ident.new");
         // deleting the primary is not offered; another is asked about by the shared dialog
         let c = identities_page();
         assert!(delete_prompt("server.ident.delete:ann", &c).is_none());

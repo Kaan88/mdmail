@@ -8234,7 +8234,7 @@ mod tests {
         let add = page.row_by_key(settings::page::AI, ai::ADD).unwrap();
         let add_row = &page.rows[add];
         assert!(add_row.desc.is_empty() && (page.wrapped_for_row(add_row).is_none()
-            || page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add connection")));
+            || page.rows[..add].iter().any(|r| r.kind == "wrapped-above" && r.label == "Add a connection")));
 
         page.ai_view.tab = ai::Tab::Memory;
         page.load();

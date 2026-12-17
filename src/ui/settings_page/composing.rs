@@ -58,6 +58,11 @@ pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>, signed_out: bool) {
     let empty = rows[head].desc.starts_with("No templates yet.");
     rows[head].desc = TEMPLATES_DESC.into();
     if empty { rows.insert(head + 1, row_of("value", String::new(), EMPTY, "", "")); }
+    // New in one place on every list page: the first row of its box (Phase 3, M02)
+    if let Some(at) = rows.iter().position(|r| r.key == NEW).filter(|&at| at > head + 1) {
+        let new = rows.remove(at);
+        rows.insert(head + 1, new);
+    }
     for r in rows.iter_mut() {
         if r.kind == "value" && r.label == "This server keeps no metadata" {
             r.label = UNAVAILABLE.into();
@@ -255,8 +260,10 @@ pub(super) mod tests {
         page.srv.as_ref().unwrap().lock().unwrap().templates.clear();
         page.load();
         let at = page.rows.iter().position(|r| r.label == EMPTY).expect("the empty list says so in its box");
-        assert_eq!(page.rows[at - 1].label, TEMPLATES);
-        assert_eq!(page.rows[at - 1].desc, TEMPLATES_DESC, "the heading's line is not prefixed");
+        // New template is the box's first row (Phase 3, M02), the empty note under it
+        assert_eq!(page.rows[at - 1].key, NEW);
+        assert_eq!(page.rows[at - 2].label, TEMPLATES);
+        assert_eq!(page.rows[at - 2].desc, TEMPLATES_DESC, "the heading's line is not prefixed");
         assert!(is_plain_note(&page.rows[at]));
 
         page.srv.as_ref().unwrap().lock().unwrap().tpl_state = 2;

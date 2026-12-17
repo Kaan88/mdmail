@@ -588,9 +588,10 @@ impl Page {
 /// A category's or an address book's "⋯" menu (none for the default book).
 pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
     if row.kind != "contacts-item" { return Vec::new(); }
-    if row.key.starts_with(CATEGORY) { return vec![Item::new((), "Remove category").danger()]; }
+    // the red action last, its dialog asks first (the ellipsis)
+    if row.key.starts_with(CATEGORY) { return vec![Item::new((), "Remove category\u{2026}").icon(icons::DELETE).danger()]; }
     if row.on { return Vec::new(); }
-    vec![Item::new((), "Set as default").icon(icons::STAR).into(), Item::new((), "Delete address book").danger()]
+    vec![Item::new((), "Set as default").icon(icons::STAR).into(), Item::new((), "Delete address book\u{2026}").icon(icons::DELETE).danger()]
 }
 
 pub(super) fn decorate_action(form: &mut Form, id: u32, key: &str, saving: bool) {

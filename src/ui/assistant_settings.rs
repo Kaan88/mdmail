@@ -248,7 +248,8 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
             let open = !view.all && selected.as_deref() == Some(c.id.as_str());
             rows.push(row("button", &format!("{SELECT}{}", c.id), &format!("{}{star}", c.label()), &summary(c, true), if open { "Editing" } else { "Edit" }));
         }
-        rows.push(row("button", ADD, "Add connection", "", "Add"));
+        // the noun stays at every width (Phase 3, M02)
+        rows.push(row("button", ADD, "Add a connection", "", "Add connection"));
         for c in &s.connections {
             if view.all || selected.as_deref() == Some(c.id.as_str()) { rows.extend(connection_rows(s, c, default.as_deref() == Some(c.id.as_str()))); }
         }

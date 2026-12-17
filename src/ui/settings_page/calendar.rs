@@ -1411,7 +1411,9 @@ impl Page {
                             if enabled && pointer.is_some_and(|(x, y)| r.contains(x, y)) {
                                 p.rbox(r, 4.0, pal.on);
                             }
-                            p.icon(icon, 13.0, r.cx(), r.cy(), if enabled { pal.text } else { pal.muted });
+                            // a delete is red, as in every row's menu (Phase 3, M03)
+                            let ink = if !enabled { pal.muted } else if action == Action::Delete { pal.danger } else { pal.text };
+                            p.icon(icon, 13.0, r.cx(), r.cy(), ink);
                             if enabled {
                                 self.calendar.hits.push((Hit { row: i, action }, r));
                             }

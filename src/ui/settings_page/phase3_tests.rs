@@ -186,3 +186,61 @@ fn item11_the_template_editor_fits_every_window() {
         }
     }
 }
+
+/// M02: "New …" (or "Add …" for something that exists already) is the first row of its list's
+/// box, its noun kept, on every list page built from rows (templates and addresses were the
+/// last row; AI Assistant's narrow list said only "Add").
+#[test]
+fn m02_new_is_the_first_row_of_its_box() {
+    let _scope = settings::CacheScope::new();
+    let first_after = |p: &Page, key: &str| {
+        let i = p.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{}: no {key}", p.tab_id()));
+        let section = p.rows[..i].iter().rposition(|r| r.kind == "section").expect("its section");
+        assert_eq!(i, section + 1, "{}: {key} is not the first row of {:?}", p.tab_id(), p.rows[section].label);
+        p.rows[i].text.clone()
+    };
+    let p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+    assert_eq!(first_after(&p, folders::NEW_FOLDER), "New folder");
+    assert_eq!(first_after(&p, folders::NEW_TAG), "New tag");
+    let p = super::tests::white_boxes_fixture_page(settings::page::CONTACTS);
+    assert_eq!(first_after(&p, "contacts.manage.newBook"), "New address book");
+    let p = super::tests::white_boxes_fixture_page(settings::page::SECURITY);
+    assert_eq!(first_after(&p, "server.sec.app.new"), "New app password");
+    let p = super::composing::tests::page();
+    assert_eq!(first_after(&p, composing::NEW), "New template");
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::ACCOUNT);
+    p.toggle_account_addresses();
+    p.load();
+    // on Account the list opens under its "Your addresses" row: Add is the list's first row
+    let add = p.rows.iter().position(|r| r.key == "server.ident.new").expect("Add address");
+    assert_eq!(p.rows[add - 1].key, super::account::ADDRESSES);
+    assert_eq!(p.rows[add].text, "Add address");
+    let s = crate::assistant::config::Settings::default();
+    let view = crate::ui::assistant_settings::View { tab: crate::ui::assistant_settings::Tab::Connections, selected: None, all: false };
+    let rows = crate::ui::assistant_settings::rows(&s, &view);
+    assert!(rows.iter().any(|r| r.key == crate::ui::assistant_settings::ADD && r.text == "Add connection"), "the noun at every width");
+}
+
+/// M03: a row's actions are a visible Edit (or Rename) and a ⋯ menu whose red Delete comes
+/// last: a tag (only a menu before), a folder (Delete was neither red nor last), an address
+/// book, a template, an address.
+#[test]
+fn m03_rows_show_edit_and_a_menu_with_a_red_delete_last() {
+    use mdshared_ui::menu::Item;
+    let _scope = settings::CacheScope::new();
+    let p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+    let tag = p.rows.iter().find(|r| r.kind == "tag-card").expect("a tag");
+    let controls = p.folder_controls(tag).expect("its controls");
+    assert_eq!(controls, mdshared_ui::settings::RowControls::new().button("Edit")
+        .more_items_full(vec![Item::new((), "Delete tag\u{2026}").icon(crate::ui::icons::DELETE).danger()]));
+    let folder = p.rows.iter().find(|r| r.kind == "folder-card" && r.key == "folder.counter:c").expect("a folder of its own");
+    let items = folders::more_items(folder);
+    assert_eq!(items.last(), Some(&Item::new((), "Delete folder\u{2026}").icon(crate::ui::icons::DELETE).danger()));
+    let p = super::tests::white_boxes_fixture_page(settings::page::CONTACTS);
+    let book = p.rows.iter().find(|r| r.key == "bookset:work").unwrap();
+    assert_eq!(contacts::more_items(book).last(), Some(&Item::new((), "Delete address book\u{2026}").icon(crate::ui::icons::DELETE).danger()));
+    let p = super::composing::tests::page();
+    let template = p.rows.iter().find(|r| r.key == "server.tpl.edit:t1").unwrap();
+    assert_eq!(composing::more_items(template).and_then(|i| i.last().cloned()),
+        Some(Item::new(0, "Delete\u{2026}").icon(crate::ui::icons::DELETE).danger()));
+}

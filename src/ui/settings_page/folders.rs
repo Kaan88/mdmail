@@ -481,7 +481,8 @@ impl Page {
     pub(super) fn folder_controls(&self, row: &SettingRow) -> Option<RowControls> {
         let controls = match row.kind.as_str() {
             FOLDER_CARD => RowControls::new().button(format!("{}  ▾", row.text)).more_items_full(more_items(row)),
-            TAG_CARD => RowControls::new().more_items_full(more_items(row)),
+            // a visible Edit and the ⋯ menu with the red Delete (Phase 3, M03: as Contacts' rows)
+            TAG_CARD => RowControls::new().button("Edit").more_items_full(more_items(row)),
             _ if matches!(row.key.as_str(), SAVE | "server.folder.create" | settings::TAG_NEW_CREATE)
                 && self.folders_view.editor.is_some() => RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true),
             _ => return None,
@@ -493,7 +494,7 @@ impl Page {
         if self.tab_id() != settings::page::FOLDERS { return None; }
         if matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) {
             if let Some(p) = press.filter(|p| p.slot == Slot::More) {
-                return Some(p.item.and_then(|i| actions(row).into_iter().nth(i))
+                return Some(p.item.and_then(|i| menu_actions(row).into_iter().nth(i))
                     .map_or(Act::None, |(key, _, _)| Act::Button(key)));
             }
             return Some(Act::Button(row.key.clone()));
@@ -650,7 +651,7 @@ fn folder_glyph(icon: &str, role: &str) -> &'static str {
 pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
     if !matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) { return Vec::new(); }
     // a delete is red and last (`actions` puts it there); its dialog asks first
-    actions(row).into_iter().map(|(key, label, icon)| {
+    menu_actions(row).into_iter().map(|(key, label, icon)| {
         let item = Item::new((), label).icon(icon);
         if is_delete(&key) { item.danger() } else { item.into() }
     }).collect()
@@ -658,6 +659,13 @@ pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
 
 fn is_delete(key: &str) -> bool {
     key.starts_with(super::delete::FOLDER) || key.starts_with(super::delete::TAG)
+}
+
+/// The ⋯ menu's actions: a tag's Edit is its visible button, not repeated in the menu.
+fn menu_actions(row: &SettingRow) -> Vec<(String, &'static str, &'static str)> {
+    let mut out = actions(row);
+    if row.kind == TAG_CARD { out.retain(|(key, _, _)| key != &row.key); }
+    out
 }
 
 fn actions(row: &SettingRow) -> Vec<(String, &'static str, &'static str)> {
