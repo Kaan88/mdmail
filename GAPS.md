@@ -387,6 +387,46 @@ planned, or delete it:
 - Returning from a Files HTML preview to the same open message can leave WebView2's profile light until the next message (matters only for permitted external stylesheets).
 - A comment inside a replaced `color-scheme` value is dropped with the value (rendering unaffected); an svg `<style>` with `</style>` inside a CSS comment ends the scan early.
 
+## Later (0.18 reviews of #128, #129 and #131, 2026-12-17)
+
+Reviewers' notes left for later under the owner's bar (realistic problems were fixed before merging).
+
+- **Switching (#128): an unread action can lose to an automatic read mark.** Marking a message
+  unread from its list-row button while it still waits for its page clears `rx.held`, but the
+  waiting open (`pending_open`) keeps `may_mark_read` and marks it read when it commits; a
+  configured delayed read timer also survives an explicit unread action. Suppress the automatic
+  mark for that message and cancel its delayed timer, matching by id (`reading.rs` around 1527 and
+  2678, `window.rs` around 2794 and 7198).
+- **Switching (#128): Ignore on a read receipt can be overridden.** With automatic receipts on, a
+  timeout opens the message with receipts held, which can show the manual receipt banner; choosing
+  Ignore before the page shows does not stop `held_activation` from sending the automatic receipt.
+  Clear the held receipt on Ignore or manual Send, or hide the banner while a receipt is held
+  (`reading.rs` around 1374 and 2270, `reader.rs` around 403-455).
+- **Switching (#128): a timeout after cache eviction binds the held open to the old page.** If
+  the waiting message leaves `bodycache` before `OpenHold` or `FrontWatch` fires, the open goes
+  to a worker while `HeldOpen.seq` keeps the previous page's number: the automatic receipt can be
+  lost, or a late `Revealed` of the old page can count for the new message. Bind at landing, with
+  the reader's revision, or skip `mark_on_reveal` when the body was not cached (`reading.rs`
+  around 1515-1538).
+- **Switching (#128): account change and sign-out drop the held open only when they finish**
+  (`clear_mail_view`); drop it when they start as well.
+- **Switching (#128): a held open can activate with the reader hidden,** when its `Revealed`
+  lands after a rail switch or the composer opens. Check the reader is shown, or drop the held
+  open on those switches (`reading.rs` around 1004).
+- **Switching (#128): the keyboard's Menu key** (`Event::MenuKey`) reaches `opens_pending` before
+  `menu_key_as_shift_f10`, so it opens the menu on the message on screen instead of committing
+  the waiting one first, unlike Shift+F10. Normalise it first (`window.rs` around 6404 and 6520).
+- **Switching (#128): the unread test does not hold a confirmation back after the page is on
+  screen;** add a fixture or a unit test for held open, explicit unread and a late reveal.
+- **Settings Phase 2 (#129): the save-order test checks collection order only.** With three
+  unsaved inline editors, `pop()` saves Calendar, Folders, Contacts (the behaviour before #129);
+  the test's comment describes the opposite order. Fix the comment and test the actual order
+  (`settings_page/registry.rs` around 510, `settings_page.rs` around 1596).
+- **Settings Phase 2 (#129): the filter repaint test presses Edit only;** Delete shares the fixed
+  path, so add a Delete case with the same repaint (`settings_page/window_tests.rs` around 2089).
+- **Wide emails (#131): Home and End reset a sideways-scrolled wide email to its left edge** in a
+  single message (scrolling with the wheel or keys keeps it).
+
 ## 0.18: Settings consistency Phases 2 and 3 (owner moved them out of 0.17, 2026-12-16)
 
 - Done in 0.18 (branch c18-phase2): Phase 2, one page definition and one set of measurements: `src/ui/settings_page/registry.rs` holds one entry per page (a test fails if a page is missing), with one 744 px column, one row rule (11 px padding), one heading painter with an icon on every section, one Advanced tag, one switch size, one inline button height, one drop-down width rule and one box per section; tests draw every page in the real 520x480 and 1280x800 windows, light and dark, large text and with a menu open. The AI key field, the header and AI's title at 200% text, and Account captions at 200% are fixed with it.
