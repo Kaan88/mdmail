@@ -712,3 +712,27 @@ fn s5_a_role_question_names_its_folders() {
     // a role nobody holds, given directly
     assert_eq!(crate::ctxmenu::role_confirm_label(&boxes, "p", Some("drafts"), "acct", &consent), None);
 }
+
+/// Review N4: a confirmed delete says Deleting… and Deleted. (not Saving… and Saved.); a copy
+/// says on the page what it copied; what only opens, closes or picks on the page (an address
+/// form, two-step set-up, the shown secret's Done, an encryption key's pick) is no server job.
+#[test]
+fn n4_progress_words_of_deletes_copies_and_local_presses() {
+    use crate::server_settings::JobWords;
+    assert_eq!((JobWords::DELETE.running, JobWords::DELETE.done, JobWords::DELETE.failed), ("Deleting\u{2026}", "Deleted.", "Not deleted"));
+    for copy in ["server.sec.secret.copy", "server.sec.totp.copy", "server.sec.mailapp.copy:0"] {
+        let w = JobWords::of(copy);
+        assert!(w.running.is_empty() && w.done.is_empty() && w.failed == "Not copied", "{copy}");
+    }
+    let _scope = settings::CacheScope::new();
+    let p = super::tests::white_boxes_fixture_page(settings::page::SECURITY);
+    let cache = p.srv.clone().unwrap();
+    { let mut k = cache.lock().unwrap(); k.sec.account = "mail@kweb.ovh".into(); k.sec.public_keys = vec![crate::security::PublicKey { id: "k1".into(), description: "Laptop".into(), expires_at: None, emails: vec![] }]; }
+    for local in ["server.ident.new", "server.ident.edit:id2", "server.ident.cancel", "server.sec.totp.start", "server.sec.totp.cancel",
+        "server.sec.secret.done", "server.sec.enc.pick:k1", "server.sec.enc.cancel"] {
+        assert!(crate::server_settings::button(local, &cache).is_none(), "{local} is no server job");
+    }
+    let view = include_str!("../window/settings_view.rs");
+    let answer = view.split("fn answer_settings_delete").nth(1).unwrap().split("fn contacts_settings_write").next().unwrap();
+    assert!(answer.contains("JobWords::DELETE"), "a confirmed server delete says Deleting…");
+}

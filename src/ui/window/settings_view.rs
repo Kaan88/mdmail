@@ -3404,6 +3404,33 @@ mod tests {
         assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "the delete's words go with it");
     }
 
+    /// Review N4: a delete the dialog asked about says Deleting… while it runs (it said Saving…).
+    #[test]
+    fn a_confirmed_delete_says_deleting() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        let _scope = crate::settings::CacheScope::new();
+        let mut sh = Shell::new(true);
+        let client = std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"],
+            |calls| Ok(calls.as_array().unwrap().iter().map(|c| json!([c[0], {}, c[2]])).collect())));
+        sh.session = Session::Live { client };
+        let cache = crate::server_settings::demo_identities();
+        cache.lock().unwrap().calendars = vec![json!({"id":"home","name":"Home","isDefault":true}), json!({"id":"rev","name":"Review"})];
+        sh.srv = cache.clone();
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.srv = Some(cache);
+        assert!(page.open_id(crate::settings::page::CALENDAR));
+        page.server_ready = true;
+        page.load();
+        sh.settings_page = Some(page);
+        sh.view = RailItem::Settings;
+        assert!(sh.ask_settings_delete("server.cal.delete:rev"));
+        let Some(Ask::SettingsDelete { key, epoch, state, .. }) = sh.fm.ask.take() else { panic!("the one delete dialog") };
+        assert!(!sh.answer_settings_delete(&key, epoch, state));
+        assert_eq!(sh.status.to_string(), "Deleting\u{2026}");
+        assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "taken by its job");
+    }
+
     #[test]
     fn the_write_queue_survives_a_panicking_job_and_keeps_its_order() {
         let (tx, rx) = std::sync::mpsc::channel();

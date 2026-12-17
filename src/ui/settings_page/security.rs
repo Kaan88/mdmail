@@ -205,11 +205,6 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
                 p.frame(field, 5.0, pal.field, pal.line);
                 p.text(Face::Mono, 12.0, field.x + 9.0, field.cy(), value, pal.text, (field.w - 18.0).max(0.0));
             }
-        } else if data.key.starts_with("server.sec.revoke.") && data.on {
-            let w = (left_of_control(&page.form, index, row) - row.x - 8.0).max(0.0);
-            let help = if page.is_wrapped_help(data) { "" } else { &data.desc };
-            note(p, pal, Rect::new(row.x, row.y, w, row.h), if stacked { "" } else { &data.label }, help,
-                mix(card, pal.danger, 0.11), tokens::danger_ink(pal));
         } else if data.key.starts_with("server.masked.open:") && !page.is_wrapped_help(data) {
             // Keep the toolkit's Copy and Edit stops. The bottom line is the list's metadata,
             // in the order of the row's help; once that help wraps under the row, the wrapped

@@ -447,7 +447,7 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
                     }
                     // Delete asks with the shared dialog (`delete_prompt`)
                     if !k.masked_no_delete && !k.masked_needs_refresh {
-                        out.push(row("button", &format!("server.masked.delete:{}", m.id), "", "", "Delete", false));
+                        out.push(row("button", &format!("server.masked.delete:{}", m.id), "", "", "Delete\u{2026}", false));
                     }
                 }
             }
@@ -1724,26 +1724,28 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
     use crate::identities as ids;
     // one identity change at a time: nothing else of the identities while one is on its way
     if key.starts_with("server.ident.") && cache.lock().unwrap_or_else(|e| e.into_inner()).id_busy { return Some(None); }
+    // opening, switching and closing the address form change only the page (no server job,
+    // no Saving… and Saved.: review N4)
     if key == "server.ident.new" || key == "server.ident.cancel" {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         // what is half typed is not thrown away by one click (Bulwark confirmDiscard)
         let ask = if key == "server.ident.new" { "identnew" } else { "identcancel" };
-        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask.into(); return Some(noop()); }
+        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask.into(); return Some(None); }
         k.confirm_delete.clear();
         k.id_gen += 1;
         k.id_form = (key == "server.ident.new").then(IdForm::default);
-        return Some(noop());
+        return Some(None);
     }
     if let Some(id) = key.strip_prefix("server.ident.edit:") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.id_form.as_ref().is_some_and(|x| x.id == id) { return Some(noop()); }
+        if k.id_form.as_ref().is_some_and(|x| x.id == id) { return Some(None); }
         let ask = format!("identedit:{id}");
-        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask; return Some(noop()); }
+        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask; return Some(None); }
         k.confirm_delete.clear();
-        let Some(old) = k.identities.iter().find(|i| i["id"] == id).cloned() else { return Some(noop()) };
+        let Some(old) = k.identities.iter().find(|i| i["id"] == id).cloned() else { return Some(None) };
         k.id_gen += 1;
         k.id_form = Some(IdForm { id: id.to_string(), f: ids::form_of(Some(&old), plain_only()), old: Some(old), error: String::new() });
-        return Some(noop());
+        return Some(None);
     }
     if key == "server.ident.save" {
         let (owner, form, plain, generation) = {
@@ -2206,6 +2208,9 @@ impl JobWords {
             || matches!(key, "server.masked.prev" | "server.masked.next" | "server.masked.refresh" | "server.masked.new" | "server.masked.cancel") {
             // the page says what happened (Address copied.) or only shows another part
             JobWords { running: "", done: "", failed: "Not done" }
+        } else if matches!(key, "server.sec.totp.copy" | "server.sec.secret.copy") || key.starts_with("server.sec.mailapp.copy:") {
+            // a copy says on the page what it copied (Copied., Link copied.)
+            JobWords { running: "", done: "", failed: "Not copied" }
         } else {
             JobWords::SAVE
         }
@@ -3232,7 +3237,8 @@ mod tests {
     #[test]
     fn the_identity_form_checks_before_saving_and_keeps_what_is_typed() {
         let c = identities_page();
-        assert!(button("server.ident.new", &c).is_some());
+        // opening the form is the page's own: no server job (review N4)
+        assert!(button("server.ident.new", &c).is_none());
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().is_some_and(|x| x.id.is_empty()));
         edit("server.ident.f.email", &json!("not an address"), &c);
         edit("server.ident.f.bcc", &json!("copy@example.test, nope"), &c);
@@ -3465,7 +3471,7 @@ mod tests {
         assert!(!keys(&r).contains(&"server.masked.next=Next".to_string()));
         button("server.masked.open:m10", &c);
         let b = keys(&rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap());
-        assert!(b.contains(&"server.masked.toggle:m10=Disable".to_string()) && b.contains(&"server.masked.delete:m10=Delete".to_string()));
+        assert!(b.contains(&"server.masked.toggle:m10=Disable".to_string()) && b.contains(&"server.masked.delete:m10=Delete\u{2026}".to_string()));
         // an id that is not in the list just read is not touched
         assert!(button("server.masked.toggle:zzz", &c).is_some());
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).masked_busy);
