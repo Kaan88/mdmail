@@ -484,3 +484,55 @@ fn n5_ctrl_s_presses_an_untouched_inline_editor_s_save() {
     assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Redraw);
     assert!(!p.calendar_editing(), "the untouched editor's Save ran");
 }
+
+/// Review B3: a tag's visible Edit is drawn where the toolkit puts it, and pressing it there
+/// opens the tag, in the real window at its smallest and at 1280×800. The page's tag card used
+/// to be painted up to the ⋯, over the Edit, with the old hover icons on top of where it was.
+#[test]
+fn b3_a_tag_s_edit_is_drawn_and_pressed_where_it_shows() {
+    use super::window_tests::{draw_in_window, paint_in_window, window_metrics};
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = window_metrics("medium");
+    for (w, h) in [(520u32, 480u32), (1280, 800)] {
+        for dark in [false, true] {
+            let case = format!("{w}x{h} dark={dark}");
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+            let login = p.login.clone().unwrap();
+            let mut defs = vec![];
+            crate::tags::add_path(&mut defs, "Receipts", "green").unwrap();
+            crate::tags::save_for(&login, &defs);
+            let id = crate::tags::defs_for(&login)[0].id.clone();
+            p.load();
+            let mut bmp = draw_in_window(&mut p, &mut gfx, w, h, dark, &m);
+            let i = p.rows.iter().position(|r| r.kind == "tag-card").expect("the tag's card");
+            for _ in 0..60 {
+                let (Some(r), body) = (p.row_rect_of(i), p.form.body_rect()) else { break };
+                if r.y >= body.y && r.bottom() <= body.bottom() { break; }
+                let dy = if r.y < body.y { r.y - body.y - 8.0 } else { r.bottom() - body.bottom() + 8.0 };
+                if !p.form.wheel(body.cx(), body.cy(), dy) { break; }
+                paint_in_window(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m);
+            }
+            let fi = p.form_index(i).expect("on the form");
+            let (edit, more, body) = (p.form.slot_rect(fi, Slot::Button), p.form.slot_rect(fi, Slot::More), p.form.body_rect());
+            assert!(edit.w > 0.0 && edit.y >= body.y && edit.bottom() <= body.bottom(), "{case}: Edit {edit:?} in view {body:?}");
+            assert!(edit.right() <= more.x, "{case}: Edit left of the ⋯");
+            // its pixels: the button's frame and word, not the card's fill painted over them
+            let fill = super::card_fill(&pal);
+            let inked = (edit.y.ceil() as u32..edit.bottom().floor() as u32).flat_map(|y| {
+                (edit.x.ceil() as u32..edit.right().floor() as u32).map(move |x| ((y * w + x) * 4) as usize)
+            }).filter(|&k| (0..3).any(|c| [bmp.pixels[k + 2], bmp.pixels[k + 1], bmp.pixels[k]][c].abs_diff(fill[c]) > 40)).count();
+            assert!(inked >= 20, "{case}: the Edit is covered ({inked} pixels of it drawn)");
+            // the pointer over the card: no hover icons of the tag's own (its Edit and ⋯ are the actions)
+            p.folder_pointer(edit.x - 40.0, edit.cy());
+            paint_in_window(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m);
+            let card = p.row_rect_of(i).unwrap();
+            let icons: Vec<String> = (0..((edit.x - card.x) / 4.0) as i32).filter_map(|n| p.folder_hit(card.x + n as f32 * 4.0, edit.cy()).map(str::to_string)).collect();
+            assert!(icons.is_empty(), "{case}: hover icons on the tag: {icons:?}");
+            // pressed where it shows, it opens the tag's editor
+            assert_eq!(p.press(edit.cx(), edit.cy(), Mods::default(), 1), Act::Redraw, "{case}");
+            assert_eq!(p.release(edit.cx(), edit.cy()), Act::Button(format!("folders.tag.edit:{id}")), "{case}");
+        }
+    }
+}

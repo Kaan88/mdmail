@@ -589,7 +589,9 @@ impl Page {
             if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
             if matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) {
                 let hover = self.folders_view.pointer.is_some_and(|(x, y)| rect.contains(x, y));
-                let control = self.form.slot_rect(fi, if row.kind == FOLDER_CARD { Slot::Button } else { Slot::More });
+                // the card is painted up to its first control (a folder's count, a tag's Edit),
+                // never over it: the toolkit draws the controls before this
+                let control = self.form.slot_rect(fi, Slot::Button);
                 let right = if control.w > 0.0 { control.x - 5.0 } else { rect.right() - 10.0 };
                 let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (right - rect.x - 1.0).max(0.0), rect.h - 2.0);
                 p.fill(left, if hover { pal.hover } else { fill });
@@ -606,7 +608,8 @@ impl Page {
                     label_x -= 4.0;
                 }
                 let mut end = left.right() - 6.0;
-                if hover && left.w >= 320.0 {
+                // a folder's quick actions on hover; a tag's are its visible Edit and its menu
+                if hover && left.w >= 320.0 && row.kind == FOLDER_CARD {
                     for (key, label, glyph) in actions(row).into_iter().rev().filter(|(k, _, _)| !k.starts_with("folder.icon:")) {
                         let hit = Rect::new(end - 25.0, left.cy() - 13.0, 24.0, 26.0);
                         end -= 26.0;
