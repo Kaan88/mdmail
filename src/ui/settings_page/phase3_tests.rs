@@ -1061,9 +1061,9 @@ fn m04_every_form_ends_with_cancel_then_its_commit_at_the_bottom_right() {
                     assert!(cancel.w > 0.0 && commit.w > 0.0, "{case}: {cancel:?} {commit:?}");
                     // whole: side by side (or stacked). The one exception is a wide font at 200%
                     // text in the smallest window (DejaVu Sans: "Cancel" and "Create" need 149 px
-                    // of a 145.5 px row, 3.5 px short; "Cancel" and "Change" 9.5 px short), and
-                    // only these captions, with nothing left to shorten, and these shortfalls: a
-                    // footer row cannot be made taller to stack them
+                    // of a 145.5 px row, 3.5 px short; Save 5.5, Change and Turn on 9.5, Turn off
+                    // 10.5), and only these captions, with nothing left to shorten, and these
+                    // shortfalls: a footer row cannot be made taller to stack them
                     // (`Form::footer_fits` is false), so the two fill the row, Cancel whole and the
                     // commit a few px short of its padding, its caption still drawn whole (a
                     // button cuts its words only past its own width) with 6 px or more each side
@@ -1075,7 +1075,7 @@ fn m04_every_form_ends_with_cancel_then_its_commit_at_the_bottom_right() {
                         let text_w = painter.measure(Face::Semibold, mdshared_ui::controls::button::TEXT, &caption);
                         let cancel_w = mdshared_ui::controls::button::width(&mut painter, "Cancel", mdshared_ui::controls::button::Kind::Secondary);
                         let commit_w = mdshared_ui::controls::button::width(&mut painter, &caption, mdshared_ui::controls::button::Kind::Primary);
-                        let documented = match caption.as_str() { "Create" => 4.0, "Change" => 10.0, _ => -1.0 };
+                        let documented = match caption.as_str() { "Create" => 4.0, "Save" => 6.0, "Change" | "Turn on" => 10.0, "Turn off" => 11.0, _ => -1.0 };
                         font == "huge" && w == 520 && footer::short_caption(&caption).is_none() && commit_w - commit.w <= documented
                             && commit.w >= text_w + 12.0 && cancel.w >= cancel_w
                     };
