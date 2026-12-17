@@ -204,10 +204,6 @@ fn calendar_draw(page: &mut Page, p: &mut Painter, pal: &Palette, cx: &mut DrawC
     let m = cx.m;
     page.draw_clear_of_popup_mut(p, cx.body, |page, p, _| page.draw_calendar(p, pal, m, glide));
 }
-fn contacts_draw(page: &mut Page, p: &mut Painter, pal: &Palette, cx: &mut DrawCx) {
-    let body = cx.body;
-    page.draw_clear_of_popup(p, body, |p, _| page.draw_contacts_accents(p, pal, body));
-}
 
 // ---- section icons ----
 
@@ -317,7 +313,7 @@ pub(super) const SPECS: &[PageSpec] = &[
         own_choices: &[calendar::COLOR], prepare: calendar_prepare, controls: calendar_controls,
         decorate: calendar_decorate, draw: calendar_draw, ..PLAIN },
     PageSpec { id: settings::page::CONTACTS, inline_edits: Some(0), subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
-        controls: contacts_controls, decorate: contacts_decorate, draw: contacts_draw, ..PLAIN },
+        controls: contacts_controls, decorate: contacts_decorate, ..PLAIN },
     PageSpec { id: settings::page::FILES, subtitle: "Set the default view for browsing your Files.", icon: icons::FOLDER_OPEN, icons: FILES_ICONS, ..PLAIN },
     // its tab strip and connection list take the mockup's wide column (`metrics::WIDE_COLUMN`);
     // its forms the one column

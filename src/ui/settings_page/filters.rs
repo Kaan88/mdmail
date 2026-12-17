@@ -22,7 +22,7 @@ const REORDER: Motion = fluent::MOVE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    New, Code, Close, Grip, Toggle, Up, Down, Edit, Delete, Above, ConfirmDelete, CancelDelete, Card,
+    New, Code, Close, Grip, Toggle, Up, Down, Edit, Delete, Above, Card,
 }
 
 impl Action {
@@ -40,8 +40,6 @@ impl Action {
             Self::Edit => "Edit (Alt+Enter)",
             Self::Delete => "Delete (Alt+Delete)",
             Self::Above => "Move above it",
-            Self::ConfirmDelete => "Delete",
-            Self::CancelDelete => "Cancel",
             Self::Card => "",
         }
     }
@@ -115,12 +113,6 @@ struct Landing {
     drop: Option<DropPreview>,
 }
 
-struct DeleteQuestion {
-    key: String,
-    epoch: u64,
-    state: String,
-}
-
 #[derive(Clone, Copy)]
 struct ToolbarMetrics {
     new_w: f32,
@@ -164,7 +156,6 @@ pub(super) struct FilterList {
     pending_drop: Option<Arc<()>>,
     lifted: Option<Id>,
     seed: Vec<(Id, f32)>,
-    delete: Option<DeleteQuestion>,
     summary_tips: Vec<(usize, &'static str, Rect, String)>,
     pub(super) toolbar_extra_rows: usize,
     toolbar_title: Option<Rect>,
@@ -305,12 +296,6 @@ impl FilterList {
         });
         (lifted.then_some(source.track), ghost)
     }
-
-    pub(super) fn confirming(&self, id: &str) -> bool {
-        self.delete.as_ref().is_some_and(|question| question.key == format!("server.rule.delete:{id}"))
-    }
-
-    pub(super) fn dismiss_delete(&mut self) -> bool { self.delete.take().is_some() }
 }
 
 impl Page {
@@ -419,31 +404,13 @@ impl Page {
             Action::Up => Act::Button(format!("server.rule.up:{}", row.key)),
             Action::Down => Act::Button(format!("server.rule.down:{}", row.key)),
             Action::Edit => Act::Button(format!("server.rule.edit:{}", row.key)),
+            // the shared delete dialog asks first, naming the filter (`Page::delete_question`)
             Action::Delete => {
                 let key = format!("server.rule.delete:{}", row.key);
                 if self.waits_for_key(&key) { return Act::Say(self.wait_text().into()); }
-                let Some(cache) = self.srv.as_ref() else { return Act::None };
-                if crate::server_settings::delete_prompt(&key, cache).is_none() { return Act::None; }
-                let st = cache.lock().unwrap_or_else(|e| e.into_inner());
-                let question = crate::server_settings::rule_delete_state(&key, &st)
-                    .map(|state| DeleteQuestion { key, epoch: st.sec.epoch, state });
-                drop(st);
-                self.filters.delete = question;
-                self.load();
-                Act::Redraw
+                Act::Button(key)
             }
             Action::Above => Act::Button(format!("server.rule.above:{}", row.key)),
-            Action::CancelDelete => {
-                self.filters.dismiss_delete();
-                self.load();
-                Act::Redraw
-            }
-            Action::ConfirmDelete => {
-                if !self.filters.confirming(&row.key) { return Act::None; }
-                let question = self.filters.delete.take().unwrap();
-                self.load();
-                Act::FilterDelete { key: question.key, epoch: question.epoch, state: question.state }
-            }
         }
     }
 
@@ -461,10 +428,6 @@ impl Page {
         }
         if !self.filter_card_list() { return None; }
         if *key == KeyName::Escape && self.filters.cancel() { return Some(Act::Redraw); }
-        if *key == KeyName::Escape && self.filters.dismiss_delete() {
-            self.load();
-            return Some(Act::Redraw);
-        }
         if mods.ctrl && mods.shift && !mods.alt && matches!(key, KeyName::Char('e' | 'E')) {
             let row = self.rows.iter().position(|r| r.key == CODE)?;
             return Some(if repeat { Act::None } else { self.open_lines(row) });
@@ -476,7 +439,6 @@ impl Page {
             KeyName::Up => Action::Up,
             KeyName::Down => Action::Down,
             KeyName::Enter => Action::Edit,
-            KeyName::Delete if self.filters.confirming(&self.rows[row].key) => Action::ConfirmDelete,
             KeyName::Delete => Action::Delete,
             _ => return None,
         };
@@ -643,12 +605,11 @@ impl Page {
             let Some(head) = self.row_rect_of(i) else { continue };
             let details = rule.filter_summary.is_some();
             let warn = !rule.text.is_empty();
-            let confirming = self.filters.confirming(&rule.key);
             // a warning too long for one line takes the spaces after its own (`warning_rows`);
             // a narrow card's line for its actions comes last (`filter_actions_below`)
             let actions_line = usize::from(filter_actions_below(col.w));
             let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule);
-            let tail = self.row_rect_of(warning_row + usize::from(confirming) + actions_line).unwrap_or(head);
+            let tail = self.row_rect_of(warning_row + actions_line).unwrap_or(head);
             let warning_bottom = self.row_rect_of(warning_row).unwrap_or(head).bottom();
             let rect = Rect::new(col.x, head.y + 4.0, col.w, (tail.bottom() - head.y - 8.0).max(0.0));
             let number = rule.index as usize;
@@ -741,7 +702,7 @@ impl Page {
         let below = filter_actions_below(rect.w);
         let action_cy = if below { tail.cy().min(rect.bottom() - 15.0) } else { cy };
         let name_right = right;
-        if (hovered || focused) && !dragging && !self.filters.confirming(&rule.key) {
+        if (hovered || focused) && !dragging {
             let actions = [(Action::Delete, icons::DELETE, true), (Action::Edit, icons::EDIT, true),
                 (Action::Down, icons::DOWN, number + 1 < count), (Action::Up, icons::UP, number > 0)];
             for (action, icon, enabled) in actions {
@@ -792,28 +753,6 @@ impl Page {
                 p.text(Face::Ui, small, note.x + 23.0, note.cy(), &rule.text, pal.warn, (fix.x - note.x - 29.0).max(0.0));
                 p.text(Face::Semibold, small, fix.x + 4.0, note.cy(), text, pal.accent, (fix.w - 8.0).max(0.0));
                 self.filters.hits.push((Hit { action: Action::Above, row: i }, fix));
-            }
-        }
-        if self.filters.confirming(&rule.key) {
-            let mut right = rect.right() - 10.0;
-            let cy = tail.cy().min(rect.bottom() - 19.0);
-            for (action, kind) in [(Action::ConfirmDelete, button::Kind::Destructive), (Action::CancelDelete, button::Kind::Secondary)] {
-                let w = (p.measure(Face::Ui, small, action.title()) + 24.0).max(60.0);
-                let h = super::registry::metrics::INLINE_BUTTON_H;
-                let r = Rect::new(right - w, (cy - h / 2.0).round(), w, h);
-                let hit = Hit { action, row: i };
-                let hovered = self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
-                button::draw(p, pal, r, action.title(), kind, button::Look { hovered, pressed: self.filters.press.is(&hit), ..Default::default() });
-                self.filters.hits.push((hit, r));
-                right = r.x - 6.0;
-            }
-            let title = format!("Delete “{}”? It will stop acting on incoming mail.", rule.label);
-            if below {
-                // the question on the line above its buttons, the card's width
-                let line = self.row_rect_of(i).map_or(28.0, |h| h.h).min(tail.h.max(1.0));
-                p.text(Face::Ui, small, rect.x + 12.0, cy - line, &title, pal.text, (rect.w - 24.0).max(0.0));
-            } else {
-                p.text(Face::Ui, small, rect.x + 12.0, cy, &title, pal.text, (right - rect.x - 16.0).max(0.0));
             }
         }
     }
@@ -1605,7 +1544,7 @@ impl Page {
     }
 }
 
-/// Whether a filter card `w` wide puts its actions (and its delete question's buttons) on a line
+/// Whether a filter card `w` wide puts its actions on a line
 /// of their own at its foot: its grip, switch and number, then its four actions, would leave its
 /// name less than `FILTER_NAME_MIN` on its line.
 pub(super) fn filter_actions_below(w: f32) -> bool {
@@ -1618,7 +1557,7 @@ const FILTER_NAME_MIN: f32 = 90.0;
 
 #[cfg(test)]
 impl Page {
-    /// The action buttons drawn on filter card `i` (its hover actions, its delete buttons).
+    /// The action buttons drawn on filter card `i` (its hover actions).
     pub(super) fn filter_action_rects(&self, i: usize) -> Vec<Rect> {
         self.filters.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Toggle | Action::Close | Action::Above))
             .map(|(_, r)| *r).collect()

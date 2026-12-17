@@ -2,7 +2,7 @@
 use super::*;
 use super::folder_menu::{Ask, FCmd};
 use crate::folders::{self, CountMode};
-use crate::ui::settings_page::folders::{self as rd, Editor, Question, Scan};
+use crate::ui::settings_page::folders::{self as rd, Editor, Scan};
 
 impl Shell {
     pub(super) fn folders_page_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) -> bool {
@@ -26,7 +26,6 @@ impl Shell {
                 return true;
             }
             rd::SCAN => { self.scan_folder_tags(cx); return true; }
-            rd::CONFIRM => { self.confirm_folders_row(cx); return true; }
             k if k.starts_with(rd::ADOPT) => {
                 let id = &k[rd::ADOPT.len()..];
                 if !matches!(&page.folders_view.scan, Some(Scan::Done(Ok(result))) if result.found.iter().any(|(found, _)| found == id)) { return true; }
@@ -64,19 +63,9 @@ impl Shell {
                 let Some(tag) = crate::tags::defs_for(&login).into_iter().find(|t| t.id == id) else { return true };
                 (Editor::EditTag { id: id.into(), name: tag.label, colour: tag.color }, format!("tag.rename:{id}"))
             }
-            Some(("tag.delete", id)) => {
-                let login = page.login.clone().unwrap_or_else(mail::view_login);
-                let defs = crate::tags::defs_for(&login);
-                if defs.iter().any(|tag| crate::tags::is_descendant(&tag.id, id)) {
-                    self.status = "Delete the tags inside it first.".as_error();
-                    return true;
-                }
-                let (title, body, action) = self.ask_words(&Ask::TagDelete(id.into()));
-                (Editor::Confirm { question: Question::Tag(id.into()), title, body, action }, rd::CONFIRM.into())
-            }
             _ => {
                 let (kind, id) = split.unwrap_or((key, ""));
-                if !matches!(kind, rd::NEW_FOLDER | "folders.sub" | "folders.rename" | "folders.move" | "server.folder.delete") { return false; }
+                if !matches!(kind, rd::NEW_FOLDER | "folders.sub" | "folders.rename" | "folders.move") { return false; }
                 if !self.demo && (page.srv.is_none() || page.waits_for_server()) {
                     self.status = page.wait_text().as_info();
                     return true;
@@ -91,24 +80,10 @@ impl Shell {
                         let Some(name) = folder(id).and_then(|m| m["name"].as_str()) else { return true };
                         (Editor::RenameFolder { id: id.into(), name: name.into() }, format!("server.folder.rename:{id}"))
                     }
-                    "folders.move" => {
+                    _ => {
                         let choices = rd::parent_choices(&boxes, Some(id));
                         if choices.is_empty() { self.status = "The folder cannot go there.".as_warning(); return true; }
                         (Editor::Move { id: id.into(), choices, parent: None }, "folders.parent".into())
-                    }
-                    _ => {
-                        let Some(m) = folder(id) else { return true };
-                        if folders::subtree_has_role(&boxes, id) {
-                            self.status = "That folder holds a system folder and is not deleted.".as_warning();
-                            return true;
-                        }
-                        let name = m["name"].as_str().unwrap_or("this folder");
-                        let body = if folders::has_children(&boxes, id) {
-                            "Its subfolders go too.\nMessages only in these folders move to Trash."
-                        } else { "Messages only in this folder move to Trash." };
-                        let question = Question::Folder { id: id.into(), subtree: folders::subtree(&boxes, id) };
-                        (Editor::Confirm { question, title: format!("Delete the folder “{name}”?"),
-                            body: format!("{body}\nThe server may refuse to delete a folder that is in use."), action: "Delete" }, rd::CONFIRM.into())
                     }
                 }
             }
@@ -188,46 +163,35 @@ impl Shell {
         self.settings_folder_job(job, token);
     }
 
-    fn confirm_folders_row(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.folders_view.saving.is_none()) else { return };
-        let Some(Editor::Confirm { question, .. }) = page.folders_view.editor.clone() else { return };
-        match question {
-            Question::Folder { id, subtree: expected } => {
-                let boxes = page.folder_boxes();
-                if folders::subtree_has_role(&boxes, &id) { self.status = "That folder holds a system folder and is not deleted.".as_warning(); return; }
-                if self.demo {
-                    mail::patch_mailboxes(|boxes| boxes.retain(|m| !m["id"].as_str().is_some_and(|id| expected.iter().any(|x| x == id))));
-                    page.close_folders_editor();
-                    self.folders_changed(cx);
-                    self.refresh_folder_settings();
-                    self.status = Status::success("Folder deleted");
-                } else {
-                    self.run_folder_editor(Box::new(move |c, _| {
-                        let fresh = c.mailboxes()?;
-                        let actual = folders::subtree(&fresh, &id);
-                        if !fresh.iter().any(|m| m["id"] == id) || actual.len() != expected.len()
-                            || !actual.iter().all(|m| expected.contains(m)) {
-                            return Err("The folder tree changed. Review it and try again.".into());
-                        }
-                        c.delete_folder_tree(&fresh, &id).map(|_| ())
-                    }));
-                }
-            }
-            Question::Tag(id) => {
-                if self.delete_tag_definition(cx, &id) {
-                    self.settings_page.as_mut().unwrap().close_folders_editor();
-                }
-            }
-            Question::Role { role, target, assignments } => {
-                if role_assignments(&page.folder_boxes(), &role, target.as_deref()) != assignments {
-                    self.status = "The folder roles changed. Review the assignment and try again.".as_warning();
-                    page.close_folders_editor();
-                    return;
-                }
-                page.close_folders_editor();
-                self.set_folder_role(cx, role, target, assignments);
-            }
+    /// The delete dialog's answer for folder `id`: deletes it with the subfolders the question
+    /// named (`expected`), refused when the tree has changed since. An open editor stays open.
+    pub(super) fn delete_settings_folder(&mut self, cx: &mut Cx<'_, Msg>, id: String, expected: Vec<String>) {
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.folders_view.saving.is_none() && p.tab_id() == settings::page::FOLDERS) else {
+            self.status = "The settings changed. Check the item and try again.".as_warning();
+            return;
+        };
+        let boxes = page.folder_boxes();
+        if folders::subtree_has_role(&boxes, &id) { self.status = "That folder holds a system folder and is not deleted.".as_warning(); return; }
+        if self.demo {
+            mail::patch_mailboxes(|boxes| boxes.retain(|m| !m["id"].as_str().is_some_and(|id| expected.iter().any(|x| x == id))));
+            self.folders_changed(cx);
+            self.refresh_folder_settings();
+            self.status = Status::success("Folder deleted");
+            return;
         }
+        if page.waits_for_server() { self.status = page.wait_text().as_info(); return; }
+        let token = std::sync::Arc::new(());
+        page.folders_view.saving = Some(token.clone());
+        page.folders_view.deleting = true;
+        self.settings_folder_job(Box::new(move |c, _| {
+            let fresh = c.mailboxes()?;
+            let actual = folders::subtree(&fresh, &id);
+            if !fresh.iter().any(|m| m["id"] == id) || actual.len() != expected.len()
+                || !actual.iter().all(|m| expected.contains(m)) {
+                return Err("The folder tree changed. Review it and try again.".into());
+            }
+            c.delete_folder_tree(&fresh, &id).map(|_| ())
+        }), token);
     }
 
     fn scan_folder_tags(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -354,14 +318,10 @@ impl Shell {
         let assignments = role_assignments(&boxes, &role, target.as_deref());
         if let Some(label) = label {
             self.settings_commit_typing();
-            if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::FOLDERS) {
-                if !page.folders_editor(Editor::Confirm {
-                    question: Question::Role { role: role.clone(), target: target.clone(), assignments },
-                    title: "Change folder role?".into(), body: label, action: "Change role",
-                }, rd::CONFIRM) {
-                    self.ask_replace_settings_editor(crate::ui::settings_page::InlineEditorTarget::FolderRole { role, target });
-                    cx.request_redraw_all();
-                }
+            // the window's question, Cancel first and focused, as every Settings question
+            if self.settings_page.as_ref().is_some_and(|p| p.tab_id() == settings::page::FOLDERS) {
+                self.ask_open(Ask::FolderRole { role, target, assignments, label });
+                cx.request_redraw_all();
             }
         } else {
             self.set_folder_role(cx, role, target, assignments);

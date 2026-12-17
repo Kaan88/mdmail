@@ -1917,15 +1917,15 @@ fn narrow_cards_keep_their_name_beside_their_actions() {
     let actions = page.filter_action_rects(i);
     assert!(!actions.is_empty(), "the filter's actions show on hover");
     for r in &actions { assert!(r.y >= head.bottom() - 1.0, "filter action {r:?} on the name's line {head:?}"); }
-    // its delete question: Delete and Cancel on the card's foot line, the question the card's
-    // width on the line above them (it had ~18 px beside the buttons)
+    // its Delete asks with the shared dialog (the window's), never on the card: the card keeps
+    // its actions and grows no question line
+    let key = page.rows[i].key.clone();
     let delete = *actions.iter().max_by(|a, b| a.right().total_cmp(&b.right())).unwrap();
     page.press(delete.cx(), delete.cy(), Mods::default(), 1);
-    page.release(delete.cx(), delete.cy());
+    assert_eq!(page.release(delete.cx(), delete.cy()), Act::Button(format!("server.rule.delete:{key}")));
+    let rows = page.rows.len();
     paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-    let buttons = page.filter_action_rects(i);
-    assert_eq!(buttons.len(), 2, "Delete and Cancel ({buttons:?})");
-    for r in &buttons { assert!(r.y >= head.bottom() - 1.0, "delete button {r:?} on the name's line {head:?}"); }
+    assert_eq!(page.rows.len(), rows, "no question rows on the card");
 }
 
 /// Round 3 review: a section heading on more lines stays painted while its first line has
@@ -2134,10 +2134,8 @@ fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
     if which == 1 {
         assert_eq!(act, Act::Button(format!("server.rule.edit:{key}")), "the release opens the filter");
     } else {
-        // the delete question: only its Delete and Cancel left on the card
-        paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-        let buttons = page.filter_action_rects(i);
-        assert_eq!(buttons.len(), 2, "the release asks to delete the filter ({act:?}, {buttons:?})");
+        // the release asks the shared dialog to delete the filter
+        assert_eq!(act, Act::Button(format!("server.rule.delete:{key}")), "the release asks to delete the filter");
     }
     }
 }

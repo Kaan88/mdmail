@@ -585,7 +585,6 @@ impl Shell {
                 match editor {
                     InlineEditorTarget::Contact(key) | InlineEditorTarget::Folder(key)
                     | InlineEditorTarget::ReplaceForm { then: key, .. } => self.settings_button(cx, key),
-                    InlineEditorTarget::FolderRole { role, target } => self.folder_role_choice(cx, role.clone(), target.clone()),
                     InlineEditorTarget::Calendar(kind, id) => {
                         if let Some(page) = self.settings_page.as_mut() {
                             let act = page.calendar_open(*kind, id);
@@ -877,7 +876,9 @@ impl Shell {
                     if let Some(token) = folder {
                         if p.folders_view.saving.as_ref().is_some_and(|save| Arc::ptr_eq(save, &token)) {
                             p.folders_view.saving = None;
-                            if ok { p.close_folders_editor(); }
+                            // a delete the dialog asked about ends no editor
+                            let deleted = std::mem::take(&mut p.folders_view.deleting);
+                            if ok && !deleted { p.close_folders_editor(); }
                         }
                     }
                     if p.tab_id() == tab { p.load(); }
@@ -905,12 +906,6 @@ impl Shell {
             Act::Close => if self.settings_may_leave(SettingsLeave::Close, false) { self.leave_settings(); if self.switch_view(RailItem::Mail) { cx.request_redraw_all(); } },
             Act::Say(s) => self.status = if s == sp::SERVER_WAIT { s.as_info() } else { s.as_warning() },
             Act::Button(key) => self.settings_button(cx, &key),
-            Act::IdentAction { key, asks } => {
-                self.settings_button(cx, &key);
-                if asks { self.status = "Open the menu and choose Delete again to delete this address.".as_info(); }
-            }
-            Act::FilterDelete { key, epoch, state } => self.settings_delete(cx, &key, epoch, Some(state)),
-            Act::CalendarDelete { key, epoch } => self.settings_delete(cx, &key, epoch, None),
             Act::CalendarSave(key, data) => {
                 if let Some(token) = self.settings_page.as_ref().and_then(Page::calendar_save_token) {
                     let job = sp::calendar::write(&key, data);
@@ -1141,7 +1136,22 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, rule_state: Option<String>) {
+    /// Every Settings delete press comes here first: the one dialog asks (Composing's template
+    /// delete: the item named, Cancel first and focused, a red Delete or Remove), or the reason
+    /// it cannot be deleted now is said. `true` when `key` was a delete press.
+    pub(super) fn ask_settings_delete(&mut self, key: &str) -> bool {
+        let demo = matches!(self.session, Session::Demo { .. });
+        let Some(question) = self.settings_page.as_ref().and_then(|p| p.delete_question(key, demo)) else { return false };
+        match question {
+            Ok(q) => self.ask_open(super::folder_menu::Ask::SettingsDelete { key: key.into(), title: q.title, body: q.body, verb: q.verb, epoch: q.epoch, state: q.state }),
+            Err(why) => self.status = why.as_warning(),
+        }
+        true
+    }
+
+    /// The delete dialog's answer (its Delete or Remove): the page's write for `key`, when the
+    /// account and the item are still the ones asked about.
+    pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, state: Option<String>) {
         // the AI page's own deletes: a saved note (by its text) or a saved chat
         let local = key.strip_prefix(MEMORY_NOTE).map(|note| (true, note)).or_else(|| key.strip_prefix(sp::CHAT_DELETE).map(|id| (false, id)));
         if let Some((note, what)) = local {
@@ -1156,8 +1166,32 @@ impl Shell {
             return;
         }
         let cache = self.settings_page.as_ref().and_then(|p| p.srv.as_ref());
-        if let Some(cache) = cache.filter(|c| self.view == RailItem::Settings && c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch) {
-            let job = match rule_state {
+        let current = self.view == RailItem::Settings
+            && cache.is_none_or(|c| c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch);
+        // a tag leaves the list on this computer
+        if let Some(id) = key.strip_prefix(sp::delete::TAG).filter(|_| current) {
+            self.delete_tag_definition(cx, id);
+            return cx.request_redraw_all();
+        }
+        // a folder with the subfolders its question named
+        if let Some(id) = key.strip_prefix(sp::delete::FOLDER).filter(|_| current && state.is_some()) {
+            match sp::delete::folder_subtree(state.as_deref()) {
+                Some(subtree) => self.delete_settings_folder(cx, id.to_string(), subtree),
+                None => self.status = "The settings changed. Check the item and try again.".as_warning(),
+            }
+            return cx.request_redraw_all();
+        }
+        // an address book or a category: the page's own write, with its feedback in the list
+        if current && (key.starts_with("server.book.delete:") || key.starts_with(sp::contacts::REMOVE_CATEGORY)) {
+            match self.settings_page.as_ref().map(|p| p.contacts_confirmed_write(key, state.as_deref())) {
+                Some(Ok(write)) => self.contacts_settings_write(write),
+                Some(Err(e)) => self.status = e.as_warning(),
+                None => {}
+            }
+            return cx.request_redraw_all();
+        }
+        if let Some(cache) = cache.filter(|_| current) {
+            let job = match state.filter(|_| key.starts_with("server.rule.delete:")) {
                 Some(state) => crate::server_settings::confirmed_rule_delete(key, cache, state),
                 None => crate::server_settings::confirmed_delete(key, cache),
             };
@@ -1286,6 +1320,7 @@ impl Shell {
     }
 
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if self.ask_settings_delete(key) { cx.request_redraw_all(); return; }
         if self.folders_page_button(cx, key) { return; }
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
@@ -1397,8 +1432,6 @@ impl Shell {
                 cx.request_redraw_all();
             }
             k if let Some(id) = k.strip_prefix("tag.menu:") => self.settings_tag_menu(cx, id),
-            // deleting asks first (`Ask::TagDelete`): the list only, never the messages
-            k if k.starts_with("tag.delete:") => self.ask_open(super::folder_menu::Ask::TagDelete(k["tag.delete:".len()..].to_string())),
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
                 let (draft, login) = (draft.to_owned(), login.to_owned());
@@ -1457,16 +1490,16 @@ impl Shell {
             // deleting a saved note or chat asks first, naming it (Cancel is focused, Delete red)
             k if k.starts_with("memory.delete") => {
                 let Some(note) = self.settings_page.as_ref().and_then(|p| p.memory_note(k)).map(str::to_string) else { return };
-                self.ask_open(super::folder_menu::Ask::SettingsDelete { key: format!("{MEMORY_NOTE}{note}"),
-                    title: format!("Delete the note \u{201c}{}\u{201d}?", short_name(&note)),
-                    body: "The assistant stops sending it with your chats. This cannot be undone.", epoch: 0, rule_state: None });
+                self.ask_open(super::folder_menu::Ask::settings_delete(format!("{MEMORY_NOTE}{note}"),
+                    format!("Delete the note \u{201c}{}\u{201d}?", short_name(&note)),
+                    "The assistant stops sending it with your chats. This cannot be undone.", 0, None));
                 cx.request_redraw_all();
             }
             k if let Some(id) = k.strip_prefix(sp::CHAT_DELETE) => {
                 let Some(title) = self.settings_page.as_ref().and_then(|p| p.chat_title(id)).map(str::to_string) else { return };
-                self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(),
-                    title: format!("Delete the chat \u{201c}{}\u{201d}?", short_name(&title)),
-                    body: "Its transcript is deleted from this account\u{2019}s chat history. This cannot be undone.", epoch: 0, rule_state: None });
+                self.ask_open(super::folder_menu::Ask::settings_delete(k.into(),
+                    format!("Delete the chat \u{201c}{}\u{201d}?", short_name(&title)),
+                    "Its transcript is deleted from this account\u{2019}s chat history. This cannot be undone.", 0, None));
                 cx.request_redraw_all();
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
@@ -1678,16 +1711,9 @@ impl Shell {
             }
             k if k.starts_with("server.signin.again") => self.sign_in_again_for_scopes(cx),
             k if k.starts_with("server.") => {
+                // a delete was asked about before this (`ask_settings_delete`)
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
-                // Demo snapshots can show the confirmation even though there is no live write.
-                let prompt = self.settings_page.as_ref().filter(|_| !waiting || matches!(self.session, Session::Demo { .. })).and_then(|p| p.srv.as_ref()).and_then(|cache| {
-                    let (title, body) = crate::server_settings::delete_prompt(k, cache)?;
-                    let st = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    Some((title, body, st.sec.epoch, crate::server_settings::rule_delete_state(k, &st)))
-                });
-                if let Some((title, body, epoch, rule_state)) = prompt {
-                    self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch, rule_state });
-                } else if waiting {
+                if waiting {
                     self.status = sp::SERVER_WAIT.as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
                     self.settings_server_job(job, None, None);
@@ -2762,22 +2788,21 @@ mod tests {
     }
 
     #[test]
-    fn escape_dismisses_an_armed_menu_before_clearing_status() {
+    fn escape_dismisses_an_open_menu_before_clearing_status() {
         use super::*;
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
         assert!(page.open_id("addresses"));
         let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
-        page.rows[i].options.push(crate::server_settings::IDENT_ARMED.into());
         page.form.show_with_controls(page.control_id(i), mdshared_ui::settings::RowControls::new().more_items_full([
-            Item::new((), "Set as primary").into(), Item::new((), "Click again to delete").danger()
+            Item::new((), "Set as primary").into(), Item::new((), "Delete\u{2026}").danger()
         ]));
         let mut bmp = mdshared_text::Bitmap::new(1280, 1200);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
             Rect::new(0.0, 0.0, 1280.0, 1200.0), true);
         assert_eq!(page.open_identity_menu(i), Act::Redraw);
-        for status in ["Saved.", "Open the menu and choose Delete again to delete this address."] {
+        for status in ["Saved.", "Not saved: the server refused."] {
             assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open()));
         }
         assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
@@ -3115,15 +3140,90 @@ mod tests {
         use super::*;
         let view = include_str!("settings_view.rs");
         let arms = view.split("k if k.starts_with(\"memory.delete\") => {").nth(1).unwrap().split("k if k.starts_with(crate::shared_mail::ACTION)").next().unwrap();
-        assert!(arms.matches("Ask::SettingsDelete").count() == 2 && !arms.contains("delete_memory") && !arms.contains("chat_archive::remove"), "{arms}");
+        assert!(arms.matches("Ask::settings_delete").count() == 2 && !arms.contains("delete_memory") && !arms.contains("chat_archive::remove"), "{arms}");
         assert_eq!(super::short_name("Use a short greeting."), "Use a short greeting.");
         assert!(super::short_name(&"x".repeat(80)).ends_with('\u{2026}'));
         let shell = Shell::new(true);
-        let ask = super::super::folder_menu::Ask::SettingsDelete { key: "memory.note:Hi".into(), title: "Delete the note \u{201c}Hi\u{201d}?".into(),
-            body: "The assistant stops sending it with your chats. This cannot be undone.", epoch: 0, rule_state: None };
+        let ask = super::super::folder_menu::Ask::settings_delete("memory.note:Hi".into(), "Delete the note \u{201c}Hi\u{201d}?".into(),
+            "The assistant stops sending it with your chats. This cannot be undone.", 0, None);
         let (_, _, action) = shell.ask_words(&ask);
         assert_eq!(action, "Delete");
         assert_eq!(ask.tone(), crate::ui::confirm::Tone::Destructive);
+    }
+
+    /// Phase 3 (M01): every page's delete goes through the one dialog, Composing's template
+    /// delete: the item named in its title, Cancel first and focused (Escape and a first Enter
+    /// answer Cancel), the red Delete (Remove for a category) on the right. No press deletes,
+    /// and no page turns a row into its own question.
+    #[test]
+    fn every_settings_delete_asks_the_one_dialog_with_cancel_focused() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        use crate::ui::confirm::{Choice, Key, Tone};
+        let _scope = crate::settings::CacheScope::new();
+        let login = "phase3-delete-test";
+        let mut defs = vec![];
+        crate::tags::add_path(&mut defs, "Clients", "blue").unwrap();
+        crate::tags::save_for(login, &defs);
+        let tag = crate::tags::defs_for(login)[0].id.clone();
+        let cache = crate::server_settings::demo_identities();
+        {
+            let mut k = cache.lock().unwrap();
+            k.calendars = vec![json!({"id":"home","name":"Home","isDefault":true}), json!({"id":"rev","name":"Review"})];
+            k.books = vec![json!({"id":"main","name":"Personal","isDefault":true}), json!({"id":"work","name":"Work"})];
+            k.templates = vec![json!({"id":"t1","name":"Follow-up"})];
+            k.rules = vec![json!({"id":"news","name":"Newsletters"})];
+            k.mailboxes = vec![json!({"id":"in","role":"inbox","name":"Inbox"}), json!({"id":"p","name":"Projects"})];
+            k.masked = vec![crate::masked::Masked { id: "m1".into(), email: "x7@mask.example".into(), for_domain: None, description: None, enabled: true }];
+            k.sec.app_passwords = vec![crate::security::Credential { id: "a1".into(), description: "Phone".into(), created_at: None, expires_at: None, allowed_ips: vec![] }];
+            k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(vec![
+                json!({"id":"c1","keywords":{"Family":true},"addressBookIds":{"main":true}})])));
+        }
+        let cases: [(&str, String, &str, &str); 11] = [
+            (crate::settings::page::CALENDAR, "server.cal.delete:rev".into(), "Delete calendar \u{201c}Review\u{201d}?", "Delete"),
+            (crate::settings::page::CONTACTS, "server.book.delete:work".into(), "Delete address book \u{201c}Work\u{201d}?", "Delete"),
+            (crate::settings::page::CONTACTS, "contacts.manage.remove:Family".into(), "Remove category \u{201c}Family\u{201d}?", "Remove"),
+            (crate::settings::page::COMPOSING, "server.tpl.delete:t1".into(), "Delete template \u{201c}Follow-up\u{201d}?", "Delete"),
+            (crate::settings::page::FILTERS, "server.rule.delete:news".into(), "Delete filter \u{201c}Newsletters\u{201d}?", "Delete"),
+            (crate::settings::page::FOLDERS, "server.folder.delete:p".into(), "Delete folder \u{201c}Projects\u{201d}?", "Delete"),
+            (crate::settings::page::FOLDERS, format!("tag.delete:{tag}"), "Delete tag \u{201c}Clients\u{201d}?", "Delete"),
+            (crate::settings::page::ACCOUNT, "server.ident.delete:i2".into(), "Delete address \u{201c}robin@example.com\u{201d}?", "Delete"),
+            (crate::settings::page::SECURITY, "server.masked.delete:m1".into(), "Delete masked address \u{201c}x7@mask.example\u{201d}?", "Delete"),
+            (crate::settings::page::SECURITY, "server.sec.revoke.app:a1".into(), "Delete app password \u{201c}Phone\u{201d}?", "Delete"),
+            (crate::settings::page::FOLDERS, "server.folder.delete:in".into(), "", ""),
+        ];
+        for (page_id, key, title, verb) in cases {
+            let mut sh = Shell::new(true);
+            let mut page = Page::new(false, crate::settings::Account::default());
+            page.login = Some(login.into());
+            page.srv = Some(cache.clone());
+            assert!(page.open_id(page_id), "{page_id}");
+            page.server_ready = true;
+            page.load();
+            let rows = page.rows.clone();
+            sh.settings_page = Some(page);
+            let asked = sh.ask_settings_delete(&key);
+            if title.is_empty() {
+                // a standard folder is never deleted: said, not asked
+                assert!(asked && sh.fm.ask.is_none() && !sh.status.is_empty(), "{key}: refused with a reason");
+                continue;
+            }
+            assert!(asked, "{key} is a delete press");
+            let ask = sh.fm.ask.clone().unwrap_or_else(|| panic!("{key}: no dialog"));
+            let Ask::SettingsDelete { title: asked_title, .. } = &ask else { panic!("{key}: not the one delete dialog: {ask:?}") };
+            assert_eq!(asked_title, title, "{key}");
+            let (_, body, action) = sh.ask_words(&ask);
+            assert_eq!(action, verb, "{key}");
+            assert!(!body.is_empty(), "{key}: says what goes");
+            assert_eq!(ask.tone(), Tone::Destructive, "{key}: a red action");
+            assert_eq!(sh.fm.ask_focus, Choice::Cancel, "{key}: Cancel is focused");
+            assert_eq!(Choice::Cancel.on_key(&KeyName::Enter, false), Some(Key::Answer(Choice::Cancel)));
+            assert_eq!(Choice::Cancel.on_key(&KeyName::Escape, false), Some(Key::Answer(Choice::Cancel)));
+            // asking changed nothing on the page: no inline question, no Keep
+            let page = sh.settings_page.as_ref().unwrap();
+            assert_eq!(page.rows.len(), rows.len(), "{key}: the page grew a question");
+            assert!(!page.rows.iter().any(|r| r.text == "Keep" || r.text.contains("Click again") || r.text == "Delete permanently"), "{key}");
+        }
     }
 
     #[test]

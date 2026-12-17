@@ -32,6 +32,7 @@ pub(in crate::ui) mod calendar;
 mod catalog;
 mod composing;
 pub(crate) mod contacts;
+pub(crate) mod delete;
 mod filters;
 mod list_reading;
 pub(crate) mod folders;
@@ -301,25 +302,25 @@ fn assistant_save_ink(pal: &Palette, ok: Option<bool>) -> mdshared_ui::gfx::Rgb 
 }
 
 fn identity_items(flags: &[String]) -> Vec<MarkedItem<()>> {
-    use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
+    use crate::server_settings::{IDENT_DELETE, IDENT_SET_PRIMARY};
     let has = |f: &str| flags.iter().any(|x| x == f);
     let mut items = Vec::new();
     if has(IDENT_SET_PRIMARY) {
         items.push(Item::new((), "Set as primary").icon(crate::ui::icons::STAR).into());
     }
-    items.push(Item::new((), if has(IDENT_ARMED) { "Click again to delete" } else { "Delete" })
-        .icon(crate::ui::icons::DELETE).enabled(has(IDENT_DELETE)).danger());
+    // the row's red Delete, last: the shared delete dialog asks first (`server_settings::delete_prompt`)
+    items.push(Item::new((), "Delete\u{2026}").icon(crate::ui::icons::DELETE).enabled(has(IDENT_DELETE)).danger());
     items
 }
 
 fn identity_action(row: &SettingRow, item: usize) -> Act {
-    use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_SET_PRIMARY};
+    use crate::server_settings::{IDENT_DELETE, IDENT_SET_PRIMARY};
     let Some(id) = row.key.strip_prefix("server.ident.edit:") else { return Act::None };
     let has = |f: &str| row.options.iter().any(|x| x == f);
     if item == 0 && has(IDENT_SET_PRIMARY) {
-        Act::IdentAction { key: format!("server.ident.primary:{id}"), asks: false }
+        Act::Button(format!("server.ident.primary:{id}"))
     } else if item == usize::from(has(IDENT_SET_PRIMARY)) && has(IDENT_DELETE) {
-        Act::IdentAction { key: format!("server.ident.delete:{id}"), asks: !has(IDENT_ARMED) }
+        Act::Button(format!("server.ident.delete:{id}"))
     } else { Act::None }
 }
 
@@ -328,7 +329,6 @@ fn identity_action(row: &SettingRow, item: usize) -> Act {
 pub enum InlineEditorTarget {
     Contact(String),
     Folder(String),
-    FolderRole { role: String, target: Option<String> },
     Calendar(calendar::Editor, String),
     CloseCalendar,
     /// Closing a changed editor (Escape, Cancel, ×): asked about like the calendar's, never dropped.
@@ -348,7 +348,7 @@ impl InlineEditorTarget {
     pub(super) fn page(&self) -> &str {
         match self {
             Self::Contact(_) | Self::CloseContact => settings::page::CONTACTS,
-            Self::Folder(_) | Self::FolderRole { .. } | Self::CloseFolder => settings::page::FOLDERS,
+            Self::Folder(_) | Self::CloseFolder => settings::page::FOLDERS,
             Self::Calendar(..) | Self::CloseCalendar => settings::page::CALENDAR,
             Self::CloseLines(tab) => tab,
             Self::CloseForm { page, .. } | Self::ReplaceForm { page, .. } => page,
@@ -376,11 +376,6 @@ pub enum Act {
     Applied(String),
     /// A key the page does not use: the window's shortcuts may have it.
     Unused,
-    /// An address action and whether deletion needs a second confirmation.
-    IdentAction { key: String, asks: bool },
-    /// A filter's inline delete question was accepted for this script state.
-    FilterDelete { key: String, epoch: u64, state: String },
-    CalendarDelete { key: String, epoch: u64 },
     CalendarSave(String, Value),
     ReplaceInline(InlineEditorTarget),
     /// A change on a server-backed page (`server_settings::edit`): the window writes it.
@@ -1324,7 +1319,6 @@ impl Page {
                     if row.key == filters::CODE { row.kind = "filter-code".into(); }
                     let spaces = if row.kind == "rule" {
                         usize::from(row.filter_summary.is_some()) + usize::from(!row.text.is_empty())
-                            + usize::from(self.filters.confirming(&row.key))
                     } else { 0 };
                     cards.push(row);
                     cards.extend((0..spaces).map(|_| SettingRow { kind: "filter-space".into(), ..Default::default() }));
@@ -1931,7 +1925,6 @@ impl Page {
                 || (old.key.is_empty() && old.label != new.label)
         });
         if !same_page {
-            self.filters.dismiss_delete();
             self.filters.toolbar_extra_rows = 0;
         }
         if !same_page || ids_changed || self.rows.len() != rows.len() {
@@ -5109,7 +5102,7 @@ mod tests {
 
     #[test]
     fn identity_overflow_keyboard_actions_and_confirmation() {
-        use crate::server_settings::{IDENT_ARMED, IDENT_DELETE, IDENT_MORE, IDENT_SET_PRIMARY};
+        use crate::server_settings::{IDENT_DELETE, IDENT_MORE, IDENT_SET_PRIMARY};
         let mut page = Page::new(false, settings::Account::default());
         page.rows = vec![SettingRow { kind: "identity".into(), key: "server.ident.edit:alias".into(),
             label: "Alias".into(), text: "Edit".into(),
@@ -5127,12 +5120,15 @@ mod tests {
         page.form.key_with_repeat(&KeyName::Tab, plain, None, false);
         assert_eq!(page.form.focus_slot(), Some((0, Slot::More)));
         assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Redraw);
-        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::IdentAction { key: "server.ident.primary:alias".into(), asks: false });
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Button("server.ident.primary:alias".into()));
         assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Redraw);
         page.key(&KeyName::Down, plain, None);
-        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::IdentAction { key: "server.ident.delete:alias".into(), asks: true });
-        page.rows[0].options.push(IDENT_ARMED.into());
-        assert_eq!(identity_action(&page.rows[0], 1), Act::IdentAction { key: "server.ident.delete:alias".into(), asks: false });
+        // Delete is asked about once, by the shared dialog the window opens for this key: no
+        // second trip through the menu
+        assert_eq!(page.key(&KeyName::Enter, plain, None), Act::Button("server.ident.delete:alias".into()));
+        let items = identity_items(&page.rows[0].options);
+        assert_eq!(items.last(), Some(&Item::new((), "Delete\u{2026}").icon(crate::ui::icons::DELETE).enabled(true).danger()),
+            "a red Delete… is the menu's last item");
         page.rows[0].options.retain(|v| v != IDENT_DELETE);
         assert_eq!(identity_action(&page.rows[0], 1), Act::None);
     }
@@ -5236,7 +5232,7 @@ mod tests {
         menu.place_in(&mut Painter::new(&mut bmp, &mut gfx, 1.0), bounds);
         let first = menu.row_rect(0);
         page.press(first.cx(), first.cy(), Mods::default(), 1);
-        assert_eq!(page.release(first.cx(), first.cy()), Act::IdentAction { key: "server.ident.primary:i2".into(), asks: false });
+        assert_eq!(page.release(first.cx(), first.cy()), Act::Button("server.ident.primary:i2".into()));
         assert_eq!(page.form.focus_slot(), Some((id, Slot::More)));
         page.load();
         assert_eq!(page.form.focus_slot(), Some((id, Slot::More)));

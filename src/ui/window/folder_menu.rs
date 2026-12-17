@@ -99,7 +99,11 @@ pub enum Ask {
     SavedSearchDelete { login: String, id: String, name: String },
     /// Pending synced settings would be lost by the Sign out (`sign_out`) or Remove just asked.
     LoseSettings { login: crate::oauth::LoginId, count: usize, sign_out: bool },
-    SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
+    /// The one delete question of Settings (Composing's template delete): the item named in
+    /// `title`, Cancel first and focused, the red `verb` (Delete, or Remove for what is only
+    /// taken off) on the right. `state`: what the page saw when it asked (a filter script's
+    /// state, a folder's subtree, a category's contacts), checked again on the answer.
+    SettingsDelete { key: String, title: String, body: String, verb: &'static str, epoch: u64, state: Option<String> },
     SettingsReset,
     /// Cancelling the held send of list row `row` (its `submission`).
     CancelSend { row: String, submission: String },
@@ -153,6 +157,11 @@ pub enum AfterSave {
 }
 
 impl Ask {
+    /// The Settings delete question with its Delete (`SettingsDelete`).
+    pub(super) fn settings_delete(key: String, title: String, body: impl Into<String>, epoch: u64, state: Option<String>) -> Ask {
+        Ask::SettingsDelete { key, title, body: body.into(), verb: "Delete", epoch, state }
+    }
+
     fn default_choice(&self) -> crate::ui::confirm::Choice { self.tone().default_choice() }
 
     /// Whether this confirmation question belongs to the active composer (and therefore draws in
@@ -231,7 +240,7 @@ pub struct FolderUi {
     empty_request: u64,
     /// When the question came up: a careful one takes no input for [`ASK_SETTLE`] after.
     ask_at: Option<std::time::Instant>,
-    ask_focus: crate::ui::confirm::Choice,
+    pub(super) ask_focus: crate::ui::confirm::Choice,
     save_focus: crate::ui::confirm::SaveChoice,
     ask_hover: Option<AskHit>,
     ask_press: crate::ui::press::Press<AskHit>,
@@ -1154,7 +1163,7 @@ impl Shell {
             }
             Ask::RemoveOldSignIns => ("Remove old saved sign-ins?".into(),
                 "This removes the previous saved sign-ins from this device. Your current accounts and backed-up data are kept.".into(), "Remove"),
-            Ask::SettingsDelete { title, body, .. } => (title.clone(), (*body).into(), "Delete"),
+            Ask::SettingsDelete { title, body, verb, .. } => (title.clone(), body.clone(), verb),
             Ask::ClaudeExecutable(path) => ("Approve this Claude executable?".into(),
                 format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
             Ask::SettingsReset => ("Reset all settings?".into(),
@@ -1365,7 +1374,7 @@ impl Shell {
             Ask::RemoveLogin { login, sign_out, .. } => self.remove_login_asked(cx, &login, sign_out),
             Ask::RemoveOldSignIns => self.remove_old_signins(cx),
             Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
-            Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
+            Ask::SettingsDelete { key, epoch, state, .. } => self.settings_delete(cx, &key, epoch, state),
             Ask::SettingsReset => self.settings_reset(cx),
             Ask::A11yReset => self.a11y_reset(cx),
             Ask::SettingsImport => self.settings_import(cx),
@@ -2227,7 +2236,7 @@ mod careful_tests {
             (Ask::RemoveLogin { login: login(), count: 2, sign_out: true }, Tone::Careful),
             (Ask::RemoveOldSignIns, Tone::Destructive),
             (Ask::LoseSettings { login: login(), count: 1, sign_out: true }, Tone::Careful),
-            (Ask::SettingsDelete { key: "k".into(), title: "Delete this rule?".into(), body: "It goes.", epoch: 0, rule_state: None }, Tone::Destructive),
+            (Ask::settings_delete("k".into(), "Delete this rule?".into(), "It goes.", 0, None), Tone::Destructive),
             (Ask::SettingsReset, Tone::Careful),
             (Ask::CancelSend { row: "r".into(), submission: "s".into() }, Tone::Careful),
             (Ask::A11yReset, Tone::Careful),

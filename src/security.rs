@@ -595,16 +595,8 @@ fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
     for c in list.iter() {
         let key = format!("server.sec.revoke.{p}:{}", c.id);
         let name = if c.description.is_empty() { &c.id } else { &c.description };
-        if st.confirm == key {
-            out.push(row("button", &key, &format!("Delete “{name}”?"),
-                match kind {
-                    Kind::AppPassword => "Apps using this app password will lose access.",
-                    Kind::ApiKey => "Programs using this key will lose access.",
-                }, "Delete", true));
-            out.push(row("button", "server.sec.revoke.keep", "", "", "Keep", false));
-        } else {
-            out.push(row("button", &key, name, &credential_desc(c), "Delete", false));
-        }
+        // Delete asks with the shared dialog (`delete_prompt`)
+        out.push(row("button", &key, name, &credential_desc(c), "Delete", false));
     }
 }
 
@@ -726,7 +718,7 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
             out.push(row("value", "", label, &d.join(" · "), if used { "In use" } else { "Selected" }, false));
         }
         let del = format!("server.sec.pk.remove:{}", k.id);
-        out.push(row("button", &del, "", if used { "Deleting this key turns encryption off first." } else { "" }, if st.confirm == del { "Click again to delete" } else { "Delete key" }, false));
+        out.push(row("button", &del, "", if used { "Deleting this key turns encryption off first." } else { "" }, "Delete key", false));
     }
     if st.enc_pick.is_some() {
         out.push(row("section", "", "Turn on encryption with this key", "", "", false));
@@ -1009,6 +1001,35 @@ pub fn disclosure(st: &mut State, action: &str) -> bool {
 /// A button on the page (`what` is the key after `server.sec.`). Validation problems are written to
 /// the page's status line right away; the job does the server work on a background thread.
 pub fn button(st: &mut State, what: &str) -> Option<Job> { button_at(st, what, std::time::Instant::now()) }
+
+/// The item a delete press names, for the shared delete dialog: its noun, its name and what
+/// deleting it does. `None` for a press that deletes nothing, or an item no longer listed.
+pub fn delete_prompt(st: &State, what: &str) -> Option<(&'static str, String, &'static str)> {
+    let name = |id: &str, description: &str| if description.is_empty() { id.to_string() } else { description.to_string() };
+    if let Some(id) = what.strip_prefix("revoke.app:") {
+        let c = st.app_passwords.iter().find(|c| c.id == id)?;
+        return Some((Kind::AppPassword.noun(), name(&c.id, &c.description), "Apps using this app password will lose access."));
+    }
+    if let Some(id) = what.strip_prefix("revoke.key:") {
+        let c = st.api_keys.iter().find(|c| c.id == id)?;
+        return Some((Kind::ApiKey.noun(), name(&c.id, &c.description), "Programs using this key will lose access."));
+    }
+    let id = what.strip_prefix("pk.remove:")?;
+    let k = st.public_keys.iter().find(|k| k.id == id)?;
+    let used = st.encryption.enabled() && st.encryption.public_key.as_deref() == Some(id);
+    Some(("public key", name(&k.id, &k.description),
+        if used { "Encryption at rest is turned off first: new mail is stored without encryption." } else { "Mail already stored stays as it is." }))
+}
+
+/// A delete the shared dialog has asked about: its Delete is the confirmation, so the press
+/// runs at once (no second press).
+pub fn confirmed_button(st: &mut State, what: &str) -> Option<Job> {
+    delete_prompt(st, what)?;
+    let now = std::time::Instant::now();
+    st.confirm = format!("server.sec.{what}");
+    st.confirm_at = now.checked_sub(CONFIRM_DELAY);
+    button_at(st, what, now)
+}
 
 fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job> {
     if st.busy && matches!(what, "app.create" | "key.create" | "pk.add") {
@@ -1814,18 +1835,21 @@ mod tests {
     }
 
     #[test]
-    fn revoking_needs_a_second_press_and_shows_the_secret_once() {
+    fn revoking_is_asked_by_the_shared_dialog_and_shows_the_secret_once() {
         let mut st = page();
         st.app_passwords = vec![Credential { id: "p1".into(), description: "Phone".into(), created_at: None, expires_at: None, allowed_ips: vec![] }];
         let key = "revoke.app:p1";
-        assert!(button(&mut st, key).is_some());
-        assert_eq!(st.confirm, "server.sec.revoke.app:p1");
+        // the row keeps its name and its Delete: no inline question, no Keep button
         let r = rows(&st).unwrap();
-        assert_eq!(r.iter().find(|x| x.key == "server.sec.revoke.app:p1").unwrap().label, "Delete “Phone”?");
-        assert!(r.iter().any(|x| x.key == "server.sec.revoke.keep"));
-        // another button cancels the pending delete
-        button(&mut st, "secret.done");
-        assert!(st.confirm.is_empty());
+        let row = r.iter().find(|x| x.key == "server.sec.revoke.app:p1").unwrap();
+        assert_eq!((row.label.as_str(), row.text.as_str()), ("Phone", "Delete"));
+        assert!(!r.iter().any(|x| x.key == "server.sec.revoke.keep"));
+        // the dialog names it; its Delete deletes at once (no second press)
+        assert_eq!(delete_prompt(&st, key), Some(("app password", "Phone".to_string(), "Apps using this app password will lose access.")));
+        assert_eq!(delete_prompt(&st, "revoke.app:gone"), None);
+        assert!(confirmed_button(&mut st, key).is_some());
+        assert!(st.busy && st.confirm.is_empty(), "the job started on the dialog's Delete");
+        st.busy = false;
         st.shown = Some(Shown { label: "Phone".into(), secret: "s3cret".into(), kind: Kind::AppPassword });
         let r = rows(&st).unwrap();
         assert!(r.iter().any(|x| x.key == "server.sec.shown" && x.text.as_str() == "s3cret"));

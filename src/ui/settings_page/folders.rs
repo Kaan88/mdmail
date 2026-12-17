@@ -11,7 +11,6 @@ pub(crate) const NEW_FOLDER: &str = "folders.new";
 pub(crate) const NEW_TAG: &str = "folders.tag.new";
 pub(crate) const CANCEL: &str = "folders.cancel";
 pub(crate) const SAVE: &str = "folders.save";
-pub(crate) const CONFIRM: &str = "folders.confirm";
 pub(crate) const SCAN: &str = "folders.scan";
 pub(crate) const ADOPT: &str = "folders.adopt:";
 pub(super) const PARENT: &str = "folders.parent";
@@ -25,26 +24,20 @@ pub(super) const FOLDER_CARD: &str = "folder-card";
 const TAG_CARD: &str = "tag-card";
 
 #[derive(Clone, PartialEq)]
-pub(crate) enum Question {
-    Folder { id: String, subtree: Vec<String> },
-    Tag(String),
-    Role { role: String, target: Option<String>, assignments: Vec<(String, Value)> },
-}
-
-#[derive(Clone, PartialEq)]
 pub(crate) enum Editor {
     NewFolder { choices: Vec<(String, String)>, anchor: String, parent: String, name: String },
     RenameFolder { id: String, name: String },
     Move { id: String, choices: Vec<(String, String)>, parent: Option<String> },
     NewTag,
     EditTag { id: String, name: String, colour: String },
-    Confirm { question: Question, title: String, body: String, action: &'static str },
 }
 
 #[derive(Default)]
 pub(crate) struct View {
     pub(crate) editor: Option<Editor>,
     pub(crate) saving: Option<std::sync::Arc<()>>,
+    /// The write under way is a delete the shared dialog asked about: it ends no editor.
+    pub(crate) deleting: bool,
     pub(crate) scan: Option<Scan>,
     hex: String,
     original: Option<Editor>,
@@ -158,7 +151,7 @@ impl Page {
             _ => false,
         };
         if !same && self.folder_draft_save().is_some() { return false; }
-        if !matches!(editor, Editor::Confirm { question: Question::Role { .. }, .. }) { self.leave_search_for_editor(); }
+        self.leave_search_for_editor();
         if !same {
             if matches!(editor, Editor::NewTag) { self.tag_name.clear(); }
             self.folders_view.original = Some(editor.clone());
@@ -175,14 +168,6 @@ impl Page {
     pub(super) fn folders_search_editor(&self, rows: &mut Vec<SettingRow>) {
         if self.query.is_empty() { return; }
         search_results(rows);
-        if let Some(Editor::Confirm { question: Question::Role { role, .. }, .. }) = &self.folders_view.editor {
-            let key = format!("folder.role:{role}");
-            if let Some(i) = rows.iter().position(|r| r.key == key) {
-                let mut inline = vec![];
-                self.folder_editor_rows(&mut inline);
-                rows.splice(i + 1..i + 1, inline);
-            }
-        }
     }
 
     pub(super) fn folders_search_target(&self) -> Option<usize> {
@@ -225,11 +210,6 @@ impl Page {
             Editor::NewTag => NEW_TAG.into(),
             Editor::RenameFolder { id, .. } | Editor::Move { id, .. } => format!("folder.counter:{id}"),
             Editor::EditTag { id, .. } => format!("folders.tag.edit:{id}"),
-            Editor::Confirm { question, .. } => match question {
-                Question::Tag(id) => format!("folders.tag.edit:{id}"),
-                Question::Folder { id, .. } => format!("folder.counter:{id}"),
-                Question::Role { role, .. } => format!("folder.role:{role}"),
-            }
         };
         if self.tab_id() == settings::page::FOLDERS { self.pending = None; }
         self.folders_view.hex.clear();
@@ -348,7 +328,7 @@ impl Page {
                 out.push(item);
                 if matches!(editor,
                     Some(Editor::NewFolder { anchor: id2, .. } | Editor::RenameFolder { id: id2, .. }
-                        | Editor::Move { id: id2, .. } | Editor::Confirm { question: Question::Folder { id: id2, .. }, .. }) if id2 == id)
+                        | Editor::Move { id: id2, .. }) if id2 == id)
                 {
                     self.folder_editor_rows(&mut out);
                 }
@@ -380,7 +360,7 @@ impl Page {
             item.index = tag.id.split(tags::SEPARATOR).count().saturating_sub(1) as i32;
             item.options = vec![tag.color];
             out.push(item);
-            if matches!(editor, Some(Editor::EditTag { id, .. } | Editor::Confirm { question: Question::Tag(id), .. }) if id == &tag.id) {
+            if matches!(editor, Some(Editor::EditTag { id, .. }) if id == &tag.id) {
                 self.folder_editor_rows(&mut out);
             }
         }
@@ -392,7 +372,6 @@ impl Page {
                     role.key = ROLES_SECTION.into();
                     role.desc = "Choose which folder serves each standard mailbox role.".into();
                 }
-                let inline = matches!(editor, Some(Editor::Confirm { question: Question::Role { role: id, .. }, .. }) if role.key.strip_prefix("folder.role:") == Some(id));
                 if let Some(id) = role.key.strip_prefix("folder.role:") {
                     if let Some(holder) = boxes.iter().find(|b| b["role"] == id).and_then(|b| b["id"].as_str())
                         .and_then(|id| crate::assistant::context::mailbox_path(&boxes, id)) {
@@ -401,7 +380,6 @@ impl Page {
                     role.text.push_str("  ▾");
                 }
                 out.push(role);
-                if inline { self.folder_editor_rows(&mut out); }
             }
         }
         out
@@ -456,11 +434,6 @@ impl Page {
                 let (key, action) = if matches!(editor, Editor::NewTag) { (settings::TAG_NEW_CREATE, "Create") } else { (SAVE, "Save") };
                 save(out, key, action);
             }
-            Editor::Confirm { title, body, action, .. } => {
-                out.push(row("value", "", title, "", ""));
-                out.extend(body.lines().map(|line| row("value", "", line, "", "")));
-                save(out, CONFIRM, action);
-            }
         }
     }
 
@@ -509,7 +482,7 @@ impl Page {
         let controls = match row.kind.as_str() {
             FOLDER_CARD => RowControls::new().button(format!("{}  ▾", row.text)).more_items_full(more_items(row)),
             TAG_CARD => RowControls::new().more_items_full(more_items(row)),
-            _ if matches!(row.key.as_str(), SAVE | CONFIRM | "server.folder.create" | settings::TAG_NEW_CREATE)
+            _ if matches!(row.key.as_str(), SAVE | "server.folder.create" | settings::TAG_NEW_CREATE)
                 && self.folders_view.editor.is_some() => RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true),
             _ => return None,
         };
@@ -676,7 +649,15 @@ fn folder_glyph(icon: &str, role: &str) -> &'static str {
 /// A folder's or a tag's "⋯" menu.
 pub(super) fn more_items(row: &SettingRow) -> Vec<MarkedItem<()>> {
     if !matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) { return Vec::new(); }
-    actions(row).into_iter().map(|(_, label, icon)| Item::new((), label).icon(icon).into()).collect()
+    // a delete is red and last (`actions` puts it there); its dialog asks first
+    actions(row).into_iter().map(|(key, label, icon)| {
+        let item = Item::new((), label).icon(icon);
+        if is_delete(&key) { item.danger() } else { item.into() }
+    }).collect()
+}
+
+fn is_delete(key: &str) -> bool {
+    key.starts_with(super::delete::FOLDER) || key.starts_with(super::delete::TAG)
 }
 
 fn actions(row: &SettingRow) -> Vec<(String, &'static str, &'static str)> {
@@ -688,11 +669,11 @@ fn actions(row: &SettingRow) -> Vec<(String, &'static str, &'static str)> {
         out.push(action("folders.rename", "Rename folder", icons::EDIT));
         if role.is_empty() { out.push(action("folders.move", "Move folder", icons::MOVE_TO)); }
         out.push(action("folder.subscribe", if row.on { "Unsubscribe" } else { "Subscribe" }, icons::BELL));
-        if role.is_empty() { out.push(action("server.folder.delete", "Delete folder", icons::DELETE)); }
         out.push(action("folder.icon", "Folder icon", icons::FOLDER));
+        if role.is_empty() { out.push(action("server.folder.delete", "Delete folder\u{2026}", icons::DELETE)); }
         out
     } else if let Some(id) = row.key.strip_prefix("folders.tag.edit:") {
-        vec![(row.key.clone(), "Edit tag", icons::EDIT), (format!("tag.delete:{id}"), "Delete tag", icons::DELETE)]
+        vec![(row.key.clone(), "Edit tag", icons::EDIT), (format!("tag.delete:{id}"), "Delete tag\u{2026}", icons::DELETE)]
     } else { vec![] }
 }
 
@@ -886,13 +867,10 @@ mod tests {
             assert!(page.open_id(settings::page::FOLDERS), "{query}");
             assert!(has(&page, key), "{query}: missing {key}");
         }
+        // a role change is asked about by the window's dialog (`Ask::FolderRole`), so an advanced
+        // search result keeps its row and asks the same way
         page.search("standard folder roles");
-        page.folders_editor(Editor::Confirm {
-            question: Question::Role { role: "archive".into(), target: None, assignments: vec![] },
-            title: "Change folder role?".into(), body: "Remove Archive?".into(), action: "Change role",
-        }, CONFIRM);
-        assert!(has(&page, CONFIRM), "an advanced search result can still ask for confirmation");
-        assert!(page.close_folders_editor());
+        assert!(has(&page, "folder.role:archive"));
         page.search("");
         assert!(!has(&page, SCAN));
         settings::Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(true)));

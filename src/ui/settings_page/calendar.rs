@@ -91,7 +91,6 @@ pub enum Editor {
     Edit,
     Color,
     Reminders,
-    Delete,
 }
 
 struct Panel {
@@ -117,7 +116,6 @@ impl Editor {
             Self::Edit => format!("server.cal.rename:{id}"),
             Self::Reminders => "calendar.add-alert:0".into(),
             Self::Color => COLOR.into(),
-            Self::Delete => SAVE.into(),
         }
     }
 }
@@ -514,12 +512,6 @@ impl View {
             None => description.into(),
         };
         match editor {
-            Editor::Delete => {
-                out.push(section(
-                    &format!("Delete calendar “{name}”?"),
-                    &caption("This also deletes all events in the calendar."),
-                ));
-            }
             Editor::Reminders => {
                 out.push(section(
                     &format!("Default reminders for {name}"),
@@ -601,7 +593,6 @@ impl View {
         let action = match editor {
             _ if self.saving.is_some() => "Saving…",
             Editor::New => "Create",
-            Editor::Delete => "Delete calendar",
             _ => "Save",
         };
         out.push(button(SAVE, "", "", action));
@@ -717,9 +708,6 @@ impl Page {
                 let Some(cal) = cache.calendars.iter().find(|cal| cal["id"] == id) else {
                     return Act::Say(CHANGED.into());
                 };
-                if editor == Editor::Delete && cal["isDefault"] == true {
-                    return Act::Say(CHANGED.into());
-                }
                 cal.clone()
             };
             (cache.sec.epoch, before)
@@ -850,8 +838,9 @@ impl Page {
             self.calendar.focus = Some(format!("calset:{id}"));
             return Some(Act::Redraw);
         }
-        if let Some(id) = key.strip_prefix("server.cal.delete:") {
-            return Some(self.calendar_open(Editor::Delete, id));
+        // a delete is asked about by the shared dialog the window opens for the key
+        if key.starts_with("server.cal.delete:") {
+            return Some(Act::Button(key.into()));
         }
         if let Some(id) = key.strip_prefix("calset:").or_else(|| key.strip_prefix(SEARCH_EDIT)) {
             return Some(self.calendar_open(Editor::Edit, id));
@@ -877,11 +866,6 @@ impl Page {
         };
         if cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch != panel.epoch {
             return Act::Say(CHANGED.into());
-        }
-        if panel.editor == Editor::Delete {
-            let (key, epoch) = (format!("server.cal.delete:{}", panel.id), panel.epoch);
-            self.calendar_cancel_editor();
-            return Act::CalendarDelete { key, epoch };
         }
         let name = panel.draft["name"].as_str().unwrap_or("").trim();
         let raw_color = panel.draft["color"].as_str().unwrap_or("");
@@ -1013,7 +997,7 @@ impl Page {
             Action::Edit => self.calendar_open(Editor::Edit, &id),
             Action::Color => self.calendar_open(Editor::Color, &id),
             Action::Reminders => self.calendar_open(Editor::Reminders, &id),
-            Action::Delete => self.calendar_open(Editor::Delete, &id),
+            Action::Delete => Act::Button(format!("server.cal.delete:{id}")),
             Action::Default => Act::Button(format!("server.cal.default:{id}")),
             Action::Visible => Act::Server(format!("server.cal.visible:{id}"), json!(!row.on)),
             Action::Up | Action::Down => {
@@ -1680,10 +1664,14 @@ mod tests {
         ] {
             assert!(keys.contains(&key), "{key}");
         }
-        assert_eq!(page.calendar_open(Editor::Delete, "a"), Act::Say(CHANGED.into()));
-        assert_eq!(page.calendar_open(Editor::Delete, "b"), Act::Redraw);
-        assert!(page.rows.iter().any(|r| r.desc == "This also deletes all events in the calendar."));
-        assert!(matches!(page.calendar_save(), Act::CalendarDelete { key, .. } if key == "server.cal.delete:b"));
+        // Delete is the shared dialog's: the row's press only names the key, the page keeps its rows
+        let rows = page.rows.len();
+        assert_eq!(page.calendar_action("server.cal.delete:b", None), Some(Act::Button("server.cal.delete:b".into())));
+        assert_eq!(page.rows.len(), rows);
+        assert!(page.calendar.panel.is_none(), "no inline question");
+        assert!(page.delete_question("server.cal.delete:a", false).is_none(), "the default calendar is not deleted");
+        let q = page.delete_question("server.cal.delete:b", false).unwrap().unwrap();
+        assert_eq!(q.body, "This also deletes all events in the calendar.");
         page.server_ready = false;
         page.load();
         assert_eq!(page.calendar_open(Editor::New, ""), Act::Say(SERVER_WAIT.into()));

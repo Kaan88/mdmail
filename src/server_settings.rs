@@ -193,7 +193,6 @@ pub const IDENT_PRIMARY: &str = "~primary";
 pub const IDENT_MORE: &str = "~more";
 pub const IDENT_SET_PRIMARY: &str = "~setprimary";
 pub const IDENT_DELETE: &str = "~delete";
-pub const IDENT_ARMED: &str = "~armed";
 
 /// The addresses of the mockup demo (`MDMAIL_DEMO=mockups`): a primary one, two that share an
 /// address under different names, one with no name, and one the server keeps.
@@ -446,11 +445,9 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
                         out.push(row("button", &format!("server.masked.savedesc:{}", m.id), "", "", "Save description", false));
                         out.push(row("button", &format!("server.masked.toggle:{}", m.id), "", if m.enabled { "New mail to this address is rejected while it is disabled." } else { "" }, if m.enabled { "Disable" } else { "Enable" }, false));
                     }
+                    // Delete asks with the shared dialog (`delete_prompt`)
                     if !k.masked_no_delete && !k.masked_needs_refresh {
-                        let ask = k.confirm_delete == format!("masked:{}", m.id);
-                        out.push(row("button", &format!("server.masked.delete:{}", m.id), "",
-                            if ask { "This cannot be undone. Mail sent to this address will no longer be delivered." } else { "" },
-                            if ask { "Delete permanently" } else { "Delete" }, false));
+                        out.push(row("button", &format!("server.masked.delete:{}", m.id), "", "", "Delete", false));
                     }
                 }
             }
@@ -1495,7 +1492,6 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                         flags.push(IDENT_SET_PRIMARY.into());
                         // not one the server keeps
                         if crate::identities::may_delete(i) { flags.push(IDENT_DELETE.into()); }
-                        if k.confirm_delete == format!("ident:{id}") { flags.push(IDENT_ARMED.into()); }
                     }
                     let mut r = row("identity", &format!("server.ident.edit:{id}"), title, &crate::identities::hint(i), edit_label(id), false);
                     r.options = flags;
@@ -1904,27 +1900,58 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
     None
 }
 
-/// A Settings delete that uses the shared dialog. Locked rules, standard folders and default
-/// collections cannot be deleted here; check again when the dialog is accepted.
+/// A Settings delete that uses the shared dialog (Composing's template delete: the item named,
+/// Cancel first and focused, a red Delete). Every server-kept item a page deletes is asked about
+/// here: folders, calendars, address books, templates, filters, sender addresses, masked
+/// addresses, app passwords, API keys and public keys. Locked rules, standard folders, default
+/// collections, the primary address and what the session may not delete are not offered; check
+/// again when the dialog is accepted.
 pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)> {
-    let (kind, id) = key.split_once(".delete:")?;
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let named = |noun: &str, name: &str| if name.trim().is_empty() { format!("Delete this {noun}?") } else { format!("Delete {noun} \u{201c}{name}\u{201d}?") };
+    if let Some(what) = key.strip_prefix("server.sec.") {
+        return crate::security::delete_prompt(&k.sec, what).map(|(noun, name, body)| (named(noun, &name), body));
+    }
+    let (kind, id) = key.split_once(".delete:")?;
+    if id.is_empty() { return None; }
+    if kind == "server.ident" {
+        let list = ordered_identities(&k);
+        let pos = list.iter().position(|i| i["id"] == id)?;
+        if pos == 0 || !crate::identities::may_delete(&list[pos]) { return None; }
+        let name = list[pos]["email"].as_str().unwrap_or("");
+        return Some((named("address", name), "You can no longer send from it. Messages you sent from it are kept."));
+    }
+    if kind == "server.masked" {
+        if k.masked_no_delete || k.masked_needs_refresh || k.masked_busy { return None; }
+        let m = k.masked.iter().find(|m| m.id == id)?;
+        return Some((named("masked address", &m.email), "This cannot be undone. Mail sent to this address will no longer be delivered."));
+    }
     let (items, noun, body, eligible): (&[Value], _, _, fn(&Value) -> bool) = match kind {
         "server.folder" => (&k.mailboxes, "folder", "The server may refuse to delete a folder that is in use.", |m| m["role"].as_str().unwrap_or("").is_empty()),
         "server.cal" => (&k.calendars, "calendar", "This also deletes all events in the calendar.", |v| v["isDefault"] != true),
         "server.book" => (&k.books, "address book", "This also deletes all contacts in the address book.", |v| v["isDefault"] != true),
         "server.tpl" => (&k.templates, "template", "Existing messages are kept.", |_| true),
-        "server.rule" if k.rule_lock_reason().is_none() => (&k.rules, "rule", "The filter will stop acting on incoming mail.", |_| true),
+        "server.rule" if k.rule_lock_reason().is_none() => (&k.rules, "filter", "The filter will stop acting on incoming mail.", |_| true),
         _ => return None,
     };
-    let item = items.iter().find(|v| !id.is_empty() && v["id"] == id && eligible(v))?;
-    let name = item["name"].as_str().filter(|n| !n.trim().is_empty());
-    Some((match name { Some(n) => format!("Delete {noun} “{n}”?"), None => format!("Delete this {noun}?") }, body))
+    let item = items.iter().find(|v| v["id"] == id && eligible(v))?;
+    Some((named(noun, item["name"].as_str().unwrap_or("")), body))
 }
 
-/// The write for a shared Settings dialog, created only after the user confirms.
+/// The write for a shared Settings dialog, created only after the user confirms: the dialog's
+/// Delete is the confirmation, so no second press is asked for.
 pub fn confirmed_delete(key: &str, cache: &Shared) -> Option<crate::security::Job> {
     delete_prompt(key, cache)?;
+    if let Some(what) = key.strip_prefix("server.sec.") {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        return crate::security::confirmed_button(&mut k.sec, what);
+    }
+    // the sender and masked address deletes take a first press as their question (`identity_button`)
+    for (prefix, ask) in [("server.ident.delete:", "ident:"), ("server.masked.delete:", "masked:")] {
+        if let Some(id) = key.strip_prefix(prefix) {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).confirm_delete = format!("{ask}{id}");
+        }
+    }
     button_impl(key, cache, true)
 }
 
@@ -3077,12 +3104,13 @@ mod tests {
         // nothing else is a button of its own but Add address
         assert_eq!(keys(&r), ["server.ident.new=Add address"]);
         assert_eq!(r.last().unwrap().key.as_str(), "server.ident.new");
-        // deleting the primary is refused before anything is sent; another asks first
+        // deleting the primary is not offered; another is asked about by the shared dialog
         let c = identities_page();
-        assert!(button("server.ident.delete:alias", &c).is_some());
-        assert_eq!(c.lock().unwrap_or_else(|e| e.into_inner()).confirm_delete, "ident:alias");
-        let again = rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
-        assert!(again.iter().any(|x| x.key.as_str() == "server.ident.edit:alias" && x.options.iter().any(|f| f == IDENT_ARMED)));
+        assert!(delete_prompt("server.ident.delete:ann", &c).is_none());
+        let (title, _) = delete_prompt("server.ident.delete:alias", &c).expect("the question");
+        assert_eq!(title, "Delete address \u{201c}sales@example.test\u{201d}?");
+        assert!(confirmed_delete("server.ident.delete:alias", &c).is_some(), "its Delete deletes at once");
+        assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_deleting);
     }
 
     #[test]
@@ -3325,11 +3353,13 @@ mod tests {
         // an id that is not in the list just read is not touched
         assert!(button("server.masked.toggle:zzz", &c).is_some());
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).masked_busy);
-        // a delete asks first, then runs; one change at a time
-        button("server.masked.delete:m10", &c);
+        // a delete is asked about by the shared dialog (named), then runs on its Delete; one
+        // change at a time
+        let (title, body) = delete_prompt("server.masked.delete:m10", &c).expect("the question");
+        assert!(title.starts_with("Delete masked address \u{201c}") && body.contains("cannot be undone"), "{title}");
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).masked_busy);
-        assert!(keys(&rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap()).contains(&"server.masked.delete:m10=Delete permanently".to_string()));
-        let _delete = button("server.masked.delete:m10", &c).expect("the delete job");
+        assert!(!keys(&rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap()).iter().any(|k| k.contains("Delete permanently")));
+        let _delete = confirmed_delete("server.masked.delete:m10", &c).expect("the delete job");
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).masked_busy);
         assert!(button("server.masked.toggle:m10", &c).is_none(), "busy: no second change");
     }
