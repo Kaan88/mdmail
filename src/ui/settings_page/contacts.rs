@@ -65,6 +65,15 @@ impl View {
         }
     }
 
+    /// The open editor's Save, changed or not (Ctrl+S): `None` while its own save is on its way.
+    pub(super) fn editor_save(&self) -> Option<&'static str> {
+        if self.editor_saving() { return None; }
+        Some(match self.editor.as_ref()? {
+            Editor::NewBook => "server.book.create",
+            Editor::RenameBook(_) | Editor::RenameCategory(_) => SAVE,
+        })
+    }
+
     /// What the unsaved name is, for the list of drafts a Save or Discard covers.
     pub(super) fn draft_label(&self) -> Option<&'static str> {
         self.draft_save()?;

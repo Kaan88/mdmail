@@ -130,7 +130,10 @@ pub(super) struct InlineEdits {
     pub order: u8,
     /// The open editor holds a change its Save would write.
     pub dirty: fn(&Page) -> bool,
-    /// What its Save does (also Ctrl+S, and the unsaved question's Save).
+    /// An editor is open in the rows, changed or not (Ctrl+S then presses its Save).
+    pub open: fn(&Page) -> bool,
+    /// What its Save does, changed or not (also Ctrl+S, and the unsaved question's Save): an
+    /// unchanged or empty one says why, as its button does.
     pub save: fn(&mut Page) -> Act,
     /// Closes it without its change (the unsaved question's Discard).
     pub discard: fn(&mut Page),
@@ -138,16 +141,16 @@ pub(super) struct InlineEdits {
     pub refocus: fn(&mut Page),
 }
 
-fn contacts_save(page: &mut Page) -> Act { page.contacts_view.draft_save().map_or(Act::None, |key| Act::Button(key.into())) }
+fn contacts_save(page: &mut Page) -> Act { page.contacts_view.editor_save().map_or(Act::None, |key| Act::Button(key.into())) }
 fn contacts_discard(page: &mut Page) { page.contacts_view.discard_draft(); page.load(); }
-fn folders_save(page: &mut Page) -> Act { page.folder_draft_save().map_or(Act::None, |key| Act::Button(key.into())) }
+fn folders_save(page: &mut Page) -> Act { page.folder_editor_save().map_or(Act::None, |key| Act::Button(key.into())) }
 fn folders_discard(page: &mut Page) { page.discard_folder_draft(); page.load(); }
 
-const CONTACTS_INLINE: InlineEdits = InlineEdits { order: 0, dirty: |p| p.contacts_view.draft_save().is_some(),
+const CONTACTS_INLINE: InlineEdits = InlineEdits { order: 0, dirty: |p| p.contacts_view.draft_save().is_some(), open: |p| p.contacts_view.editing(),
     save: contacts_save, discard: contacts_discard, refocus: Page::refocus_contact_editor };
-const FOLDERS_INLINE: InlineEdits = InlineEdits { order: 1, dirty: |p| p.folder_draft_save().is_some(),
+const FOLDERS_INLINE: InlineEdits = InlineEdits { order: 1, dirty: |p| p.folder_draft_save().is_some(), open: |p| p.folders_view.editor.is_some(),
     save: folders_save, discard: folders_discard, refocus: Page::refocus_folder_editor };
-const CALENDAR_INLINE: InlineEdits = InlineEdits { order: 2, dirty: Page::calendar_draft_dirty,
+const CALENDAR_INLINE: InlineEdits = InlineEdits { order: 2, dirty: Page::calendar_draft_dirty, open: Page::calendar_editing,
     save: Page::calendar_save, discard: |p| { p.calendar_cancel_editor(); }, refocus: Page::refocus_calendar_editor };
 
 fn none(_: &SettingRow) -> bool { false }

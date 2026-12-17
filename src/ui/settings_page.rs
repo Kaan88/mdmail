@@ -3172,15 +3172,19 @@ impl Page {
 
     /// The one key rule of every Settings form (Phase 3, M05): Ctrl+S saves the form the page has
     /// open, its typing included, as its own Save does: an editor in the rows (a folder, a tag,
-    /// an address book, a calendar) or a server form (an address, a template, a masked
-    /// address); the filter editor, AI Assistant and the text editors keep their own. Enter in a
+    /// an address book, a calendar), changed or not, or a server form (an address, a template,
+    /// a masked address): the form the keyboard is in, else the only one open
+    /// (`server_settings::open_form_save`); the filter editor, AI Assistant and the text
+    /// editors keep their own. The field's last typing goes first: it is queued
+    /// (`take_deferred`), and the window applies it before the Save it returns. Enter in a
     /// field only takes the field's text; Escape closes, asking first when something is typed.
     fn form_save_key(&mut self, key: &KeyName, mods: Mods, repeat: bool) -> Option<Act> {
         if !mods.ctrl || mods.alt || mods.shift || !matches!(key, KeyName::Char('s' | 'S')) || self.dropdown_open() { return None; }
         if repeat { return Some(Act::None); }
         self.flush_deferred();
-        if self.inline_editor_dirty() { return Some(self.save_inline_editor()); }
-        let save = self.srv.as_ref().and_then(|cache| crate::server_settings::open_form_save(cache, self.tab_id()));
+        if let Some(edits) = self.spec().inline.filter(|edits| (edits.open)(self)) { return Some((edits.save)(self)); }
+        let focused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone());
+        let save = self.srv.as_ref().and_then(|cache| crate::server_settings::open_form_save(cache, self.tab_id(), focused.as_deref()));
         // no form open: the key is taken (no other shortcut runs from a Settings page)
         Some(save.map_or(Act::Redraw, |save| Act::Button(save.into())))
     }

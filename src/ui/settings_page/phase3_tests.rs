@@ -380,3 +380,107 @@ fn s3_a_delete_ends_only_the_editor_of_what_it_deleted() {
     p.forget_deleted("server.cal.delete:b");
     assert!(!p.calendar_editing() && !p.calendar_draft_dirty(), "the calendar's delete ends its editor");
 }
+
+/// Puts the keyboard on row `key` of the page shown, as Tab or a click does.
+fn focus(p: &mut Page, key: &str) {
+    paint(p);
+    let i = p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{}: no row {key}", p.tab_id()));
+    let id = p.form_id(i).unwrap_or_else(|| panic!("{key}: no control"));
+    assert!(p.form.focus_row(id), "{key}: focusable");
+}
+
+/// Applies what the page queued for the window (a server field's text), as `settings_act`
+/// does before the press that came with it; returns the keys of the edits.
+fn apply_queued(p: &mut Page) -> Vec<String> {
+    let cache = p.srv.clone().unwrap();
+    let mut keys = vec![];
+    for act in p.take_deferred() {
+        let Act::Server(key, value) = act else { panic!("not an edit: {act:?}") };
+        crate::server_settings::edit(&key, &value, &cache);
+        keys.push(key);
+    }
+    p.load();
+    keys
+}
+
+/// Review B2: with two forms open, Ctrl+S saves the form the keyboard is in. New app password
+/// named, then New API key typed into: Ctrl+S used to create the app password (checked
+/// first), and an open New masked address won over both. With the keyboard outside every form
+/// it saves only when one form is open.
+#[test]
+fn b2_ctrl_s_saves_the_form_the_keyboard_is_in() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::SECURITY);
+    let cache = p.srv.clone().unwrap();
+    { let mut k = cache.lock().unwrap(); (k.masked_state, k.masked_shown) = (1, true); }
+    let press = |p: &mut Page, key: &str| { assert!(crate::server_settings::button(key, p.srv.as_ref().unwrap()).is_none(), "{key} only opens"); p.load(); };
+    press(&mut p, "server.sec.app.new");
+    type_into(&mut p, "server.sec.app.desc", "Tablet");
+    press(&mut p, "server.sec.key.new");
+    type_into(&mut p, "server.sec.key.desc", "Backup");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.key.create".into()), "the API key the keyboard is in");
+    // its typing goes first, then the one Save
+    assert_eq!(apply_queued(&mut p), ["server.sec.app.desc", "server.sec.key.desc"], "in the order typed");
+    assert_eq!(cache.lock().unwrap().sec.key_desc, "Backup");
+    focus(&mut p, "server.sec.app.desc");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.app.create".into()), "back in the app password");
+    apply_queued(&mut p);
+    // a New masked address open too: it does not win over the form the keyboard is in
+    press(&mut p, "server.masked.new");
+    assert!(cache.lock().unwrap().masked_create_open);
+    focus(&mut p, "server.sec.key.desc");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.key.create".into()));
+    focus(&mut p, "server.masked.newsite");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.masked.create".into()));
+    // a form's own button counts as in it
+    focus(&mut p, "server.sec.app.create");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.app.create".into()));
+    // outside every form with three open: nothing is guessed
+    focus(&mut p, "server.sec.pw.open");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Redraw);
+    // only one open: that one
+    press(&mut p, "server.sec.key.cancel");
+    press(&mut p, "server.masked.cancel");
+    focus(&mut p, "server.sec.pw.open");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.app.create".into()));
+}
+
+/// Review S1: Ctrl+S right after typing, the keyboard still in the field: the field's edit is
+/// queued first and the form's Save follows once. The out-of-office message's first edit used
+/// to be read from the server cache before the window applied it, so nothing was saved.
+#[test]
+fn s1_ctrl_s_right_after_typing_sends_the_edit_then_the_save() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::VACATION);
+    let cache = p.srv.clone().unwrap();
+    assert!(!crate::server_settings::unsaved(&cache), "nothing typed yet");
+    type_into(&mut p, "server.vacation.subject", "Back Monday");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.vacation.saveMessage".into()));
+    assert_eq!(apply_queued(&mut p), ["server.vacation.subject"], "the edit, once, before the Save");
+    assert!(crate::server_settings::button("server.vacation.saveMessage", &cache).is_some(), "the Save sends the typed message");
+    assert_eq!(cache.lock().unwrap().vacation.as_ref().map(|v| v["subject"].clone()), Some(json!("Back Monday")));
+    // a held key saves nothing more
+    assert_eq!(p.key_with_repeat(&KeyName::Char('s'), ctrl(), None, true), Act::None);
+    assert!(p.take_deferred().is_empty());
+}
+
+/// Review N5: an editor open in the rows, untouched, saves on Ctrl+S as its Save button does
+/// (an empty name says why); Ctrl+S did nothing until something was typed.
+#[test]
+fn n5_ctrl_s_presses_an_untouched_inline_editor_s_save() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+    assert!(p.folders_editor(folders::Editor::RenameFolder { id: "c".into(), name: "Clients".into() }, "server.folder.rename:c"));
+    assert!(p.folder_draft_save().is_none(), "untouched");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button(folders::SAVE.into()));
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CONTACTS);
+    assert!(p.contacts_action("contacts.manage.newBook").is_ok());
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.book.create".into()));
+    assert!(matches!(p.contacts_action("server.book.create"), Err(super::contacts::ActionError::Message(m)) if m.contains("name")), "its Save says why");
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CALENDAR);
+    assert_eq!(p.calendar_open(calendar::Editor::Edit, "b"), Act::Redraw);
+    assert!(!p.calendar_draft_dirty());
+    // its Save with nothing changed closes it, as the button does
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Redraw);
+    assert!(!p.calendar_editing(), "the untouched editor's Save ran");
+}

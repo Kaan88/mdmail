@@ -1019,9 +1019,26 @@ pub fn delete_prompt(st: &State, what: &str) -> Option<(&'static str, String, &'
         if used { "Encryption at rest is turned off first: new mail is stored without encryption." } else { "Mail already stored stays as it is." }))
 }
 
-/// The Create of the new app password or API key form open on the page, if one is.
-pub fn open_create(st: &State) -> Option<&'static str> {
-    if st.app_form.open { Some("server.sec.app.create") } else if st.key_form.open { Some("server.sec.key.create") } else { None }
+/// The Save of security form `form` (named by its Save: a Create, Change password, Turn on)
+/// as it is now, what Ctrl+S presses in it: `None` while that form is closed.
+pub fn form_save(st: &State, form: &'static str) -> Option<&'static str> {
+    match form {
+        "server.sec.app.create" => st.app_form.open.then_some(form),
+        "server.sec.key.create" => st.key_form.open.then_some(form),
+        "server.sec.pw.change" => st.password_form.then_some(form),
+        // setting it up turns it on; managing it turns it off
+        "server.sec.totp.confirm" => if st.totp.is_some() { Some(form) } else { st.totp_manage.then_some("server.sec.totp.disable") },
+        "server.sec.client.save" => st.own_client_ready().then_some(form),
+        _ => Some(form),
+    }
+}
+
+/// The security forms open now (a new app password or API key, the password change, two-step
+/// sign-in), each by its Save.
+pub fn open_forms(st: &State) -> Vec<&'static str> {
+    [(st.app_form.open, "server.sec.app.create"), (st.key_form.open, "server.sec.key.create"),
+        (st.password_form, "server.sec.pw.change"), (st.totp.is_some() || st.totp_manage, "server.sec.totp.confirm")]
+        .into_iter().filter(|(open, _)| *open).filter_map(|(_, form)| form_save(st, form)).collect()
 }
 
 /// The careful question (Cancel first and focused, as Troubleshooting's Reset) a press that is

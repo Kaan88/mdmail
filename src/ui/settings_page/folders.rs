@@ -102,6 +102,17 @@ impl Page {
         }
     }
 
+    /// The open editor's Save, changed or not (Ctrl+S): an unchanged or empty one says why, as
+    /// its button does. `None` while a write is on its way.
+    pub(super) fn folder_editor_save(&self) -> Option<&'static str> {
+        if self.folders_view.saving.is_some() { return None; }
+        Some(match self.folders_view.editor.as_ref()? {
+            Editor::NewFolder { .. } => "server.folder.create",
+            Editor::NewTag => settings::TAG_NEW_CREATE,
+            Editor::RenameFolder { .. } | Editor::Move { .. } | Editor::EditTag { .. } => SAVE,
+        })
+    }
+
     /// What the unsaved folder or tag change is, for the list of drafts a Save or Discard covers.
     pub(super) fn folder_draft_label(&self) -> Option<&'static str> {
         self.folder_draft_save()?;

@@ -2206,19 +2206,75 @@ impl JobWords {
     }
 }
 
-/// The Save of the form open on `page` (an address, a template, a new masked address, a new
-/// app password or API key), typed into or not: what Ctrl+S presses there.
-pub fn open_form_save(cache: &Shared, page: &str) -> Option<&'static str> {
-    use crate::settings::page::{ACCOUNT, COMPOSING, SECURITY};
-    if let Some(form) = unsaved_forms(cache).into_iter().find(|f| f.page == page) { return Some(form.save); }
-    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    match page {
-        ACCOUNT if k.id_form.is_some() && !k.id_busy => Some("server.ident.save"),
-        COMPOSING if k.tpl_open || !k.tpl_edit.is_empty() => Some("server.tpl.create"),
-        SECURITY if k.masked_create_open => Some("server.masked.create"),
-        SECURITY => crate::security::open_create(&k.sec),
-        _ => None,
+/// The Save Ctrl+S presses on server page `page` (Phase 3, M05; review B2): the Save of the
+/// form the keyboard is in (`focused`: the key of the focused row, a field or a button of the
+/// form), typed into or not; with the keyboard outside every form, the one form open on the
+/// page, if only one is. A form the keyboard is in whose Save cannot run now (an address on its
+/// way, a closed form) presses nothing: another form is never saved in its place.
+pub fn open_form_save(cache: &Shared, page: &str, focused: Option<&str>) -> Option<&'static str> {
+    if let Some(form) = focused.and_then(form_of_row) {
+        return form_save_now(&cache.lock().unwrap_or_else(|e| e.into_inner()), form);
     }
+    let forms = open_forms(cache, page);
+    match forms.as_slice() { [only] => Some(*only), _ => None }
+}
+
+/// The form of a server page's row `key` (one of its fields or buttons), named by its Save.
+fn form_of_row(key: &str) -> Option<&'static str> {
+    let field = |prefix: &str, buttons: &[&str]| key.strip_prefix(prefix).is_some_and(|rest| !buttons.contains(&rest));
+    Some(match key {
+        _ if field("server.sec.app.", &["new"]) => "server.sec.app.create",
+        _ if field("server.sec.key.", &["new"]) => "server.sec.key.create",
+        "server.masked.newsite" | "server.masked.newdesc" | "server.masked.newdomain" | "server.masked.create" | "server.masked.cancel" => "server.masked.create",
+        "server.masked.desc" => MASKED_SAVE,
+        _ if key.starts_with("server.masked.savedesc:") => MASKED_SAVE,
+        _ if field("server.ident.f.", &[]) || matches!(key, "server.ident.save" | "server.ident.cancel") => "server.ident.save",
+        _ if field("server.tpl.", &["new"]) && !key.starts_with("server.tpl.edit:") && !key.starts_with("server.tpl.delete:") => "server.tpl.create",
+        _ if field("server.sec.pw.", &["open"]) => "server.sec.pw.change",
+        "server.sec.totp.pw" | "server.sec.totp.code" | "server.sec.totp.copy" | "server.sec.totp.confirm" | "server.sec.totp.disable" | "server.sec.totp.cancel" => "server.sec.totp.confirm",
+        "server.sec.pk.desc" | "server.sec.pk.key" | "server.sec.pk.add" => "server.sec.pk.add",
+        "server.sec.client.id" | "server.sec.client.secret" | "server.sec.client.remove-secret" | "server.sec.client.save" => "server.sec.client.save",
+        "server.vacation.subject" | "server.vacation.textBody" | "server.vacation.htmlBody" | "server.vacation.template" | "server.vacation.useTemplate"
+            | "server.vacation.discardMessage" | "server.vacation.saveMessage" | "server.vacation.saveAndSwitch" => "server.vacation.saveMessage",
+        "server.vacation.forwardTo" | "server.vacation.forwardSave" | "server.vacation.forwardDiscard" => "server.vacation.forwardSave",
+        _ => return None,
+    })
+}
+
+/// Form `form`'s Save as it is now: `None` while the form is closed or its save cannot run.
+fn form_save_now(k: &Cache, form: &'static str) -> Option<&'static str> {
+    match form {
+        _ if form.starts_with("server.sec.") => crate::security::form_save(&k.sec, form),
+        "server.masked.create" => (k.masked_create_open && !k.masked_busy && !k.masked_no_create).then_some(form),
+        MASKED_SAVE => (!k.masked_open.is_empty()).then_some(form),
+        "server.ident.save" => (k.id_form.is_some() && !k.id_busy).then_some(form),
+        "server.tpl.create" => (k.tpl_open || !k.tpl_edit.is_empty()).then_some(form),
+        // the reply switched while the message was typed: its Save confirms both, as on the page
+        "server.vacation.saveMessage" => vac_current(k).then(|| if vac_switch_pending(k) { "server.vacation.saveAndSwitch" } else { form }),
+        "server.vacation.forwardSave" => vac_current(k).then_some(form),
+        _ => Some(form),
+    }
+}
+
+/// The forms open (or typed into) on server page `page`, each by its Save.
+fn open_forms(cache: &Shared, page: &str) -> Vec<&'static str> {
+    use crate::settings::page::{ACCOUNT, COMPOSING, SECURITY};
+    let mut out: Vec<&'static str> = unsaved_forms(cache).into_iter().filter(|f| f.page == page).map(|f| f.save).collect();
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let open: Vec<(bool, &'static str)> = match page {
+        ACCOUNT => vec![(k.id_form.is_some() && !k.id_busy, "server.ident.save")],
+        COMPOSING => vec![(k.tpl_open || !k.tpl_edit.is_empty(), "server.tpl.create")],
+        SECURITY => std::iter::once((k.masked_create_open, "server.masked.create"))
+            .chain(crate::security::open_forms(&k.sec).into_iter().map(|f| (true, f))).collect(),
+        _ => vec![],
+    };
+    for (is_open, save) in open {
+        // the question's Save of the new masked address is the form's own Create
+        let known = out.iter().any(|&f| f == save || (save == "server.masked.create" && f == MASKED_CREATE));
+        if is_open && !known { out.push(save); }
+    }
+    out.iter_mut().for_each(|f| if *f == MASKED_CREATE { *f = "server.masked.create"; });
+    out.into_iter().filter_map(|f| form_save_now(&k, f)).collect()
 }
 
 /// A section of a server page typed into and not sent: its page, the key of its own Save
