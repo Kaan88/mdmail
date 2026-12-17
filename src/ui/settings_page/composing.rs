@@ -8,9 +8,6 @@
 use super::*;
 use crate::ui::icons;
 
-/// The content column, as the round 3 mockups draw it (796 px less their 26 px sides).
-pub(super) const COLUMN: f32 = 744.0;
-
 /// The template manager's section, as `server_settings::rows` names it.
 pub(super) const TEMPLATES: &str = "Email templates";
 const TEMPLATES_DESC: &str = "Reusable messages you can insert from the composer. Saved in your account\u{2019}s Inbox metadata.";
@@ -63,10 +60,6 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
     row.kind != "section" && ADVANCED.contains(&row.key.as_str())
 }
 
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced(row));
-}
-
 /// A template's row: Edit… (or what the form is doing with it) and an overflow menu whose
 /// Delete… asks before it deletes.
 pub(super) fn controls(row: &SettingRow) -> Option<RowControls> {
@@ -94,25 +87,6 @@ pub(super) fn action(row: &SettingRow, press: Option<ControlPress>) -> Option<Ac
     }
 }
 
-pub(super) fn decorate(page: &mut Page) {
-    for key in DROPDOWNS {
-        let id = page.rows.iter().position(|r| r.kind == "select" && r.key == key)
-            .and_then(|i| form_row(page.control_id(i), &page.rows[i])).and_then(|row| row.id());
-        if let Some(id) = id { page.form.show_as_dropdown(id); }
-    }
-}
-
-fn icon(label: &str) -> Option<&'static str> {
-    Some(match label {
-        TEMPLATES => icons::MAIL,
-        "Writing" => icons::EDIT,
-        "Proofreading" => mdshared_ui::glyph::CASE,
-        "Replying" => mdshared_ui::glyph::UNDO,
-        "Before sending" => icons::CLOCK,
-        _ => return None,
-    })
-}
-
 /// The template form's sections: the templates' own note above says where they are saved, so
 /// the page's storage notes are not repeated under them or on their fields.
 pub(super) fn trim_notes(sections: &mut std::collections::HashMap<String, catalog::Scope>,
@@ -123,34 +97,8 @@ pub(super) fn trim_notes(sections: &mut std::collections::HashMap<String, catalo
     rows.retain(|key, _| !key.starts_with("server.tpl."));
 }
 
-/// The section icons and the Advanced pills, over what the form drew, clear of an open popup
-/// (`Page::draw_clear_of_popup`), so the headings keep their place while one is open.
-pub(super) fn draw(page: &Page, p: &mut Painter, pal: &Palette, body: Rect) {
-    page.draw_clear_of_popup(p, body, |p, area| {
-        draw_headings(page, p, pal, area);
-        for (i, _) in page.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
-            let Some(rect) = page.row_rect_of(i) else { continue };
-            if rect.bottom() <= area.y || rect.y >= area.bottom() { continue; }
-            page.draw_advanced_tag(p, pal, i);
-        }
-    });
-}
-
-/// Distance from a heading's left edge to its title once the icon is drawn.
-pub(super) const TITLE_INSET: f32 = 23.0;
-
-fn draw_headings(page: &Page, p: &mut Painter, pal: &Palette, area: Rect) {
-    for (i, row) in page.rows.iter().enumerate().filter(|(_, row)| row.kind == "section") {
-        let Some(glyph) = icon(&row.label) else { continue };
-        let Some(rect) = page.row_rect_of(i) else { continue };
-        if rect.y + 19.0 <= area.y || rect.y >= area.bottom() { continue; }
-        // the heading's own line (the toolkit's 19 px heading line; the description stays)
-        p.fill(Rect::new(rect.x, rect.y, rect.w, 19.0), pal.page);
-        let y = rect.y + 9.5;
-        p.icon(glyph, 16.0, rect.x + 8.0, y, pal.muted);
-        p.text(Face::Semibold, 14.0, rect.x + TITLE_INSET, y, &row.label, pal.text, (rect.w - TITLE_INSET).max(0.0));
-    }
-}
+/// Distance from a heading's left edge to its title once the icon is drawn (every page's).
+pub(super) const TITLE_INSET: f32 = super::registry::TITLE_INSET;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -427,24 +375,14 @@ pub(super) mod tests {
         let pal = crate::ui::metrics::Colours::new(false).pal;
         let mut page = page();
         let bmp = paint(&mut page, &mut gfx, w, h, false);
-        // the same page with its muted ink the page's colour: what differs is what was drawn in
-        // that ink (a title's anti-aliased edges can be the muted grey too, as in the unhinted
-        // face macOS draws, and stay)
-        let bare = paint_with(&mut page, &mut gfx, w, h, &Palette { muted: pal.page, ..pal });
-        let muted_ink = |r: Rect| (r.y as i32 + 1..r.y as i32 + 18).flat_map(|y| (r.x as i32..r.x as i32 + 17).map(move |x| (x, y)))
-            .filter(|&(x, y)| pixel(&bmp, w, x, y) != pixel(&bare, w, x, y)).count();
         for (label, rect, title, ink) in headings(&page, &bmp, w, &pal) {
             let title = title.unwrap_or_else(|| panic!("{label} has no title"));
-            if label == "Signatures" {
-                // no icon, as in the mockup: the toolkit's title at the column's edge
-                assert!(title <= rect.x as i32 + 6, "Signatures starts at the edge ({title})");
-                assert_eq!(muted_ink(rect), 0, "Signatures has no icon");
-            } else {
-                // only the overlay moves the title right of an icon; the icon's strokes are muted
-                assert!(title >= (rect.x + TITLE_INSET) as i32 - 1, "{label}'s title starts after its icon ({title} vs {})", rect.x);
-                assert!(ink >= 6, "{label} has its icon ({ink} muted pixels)");
-            }
+            // every heading has its icon (Signatures too: `registry`): only the overlay moves
+            // the title right of an icon; the icon's strokes are muted
+            assert!(title >= (rect.x + TITLE_INSET) as i32 - 1, "{label}'s title starts after its icon ({title} vs {})", rect.x);
+            assert!(ink >= 6, "{label} has its icon ({ink} muted pixels)");
         }
+        let tag = super::super::registry::tag_fill(&pal, card_fill(&pal));
         let near = |x: i32, y: i32, rgb: [u8; 3], tol: u8| close(pixel(&bmp, w, x, y), rgb, tol);
         let any = |r: Rect, rgb: [u8; 3], tol: u8| (r.y as i32..r.bottom() as i32)
             .any(|y| (r.x as i32..r.right() as i32).any(|x| near(x, y, rgb, tol)));
@@ -456,13 +394,13 @@ pub(super) mod tests {
             if let Some(above) = page.wrapped_for(key).map(|l| l.label_rows).filter(|&n| n > 0) {
                 let top = page.row_rect_of(i - above).unwrap();
                 let block = Rect::new(top.x, top.y, top.w, r.y - top.y);
-                assert!(any(block, pal.on, 16), "{key} has its Advanced pill under its label");
+                assert!(any(block, tag, 16), "{key} has its Advanced pill under its label");
                 continue;
             }
             let label_end = r.x + mdshared_ui::settings::INLINE_CHILD_INDENT
                 + Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0).measure(Face::Ui, 13.5, &page.rows[i].label);
-            assert!(any(Rect::new(label_end + 9.0, r.cy() - 8.0, 12.0, 16.0), pal.on, 16), "{key} has its Advanced pill");
-            assert!(!any(Rect::new(label_end + 2.0, r.cy() - 5.0, 4.0, 10.0), pal.on, 8), "{key}: the pill keeps clear of its label");
+            assert!(any(Rect::new(label_end + 9.0, r.cy() - 8.0, 12.0, 16.0), tag, 16), "{key} has its Advanced pill");
+            assert!(!any(Rect::new(label_end + 2.0, r.cy() - 5.0, 4.0, 10.0), tag, 8), "{key}: the pill keeps clear of its label");
         }
     }
 
@@ -557,7 +495,7 @@ pub(super) mod tests {
             let i = page.row_by_key(settings::page::PRIVACY, "showAvatarsInJunk").expect("the Advanced row");
             let r = page.row_rect_of(i).unwrap();
             (r.y as i32..r.bottom() as i32).flat_map(|y| (r.x as i32 + 14..(r.right() - 120.0) as i32).map(move |x| (x, y)))
-                .filter(|&(x, y)| close(pixel(bmp, w, x, y), pal.on, 10)).count()
+                .filter(|&(x, y)| close(pixel(bmp, w, x, y), super::super::registry::tag_fill(&pal, card_fill(&pal)), 10)).count()
         };
         let closed = paint(&mut page, &mut gfx, w, h, false);
         let before = tag_ink(&page, &closed);

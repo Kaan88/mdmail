@@ -7,7 +7,6 @@ use mdshared_ui::{cursor::Cursor, gfx::Rgb, tooltip::Over};
 use serde_json::Map;
 use std::sync::Arc;
 
-pub(super) const COLUMN: f32 = 720.0;
 const HEADING: &str = "calendar.new";
 const DAYS: &str = "calendar.working-days";
 pub(super) const SAVE: &str = "calendar.save";
@@ -320,10 +319,6 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
         row.key.as_str(),
         "calendarMonthTimedEvents" | "calendarFreeScroll" | "calendarHoverPreview" | "calendar.link.caldav"
     )
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced(row));
 }
 
 /// Build the searchable rows before disclosure or the Advanced switch removes anything.
@@ -1191,11 +1186,6 @@ impl Page {
         let small = m.text_small;
         let line_gap = calendar_line_gap(p, text, small);
         let clip = p.clip(body);
-        for (i, _) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
-            if self.row_rect_of(i).is_some_and(|rect| rect.bottom() > body.y && rect.y < body.bottom()) {
-                self.draw_advanced_tag(p, pal, i);
-            }
-        }
         if !self.calendar_mode() {
             p.restore(clip);
             return;

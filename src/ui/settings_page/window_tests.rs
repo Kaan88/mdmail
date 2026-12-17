@@ -97,9 +97,6 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx) -> Vec<String> {
         let pill = page.form.slot_rect(fi, Slot::Pill);
         let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
         let room = ctrl.x - 12.0 - label_x - pill_room;
-        // Message list and Reading wrap a long switch label beside the switch
-        if super::list_reading::handles(page.tab_id()) && super::list_reading::long_label(page, &mut p, row, fi).is_some()
-            && page.wrapped_for_row(row).is_some_and(|l| l.help_rows > 0) { continue; }
         let need = p.measure(Face::Ui, 13.5, label) + page.advanced_tag_room(&mut p, row);
         if need > room + 0.5 {
             out.push(format!("{what}: label needs {need:.0} px, has {room:.0} beside {ctrl:?}"));
@@ -1075,7 +1072,7 @@ fn every_advanced_row_keeps_its_tag_in_the_real_window() {
                         Rect::new(row.x, row.y, right - row.x, row.h)
                     };
                     let area = scale_rect(area, page.zoom);
-                    if !super::tests::rect_has_rgb(&bmp, w, h, area, pal.on, 6) {
+                    if !super::tests::rect_has_rgb(&bmp, w, h, area, super::registry::tag_fill(&pal, card_fill(&pal)), 6) {
                         failures.push(format!("{tab} {w}x{h} {font}: {key} (label {}) has no Advanced tag", if above > 0 { "stacked" } else { "beside" }));
                     }
                 }

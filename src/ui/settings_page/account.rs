@@ -9,7 +9,6 @@ pub(super) const ALL_MAIL_VIEW: &str = "all-mail:all:";
 pub(super) const FOLDERS: &str = "Folders in the unified lists";
 pub(super) const DETAILS: &str = "account.details";
 pub(super) const IDENTITIES: &str = "account.identities";
-pub(super) const COLUMN: f32 = 720.0;
 
 #[derive(Default)]
 pub(super) struct View {
@@ -136,10 +135,7 @@ impl View {
     }
 }
 
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced(row) && !row.key.starts_with("other-address."));
-}
-
+/// The Advanced rows, and My other addresses (its heading: the section and its rows).
 pub(super) fn advanced(row: &SettingRow) -> bool {
     use crate::settings::account_detail::{KIND, SERVER, USERNAME};
     // by key only: an address or a saved account may be named "Mail server"
@@ -241,29 +237,6 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
             if let Some(control) = page.control_rect_of(i, None) {
                 let look = button::Look { focused: page.kb && page.form.focus_id() == Some(page.control_id(i)), ..Default::default() };
                 button::draw(p, pal, control, &row.text, button::Kind::Primary, look);
-            }
-        } else if page.shows_advanced_tag(row) {
-            page.draw_advanced_tag(p, pal, i);
-        } else if advanced(row) {
-            let section = row.kind == "section";
-            let label = if section { p.measure(Face::Semibold, 14.0, &row.label) } else { p.measure(Face::Ui, 13.5, &row.label) };
-            let x = rect.x + if section { 0.0 } else { 14.0 } + label + 8.0;
-            let has_inline_help = !page.is_wrapped_help(row)
-                && (!row.desc.is_empty() || page.scope_notes.contains_key(&row.key));
-            let y = if section { rect.y + 1.5 }
-                else { rect.cy() - if !has_inline_help { 8.0 } else { 15.5 } };
-            let pw = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-            let limit = if section {
-                rect.right()
-            } else if let Some(control) = page.control_rect_of(i, None) {
-                control.x - 8.0
-            } else {
-                let value_width = p.measure(Face::Ui, 13.0, &row.text).ceil().min((rect.w - 80.0).max(0.0));
-                rect.right() - 14.0 - value_width - 8.0
-            };
-            if x + pw <= limit {
-                p.rbox(Rect::new(x, y, pw, 16.0), 4.0, pal.on);
-                p.text(Face::Semibold, 10.0, x + 6.0, y + 8.0, "Advanced", pal.accent, pw - 12.0);
             }
         }
     }

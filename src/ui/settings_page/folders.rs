@@ -5,7 +5,6 @@ use crate::ui::{icons, press::Press};
 use mdshared_ui::{gfx::{Face, Painter, Rect}, menu::{Item, MarkedItem}, theme::Palette};
 use serde_json::Value;
 
-pub(super) const COLUMN: f32 = 720.0;
 pub(crate) const FOLDERS_HEADING: &str = "folders.your-folders";
 pub(crate) const TAGS_HEADING: &str = "folders.email-tags";
 pub(crate) const NEW_FOLDER: &str = "folders.new";
@@ -86,15 +85,6 @@ fn search_results(rows: &mut Vec<SettingRow>) {
             else { r.key.strip_prefix("server.folder.rename:").map(|id| (format!("folders.rename:{id}"), "Rename")) };
         if let Some((key, text)) = edit { *r = row("button", &key, &r.label, &r.desc, text); }
     }
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    // the roles' section, its role rows and an inline question about one of them, up to the next section
-    if let Some(roles) = rows.iter().position(|row| row.kind == "section" && row.key == ROLES_SECTION) {
-        let end = rows[roles + 1..].iter().position(|row| row.kind == "section").map_or(rows.len(), |n| roles + 1 + n);
-        rows.drain(roles..end);
-    }
-    rows.retain(|row| row.key != SCAN && !row.key.starts_with(ADOPT) && row.key != "folders.scan.status");
 }
 
 fn row(kind: &str, key: &str, label: &str, desc: &str, text: &str) -> SettingRow {
@@ -656,11 +646,6 @@ impl Page {
                     p.rbox(dot, size, tags::dot_rgb(hue));
                     self.folders_view.hits.push((dot, format!("folders.swatch:{i}"), hue));
                 }
-            } else if row.key == SCAN {
-                self.draw_advanced_tag(p, pal, index);
-            } else if row.key == ROLES_SECTION {
-                let (x, y) = (rect.x + p.measure(Face::Semibold, 14.0, ROLES) + 8.0, rect.y + 9.5);
-                pill(p, pal, x, y, rect.right() - 12.0, "Advanced");
             }
         }
         p.restore(clip);

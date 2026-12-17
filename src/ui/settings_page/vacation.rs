@@ -9,7 +9,6 @@ const SPACE_HEIGHT: f32 = 34.0;
 const PREVIEW_INSET: f32 = 14.0;
 const PREVIEW_TEXT_PAD: f32 = 12.0;
 
-pub(super) const COLUMN: f32 = 720.0;
 const SUBJECT: &str = "server.vacation.subject";
 const TEXT: &str = "server.vacation.textBody";
 const HTML: &str = "server.vacation.htmlBody";
@@ -199,10 +198,6 @@ fn preview_html(text: &str, html: &str) -> String {
         crate::vacation::text_to_paragraph_html(if text.trim().is_empty() { "No message yet." } else { text })
     } else { allowed };
     crate::mailview::sanitize_mail_html_opts(&body, false)
-}
-
-pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
-    rows.retain(|row| !advanced_key(&row.key));
 }
 
 pub(super) fn advanced_key(key: &str) -> bool { key == HTML }
@@ -467,15 +462,6 @@ impl Page {
                         else if row.key == HTML { "<p>Thank you for your message.</p>" }
                         else { "Write your automatic reply…" };
                     draw_text(p, pal, frame.inset(7.0), m.text, text);
-                }
-                if row.key == HTML {
-                    let x = r.x + 22.0 + p.measure(Face::Ui, 13.5, &row.label);
-                    let pw = p.measure(Face::Semibold, 10.0, "Advanced").ceil() + 12.0;
-                    let tag = Rect::new(x, r.cy() - if caption == i { 15.5 } else { 8.0 }, pw, 16.0);
-                    if tag.right() < r.right() - 78.0 {
-                        p.rbox(tag, 4.0, pal.on);
-                        p.text(Face::Semibold, 10.0, tag.x + 6.0, tag.cy(), "Advanced", pal.accent, pw - 12.0);
-                    }
                 }
             } else if matches!(row.key.as_str(), SUBJECT | FORWARD_TO | "server.vacation.fromDate" | "server.vacation.toDate") {
                 if let Some(control) = self.control_rect_of(i, None) {
