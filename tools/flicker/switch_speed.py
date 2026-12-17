@@ -210,6 +210,7 @@ def measure(d):
     steps = meta.get("steps") or []
     rows = []
     lines = ["| # | switch | whole new ms | body blank ms | body partial ms | mixed frames | frames (header/body) |", "|---|---|---|---|---|---|---|"]
+    refs = {}
     crop_of = lambda k, b: load(d / "wgc" / f"w{int(wgc[k]['idx']):05d}.png")[b[1]:b[3], b[0]:b[2]]
     dist = lambda a, b: np.abs(a - b).max(axis=-1)
     for i, (q, what) in enumerate(marks):
@@ -221,15 +222,15 @@ def measure(d):
             lines.append(f"| {i} | {what} | (no frames) | | | | |")
             continue
         slot = steps[i]["slot"] if i < len(steps) and steps[i].get("slot") else meta["slot"]
-        prev_slot = steps[i - 1]["slot"] if i > 0 and i - 1 < len(steps) and steps[i - 1].get("slot") else slot
+        # both messages are looked at in the new message's boxes (the strip above its page and the
+        # page): the old one as it stood before the click, the new one as it settled the first
+        # time this run showed it (not this switch's own last frame)
         hb, bb = boxes(slot)
-        # the old message's boxes are its own (its header may be taller)
-        hb_old, bb_old = boxes(prev_slot)
-        if (hb_old, bb_old) != (hb, bb):
-            # different geometry: compare in the union of both (the new message's boxes)
-            pass
+        row = steps[i]["row"] if i < len(steps) else what
         old_h, old_b = crop_of(before[-1], hb), crop_of(before[-1], bb)
-        new_h, new_b = crop_of(idx[-1], hb), crop_of(idx[-1], bb)
+        if row not in refs or refs[row][0].shape != crop_of(idx[-1], hb).shape or refs[row][1].shape != crop_of(idx[-1], bb).shape:
+            refs[row] = (crop_of(idx[-1], hb), crop_of(idx[-1], bb))
+        new_h, new_b = refs[row]
         # the ground: the colour most common in the new body's settled frame's edges
         edge = np.concatenate([new_b[:, :8].reshape(-1, 3), new_b[:, -8:].reshape(-1, 3)])
         vals, counts = np.unique(edge, axis=0, return_counts=True)
@@ -239,7 +240,7 @@ def measure(d):
             t = ms(q_click, int(wgc[k]["qpc"]))
             fh, fb = crop_of(k, hb), crop_of(k, bb)
             dh_new, dh_old = (dist(fh, new_h) > 24).mean(), (dist(fh, old_h) > 24).mean()
-            hk = "new" if dh_new < 0.01 else "old" if dh_old < 0.01 else "other"
+            hk = "new" if dh_new < 0.01 else "old" if dh_old < 0.01 else "x"
             db_new, db_old = (dist(fb, new_b) > 24).mean(), (dist(fb, old_b) > 24).mean()
             ink = (dist(fb, ground) > 24).mean()
             if db_new < 0.01:
@@ -260,7 +261,8 @@ def measure(d):
                     tot += t1 - kd[0]
             return tot
         done = next((t for t, hk, bk in kinds if hk == "new" and bk == "new"), None)
-        mixed = sum(1 for t, hk, bk in kinds if (hk, bk) not in (("old", "old"), ("new", "new")) and not (hk == "other" and bk == "old"))
+        # a frame is mixed when its header and its page are not of one message, shown whole
+        mixed = sum(1 for t, hk, bk in kinds if (hk, bk) not in (("old", "old"), ("new", "new")))
         blank = span(lambda kd: kd[2] == "blank")
         partial = span(lambda kd: kd[2] == "partial")
         st = [(round(ms(q_click, qq)), w[len("switch "):]) for qq, w in stages if q_click <= qq < q_end]
@@ -276,7 +278,7 @@ def measure(d):
             f"switches with a blank body {sum(1 for r in rows if r['blank'] > 0)}, with a partial body {sum(1 for r in rows if r['partial'] > 0)}, "
             f"mixed frames {sum(r['mixed'] for r in rows)} in {sum(1 for r in rows if r['mixed'])} switches"]
     stage_lines = ["", "Stages (ms after the click, from the app's `switch` events):"] + [f"- {r['switch']}: " + ", ".join(f"{w} {t}" for t, w in r["stages"]) for r in rows]
-    report = "\n".join([f"# switch-speed ({d})", ""] + summ + ["", "Frame letters: header then body (o old, n new, b blank, p partial, o other header).", ""] + lines + stage_lines)
+    report = "\n".join([f"# switch-speed ({d})", ""] + summ + ["", "Frame letters: header then page (o old, n new; page also b blank, p partial; header x neither).", ""] + lines + stage_lines)
     (d / "report.md").write_text(report, encoding="utf-8")
     (d / "measure.json").write_text(json.dumps(rows, indent=1))
     print(report)

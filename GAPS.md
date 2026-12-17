@@ -325,19 +325,26 @@ planned, or delete it:
 
 ## 0.18: owner todos (2026-12-17)
 
-- **Switching messages is not instant, with either engine.** Done in c18-switch-speed: a message
-  whose body is cached waits out of view for its page while the message on screen stays, the last
-  pages left and the open message's neighbours are kept laid out (`ui/webview/warm.rs`), and
-  `tools/flicker/switch_speed.py` measures it. Left over:
-  - WebView2: the header changes one frame before the page in about half of the switches (the page
-    is its own composition, it shows the swap on its next frame); Servo the same.
-  - Both: between a wide page (given the reader's full width) and a narrow one the page shows one or
-    two frames laid out at the old width before it fills the new slot.
-  - Servo keeps only pages made ahead: a frame that showed, was hidden and shows again is not drawn
-    again until its layout is asked for (`keepShown`), so a message left is made again when it is
-    opened again (out of view, with the message before on screen). Opening a message whose remote
-    content is let in after one that blocks it still reloads the whole Servo view (SL-03 gate).
-  - A conversation (two or more messages) is not kept or made ahead: its cards are made at the open.
+- **Switching messages: header and page do not always change in one frame.** c18-switch-speed
+  (#128) removed the empty body (a cached message waits out of view while the message on screen
+  stays; kept pages in `ui/webview/warm.rs`; measured with `tools/flicker/switch_speed.py`), but
+  the owner's requirement (header and body change together, no partial frame) is not fully met:
+  - WebView2 composes its page separately from the window: the window shows the header after the
+    page reports a frame with it drawn (`fronted`), so about one frame shows the old header over
+    the new page in most switches (the opposite, a new header over the old page, never).
+  - Servo: the window holds Servo's frames back until it draws the header (`freeze`, Windows
+    only; Linux and macOS Servo do not yet), but between a wide page (the reader's full width) and
+    a narrow one the page is laid out again at the new width after the header changes: one to
+    three partial frames, in both engines.
+  - Servo keeps only pages made ahead (a frame shown, hidden and shown again is not drawn again
+    until its layout is asked for, `keepShown`); a page left is made again on return. Opening a
+    remote-allowed message after a blocked one still reloads the whole Servo view (SL-03 gate).
+  - Conversations (two or more messages) are neither kept nor waited for.
+  - Later: the kept pages are bounded by HTML size, not by decoded pictures; WebView2 keeps kept
+    frames drawn (opacity 0.001), so an animated mail kept keeps the GPU busy: measure the working
+    set with large inline pictures and animated mail, and evict under memory pressure. Reading
+    preference changes leave up to four stale kept frames until the next open; the first message
+    opened while the view starts is never kept.
 - **The system WebView draws the Amazon order mail ("Sipariş edildi", amazon.com.tr) dark while
   mdmail is light; Servo draws it light, as it should.** Likely, not yet checked against the mail's
   HTML: the light page never says `color-scheme: light`, the sanitiser keeps the mail's

@@ -12,7 +12,9 @@
 //! `miss` and is sent whole again.
 //!
 //! Bounds: [`KEEP`] pages besides the one on screen, none whose HTML is over [`KEEP_HTML_MAX`],
-//! and [`KEEP_HTML_TOTAL`] of HTML for all of them; the oldest goes first. A page is known by its
+//! and [`KEEP_HTML_TOTAL`] of HTML for all of them; the oldest goes first. The one page an open
+//! waits for (`stage`) is made whatever its size and counts towards none of them until it shows;
+//! it is not kept after that unless it fits. A page is known by its
 //! row and a hash of everything the shell is given for it (the document with its policy, colour
 //! and sandbox, the search terms), so a message shown in other colours, with its pictures let in
 //! or as plain text is another page and never the kept one. What the body cache drops (a message
@@ -53,8 +55,17 @@ struct Entry {
     key: Key,
     /// Laid out (shown before, or made ahead and reported `prepped`).
     ready: bool,
-    /// Its height (CSS px) and whether it is wider than its view, when known.
-    measure: Option<(f32, bool)>,
+    /// Its height (CSS px) and whether it is wider than its view, when known, and the layout
+    /// (view width and scale, [`layout`]) they were measured at.
+    measure: Option<(f32, bool, u64)>,
+    /// The page an open waits for: outside the bounds until it shows.
+    staged: bool,
+}
+
+/// What a page's measurements depend on: the width of its view (logical px) and the window's
+/// scale. A page measured at another layout is measured again once it shows.
+pub fn layout(width: f32, scale: f32) -> u64 {
+    (u64::from(width.round().max(0.0) as u32) << 32) | u64::from(scale.to_bits())
 }
 
 /// What a show of a page does in the shell.
@@ -82,8 +93,16 @@ pub struct Pages {
 impl Pages {
     fn pid(&mut self) -> u64 { self.next += 1; self.next }
 
+    /// The number of the page on screen.
+    pub fn cur_pid(&self) -> Option<u64> { self.cur.as_ref().map(|(e, _)| e.pid) }
+
     /// The numbers of the kept pages (what the shell is told to keep).
     pub fn kept(&self) -> Vec<u64> { self.kept.iter().map(|e| e.pid).collect() }
+
+    /// Its measurements when they were taken at `layout`.
+    fn measured_at(e: &Entry, layout: u64) -> Option<(f32, bool)> {
+        e.measure.filter(|m| m.2 == layout).map(|m| (m.0, m.1))
+    }
 
     /// The kept page for `key`, laid out: its number.
     pub fn ready(&self, key: &Key) -> Option<u64> {
@@ -100,26 +119,30 @@ impl Pages {
         self.kept.iter().find(|e| e.key == *key).map(|e| e.pid)
     }
 
-    /// The rows of the kept pages.
-    pub fn rows(&self) -> Vec<String> { self.kept.iter().map(|e| e.key.row.clone()).collect() }
+    /// The rows of the kept pages and of the page on screen (which is kept once it leaves).
+    pub fn rows(&self) -> Vec<String> {
+        self.kept.iter().map(|e| e.key.row.clone()).chain(self.cur.as_ref().map(|(e, _)| e.key.row.clone())).collect()
+    }
 
     /// How many pages are kept (not counting the one on screen).
     pub fn len(&self) -> usize { self.kept.len() }
 
     /// The HTML of all kept pages, in bytes.
-    pub fn html_bytes(&self) -> usize { self.kept.iter().map(|e| e.key.len).sum() }
+    pub fn html_bytes(&self) -> usize { self.kept.iter().filter(|e| !e.staged).map(|e| e.key.len).sum() }
 
-    /// A page is shown (`key`; None: one that is not kept, such as a file or a page with no row).
-    /// The page on screen before is kept once it leaves, if it showed (one replaced while it laid
-    /// out is dropped by the shell), with `measure` (its last height and width). Answers how the
-    /// shell shows it and the pages it keeps from now on.
-    pub fn show(&mut self, key: Option<Key>, measure: Option<(f32, bool)>) -> (Option<Plan>, Vec<u64>) {
+    /// A page is shown (`key`; None: one that is not kept, such as a file or a page with no row)
+    /// at `layout`. The page on screen before is kept once it leaves, if it showed (one replaced
+    /// while it laid out is dropped by the shell) and `still` says its message is still there,
+    /// with `measure` (its last height and width, at `layout`). Answers how the shell shows it
+    /// and the pages it keeps from now on.
+    pub fn show(&mut self, key: Option<Key>, measure: Option<(f32, bool)>, layout: u64, still: impl Fn(&str) -> bool) -> (Option<Plan>, Vec<u64>) {
         // the very page on screen shown again (the shell makes a new frame over it): not kept twice
         let same = matches!((&self.cur, &key), (Some((e, _)), Some(k)) if e.key == *k);
         if let Some((mut prev, revealed)) = self.cur.take() {
-            if revealed && !same && !self.no_shown && prev.key.len <= KEEP_HTML_MAX {
+            if revealed && !same && !self.no_shown && prev.key.len <= KEEP_HTML_MAX && still(&prev.key.row) {
                 prev.ready = true;
-                prev.measure = measure.or(prev.measure);
+                prev.staged = false;
+                prev.measure = measure.map(|(h, w)| (h, w, layout)).or(prev.measure);
                 self.kept.push(prev);
             }
         }
@@ -127,13 +150,14 @@ impl Pages {
             // another page of the same row (other colours, pictures let in) replaces the one kept
             let (entry, plan) = match self.kept.iter().position(|e| e.key == key) {
                 Some(i) => {
-                    let e = self.kept.remove(i);
-                    let plan = Plan::Swap { pid: e.pid, ready: e.ready, measure: e.measure };
+                    let mut e = self.kept.remove(i);
+                    let plan = Plan::Swap { pid: e.pid, ready: e.ready, measure: Self::measured_at(&e, layout) };
+                    e.staged = false;
                     (e, plan)
                 }
                 None => {
                     let pid = self.pid();
-                    (Entry { pid, key, ready: false, measure: None }, Plan::Build { pid })
+                    (Entry { pid, key, ready: false, measure: None, staged: false }, Plan::Build { pid })
                 }
             };
             self.kept.retain(|e| e.key.row != entry.key.row);
@@ -151,19 +175,33 @@ impl Pages {
 
     /// A page to make ahead: its number and the pages kept from then on; None when it is kept or
     /// on screen already, or too large to keep.
-    pub fn prep(&mut self, key: Key) -> Option<(u64, Vec<u64>)> {
-        if key.len > KEEP_HTML_MAX || self.has(&key) { return None; }
+    pub fn prep(&mut self, key: Key) -> Option<(u64, Vec<u64>)> { self.prep_as(key, false) }
+
+    /// The page an open waits for, made whatever its size (see the bounds above): its number and
+    /// the pages kept from then on; None when it is kept or on screen already.
+    pub fn stage(&mut self, key: Key) -> Option<(u64, Vec<u64>)> { self.prep_as(key, true) }
+
+    /// The page an open waited for will not show (another open came): back under the bounds.
+    pub fn unstage(&mut self) -> Option<Vec<u64>> {
+        if !self.kept.iter().any(|e| e.staged) { return None; }
+        for e in self.kept.iter_mut() { e.staged = false; }
+        self.trim();
+        Some(self.kept())
+    }
+
+    fn prep_as(&mut self, key: Key, staged: bool) -> Option<(u64, Vec<u64>)> {
+        if (!staged && key.len > KEEP_HTML_MAX) || self.has(&key) { return None; }
         let pid = self.pid();
-        self.kept.push(Entry { pid, key, ready: false, measure: None });
+        self.kept.push(Entry { pid, key, ready: false, measure: None, staged });
         self.trim();
         // trimmed at once (the bounds are smaller than this one page and the others together)
         self.kept.iter().any(|e| e.pid == pid).then(|| (pid, self.kept()))
     }
 
-    /// The page made ahead as `pid` is laid out: its height and width.
-    pub fn prepped(&mut self, pid: u64, measure: (f32, bool)) -> bool {
+    /// The page made ahead as `pid` is laid out: its height and width at `layout`.
+    pub fn prepped(&mut self, pid: u64, measure: (f32, bool), layout: u64) -> bool {
         match self.kept.iter_mut().find(|e| e.pid == pid) {
-            Some(e) => { e.ready = true; e.measure = Some(measure); true }
+            Some(e) => { e.ready = true; e.measure = Some((measure.0, measure.1, layout)); true }
             None => false,
         }
     }
@@ -205,9 +243,10 @@ impl Pages {
     }
 
     fn trim(&mut self) {
-        self.kept.retain(|e| e.key.len <= KEEP_HTML_MAX);
-        while self.kept.len() > KEEP || self.html_bytes() > KEEP_HTML_TOTAL {
-            self.kept.remove(0);
+        self.kept.retain(|e| e.staged || e.key.len <= KEEP_HTML_MAX);
+        while self.kept.iter().filter(|e| !e.staged).count() > KEEP || self.html_bytes() > KEEP_HTML_TOTAL {
+            let Some(i) = self.kept.iter().position(|e| !e.staged) else { break };
+            self.kept.remove(i);
         }
     }
 }
@@ -218,18 +257,25 @@ mod tests {
 
     fn key(row: &str, html: &str) -> Key { Key::of(row, html, false, "#fff", &[]) }
 
+    const L: u64 = 7;
+
+    impl Pages {
+        /// A show at the tests' layout, every message still there.
+        fn show_t(&mut self, key: Option<Key>, measure: Option<(f32, bool)>) -> (Option<Plan>, Vec<u64>) { self.show(key, measure, L, |_| true) }
+    }
+
     /// Shown, then left: a page is kept, and showing it again swaps the kept frame in (laid out).
     #[test]
     fn a_page_left_is_kept_and_swapped_back_in() {
         let mut p = Pages::default();
-        let (a, _) = p.show(Some(key("A", "<p>a</p>")), None);
+        let (a, _) = p.show_t(Some(key("A", "<p>a</p>")), None);
         assert!(matches!(a, Some(Plan::Build { .. })));
         p.revealed();
-        let (b, kept) = p.show(Some(key("B", "<p>b</p>")), Some((900.0, false)));
+        let (b, kept) = p.show_t(Some(key("B", "<p>b</p>")), Some((900.0, false)));
         assert!(matches!(b, Some(Plan::Build { .. })));
         assert_eq!(kept.len(), 1, "A is kept once B shows");
         p.revealed();
-        let (again, kept) = p.show(Some(key("A", "<p>a</p>")), Some((400.0, true)));
+        let (again, kept) = p.show_t(Some(key("A", "<p>a</p>")), Some((400.0, true)));
         let Some(Plan::Swap { ready, measure, .. }) = again else { panic!("{again:?}") };
         assert!(ready, "a page that showed is laid out");
         assert_eq!(measure, Some((900.0, false)), "with the height it had");
@@ -240,10 +286,10 @@ mod tests {
     #[test]
     fn a_page_replaced_while_laying_out_is_not_kept() {
         let mut p = Pages::default();
-        p.show(Some(key("A", "a")), None);
+        p.show_t(Some(key("A", "a")), None);
         p.revealed();
-        p.show(Some(key("B", "b")), None);
-        let (_, kept) = p.show(Some(key("C", "c")), None);
+        p.show_t(Some(key("B", "b")), None);
+        let (_, kept) = p.show_t(Some(key("C", "c")), None);
         assert_eq!(kept.len(), 1, "only A: B never showed");
         assert!(!p.has(&key("B", "b")));
         assert!(p.has(&key("A", "a")));
@@ -254,17 +300,17 @@ mod tests {
     #[test]
     fn another_page_of_the_same_row_replaces_the_kept_one() {
         let mut p = Pages::default();
-        p.show(Some(key("A", "light")), None);
+        p.show_t(Some(key("A", "light")), None);
         p.revealed();
-        p.show(Some(key("B", "b")), None);
+        p.show_t(Some(key("B", "b")), None);
         p.revealed();
-        let (plan, kept) = p.show(Some(key("A", "dark")), None);
+        let (plan, kept) = p.show_t(Some(key("A", "dark")), None);
         assert!(matches!(plan, Some(Plan::Build { .. })), "{plan:?}");
         assert_eq!(kept.len(), 1, "B only: A's light page went");
         assert!(!p.has(&key("A", "light")));
         // the page on screen shown again is a new frame, and the old one is not kept beside it
         p.revealed();
-        let (plan, kept) = p.show(Some(key("A", "dark")), None);
+        let (plan, kept) = p.show_t(Some(key("A", "dark")), None);
         assert!(matches!(plan, Some(Plan::Build { .. })), "{plan:?}");
         assert_eq!(kept.len(), 1, "still B only");
         // and a different search term is another page too
@@ -277,7 +323,7 @@ mod tests {
     fn the_kept_pages_are_bounded() {
         let mut p = Pages::default();
         for i in 0..20 {
-            p.show(Some(key(&format!("R{i}"), &format!("page {i}"))), None);
+            p.show_t(Some(key(&format!("R{i}"), &format!("page {i}"))), None);
             p.revealed();
             assert!(p.len() <= KEEP);
         }
@@ -285,19 +331,19 @@ mod tests {
         assert!(p.has(&key("R18", "page 18")), "the newest stays");
         // a page too large to keep is never kept, nor made ahead
         let big = "x".repeat(KEEP_HTML_MAX + 1);
-        p.show(Some(key("BIG", &big)), None);
+        p.show_t(Some(key("BIG", &big)), None);
         p.revealed();
-        p.show(Some(key("S", "s")), None);
+        p.show_t(Some(key("S", "s")), None);
         assert!(!p.has(&key("BIG", &big)));
         assert!(p.prep(key("BIG2", &big)).is_none());
         // the HTML of all kept pages stays under the total
         let mut p = Pages::default();
         let page = "y".repeat(KEEP_HTML_MAX);
         for i in 0..KEEP {
-            p.show(Some(key(&format!("L{i}"), &format!("{page}{i}"))), None);
+            p.show_t(Some(key(&format!("L{i}"), &format!("{page}{i}"))), None);
             p.revealed();
         }
-        p.show(Some(key("end", "e")), None);
+        p.show_t(Some(key("end", "e")), None);
         assert!(p.html_bytes() <= KEEP_HTML_TOTAL, "{}", p.html_bytes());
     }
 
@@ -306,20 +352,20 @@ mod tests {
     #[test]
     fn pages_made_ahead() {
         let mut p = Pages::default();
-        p.show(Some(key("A", "a")), None);
+        p.show_t(Some(key("A", "a")), None);
         p.revealed();
         assert!(p.prep(key("A", "a")).is_none(), "on screen");
         let (pid, kept) = p.prep(key("N", "n")).unwrap();
         assert_eq!(kept, vec![pid]);
         assert!(p.prep(key("N", "n")).is_none(), "made already");
         assert_eq!(p.ready(&key("N", "n")), None, "not laid out yet");
-        assert!(p.prepped(pid, (1200.0, true)));
+        assert!(p.prepped(pid, (1200.0, true), L));
         assert_eq!(p.ready(&key("N", "n")), Some(pid));
         assert_eq!(p.row_of(pid), Some("N"));
-        let (plan, _) = p.show(Some(key("N", "n")), None);
+        let (plan, _) = p.show_t(Some(key("N", "n")), None);
         assert_eq!(plan, Some(Plan::Swap { pid, ready: true, measure: Some((1200.0, true)) }));
         // a page dropped meanwhile answers nothing
-        assert!(!p.prepped(999, (1.0, false)));
+        assert!(!p.prepped(999, (1.0, false), L));
     }
 
     /// Where pages that showed are not kept (Servo), a page left is dropped and only pages made
@@ -328,12 +374,12 @@ mod tests {
     fn pages_that_showed_can_be_left_out() {
         let mut p = Pages::default();
         p.set_keep_shown(false);
-        p.show(Some(key("A", "a")), None);
+        p.show_t(Some(key("A", "a")), None);
         p.revealed();
-        let (_, kept) = p.show(Some(key("B", "b")), None);
+        let (_, kept) = p.show_t(Some(key("B", "b")), None);
         assert!(kept.is_empty(), "A is not kept");
         let (pid, _) = p.prep(key("N", "n")).unwrap();
-        assert!(p.prepped(pid, (10.0, false)));
+        assert!(p.prepped(pid, (10.0, false), L));
         assert_eq!(p.ready(&key("N", "n")), Some(pid), "a page made ahead still is");
     }
 
@@ -344,7 +390,7 @@ mod tests {
         let mut p = Pages::default();
         p.generation(1);
         for r in ["A", "B", "C"] {
-            p.show(Some(key(r, r)), None);
+            p.show_t(Some(key(r, r)), None);
             p.revealed();
         }
         assert_eq!(p.len(), 2);
@@ -357,5 +403,55 @@ mod tests {
         assert!(p.has(&key("C", "C")), "the page on screen is the view's own (blanked with the reader)");
         p.clear();
         assert!(!p.has(&key("C", "C")));
+    }
+
+    /// Measurements belong to the layout they were taken at: after a resize or a scale change a
+    /// kept page is measured again once it shows, never sized from the old layout.
+    #[test]
+    fn measurements_follow_the_layout() {
+        let mut p = Pages::default();
+        p.show(Some(key("A", "a")), None, layout(600.0, 1.0), |_| true);
+        p.revealed();
+        // A leaves measured at 600 px
+        p.show(Some(key("B", "b")), Some((900.0, true)), layout(600.0, 1.0), |_| true);
+        p.revealed();
+        // the view is now 800 px wide: A's height from 600 px is not used; B leaves measured at 800
+        let (plan, _) = p.show(Some(key("A", "a")), Some((700.0, false)), layout(800.0, 1.0), |_| true);
+        assert!(matches!(plan, Some(Plan::Swap { measure: None, .. })), "wider: no old height: {plan:?}");
+        p.revealed();
+        let (plan, _) = p.show(Some(key("B", "b")), None, layout(800.0, 1.0), |_| true);
+        assert_eq!(plan, Some(Plan::Swap { pid: 2, ready: true, measure: Some((700.0, false)) }), "the layout it was measured at");
+        assert_ne!(layout(600.0, 1.0), layout(600.0, 1.25), "the scale counts");
+    }
+
+    /// A page left whose message is gone from the body cache (deleted while it showed) is not kept.
+    #[test]
+    fn a_page_whose_message_went_is_not_kept() {
+        let mut p = Pages::default();
+        p.show(Some(key("A", "a")), None, L, |_| true);
+        p.revealed();
+        assert!(p.rows().contains(&"A".to_string()), "the page on screen's row is looked at too");
+        let (_, kept) = p.show(Some(key("B", "b")), None, L, |row| row != "A");
+        assert!(kept.is_empty(), "A was deleted while on screen");
+    }
+
+    /// The page an open waits for is made whatever its size and outside the bounds; once that open
+    /// is given up it is back under them.
+    #[test]
+    fn the_page_an_open_waits_for_is_outside_the_bounds() {
+        let mut p = Pages::default();
+        for i in 0..KEEP {
+            p.show_t(Some(key(&format!("R{i}"), "r")), None);
+            p.revealed();
+        }
+        p.show_t(Some(key("S", "s")), None);
+        assert_eq!(p.len(), KEEP);
+        let big = "z".repeat(KEEP_HTML_MAX + 10);
+        let (pid, kept) = p.stage(key("BIG", &big)).expect("staged whatever its size");
+        assert!(kept.contains(&pid) && p.len() == KEEP + 1, "nothing kept was dropped for it");
+        assert!(p.prepped(pid, (100.0, false), L));
+        assert_eq!(p.ready(&key("BIG", &big)), Some(pid));
+        let kept = p.unstage().unwrap();
+        assert!(!kept.contains(&pid), "too large to keep once nothing waits for it");
     }
 }

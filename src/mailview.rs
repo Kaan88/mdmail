@@ -393,7 +393,7 @@ else{f.style.opacity='1';f.style.visibility='visible';if(old)retire(old)}
 // out of view, `Shell::page_held`, comes back on it and must not bring the picture before along)
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
-conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
+conv:function(on){var was=conv;conv=!!on;if(!conv)atY=0;if(cur){ov(cur);if(was&&!conv)try{cur.contentWindow.scrollTo(0,0)}catch(e){}}},
 at:function(y,keep){tipHide();atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
 var f=cur;if(keep){f._keepAnch=1;f._af=0}else{f._keepAnch=0;if(y<=1){f._anch=null}else{if(!f._anch)f._anch=capAnch(f.contentDocument);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)})}}}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
@@ -408,11 +408,20 @@ f._bg=bg;f._s=0;f._pid=pid;f._terms=terms||[];warm[pid]=f;f.srcdoc=html;document
 swap:function(s,pid,bg){var f=warm[pid];
 // the page is still the one on screen, hidden while another laid out (switched back before that
 // one showed): it comes back
-if(!f&&cur&&cur._pid===pid){seq=s;if(nxt){nxt.remove();nxt=null}cur._s=s;window.__bb.over();watch(cur,s);post('ready:'+s+':'+pageBg(cur));
+if(!f&&cur&&cur._pid===pid){seq=s;if(nxt){nxt.remove();nxt=null}cur._s=s;tipHide();cur.style.transition='';cur.style.opacity='1';window.__bb.over();ov(cur);watch(cur,s);post('ready:'+s+':'+pageBg(cur));
 requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})});return true}
 if(!f){post('miss:'+s);return false}delete warm[pid];seq=s;if(nxt){nxt.remove();nxt=null}
 f._s=s;f._keep=0;nxt=f;unstow(f);try{var w=f.contentWindow;w.scrollTo(0,0);var sel=gSel.call(w);if(sel)sel.removeAllRanges()}catch(e){}
 if(!f._ready){away(bg);return true}post('ready:'+s+':'+pageBg(f));window.__bb.reveal(s,false);relayout(f,4);return true},
+// The kept page `pid`, laid out, goes on screen now, ahead of the app's own part of the reader
+// (its header): `fronted:pid:1` once a frame with it has been drawn, and the app then shows the
+// message whole (its show finds the page on screen, `swap`). `fronted:pid:0`: not kept, not laid
+// out, or another page is on its way: nothing changed.
+front:function(pid){var f=warm[pid];if(!f||!f._ready||nxt){post('fronted:'+pid+':0');return}
+delete warm[pid];f._keep=0;unstow(f);try{var w=f.contentWindow;w.scrollTo(0,0);var sel=gSel.call(w);if(sel)sel.removeAllRanges()}catch(e){}
+document.documentElement.style.background=f._bg;f._exp=null;f._anch=null;f._keepAnch=0;try{f._w=f.contentWindow.innerWidth}catch(e){f._w=0}
+tipHide();codeClear();selOn=false;var old=cur;cur=f;ov(f);codeBuild();f.style.transition='';f.style.opacity='1';f.style.visibility='visible';if(old)retire(old);relayout(f,4);
+requestAnimationFrame(function(){requestAnimationFrame(function(){post('fronted:'+pid+':1')})})},
 // the page of the show just made is the app's page `pid` (kept once it leaves, if the app keeps it)
 tag:function(pid){if(nxt)nxt._pid=pid},
 // the pages the app keeps (`warm.rs`); any other kept frame goes
@@ -1513,10 +1522,18 @@ until('ready:1:',function(){{__bb.reveal(1,false);
   out.prepShown=shown();
   until('prepped:13:',function(){{
    __bb.retain([12,13]);out.swapC={{ok:__bb.swap(4,13,'#ffffff'),shown:shown()}};
-   // what the app no longer keeps goes; a page the view does not have: miss, and the show goes on
-   __bb.retain([]);out.dropped=frames().length;
-   out.miss={{ok:__bb.swap(5,99,'#ffffff'),posted:posted('miss:5')}};
-   console.log('RESULT'+JSON.stringify(out)+'END')}})}})}});
+   // a page put on screen ahead of the app's header: shown in this task, `fronted` once drawn,
+   // and the app's show then finds it on screen
+   __bb.retain([12,13,14]);__bb.prep(14,'<p>D</p>','#ffffff',SB,[]);
+   until('prepped:14:',function(){{
+    __bb.retain([12,13,14]);__bb.front(14);out.front={{shown:shown(),early:posted('fronted:14:')}};
+    // (headless Edge runs no animation frames here, so `fronted` is not waited for)
+    setTimeout(function(){{
+     out.frontShow={{ok:__bb.swap(5,14,'#ffffff'),shown:shown(),ready:posted('ready:5:')}};
+     // what the app no longer keeps goes; a page the view does not have: miss, and the show goes on
+     __bb.retain([]);out.dropped=frames().length;
+     out.miss={{ok:__bb.swap(6,99,'#ffffff'),posted:posted('miss:6')}};
+     console.log('RESULT'+JSON.stringify(out)+'END')}})}})}})}})}});
 </script></body></html>"#, shell = super::SHELL_JS);
         let v = edge_page(&page);
         assert_eq!(v["afterB"]["shown"], serde_json::json!(["B"]), "{v}");
@@ -1528,6 +1545,11 @@ until('ready:1:',function(){{__bb.reveal(1,false);
         assert_eq!(v["prepShown"], serde_json::json!(["A"]), "a page made ahead does not show: {v}");
         assert_eq!(v["swapC"]["ok"], true, "{v}");
         assert_eq!(v["swapC"]["shown"], serde_json::json!(["C"]), "{v}");
+        assert_eq!(v["front"]["shown"], serde_json::json!(["D"]), "ahead of the header, at once: {v}");
+        assert_eq!(v["front"]["early"], false, "`fronted` only once a frame with it was drawn, never at once: {v}");
+        assert_eq!(v["frontShow"]["ok"], true, "{v}");
+        assert_eq!(v["frontShow"]["shown"], serde_json::json!(["D"]), "{v}");
+        assert_eq!(v["frontShow"]["ready"], true, "{v}");
         assert_eq!(v["dropped"], 1, "only the page on screen is left: {v}");
         assert_eq!(v["miss"]["ok"], false, "{v}");
         assert_eq!(v["miss"]["posted"], true, "{v}");

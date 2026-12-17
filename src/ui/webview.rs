@@ -133,6 +133,9 @@ pub enum WebEvent {
     Prepped(u64, f32, bool),
     /// Show `n` asked for a kept page the view does not have: it was made as a new one.
     Miss(u64),
+    /// A kept page went on screen ahead of the header (`__bb.front`) and a frame with it has been
+    /// drawn (true), or it could not (false: nothing changed).
+    Fronted(u64, bool),
 }
 
 impl WebEvent {
@@ -483,11 +486,15 @@ impl Under {
     }
 }
 
+/// A script that shows a page (a show, or a kept page swapped in with the show after it): a later
+/// one replaces one still waiting for the shell.
+pub fn is_show_script(js: &str) -> bool { js.starts_with("window.__bb.show(") || js.starts_with("window.__bb.swap(") }
+
 /// The page show `seq` is known to measure before it shows (a kept page, `warm.rs`): the reader
 /// sizes its slot to it at once, not a frame after the page reports it.
 pub fn premeasure(seq: u64, h: f32, wide: bool) {
     if !h.is_finite() || h <= 0.0 { return; }
-    if wide { WIDE_OF.store(seq, Ordering::Relaxed); }
+    if wide { WIDE_OF.store(seq, Ordering::Relaxed); } else if WIDE_OF.load(Ordering::Relaxed) == seq { WIDE_OF.store(0, Ordering::Relaxed); }
     HEIGHT.store(h.min(1.0e7) as u32, Ordering::Relaxed);
     HEIGHT_OF.store(seq, Ordering::Relaxed);
 }
@@ -511,6 +518,12 @@ pub fn parse_prepped(spec: &str) -> Option<WebEvent> {
     let pid = it.next()?.parse::<u64>().ok()?;
     let h = it.next()?.parse::<f32>().ok().filter(|h| h.is_finite() && *h >= 0.0)?;
     Some(WebEvent::Prepped(pid, h.min(1.0e7), it.next() == Some("1")))
+}
+
+/// `fronted:pid:1` (or `:0`) from the shell (`WebEvent::Fronted`).
+pub fn parse_fronted(spec: &str) -> Option<WebEvent> {
+    let (pid, ok) = spec.split_once(':')?;
+    Some(WebEvent::Fronted(pid.parse().ok()?, ok == "1"))
 }
 
 /// The page as the view's engine is given it: Servo's has its remote sources moved aside when its
@@ -643,6 +656,7 @@ fn receive_page_for(tag: u32, reader_gen: u64, b: &str, stamped_links: bool, rev
         else if let Some(m) = b.strip_prefix("resize:") { measured(m).map(WebEvent::Revealed) }
         else if let (0, Some(p)) = (tag, b.strip_prefix("prepped:")) { parse_prepped(p) }
         else if let (0, Some(n)) = (tag, b.strip_prefix("miss:")) { n.parse().ok().map(WebEvent::Miss) }
+        else if let (0, Some(f)) = (tag, b.strip_prefix("fronted:")) { parse_fronted(f) }
         else if b == "input" { Some(WebEvent::Input) }
         else if let Some(ev) = parse_engaged(b) { Some(ev) }
         else if let Some(ev) = parse_anchor(b) { Some(ev) }
@@ -1615,6 +1629,30 @@ mod imp {
         /// Monotonic generation of this main reader instance (0 for cards/files; SL-16).
         pub fn reader_gen(&self) -> u64 { self.reader_gen }
 
+        /// Servo's network gate for the page's remote content (`servo::remote_transition`): open or
+        /// not as the view stands; None for an engine without one (each page has its own policy).
+        pub fn remote_gate(&self) -> Option<bool> {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine { return Some(s.remote_open()); }
+            None
+        }
+
+        /// Holds back (`true`) or lets out the page's new frames: Servo's are presented by the window,
+        /// so a page that changes ahead of the window's own part shows with it. Nothing for WebView2.
+        pub fn freeze(&self, on: bool) {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine { s.freeze(on); }
+            let _ = on;
+        }
+
+        /// Whether the page's frames are held back and none has come since (Servo): the window waits
+        /// for one before it shows its own part with it.
+        pub fn awaits_frame(&self) -> bool {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine { return s.held_frames() == 0; }
+            false
+        }
+
         /// The page is Servo's.
         pub fn is_servo(&self) -> bool {
             #[cfg(feature = "servo-reader")]
@@ -1759,7 +1797,7 @@ mod imp {
         fn run(&mut self, js: String) {
             if self.locked.get() { self.engine.eval(&js); } else {
                 // a later show replaces one that waited; the switches keep their order
-                if js.starts_with("window.__bb.show(") { self.pending.retain(|p| !p.starts_with("window.__bb.show(")); }
+                if super::is_show_script(&js) { self.pending.retain(|p| !super::is_show_script(p)); }
                 self.pending.push(js);
             }
         }
@@ -2138,6 +2176,9 @@ impl MailWeb {
     pub fn seq(&self) -> u64 { 0 }
     pub fn script(&self, _js: &str) {}
     pub fn is_servo(&self) -> bool { false }
+    pub fn remote_gate(&self) -> Option<bool> { None }
+    pub fn freeze(&self, _on: bool) {}
+    pub fn awaits_frame(&self) -> bool { false }
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
     pub fn keep_order_this_frame(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
@@ -2176,6 +2217,9 @@ mod tests {
         assert_eq!(parse_prepped("13:840:0"), Some(WebEvent::Prepped(13, 840.0, false)));
         assert_eq!(parse_prepped("13:-4:0"), None);
         assert_eq!(parse_prepped("x:4:0"), None);
+        assert_eq!(parse_fronted("13:1"), Some(WebEvent::Fronted(13, true)));
+        assert_eq!(parse_fronted("13:0"), Some(WebEvent::Fronted(13, false)));
+        assert_eq!(parse_fronted("13"), None);
     }
     use super::*;
 

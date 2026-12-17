@@ -194,16 +194,74 @@ fn switching_between_cached_messages_never_draws_an_empty_body() {
     // the second and third messages' pages were kept and swap back in; the first one's page is
     // made ahead (as the open one's neighbour) or made while the message before stays
     assert!(count("swaps") >= 2, "{s}");
-    assert_eq!(count("swaps") + count("waited") + count("went_on"), 3, "every open was from the cache: {s}");
-    // (a page made on a slow machine may miss the wait's limit; then that open goes on as before)
-    let in_time = count("went_on") == 0;
+    assert_eq!(count("swaps") + count("waited"), 3, "every open was from the cache and waited for its page: {s}");
+    assert_eq!(count("went_on"), 0, "no open went on without its page: {s}");
     for f in frames {
         assert_eq!(f["shown"], true, "a frame with a message still loading: {f} in {s}");
-        if in_time { assert_eq!(f["held"], false, "a frame with the page held out of view: {f} in {s}"); }
+        assert_eq!(f["held"], false, "a frame with the page held out of view: {f} in {s}");
+        // the header and the page are of one message in every frame
+        assert_eq!(f["open"], f["page_on"], "a frame with one message's header over another's page: {f} in {s}");
         // while an open waits, the message before is the one on screen
         if !f["pending"].is_null() { assert_ne!(f["open"], f["pending"], "{f}"); }
     }
     assert!(s["kept"].as_u64().unwrap() >= 2, "the two messages left are kept: {s}");
+}
+
+/// A message whose page is still being made out of view (the demo's `MDMAIL_DEMO_PREP_DELAY_MS`
+/// holds its report back): the selection going back to the message on screen gives it up (it
+/// never opens, is never marked read), and a theme change opens it with its page made afresh in
+/// the new colours, never the one made in the old.
+#[test]
+fn a_waiting_open_gives_way_to_the_selection_and_to_a_theme_change() {
+    let scratch = Scratch::new("switch-wait");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "mockups-html", &[("MDMAIL_WEBVIEW", "layers"), ("MDMAIL_DEMO_PREP_DELAY_MS", "1500")]);
+    let json = |io: &mut BufReader<TcpStream>, line: &str| -> Value { serde_json::from_str(&command(io, line)).unwrap() };
+    let ids = ["a0-inbox-m2", "a0-inbox-m3", "a0-inbox-m4"];
+    for (i, id) in ids.iter().enumerate() {
+        let file = scratch.0.join(format!("w{i}.json"));
+        let body = format!("<div style='font:20px serif;padding:20px'>Waiting {i}</div>");
+        std::fs::write(&file, json!({"subject": format!("Wait {i}"), "from": [{"name": "Sender", "email": "s@example.org"}],
+            "to": [{"name": "Robin", "email": "robin@example.com"}], "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "textBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": body}}, "attachments": []}).to_string()).unwrap();
+        assert_eq!(command(&mut io, &format!("reader-pref body-for {id} {}", file.display())), "ok");
+    }
+    let settled = |io: &mut BufReader<TcpStream>, id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s = json(io, "switch-state");
+            if s["pending"].is_null() && s["open"] == id && s["shown"] == "ready" && s["seq"] == s["revealed"] && s["page_on"] == id { return; }
+            assert!(Instant::now() < deadline, "{id} never settled: {s}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    for id in &ids[..2] {
+        assert!(command(&mut io, &format!("open {id}")).starts_with("ok "));
+        settled(&mut io, id);
+    }
+    // the third waits for its page; the selection goes back to the second, on screen
+    let seen_before = json(&mut io, &format!("keywords {}", ids[2]));
+    assert!(command(&mut io, "select 4").starts_with("ok "));
+    let s = json(&mut io, "switch-state");
+    assert_eq!(s["pending"], ids[2], "it waits for its page: {s}");
+    assert_eq!(s["open"], ids[1], "the message before stays: {s}");
+    assert!(command(&mut io, "select 3").starts_with("ok "));
+    let s = json(&mut io, "switch-state");
+    assert!(s["pending"].is_null(), "given up when the selection went back: {s}");
+    std::thread::sleep(Duration::from_millis(2200));
+    let s = json(&mut io, "switch-state");
+    assert_eq!(s["open"], ids[1], "the given-up message never opened: {s}");
+    assert_eq!(json(&mut io, &format!("keywords {}", ids[2])), seen_before, "nor was it marked read");
+    // waiting again, then the theme changes: it opens now, its page made in the new colours
+    assert!(command(&mut io, "select 4").starts_with("ok "));
+    assert_eq!(json(&mut io, "switch-state")["pending"], ids[2]);
+    let before = json(&mut io, "switch-state");
+    command(&mut io, "theme dark");
+    let s = json(&mut io, "switch-state");
+    assert!(s["pending"].is_null(), "{s}");
+    assert_eq!(s["open"], ids[2], "{s}");
+    settled(&mut io, ids[2]);
+    let after = json(&mut io, "switch-state");
+    assert_eq!(after["swaps"], before["swaps"], "the page made in the old colours never showed: {after}");
 }
 
 fn wait_for_success(demo: &mut Demo) {

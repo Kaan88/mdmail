@@ -1154,6 +1154,7 @@ impl Shell {
     /// and its drafts are left as they are.
     fn begin_account_transition_keeping(&mut self, cx: &mut Cx<'_, Msg>, status: String, keep_settings: bool) -> Option<u64> {
         if !self.prepare_account_change(cx) { return None; }
+        self.drop_pending_open();
         if !keep_settings {
             self.cal_flush_task_ticks_now();
             // what was typed in Settings belongs to the account being left
@@ -1642,6 +1643,7 @@ impl Shell {
     fn sign_out_saying(&mut self, cx: &mut Cx<'_, Msg>, why: Option<String>) {
         if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }
+        self.drop_pending_open();
         self.drop_settings_drafts();
         self.leave_settings();
         match &self.session {
@@ -2585,6 +2587,12 @@ impl Shell {
     }
 
     fn selection_changed_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        // what the list asks for now decides: a message waiting for its page (`defer_open`) that
+        // is no longer the one selected goes (the selection back on the message on screen, a
+        // check, the list alone); one still selected is asked for again below and waits on
+        if self.rx.pending_open.as_ref().is_some_and(|p| self.mlist.single().map(|m| m.id.as_str()) != Some(p.id.as_str()) || self.mlist.checks() || self.list_only()) {
+            self.drop_pending_open();
+        }
         if !self.mlist.checks() && (mode != OpenMode::RestoreChecks || self.list_only()) {
             self.checks_return = None;
         }
@@ -2927,6 +2935,7 @@ impl Shell {
     /// Leaves full-width reading mode. Returns `true` when the reader had no ready message (e.g.
     /// an in-flight load) and must be closed to invalidate its pending activation.
     fn leave_full_reader(&mut self) -> bool {
+        self.drop_pending_open();
         self.dismiss_reader_overlays();
         self.reading = false;
         self.clear_reader_engaged();
@@ -3132,6 +3141,8 @@ impl Shell {
     }
 
     fn set_theme_colours(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a page made in the old colours never shows: the waiting message opens now, made anew
+        self.flush_pending_open(cx);
         let dark = dark_from(&self.theme, self.system_dark);
         let colours = Self::colours_for(&self.theme, self.system_dark);
         cx.request_redraw_all();
@@ -3646,6 +3657,8 @@ impl Shell {
     /// the list back to its top (`mail_page_returned`). True when it scrolled.
     fn switch_view(&mut self, view: RailItem) -> bool {
         if self.view == view { return false; }
+        // (a message waiting for its page does not open behind another page)
+        if view != RailItem::Mail { self.drop_pending_open(); }
         self.mail_page_left();
         self.timers.cancel(Timer::Search);
         self.search_input.cancel();
@@ -4757,7 +4770,8 @@ impl Shell {
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
         // what a test probes or does next sees the message it opened (`defer_open`), except the
-        // probe of the switch itself
+        // probe of the switch itself and another open or selection (as a click, it gives the
+        // waiting message up or opens it, `settle_pending_open`)
         if cmd == "switch-state" {
             match rest {
                 "watch" => self.rx.switch_frames = Some(Vec::new()),
@@ -4766,7 +4780,8 @@ impl Shell {
             }
             return Some(self.switch_state().to_string());
         }
-        self.commit_pending_open(cx);
+        // (a theme change makes the waiting page afresh itself, `set_theme_colours`)
+        if !matches!(cmd, "select" | "open" | "theme") { self.commit_pending_open(cx); }
         if cmd == "fixture-contacts-reload" && self.demo {
             self.contacts_reset();
             self.open_contacts(cx);
@@ -6364,8 +6379,12 @@ impl App for Shell {
         // key that changes its selection, stamps itself after this
         if gesture_input(&event) { self.reader.bump_gesture(); }
         // a message waiting for its page (`defer_open`) is the open one before a key acts on it (a
-        // press or the wheel acts where it lands: on the message on screen, or the list's row)
-        if opens_pending(&event) { self.commit_pending_open(cx); }
+        // press or the wheel acts where it lands: on the message on screen, or the list's row);
+        // a key that moves through the list opens the next one instead, and the waiting one,
+        // never shown, gives way to it
+        if opens_pending(&event) && self.view == RailItem::Mail && !self.modal_open() && self.composer.is_none() && !self.account_transition_active() {
+            self.commit_pending_open(cx);
+        }
         // a new window size: the ring's card is checked against the next layout
         if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.rx.ring_layout_check = true; }
         #[cfg(windows)]
@@ -7566,9 +7585,15 @@ fn opens_pending(event: &Event) -> bool {
     match event {
         Event::Preedit(_) => true,
         Event::Text(t) => t.chars().any(|c| !c.is_control()),
-        Event::Key(k) => k.name.is_some(),
+        Event::Key(k) => k.name.is_some() && !moves_through_list(k),
         _ => false,
     }
+}
+
+/// A key that steps to another message (the list's arrows and pages, the reader's j / k).
+fn moves_through_list(k: &KeyPress) -> bool {
+    if k.mods.ctrl || k.mods.alt { return false; }
+    matches!(k.name, Some(KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown | KeyName::Home | KeyName::End | KeyName::Char('j' | 'k' | 'J' | 'K')))
 }
 
 fn gesture_input(event: &Event) -> bool {

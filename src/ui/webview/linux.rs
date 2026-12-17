@@ -1,5 +1,7 @@
 //! Linux HTML views: WebKitGTK inside X11 child slots (`linux-web`) and opt-in Servo pixel
 //! composition layers (`servo-reader`, `linux_servo.rs`).
+#[allow(unused_imports)]
+use super::is_show_script;
 #[cfg(feature = "linux-web")]
 use super::{file_tag, next_reader_gen, receive_page_for, send_from, send_from_for, send_input_for, WebEvent};
 use super::{FileFailure, Place, Under};
@@ -445,8 +447,8 @@ impl WebKitView {
         if self.ready {
             self.script(&js);
         } else {
-            if js.starts_with("window.__bb.show(") {
-                self.pending.retain(|p| !p.starts_with("window.__bb.show("));
+            if is_show_script(&js) {
+                self.pending.retain(|p| !is_show_script(p));
             }
             self.pending.push(js);
         }
@@ -922,6 +924,19 @@ impl MailWeb {
 
     #[cfg(not(feature = "servo-reader"))]
     pub fn is_servo(&self) -> bool { false }
+
+    /// Holds back the page's new frames (Windows Servo only; nothing here yet).
+    pub fn freeze(&self, _on: bool) {}
+
+    /// Whether held-back frames are awaited (never here).
+    pub fn awaits_frame(&self) -> bool { false }
+
+    /// Servo's network gate (open or not, as the view stands); None for WebKit.
+    pub fn remote_gate(&self) -> Option<bool> {
+        #[cfg(feature = "servo-reader")]
+        if let Engine::Servo(s) = &self.engine { return Some(s.remote_open()); }
+        None
+    }
 
     #[cfg(feature = "servo-reader")]
     pub fn servo_has_keyboard(&self) -> bool {

@@ -76,7 +76,8 @@ pub enum Timer {
     /// (`window/reading.rs` `PAGE_HOLD_MAX`): the window is drawn again and the page shows.
     PageHold,
     /// A message opened from the cache waits this long at most for its page to lay out, out of
-    /// view, while the message before stays on screen (`window/reading.rs` `defer_open`).
+    /// view, while the message before stays on screen (`window/reading.rs` `defer_open`,
+    /// `PAGE_HOLD_MAX`).
     OpenHold,
     /// The open message's page showed and the reader is quiet: its neighbours' pages are made
     /// ahead (`window/reading.rs` `prep_ahead`).
@@ -201,8 +202,8 @@ impl Timer {
             Timer::CalImportResult => crate::ui::cal_dialogs::IMPORT_RESULT_GRACE,
             // the caller names the moment (the hold's start and `PAGE_HOLD_MAX`)
             Timer::PageHold => Duration::from_millis(2500),
-            // the skeleton's wait: past it, the open goes on as one not cached would
-            Timer::OpenHold => crate::ui::skeleton::SHOW_AFTER,
+            // the caller names the moment (`PAGE_HOLD_MAX` after the open)
+            Timer::OpenHold => Duration::from_millis(2500),
             Timer::PrepAhead => Duration::from_millis(150),
             Timer::PopoutTick => Duration::from_millis(500),
             #[cfg(windows)]

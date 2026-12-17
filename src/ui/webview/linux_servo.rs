@@ -12,6 +12,7 @@
 //! token and it routes link clicks itself. Every navigation is refused by the engine, and remote
 //! content follows each message's own policy ([`servo::page`]).
 
+use super::is_show_script;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,6 +253,9 @@ impl ServoWeb {
     pub fn eval(&self, js: &str) {
         self.view.script(js, 0);
     }
+    /// Whether the view's network gate is open (its document may fetch remote content).
+    pub fn remote_open(&self) -> bool { self.remote_open.get() }
+
 
     /// Prepares the remote-content gate for the next show (`SL-03`).
     ///
@@ -464,6 +468,9 @@ pub struct ServoPage {
 }
 
 impl ServoPage {
+    /// Whether the view's network gate is open.
+    pub fn remote_open(&self) -> bool { self.view.remote_open() }
+
     pub fn create(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, servo::StartError> {
         let reader_gen = if tag == 0 {
             super::next_reader_gen()
@@ -548,8 +555,8 @@ impl ServoPage {
         if self.locked.get() {
             self.view.eval(&js);
         } else {
-            if js.starts_with("window.__bb.show(") {
-                self.pending.retain(|p| !p.starts_with("window.__bb.show("));
+            if is_show_script(&js) {
+                self.pending.retain(|p| !is_show_script(p));
             }
             self.pending.push(js);
         }

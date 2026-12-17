@@ -32,6 +32,14 @@ pub(super) fn demo_latency() -> Duration {
     if ms > 0 && demo::enabled() { Duration::from_millis(ms.min(10_000)) } else { Duration::ZERO }
 }
 
+/// `MDMAIL_DEMO_PREP_DELAY_MS` (demo only, tests): a page made out of view reports itself laid
+/// out this much later, so a test can act while an open waits for it.
+pub(super) fn demo_prep_delay() -> Option<Duration> {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| std::env::var("MDMAIL_DEMO_PREP_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    (ms > 0 && demo::enabled()).then(|| Duration::from_millis(ms.min(10_000)))
+}
+
 /// The demo's stand-in for the body prefetch: with `MDMAIL_DEMO_LATENCY_MS`, messages not opened
 /// yet are "fetched" one after the other, each after the delay, as a server's would be, and then
 /// open at once (`open_message_in`). Without it every demo message opens at once anyway.
