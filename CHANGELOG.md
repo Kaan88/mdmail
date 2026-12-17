@@ -8,6 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Mail: in the light theme a mail that has a dark version (Amazon order mails, for example) no longer shows dark when Windows is set to dark. The reader now tells the page and the engine which theme it is in, and a mail's own dark-mode rules follow it, not the system setting. The dark theme is unchanged.
+- Reader: a mail wider than the message card (a fixed-width table, a long unbroken line) no longer draws over the card's border. In a conversation the page stays inside the card and scrolls sideways there, in both engines.
 
 ## 0.17.1 — 2026-12-17
 
