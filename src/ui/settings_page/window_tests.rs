@@ -666,6 +666,8 @@ fn a_large_header_wraps_and_scrolls_away_with_the_rows() {
         }
         let after = page.form.body_rect();
         assert!(after.y < before.y - 30.0 && after.h > before.h + 30.0, "{tab}: the rows get the header's room ({before:?} -> {after:?})");
+        // with the header gone, AI's rows have a control's room above Save in any case
+        assert!(tab != settings::page::AI || after.h + 0.5 >= 60.0, "{tab}: a control's room once the header has gone ({after:?})");
         // far down: the rows scroll once the header has gone (when they are longer than the room)
         let longer = page.form.rect_of_row(page.form.rows().len() - 1).bottom() > after.bottom() + 1.0;
         page.wheel(after.cx(), after.cy(), 2000.0);
@@ -1586,9 +1588,18 @@ fn every_section_heading_has_its_icon_on_every_page() {
                     let headings: Vec<usize> = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "section").map(|(i, _)| i).collect();
                     for i in headings {
                         scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
-                        let Some(rect) = page.row_rect_of(i) else { continue };
-                        let body = page.form.body_rect();
-                        if rect.y < body.y || rect.y + 19.0 > body.bottom() { continue; }
+                        // every heading of every page is checked: none is skipped (AI's
+                        // Connections heading is its list's own when the list stands beside the details)
+                        let split = (page.ai_split.wide && page.rows[i].key == ai::LIST_HEADING).then_some(page.ai_split.heading);
+                        let Some(rect) = split.or_else(|| page.row_rect_of(i)) else {
+                            failures.push(format!("{tab} {w}x{h} {font} dark={dark}: {:?} is not laid out", page.rows[i].label));
+                            continue;
+                        };
+                        let body = if split.is_some() { rect } else { page.form.body_rect() };
+                        if rect.y < body.y - 0.5 || rect.y + 19.0 > body.bottom() + 0.5 {
+                            failures.push(format!("{tab} {w}x{h} {font} dark={dark}: {:?} could not be brought into view ({rect:?} in {body:?})", page.rows[i].label));
+                            continue;
+                        }
                         // the 16 px icon in the muted ink at the column's edge; the title after it
                         let icon = scale_rect(Rect::new(rect.x, rect.y + 1.0, 17.0, 17.0), page.zoom);
                         let title = scale_rect(Rect::new(rect.x + super::registry::TITLE_INSET, rect.y + 2.0, 14.0, 15.0), page.zoom);
@@ -1634,18 +1645,21 @@ fn every_page_keeps_its_look_around_an_open_menu() {
     let mut failures = Vec::new();
     let mut checked = Vec::new();
     for (w, h) in WINDOWS {
-        for dark in [false, true] {
-            let m = window_metrics("medium");
+        for (dark, font) in [(false, "medium"), (true, "medium"), (false, "huge"), (true, "huge")] {
+            let m = window_metrics(font);
             let pal = crate::ui::metrics::Colours::new(dark).pal;
             for tab in all_pages() {
-                let mut page = white_boxes_fixture_page(tab);
-                if page.ai_split.wide || tab == settings::page::AI { continue; }
-                let Some(at) = page.rows.iter().position(|r| r.kind != "section" && !r.kind.starts_with("wrapped-")) else { continue };
+                // AI Assistant with connections: its details beside the list when wide
+                let mut page = if tab == settings::page::AI { ai_connections_page() } else { white_boxes_fixture_page(tab) };
+                let case = format!("{tab} {w}x{h} {font}");
+                // before the first row of the page's form (AI Assistant's details beside its list)
+                let at = page.rows.iter().position(|r| r.kind != "section" && !r.kind.starts_with("wrapped-") && Page::in_ai_details_form(r))
+                    .unwrap_or_else(|| panic!("{case}: a row"));
                 with_test_choice(&mut page, at);
                 let mut closed = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
-                let Some(i) = page.rows.iter().position(|r| r.key == "test.choice") else { continue };
+                let i = page.rows.iter().position(|r| r.key == "test.choice").unwrap_or_else(|| panic!("{case}: the drop-down"));
                 scroll_into_view(&mut page, &mut closed, &mut gfx, w, h, &pal, &m, i);
-                if page.control_rect_of(i, None).is_none() { continue; }
+                assert!(page.control_rect_of(i, None).is_some(), "{case}: the drop-down is in view");
                 let target = open_popup(&mut page, "test.choice", None);
                 let mut open = mdshared_text::Bitmap::new(w, h);
                 paint_in_window(&mut page, &mut open, &mut gfx, w, h, &pal, &m);
@@ -1658,12 +1672,12 @@ fn every_page_keeps_its_look_around_an_open_menu() {
                 let skip = [scale_rect(cover.inset(-16.0), zoom), scale_rect(target.inset(-6.0), zoom)];
                 let (n, first) = changed_outside(&closed, &open, w, h, &skip);
                 if n > 0 { failures.push(format!("{tab} {w}x{h} dark={dark}: {n} pixels changed outside the menu {cover:?}, first at {first:?}")); }
-                checked.push(format!("{tab} {w}x{h} dark={dark}"));
+                checked.push(case);
             }
         }
     }
-    // every page but AI Assistant (its tabs are its own), in both windows and both themes
-    assert_eq!(checked.len(), (all_pages().len() - 1) * 4, "pages checked: {checked:?}");
+    // every page, in both windows, both themes, at normal and 200% text
+    assert_eq!(checked.len(), all_pages().len() * 8, "pages checked: {checked:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

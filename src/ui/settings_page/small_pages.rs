@@ -9,12 +9,7 @@ use crate::ui_types::SettingRow;
 /// The line under the title. Recover and Troubleshooting only run actions, so theirs says which
 /// data they act on, not where settings are stored; About keeps the storage line.
 pub(super) fn statement(id: &str) -> Option<StorageStatement> {
-    let (icon, text) = match id {
-        settings::page::RECOVERY => (crate::ui::icons::CLOUD, "Recoverable items live in your mail server\u{2019}s archive."),
-        settings::page::TROUBLESHOOTING => (crate::ui::icons::MONITOR, "These actions work on this computer\u{2019}s cached data and settings."),
-        settings::page::ABOUT => (crate::ui::icons::MONITOR, "Kept on this computer."),
-        _ => return None,
-    };
+    let (icon, text) = super::registry::spec(id).statement?;
     Some(StorageStatement { icon, text: text.into() })
 }
 

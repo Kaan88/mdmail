@@ -82,6 +82,12 @@ pub(super) struct DrawCx<'a> {
 /// One Settings page's entry.
 pub(super) struct PageSpec {
     pub id: &'static str,
+    /// The line under the page's title (empty for none) and the page's icon in the list.
+    pub subtitle: &'static str,
+    pub icon: &'static str,
+    /// The page's own line under its subtitle, for a page that acts on data rather than keeps
+    /// settings (its icon and words); `None` for the storage line of where its settings are kept.
+    pub statement: Option<(&'static str, &'static str)>,
     /// The content column at most ([`metrics::COLUMN`] on every page).
     pub column: f32,
     /// The rows and section headings that are Advanced: hidden while "Show advanced settings"
@@ -117,6 +123,9 @@ fn no_draw(_: &mut Page, _: &mut Painter, _: &Palette, _: &mut DrawCx) {}
 
 const PLAIN: PageSpec = PageSpec {
     id: "",
+    subtitle: "",
+    icon: icons::GEAR,
+    statement: None,
     column: metrics::COLUMN,
     advanced: none,
     icons: &[],
@@ -269,45 +278,48 @@ const ABOUT_ICONS: &[(&str, &str)] = &[("About", icons::INFO), ("Updates", icons
 
 /// Every page's entry, in the list's order.
 pub(super) const SPECS: &[PageSpec] = &[
-    PageSpec { id: settings::page::ACCOUNT, advanced: account::advanced, icons: ACCOUNT_ICONS, draw: account_draw, ..PLAIN },
-    PageSpec { id: settings::page::SECURITY, advanced: security_advanced, icons: SECURITY_ICONS,
+    PageSpec { id: settings::page::ACCOUNT, subtitle: "The accounts on this computer, and the details of each.", icon: icons::USER, advanced: account::advanced, icons: ACCOUNT_ICONS, draw: account_draw, ..PLAIN },
+    PageSpec { id: settings::page::SECURITY, subtitle: "How you sign in, and the passwords and keys other apps use.", icon: icons::SHIELD, advanced: security_advanced, icons: SECURITY_ICONS,
         prepare: security_prepare, controls: security_controls, decorate: security_decorate, draw: security_draw, ..PLAIN },
     // the read-receipt answer is a drop-down, as the mockup draws it
-    PageSpec { id: settings::page::PRIVACY, advanced: privacy_advanced, icons: PRIVACY_ICONS,
+    PageSpec { id: settings::page::PRIVACY, subtitle: "Control what messages can load and when mdmail sends receipts.", icon: icons::EYE_OFF, advanced: privacy_advanced, icons: PRIVACY_ICONS,
         dropdowns: &["readReceiptResponse"], ..PLAIN },
-    PageSpec { id: settings::page::NOTIFICATIONS, icons: NOTIFICATIONS_ICONS, ..PLAIN },
-    PageSpec { id: settings::page::GENERAL, icons: GENERAL_ICONS, ..PLAIN },
-    PageSpec { id: settings::page::DESKTOP, icons: DESKTOP_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::NOTIFICATIONS, subtitle: "Choose the mail and calendar alerts you receive.", icon: icons::BELL, icons: NOTIFICATIONS_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::GENERAL, subtitle: "", icon: icons::GEAR, icons: GENERAL_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::DESKTOP, subtitle: "Control how mdmail starts and handles links on this computer.", icon: icons::MONITOR, icons: DESKTOP_ICONS, ..PLAIN },
     // the mockups' Density is four segments wherever they fit; Theme is its pictures
-    PageSpec { id: settings::page::APPEARANCE, advanced: look_pages::advanced, icons: APPEARANCE_ICONS,
+    PageSpec { id: settings::page::APPEARANCE, subtitle: "Choose the theme, accent and layout of mdmail.", icon: icons::PALETTE, advanced: look_pages::advanced, icons: APPEARANCE_ICONS,
         segments: &["density"], own_choices: &["theme"], ..PLAIN },
-    PageSpec { id: settings::page::ACCESSIBILITY, advanced: look_pages::advanced, icons: ACCESSIBILITY_ICONS, ..PLAIN },
-    PageSpec { id: settings::page::MESSAGE_LIST, advanced: list_reading::advanced, icons: MESSAGE_LIST_ICONS, ..PLAIN },
-    PageSpec { id: settings::page::READING, advanced: list_reading::advanced, icons: READING_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::ACCESSIBILITY, subtitle: "Set text, motion, keyboard and reading preferences.", icon: icons::EYE, advanced: look_pages::advanced, icons: ACCESSIBILITY_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::MESSAGE_LIST, subtitle: "Choose how messages appear, what actions are available and where searches start.", icon: icons::MAIL, advanced: list_reading::advanced, icons: MESSAGE_LIST_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::READING, subtitle: "Choose how messages open, display and save to files.", icon: icons::MAIL, advanced: list_reading::advanced, icons: READING_ICONS, ..PLAIN },
     // Composing's three short choices are drop-downs, as the mockup draws them
-    PageSpec { id: settings::page::COMPOSING, advanced: composing::advanced, icons: COMPOSING_ICONS,
+    PageSpec { id: settings::page::COMPOSING, subtitle: "Set up writing, replies and checks before sending.", icon: icons::EDIT, advanced: composing::advanced, icons: COMPOSING_ICONS,
         dropdowns: &composing::DROPDOWNS, controls: composing_controls, ..PLAIN },
-    PageSpec { id: settings::page::FOLDERS, advanced: folders_advanced, icons: FOLDERS_ICONS,
+    PageSpec { id: settings::page::FOLDERS, subtitle: "Manage your folders, sidebar appearance, and the tags saved with your messages.", icon: icons::FOLDER, advanced: folders_advanced, icons: FOLDERS_ICONS,
         controls: folders_controls, draw: folders_draw, ..PLAIN },
-    PageSpec { id: settings::page::FILTERS, icons: FILTERS_ICONS, draw: filters_draw, ..PLAIN },
-    PageSpec { id: settings::page::VACATION, advanced: vacation_advanced, icons: VACATION_ICONS,
+    PageSpec { id: settings::page::FILTERS, subtitle: "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.", icon: icons::FILTER, icons: FILTERS_ICONS, draw: filters_draw, ..PLAIN },
+    PageSpec { id: settings::page::VACATION, subtitle: "Set an automatic reply and forward mail while you\u{2019}re away.", icon: icons::REPLY, advanced: vacation_advanced, icons: VACATION_ICONS,
         prepare: vacation_prepare, draw: vacation_draw, ..PLAIN },
-    PageSpec { id: settings::page::RECOVERY, icons: RECOVERY_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::RECOVERY, subtitle: "Restore items your mail server still has after permanent deletion.", icon: icons::DELETE, icons: RECOVERY_ICONS,
+        statement: Some((icons::CLOUD, "Recoverable items live in your mail server\u{2019}s archive.")), ..PLAIN },
     // a calendar's colour is its swatches
-    PageSpec { id: settings::page::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
+    PageSpec { id: settings::page::CALENDAR, subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
         own_choices: &[calendar::COLOR], prepare: calendar_prepare, controls: calendar_controls,
         decorate: calendar_decorate, draw: calendar_draw, ..PLAIN },
-    PageSpec { id: settings::page::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
+    PageSpec { id: settings::page::CONTACTS, subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
         controls: contacts_controls, decorate: contacts_decorate, draw: contacts_draw, ..PLAIN },
-    PageSpec { id: settings::page::FILES, icons: FILES_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::FILES, subtitle: "Set the default view for browsing your Files.", icon: icons::FOLDER_OPEN, icons: FILES_ICONS, ..PLAIN },
     // its tab strip and connection list take the mockup's wide column (`metrics::WIDE_COLUMN`);
     // its forms the one column
-    PageSpec { id: settings::page::AI, icons: AI_ICONS, stack_below: Some(480.0), ..PLAIN },
+    PageSpec { id: settings::page::AI, subtitle: "When you ask, the assistant sends your request and relevant mail data to the selected service.", icon: icons::STAR, icons: AI_ICONS, stack_below: Some(480.0), ..PLAIN },
     // the sync account is a drop-down even with one address
-    PageSpec { id: settings::page::BACKUP, advanced: backup::advanced, icons: BACKUP_ICONS,
+    PageSpec { id: settings::page::BACKUP, subtitle: "Share settings between devices or save a copy yourself.", icon: icons::ARCHIVE, advanced: backup::advanced, icons: BACKUP_ICONS,
         dropdowns: &[crate::device_sync::ACCOUNT], prepare: backup_prepare, ..PLAIN },
-    PageSpec { id: settings::page::TROUBLESHOOTING, icons: TROUBLESHOOTING_ICONS, ..PLAIN },
-    PageSpec { id: settings::page::ABOUT, icons: ABOUT_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::TROUBLESHOOTING, subtitle: "", icon: icons::RELOAD, icons: TROUBLESHOOTING_ICONS,
+        statement: Some((icons::MONITOR, "These actions work on this computer\u{2019}s cached data and settings.")), ..PLAIN },
+    PageSpec { id: settings::page::ABOUT, subtitle: "Version and update settings for mdmail.", icon: icons::INFO, icons: ABOUT_ICONS,
+        statement: Some((icons::MONITOR, "Kept on this computer.")), ..PLAIN },
 ];
 
 /// Page `id`'s entry; an id that is no page (none is shown yet) takes the plain one.
@@ -321,7 +333,7 @@ impl PageSpec {
     pub fn section_icon(&self, row: &SettingRow) -> &'static str {
         let words = row.label.split(" \u{b7} ").next().unwrap_or("").trim();
         self.icons.iter().find(|(name, _)| (!row.key.is_empty() && *name == row.key) || *name == words)
-            .map_or_else(|| tab_icon(self.id), |(_, icon)| icon)
+            .map_or(self.icon, |(_, icon)| icon)
     }
 
     /// Whether `rows[i]` shows the Advanced tag after its label: an Advanced row outside an

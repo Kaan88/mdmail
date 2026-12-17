@@ -22,16 +22,6 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
     settings::is_retention_key(&row.key) || row.key == settings::MESSAGE_ENGINE_KEY
 }
 
-/// The choices of these pages that are not numbers. They take the page's quantity layout: segments
-/// while they fit beside the label, else a drop-down; a label or a choice too long for the row
-/// wraps instead of being cut short.
-pub(super) fn choice_setting(key: &str) -> bool {
-    matches!(key,
-        "mvInboxType" | "hoverActionsMode" | "hoverActionsCorner" | "deleteAction" | "archiveMode"
-        | "searchDefaultScope" | "messageSpacing" | "mailAttachmentAction" | "filenameSpaceReplacement"
-        | "postExportAction" | settings::MESSAGE_ENGINE_KEY)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::*;

@@ -113,7 +113,6 @@ fn quantity_setting(key: &str) -> bool {
         | "fontSize" | "mailOverrideStyles" | "accentCustom" | "menuShadow" | "plainTextFont" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
         | "mvUnreadSectionSize" | "emailsPerPage" | "markAsReadDelay" | "sendDelaySeconds"
         | "defaultEventLength" | "calendarDayStartHour" | "calendarDayEndHour" | "calendarHoverPreview")
-        || list_reading::choice_setting(key)
 }
 
 /// The widest a drop-down may be in a form column `width` wide: inside its row's padding.
@@ -757,61 +756,10 @@ fn lines_preview(text: &str, desc: &str) -> String {
 }
 
 /// The line under a page's title (`docs/mockups/settings-*.html`).
-pub fn subtitle(id: &str) -> &'static str {
-    match id {
-        settings::page::ACCOUNT => "The accounts on this computer, and the details of each.",
-        settings::page::SECURITY => "How you sign in, and the passwords and keys other apps use.",
-        settings::page::NOTIFICATIONS => "Choose the mail and calendar alerts you receive.",
-        settings::page::GENERAL => "",
-        settings::page::DESKTOP => "Control how mdmail starts and handles links on this computer.",
-        settings::page::APPEARANCE => "Choose the theme, accent and layout of mdmail.",
-        settings::page::ACCESSIBILITY => "Set text, motion, keyboard and reading preferences.",
-        settings::page::MESSAGE_LIST => "Choose how messages appear, what actions are available and where searches start.",
-        settings::page::PRIVACY => "Control what messages can load and when mdmail sends receipts.",
-        settings::page::READING => "Choose how messages open, display and save to files.",
-        settings::page::COMPOSING => "Set up writing, replies and checks before sending.",
-        settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
-        settings::page::VACATION => "Set an automatic reply and forward mail while you’re away.",
-        settings::page::RECOVERY => "Restore items your mail server still has after permanent deletion.",
-        settings::page::FOLDERS => "Manage your folders, sidebar appearance, and the tags saved with your messages.",
-        settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
-        settings::page::CONTACTS => "Address books, contact order, and vCard import and export.",
-        settings::page::FILES => "Set the default view for browsing your Files.",
-        settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
-        settings::page::BACKUP => "Share settings between devices or save a copy yourself.",
-        settings::page::TROUBLESHOOTING => "",
-        settings::page::ABOUT => "Version and update settings for mdmail.",
-        _ => "",
-    }
-}
+pub fn subtitle(id: &str) -> &'static str { registry::spec(id).subtitle }
 
 /// A page's icon in the list (the mockups' `set-item` icons, where the shell has one).
-pub fn tab_icon(id: &str) -> &'static str {
-    use crate::ui::icons as i;
-    match id {
-        settings::page::ACCOUNT => i::USER,
-        settings::page::SECURITY => i::SHIELD,
-        settings::page::PRIVACY => i::EYE_OFF,
-        settings::page::NOTIFICATIONS => i::BELL,
-        settings::page::ACCESSIBILITY => i::EYE,
-        settings::page::READING | settings::page::MESSAGE_LIST => i::MAIL,
-        settings::page::COMPOSING => i::EDIT,
-        settings::page::FILTERS => i::FILTER,
-        settings::page::VACATION => i::REPLY,
-        settings::page::RECOVERY => i::DELETE,
-        settings::page::FOLDERS => i::FOLDER,
-        settings::page::FILES => i::FOLDER_OPEN,
-        settings::page::CALENDAR => i::CALENDAR,
-        settings::page::CONTACTS => i::CONTACTS,
-        settings::page::BACKUP => i::ARCHIVE,
-        settings::page::TROUBLESHOOTING => i::RELOAD,
-        settings::page::ABOUT => i::INFO,
-        settings::page::APPEARANCE => i::PALETTE,
-        settings::page::AI => i::STAR,
-        settings::page::DESKTOP => i::MONITOR,
-        _ => i::GEAR,
-    }
-}
+pub fn tab_icon(id: &str) -> &'static str { registry::spec(id).icon }
 
 /// Whether `q` (lower case) names a page: by its label, or by an older name people still search
 /// for (Filters were Rules).
@@ -7840,9 +7788,19 @@ mod tests {
                     paint(&mut page, &mut painter, open_h);
                     if tab == settings::page::AI {
                         assert!(page.window_rect(page.ai_save).bottom() <= open_h);
-                        // a control's room above Save, or what the title (whole at rest) leaves
+                        // a control's room above Save, or what the title (whole at rest) leaves;
+                        // and once the header has scrolled away, a control's room in any case
                         let room = page.ai_save.y - 10.0 - page.title_end - 2.0;
                         assert!(page.form.body_rect().h + 0.5 >= 60.0_f32.min(room), "{size}: {:?} for {room}", page.form.body_rect());
+                        if page.form.body_rect().h < 60.0 {
+                            let body = page.form.body_rect();
+                            page.wheel(body.cx(), body.cy(), 10_000.0);
+                            paint(&mut page, &mut painter, open_h);
+                            assert!(page.form.body_rect().h + 0.5 >= 60.0, "{size}: the header makes way for a control ({:?})", page.form.body_rect());
+                            let body = page.form.body_rect();
+                            page.wheel(body.cx(), body.cy(), -10_000.0);
+                            paint(&mut page, &mut painter, open_h);
+                        }
                     }
                     let i = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
                     assert_eq!(page.open_lines(i), Act::Redraw);
@@ -9272,16 +9230,24 @@ b@x.org
         bmp.clear(pal.page);
         page.draw_page(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false, &mut Animator::new());
         let delim_i = page.row_by_key(settings::page::ACCOUNT, "subAddressDelimiter").expect("subAddressDelimiter");
-        assert_eq!(page.rows.get(delim_i + 1).map(|r| r.kind.as_str()), Some("wrapped-help"),
-            "Character before an address tag should wrap its help line instead of truncating with ellipsis");
-        let delim_rect = page.row_rect_of(delim_i).unwrap();
-        let help_rect = page.row_rect_of(delim_i + 1).unwrap();
-        // Both the field row and its wrapped help row sit inside the same white section box.
-        let header_c = page.form.rows()[..page.form_index(delim_i).unwrap()]
-            .iter().filter(|r| matches!(r, Row::Header(_))).count() - 1;
-        let section_box = page.form.group_rect(header_c);
-        assert!(delim_rect.y >= section_box.y && help_rect.bottom() <= section_box.bottom() + 0.5,
-            "wrapped help {help_rect:?} must sit inside its section box {section_box:?}");
+        let help = page.wrapped_help(&page.rows[delim_i]);
+        if page.rows.get(delim_i + 1).map(|r| r.kind.as_str()) == Some("wrapped-help") {
+            let delim_rect = page.row_rect_of(delim_i).unwrap();
+            let help_rect = page.row_rect_of(delim_i + 1).unwrap();
+            // Both the field row and its wrapped help row sit inside the same white section box.
+            let header_c = page.form.rows()[..page.form_index(delim_i).unwrap()]
+                .iter().filter(|r| matches!(r, Row::Header(_))).count() - 1;
+            let section_box = page.form.group_rect(header_c);
+            assert!(delim_rect.y >= section_box.y && help_rect.bottom() <= section_box.bottom() + 0.5,
+                "wrapped help {help_rect:?} must sit inside its section box {section_box:?}");
+        } else {
+            // a narrower interface font: the help fits whole beside the field, never cut with "…"
+            let fi = page.form_index(delim_i).unwrap();
+            let (rect, field) = (page.form.rect_of_row(fi), page.form.control_rect(fi));
+            let room = field.x - rect.x - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0;
+            let width = Painter::new(&mut bmp, &mut gfx, 1.0).measure(Face::Ui, FORM_HELP_SIZE, &help);
+            assert!(width <= room + 0.5, "Character before an address tag should wrap its help line instead of truncating with ellipsis ({width} in {room})");
+        }
 
         // 3) Uniform gap between Signed-in accounts box and the selected account heading.
         let signed_in_box = page.form.group_rect(0);
@@ -9603,7 +9569,10 @@ b@x.org
                     else if spec.tags_row(&page.rows, j) { registry::tag_fill(&pal, card_fill(&pal)) }
                     else { continue };
                 let Some(rect) = page.row_rect_of(j) else { continue };
-                let strip = Rect::new(rect.x, rect.y, 300.0, rect.h);
+                // a label standing above its control has its tag under it, in the label's rows
+                let above = page.wrapped_for_row(row).map_or(0, |l| l.label_rows);
+                let top = page.row_rect_of(j - above).unwrap_or(rect);
+                let strip = Rect::new(rect.x, top.y, 300.0, rect.bottom() - top.y);
                 if page.choice_popup_rect(&mut Painter::new(&mut bmp, &mut gfx, 1.0), page.form.body_rect()).is_some_and(|m| m.y < strip.bottom() && strip.y < m.bottom() && m.x < strip.right()) { continue; }
                 let was = rect_has_rgb(&mdshared_text::Bitmap { pixels: before.clone(), ..mdshared_text::Bitmap::new(w, h) }, w, h, strip, tag, 16);
                 assert!(was, "{tab}/{}: the tag is drawn before {key} opens", row.label);

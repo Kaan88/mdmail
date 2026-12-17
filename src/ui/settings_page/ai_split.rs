@@ -23,6 +23,8 @@ pub(super) struct Split {
     list: Rect,
     /// The Connections card: the list's viewport and Add connection, inside its outline.
     card: Rect,
+    /// Where the Connections heading was painted (its line).
+    pub(super) heading: Rect,
     list_content: f32,
     scroll: f32,
     bar: Scroll,
@@ -47,7 +49,7 @@ const DESCRIPTION_LINE: f32 = 18.0;
 
 impl Default for Split {
     fn default() -> Self {
-        Self { wide: false, focus: Focus::Start, hits: vec![], hover: None, list: Rect::default(), card: Rect::default(),
+        Self { wide: false, focus: Focus::Start, hits: vec![], hover: None, list: Rect::default(), card: Rect::default(), heading: Rect::default(),
             list_content: 0.0, scroll: 0.0, bar: Scroll::new(LIST_SCROLL_TIMER), reveal: false }
     }
 }
@@ -66,6 +68,7 @@ impl Split {
     pub(super) fn clear_rects(&mut self) {
         self.hits.clear();
         self.list = Rect::default();
+        self.heading = Rect::default();
         self.card = Rect::default();
         self.list_content = 0.0;
     }
@@ -288,6 +291,7 @@ impl Page {
         let heading = crate::ui_types::SettingRow { kind: "section".into(), key: ai::LIST_HEADING.into(), label: "Connections".into(), ..Default::default() };
         let icon = self.spec().section_icon(&heading);
         super::registry::paint_heading(p, pal, Rect::new(area.x, area.y, area.w, HEADING_LINE), icon, &heading.label, pal.text, false);
+        self.ai_split.heading = Rect::new(area.x, area.y, area.w, HEADING_LINE);
         let note_h = p.paragraph_height(Face::Ui, tk::TEXT_SMALL, area.w, ai::LIST_NOTE).max(DESCRIPTION_LINE);
         p.paragraph(Face::Ui, tk::TEXT_SMALL, area.x, area.y + HEADING_LINE + (DESCRIPTION_LINE - 15.0).max(0.0) / 2.0, area.w, ai::LIST_NOTE, pal.muted);
         let card_y = area.y + HEADING_LINE + note_h + mdshared_ui::settings::INLINE_HEADING_GAP;

@@ -577,11 +577,13 @@ impl Page {
         let clip = p.clip(body);
         let fill = card_fill(pal);
         for (index, row) in self.rows.iter().enumerate() {
-            let rect = self.form.rect_of_row(index);
+            // the form's row (a row the form leaves out has none)
+            let Some(fi) = self.form_index(index) else { continue };
+            let rect = self.form.rect_of_row(fi);
             if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
             if matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) {
                 let hover = self.folders_view.pointer.is_some_and(|(x, y)| rect.contains(x, y));
-                let control = self.form.slot_rect(index, if row.kind == FOLDER_CARD { Slot::Button } else { Slot::More });
+                let control = self.form.slot_rect(fi, if row.kind == FOLDER_CARD { Slot::Button } else { Slot::More });
                 let right = if control.w > 0.0 { control.x - 5.0 } else { rect.right() - 10.0 };
                 let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (right - rect.x - 1.0).max(0.0), rect.h - 2.0);
                 p.fill(left, if hover { pal.hover } else { fill });

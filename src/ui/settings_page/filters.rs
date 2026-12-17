@@ -1471,10 +1471,11 @@ mod tests {
                         assert!(hint.w >= hint_w - 0.5,
                             "{win_w}x{win_h} {scale_label} dark={dark}: hint width {} < {hint_w}", hint.w);
                     }
-                    if win_w == 1280 {
-                        assert!(page.filters.reorder_hint.is_some(),
-                            "1280x800 {scale_label} dark={dark}: expected reorder hint when space allows");
-                    } else {
+                    // shown exactly when it fits between the label (12 px clear) and the switch (10 px)
+                    let fits = details_rect.x + 14.0 + details_label_w + 12.0 + hint_w <= toggle_rect.x - 10.0;
+                    assert_eq!(page.filters.reorder_hint.is_some(), fits,
+                        "{win_w}x{win_h} {scale_label} dark={dark}: the reorder hint shows exactly when space allows");
+                    if win_w != 1280 {
                         assert!(page.filters.reorder_hint.is_none(),
                             "520x480 {scale_label} dark={dark}: expected reorder hint hidden when it would overlap label");
                     }
