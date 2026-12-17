@@ -71,6 +71,16 @@ pub(crate) fn test_gfx() -> mdshared_ui::gfx::Gfx {
     }
 }
 
+/// Whether the tests draw with DejaVu Sans: named in `MDMAIL_TEST_UI_FONTS`, or the system's
+/// fonts on Linux (its runners draw the interface with DejaVu Sans).
+#[cfg(test)]
+pub(crate) fn test_fonts_are_dejavu() -> bool {
+    match std::env::var("MDMAIL_TEST_UI_FONTS").ok().filter(|l| !l.trim().is_empty()) {
+        Some(list) => list.to_ascii_lowercase().contains("dejavusans"),
+        None => cfg!(target_os = "linux"),
+    }
+}
+
 /// The pages' test fixtures for the window's tests, which drive keys through its dispatcher.
 #[cfg(test)]
 pub(crate) mod test_pages {
