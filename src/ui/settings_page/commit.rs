@@ -56,6 +56,12 @@ pub fn field_error(key: &str, text: &str) -> Option<String> {
     if key == "subAddressDelimiter" && !t.is_empty() && !crate::identities::valid_delimiter(t) {
         return Some("Enter one delimiter character, such as + or -.".into());
     }
+    // Phase 3 (M07): the custom accent is checked like the other fields, beside it, never
+    // taken silently (it fell back to the theme's accent)
+    if key == crate::settings::ACCENT_CUSTOM_KEY && !t.is_empty()
+        && !matches!(crate::ui::metrics::accent_of("custom", t), mdshared_ui::appearance::AccentFrom::Custom(_)) {
+        return Some("Enter a colour as # and six hex digits, such as #0f7b5f.".into());
+    }
     None
 }
 

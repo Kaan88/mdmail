@@ -263,3 +263,22 @@ fn m15_progress_words_name_the_real_action() {
     let view = include_str!("../window/settings_view.rs");
     assert!(view.contains("JobWords::of(k)") && !view.contains("tab == crate::settings::page::RECOVERY => String::new()"));
 }
+
+/// M07: invalid input is shown beside its field, the typed text kept, nothing written: the
+/// custom accent too (it took "rubbish" and fell back to the theme's accent in silence).
+#[test]
+fn m07_a_wrong_custom_colour_is_said_beside_its_field() {
+    let _scope = settings::CacheScope::new();
+    Settings::put(settings::ACCENT_KEY, Some(json!("custom")));
+    Settings::put(settings::ACCENT_CUSTOM_KEY, Some(json!("#0f7b5f")));
+    let mut p = Page::new(false, settings::Account::default());
+    assert!(p.open_id(settings::page::APPEARANCE));
+    let i = p.rows.iter().position(|r| r.key == settings::ACCENT_CUSTOM_KEY).expect("the custom colour field");
+    assert_eq!(p.apply(i as u32, FormValue::Text("rubbish".into())), Act::Redraw);
+    assert!(p.field_error(settings::ACCENT_CUSTOM_KEY).is_some_and(|m| m.contains("#0f7b5f")));
+    let i = p.rows.iter().position(|r| r.key == settings::ACCENT_CUSTOM_KEY).unwrap();
+    assert_eq!(p.rows[i].text, "rubbish", "the typed text stays");
+    assert_eq!(settings::str_pref(settings::ACCENT_CUSTOM_KEY, ""), "#0f7b5f", "nothing written");
+    assert!(matches!(p.apply(i as u32, FormValue::Text("#112233".into())), Act::Applied(_)));
+    assert_eq!(p.field_error(settings::ACCENT_CUSTOM_KEY), None);
+}
