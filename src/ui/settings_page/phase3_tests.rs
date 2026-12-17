@@ -282,3 +282,101 @@ fn m07_a_wrong_custom_colour_is_said_beside_its_field() {
     assert!(matches!(p.apply(i as u32, FormValue::Text("#112233".into())), Act::Applied(_)));
     assert_eq!(p.field_error(settings::ACCENT_CUSTOM_KEY), None);
 }
+
+/// Review B1: a delete in Contacts ends only the editor of what it deleted. A new address book
+/// typed ("Family") stays, typed and unsaved, through another book's delete and a category's
+/// Remove (the answer used to close whatever editor was open and drop its name); the editor of
+/// the book deleted goes with it.
+#[test]
+fn b1_a_contacts_delete_keeps_the_draft_of_another_item() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::contacts::tests::page();
+    assert!(p.contacts_action("contacts.manage.newBook").is_ok());
+    type_into(&mut p, "server.book.newname", "Family");
+    let field = |p: &Page| p.rows.iter().find(|r| r.key == "server.book.newname").map(|r| r.text.clone());
+    // another book deleted, as the dialog's answer runs it
+    let write = p.contacts_confirmed_write("server.book.delete:work", None).expect("the delete");
+    let save = p.contacts_write_started(&write);
+    assert_eq!(p.contacts_view.draft_save(), Some("server.book.create"), "still unsaved while the delete runs (a leave asks)");
+    p.contacts_write_finished(&save, "Address books updated.", true, false, false);
+    assert!(p.contacts_view.editing(), "the new book's editor stays");
+    assert_eq!(p.contacts_view.draft_save(), Some("server.book.create"), "and its name is still unsaved");
+    assert_eq!(field(&p).as_deref(), Some("Family"));
+    // a category removed: the same
+    let (_, _, verb, state) = p.contacts_delete_question("contacts.manage.remove:Family").unwrap().unwrap();
+    assert_eq!(verb, "Remove");
+    let write = p.contacts_confirmed_write("contacts.manage.remove:Family", state.as_deref()).expect("the Remove");
+    let save = p.contacts_write_started(&write);
+    p.contacts_write_finished(&save, "Removed from 2 contacts.", true, true, false);
+    assert_eq!(field(&p).as_deref(), Some("Family"), "the typed name survives a Remove");
+    assert_eq!(p.contacts_view.draft_save(), Some("server.book.create"));
+    // the editor of the book deleted goes with it, its typing too
+    p.discard_editor(&InlineEditorTarget::CloseContact);
+    assert!(p.contacts_action("server.book.rename:work").is_ok());
+    type_into(&mut p, "server.book.rename:work", "Office");
+    let write = p.contacts_confirmed_write("server.book.delete:work", None).expect("the delete");
+    let save = p.contacts_write_started(&write);
+    p.contacts_write_finished(&save, "Could not delete", false, false, false);
+    assert_eq!(p.contacts_view.draft_save(), Some("contacts.manage.save"), "a refused delete keeps the rename");
+    let write = p.contacts_confirmed_write("server.book.delete:work", None).expect("the delete");
+    let save = p.contacts_write_started(&write);
+    p.contacts_write_finished(&save, "Address books updated.", true, false, false);
+    assert!(!p.contacts_view.editing() && p.contacts_view.draft_save().is_none(), "the deleted book's editor is gone");
+    // the editor's own Save still closes it when it goes through
+    assert!(p.contacts_action("contacts.manage.newBook").is_ok());
+    type_into(&mut p, "server.book.newname", "Friends");
+    let Ok(Some(write)) = p.contacts_action("server.book.create") else { panic!("the Create") };
+    let save = p.contacts_write_started(&write);
+    assert_eq!(p.contacts_view.draft_save(), None, "its own save is on its way");
+    p.contacts_write_finished(&save, "Address books updated.", true, false, false);
+    assert!(!p.contacts_view.editing());
+}
+
+/// Review S3: deleting the item being edited ends its editor (it used to stay, open on nothing,
+/// still counted unsaved); deleting another keeps it. A folder's subtree counts: renaming
+/// Clients, then deleting Projects (its parent).
+#[test]
+fn s3_a_delete_ends_only_the_editor_of_what_it_deleted() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+    assert!(p.folders_editor(folders::Editor::RenameFolder { id: "c".into(), name: "Clients".into() }, "server.folder.rename:c"));
+    type_into(&mut p, "server.folder.rename:c", "Customers");
+    p.flush_deferred();
+    assert_eq!(p.folder_draft_save(), Some(folders::SAVE));
+    p.forget_deleted_folders(&["a".into()]);
+    assert_eq!(p.folder_draft_save(), Some(folders::SAVE), "another folder's delete keeps the rename");
+    p.forget_deleted_folders(&["p".into(), "c".into()]);
+    assert!(p.folders_view.editor.is_none() && p.folder_draft_save().is_none(), "the parent's delete ends the subfolder's rename");
+    assert!(!p.has_unsaved(), "nothing invisible is left to save");
+    // a new subfolder under the folder deleted goes too
+    assert!(p.folders_editor(folders::Editor::NewFolder { choices: vec![], anchor: "p".into(), parent: "p".into(), name: String::new() }, folders::NEW_NAME));
+    type_into(&mut p, folders::NEW_NAME, "Drafts 2027");
+    p.forget_deleted_folders(&["p".into(), "c".into()]);
+    assert!(p.folders_view.editor.is_none());
+    // a tag: its own editor ends, another tag's delete keeps it
+    let login = p.login.clone().unwrap();
+    let mut defs = vec![];
+    crate::tags::add_path(&mut defs, "Clients", "blue").unwrap();
+    crate::tags::add_path(&mut defs, "Receipts", "green").unwrap();
+    crate::tags::save_for(&login, &defs);
+    let defs = crate::tags::defs_for(&login);
+    let id = |label: &str| defs.iter().find(|t| t.label == label).unwrap().id.clone();
+    let (clients, receipts) = (id("Clients"), id("Receipts"));
+    p.load();
+    assert!(p.folders_editor(folders::Editor::EditTag { id: clients.clone(), name: "Clients".into(), colour: "blue".into() }, &format!("tag.rename:{clients}")));
+    type_into(&mut p, &format!("tag.rename:{clients}"), "Customers");
+    p.flush_deferred();
+    p.forget_deleted_tag(&receipts);
+    assert_eq!(p.folder_draft_save(), Some(folders::SAVE), "another tag's delete keeps the edit");
+    p.forget_deleted_tag(&clients);
+    assert!(p.folders_view.editor.is_none(), "the tag's delete ends its editor");
+    // a calendar: the same
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CALENDAR);
+    assert_eq!(p.calendar_open(calendar::Editor::Edit, "b"), Act::Redraw);
+    type_into(&mut p, "server.cal.rename:b", "Office");
+    p.flush_deferred();
+    p.forget_deleted("server.cal.delete:c");
+    assert!(p.calendar_draft_dirty(), "another calendar's delete keeps the rename");
+    p.forget_deleted("server.cal.delete:b");
+    assert!(!p.calendar_editing() && !p.calendar_draft_dirty(), "the calendar's delete ends its editor");
+}

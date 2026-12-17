@@ -317,7 +317,7 @@ fn h3_a_refused_address_book_or_category_write_keeps_the_typed_name() {
         assert!(p.contacts_action("contacts.manage.newBook").is_ok());
         let i = p.row_by_key(settings::page::CONTACTS, "server.book.newname").unwrap();
         p.apply(p.control_id(i), FormValue::Text("Family".into()));
-        let save = p.contacts_write_started();
+        let save = p.contacts_write_started(&editor_save());
         p.contacts_write_finished(&save, "Refused", false, category, partial);
         assert!(p.contacts_view.editing() && p.contacts_view.draft_save().is_some(), "category={category}: the name stays");
         p.discard_editor(&InlineEditorTarget::CloseContact);
@@ -326,7 +326,7 @@ fn h3_a_refused_address_book_or_category_write_keeps_the_typed_name() {
     assert!(p.contacts_action("contacts.manage.newBook").is_ok());
     let i = p.row_by_key(settings::page::CONTACTS, "server.book.newname").unwrap();
     p.apply(p.control_id(i), FormValue::Text("Family".into()));
-    let save = p.contacts_write_started();
+    let save = p.contacts_write_started(&editor_save());
     p.contacts_write_finished(&save, "2 contacts updated, 1 refused", false, true, true);
     assert!(!p.contacts_view.editing());
     // code review round 3: the first response lost, nothing confirmed (the category report the
@@ -336,7 +336,7 @@ fn h3_a_refused_address_book_or_category_write_keeps_the_typed_name() {
     p.apply(p.control_id(i), FormValue::Text("Family".into()));
     let lost = crate::contacts::categories::Report { uncertain: 60, unattempted: 145, detail: Some("Connection closed".into()), ..Default::default() };
     let (ok, message, partial) = lost.outcome();
-    let save = p.contacts_write_started();
+    let save = p.contacts_write_started(&editor_save());
     p.contacts_write_finished(&save, &message, ok, true, partial);
     assert!(p.contacts_view.editing() && p.contacts_view.draft_save().is_some(), "an unconfirmed change keeps the name");
 }
@@ -461,7 +461,7 @@ fn r8_search_return_after_cancel_discard_save_and_after_a_save_of_every_draft() 
     assert!(p.query.is_empty());
     let i = p.row_by_key(settings::page::CONTACTS, "server.book.rename:work").unwrap();
     p.apply(p.control_id(i), FormValue::Text("Office".into()));
-    let save = p.contacts_write_started();
+    let save = p.contacts_write_started(&editor_save());
     p.contacts_write_finished(&save, "Address books updated.", true, false, false);
     assert_eq!(p.query, "work", "back at the result");
     // Filters: a filter opened from the results and closed unchanged returns to them
@@ -527,4 +527,10 @@ fn r4_keep_editing_refocuses_the_drafts_field() {
     let name = p.form_id(p.row_by_key(settings::page::FOLDERS, settings::TAG_NEW_NAME).unwrap()).unwrap();
     assert_eq!(p.form.focus_id(), Some(name));
     assert!(!p.find_focus);
+}
+
+/// The open contacts editor's own Save, as `contacts_action` gives it (what it names does not
+/// matter to the editor's answer).
+fn editor_save() -> super::contacts::Write {
+    super::contacts::Write::Book(crate::server_settings::BookChange::Create("Family".into()))
 }

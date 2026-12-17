@@ -723,6 +723,16 @@ impl Page {
         Act::Redraw
     }
 
+    /// Calendar `id` was deleted: an editor open on it goes with it, its typing too; an editor
+    /// of any other calendar stays.
+    pub(in crate::ui) fn calendar_forget_deleted(&mut self, id: &str) {
+        if self.calendar.saving.is_some() || !self.calendar.panel.as_ref().is_some_and(|p| p.id == id) { return; }
+        self.calendar.panel = None;
+        self.calendar.error.clear();
+        self.calendar.focus = Some(HEADING.into());
+        self.return_to_search();
+    }
+
     pub(super) fn calendar_cancel_editor(&mut self) -> Act {
         self.calendar_discard_draft();
         self.load();

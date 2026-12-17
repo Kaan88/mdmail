@@ -164,25 +164,28 @@ impl Shell {
     }
 
     /// The delete dialog's answer for folder `id`: deletes it with the subfolders the question
-    /// named (`expected`), refused when the tree has changed since. An open editor stays open.
-    pub(super) fn delete_settings_folder(&mut self, cx: &mut Cx<'_, Msg>, id: String, expected: Vec<String>) {
+    /// named (`expected`), refused when the tree has changed since. An editor of one of those
+    /// folders goes with them; any other stays open.
+    /// `true` when the folders changed here at once (the demo): the folder list is told.
+    pub(super) fn delete_settings_folder(&mut self, id: String, expected: Vec<String>) -> bool {
         let Some(page) = self.settings_page.as_mut().filter(|p| p.folders_view.saving.is_none() && p.tab_id() == settings::page::FOLDERS) else {
             self.status = "The settings changed. Check the item and try again.".as_warning();
-            return;
+            return false;
         };
         let boxes = page.folder_boxes();
-        if folders::subtree_has_role(&boxes, &id) { self.status = "That folder holds a system folder and is not deleted.".as_warning(); return; }
+        if folders::subtree_has_role(&boxes, &id) { self.status = "That folder holds a system folder and is not deleted.".as_warning(); return false; }
         if self.demo {
             mail::patch_mailboxes(|boxes| boxes.retain(|m| !m["id"].as_str().is_some_and(|id| expected.iter().any(|x| x == id))));
-            self.folders_changed(cx);
+            page.forget_deleted_folders(&expected);
             self.refresh_folder_settings();
             self.status = Status::success("Folder deleted");
-            return;
+            return true;
         }
-        if page.waits_for_server() { self.status = page.wait_text().as_info(); return; }
+        if page.waits_for_server() { self.status = page.wait_text().as_info(); return false; }
         let token = std::sync::Arc::new(());
         page.folders_view.saving = Some(token.clone());
-        page.folders_view.deleting = true;
+        page.folders_view.deleting = Some(expected.clone());
+        self.fm.settings_job_words = Some(crate::server_settings::JobWords::DELETE);
         self.settings_folder_job(Box::new(move |c, _| {
             let fresh = c.mailboxes()?;
             let actual = folders::subtree(&fresh, &id);
@@ -192,6 +195,7 @@ impl Shell {
             }
             c.delete_folder_tree(&fresh, &id).map(|_| ())
         }), token);
+        false
     }
 
     fn scan_folder_tags(&mut self, cx: &mut Cx<'_, Msg>) {

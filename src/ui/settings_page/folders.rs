@@ -36,8 +36,9 @@ pub(crate) enum Editor {
 pub(crate) struct View {
     pub(crate) editor: Option<Editor>,
     pub(crate) saving: Option<std::sync::Arc<()>>,
-    /// The write under way is a delete the shared dialog asked about: it ends no editor.
-    pub(crate) deleting: bool,
+    /// The write under way is a delete the shared dialog asked about, with the folders it
+    /// deletes: it ends only an editor of one of them (`forget_deleted_folders`).
+    pub(crate) deleting: Option<Vec<String>>,
     pub(crate) scan: Option<Scan>,
     hex: String,
     original: Option<Editor>,
@@ -217,6 +218,26 @@ impl Page {
         self.load();
         self.focus_folder_control(&return_to);
         true
+    }
+
+    /// Folders `ids` (a folder and its subfolders) were deleted: an editor open on one of them
+    /// (renaming or moving it, or a new subfolder under it) goes with it, its typing too; an
+    /// editor of any other folder or tag stays as it is.
+    pub(crate) fn forget_deleted_folders(&mut self, ids: &[String]) {
+        let gone = |id: &String| ids.contains(id);
+        let affected = match &self.folders_view.editor {
+            Some(Editor::RenameFolder { id, .. } | Editor::Move { id, .. }) => gone(id),
+            Some(Editor::NewFolder { anchor, parent, .. }) => gone(anchor) || gone(parent),
+            _ => false,
+        };
+        if affected { self.close_folders_editor(); }
+    }
+
+    /// Tag `id` was deleted: its open editor goes with it; any other editor stays.
+    pub(crate) fn forget_deleted_tag(&mut self, id: &str) {
+        if matches!(&self.folders_view.editor, Some(Editor::EditTag { id: editing, .. }) if editing == id) {
+            self.close_folders_editor();
+        }
     }
 
     pub(super) fn add_folder_search_rows(&self, rows: &mut Vec<SettingRow>) {

@@ -76,6 +76,15 @@ impl Page {
     }
 }
 
+impl Page {
+    /// A delete the dialog asked about went through on the server: an editor open on the item
+    /// deleted goes with it (a folder's, a tag's and a contacts editor are told by their own
+    /// writes; a template's, a filter's and an address's form by the server job).
+    pub(crate) fn forget_deleted(&mut self, key: &str) {
+        if let Some(id) = key.strip_prefix("server.cal.delete:") { self.calendar_forget_deleted(id); }
+    }
+}
+
 /// The folder ids a folder's delete question saw (its `state`).
 pub(crate) fn folder_subtree(state: Option<&str>) -> Option<Vec<String>> {
     serde_json::from_str(state?).ok()

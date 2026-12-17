@@ -2188,6 +2188,8 @@ pub struct JobWords { pub running: &'static str, pub done: &'static str, pub fai
 
 impl JobWords {
     pub const SAVE: JobWords = JobWords { running: "Saving\u{2026}", done: "Saved.", failed: "Not saved" };
+    /// A delete the shared dialog asked about.
+    pub const DELETE: JobWords = JobWords { running: "Deleting\u{2026}", done: "Deleted.", failed: "Not deleted" };
 
     pub fn of(key: &str) -> JobWords {
         if key.starts_with("server.restore:") {
