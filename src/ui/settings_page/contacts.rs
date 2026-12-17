@@ -421,7 +421,7 @@ impl Page {
         }
         if let Some(editor) = self.contacts_view.editor.take() {
             self.contacts_view.draft.clear();
-            self.return_to_search();
+            self.return_to_search(None);
             self.focus_contact_control(editor.anchor());
             true
         } else {
@@ -570,7 +570,7 @@ impl Page {
                 self.contacts_view.draft.clear();
             }
             self.load();
-            if gone { self.return_to_search(); }
+            if gone { self.return_to_search(None); }
             return;
         }
         let closes = ok || partial;
@@ -581,7 +581,7 @@ impl Page {
         }
         self.load();
         // a saved editor opened from a search returns to its result, as Cancel does
-        if closes && ok { self.return_to_search(); }
+        if closes && ok { self.return_to_search(None); }
     }
 
     fn category_members(&self, k: &crate::server_settings::Cache, name: &str) -> Option<BTreeSet<String>> {

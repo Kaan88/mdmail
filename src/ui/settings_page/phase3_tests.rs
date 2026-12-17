@@ -1537,3 +1537,44 @@ fn typing_one_credentials_name_keeps_the_others_held_reason() {
     assert_eq!(p.footer_held("server.sec.app.create"), Some(why));
     assert_eq!(p.footer_held("server.sec.key.create"), Some(why));
 }
+
+/// The key of the row the keyboard is on.
+fn focused_key(p: &Page) -> Option<String> {
+    p.form.focus_id().and_then(|id| p.form_row_index(id)).and_then(|i| p.rows.get(i)).map(|r| r.key.clone())
+}
+
+/// Review A5: a template or a filter opened from the third of several search results and
+/// closed comes back to the results with the keyboard on that third result (it landed on the
+/// first match); when that result is gone meanwhile, on the first match.
+#[test]
+fn closing_an_editor_opened_from_a_search_focuses_its_own_result() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    cache.lock().unwrap().templates = ["t1", "t2", "t3"].iter().enumerate()
+        .map(|(n, id)| json!({"id": id, "name": format!("Email template {}", n + 1), "subject": "", "body": "Hi"})).collect();
+    let search = |p: &mut Page| { p.find.field_mut().set_text("email template"); p.search("email template"); paint(p); };
+    search(&mut p);
+    let results: Vec<String> = p.rows.iter().filter(|r| r.key.starts_with("server.tpl.edit:")).map(|r| r.key.clone()).collect();
+    assert_eq!(results, ["server.tpl.edit:t1", "server.tpl.edit:t2", "server.tpl.edit:t3"]);
+    let first = focused_key(&p);
+    assert_ne!(first.as_deref(), Some("server.tpl.edit:t3"), "a search focuses its first match: {first:?}");
+    press_local(&mut p, "server.tpl.edit:t3");
+    assert!(p.template_editor_open());
+    press_local(&mut p, composing::CANCEL);
+    paint(&mut p);
+    assert_eq!(p.query, "email template");
+    assert_eq!(focused_key(&p).as_deref(), Some("server.tpl.edit:t3"), "back on the result it was opened from");
+    // Escape on the editor, as its Cancel
+    press_local(&mut p, "server.tpl.edit:t2");
+    let Act::Button(cancel) = p.key(&KeyName::Escape, Mods::default(), None) else { panic!("Escape cancels") };
+    press_local(&mut p, &cancel);
+    paint(&mut p);
+    assert_eq!(focused_key(&p).as_deref(), Some("server.tpl.edit:t2"));
+    // the result gone meanwhile (deleted elsewhere): the first match
+    press_local(&mut p, "server.tpl.edit:t3");
+    cache.lock().unwrap().templates.retain(|t| t["id"] != "t3");
+    press_local(&mut p, composing::CANCEL);
+    paint(&mut p);
+    assert_eq!(focused_key(&p), first, "the first match");
+}

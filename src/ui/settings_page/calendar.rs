@@ -718,7 +718,7 @@ impl Page {
         self.calendar.panel = None;
         self.calendar.error.clear();
         self.calendar.focus = Some(HEADING.into());
-        self.return_to_search();
+        self.return_to_search(None);
     }
 
     pub(super) fn calendar_cancel_editor(&mut self) -> Act {
@@ -734,7 +734,7 @@ impl Page {
         if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { NEW.into() } else { format!("calset:{}", panel.id) });
             self.calendar.error.clear();
-            self.return_to_search();
+            self.return_to_search(None);
         }
     }
 
@@ -969,7 +969,7 @@ impl Page {
             self.calendar.error = error.clone();
         } else if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { NEW.into() } else { format!("calset:{}", panel.id) });
-            self.return_to_search();
+            self.return_to_search(None);
         }
     }
 

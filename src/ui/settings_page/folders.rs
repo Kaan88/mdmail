@@ -225,7 +225,7 @@ impl Page {
         };
         if self.tab_id() == settings::page::FOLDERS { self.pending = None; }
         self.folders_view.hex.clear();
-        self.return_to_search();
+        self.return_to_search(None);
         self.load();
         self.focus_folder_control(&return_to);
         true

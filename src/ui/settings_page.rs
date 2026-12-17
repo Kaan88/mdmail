@@ -1498,8 +1498,9 @@ impl Page {
             self.form.jump_to_category(0);
         }
         self.restore_draft();
-        // a filter or a template opened from a search result: the result shows again
-        if editor_closed { self.return_to_search(); }
+        // a filter or a template opened from a search result: the result shows again, the
+        // keyboard on the one it was opened from
+        if editor_closed { self.return_to_search(opener.clone()); }
         // back from a dedicated editor: the row it was opened from, focused and in view
         if let Some(key) = opener.filter(|_| self.query.is_empty()) { self.reveal_form_control(key); }
     }
@@ -1623,7 +1624,7 @@ impl Page {
             InlineEditorTarget::CloseForm { save, .. } | InlineEditorTarget::ReplaceForm { save, .. } => {
                 if let Some(cache) = &self.srv { crate::server_settings::discard_form(cache, save); }
                 self.load();
-                self.return_to_search();
+                self.return_to_search(None);
             }
             // closing takes the editor and its typing (the search it came from shows again)
             InlineEditorTarget::CloseFolder => { self.close_folders_editor(); }
@@ -1687,7 +1688,7 @@ impl Page {
     /// The editor opened from a search result closed (Cancel, Discard or a Save that went
     /// through): the result shows again, unless another search was typed meanwhile or another
     /// page is shown. During a save of every draft it waits for the save's end (`end_save`).
-    pub(super) fn return_to_search(&mut self) {
+    pub(super) fn return_to_search(&mut self, opener: Option<String>) {
         if self.save_run.is_some() { return; }
         let Some((q, page)) = self.search_return.take() else { return };
         if !self.query.is_empty() || page != self.tab_id() { return; }
@@ -1696,6 +1697,12 @@ impl Page {
         self.search(&q);
         // the result is on the page the editor was on
         if self.tab != tab && self.shown.contains(&tab) { self.open(tab); }
+        // the keyboard on the result the editor was opened from, by its key, while the results
+        // still show it (the first match otherwise, as a search does)
+        if let Some(key) = opener.filter(|key| self.rows.iter().any(|r| r.key == *key)) {
+            self.reveal_match = false;
+            self.reveal_form_control(key);
+        }
     }
 
     /// Discards every unsaved edit (the asked Discard, or an account change).
@@ -1798,7 +1805,11 @@ impl Page {
         self.load();
         // the search an editor came from: back once that editor closed in this save
         self.search_return = run.search_return;
-        if self.search_return.as_ref().is_some_and(|(_, page)| !self.editor_open_on(page)) { self.return_to_search(); }
+        if self.search_return.as_ref().is_some_and(|(_, page)| !self.editor_open_on(page)) {
+            // the row the closed editor was opened from (its reload above asked for it)
+            let opener = self.security_focus.take();
+            self.return_to_search(opener);
+        }
     }
 
     /// Whether page `page`'s inline editor (folder or tag, address book, calendar, filter) is open.
