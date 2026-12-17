@@ -71,6 +71,31 @@ pub(crate) fn test_gfx() -> mdshared_ui::gfx::Gfx {
     }
 }
 
+/// The pages' test fixtures for the window's tests, which drive keys through its dispatcher.
+#[cfg(test)]
+pub(crate) mod test_pages {
+    use super::*;
+
+    /// Page `tab_id` with the shared fixture account's settings.
+    pub(crate) fn page(tab_id: &str) -> Page { super::tests::white_boxes_fixture_page(tab_id) }
+
+    /// Lays `p` out as the window does (focus and the menus' anchors need its rows placed).
+    pub(crate) fn lay_out(p: &mut Page) {
+        let mut gfx = test_gfx();
+        super::window_tests::draw_in_window(p, &mut gfx, 1280, 800, false, &Metrics::DEFAULT);
+    }
+
+    /// The page with form `name` of `phase3_tests::ENDED_FORMS` open.
+    pub(crate) fn ended_form(name: &str) -> Page { super::phase3_tests::open_ended_form(name) }
+
+    /// Focuses row `key` of `p` (laid out first).
+    pub(crate) fn focus(p: &mut Page, key: &str) {
+        lay_out(p);
+        let i = p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{}: no row {key}", p.tab_id()));
+        assert!(p.form.focus_row(p.control_id(i)), "{key}: focusable");
+    }
+}
+
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
 pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
 

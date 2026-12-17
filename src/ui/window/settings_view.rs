@@ -20,6 +20,41 @@ fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool, editor_o
     *name == KeyName::Escape && !status.is_empty() && !popup_open && !editor_open
 }
 
+/// The automation's `settings press N|KEY`: the row and the control (`None`: the row's one) it
+/// presses. An AI connection's test key is its Test button; a copy key its row's copy control;
+/// a form's commit key its footer's commit, and its Cancel key (the Cancel row the footer took
+/// in) its footer's Cancel, as the pointer presses them (the middle of a footer's two buttons
+/// is neither).
+fn probe_press_target(page: &Page, arg: &str) -> Option<(usize, Option<mdshared_ui::settings::Slot>)> {
+    use mdshared_ui::settings::Slot;
+    if let Some(i) = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg)) { return Some((i, Some(Slot::Button))); }
+    let copy = page.security_copy_control(arg).or_else(|| {
+        if arg != "server.vacation.forwardSave" { return None; }
+        let index = page.row_by_key(page.tab_id(), "server.vacation.forwardSave")?;
+        (page.rows[index].kind == "vacation-forward-save")
+            .then(|| page.row_by_key(page.tab_id(), "server.vacation.forwardTo").map(|i| (i, Slot::Button))).flatten()
+    });
+    if let Some((i, slot)) = copy { return Some((i, Some(slot))); }
+    let i = arg.parse::<usize>().ok().or_else(|| page.rows.iter().position(|r| r.key == arg));
+    let Some(i) = i else { return page.footer_with_cancel(arg).map(|i| (i, Some(Slot::Cancel))) };
+    let footer = page.rows.get(i).is_some_and(|r| page.footer_with_commit(&r.key));
+    Some((i, footer.then_some(Slot::Button)))
+}
+
+/// What a key on the Settings page comes to ([`Shell::settings_key`]).
+pub(super) enum SettingsKey {
+    /// Not the page's: the window has it.
+    Window,
+    /// Taken, nothing to draw.
+    Taken,
+    /// Taken: draw the window again (`true`) or the content.
+    Redraw(bool),
+    /// A text row's edit menu, at a window point.
+    EditMenu(Vec<Item<mdshared_ui::textarea::MenuAction>>, (f32, f32)),
+    /// The page's answer.
+    Act(Act),
+}
+
 /// The settings that change how a message list row reads: a change builds the rows again.
 const LIST_KEYS: [&str; 11] = [
     "groupListByDate", "showPreview", "dateFormat", "dateLocale", "timeFormat", "showTagChips", "showAttachmentChips",
@@ -1338,37 +1373,29 @@ impl Shell {
         if changed { page.load(); cx.request_redraw_all(); }
     }
 
-    /// A filter's ⋯ menu, under its button (`Page::filter_menu`): Move up, Move down, then the
-    /// red Delete filter… last.
-    fn settings_filter_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == crate::settings::page::FILTERS) else { return };
-        let Some(anchor) = page.filter_more_anchor(id) else { return };
-        let items: Vec<MarkedItem<Pick>> = page.filter_menu(id).into_iter().map(|(key, label, icon, enabled, danger)| {
+    /// A filter's or a calendar's ⋯ menu for its `MORE` press `key`, under its button: a
+    /// filter's Move up, Move down, then the red Delete filter… (`Page::filter_menu`); a
+    /// calendar's Default reminders…, Change colour…, Set as default, Move up, Move down,
+    /// then the red Delete calendar… last (`Page::calendar_menu`). `false` when `key` is no
+    /// such press or its row is gone.
+    pub(super) fn settings_row_menu(&mut self, key: &str, high_contrast: bool) -> bool {
+        let Some(page) = self.settings_page.as_ref() else { return false };
+        let (menu, anchor) = if let Some(id) = key.strip_prefix(sp::filters::MORE).filter(|_| page.tab_id() == crate::settings::page::FILTERS) {
+            (page.filter_menu(id), page.filter_more_anchor(id))
+        } else if let Some(id) = key.strip_prefix(sp::calendar::MORE).filter(|_| page.tab_id() == crate::settings::page::CALENDAR) {
+            (page.calendar_menu(id), page.calendar_more_anchor(id))
+        } else { return false };
+        let Some(anchor) = anchor else { return false };
+        let items: Vec<MarkedItem<Pick>> = menu.into_iter().map(|(key, label, icon, enabled, danger)| {
             let item = Item::new(Pick::SettingsKey(key), label).icon(icon).enabled(enabled);
             if danger { item.sep().danger() } else { item.into() }
         }).collect();
-        self.open_settings_row_menu(cx, items, anchor);
-    }
-
-    /// A calendar's ⋯ menu, under its button (`Page::calendar_menu`): Default reminders…, Change
-    /// colour…, Set as default, Move up, Move down, then the red Delete calendar… last.
-    fn settings_calendar_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == crate::settings::page::CALENDAR) else { return };
-        let Some(anchor) = page.calendar_more_anchor(id) else { return };
-        let items: Vec<MarkedItem<Pick>> = page.calendar_menu(id).into_iter().map(|(key, label, icon, enabled, danger)| {
-            let item = Item::new(Pick::SettingsKey(key), label).icon(icon).enabled(enabled);
-            if danger { item.sep().danger() } else { item.into() }
-        }).collect();
-        self.open_settings_row_menu(cx, items, anchor);
-    }
-
-    /// Opens a Settings row's ⋯ menu under `anchor` (window pixels), its right edge on the button's.
-    fn open_settings_row_menu(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<MarkedItem<Pick>>, anchor: mdshared_ui::gfx::Rect) {
-        if items.is_empty() { return; }
+        if items.is_empty() { return false; }
+        // its right edge on the button's
         let mut menu = Menu::new_marked(items, anchor.right(), anchor.bottom() + 4.0, true).around(anchor);
-        menu.set_high_contrast(cx.high_contrast());
+        menu.set_high_contrast(high_contrast);
         self.menu = Some(menu.into());
-        cx.request_redraw_all();
+        true
     }
 
     /// An item of a Settings row's ⋯ menu: its key pressed, as a row's button (a delete asks
@@ -1526,8 +1553,9 @@ impl Shell {
                 cx.request_redraw_all();
             }
             k if let Some(id) = k.strip_prefix("tag.menu:") => self.settings_tag_menu(cx, id),
-            k if let Some(id) = k.strip_prefix(sp::filters::MORE) => self.settings_filter_menu(cx, id),
-            k if let Some(id) = k.strip_prefix(sp::calendar::MORE) => self.settings_calendar_menu(cx, id),
+            k if k.starts_with(sp::filters::MORE) || k.starts_with(sp::calendar::MORE) => {
+                if self.settings_row_menu(k, cx.high_contrast()) { cx.request_redraw_all(); }
+            }
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
                 let (draft, login) = (draft.to_owned(), login.to_owned());
@@ -2194,16 +2222,6 @@ impl Shell {
         if let Event::Press { x, y, .. } = *event {
             if ours(x, y) { page.find_focus = false; }
         }
-        // Shift+F10 on a text row: its edit menu, under the row
-        if let Event::Key(ref k) = *event {
-            if keyed && k.name == Some(KeyName::F(10)) && k.mods.shift && !k.mods.ctrl && !k.mods.alt {
-                let anchor = page.edit_menu_anchor().map(|r| page.window_rect(r));
-                if let (Some(items), Some(r)) = (page.edit_menu(None), anchor) {
-                    self.open_edit_menu(cx, items, (r.x + 8.0, r.bottom()));
-                    return true;
-                }
-            }
-        }
         // the text rows' presses, drags and releases go the shaped route (caret where the pointer is)
         let (now, mods, scale) = (cx.now(), cx.mods(), cx.scale() * zoom);
         let act = match *event {
@@ -2272,19 +2290,19 @@ impl Shell {
                 return true;
             }
             // keys only while the keyboard is on the page (not on the rail, the tree or the search)
-            Event::Key(ref k) if self.focus.focused() == Some(Fid::Settings) => {
-                let Some(name) = k.name.clone() else { return false };
-                let combo_key = page.combo_activation_key(&name, k.mods);
-                // Leave the other function keys with the window.
-                if matches!(name, KeyName::F(_)) && !combo_key { return false; }
-                if name == KeyName::Escape && page.cancel_filter_drag() {
-                    cx.request_redraw(content);
+            Event::Key(ref k) if keyed => match self.settings_key(k) {
+                SettingsKey::Window => return false,
+                SettingsKey::Taken => return true,
+                SettingsKey::Redraw(all) => {
+                    if all { cx.request_redraw_all() } else { cx.request_redraw(content) }
                     return true;
                 }
-                if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open(), page.dedicated_editor_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
-                if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
-                page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat)
-            }
+                SettingsKey::EditMenu(items, at) => {
+                    self.open_edit_menu(cx, items, at);
+                    return true;
+                }
+                SettingsKey::Act(a) => a,
+            },
             Event::Text(ref t) if self.focus.focused() == Some(Fid::Settings) => {
                 let Some(c) = t.chars().next() else { return true };
                 page.key_with_repeat(&KeyName::Char(c), Mods::default(), Some(t), false)
@@ -2294,6 +2312,34 @@ impl Shell {
         if act == Act::Unused { return false; }
         self.settings_act(cx, act);
         true
+    }
+
+    /// A key while the keyboard is on the page (not on the rail, the tree or the search): what
+    /// the window does with it. Shift+F10 (and the Menu key, which the window turns into it) on
+    /// a text row opens its edit menu; elsewhere it goes to the page, which opens a focused
+    /// filter's or calendar's ⋯ menu (`Act::Button` of its `MORE` key). The other function
+    /// keys stay with the window.
+    pub(super) fn settings_key(&mut self, k: &KeyPress) -> SettingsKey {
+        let Some(page) = self.settings_page.as_mut() else { return SettingsKey::Window };
+        let Some(name) = k.name.clone() else { return SettingsKey::Window };
+        let menu_key = super::is_shift_f10(k);
+        // Shift+F10 on a text row: its edit menu, under the row
+        if menu_key {
+            let anchor = page.edit_menu_anchor().map(|r| page.window_rect(r));
+            if let (Some(items), Some(r)) = (page.edit_menu(None), anchor) {
+                return SettingsKey::EditMenu(items, (r.x + 8.0, r.bottom()));
+            }
+        }
+        let combo_key = page.combo_activation_key(&name, k.mods);
+        // Leave the other function keys with the window.
+        if matches!(name, KeyName::F(_)) && !combo_key && !menu_key { return SettingsKey::Window; }
+        if name == KeyName::Escape && page.cancel_filter_drag() { return SettingsKey::Redraw(false); }
+        if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open(), page.dedicated_editor_open()) {
+            self.status.clear();
+            return SettingsKey::Redraw(true);
+        }
+        if k.repeat && (combo_key || page.repeats_activation(&name)) { return SettingsKey::Taken; }
+        SettingsKey::Act(page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat))
     }
 
     /// What the page did without the window hearing it (a search or a page change flushed a
@@ -2428,14 +2474,7 @@ impl Shell {
             // presses the row's control where it is drawn (after a frame); folder controls
             // also accept their key so a probe does not depend on the account's folder order
             "press" => {
-                let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg));
-                let copy = page.security_copy_control(arg).or_else(|| {
-                    if arg != "server.vacation.forwardSave" { return None; }
-                    let index = page.row_by_key(page.tab_id(), "server.vacation.forwardSave")?;
-                    (page.rows[index].kind == "vacation-forward-save")
-                        .then(|| page.row_by_key(page.tab_id(), "server.vacation.forwardTo").map(|i| (i, mdshared_ui::settings::Slot::Button))).flatten()
-                });
-                let Some(i) = test_key.or_else(|| copy.map(|(i, _)| i)).or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
+                let Some((i, slot)) = probe_press_target(page, arg) else {
                     return "usage: settings press N|KEY".into();
                 };
                 // an address row: its Edit button (a tag's card: its Edit)
@@ -2444,7 +2483,6 @@ impl Shell {
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
                 }
-                let slot = test_key.map(|_| mdshared_ui::settings::Slot::Button).or_else(|| copy.map(|(_, slot)| slot));
                 // a control out of view is scrolled to first, as nav does: only a drawn one is pressed
                 let Some(r) = page.control_rect_of(i, slot) else {
                     if page.reveal_control_of(i, slot) {
@@ -2729,6 +2767,90 @@ mod tests {
         let manage = include_str!("settings_view.rs").split("fn manage_accounts(").nth(1).unwrap().split("\n    }").next().unwrap();
         assert!(manage.find("add_account_back").is_some_and(|end| end < manage.find("open_settings").unwrap()));
         assert!(manage.contains("repair_login"));
+    }
+
+    /// A shell in Settings showing `page`, the keyboard on it.
+    fn shell_showing(page: super::sp::Page) -> super::Shell {
+        use super::*;
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.settings_page = Some(page);
+        sh.view = RailItem::Settings;
+        sh.focus.focus(Fid::Settings);
+        sh
+    }
+
+    /// The labels of the window's open menu.
+    fn menu_labels(sh: &super::Shell) -> Vec<String> {
+        sh.menu.as_ref().expect("a menu is open").root().items.iter().map(|i| i.label.replace('&', "")).collect()
+    }
+
+    /// Review blocker: on a focused filter or calendar card Shift+F10, and the Menu key the
+    /// window turns into it, reach the page through the window's key dispatcher and open the
+    /// row's ⋯ menu (the window kept every function key that was not a combo's, so both did
+    /// nothing).
+    #[test]
+    fn shift_f10_and_the_menu_key_open_a_focused_filter_or_calendar_cards_menu() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let shift_f10 = KeyPress { name: Some(KeyName::F(10)), mods: Mods { shift: true, ..Mods::default() }, text: None, repeat: false };
+        let Event::Key(menu_key) = super::super::menu_key_as_shift_f10(Event::MenuKey { mods: Mods::default(), repeat: false }) else { panic!("not a key") };
+        let mut filters = sp::test_pages::page(settings::page::FILTERS);
+        sp::test_pages::lay_out(&mut filters);
+        let rule = filters.rows.iter().find(|r| r.kind == "rule").map(|r| r.key.clone()).expect("a filter card");
+        let filter_menu = ["Move up", "Move down", "Delete filter\u{2026}"];
+        let calendar_menu = ["Default reminders\u{2026}", "Change colour\u{2026}", "Set as default", "Move up", "Move down", "Delete calendar\u{2026}"];
+        for (page_id, card, labels) in [(settings::page::FILTERS, rule.as_str(), &filter_menu[..]), (settings::page::CALENDAR, "calset:b", &calendar_menu[..])] {
+            for (what, key) in [("Shift+F10", &shift_f10), ("the Menu key", &menu_key)] {
+                let mut page = sp::test_pages::page(page_id);
+                sp::test_pages::focus(&mut page, card);
+                let mut sh = shell_showing(page);
+                let SettingsKey::Act(act) = sh.settings_key(key) else { panic!("{page_id} {what}: the window kept the key") };
+                let Act::Button(more) = act else { panic!("{page_id} {what}: {act:?}") };
+                assert!(sh.menu.is_none());
+                assert!(sh.settings_row_menu(&more, false), "{page_id} {what}: {more} opens the row's menu");
+                assert_eq!(menu_labels(&sh), labels, "{page_id} {what}");
+                // a held key opens it once
+                let mut held = key.clone();
+                held.repeat = true;
+                assert!(!matches!(sh.settings_key(&held), SettingsKey::Act(Act::Button(_)) | SettingsKey::Window), "{page_id} {what}: held");
+            }
+        }
+    }
+
+    /// The automation's `settings press KEY` on a form: its commit key presses the footer's
+    /// commit and its Cancel key the footer's Cancel, as the pointer does (windows_shell: the
+    /// Cancel keys were no rows any more, and a commit's press landed between its footer's two
+    /// buttons, pressing nothing).
+    #[test]
+    fn the_automations_press_reaches_a_footers_commit_and_its_cancel_by_their_keys() {
+        use super::*;
+        use crate::ui::settings_page::folders::Editor;
+        let _scope = settings::CacheScope::new();
+        let press = |page: &mut Page, key: &str| -> Act {
+            // laid out as the window shows it (a long help adds rows)
+            sp::test_pages::lay_out(page);
+            let (i, slot) = probe_press_target(page, key).unwrap_or_else(|| panic!("{key}: no target"));
+            if page.control_rect_of(i, slot).is_none() {
+                assert!(page.reveal_control_of(i, slot), "{key}: scrolled to");
+                sp::test_pages::lay_out(page);
+            }
+            let r = page.control_rect_of(i, slot).unwrap_or_else(|| panic!("{key}: drawn"));
+            let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
+            let b = page.release(r.cx(), r.cy());
+            if matches!(b, Act::None | Act::Redraw) { a } else { b }
+        };
+        for (form, key) in [("filter", "server.rule.close"), ("filter", "server.rule.save"), ("masked address", "server.masked.cancel"),
+            ("app password", "server.sec.app.cancel"), ("address", "server.ident.cancel")] {
+            let mut page = sp::test_pages::ended_form(form);
+            assert_eq!(press(&mut page, key), Act::Button(key.into()), "{form}: {key}");
+        }
+        // a folder's or a tag's Save: its footer's commit
+        let mut page = sp::test_pages::page(settings::page::FOLDERS);
+        assert!(page.folders_editor(Editor::RenameFolder { id: "p".into(), name: "Projects".into() }, "server.folder.rename:p"));
+        page.load();
+        assert_eq!(press(&mut page, sp::folders::SAVE), Act::Button(sp::folders::SAVE.into()));
+        assert!(probe_press_target(&page, "no.such.key").is_none(), "an unknown key is the usage");
     }
 
     /// A shell in Settings on Out of office, the reply read into the server cache.

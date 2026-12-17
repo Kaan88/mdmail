@@ -92,6 +92,16 @@ impl Page {
         self.footers.iter().find(|f| f.commit == key)
     }
 
+    /// The row of the footer whose Cancel presses `cancel` (the Cancel row's key it took in):
+    /// the automation's `settings press` of a Cancel key presses that footer's Cancel.
+    pub(in crate::ui) fn footer_with_cancel(&self, cancel: &str) -> Option<usize> {
+        let f = self.footers.iter().find(|f| !cancel.is_empty() && f.cancel == cancel)?;
+        self.rows.iter().position(|r| r.key == f.commit)
+    }
+
+    /// Whether row `key` is a footer's commit row.
+    pub(in crate::ui) fn footer_with_commit(&self, key: &str) -> bool { self.footer_of(key).is_some() }
+
     /// The controls of footer row `row`: its Cancel, then its commit's caption (short where the
     /// whole one did not fit: [`fit_footers`](Self::fit_footers)).
     pub(super) fn footer_controls(&self, row: &SettingRow) -> Option<RowControls> {
