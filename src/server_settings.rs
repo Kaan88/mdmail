@@ -298,7 +298,56 @@ pub fn form_replaced_by(cache: &Shared, key: &str) -> Option<(&'static str, &'st
     if key == "server.masked.cancel" && masked_create_unsaved(&k) {
         return Some((crate::settings::page::SECURITY, MASKED_CREATE));
     }
+    // a typed New app password or New API key: its Cancel asks, as the masked address's does
+    for (kind, cancel, save) in CREDENTIAL_FORMS {
+        if key == cancel && crate::security::credential_changed(&k.sec, kind) {
+            return Some((crate::settings::page::SECURITY, save));
+        }
+    }
     None
+}
+
+/// The New app password and New API key forms: their kind, Cancel and Create.
+const CREDENTIAL_FORMS: [(crate::security::Kind, &str, &str); 2] = [
+    (crate::security::Kind::AppPassword, "server.sec.app.cancel", "server.sec.app.create"),
+    (crate::security::Kind::ApiKey, "server.sec.key.cancel", "server.sec.key.create"),
+];
+
+/// The discard-only form (`security::DISCARD_ONLY`: the password change, two-step sign-in,
+/// turning on encryption at rest) whose typing pressing `key` would drop: its Cancel, Set up
+/// two-step sign-in again (a new secret, the fields cleared), another key picked for
+/// encryption (its choices cleared). `None` when it is unchanged, or `key` drops nothing.
+/// Asked Discard / Keep editing, never Save: a generic Save must not change a password or
+/// turn on encryption.
+pub fn discard_only_replaced_by(cache: &Shared, key: &str) -> Option<&'static str> {
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let form = match key {
+        "server.sec.pw.cancel" => "server.sec.pw.change",
+        "server.sec.totp.cancel" | "server.sec.totp.start" => "server.sec.totp.confirm",
+        "server.sec.enc.cancel" => "server.sec.enc.enable",
+        _ if key.starts_with("server.sec.enc.pick:") => "server.sec.enc.enable",
+        _ => return None,
+    };
+    crate::security::discard_only_changed(&k.sec, form).then_some(form)
+}
+
+/// The first discard-only form that is changed (leaving Settings or quitting asks about it
+/// with Discard / Keep editing: none of them is ever in [`unsaved_forms`], whose Save the
+/// leave question presses).
+pub fn discard_only_unsaved(cache: &Shared) -> Option<&'static str> {
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    crate::security::DISCARD_ONLY.into_iter().find(|form| crate::security::discard_only_changed(&k.sec, form))
+}
+
+/// The asked Discard of discard-only form `form`: closed, what was typed cleared.
+pub fn discard_only_form(cache: &Shared, form: &str) {
+    crate::security::discard_only(&mut cache.lock().unwrap_or_else(|e| e.into_inner()).sec, form);
+}
+
+/// The words of the discard question of form `form`: its title, its text and the field the
+/// keyboard goes back to on Keep editing.
+pub fn discard_only_words(cache: &Shared, form: &str) -> (&'static str, &'static str, &'static str) {
+    crate::security::discard_only_words(&cache.lock().unwrap_or_else(|e| e.into_inner()).sec, form)
 }
 
 /// Whether the press [`form_replaced_by`] asks about closes its form (a Cancel, the open masked
@@ -2400,8 +2449,10 @@ pub struct UnsavedForm { pub page: &'static str, pub save: &'static str, pub lab
 
 /// What the server pages hold that their own Save has not sent yet: the out-of-office message
 /// (subject and text), a reply change not written, a typed forwarding address, the address
-/// form and the email template form. Only what the cache holds for the account shown;
-/// a form whose save is on its way is not counted.
+/// form, the email template form, a masked address's description or a new one, and a typed
+/// New app password or New API key. Only what the cache holds for the account shown; a form
+/// whose save is on its way is not counted. The password change, two-step sign-in and turning
+/// on encryption are never here: no generic Save may commit them ([`discard_only_unsaved`]).
 pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = vec![];
@@ -2410,8 +2461,13 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     }
     if vac_current(&k) && vacation_draft_dirty(&k) {
         // the reply switched while the message was typed: its Save confirms both, as on the page
-        let save = if vac_switch_pending(&k) { "server.vacation.saveAndSwitch" } else { "server.vacation.saveMessage" };
-        out.push(UnsavedForm { page: crate::settings::page::VACATION, save, label: "Out-of-office message" });
+        // (the leave question's list then names the turn on or off its Save sends too)
+        let (save, label) = match k.vac_message_switch.filter(|_| vac_switch_pending(&k)) {
+            Some(true) => ("server.vacation.saveAndSwitch", "Out-of-office message and turning the reply on"),
+            Some(false) => ("server.vacation.saveAndSwitch", "Out-of-office message and turning the reply off"),
+            None => ("server.vacation.saveMessage", "Out-of-office message"),
+        };
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save, label });
     } else if vac_current(&k) && k.vac_reply_dirty && k.vac_reply_waits {
         // a reply change not written (refused, or its write failed): written again with the rest
         out.push(UnsavedForm { page: crate::settings::page::VACATION, save: "server.vacation.retry", label: "Automatic reply" });
@@ -2434,6 +2490,11 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if masked_create_unsaved(&k) {
         out.push(UnsavedForm { page: crate::settings::page::SECURITY, save: MASKED_CREATE, label: "New masked address" });
     }
+    for ((kind, _, save), label) in CREDENTIAL_FORMS.into_iter().zip(["New app password", "New API key"]) {
+        if crate::security::credential_changed(&k.sec, kind) {
+            out.push(UnsavedForm { page: crate::settings::page::SECURITY, save, label });
+        }
+    }
     out
 }
 
@@ -2454,7 +2515,9 @@ pub fn discard_form(cache: &Shared, save: &str) {
         }
         MASKED_SAVE => discard_masked_desc(&mut k),
         MASKED_CREATE => discard_masked_create(&mut k),
-        _ => {}
+        _ => if let Some((kind, _, _)) = CREDENTIAL_FORMS.into_iter().find(|(_, _, create)| *create == save) {
+            crate::security::discard_credential(&mut k.sec, kind);
+        },
     }
 }
 
@@ -2485,6 +2548,9 @@ pub fn discard_unsaved(cache: &Shared) {
     }
     discard_masked_desc(&mut k);
     discard_masked_create(&mut k);
+    for (kind, _, _) in CREDENTIAL_FORMS {
+        if crate::security::credential_changed(&k.sec, kind) { crate::security::discard_credential(&mut k.sec, kind); }
+    }
 }
 
 fn edit_vacation_message(k: &mut Cache, field: &str, text: &str) {

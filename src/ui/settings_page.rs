@@ -95,6 +95,13 @@ pub(crate) mod test_pages {
         assert!(p.form.focus_row(p.control_id(i)), "{key}: focusable");
     }
 
+    /// The key of the row the keyboard is on, `p` laid out first (a control asked to be focused
+    /// is focused by its layout).
+    pub(crate) fn focused_key(p: &mut Page) -> Option<String> {
+        lay_out(p);
+        p.form.focus_id().and_then(|id| p.form_row_index(id)).and_then(|i| p.rows.get(i)).map(|r| r.key.clone())
+    }
+
     /// Every form of `phase3_tests::ENDED_FORMS`: its name, its commit's key and its Cancel's.
     pub(crate) fn ended_forms() -> Vec<(&'static str, &'static str, &'static str)> {
         super::phase3_tests::ENDED_FORMS.iter().map(|f| (f.name, f.commit, f.cancel)).collect()
@@ -1676,6 +1683,34 @@ impl Page {
         let (page, save) = crate::server_settings::form_replaced_by(cache, key)?;
         let closes = crate::server_settings::press_closes_form(cache, key);
         (page == self.tab_id()).then(|| InlineEditorTarget::ReplaceForm { page, save, then: key.to_string(), closes })
+    }
+
+    /// A press on Password & sign-in that would drop a changed password change, two-step
+    /// form or encryption choice (its Cancel, Escape's Cancel, a new setup, another key
+    /// picked): the form, asked Discard / Keep editing first (never Save).
+    pub(in crate::ui) fn form_discard_only(&self, key: &str) -> Option<&'static str> {
+        if self.tab_id() != settings::page::SECURITY { return None; }
+        crate::server_settings::discard_only_replaced_by(self.srv.as_ref()?, key)
+    }
+
+    /// The first changed discard-only form (leaving Settings asks about it first).
+    pub(in crate::ui) fn discard_only_unsaved(&self) -> Option<&'static str> {
+        crate::server_settings::discard_only_unsaved(self.srv.as_ref()?)
+    }
+
+    /// Keep editing a discard-only form: its page shown, the keyboard back in the field typed
+    /// in last when it is one of the form's, else in `field`, its first.
+    pub(in crate::ui) fn refocus_form(&mut self, field: &str) {
+        self.find_focus = false;
+        self.press.cancel();
+        if self.tab_id() != settings::page::SECURITY {
+            self.open_id(settings::page::SECURITY);
+        }
+        let prefix = field.rsplit_once('.').map_or(field, |(p, _)| p);
+        let last = self.last_text.clone().filter(|(page, key)| page == settings::page::SECURITY
+            && key.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'))).map(|(_, key)| key);
+        self.load();
+        self.reveal_form_control(last.unwrap_or_else(|| field.to_string()));
     }
 
     /// Escape, Cancel or × on the multi-line editor: a changed text asks Save / Discard / Cancel

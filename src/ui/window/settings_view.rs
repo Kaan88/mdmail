@@ -359,6 +359,16 @@ impl Shell {
         if !anywhere && self.view != RailItem::Settings { return true; }
         // a field typed into and not left yet (an AI connection's name) is part of the form
         self.settings_commit_typing();
+        // a changed password change, two-step form or encryption choice is never saved on the
+        // way out: Discard / Keep editing first, one form at a time (its Discard comes back here)
+        if let Some(form) = self.settings_page.as_ref().and_then(Page::discard_only_unsaved) {
+            if self.fm.ask.is_some() {
+                self.status = "Answer the open question first; your Settings changes are not saved yet.".as_warning();
+            } else {
+                self.ask_settings_discard(form, "", Some((then, anywhere)));
+            }
+            return false;
+        }
         // every draft is asked about on leaving Settings, the inline ones too (a new folder,
         // calendar or address book); moving between Settings pages never asks
         if !self.settings_page.as_ref().is_some_and(Page::has_unsaved) { return true; }
@@ -420,7 +430,104 @@ impl Shell {
     pub(super) fn settings_quit_asks(&mut self) -> bool {
         self.settings_drop_foreign_drafts();
         self.settings_commit_typing();
-        self.settings_page.as_ref().is_some_and(|p| p.has_unsaved())
+        self.settings_page.as_ref().is_some_and(|p| p.has_unsaved() || p.discard_only_unsaved().is_some())
+    }
+
+    /// A press that would drop typing in a form asks first (`true` when it asked): Cancel or
+    /// Escape on a changed password change, two-step form or encryption choice (or a new setup,
+    /// another key picked) asks Discard / Keep editing, never Save; Use template (its button
+    /// or Ctrl+S) over a message with edits not saved asks Replace / Cancel, the picker kept
+    /// open until the answer; Cancel on a changed address, template, masked address, app
+    /// password or API key, or opening another one, asks Save / Discard / Cancel, as
+    /// everywhere. The press goes on after the answer.
+    pub(super) fn ask_settings_form(&mut self, key: &str) -> bool {
+        if let Some(form) = self.settings_page.as_ref().and_then(|p| p.form_discard_only(key)) {
+            self.ask_settings_discard(form, key, None);
+            return true;
+        }
+        if key == "server.vacation.useTemplate" && self.settings_page.as_ref().is_some_and(Page::vacation_message_changed) {
+            let (account, epoch) = { let cache = self.settings_cache(); let k = cache.lock().unwrap_or_else(|e| e.into_inner()); (k.vac_account.clone(), k.vac_epoch) };
+            if let Some(p) = self.settings_page.as_mut() { p.vacation_keep_picker(); }
+            self.menu = None;
+            self.ask_open(super::folder_menu::Ask::VacationReplace { account, epoch });
+            return true;
+        }
+        if let Some(target) = self.settings_page.as_ref().and_then(|p| p.form_replacing(key)) {
+            self.ask_replace_settings_editor(target);
+            return true;
+        }
+        false
+    }
+
+    /// The server pages' cache the Settings page shows (the demo's own, else the session's).
+    pub(super) fn settings_cache(&self) -> crate::server_settings::Shared {
+        self.settings_page.as_ref().and_then(|p| p.srv.clone()).unwrap_or_else(|| self.srv.clone())
+    }
+
+    /// Closing or replacing a changed form no generic Save may commit (the password change,
+    /// two-step sign-in, turning on encryption at rest) asks Discard / Keep editing, Keep
+    /// editing first and focused; its Discard goes on with the press `key`, or with `leave`.
+    pub(super) fn ask_settings_discard(&mut self, form: &'static str, key: &str, leave: Option<(SettingsLeave, bool)>) {
+        let epoch = self.settings_cache().lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
+        self.menu = None;
+        self.ask_open(super::folder_menu::Ask::SettingsDiscard { key: key.into(), form, leave, epoch });
+    }
+
+    /// [`answer_settings_discard`](Self::answer_settings_discard) without the window: Discard
+    /// (`discard`) clears and closes the form and answers what goes on (the press asked about,
+    /// or the leave); Keep editing puts the keyboard back in the form (a quit stays).
+    pub(super) fn settings_discard_answered(&mut self, key: &str, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64, discard: bool) -> DiscardNext {
+        let cache = self.settings_cache();
+        let same = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch;
+        if !discard || !same {
+            if leave.as_ref().is_some_and(|(then, _)| then.ends_app()) { self.settings_quit_stays(); }
+            if !same {
+                self.status = "The account changed: nothing was discarded.".as_warning();
+            } else if self.view == RailItem::Settings {
+                self.focus.focus(Fid::Settings);
+                let (_, _, field) = crate::server_settings::discard_only_words(&cache, form);
+                if let Some(p) = self.settings_page.as_mut() { p.refocus_form(field); }
+            }
+            return DiscardNext::Nothing;
+        }
+        crate::server_settings::discard_only_form(&cache, form);
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        match leave {
+            Some((then, anywhere)) => DiscardNext::Leave(then, anywhere),
+            None => DiscardNext::Press(key.to_string()),
+        }
+    }
+
+    /// The discard question's answer: Discard goes on with the press or the leave that asked
+    /// (a leave asks again about what else is unsaved, by its own question).
+    pub(super) fn answer_settings_discard(&mut self, cx: &mut Cx<'_, Msg>, key: &str, form: &'static str, leave: Option<(SettingsLeave, bool)>, epoch: u64, discard: bool) {
+        match self.settings_discard_answered(key, form, leave, epoch, discard) {
+            DiscardNext::Press(key) => self.settings_button(cx, &key),
+            DiscardNext::Leave(then, anywhere) => {
+                let go = if then.ends_app() { self.settings_ready_to_end(cx, then.clone()) } else { self.settings_may_leave(then.clone(), anywhere) };
+                if go { self.settings_continue(cx, then); }
+            }
+            DiscardNext::Nothing => {}
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Out of office's Use template answered Replace: the template fills the message, if the
+    /// reply is still the one asked about (`account`, `epoch`). True when it did.
+    pub(super) fn vacation_replace_confirmed(&mut self, account: &str, epoch: u64) -> bool {
+        let cache = self.settings_cache();
+        let same = {
+            let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            k.vac_account == account && k.vac_epoch == epoch && crate::server_settings::vac_current(&k)
+        };
+        if !same || self.view != RailItem::Settings {
+            self.status = "The out-of-office reply was read again. Choose the template again.".as_warning();
+            return false;
+        }
+        if let Some(p) = self.settings_page.as_mut() { p.vacation_template_replaced(); }
+        let _ = crate::server_settings::button("server.vacation.useTemplate", &cache);
+        if let Some(p) = self.settings_page.as_mut() { p.local_press_done("server.vacation.useTemplate"); }
+        true
     }
 
     /// The text field being typed in is committed as leaving it would (an AI field goes into
@@ -502,6 +609,8 @@ impl Shell {
         if self.settings_page.is_none() { return Some(true); }
         self.settings_commit_typing();
         self.fm.settings_write_failed = false;
+        self.fm.settings_secret_wait = crate::server_settings::unsaved_forms(&self.settings_cache()).iter()
+            .any(|f| matches!(f.save, "server.sec.app.create" | "server.sec.key.create"));
         if let Some(p) = self.settings_page.as_mut() { p.begin_save(); }
         // each draft's act is handled at once: a script's save reads its own editor
         while let Some(a) = self.settings_page.as_mut().and_then(|p| p.save_next_draft()) {
@@ -536,7 +645,23 @@ impl Shell {
     /// are still running.
     pub(super) fn settings_verdict(&mut self) -> Option<bool> {
         let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
-        self.settings_write_verdict(kept)
+        let verdict = self.settings_write_verdict(kept);
+        // a new app password or API key the Save made is shown once (leaving forgets it):
+        // Settings stays on it, to copy it first
+        if verdict.is_some() && std::mem::take(&mut self.fm.settings_secret_wait) {
+            let shown = self.settings_cache().lock().unwrap_or_else(|e| e.into_inner()).sec.shown.as_ref().map(|s| s.kind);
+            if let Some(kind) = shown {
+                if let Some(p) = self.settings_page.as_mut() { p.open_id(crate::settings::page::SECURITY); p.load(); }
+                if verdict == Some(true) {
+                    self.status = match kind {
+                        crate::security::Kind::AppPassword => "The new app password is ready. Copy it now: it is shown only once.",
+                        crate::security::Kind::ApiKey => "The new API key is ready. Copy it now: it is shown only once.",
+                    }.as_info();
+                }
+                return Some(false);
+            }
+        }
+        verdict
     }
 
     fn settings_inline_verdict(&mut self, editor: &sp::InlineEditorTarget) -> Option<bool> {
@@ -1452,7 +1577,7 @@ impl Shell {
     }
 
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
-        if self.ask_settings_delete(key) || self.ask_settings_confirm(key) { cx.request_redraw_all(); return; }
+        if self.ask_settings_delete(key) || self.ask_settings_confirm(key) || self.ask_settings_form(key) { cx.request_redraw_all(); return; }
         if self.folders_page_button(cx, key) { return; }
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
@@ -1653,12 +1778,6 @@ impl Shell {
                 let Some(account) = self.accounts.get(self.active).cloned() else { return; };
                 let two_step = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.otp_enabled;
                 self.repair_account_for(cx, &account, Some(dock::RepairReturn { tab: crate::settings::page::SECURITY, hint: None, two_step, sso: false }));
-            }
-            // Cancel on a changed address, template or masked-address description, or opening
-            // another one: Save / Discard / Cancel first, as everywhere; the press goes on after
-            k if let Some(target) = self.settings_page.as_ref().and_then(|p| p.form_replacing(k)) => {
-                self.ask_replace_settings_editor(target);
-                cx.request_redraw_all();
             }
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
@@ -2634,6 +2753,17 @@ fn diagnostic_rows(page: &sp::Page) -> String {
             _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
             _ => r.text.clone(),
         }, r.label)).collect::<Vec<_>>().join(" | ")
+}
+
+/// What goes on after the discard question of a discard-only form (`Ask::SettingsDiscard`).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DiscardNext {
+    /// Kept editing, or the account changed meanwhile.
+    Nothing,
+    /// The press that asked (the form's Cancel, a new setup, another key picked).
+    Press(String),
+    /// The leave that asked, and whether it was asked from any view.
+    Leave(SettingsLeave, bool),
 }
 
 /// Reports a Settings write as done when it goes: with the job's own outcome once the job ran
@@ -3902,6 +4032,322 @@ mod tests {
         assert!(!sh.answer_settings_delete(&key, epoch, state));
         assert_eq!(sh.status.to_string(), "Deleting\u{2026}");
         assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "taken by its job");
+    }
+
+    /// The key a press act presses.
+    fn pressed_key(act: super::Act) -> String {
+        match act { super::Act::Button(key) => key, other => panic!("not a press: {other:?}") }
+    }
+
+    /// Review round 6, B2: Escape or Cancel on a New app password or New API key whose name,
+    /// expiry and allowed addresses reached the form asks Save / Discard / Cancel, as the New
+    /// masked address does (it closed at once and dropped them); Discard closes it cleared, its
+    /// Save is its Create. Unchanged, it closes at once.
+    #[test]
+    fn b2_a_changed_app_password_or_api_key_asks_before_it_closes() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        use super::super::folder_menu::Ask;
+        let _scope = settings::CacheScope::new();
+        for (name, p, label) in [("app password", "app", "New app password"), ("API key", "key", "New API key")] {
+            let (create, cancel, ips) = (format!("server.sec.{p}.create"), format!("server.sec.{p}.cancel"), format!("server.sec.{p}.ips"));
+            for by_escape in [true, false] {
+                let how = if by_escape { "Escape" } else { "Cancel" };
+                let mut page = sp::test_pages::ended_form(name);
+                let cache = page.srv.clone().unwrap();
+                assert!(crate::server_settings::button(&format!("server.sec.{p}.more"), &cache).is_none());
+                for (field, text) in [("desc", "Laptop"), ("expires", "2027-01-31"), ("ips", "10.0.0.5")] {
+                    assert!(crate::server_settings::edit(&format!("server.sec.{p}.{field}"), &json!(text), &cache).is_none());
+                }
+                page.load();
+                let mut sh = if by_escape {
+                    sp::test_pages::focus(&mut page, &ips);
+                    let mut sh = shell_showing(page);
+                    assert_eq!(pressed_key(escape_in(&mut sh)), cancel, "{name}: {how}");
+                    sh
+                } else {
+                    assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, &create, Slot::Cancel)), cancel, "{name}: {how}");
+                    shell_showing(page)
+                };
+                assert!(sh.ask_settings_form(&cancel), "{name}: {how} asks");
+                assert!(matches!(sh.fm.ask, Some(Ask::SaveEditor(_))), "{name}: {how}: {:?}", sh.fm.ask);
+                let Some((SettingsLeave::Inline { editor, .. }, _)) = sh.fm.settings_leave.clone() else { panic!("{name}: the form's question") };
+                assert!(editor.closes(), "{name}: about closing it");
+                let (_, body, _) = sh.ask_words(&Ask::SaveEditor(super::super::folder_menu::EditorKind::Settings));
+                assert_eq!(body, "Save or discard your changes before closing this editor.");
+                let page = sh.settings_page.as_mut().unwrap();
+                assert!(page.unsaved_list().iter().any(|l| l.starts_with(label)), "{name}: {:?}", page.unsaved_list());
+                assert_eq!(page.save_editor(&editor), Act::Button(create.clone()), "{name}: the question's Save is its Create");
+                page.discard_editor(&editor);
+                let k = cache.lock().unwrap();
+                assert!(!crate::security::open_forms(&k.sec).iter().any(|f| *f == create), "{name}: {how}: Discard closed it");
+                let fields = if p == "app" { [&k.sec.app_desc, &k.sec.app_expires, &k.sec.app_ips] } else { [&k.sec.key_desc, &k.sec.key_expires, &k.sec.key_ips] };
+                assert!(fields.iter().all(|f| f.is_empty()), "{name}: cleared");
+            }
+            // unchanged: its Cancel closes it at once
+            let mut page = sp::test_pages::ended_form(name);
+            sp::test_pages::focus(&mut page, &format!("server.sec.{p}.desc"));
+            let mut sh = shell_showing(page);
+            assert_eq!(pressed_key(escape_in(&mut sh)), cancel);
+            assert!(!sh.ask_settings_form(&cancel) && sh.fm.ask.is_none(), "{name}: nothing typed, nothing asked");
+        }
+    }
+
+    /// Review round 6, B2: Escape or Cancel on a changed password change, two-step form (set up
+    /// or turned off) or encryption choice asks Discard / Keep editing, Keep editing first and
+    /// focused, and never Save (a generic Save must not change a password or turn on
+    /// encryption). Keep editing leaves it as typed, the keyboard back in it; Discard closes it
+    /// cleared. They closed at once, dropping what was typed. Unchanged, they close at once.
+    #[test]
+    fn b2_a_changed_password_two_step_or_encryption_form_asks_discard_or_keep_editing() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        use super::super::folder_menu::Ask;
+        use crate::ui::confirm::{Choice, Tone};
+        let _scope = settings::CacheScope::new();
+        let forms: [(&str, &str, &str, &str, &[(&str, serde_json::Value)]); 4] = [
+            ("password", "server.sec.pw.change", "server.sec.pw.change", "server.sec.pw.cancel",
+                &[("server.sec.pw.cur", json!("old-secret")), ("server.sec.pw.new", json!("new-secret-1")), ("server.sec.pw.confirm", json!("new-secret-1"))]),
+            ("two-step sign-in", "server.sec.totp.confirm", "server.sec.totp.confirm", "server.sec.totp.cancel",
+                &[("server.sec.totp.pw", json!("old-secret")), ("server.sec.totp.code", json!("123456"))]),
+            ("two-step sign-in off", "server.sec.totp.disable", "server.sec.totp.confirm", "server.sec.totp.cancel",
+                &[("server.sec.totp.pw", json!("old-secret")), ("server.sec.totp.code", json!("123456"))]),
+            ("encryption", "server.sec.enc.enable", "server.sec.enc.enable", "server.sec.enc.cancel",
+                &[("server.sec.enc.append", json!(true)), ("server.sec.enc.spam", json!(true))]),
+        ];
+        for (name, commit, form, cancel, fields) in forms {
+            let last = fields.last().unwrap().0;
+            for by_escape in [true, false] {
+                let how = if by_escape { "Escape" } else { "Cancel" };
+                let mut page = sp::test_pages::ended_form(name);
+                let cache = page.srv.clone().unwrap();
+                for (field, value) in fields { assert!(crate::server_settings::edit(field, value, &cache).is_none()); }
+                page.load();
+                let mut sh = if by_escape {
+                    sp::test_pages::focus(&mut page, last);
+                    let mut sh = shell_showing(page);
+                    assert_eq!(pressed_key(escape_in(&mut sh)), cancel, "{name}: {how}");
+                    sh
+                } else {
+                    assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, commit, Slot::Cancel)), cancel, "{name}: {how}");
+                    shell_showing(page)
+                };
+                assert!(sh.ask_settings_form(cancel), "{name}: {how} asks");
+                let ask = sh.fm.ask.clone().unwrap();
+                let Ask::SettingsDiscard { key, form: asked, leave, epoch } = ask.clone() else { panic!("{name}: {how}: {ask:?}") };
+                assert_eq!((key.as_str(), asked, leave), (cancel, form, None), "{name}: {how}");
+                assert!(sh.fm.settings_leave.is_none(), "{name}: not the Save / Discard / Cancel question");
+                // Keep editing, then Discard; no Save
+                let (title, body, action) = sh.ask_words(&ask);
+                assert_eq!((ask.cancel_label(), action), ("Keep editing", "Discard"), "{name}");
+                assert_eq!((ask.tone(), ask.tone().default_choice()), (Tone::Destructive, Choice::Cancel), "{name}: Keep editing first and focused");
+                let d = crate::ui::confirm::dialog_with(&title, &body, ask.cancel_label(), action, ask.tone());
+                assert_eq!(d.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Keep editing", "Discard"], "{name}");
+                assert!(!format!("{title} {body}").contains("Save"), "{name}: {title} {body}");
+                // Keep editing: as typed, the keyboard back in the form
+                sh.fm.ask = None;
+                assert_eq!(sh.settings_discard_answered(&key, asked, None, epoch, false), DiscardNext::Nothing);
+                assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some(form), "{name}: {how}: kept");
+                let back = if form == "server.sec.enc.enable" { "server.sec.enc.append" } else if by_escape { last } else { fields[0].0 };
+                assert_eq!(sp::test_pages::focused_key(sh.settings_page.as_mut().unwrap()).as_deref(), Some(back), "{name}: {how}: back in the form");
+                // Discard: closed, cleared, and the press goes on
+                assert!(sh.ask_settings_form(cancel));
+                let Some(Ask::SettingsDiscard { key, form: asked, epoch, .. }) = sh.fm.ask.take() else { panic!("{name}: asked again") };
+                assert_eq!(sh.settings_discard_answered(&key, asked, None, epoch, true), DiscardNext::Press(cancel.into()));
+                assert!(crate::server_settings::discard_only_unsaved(&cache).is_none(), "{name}: {how}: discarded");
+                let page = sh.settings_page.as_mut().unwrap();
+                page.load();
+                assert!(page.row_by_key(settings::page::SECURITY, commit).is_none(), "{name}: {how}: closed");
+                let k = cache.lock().unwrap();
+                let left = [&k.sec.pw_cur, &k.sec.pw_new, &k.sec.pw_confirm, &k.sec.totp_pw, &k.sec.totp_code];
+                assert!(left.iter().all(|t| t.is_empty()) && !k.sec.enc_append && !k.sec.enc_spam, "{name}: {how}: cleared");
+                assert!(!k.sec.busy, "{name}: nothing sent");
+            }
+            // unchanged: its Cancel closes it at once
+            let mut page = sp::test_pages::ended_form(name);
+            sp::test_pages::focus(&mut page, last);
+            let mut sh = shell_showing(page);
+            assert_eq!(pressed_key(escape_in(&mut sh)), cancel);
+            assert!(!sh.ask_settings_form(cancel) && sh.fm.ask.is_none(), "{name}: nothing typed, nothing asked");
+        }
+    }
+
+    /// Review round 6, B2: leaving Settings (or quitting) with a changed password change,
+    /// two-step form and encryption choice asks Discard / Keep editing about each, one at a
+    /// time, before the Save / Discard / Cancel question about the rest: none of them is in
+    /// what that question's Save presses, so leaving never changes a password, turns two-step
+    /// sign-in on or turns on encryption. Keep editing stays.
+    #[test]
+    fn b2_leaving_settings_never_commits_a_password_two_step_or_encryption_change() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        let _scope = settings::CacheScope::new();
+        let mut page = sp::test_pages::ended_form("encryption");
+        let cache = page.srv.clone().unwrap();
+        for open in ["server.sec.app.new", "server.sec.pw.open", "server.sec.totp.start"] {
+            assert!(crate::server_settings::button(open, &cache).is_none(), "{open} opens on the page");
+        }
+        for (field, value) in [("server.sec.pw.cur", json!("old-secret")), ("server.sec.pw.new", json!("new-secret-1")), ("server.sec.pw.confirm", json!("new-secret-1")),
+            ("server.sec.totp.pw", json!("old-secret")), ("server.sec.totp.code", json!("123456")), ("server.sec.enc.append", json!(true)),
+            ("server.sec.app.desc", json!("Laptop"))] {
+            assert!(crate::server_settings::edit(field, &value, &cache).is_none());
+        }
+        page.load();
+        let mut sh = shell_showing(page);
+        let login = sh.rec_account();
+        sh.settings_page.as_mut().unwrap().login = Some(login);
+        assert_eq!(crate::server_settings::unsaved_forms(&cache).iter().map(|f| f.save).collect::<Vec<_>>(), ["server.sec.app.create"],
+            "the leave question's Save presses only the app password's Create");
+        assert!(sh.settings_quit_asks(), "a quit asks too");
+        // a quit: the question says it is never saved; Keep editing stays
+        assert!(!sh.settings_may_leave(SettingsLeave::Quit, true));
+        let ask = sh.fm.ask.take().unwrap();
+        let (_, body, _) = sh.ask_words(&ask);
+        assert!(body.ends_with("It is never saved when mdmail quits."), "{body}");
+        let Ask::SettingsDiscard { key, form, leave, epoch } = ask else { panic!("{ask:?}") };
+        assert_eq!((form, leave.clone()), ("server.sec.pw.change", Some((SettingsLeave::Quit, true))));
+        assert_eq!(sh.settings_discard_answered(&key, form, leave, epoch, false), DiscardNext::Nothing);
+        assert_eq!(crate::server_settings::discard_only_unsaved(&cache), Some("server.sec.pw.change"), "kept");
+        // leaving: each asked in turn, then the question about the rest
+        let leave = SettingsLeave::Rail(RailItem::Mail);
+        let mut asked = vec![];
+        loop {
+            assert!(!sh.settings_may_leave(leave.clone(), false), "it asks");
+            match sh.fm.ask.take() {
+                Some(Ask::SettingsDiscard { key, form, leave: then, epoch }) => {
+                    asked.push(form);
+                    assert_eq!(sh.settings_discard_answered(&key, form, then, epoch, true), DiscardNext::Leave(leave.clone(), false));
+                }
+                Some(Ask::SaveEditor(EditorKind::Settings)) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(asked, crate::security::DISCARD_ONLY, "each, one at a time");
+        let page = sh.settings_page.as_mut().unwrap();
+        assert_eq!(page.unsaved_list().len(), 1, "{:?}", page.unsaved_list());
+        assert!(page.unsaved_list()[0].starts_with("New app password"));
+        // the question's Save
+        page.begin_save();
+        let mut pressed = vec![];
+        while let Some(act) = page.save_next_draft() { if let Act::Button(key) = act { pressed.push(key); } }
+        page.end_save();
+        assert_eq!(pressed, ["server.sec.app.create"]);
+        let k = cache.lock().unwrap();
+        assert!(!k.sec.busy && !k.sec.otp_enabled && k.sec.enc_pick.is_none() && k.sec.pw_new.is_empty());
+    }
+
+    /// Review round 6, B2: the leave question's Save that creates a new app password stays in
+    /// Settings on Password & sign-in once it is made: the secret is shown once, and leaving
+    /// forgets it.
+    #[test]
+    fn b2_a_new_app_password_made_by_the_leave_question_is_shown_before_leaving() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        for made in [true, false] {
+            let page = sp::test_pages::ended_form("app password");
+            let cache = page.srv.clone().unwrap();
+            let mut sh = shell_showing(page);
+            assert!(sh.settings_page.as_mut().unwrap().open_id(settings::page::GENERAL));
+            // what `settings_save_unsaved` notes when the run will press a Create
+            sh.fm.settings_secret_wait = true;
+            sh.settings_write_started();
+            sh.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
+            if made {
+                cache.lock().unwrap().sec.shown = Some(crate::security::Shown { label: "Laptop".into(), secret: "s3cret".into(), kind: crate::security::Kind::AppPassword });
+            }
+            let (_, went) = sh.settings_write_ended(true).expect("the leave was waiting");
+            assert_eq!(went, !made, "made={made}");
+            assert!(!sh.fm.settings_secret_wait, "once");
+            if made {
+                assert_eq!(sh.settings_page.as_ref().unwrap().tab_id(), settings::page::SECURITY, "on its page");
+                assert!(sh.status.to_string().contains("Copy it now"), "{}", sh.status);
+            }
+        }
+    }
+
+    /// Review round 6, S2: Out of office's Use template over a message with edits not saved asks
+    /// Replace / Cancel first (Cancel first and focused), by its button and by Ctrl+S; the picker
+    /// stays open until the answer. Replace fills the message from the template. An unchanged
+    /// message is replaced at once, as before.
+    #[test]
+    fn s2_use_template_over_a_changed_message_asks_first() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        use super::super::folder_menu::Ask;
+        use crate::ui::confirm::{Choice, Tone};
+        let _scope = settings::CacheScope::new();
+        let open = |changed: bool| {
+            let mut page = sp::test_pages::ended_form("out-of-office template");
+            let cache = page.srv.clone().unwrap();
+            if changed {
+                let _ = crate::server_settings::edit("server.vacation.subject", &json!("Back Monday"), &cache);
+                let _ = crate::server_settings::edit("server.vacation.textBody", &json!("I am away until Monday."), &cache);
+            }
+            page.load();
+            (page, cache)
+        };
+        let subject = |cache: &crate::server_settings::Shared| cache.lock().unwrap().vac_message.as_ref().map(|m| m["subject"].as_str().unwrap_or("").to_string());
+        const USE: &str = "server.vacation.useTemplate";
+        for by_key in [false, true] {
+            let how = if by_key { "Ctrl+S" } else { "Use template" };
+            let (mut page, cache) = open(true);
+            let mut sh = if by_key {
+                let (sh, act) = ctrl_s_on(page, "server.vacation.template");
+                assert_eq!(pressed_key(act), USE, "{how}");
+                sh
+            } else {
+                assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, USE, Slot::Button)), USE, "{how}");
+                shell_showing(page)
+            };
+            assert!(sh.ask_settings_form(USE), "{how}: asked");
+            let ask = sh.fm.ask.take().unwrap();
+            let (_, _, action) = sh.ask_words(&ask);
+            assert_eq!((ask.cancel_label(), action, ask.tone(), ask.tone().default_choice()), ("Cancel", "Replace", Tone::Careful, Choice::Cancel), "{how}");
+            assert_eq!(subject(&cache).as_deref(), Some("Back Monday"), "{how}: nothing replaced before the answer");
+            let page = sh.settings_page.as_mut().unwrap();
+            page.load();
+            assert!(page.rows.iter().any(|r| r.key == USE), "{how}: the picker stays open");
+            // Replace
+            let Ask::VacationReplace { account, epoch } = ask else { panic!("{how}: {ask:?}") };
+            assert!(sh.vacation_replace_confirmed(&account, epoch));
+            let now = subject(&cache).unwrap_or_default();
+            assert!(!now.is_empty() && now != "Back Monday", "{how}: the template's: {now:?}");
+            let page = sh.settings_page.as_mut().unwrap();
+            page.load();
+            assert!(page.rows.iter().all(|r| r.key != USE), "{how}: the picker closed");
+        }
+        // unchanged: no question, as before
+        let (mut page, cache) = open(false);
+        assert_eq!(pressed_key(sp::test_pages::press_footer(&mut page, USE, Slot::Button)), USE);
+        let mut sh = shell_showing(page);
+        assert!(!sh.ask_settings_form(USE) && sh.fm.ask.is_none());
+        assert!(subject(&cache).is_none(), "nothing typed");
+    }
+
+    /// Review round 6, S3: the leave question's list names a turn on or off waiting for the
+    /// out-of-office message's Save (its Save sends both); a message alone is listed as before.
+    #[test]
+    fn s3_the_leave_question_names_the_reply_turning_on_or_off_with_the_message() {
+        use super::*;
+        use super::super::folder_menu::{Ask, EditorKind};
+        let _scope = settings::CacheScope::new();
+        for (was_on, words) in [(false, "Out-of-office message and turning the reply on (Out of office)"),
+            (true, "Out-of-office message and turning the reply off (Out of office)")] {
+            let mut shell = shell_on_the_reply();
+            let srv = shell.srv.clone();
+            srv.lock().unwrap().vacation.as_mut().unwrap()["isEnabled"] = json!(was_on);
+            let _ = crate::server_settings::edit("server.vacation.subject", &json!("Back Monday"), &srv);
+            assert_eq!(crate::server_settings::unsaved_forms(&srv)[0].label, "Out-of-office message", "the message alone");
+            let _ = crate::server_settings::edit("server.vacation.isEnabled", &json!(!was_on), &srv);
+            assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false));
+            let (_, body, _) = shell.ask_words(&Ask::SaveEditor(EditorKind::Settings));
+            assert!(body.contains(&format!("\u{2022} {words}")), "{body}");
+            let page = shell.settings_page.as_mut().unwrap();
+            page.begin_save();
+            let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the message's Save") };
+            assert_eq!(key, "server.vacation.saveAndSwitch", "its Save sends both, as listed");
+        }
     }
 
     #[test]

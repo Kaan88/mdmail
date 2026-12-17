@@ -324,6 +324,32 @@ impl Page {
         }
     }
 
+    /// The out-of-office message holds edits not saved (its subject or text typed, in its
+    /// fields or in the text's open editor): Use template, pressed or by Ctrl+S, asks before it
+    /// replaces them (Replace / Cancel).
+    pub(crate) fn vacation_message_changed(&self) -> bool {
+        self.lines.as_ref().is_some_and(|l| l.tab == settings::page::VACATION && inline_editor(&l.key) && l.dirty())
+            || self.srv.as_ref().is_some_and(|cache| {
+                let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                crate::server_settings::vac_current(&k) && crate::server_settings::vacation_draft_dirty(&k)
+            })
+    }
+
+    /// Use template is asked about first: the picker stays open, the keyboard on its Use template.
+    pub(crate) fn vacation_keep_picker(&mut self) {
+        self.vacation_view.templates = true;
+        self.vacation_view.pending_focus = Some(USE_TEMPLATE);
+        self.load();
+    }
+
+    /// Use template was answered Replace: the picker closes as its press closes it, the
+    /// keyboard on Save message; the text's editor, when open, goes with the text it held.
+    pub(crate) fn vacation_template_replaced(&mut self) {
+        self.vacation_view.templates = false;
+        self.vacation_view.pending_focus = Some(SAVE_MESSAGE);
+        if self.lines.as_ref().is_some_and(|l| l.tab == settings::page::VACATION && inline_editor(&l.key)) { self.lines = None; }
+    }
+
     pub(crate) fn vacation_reveal_unsaved(&mut self) {
         self.vacation_view.pending_focus = Some(SAVE_AND_SWITCH);
     }

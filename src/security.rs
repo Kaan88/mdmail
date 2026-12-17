@@ -1043,6 +1043,67 @@ pub fn open_forms(st: &State) -> Vec<&'static str> {
         .into_iter().filter(|(open, _)| *open).filter_map(|(_, form)| form_save(st, form)).collect()
 }
 
+/// The New app password (`AppPassword`) or New API key form is open with something typed in it
+/// (a name, an expiry, allowed addresses) and no job of the page is on its way: its Cancel asks
+/// Save / Discard / Cancel first, as the New masked address's does.
+pub fn credential_changed(st: &State, kind: Kind) -> bool {
+    let (form, desc, expires, ips) = match kind {
+        Kind::AppPassword => (&st.app_form, &st.app_desc, &st.app_expires, &st.app_ips),
+        Kind::ApiKey => (&st.key_form, &st.key_desc, &st.key_expires, &st.key_ips),
+    };
+    form.open && !st.busy && [desc, expires, ips].iter().any(|t| !t.is_empty())
+}
+
+/// The asked Discard of a New app password or New API key: the form closes, its fields cleared.
+pub fn discard_credential(st: &mut State, kind: Kind) {
+    if st.busy { return; }
+    disclosure(st, if kind == Kind::AppPassword { "app.cancel" } else { "key.cancel" });
+}
+
+/// The forms a generic Save must never commit (it would change the password, turn two-step
+/// sign-in on or off, or turn on encryption at rest): closing one that is changed asks
+/// Discard / Keep editing only, never Save. Each by its commit, as `form_of_row` names it.
+pub const DISCARD_ONLY: [&str; 3] = ["server.sec.pw.change", "server.sec.totp.confirm", "server.sec.enc.enable"];
+
+/// Discard-only form `form` is open and changed: a password or code typed, an encryption
+/// choice switched on (the key picked alone is no change). Not while a job of the page is on
+/// its way (its answer clears the form).
+pub fn discard_only_changed(st: &State, form: &str) -> bool {
+    if st.busy { return false; }
+    match form {
+        "server.sec.pw.change" => st.password_form && [&st.pw_cur, &st.pw_new, &st.pw_confirm, &st.pw_otp].iter().any(|t| !t.is_empty()),
+        "server.sec.totp.confirm" => (st.totp.is_some() || st.totp_manage) && (!st.totp_pw.is_empty() || !st.totp_code.is_empty()),
+        "server.sec.enc.enable" => st.enc_pick.is_some() && (st.enc_append || st.enc_spam),
+        _ => false,
+    }
+}
+
+/// The question's words for discard-only form `form`: its title, what discarding it keeps,
+/// and the field the keyboard goes back to on Keep editing.
+pub fn discard_only_words(st: &State, form: &str) -> (&'static str, &'static str, &'static str) {
+    match form {
+        "server.sec.pw.change" => ("Discard the password change?",
+            "The passwords you typed are cleared. Your password stays as it is.", "server.sec.pw.cur"),
+        "server.sec.totp.confirm" if st.totp.is_none() => ("Discard turning off two-step sign-in?",
+            "What you typed is cleared. Two-step sign-in stays on.", "server.sec.totp.pw"),
+        "server.sec.totp.confirm" => ("Discard the two-step sign-in setup?",
+            "What you typed is cleared. Two-step sign-in stays off.", "server.sec.totp.pw"),
+        _ => ("Discard turning on encryption at rest?",
+            "Your choices are cleared. Encryption at rest stays as it is.", "server.sec.enc.append"),
+    }
+}
+
+/// The asked Discard of discard-only form `form`: it closes, what was typed cleared (as its
+/// Cancel does).
+pub fn discard_only(st: &mut State, form: &str) {
+    match form {
+        "server.sec.pw.change" => { disclosure(st, "pw.cancel"); }
+        "server.sec.totp.confirm" => { st.totp = None; st.totp_manage = false; st.totp_pw.clear(); st.totp_code.clear(); }
+        "server.sec.enc.enable" => { st.enc_pick = None; st.enc_append = false; st.enc_spam = false; }
+        _ => {}
+    }
+}
+
 /// The careful question (Cancel first and focused, as Troubleshooting's Reset) a press that is
 /// not a delete but needs consent asks first: title, what it does, the action's words.
 pub fn confirm_prompt(st: &State, what: &str) -> Option<(&'static str, &'static str, &'static str)> {
