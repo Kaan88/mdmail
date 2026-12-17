@@ -694,3 +694,21 @@ fn n2_the_template_editor_s_close_has_its_hover_hand_and_tooltip() {
     assert!(p.pointer_move(close.x - 40.0, close.cy()), "off it, the pill goes");
     assert_eq!(p.editor_close_cursor(close.x - 40.0, close.cy()), None);
 }
+
+/// Review S5/N6: a folder role question names the folders involved by their paths (it said
+/// "here" and "the previous Sent folder"). Giving a role nobody holds to a folder (Sent,
+/// Drafts) still asks nothing.
+#[test]
+fn s5_a_role_question_names_its_folders() {
+    let boxes = [json!({"id": "s", "name": "Sent Items", "role": "sent"}), json!({"id": "p", "name": "Projects"}),
+        json!({"id": "ps", "name": "Sent", "parentId": "p"}), json!({"id": "a", "name": "Old", "role": "archive"})];
+    let consent = Default::default();
+    let label = crate::ctxmenu::role_confirm_label(&boxes, "ps", Some("sent"), "acct", &consent).expect("moving a role asks");
+    assert_eq!(label, "Move the Sent role to \u{201c}Projects / Sent\u{201d}.\n\u{201c}Sent Items\u{201d} will lose the Sent role.");
+    let label = crate::ctxmenu::role_confirm_label(&boxes, "a", None, "acct", &consent).expect("removing a role asks");
+    assert_eq!(label, "Remove the Archive role from \u{201c}Old\u{201d}.");
+    let label = crate::ctxmenu::role_confirm_label(&boxes, "ps", Some("trash"), "acct", &consent).expect("Trash always asks");
+    assert!(label.contains("\u{201c}Projects / Sent\u{201d}"), "{label}");
+    // a role nobody holds, given directly
+    assert_eq!(crate::ctxmenu::role_confirm_label(&boxes, "p", Some("drafts"), "acct", &consent), None);
+}

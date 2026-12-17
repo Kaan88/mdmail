@@ -3285,21 +3285,25 @@ mod tests {
             k.books = vec![json!({"id":"main","name":"Personal","isDefault":true}), json!({"id":"work","name":"Work"})];
             k.templates = vec![json!({"id":"t1","name":"Follow-up"})];
             k.rules = vec![json!({"id":"news","name":"Newsletters"})];
-            k.mailboxes = vec![json!({"id":"in","role":"inbox","name":"Inbox"}), json!({"id":"p","name":"Projects"})];
+            k.mailboxes = vec![json!({"id":"in","role":"inbox","name":"Inbox"}), json!({"id":"p","name":"Projects"}),
+                json!({"id":"c","name":"Clients","parentId":"p"})];
             k.masked = vec![crate::masked::Masked { id: "m1".into(), email: "x7@mask.example".into(), for_domain: None, description: None, enabled: true }];
             k.sec.app_passwords = vec![crate::security::Credential { id: "a1".into(), description: "Phone".into(), created_at: None, expires_at: None, allowed_ips: vec![] }];
             k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(vec![
                 json!({"id":"c1","keywords":{"Family":true},"addressBookIds":{"main":true}})])));
         }
-        let cases: [(&str, String, &str, &str); 11] = [
+        let cases: [(&str, String, &str, &str); 12] = [
             (crate::settings::page::CALENDAR, "server.cal.delete:rev".into(), "Delete calendar \u{201c}Review\u{201d}?", "Delete"),
             (crate::settings::page::CONTACTS, "server.book.delete:work".into(), "Delete address book \u{201c}Work\u{201d}?", "Delete"),
             (crate::settings::page::CONTACTS, "contacts.manage.remove:Family".into(), "Remove category \u{201c}Family\u{201d}?", "Remove"),
             (crate::settings::page::COMPOSING, "server.tpl.delete:t1".into(), "Delete template \u{201c}Follow-up\u{201d}?", "Delete"),
             (crate::settings::page::FILTERS, "server.rule.delete:news".into(), "Delete filter \u{201c}Newsletters\u{201d}?", "Delete"),
             (crate::settings::page::FOLDERS, "server.folder.delete:p".into(), "Delete folder \u{201c}Projects\u{201d}?", "Delete"),
+            // a subfolder by its whole path (review S5)
+            (crate::settings::page::FOLDERS, "server.folder.delete:c".into(), "Delete folder \u{201c}Projects / Clients\u{201d}?", "Delete"),
             (crate::settings::page::FOLDERS, format!("tag.delete:{tag}"), "Delete tag \u{201c}Clients\u{201d}?", "Delete"),
-            (crate::settings::page::ACCOUNT, "server.ident.delete:i2".into(), "Delete address \u{201c}robin@example.com\u{201d}?", "Delete"),
+            // addresses sharing an email told apart by their names (review S5)
+            (crate::settings::page::ACCOUNT, "server.ident.delete:i2".into(), "Delete address \u{201c}Robin (work) <robin@example.com>\u{201d}?", "Delete"),
             (crate::settings::page::SECURITY, "server.masked.delete:m1".into(), "Delete masked address \u{201c}x7@mask.example\u{201d}?", "Delete"),
             (crate::settings::page::SECURITY, "server.sec.revoke.app:a1".into(), "Delete app password \u{201c}Phone\u{201d}?", "Delete"),
             (crate::settings::page::FOLDERS, "server.folder.delete:in".into(), "", ""),

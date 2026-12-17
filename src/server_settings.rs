@@ -1919,8 +1919,11 @@ pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)
         let list = ordered_identities(&k);
         let pos = list.iter().position(|i| i["id"] == id)?;
         if pos == 0 || !crate::identities::may_delete(&list[pos]) { return None; }
-        let name = list[pos]["email"].as_str().unwrap_or("");
-        return Some((named("address", name), "You can no longer send from it. Messages you sent from it are kept."));
+        // addresses can share an email: its name tells them apart (review S5)
+        let email = list[pos]["email"].as_str().unwrap_or("");
+        let name = list[pos]["name"].as_str().map(str::trim).filter(|n| !n.is_empty() && *n != email)
+            .map_or_else(|| email.to_string(), |n| format!("{n} <{email}>"));
+        return Some((named("address", &name), "You can no longer send from it. Messages you sent from it are kept."));
     }
     if kind == "server.masked" {
         if k.masked_no_delete || k.masked_needs_refresh || k.masked_busy { return None; }

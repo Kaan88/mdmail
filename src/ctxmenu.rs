@@ -378,16 +378,20 @@ pub fn reorder_update(order: &[String], id: &str, up: bool) -> Option<Value> {
 pub fn role_confirm_label(list: &[Value], fid: &str, role: Option<&str>, account: &str, consent: &crate::retention::Consent) -> Option<String> {
     use crate::folders::{role_name, role_of};
     if !crate::folders::role_needs_confirm(list, fid, role) { return None; }
-    let previous_holder = role.is_some() && list.iter().any(|m| m["id"] != fid && m["role"].as_str() == role);
+    // the folders named by their paths, so the question says which ones change (review S5)
+    let path = |id: &str| crate::folders::display_path(list, id).map_or_else(|| "this folder".to_string(), |p| format!("\u{201c}{p}\u{201d}"));
+    let previous_holder = role.and_then(|role| list.iter().find(|m| m["id"] != fid && m["role"].as_str() == Some(role)))
+        .and_then(|m| m["id"].as_str());
+    let here = path(fid);
     let mut text = match (role_of(list, fid), role) {
-        (Some(old), Some(new)) => format!("Replace the {} role with {} here.", role_name(old), role_name(new)),
-        (Some(old), None) => format!("Remove the {} role from this folder.", role_name(old)),
-        (None, Some(new)) if previous_holder => format!("Move the {} role here.", role_name(new)),
-        (None, Some(new)) => format!("Give this folder the {} role.", role_name(new)),
+        (Some(old), Some(new)) => format!("Replace the {} role with {} on {here}.", role_name(old), role_name(new)),
+        (Some(old), None) => format!("Remove the {} role from {here}.", role_name(old)),
+        (None, Some(new)) if previous_holder.is_some() => format!("Move the {} role to {here}.", role_name(new)),
+        (None, Some(new)) => format!("Give {here} the {} role.", role_name(new)),
         (None, None) => return None,
     };
-    if let Some(role) = role.filter(|_| previous_holder) {
-        text.push_str(&format!("\nThe previous {} folder will lose that role.", role_name(role)));
+    if let (Some(role), Some(holder)) = (role, previous_holder) {
+        text.push_str(&format!("\n{} will lose the {} role.", path(holder), role_name(role)));
     }
     for role in crate::folders::changed_retention_roles(list, fid, role) {
         if let Some(days) = consent.get(&crate::retention::consent_key(account, role)) {

@@ -53,7 +53,9 @@ impl Page {
             if crate::folders::subtree_has_role(&boxes, id) {
                 return Some(Err("That folder holds a system folder and is not deleted.".into()));
             }
-            let name = m["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("this folder");
+            // its whole path: two folders can share a name (review S5)
+            let name = crate::folders::display_path(&boxes, id).filter(|n| !n.trim().is_empty())
+                .or_else(|| m["name"].as_str().map(str::to_string)).unwrap_or_else(|| "this folder".into());
             let body = if crate::folders::has_children(&boxes, id) {
                 "Its subfolders go too.\nMessages only in these folders move to Trash."
             } else { "Messages only in this folder move to Trash." };
