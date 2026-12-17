@@ -340,6 +340,14 @@ planned, or delete it:
     until its layout is asked for, `keepShown`); a page left is made again on return. Opening a
     remote-allowed message after a blocked one still reloads the whole Servo view (SL-03 gate).
   - Conversations (two or more messages) are neither kept nor waited for.
+  - A page put on screen ahead of its header waits up to 400 ms (`FRONT_WAIT_MAX`) for its
+    acknowledgement and Servo's frame; a shorter deadline is a follow-up. A waiting open is given
+    up when the view is replaced only at its next use (`kept_view_check`), not at once.
+  - A key acting on the message (Delete, Reply's key) while its page is still being made opens
+    it at once, half made: the reader's ground shows until the page is laid out. Commands should
+    act on the waiting message without opening it visually; not done.
+  - When the open message's frame cannot come back after a waiting open is given up (Servo, or no
+    kept frame), its page is made again: a moment of its ground.
   - Later: the kept pages are bounded by HTML size, not by decoded pictures; WebView2 keeps kept
     frames drawn (opacity 0.001), so an animated mail kept keeps the GPU busy: measure the working
     set with large inline pictures and animated mail, and evict under memory pressure. Reading

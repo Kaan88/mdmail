@@ -264,6 +264,113 @@ fn a_waiting_open_gives_way_to_the_selection_and_to_a_theme_change() {
     assert_eq!(after["swaps"], before["swaps"], "the page made in the old colours never showed: {after}");
 }
 
+/// A message waiting for its page (held back by `MDMAIL_DEMO_PREP_DELAY_MS`) never opens once the
+/// window no longer asks for it, nor half made: the list moving on by the keyboard, typed text (a
+/// key's text), Escape, and a reply opened over the reader. It is never marked read either.
+#[test]
+fn a_waiting_open_never_opens_unwanted_or_half_made() {
+    let scratch = Scratch::new("switch-unwanted");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "mockups-html", &[("MDMAIL_WEBVIEW", "layers"), ("MDMAIL_DEMO_PREP_DELAY_MS", "1200")]);
+    let json = |io: &mut BufReader<TcpStream>, line: &str| -> Value { serde_json::from_str(&command(io, line)).unwrap() };
+    let ids = ["a0-inbox-m2", "a0-inbox-m3", "a0-inbox-m4"];
+    for (i, id) in ids.iter().enumerate() {
+        let file = scratch.0.join(format!("u{i}.json"));
+        let body = format!("<div style='font:20px serif;padding:20px'>Unwanted {i}</div>");
+        std::fs::write(&file, json!({"subject": format!("Unwanted {i}"), "from": [{"name": "Sender", "email": "s@example.org"}],
+            "to": [{"name": "Robin", "email": "robin@example.com"}], "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "textBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": body}}, "attachments": []}).to_string()).unwrap();
+        assert_eq!(command(&mut io, &format!("reader-pref body-for {id} {}", file.display())), "ok");
+    }
+    let settled = |io: &mut BufReader<TcpStream>, id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s = json(io, "switch-state");
+            if s["pending"].is_null() && s["open"] == id && s["shown"] == "ready" && s["seq"] == s["revealed"] && s["page_on"] == id && s["frozen"] == false { return; }
+            assert!(Instant::now() < deadline, "{id} never settled: {s}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    for id in &ids[..2] {
+        assert!(command(&mut io, &format!("open {id}")).starts_with("ok "));
+        settled(&mut io, id);
+    }
+    let seen = json(&mut io, &format!("keywords {}", ids[2]));
+    // typed text (a key's text: `j` in the reader) is no command: the waiting open stays waiting
+    assert!(command(&mut io, "select 4").starts_with("ok "));
+    assert_eq!(json(&mut io, "switch-state")["pending"], ids[2]);
+    command(&mut io, "type j");
+    let s = json(&mut io, "switch-state");
+    assert_eq!(s["open"], ids[1], "typed text did not open it half made: {s}");
+    // Escape leaves rather than acts (in the list it clears the selection): the waiting message is
+    // given up, never opened half made
+    command(&mut io, "key Escape");
+    let s = json(&mut io, "switch-state");
+    assert!(s["pending"].is_null(), "{s}");
+    assert_ne!(s["open"], ids[2], "Escape did not open it half made: {s}");
+    // a reply opened over the reader: the waiting message is no longer wanted, it never opens
+    command(&mut io, "select 3");
+    settled(&mut io, ids[1]);
+    command(&mut io, "select 4");
+    assert_eq!(json(&mut io, "switch-state")["pending"], ids[2]);
+    assert!(command(&mut io, "compose reply").starts_with("ok"));
+    std::thread::sleep(Duration::from_millis(2000));
+    let s = json(&mut io, "switch-state");
+    assert!(s["pending"].is_null(), "{s}");
+    assert_ne!(s["open"], ids[2], "it never opened behind the composer: {s}");
+    assert_eq!(s["frozen"], false, "{s}");
+    assert_eq!(json(&mut io, &format!("keywords {}", ids[2])), seen, "nor was it marked read");
+}
+
+/// The switch under Servo (the servo-reader gate, with `MDMAIL_SERVO_LIBRARY`): kept and waiting
+/// opens show no frame with a message still loading or its page held, the header and page are of
+/// one message in every frame the window draws (the window's bookkeeping, not the composed
+/// pixels: `tools/flicker/switch_speed.py` checks those), and nothing stays held back after.
+/// Without the engine library (the default build's run) there is nothing to check.
+#[test]
+fn switching_under_servo_never_draws_an_empty_body_nor_stays_held() {
+    if std::env::var_os("MDMAIL_SERVO_LIBRARY").is_none() { return; }
+    let scratch = Scratch::new("switch-servo");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "mockups-html", &[("MDMAIL_WEBVIEW", "servo")]);
+    let json = |io: &mut BufReader<TcpStream>, line: &str| -> Value { serde_json::from_str(&command(io, line)).unwrap() };
+    let ids = ["a0-inbox-m2", "a0-inbox-m3", "a0-inbox-m4"];
+    for (i, id) in ids.iter().enumerate() {
+        let file = scratch.0.join(format!("s{i}.json"));
+        let body = format!("<div style='font:20px serif;padding:20px;background:#fff'>Servo {i}<p>{}</p></div>", "Text of the message. ".repeat(30));
+        std::fs::write(&file, json!({"subject": format!("Servo {i}"), "from": [{"name": "Sender", "email": "s@example.org"}],
+            "to": [{"name": "Robin", "email": "robin@example.com"}], "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "textBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": body}}, "attachments": []}).to_string()).unwrap();
+        assert_eq!(command(&mut io, &format!("reader-pref body-for {id} {}", file.display())), "ok");
+    }
+    let settled = |io: &mut BufReader<TcpStream>, id: &str| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let s = json(io, "switch-state");
+            if s["pending"].is_null() && s["open"] == id && s["shown"] == "ready" && s["seq"] == s["revealed"] && s["page_on"] == id && s["held"] == false { return s; }
+            assert!(Instant::now() < deadline, "{id} never settled: {s}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    for id in ids {
+        assert!(command(&mut io, &format!("open {id}")).starts_with("ok "));
+        settled(&mut io, id);
+    }
+    let servo = json(&mut io, "reader")["web"]["layers"]["servo"].clone();
+    assert_eq!(servo, "running", "the Servo engine runs for this test");
+    json(&mut io, "switch-state watch");
+    for id in [ids[1], ids[0], ids[2], ids[1]] {
+        assert!(command(&mut io, &format!("open {id}")).starts_with("ok "));
+        settled(&mut io, id);
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    let s = json(&mut io, "switch-state");
+    for f in s["frames"].as_array().expect("frames") {
+        assert_eq!(f["shown"], true, "{f} in {s}");
+        assert_eq!(f["held"], false, "{f} in {s}");
+        assert_eq!(f["open"], f["page_on"], "{f} in {s}");
+    }
+    assert_eq!(s["frozen"], false, "nothing stays held back: {s}");
+}
+
 fn wait_for_success(demo: &mut Demo) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {

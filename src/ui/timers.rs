@@ -79,6 +79,9 @@ pub enum Timer {
     /// view, while the message before stays on screen (`window/reading.rs` `defer_open`,
     /// `PAGE_HOLD_MAX`).
     OpenHold,
+    /// A page put on screen ahead of its header waits no longer for its acknowledgement and
+    /// Servo's frame (`window/reading.rs` `FRONT_WAIT_MAX`).
+    FrontWatch,
     /// The open message's page showed and the reader is quiet: its neighbours' pages are made
     /// ahead (`window/reading.rs` `prep_ahead`).
     PrepAhead,
@@ -117,7 +120,7 @@ fn task_ticks_wait_four_seconds_after_the_latest_tick() {
 }
 
 impl Timer {
-    pub const ALL: [Timer; 32 + cfg!(windows) as usize] = [Timer::PageHold, Timer::OpenHold, Timer::PrepAhead, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::ScheduledFiling, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge, Timer::PopoutTick,
+    pub const ALL: [Timer; 33 + cfg!(windows) as usize] = [Timer::PageHold, Timer::OpenHold, Timer::FrontWatch, Timer::PrepAhead, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::ScheduledFiling, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge, Timer::PopoutTick,
         #[cfg(windows)]
         Timer::WebStart,
     ];
@@ -156,6 +159,7 @@ impl Timer {
             Timer::CalImportResult => "mdmail.cal-import-result",
             Timer::PageHold => "mdmail.page-hold",
             Timer::OpenHold => "mdmail.open-hold",
+            Timer::FrontWatch => "mdmail.front-watch",
             Timer::PrepAhead => "mdmail.prep-ahead",
             Timer::PopoutTick => "mdmail.popout-tick",
             #[cfg(windows)]
@@ -205,6 +209,8 @@ impl Timer {
             // the caller names the moment (`PAGE_HOLD_MAX` after the open)
             Timer::OpenHold => Duration::from_millis(2500),
             Timer::PrepAhead => Duration::from_millis(150),
+            // the caller names the moment
+            Timer::FrontWatch => Duration::from_millis(400),
             Timer::PopoutTick => Duration::from_millis(500),
             #[cfg(windows)]
             Timer::WebStart => Duration::from_secs(15),
@@ -219,7 +225,7 @@ impl Timer {
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch | Timer::PrepAhead => Policy::Debounce,
             Timer::Autosave | Timer::Updates => Policy::Repeat,
             Timer::TaskTicks => Policy::Debounce,
-            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::ScheduledFiling | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold | Timer::OpenHold | Timer::PopoutTick => Policy::Once,
+            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::ScheduledFiling | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold | Timer::OpenHold | Timer::FrontWatch | Timer::PopoutTick => Policy::Once,
         }
     }
 }

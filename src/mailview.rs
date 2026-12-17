@@ -349,7 +349,7 @@ function away(bg){codeClear();tipHide();selOn=false;if(cur)cur.style.visibility=
 // number the app gave its page (`_pid`); the app says which it keeps (`keepIds`, a few) and a
 // frame it does not keep goes. A frame leaving the screen is kept when the app keeps its page.
 function retire(f){if(!f)return;if(keepShown&&f._pid&&keepIds.indexOf(f._pid)>=0&&(!warm[f._pid]||warm[f._pid]===f)){f.style.transition='';f.style.zIndex='';f._keep=0;f._ready=true;
-try{f.contentWindow.scrollTo(0,0)}catch(e){}stow(f);warm[f._pid]=f}else f.remove()}
+stow(f);warm[f._pid]=f}else f.remove()}
 // A kept frame out of sight. WebView2 (`keepPaint`) rasterises only what it draws, and decodes a
 // picture when it draws it: a hidden frame shown again would take its first frames to paint (the
 // message before, then pieces of the new one). So there a kept frame is drawn, at an opacity that
@@ -422,6 +422,12 @@ delete warm[pid];f._keep=0;unstow(f);try{var w=f.contentWindow;w.scrollTo(0,0);v
 document.documentElement.style.background=f._bg;f._exp=null;f._anch=null;f._keepAnch=0;try{f._w=f.contentWindow.innerWidth}catch(e){f._w=0}
 tipHide();codeClear();selOn=false;var old=cur;cur=f;ov(f);codeBuild();f.style.transition='';f.style.opacity='1';f.style.visibility='visible';if(old)retire(old);relayout(f,4);
 requestAnimationFrame(function(){requestAnimationFrame(function(){post('fronted:'+pid+':1')})})},
+// The page put on screen ahead of the header (`front`, page `pid`) goes back: the open message's
+// kept frame `old` comes back on screen, unchanged (its scroll too), and the other is kept if the
+// app keeps it. No such frame: `unfronted:0`, and the app makes the open message's page again.
+unfront:function(pid,old){var o=warm[old],f=cur;if(!f||f._pid!==pid||!o){post('unfronted:0');return}
+delete warm[old];unstow(o);document.documentElement.style.background=o._bg;tipHide();codeClear();selOn=false;cur=o;ov(o);codeBuild();
+o.style.transition='';o.style.opacity='1';o.style.visibility='visible';retire(f);relayout(o,4);watch(o,o._s)},
 // the page of the show just made is the app's page `pid` (kept once it leaves, if the app keeps it)
 tag:function(pid){if(nxt)nxt._pid=pid},
 // the pages the app keeps (`warm.rs`); any other kept frame goes

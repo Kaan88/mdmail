@@ -603,23 +603,23 @@ pub fn identity_addresses() -> Vec<String> {
 /// forged (its auth results do not tie it to the From domain) and not in Junk (F38): a spoofed
 /// "trusted" sender must not get its tracking pixels loaded. Policy `allow` still loads.
 pub fn allow_remote(m: &Value) -> bool {
-    remote_verdict(m, || reader::open_trust(m))
+    remote_verdict(m, mail::in_junk(m), || reader::open_trust(m))
 }
 
 /// [`allow_remote`] for message `m` of list row `row`, read through `client` (None: the demo), before
 /// it is the open message: its own account's authentication results, never the open message's
 /// login's. The same verdict its open then gives.
 pub fn allow_remote_for(m: &Value, row: &str, client: Option<&jmap::Client>) -> bool {
-    remote_verdict(m, || client.map(|c| reader::trust_of(row, m, c)).unwrap_or_default())
+    remote_verdict(m, mail::in_junk_row(row, m), || client.map(|c| reader::trust_of(row, m, c)).unwrap_or_default())
 }
 
-fn remote_verdict(m: &Value, trust: impl FnOnce() -> auth::Trust) -> bool {
+fn remote_verdict(m: &Value, junk: bool, trust: impl FnOnce() -> auth::Trust) -> bool {
     let prefs = settings::snapshot();
     let from = m["from"][0]["email"].as_str().unwrap_or("");
     let policy = trust::policy(&prefs);
     if policy == trust::ContentPolicy::Allow { return true; }
     let trusted = trustbook::is_trusted(&prefs, from)
-        && !mail::in_junk(m) && !trust::forged(&trust(), from);
+        && !junk && !trust::forged(&trust(), from);
     trust::loads_on_open(policy, trusted)
 }
 

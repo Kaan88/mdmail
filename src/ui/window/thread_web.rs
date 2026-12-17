@@ -1308,7 +1308,7 @@ impl Shell {
         if !card_input_current(&ev, show, live_show) { return; }
         match ev {
             // (the reader's own page only: a card's never makes pages ahead)
-            WebEvent::Input | WebEvent::FileNavigationFailed(_) | WebEvent::Prepped(..) | WebEvent::Miss(_) | WebEvent::Fronted(..) => {}
+            WebEvent::Input | WebEvent::FileNavigationFailed(_) | WebEvent::Prepped(..) | WebEvent::Miss(_) | WebEvent::Fronted(..) | WebEvent::Unfronted => {}
             WebEvent::Engaged(n) => {
                 if n == w.seq {
                     self.engage_reader();

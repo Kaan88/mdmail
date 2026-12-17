@@ -838,6 +838,9 @@ impl MailWeb {
     /// Whether held-back frames are awaited (never here).
     pub fn awaits_frame(&self) -> bool { false }
 
+    /// Frames from now on count as the page's (nothing here).
+    pub fn mark_frames(&self) {}
+
     /// Servo's network gate (open or not, as the view stands); None for WebKit.
     pub fn remote_gate(&self) -> Option<bool> {
         #[cfg(feature = "servo-reader")]

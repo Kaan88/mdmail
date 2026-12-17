@@ -458,6 +458,9 @@ pub struct Rx {
     pub(super) view_scale: f32,
     /// The page that went on screen ahead of its header waits for Servo's frame with it.
     pub(super) await_frame: Option<u64>,
+    /// Servo's frames are held back (`MailWeb::freeze`): every way out of a page put on screen
+    /// ahead of its header lets them out (`end_front`).
+    pub(super) frozen: bool,
     /// The demo's prepared bodies, as the body cache keeps them for a live account: by row and
     /// a hash of the message's body.
     pub(super) demo_prepared: HashMap<String, (u64, Arc<crate::Prepared>)>,
@@ -624,6 +627,10 @@ pub(super) fn overlays_needed_for_visible_backends(
 /// The longest a page laying out another message is kept out of view (`Shell::page_held`): one
 /// that never says it is laid out shows as it is after this.
 pub(super) const PAGE_HOLD_MAX: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// A page put on screen ahead of its header waits at most this long for its acknowledgement and
+/// (Servo) its frame (`Timer::FrontWatch`).
+pub(super) const FRONT_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// A message as the cache holds it for an open (`Shell::open_message_now`): its body, its
 /// conversation, its page prepared on the fetch thread, the client of its row (None: the demo).
@@ -915,8 +922,9 @@ impl Shell {
                 }
             }
             WebEvent::Shell => {
-                // a new shell holds no page of the one before
+                // a new shell holds no page of the one before, and holds nothing back
                 self.rx.kept.clear();
+                self.end_front();
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() {
                     w.shell_loaded();
@@ -989,6 +997,8 @@ impl Shell {
                 None => self.page_prepped(cx, pid, h, wide),
             },
             WebEvent::Fronted(pid, ok) => self.page_fronted(cx, pid, ok),
+            // the kept frame of the message on screen could not come back: its page is made again
+            WebEvent::Unfronted => { if self.reader.html && self.reader.is_ready() && self.rx.pending_open.is_none() { self.rx.page_on = None; self.show_page(); cx.request_redraw_all(); } }
             // the view had no such page: the open message's page is sent whole, as a new one
             WebEvent::Miss(n) => {
                 if n == self.rx.seq {
@@ -1191,7 +1201,7 @@ impl Shell {
         self.kept_view_check();
         // asked for again while it waits (the selection reported again): it keeps waiting
         if self.rx.pending_open.as_ref().is_some_and(|p| p.id == id) { return true; }
-        self.settle_pending_open(cx);
+        self.drop_pending_open();
         if !self.can_defer_open(id) { return false; }
         let Some(inst) = self.instant_page(id, mode) else { return false };
         let remote = crate::mailview::page_allows_remote(&inst.page.html);
@@ -1206,7 +1216,7 @@ impl Shell {
         let selected = self.mlist.single().is_some_and(|m| m.id == id);
         self.rx.pending_open = Some(PendingOpen { id: id.to_string(), pid, may_mark_read, may_send_receipt, mode, body: inst.body, page: inst.page, fronted: false, selected });
         self.timers.arm_in(Timer::OpenHold, cx.now(), PAGE_HOLD_MAX);
-        if ready.is_some() { self.front_pending(); }
+        if ready.is_some() { self.front_pending(cx); }
         // the neighbours are warmed now, as an open does at the click
         self.prefetch_bodies(id, &[]);
         cx.request_redraw_all();
@@ -1216,7 +1226,7 @@ impl Shell {
     /// The screen a switch can wait on: another message open and shown, its page on screen.
     fn can_defer_open(&self, id: &str) -> bool {
         // (a conversation's page scrolls with the reader: its place would carry over)
-        self.reader.conv.is_none() && self.reader.guard.current().is_some_and(|c| c != id)
+        self.reader.conv.is_none() && !self.composer_in_main() && self.reader.guard.current().is_some_and(|c| c != id)
             && self.reader.is_ready() && self.reader.html && !self.reader.source_mode
             && self.rx.shown_row.is_some() && self.rx.page_on == self.rx.shown_row && self.rx.revealed == self.rx.seq
             && self.rx.shell_ready && self.web.is_some()
@@ -1298,11 +1308,40 @@ impl Shell {
         Some(pid)
     }
 
+    /// Whether the waiting open is still what the window asks for: Mail on screen with its reader,
+    /// no account change, no composer over the reader, and (asked for by the list) still the row
+    /// selected. One that is not never opens, its page on screen already or not.
+    pub(super) fn pending_wanted(&self) -> bool {
+        let Some(p) = self.rx.pending_open.as_ref() else { return false };
+        !self.account_transition_active() && self.view == RailItem::Mail && self.reader_shown() && !self.composer_in_main()
+            && (!p.selected || self.mlist.single().is_some_and(|m| m.id == p.id))
+    }
+
+    /// The waiting message as the cache holds it now (keywords and folders as they are), and
+    /// whether the page made for it may still show: the same prepared body, and the same verdicts
+    /// on remote content and links for the message as it is now. None: no longer cached.
+    fn pending_fresh(&mut self) -> Option<(InstantBody, bool)> {
+        let (id, mode, prepared, allow, links_off) = {
+            let p = self.rx.pending_open.as_ref()?;
+            (p.id.clone(), p.mode, p.body.prepared.clone(), p.page.allow, p.page.links_off)
+        };
+        let fresh = self.instant_body(&id, mode)?;
+        let carried = self.rx.carry.as_deref() == Some(id.as_str());
+        let reuse = Arc::ptr_eq(&fresh.prepared, &prepared)
+            && crate::allow_remote_for(&fresh.m, &id, fresh.client.as_deref()) == allow
+            && actions::links_off_at_open(&fresh.m, carried) == links_off;
+        Some((fresh, reuse))
+    }
+
     /// The page the waiting open asked for, laid out, goes on screen ahead of the header
-    /// (`__bb.front`); Servo's frames are held back until the header follows.
-    fn front_pending(&mut self) {
+    /// (`__bb.front`); Servo's frames are held back until the header follows. An open no longer
+    /// wanted is given up first, and one whose message changed meanwhile (its links or remote
+    /// content decided otherwise now) opens at once with its page made afresh.
+    fn front_pending(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.rx.pending_open.as_ref().is_some_and(|p| !p.fronted) { return; }
+        if !self.pending_wanted() { return self.drop_pending_open(); }
+        if !self.pending_fresh().is_some_and(|(_, reuse)| reuse) { return self.flush_pending_open(cx); }
         let Some(p) = self.rx.pending_open.as_mut() else { return };
-        if p.fronted { return; }
         p.fronted = true;
         let pid = p.pid;
         let Some(w) = self.web.as_ref() else { return };
@@ -1310,7 +1349,9 @@ impl Shell {
         let mut keep = self.rx.kept.kept();
         keep.extend(self.rx.kept.cur_pid());
         w.script(&format!("window.__bb.retain({})", json!(keep)));
-        w.freeze(true);
+        if w.is_servo() { w.freeze(true); self.rx.frozen = true; }
+        // nothing waits on the page for long: past this, the open goes on or is given up
+        self.timers.arm_in(Timer::FrontWatch, cx.now(), FRONT_WAIT_MAX);
         crate::ui::framerec::stage(|| format!("front {pid}"));
         w.script(&format!("window.__bb.front({pid})"));
     }
@@ -1319,70 +1360,98 @@ impl Shell {
     fn page_fronted(&mut self, cx: &mut Cx<'_, Msg>, pid: u64, ok: bool) {
         crate::ui::framerec::stage(|| format!("fronted {pid} {ok}"));
         if !self.rx.pending_open.as_ref().is_some_and(|p| p.pid == pid) { return; }
-        if !ok { if let Some(p) = self.rx.pending_open.as_mut() { p.fronted = false; } }
-        // Servo: the frame with the page has not come yet; it comes held back (`servo_frame_held`)
-        if ok && self.web.as_ref().is_some_and(MailWeb::awaits_frame) { self.rx.await_frame = Some(pid); return; }
+        if !ok {
+            // nothing changed in the view: it opens as one whose page is still to come
+            if let Some(p) = self.rx.pending_open.as_mut() { p.fronted = false; }
+            self.end_front();
+            return self.commit_pending_open(cx);
+        }
+        // Servo: a frame drawn after this acknowledgement carries the page; it comes held back
+        // (`servo_frame_held`), or the watch gives up on it (`Timer::FrontWatch`)
+        if let Some(w) = self.web.as_ref().filter(|w| w.is_servo()) {
+            w.mark_frames();
+            self.rx.await_frame = Some(pid);
+            return;
+        }
         self.commit_pending_open(cx);
     }
 
-    /// Servo's first frame held back since the page went on screen: the message opens with it.
+    /// Servo's first frame held back since the page was acknowledged on screen: the message opens
+    /// with it.
     pub(crate) fn servo_frame_held(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(pid) = self.rx.await_frame.take() else { return };
         if self.rx.pending_open.as_ref().is_some_and(|p| p.pid == pid) { self.commit_pending_open(cx); }
     }
 
-    /// The message waiting for its page opens now, laid out or not; given up instead when it is no
-    /// longer what the window asks for (an account change, another page than Mail, a selection
-    /// gone elsewhere).
+    /// The watch on a page put on screen ahead of its header: the frame or the acknowledgement
+    /// never came. The open goes on if it is still wanted, else it is given up; nothing stays held.
+    pub(super) fn front_watch_fired(&mut self, cx: &mut Cx<'_, Msg>) {
+        crate::ui::framerec::stage(|| "front watch".into());
+        if self.rx.pending_open.as_ref().is_some_and(|p| p.fronted) { self.commit_pending_open(cx); }
+        self.end_front();
+    }
+
+    /// Whatever a page put on screen ahead of its header held: the wait for Servo's frame, the
+    /// watch, and Servo's frames themselves (the newest shows now).
+    pub(super) fn end_front(&mut self) {
+        self.rx.await_frame = None;
+        self.timers.cancel(Timer::FrontWatch);
+        self.rx.unfreeze = false;
+        if std::mem::take(&mut self.rx.frozen) { if let Some(w) = self.web.as_ref() { w.freeze(false); } }
+    }
+
+    /// The waiting message opens now, laid out or not, with the message as the cache holds it now
+    /// (its page reused only when it may still show, `pending_fresh`); given up instead when it is
+    /// no longer what the window asks for, its page on screen already or not.
     pub(super) fn commit_pending_open(&mut self, cx: &mut Cx<'_, Msg>) {
         let stale = self.kept_view_check();
-        let Some(p) = self.rx.pending_open.as_ref() else { return };
-        let wanted = !self.account_transition_active() && self.view == RailItem::Mail && self.reader_shown()
-            && (!p.selected || self.mlist.single().is_some_and(|m| m.id == p.id));
-        if !wanted && !p.fronted { return self.drop_pending_open(); }
+        if self.rx.pending_open.is_none() { return; }
+        if !self.pending_wanted() { return self.drop_pending_open(); }
+        let fresh = self.pending_fresh();
         let Some(p) = self.rx.pending_open.take() else { return };
         self.timers.cancel(Timer::OpenHold);
         let ready = self.rx.kept.ready(&p.page.key).is_some();
         if !ready { self.rx.switch_counts.2 += 1; }
         crate::ui::framerec::stage(|| format!("commit {}", p.id));
-        // the message as the cache holds it now: one dropped meanwhile opens as any other (and its
-        // page is made again), one changed is shown afresh
-        let fresh = self.instant_body(&p.id, p.mode);
-        let same = fresh.as_ref().is_some_and(|b| Arc::ptr_eq(&b.prepared, &p.body.prepared));
-        if same && !stale { self.rx.page_made = Some(p.page); }
-        if p.fronted { self.rx.fronted = Some(p.id.clone()); }
-        self.open_message_now(cx, &p.id, p.may_mark_read, p.may_send_receipt, p.mode, if same { Some(p.body) } else { fresh });
+        let reuse = fresh.as_ref().is_some_and(|(_, reuse)| *reuse) && !stale;
+        if reuse { self.rx.page_made = Some(p.page); if p.fronted { self.rx.fronted = Some(p.id.clone()); } }
+        else { self.unstage_kept(); }
+        // (a message no longer cached opens as any other, through a worker)
+        self.open_message_now(cx, &p.id, p.may_mark_read, p.may_send_receipt, p.mode, fresh.map(|(b, _)| b));
         self.rx.fronted = None;
+        // the page swapped in with its header: Servo's held frames show with this draw
+        // (`place_web`); any other way, nothing stays held
+        if self.rx.unfreeze { self.rx.await_frame = None; self.timers.cancel(Timer::FrontWatch); } else { self.end_front(); }
     }
 
     /// A theme change or another state that the page made for the waiting message no longer
-    /// matches: the message opens now with its page made afresh.
+    /// matches: the message opens now (if still wanted) with its page made afresh.
     pub(super) fn flush_pending_open(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.rx.pending_open.is_none() { return; }
+        if !self.pending_wanted() { return self.drop_pending_open(); }
         let Some(p) = self.rx.pending_open.take() else { return };
         self.timers.cancel(Timer::OpenHold);
         self.unstage_kept();
+        self.end_front();
         let fresh = self.instant_body(&p.id, p.mode);
         self.open_message_now(cx, &p.id, p.may_mark_read, p.may_send_receipt, p.mode, fresh);
     }
 
-    /// Another open replaces the waiting one: given up, unless its page went on screen already,
-    /// then it opens first (the window never shows one message's header over another's page).
-    pub(super) fn settle_pending_open(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.rx.pending_open.as_ref().is_some_and(|p| p.fronted) { self.commit_pending_open(cx); } else { self.drop_pending_open(); }
-    }
-
-    /// The message waiting for its page does not open (another one did, or the reader closed or
-    /// left). Should its page be on screen already, the open message's page is made again.
+    /// The waiting message does not open (another open, a selection elsewhere, the reader closed
+    /// or covered). Should its page be on screen already, the open message's page comes back: the
+    /// kept frame swapped back (`__bb.unfront`), or, where none is kept, made again.
     pub(super) fn drop_pending_open(&mut self) {
         let Some(p) = self.rx.pending_open.take() else { return };
         self.timers.cancel(Timer::OpenHold);
-        self.unstage_kept();
-        if let Some(w) = self.web.as_ref() { w.freeze(false); }
         if p.fronted && self.reader.html && self.reader.is_ready() {
-            self.rx.kept.clear();
-            self.rx.page_on = None;
-            self.show_page();
+            let old = self.rx.kept.cur_pid();
+            match (self.web.as_ref(), old) {
+                (Some(w), Some(old)) if !w.is_servo() => w.script(&format!("window.__bb.unfront({},{old})", p.pid)),
+                _ => { self.rx.page_on = None; self.show_page(); }
+            }
         }
+        self.unstage_kept();
+        self.end_front();
     }
 
     /// The page an open waited for is back under the bounds (`warm::Pages::unstage`).
@@ -1400,6 +1469,9 @@ impl Shell {
         if self.rx.kept_view == gen { return false; }
         self.rx.kept_view = gen;
         self.rx.kept.clear();
+        // (a new view holds nothing back)
+        self.rx.frozen = false;
+        self.rx.await_frame = None;
         true
     }
 
@@ -1417,7 +1489,7 @@ impl Shell {
         if !self.rx.kept.prepped(pid, (h, wide), self.view_layout()) { return; }
         if self.rx.pending_open.as_ref().is_some_and(|p| p.pid == pid) {
             self.rx.switch_counts.1 += 1;
-            self.front_pending();
+            self.front_pending(cx);
             cx.request_redraw_all();
         }
         else { self.timers.arm(Timer::PrepAhead, cx.now()); }
@@ -1461,7 +1533,7 @@ impl Shell {
             "open": self.reader.guard.current(),
             "shown": match &self.reader.shown { rp::Shown::Ready => "ready", rp::Shown::Loading => "loading", rp::Shown::Empty => "empty", _ => "other" },
             "page_on": self.rx.page_on, "seq": self.rx.seq, "revealed": self.rx.revealed,
-            "held": self.page_held(), "kept": self.rx.kept.len(),
+            "held": self.page_held(), "kept": self.rx.kept.len(), "frozen": self.rx.frozen,
             "swaps": self.rx.switch_counts.0, "waited": self.rx.switch_counts.1, "went_on": self.rx.switch_counts.2,
             "frames": self.rx.switch_frames,
         })
@@ -1789,7 +1861,7 @@ impl Shell {
         let Some(w) = self.web.as_ref() else { return };
         // a page that went on screen ahead of its header: this frame draws the header, Servo's
         // frames held back since show with it
-        if std::mem::take(&mut self.rx.unfreeze) { w.freeze(false); }
+        if std::mem::take(&mut self.rx.unfreeze) { w.freeze(false); self.rx.frozen = false; }
         #[cfg(any(windows, feature = "servo-reader"))]
         if self.page_hold_now() { w.hold(cx); self.rx.place = Some(Place::Parked); return; }
         let slot = self.reader_page_slot(f);

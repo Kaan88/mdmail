@@ -136,6 +136,9 @@ pub enum WebEvent {
     /// A kept page went on screen ahead of the header (`__bb.front`) and a frame with it has been
     /// drawn (true), or it could not (false: nothing changed).
     Fronted(u64, bool),
+    /// The page on screen ahead of its header could not be swapped back for the open message's
+    /// kept frame (`__bb.unfront`): that page is to be made again.
+    Unfronted,
 }
 
 impl WebEvent {
@@ -657,6 +660,7 @@ fn receive_page_for(tag: u32, reader_gen: u64, b: &str, stamped_links: bool, rev
         else if let (0, Some(p)) = (tag, b.strip_prefix("prepped:")) { parse_prepped(p) }
         else if let (0, Some(n)) = (tag, b.strip_prefix("miss:")) { n.parse().ok().map(WebEvent::Miss) }
         else if let (0, Some(f)) = (tag, b.strip_prefix("fronted:")) { parse_fronted(f) }
+        else if tag == 0 && b == "unfronted:0" { Some(WebEvent::Unfronted) }
         else if b == "input" { Some(WebEvent::Input) }
         else if let Some(ev) = parse_engaged(b) { Some(ev) }
         else if let Some(ev) = parse_anchor(b) { Some(ev) }
@@ -1645,6 +1649,12 @@ mod imp {
             let _ = on;
         }
 
+        /// Servo: frames from now on count as the page's (`awaits_frame`).
+        pub fn mark_frames(&self) {
+            #[cfg(feature = "servo-reader")]
+            if let Engine::Servo(s) = &self.engine { s.mark_frames(); }
+        }
+
         /// Whether the page's frames are held back and none has come since (Servo): the window waits
         /// for one before it shows its own part with it.
         pub fn awaits_frame(&self) -> bool {
@@ -2179,6 +2189,7 @@ impl MailWeb {
     pub fn remote_gate(&self) -> Option<bool> { None }
     pub fn freeze(&self, _on: bool) {}
     pub fn awaits_frame(&self) -> bool { false }
+    pub fn mark_frames(&self) {}
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
     pub fn keep_order_this_frame(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }

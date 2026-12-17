@@ -4771,7 +4771,7 @@ impl Shell {
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
         // what a test probes or does next sees the message it opened (`defer_open`), except the
         // probe of the switch itself and another open or selection (as a click, it gives the
-        // waiting message up or opens it, `settle_pending_open`)
+        // waiting message up, `drop_pending_open`)
         if cmd == "switch-state" {
             match rest {
                 "watch" => self.rx.switch_frames = Some(Vec::new()),
@@ -4780,8 +4780,10 @@ impl Shell {
             }
             return Some(self.switch_state().to_string());
         }
-        // (a theme change makes the waiting page afresh itself, `set_theme_colours`)
-        if !matches!(cmd, "select" | "open" | "theme") { self.commit_pending_open(cx); }
+        // (a theme change makes the waiting page afresh itself, `set_theme_colours`; keys and text
+        // go through the window's input, which decides as for a person's, `opens_pending`; a
+        // reply composed is the toolbar's click, on the message on screen)
+        if !matches!(cmd, "select" | "open" | "theme" | "key" | "key-repeat" | "type" | "compose") { self.commit_pending_open(cx); }
         if cmd == "fixture-contacts-reload" && self.demo {
             self.contacts_reset();
             self.open_contacts(cx);
@@ -7194,6 +7196,7 @@ impl App for Shell {
             Some(Timer::PageHold) => { self.page_hold_wake(); cx.request_redraw_all(); }
             // the page of a message opened from the cache took too long: it opens as any other
             Some(Timer::OpenHold) => self.commit_pending_open(cx),
+            Some(Timer::FrontWatch) => self.front_watch_fired(cx),
             Some(Timer::PrepAhead) => self.prep_ahead(cx),
             #[cfg(windows)]
             Some(Timer::WebStart) => self.reader_web_start_timeout(cx),
@@ -7582,12 +7585,17 @@ pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)
 /// Input that acts on the open message wherever it lands: a key, typed text (a message waiting for
 /// its page opens first, `defer_open`).
 fn opens_pending(event: &Event) -> bool {
+    // (typed text is no command: a key's text follows its key event, which decided already)
     match event {
-        Event::Preedit(_) => true,
-        Event::Text(t) => t.chars().any(|c| !c.is_control()),
-        Event::Key(k) => k.name.is_some() && !moves_through_list(k),
+        Event::Key(k) => k.name.is_some() && !moves_through_list(k) && !leaves_message(k),
         _ => false,
     }
+}
+
+/// A key that leaves the message rather than acting on it (Escape, Back): it gives a waiting open
+/// up instead (`drop_pending_open`), never opens it half-made.
+fn leaves_message(k: &KeyPress) -> bool {
+    matches!(k.name, Some(KeyName::Escape | KeyName::Backspace)) || (k.mods.alt && matches!(k.name, Some(KeyName::Left)))
 }
 
 /// A key that steps to another message (the list's arrows and pages, the reader's j / k).
