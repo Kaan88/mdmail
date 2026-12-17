@@ -321,6 +321,57 @@ fn a_waiting_open_never_opens_unwanted_or_half_made() {
     assert_eq!(json(&mut io, &format!("keywords {}", ids[2])), seen, "nor was it marked read");
 }
 
+/// While a message waits for its page (held back by `MDMAIL_DEMO_PREP_DELAY_MS`), the keyboard
+/// moves the list on (Down) and clicks go A -> B -> C: the message on screen at the end is the one
+/// selected last, and the ones passed over never open, are never marked read, and their page
+/// arriving late changes nothing.
+#[test]
+fn a_waiting_open_passed_over_by_the_keyboard_or_clicks_never_opens() {
+    let scratch = Scratch::new("switch-passed");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "mockups-html", &[("MDMAIL_WEBVIEW", "layers"), ("MDMAIL_DEMO_PREP_DELAY_MS", "800")]);
+    let json = |io: &mut BufReader<TcpStream>, line: &str| -> Value { serde_json::from_str(&command(io, line)).unwrap() };
+    let ids = ["a0-inbox-m2", "a0-inbox-m3", "a0-inbox-m4"];
+    for (i, id) in ids.iter().enumerate() {
+        let file = scratch.0.join(format!("p{i}.json"));
+        let body = format!("<div style='font:20px serif;padding:20px'>Passed {i}</div>");
+        std::fs::write(&file, json!({"subject": format!("Passed {i}"), "from": [{"name": "Sender", "email": "s@example.org"}],
+            "to": [{"name": "Robin", "email": "robin@example.com"}], "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "textBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": body}}, "attachments": []}).to_string()).unwrap();
+        assert_eq!(command(&mut io, &format!("reader-pref body-for {id} {}", file.display())), "ok");
+    }
+    let settled = |io: &mut BufReader<TcpStream>, id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s = json(io, "switch-state");
+            if s["pending"].is_null() && s["open"] == id && s["shown"] == "ready" && s["seq"] == s["revealed"] && s["page_on"] == id && s["frozen"] == false { return; }
+            assert!(Instant::now() < deadline, "{id} never settled: {s}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    assert!(command(&mut io, &format!("open {}", ids[0])).starts_with("ok "));
+    settled(&mut io, ids[0]);
+    let seen = |io: &mut BufReader<TcpStream>, id: &str| json(io, &format!("keywords {id}"));
+    let seen3 = seen(&mut io, ids[1]);
+    // m3 waits for its page; Down moves the list to m4 before m3's page is laid out
+    assert!(command(&mut io, "select 3").starts_with("ok "));
+    assert_eq!(json(&mut io, "switch-state")["pending"], ids[1]);
+    command(&mut io, "key Down");
+    settled(&mut io, ids[2]);
+    std::thread::sleep(Duration::from_millis(1200));
+    let s = json(&mut io, "switch-state");
+    assert_eq!(s["open"], ids[2], "the row selected last is the one on screen: {s}");
+    assert!(s["pending"].is_null(), "{s}");
+    assert_eq!(seen(&mut io, ids[1]), seen3, "the message passed over was never marked read");
+    // clicks A -> B -> C while B waits: C opens, B never does
+    assert!(command(&mut io, "select 3").starts_with("ok "));
+    assert!(command(&mut io, "select 2").starts_with("ok "));
+    settled(&mut io, ids[0]);
+    std::thread::sleep(Duration::from_millis(1200));
+    let s = json(&mut io, "switch-state");
+    assert_eq!(s["open"], ids[0], "{s}");
+    assert_eq!(seen(&mut io, ids[1]), seen3, "B was passed over: never marked read");
+}
+
 /// The switch under Servo (the servo-reader gate, with `MDMAIL_SERVO_LIBRARY`): kept and waiting
 /// opens show no frame with a message still loading or its page held, the header and page are of
 /// one message in every frame the window draws (the window's bookkeeping, not the composed
