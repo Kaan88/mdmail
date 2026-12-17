@@ -83,10 +83,13 @@ pub(super) fn label_problems(page: &Page, gfx: &mut Gfx) -> Vec<String> {
         // a key field's Show word and Test connection button follow its box in the row
         let suffix = page.form.slot_rect(fi, Slot::Button);
         let right = if suffix.w > 0.0 { ctrl.right().max(suffix.right()) } else { ctrl.right() };
-        // (a button whose caption alone is wider than its row's insides, at 200% text in the
-        // smallest window, cannot fit in any arrangement: the form's buttons do not wrap their
+        // the buttons whose caption alone is wider than their row's insides at 200% text in
+        // the smallest window: four with Segoe UI, two more (Password, Create an app password)
+        // with a wider interface font such as DejaVu Sans (the form's buttons do not wrap their
         // caption; listed in GAPS)
-        let caption_too_wide = matches!(form_row, Row::Action { .. }) && ctrl.w > rect.w - 2.0 * pad;
+        let caption_too_wide = page.zoom >= 2.0 && page.single && matches!(form_row, Row::Action { .. }) && ctrl.w > rect.w - 2.0 * pad
+            && (matches!(row.key.as_str(), "server.sec.totp.start" | "contacts.manage.newBook" | "contacts.carddav" | "server.sec.pw.open" | "server.sec.app.new")
+                || row.key.starts_with("server.rule.condition.remove:"));
         if !caption_too_wide && (ctrl.x < rect.x + pad - 0.5 || right > rect.right() - pad + 0.5) {
             out.push(format!("{what}: control {ctrl:?} leaves its card's padding {rect:?}"));
         }
@@ -642,12 +645,10 @@ fn a_large_header_wraps_and_scrolls_away_with_the_rows() {
         let before = page.form.body_rect();
         assert!(page.form_heading.together.is_some(), "{tab}: too little room under the header for two rows");
         if tab == settings::page::AI {
-            // it opens with its title whole above the rows (it used to open with none at 200%:
-            // the rows' room came first); the rows keep the rest above its Save footer, a
-            // control's room wherever the title leaves that
+            // it opens with its title whole above the rows (it used to open with none at 200%)
+            // and a control's room above its Save footer
             assert!(before.y + 0.5 >= page.title_end && page.title_end > 0.0, "{tab}: the title shows whole at rest ({before:?}, title to {})", page.title_end);
-            let room = page.ai_save.y - 10.0 - page.title_end - 2.0;
-            assert!(before.h + 0.5 >= 60.0_f32.min(room), "{tab}: the rows keep the room the title leaves ({before:?}, {room})");
+            assert!(before.h >= 60.0 - 0.5, "{tab}: the rows keep some room ({before:?})");
         } else {
             // round 2 (look M02): at first display no room is kept for the rows at the
             // header's cost: the whole header shows, or (taller than the page) fills it
@@ -1521,7 +1522,7 @@ fn every_page_takes_the_one_column_in_the_real_window() {
 }
 
 /// Phase 2: one row rule on every page: every row with a control has the round 3 padding
-/// above and below it (11 px: a row with the form's 28 px control is at least 50 high).
+/// above and below it (11 px), every row with a control at least `rd::ROW_MIN` high.
 #[test]
 fn every_row_follows_the_one_row_rule_on_every_page() {
     let _scope = settings::CacheScope::new();
@@ -1814,4 +1815,267 @@ fn row_labels_take_the_round_three_face_and_fields_their_width() {
     let f = page.rows.iter().position(|r| r.kind == "text").expect("a text field");
     let field = page.form.control_rect(page.form_index(f).unwrap());
     assert!((field.w - super::rd::FIELD_W).abs() <= 0.5, "field {field:?}, not {} wide", super::rd::FIELD_W);
+}
+
+/// Round 3 review: the open filter editor's labels and fields stay inside their cards in the
+/// smallest window at every text size (its 210 px fields crossed the row's padding at 150%).
+#[test]
+fn the_filter_editors_fields_stay_in_their_cards() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+            crate::server_settings::button("server.rule.edit:reviews", page.srv.as_ref().unwrap());
+            page.load();
+            draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            assert!(page.rows.iter().any(|r| r.key == "server.rule.heading"), "{w}x{h} {font}: the editor is open");
+            for problem in label_problems(&page, &mut gfx) {
+                failures.push(format!("{w}x{h} {font}: {problem}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Round 3 review: the calendar heading's title (with its count) and New calendar stand above
+/// its description at every size: the title wraps or the button goes under it, and the
+/// description starts under both, in rows reserved for it.
+#[test]
+fn the_calendar_heading_stands_above_its_description() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
+            draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let i = page.rows.iter().position(|r| r.kind == "calendar-heading").expect("the heading");
+            let rect = page.row_rect_of(i).unwrap();
+            let cards = page.rows.iter().filter(|r| r.kind == "calendar-card").count();
+            let title = super::calendar::heading_title(&page.rows[i], cards);
+            let mut scratch = mdshared_text::Bitmap::new(1, 1);
+            let mut p = Painter::new(&mut scratch, &mut gfx, page.zoom);
+            let col = page.form.column_rect();
+            let layout = super::calendar::heading_layout(&mut p, &title, &page.rows[i].text, rect.y, col);
+            let (title_h, _) = super::registry::heading_layout(&mut p, &title, layout.title.w, false);
+            let case = format!("{w}x{h} {font}");
+            if layout.title.y + title_h > layout.desc_top + 0.5 { failures.push(format!("{case}: the title ends at {} under the description's top {}", layout.title.y + title_h, layout.desc_top)); }
+            if layout.button.bottom() > layout.desc_top + 0.5 { failures.push(format!("{case}: the button ends at {} under the description's top {}", layout.button.bottom(), layout.desc_top)); }
+            if layout.button.x < col.x - 0.5 || layout.button.right() > col.right() + 0.5 { failures.push(format!("{case}: the button {:?} leaves the column {col:?}", layout.button)); }
+            // the title and the button do not overlap
+            let title_box = Rect::new(layout.title.x, layout.title.y, layout.title.w, title_h);
+            if title_box.right() > layout.button.x + 0.5 && layout.button.y < title_box.bottom() - 0.5 && title_box.y < layout.button.bottom() - 0.5 {
+                failures.push(format!("{case}: the title {title_box:?} runs under the button {:?}", layout.button));
+            }
+            // the description ends inside its rows
+            let desc = page.section_desc(&page.rows[i]);
+            let width = (col.w - 4.0).max(1.0);
+            let desc_h = if p.measure(Face::Ui, 12.0, &desc).ceil() <= width { p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &desc) }
+                else { p.paragraph_height_wrapped(Face::Ui, 12.0, width, &desc, mdshared_ui::gfx::Wrap::Anywhere) };
+            let rows = page.wrapped_for_row(&page.rows[i]).map_or(0, |l| l.help_rows);
+            let end = page.row_rect_of(i + rows).unwrap().bottom();
+            if layout.desc_top + desc_h > end + 0.5 { failures.push(format!("{case}: the description ends at {} past its rows' end {end}", layout.desc_top + desc_h)); }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Round 3 review: hovering a calendar or a filter in a narrow card keeps its name: the
+/// actions take the card's second line (a calendar) or a line of their own at its foot (a
+/// filter), under the name's line, at 200% text in the smallest window.
+#[test]
+fn narrow_cards_keep_their_name_beside_their_actions() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let m = window_metrics("huge");
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    // a calendar that is not the default (all its actions)
+    let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
+    let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
+    let i = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "calendar-card").map(|(i, _)| i).nth(1).expect("a second calendar");
+    scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, i);
+    let rect = page.row_rect_of(i).unwrap();
+    page.calendar_pointer(rect.cx(), rect.cy());
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    let actions = page.calendar_action_rects(i);
+    assert!(!actions.is_empty(), "the actions show on hover");
+    // on the card's second line: under the name's line (its middle above the card's)
+    for r in &actions { assert!(r.cy() > rect.cy() + 2.0, "calendar action {r:?} on the name's line of {rect:?}"); }
+    // a filter
+    let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+    let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
+    let i = page.rows.iter().position(|r| r.kind == "rule").expect("a filter");
+    scroll_into_view(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m, i);
+    let head = page.row_rect_of(i).unwrap();
+    page.pointer_move(head.cx(), head.cy());
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    let actions = page.filter_action_rects(i);
+    assert!(!actions.is_empty(), "the filter's actions show on hover");
+    for r in &actions { assert!(r.y >= head.bottom() - 1.0, "filter action {r:?} on the name's line {head:?}"); }
+    // its delete question: Delete and Cancel on the card's foot line, the question the card's
+    // width on the line above them (it had ~18 px beside the buttons)
+    let delete = *actions.iter().max_by(|a, b| a.right().total_cmp(&b.right())).unwrap();
+    page.press(delete.cx(), delete.cy(), Mods::default(), 1);
+    page.release(delete.cx(), delete.cy());
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    let buttons = page.filter_action_rects(i);
+    assert_eq!(buttons.len(), 2, "Delete and Cancel ({buttons:?})");
+    for r in &buttons { assert!(r.y >= head.bottom() - 1.0, "delete button {r:?} on the name's line {head:?}"); }
+}
+
+/// Round 3 review: a section heading on more lines stays painted while its first line has
+/// scrolled away (it was culled by its first line's height), on every page that has one.
+#[test]
+fn a_wrapped_heading_stays_while_its_first_line_scrolls_away() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let m = window_metrics("huge");
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    let mut checked = 0;
+    for tab in all_pages() {
+        let mut page = white_boxes_fixture_page(tab);
+        let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
+        let spec = super::registry::spec(tab);
+        let mut scratch = mdshared_text::Bitmap::new(1, 1);
+        let wrapped = (0..page.rows.len()).filter(|&i| page.rows[i].kind == "section").find_map(|i| {
+            let rect = page.row_rect_of(i)?;
+            let row = &page.rows[i];
+            let mut p = Painter::new(&mut scratch, &mut gfx, page.zoom);
+            let (h, _) = super::registry::heading_layout(&mut p, &row.label, super::registry::heading_width(row, rect.w), (spec.advanced)(row));
+            (h > super::rd::HEADING_LINE + 10.0).then_some((i, h))
+        });
+        let Some((i, h)) = wrapped else { continue };
+        // the header scrolled away first (as the wheel does), then its first line just above
+        // the rows' top, the rest under it
+        if page.form_heading.together.is_some() {
+            let body = page.form.body_rect();
+            page.wheel(body.cx(), body.cy(), 10_000.0);
+            paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+        }
+        for _ in 0..8 {
+            let (rect, body) = (page.row_rect_of(i).unwrap(), page.form.body_rect());
+            let delta = rect.y - (body.y - super::rd::HEADING_LINE - 2.0);
+            if delta.abs() < 1.0 { break; }
+            page.form.wheel(body.cx(), body.cy(), delta);
+            paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+        }
+        let (rect, body) = (page.row_rect_of(i).unwrap(), page.form.body_rect());
+        if body.h < 40.0 || rect.y + super::rd::HEADING_LINE > body.y || rect.y + h < body.y + 12.0 { continue; }
+        let shown = Rect::new(rect.x, body.y, rect.w, (rect.y + h - body.y).min(body.h));
+        assert!(ink_in(&bmp, 520, 480, scale_rect(shown, page.zoom), pal.text, 60),
+            "{tab}: {:?}'s lines under the rows' top are painted ({shown:?})", page.rows[i].label);
+        checked += 1;
+    }
+    assert!(checked > 0, "some page has a wrapped heading at 200% in the smallest window");
+}
+
+/// Round 3 review: the filter editor's × with its heading scrolled a few pixels up is pressed
+/// where it still shows (it was drawn and not pressable).
+#[test]
+fn a_partly_scrolled_filter_editor_close_button_still_closes() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let m = window_metrics("medium");
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+    crate::server_settings::button("server.rule.edit:reviews", page.srv.as_ref().unwrap());
+    page.load();
+    let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
+    let body = page.form.body_rect();
+    page.form.wheel(body.cx(), body.cy(), -10_000.0);
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    let whole = page.filter_close_rect().expect("the × at the top");
+    // a few pixels up: its top under the rows' top edge
+    let step = page.form.body_rect().y - whole.y + 8.0;
+    page.form.wheel(body.cx(), body.cy(), step);
+    paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+    let shown = page.filter_close_rect().expect("the × still pressable where it shows");
+    assert!(shown.h < whole.h && shown.h > 0.0 && shown.y >= page.form.body_rect().y - 0.5, "{shown:?} of {whole:?}");
+    page.press(shown.cx(), shown.cy(), Mods::default(), 1);
+    assert_eq!(page.release(shown.cx(), shown.cy()), Act::Button("server.rule.close".into()));
+}
+
+/// Round 3 review: Out of office's labels are the pages' face; the help of Automatic reply and
+/// Forward messages is never inline under their Active/Off badge; a forwarding address being
+/// typed keeps its Unsaved badge in view when its label stands above the field.
+#[test]
+fn out_of_office_keeps_its_badges_clear_and_in_view() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(false).pal;
+            let mut page = white_boxes_fixture_page(settings::page::VACATION);
+            let f = page.rows.iter().position(|r| r.key == super::vacation::FORWARD_TO).expect("Forward to");
+            page.rows[f].on = true;
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let case = format!("{w}x{h} {font}");
+            for key in ["server.vacation.isEnabled", "server.vacation.forwardEnabled"] {
+                let Some(i) = page.rows.iter().position(|r| r.key == key) else { continue };
+                let row = &page.rows[i];
+                let help = page.wrapped_help(row);
+                if help.is_empty() || page.wrapped_for_row(row).is_some_and(|l| l.help_rows > 0) { continue; }
+                let fi = page.form_index(i).unwrap();
+                let (rect, ctrl) = (page.form.rect_of_row(fi), page.form.control_rect(fi));
+                let mut scratch = mdshared_text::Bitmap::new(1, 1);
+                let mut p = Painter::new(&mut scratch, &mut gfx, page.zoom);
+                let room = ctrl.x - rect.x - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0 - page.vacation_label_room(&mut p, row);
+                let need = p.measure(Face::Ui, FORM_HELP_SIZE, &help);
+                if need > room + 0.5 { failures.push(format!("{case}: {key}'s help ({need} px) runs under its badge ({room} px)")); }
+            }
+            // the Unsaved badge shows on Forward to's row, beside or under its label (found
+            // again: drawing adds the wrapped rows)
+            let f = page.rows.iter().position(|r| r.key == super::vacation::FORWARD_TO).unwrap();
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, f);
+            let f = page.rows.iter().position(|r| r.key == super::vacation::FORWARD_TO).unwrap();
+            assert!(page.control_rect_of(f, None).is_some(), "{case}: Forward to is in view");
+            let rect = page.row_rect_of(f).unwrap();
+            let above = page.wrapped_for_row(&page.rows[f]).map_or(0, |l| l.label_rows);
+            let top = page.row_rect_of(f - above).unwrap_or(rect);
+            let area = Rect::new(rect.x, top.y, rect.w, rect.bottom() - top.y);
+            let fill = crate::ui::tokens::warn_fill(pal.dark);
+            if !super::tests::rect_has_rgb(&bmp, w, h, scale_rect(area, page.zoom), fill, 8) { failures.push(format!("{case}: no Unsaved badge on Forward to (label above: {above})")); }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Round 3 review: the warning under a credential just created ("Copy this … now") is painted
+/// once: by the rows under it when it wraps (it was also painted in its own row).
+#[test]
+fn a_new_credentials_warning_is_painted_once() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut wrapped = 0;
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(false).pal;
+            let mut page = white_boxes_fixture_page(settings::page::SECURITY);
+            {
+                let mut k = page.srv.as_ref().unwrap().lock().unwrap();
+                k.sec.account = k.account.clone();
+                k.sec.shown = Some(crate::security::Shown { label: "Phone".into(), secret: "s3cret".into(), kind: crate::security::Kind::AppPassword });
+            }
+            page.load();
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let Some(i) = page.rows.iter().position(|r| r.key == "server.sec.shown") else { panic!("{w}x{h} {font}: the new credential") };
+            if !page.is_wrapped_help(&page.rows[i]) { continue; }
+            wrapped += 1;
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+            let row = page.row_rect_of(i).unwrap();
+            let control = page.control_rect_of(i, None).unwrap();
+            // under the secret, in its own row: no muted text (the warning is in the rows after)
+            // (where the page painted it: 15 px under the middle, clear of the secret)
+            let band = Rect::new(row.x + 35.0, row.cy() + 10.0, (control.x - row.x - 43.0).max(1.0), 10.0);
+            assert!(!ink_in(&bmp, w, h, scale_rect(band, page.zoom), pal.muted, 24), "{w}x{h} {font}: the warning is painted in its row too ({band:?})");
+        }
+    }
+    assert!(wrapped > 0, "the warning wraps in the smallest window");
 }

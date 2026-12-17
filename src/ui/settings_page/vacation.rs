@@ -474,13 +474,15 @@ impl Page {
                     let clip = p.clip(left);
                     p.fill(left, card);
                     let label_y = if wrapped { left.cy() } else { left.y + 11.0 };
-                    // a label too long for the row stands above it (`Page::label_rows`)
-                    if !self.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0) {
-                        p.text(Face::Ui, 13.0, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
+                    // a label too long for the row, with its Unsaved badge, stands above it
+                    // (`Page::label_rows`, `vacation_label_room`)
+                    let stacked = self.wrapped_for_row(row).is_some_and(|l| l.label_rows > 0);
+                    if !stacked {
+                        p.text(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, left.x + 3.0, label_y, &row.label, pal.text, left.w - 6.0);
                     }
                     if self.forward_draft(row).is_some() {
-                        // after the label, measured
-                        let x = left.x + 3.0 + p.measure(Face::Ui, 13.0, &row.label).ceil() + 8.0;
+                        // after the label, measured; at the front of the row when the label stands above
+                        let x = left.x + 3.0 + if stacked { 0.0 } else { p.measure(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, &row.label).ceil() + 8.0 };
                         let w = badge_width(p, "Unsaved");
                         draw_badge(p, Rect::new(x, label_y - 9.0, w, 17.0), pal.text,
                             super::super::tokens::warn_fill(pal.dark), "Unsaved");
@@ -591,6 +593,16 @@ fn draw_text(p: &mut Painter, pal: &Palette, r: Rect, size: f32, text: &str) {
 /// A badge's width: its word (10.5 semibold) and 8 px either side.
 fn badge_width(p: &mut Painter, text: &str) -> f32 {
     p.measure(Face::Semibold, 10.5, text).ceil() + 16.0
+}
+
+impl Page {
+    /// The room a row's label leaves on Out of office: its Active/Off badge before its switch
+    /// (`status_badge_room`) and an Unsaved badge after a forwarding address being typed; 0 on
+    /// other pages.
+    pub(super) fn vacation_label_room(&self, p: &mut Painter, row: &SettingRow) -> f32 {
+        if self.tab_id() != settings::page::VACATION { return 0.0; }
+        status_badge_room(p, row) + if self.forward_draft(row).is_some() { badge_width(p, "Unsaved") + 8.0 } else { 0.0 }
+    }
 }
 
 /// The room an automatic reply's or forwarding's Active/Off badge takes before its switch

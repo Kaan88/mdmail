@@ -160,7 +160,8 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 19.0, if stacked { value_y } else { row.cy() - 15.0 }, green);
             if !stacked { p.text(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, row.x + 35.0, row.cy() - 15.0, &data.label, green, w); }
             p.text(Face::Mono, 13.0, row.x + 35.0, value_y, &data.text, pal.text, w);
-            p.text(Face::Ui, 11.5, row.x + 35.0, desc_y, &data.desc, pal.muted, w);
+            // the warning once: the rows under it hold it when it wraps (`wrap_form_help`)
+            if !page.is_wrapped_help(data) { p.text(Face::Ui, 11.5, row.x + 35.0, desc_y, &data.desc, pal.muted, w); }
         } else if credential_panel(&data.key) || matches!(data.key.as_str(), "server.sec.secret.copy" | "server.sec.secret.done") {
             let success = data.key.starts_with("server.sec.secret.");
             let fill = mix(card, if success { green(pal) } else { pal.accent }, if success { 0.13 } else { 0.07 });
@@ -194,10 +195,12 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
             if let Some((label, value)) = data.label.split_once(": ") {
                 let x = row.x + 14.0;
                 let right = left_of_control(&page.form, index, row);
-                let field = Rect::new(x + 167.0, row.cy() - 14.0, (right - x - 173.0).max(0.0), 28.0);
+                // the pages' field height and label face (`registry::metrics`)
+                let fh = super::rd::CONTROL_H;
+                let field = Rect::new(x + 167.0, (row.cy() - fh / 2.0).round(), (right - x - 173.0).max(0.0), fh);
                 p.fill(Rect::new(row.x + 1.0, row.y + 1.0, (right - row.x - 4.0).max(0.0), row.h - 2.0), card);
                 let y = row.cy() - if data.desc.is_empty() { 0.0 } else { 7.0 };
-                p.text(Face::Semibold, 12.0, x, y, label, pal.text, 161.0);
+                p.text(super::rd::LABEL_FACE, super::rd::LABEL_SIZE, x, y, label, pal.text, 161.0);
                 if !data.desc.is_empty() { p.text(Face::Ui, 11.5, x, y + 15.0, &data.desc, pal.muted, 161.0); }
                 p.frame(field, 5.0, pal.field, pal.line);
                 p.text(Face::Mono, 12.0, field.x + 9.0, field.cy(), value, pal.text, (field.w - 18.0).max(0.0));

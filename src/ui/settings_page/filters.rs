@@ -563,8 +563,10 @@ impl Page {
                 let hit = Hit { action: Action::Close, row: i };
                 if self.filters.pointer.is_some_and(|(x, y)| rect.contains(x, y)) { p.rbox(rect, tokens::RADIUS, pal.hover); }
                 p.icon(icons::CROSS, 14.0, rect.cx(), rect.cy(), pal.muted);
-                // pressed only where it shows
-                if rect.y >= content.y && rect.bottom() <= content.bottom() { self.filters.hits.push((hit, rect)); }
+                // pressed where it shows: the part of it inside the body
+                let y = rect.y.max(content.y);
+                let shown = Rect::new(rect.x, y, rect.w, (rect.bottom().min(content.bottom()) - y).max(0.0));
+                if shown.h > 0.0 { self.filters.hits.push((hit, shown)); }
             }
             p.restore(clip);
             return;
@@ -588,7 +590,8 @@ impl Page {
                     let mut right = bar.right();
                     for (row, action, width) in buttons {
                         let Some(row) = row else { continue };
-                        let rect = Rect::new(right - width, head.cy() - 14.0, width, 28.0);
+                        let bh = super::registry::metrics::INLINE_BUTTON_H;
+                        let rect = Rect::new(right - width, (head.cy() - bh / 2.0).round(), width, bh);
                         self.draw_toolbar_button(p, pal, row, action, rect);
                         right = rect.x - 6.0;
                     }
@@ -606,9 +609,10 @@ impl Page {
                     let mut y = head.y + 32.0;
                     for (row, action, width) in buttons {
                         let Some(row) = row else { continue };
-                        let rect = Rect::new(x, y, width, 28.0);
+                        let bh = super::registry::metrics::INLINE_BUTTON_H;
+                        let rect = Rect::new(x, y, width, bh);
                         self.draw_toolbar_button(p, pal, row, action, rect);
-                        if two_rows { y += 34.0; } else { x = rect.right() + 6.0; }
+                        if two_rows { y += bh + 6.0; } else { x = rect.right() + 6.0; }
                     }
                 }
             }
@@ -638,9 +642,11 @@ impl Page {
             let details = rule.filter_summary.is_some();
             let warn = !rule.text.is_empty();
             let confirming = self.filters.confirming(&rule.key);
-            // a warning too long for one line takes the spaces after its own (`warning_rows`)
+            // a warning too long for one line takes the spaces after its own (`warning_rows`);
+            // a narrow card's line for its actions comes last (`filter_actions_below`)
+            let actions_line = usize::from(filter_actions_below(col.w));
             let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule);
-            let tail = self.row_rect_of(warning_row + usize::from(confirming)).unwrap_or(head);
+            let tail = self.row_rect_of(warning_row + usize::from(confirming) + actions_line).unwrap_or(head);
             let warning_bottom = self.row_rect_of(warning_row).unwrap_or(head).bottom();
             let rect = Rect::new(col.x, head.y + 4.0, col.w, (tail.bottom() - head.y - 8.0).max(0.0));
             let number = rule.index as usize;
@@ -728,11 +734,16 @@ impl Page {
         let nx = switch.right() + 10.0;
         let name_x = nx + 25.0;
         let mut right = rect.right() - 8.0;
-        if (hovered || focused) && !dragging {
+        // a narrow card: its actions and its delete question take a line of their own at its
+        // foot (`filter_actions_below`), so its number and name keep their line
+        let below = filter_actions_below(rect.w);
+        let action_cy = if below { tail.cy().min(rect.bottom() - 15.0) } else { cy };
+        let name_right = right;
+        if (hovered || focused) && !dragging && !self.filters.confirming(&rule.key) {
             let actions = [(Action::Delete, icons::DELETE, true), (Action::Edit, icons::EDIT, true),
                 (Action::Down, icons::DOWN, number + 1 < count), (Action::Up, icons::UP, number > 0)];
             for (action, icon, enabled) in actions {
-                let r = Rect::new(right - 25.0, cy - 12.0, 25.0, 24.0);
+                let r = Rect::new(right - 25.0, action_cy - 12.0, 25.0, 24.0);
                 let enabled = enabled && !(pending && action.reorders());
                 let hot = self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
                 if hot && enabled { p.rbox(r, tokens::RADIUS, pal.hover); }
@@ -741,6 +752,7 @@ impl Page {
                 right = r.x - 1.0;
             }
         }
+        if below { right = name_right; }
         p.text(Face::Ui, small, nx, cy, &(number + 1).to_string(), pal.muted, 23.0);
         p.text(Face::Semibold, text, name_x, cy, &rule.label, ink, (right - name_x - 4.0).max(0.0));
         if let Some(summary) = &rule.filter_summary {
@@ -794,7 +806,13 @@ impl Page {
                 right = r.x - 6.0;
             }
             let title = format!("Delete “{}”? It will stop acting on incoming mail.", rule.label);
-            p.text(Face::Ui, small, rect.x + 12.0, cy, &title, pal.text, (right - rect.x - 16.0).max(0.0));
+            if below {
+                // the question on the line above its buttons, the card's width
+                let line = self.row_rect_of(i).map_or(28.0, |h| h.h).min(tail.h.max(1.0));
+                p.text(Face::Ui, small, rect.x + 12.0, cy - line, &title, pal.text, (rect.w - 24.0).max(0.0));
+            } else {
+                p.text(Face::Ui, small, rect.x + 12.0, cy, &title, pal.text, (right - rect.x - 16.0).max(0.0));
+            }
         }
     }
 }
@@ -821,7 +839,9 @@ impl Page {
     /// The spaces a rule's wrapped warning takes after its own (`wrap_form_help`), 0 for none.
     pub(super) fn warning_extra(&self, rule: &crate::ui_types::SettingRow) -> usize {
         if rule.kind != "rule" { return 0; }
-        self.wrapped_for(&rule.key).map_or(0, |layout| layout.help_rows)
+        // (a narrow card's line for its actions is not its warning's: `filter_actions_below`)
+        let actions_line = usize::from(filter_actions_below(self.form.column_rect().w));
+        self.wrapped_for(&rule.key).map_or(0, |layout| layout.help_rows.saturating_sub(actions_line))
     }
 
     /// How many spaces after its own a rule's warning needs at column width `width` (with its
@@ -1580,5 +1600,25 @@ impl Page {
     /// Where the filter editor's × was drawn (and is pressed), when it was.
     pub(super) fn filter_close_rect(&self) -> Option<Rect> {
         self.filters.hits.iter().find(|(h, _)| h.action == Action::Close).map(|(_, r)| *r)
+    }
+}
+
+/// Whether a filter card `w` wide puts its actions (and its delete question's buttons) on a line
+/// of their own at its foot: its grip, switch and number, then its four actions, would leave its
+/// name less than `FILTER_NAME_MIN` on its line.
+pub(super) fn filter_actions_below(w: f32) -> bool {
+    let fixed = 6.0 + 22.0 + 3.0 + super::rd::SWITCH_W + 10.0 + 25.0 + 8.0;
+    w - fixed - 4.0 * 25.0 < FILTER_NAME_MIN
+}
+
+/// The least room a filter's name keeps on its card's line beside its actions.
+const FILTER_NAME_MIN: f32 = 90.0;
+
+#[cfg(test)]
+impl Page {
+    /// The action buttons drawn on filter card `i` (its hover actions, its delete buttons).
+    pub(super) fn filter_action_rects(&self, i: usize) -> Vec<Rect> {
+        self.filters.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Toggle | Action::Close | Action::Above))
+            .map(|(_, r)| *r).collect()
     }
 }

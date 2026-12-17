@@ -147,8 +147,8 @@ fn form_style(pal: Option<&Palette>) -> Style {
     // the mockups' grey pill (kit `.seg.neutral`), not the accent
     style.neutral_segments = true;
     style.on_pill = true;
-    // round 3 (`.rd-row { padding: 11px 14px }`), the same on every page: a row with a 28 px
-    // control is 50 high, a row with a help line 56; the headings start where the mockups' do
+    // round 3 (`.rd-row { padding: 11px 14px; min-height: 48px }`), the same on every page: a
+    // row with a 31 px control is 53 high, one with a help line 56; the headings start where the mockups' do
     // already (no inset)
     style.row_pad_y = Some(rd::ROW_PAD_Y);
     style.row_pad_y_help = Some(rd::ROW_PAD_Y_HELP);
@@ -206,11 +206,14 @@ fn note_rows_for(need: f32) -> (usize, bool) {
 /// A stacked label's least room above its first line in its rows, and under its last line
 /// (it stands at the end of its rows, next to its control).
 const STACK_TOP: f32 = 4.0;
+/// AI Assistant's Save footer: its button and 8 px above and below.
+const AI_FOOTER: f32 = rd::INLINE_BUTTON_H + 16.0;
+/// A page shorter than this with a Save footer keeps its title on one line, raised.
+const TIGHT_PAGE_H: f32 = 280.0;
+const TIGHT_TITLE_RAISE: f32 = 14.0;
 const STACK_BOTTOM: f32 = 2.0;
 /// The least room an API key's field keeps for the key itself beside its Show word.
 const KEY_TEXT_MIN: f32 = 96.0;
-/// Where the calendar heading's description starts in its row (under the title).
-const CALENDAR_DESC_TOP: f32 = 31.0;
 
 /// The rows a help paragraph `height` high takes under its control's row, and whether the first
 /// is a padded (help-height) row: plain note rows, or a padded row and plain ones after it,
@@ -564,7 +567,10 @@ struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, fo
     /// The search an editor was opened from: given back when the save ends.
     search_return: Option<(String, String)> }
 
-const INLINE_PAGES: [&str; 3] = [settings::page::CONTACTS, settings::page::FOLDERS, settings::page::CALENDAR];
+/// The pages that edit in place (`PageSpec::inline_edits`).
+fn inline_pages() -> impl Iterator<Item = &'static str> {
+    registry::SPECS.iter().filter(|s| s.inline_edits).map(|s| s.id)
+}
 
 /// What Settings holds that is not saved: multi-line drafts and the AI page's form (with the
 /// form as it was read). In memory only, and only for the account it was typed for.
@@ -1392,7 +1398,7 @@ impl Page {
     /// form: an editor's Done puts its text there). A script or a form being saved is not
     /// counted (its save is on its way).
     pub fn has_unsaved(&self) -> bool {
-        self.has_unsaved_other_than_inline() || INLINE_PAGES.into_iter().any(|tab| self.inline_dirty_on(tab))
+        self.has_unsaved_other_than_inline() || inline_pages().any(|tab| self.inline_dirty_on(tab))
     }
 
     /// What a Save or Discard of all unsaved edits ([`has_unsaved`](Self::has_unsaved)) covers,
@@ -1585,7 +1591,7 @@ impl Page {
         let (saving, queue): (Vec<Lines>, Vec<Lines>) = std::mem::take(&mut self.drafts).into_iter()
             .filter(|d| d.login == login).partition(|d| d.saving.is_some());
         self.drafts = saving;
-        let inline = INLINE_PAGES.into_iter().filter(|tab| self.inline_dirty_on(tab)).collect();
+        let inline = inline_pages().filter(|tab| self.inline_dirty_on(tab)).collect();
         self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![], inline,
             search_return: self.search_return.take() });
         if !self.query.is_empty() {
@@ -1912,7 +1918,7 @@ impl Page {
         for r in rows.iter_mut() {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
-        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::CALENDAR | settings::page::VACATION) {
+        let focused_key = if same_page && registry::spec(&tab).keeps_focus {
             self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i))
                 .filter(|row| !row.key.is_empty() && (reflow || row.kind == "rule" || tab != settings::page::FILTERS)).map(|row| row.key.clone())
         } else { None };
@@ -2411,9 +2417,6 @@ impl Page {
             }
         }
         (self.spec().decorate)(self);
-        for layout in self.wrapped.iter().filter(|layout| layout.above_control && layout.dropdown) {
-            if let Some(i) = self.row_by_key(settings::page::AI, &layout.key) { self.form.show_as_dropdown(self.control_id(i)); }
-        }
         // a measured choice's presentation (`wrap_form_help`), on every page: segments while
         // they fit, else a drop-down (the toolkit would choose by its own threshold)
         for layout in self.wrapped.iter().filter(|layout| !layout.wrap_choice) {
@@ -3979,7 +3982,10 @@ impl Page {
         // the header's lines (the subtitle, the storage line) wrap no wider than the page's column
         let width = (page.w - 2.0 * pad).max(0.0).min(self.column_limit() + 1.0);
         let title_x = page.x + pad - 3.0;
-        let title_y = page.y + 35.0 + title_extra / 2.0;
+        // a page with a Save footer in a short page (AI Assistant at 200% in the smallest
+        // window): its title sits higher and on one line, so a control's room stays above Save
+        let tight = self.tab_id() == settings::page::AI && page.h < TIGHT_PAGE_H;
+        let title_y = page.y + 35.0 + title_extra / 2.0 - if tight { TIGHT_TITLE_RAISE } else { 0.0 };
         let mut title_width = width;
         let mut account_line = 0.0;
         let mut address_below = false;
@@ -4012,10 +4018,15 @@ impl Page {
         }
         // a title too long for its line wraps (at large text a page's name would end in "…");
         // what is under it moves down by its extra lines
-        let title_line = p.paragraph_height(Face::Semibold, m.text_display, f32::INFINITY, &self.title);
+        let title_size = if tight {
+            // whole on one line: a size that fits, down to 70% of the title's
+            let w = p.measure(Face::Semibold, m.text_display, &self.title);
+            if w > title_width && w > 0.0 { (m.text_display * title_width / w).floor().max(m.text_display * 0.7) } else { m.text_display }
+        } else { m.text_display };
+        let title_line = p.paragraph_height(Face::Semibold, title_size, f32::INFINITY, &self.title);
         // (a single word longer than the line breaks inside: "Troubleshooting" at 200%)
-        let title_wrap = if title_width > 0.0 && p.measure(Face::Semibold, m.text_display, &self.title).ceil() > title_width {
-            (p.paragraph_height_wrapped(Face::Semibold, m.text_display, title_width, &self.title, mdshared_ui::gfx::Wrap::Anywhere) - title_line).max(0.0)
+        let title_wrap = if title_width > 0.0 && p.measure(Face::Semibold, title_size, &self.title).ceil() > title_width {
+            (p.paragraph_height_wrapped(Face::Semibold, title_size, title_width, &self.title, mdshared_ui::gfx::Wrap::Anywhere) - title_line).max(0.0)
         } else { 0.0 };
         if address_below { if let Some(address) = heading_address.as_mut() { address.1 += title_wrap; } }
         let title_extra_below = title_extra + title_wrap;
@@ -4053,7 +4064,7 @@ impl Page {
         };
         let lines_layout = if self.vacation_uses_inline_editor() { None } else { self.layout_lines(p, page, pad, unscrolled_top, m.text) };
         // Keep room to scroll over at least one full control, plus the AI form's fixed Save footer.
-        let footer = if self.tab_id() == settings::page::AI { 52.0 } else { 0.0 };
+        let footer = if self.tab_id() == settings::page::AI { AI_FOOTER } else { 0.0 };
         let min_body = 60.0 + footer;
         // Too little room under the header for two whole rows (large text in a small window):
         // the header and the rows scroll together, the header first (`wheel`), so the rows
@@ -4113,9 +4124,9 @@ impl Page {
             p.text(Face::Ui, m.text, x, y - offset, &address, pal.muted, w);
         }
         if title_wrap > 0.0 {
-            p.paragraph_wrapped(Face::Semibold, m.text_display, title_x, title_y - title_line / 2.0 - offset, title_width, &self.title, pal.text, mdshared_ui::gfx::Wrap::Anywhere);
+            p.paragraph_wrapped(Face::Semibold, title_size, title_x, title_y - title_line / 2.0 - offset, title_width, &self.title, pal.text, mdshared_ui::gfx::Wrap::Anywhere);
         } else {
-            p.text(Face::Semibold, m.text_display, title_x, title_y - offset, &self.title, pal.text, title_width);
+            p.text(Face::Semibold, title_size, title_x, title_y - offset, &self.title, pal.text, title_width);
         }
         self.title_lines = 1 + usize::from(title_wrap > 0.0) * ((title_wrap / title_line).round() as usize);
         self.title_end = title_y + title_line / 2.0 + title_wrap - offset;
@@ -4166,7 +4177,7 @@ impl Page {
             let w = (page.w - 26.0).clamp(1.0, 640.0);
             let shell = Rect::new(page.cx() - w / 2.0, page.y + 20.0, w, (page.h - 40.0).max(0.0));
             p.frame(shell, super::tokens::RADIUS_CARD, pal.popup, pal.popup_line);
-            // The 266 px body fits the pinned form's 230 px field, its row inset
+            // The 266 px body fits the pinned form's `rd::FIELD_W` field, its row inset
             // and the scrollbar lane, with room before the field's left edge.
             let inset = ((shell.w - 266.0) / 2.0).clamp(4.0, 16.0);
             let account_caption = self.editor_account_caption();
@@ -4184,9 +4195,10 @@ impl Page {
         };
         self.layout_ai_split(body.w, m.text_scale);
         if self.tab_id() == crate::settings::page::AI {
-            body.h = (body.h - 52.0).max(0.0);
+            body.h = (body.h - AI_FOOTER).max(0.0);
             p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
-            let rect = Rect::new(body.x, body.bottom() + 10.0, 72.0, button::HEIGHT);
+            // the pages' one button height, 8 px above and below
+            let rect = Rect::new(body.x, body.bottom() + (AI_FOOTER - rd::INLINE_BUTTON_H) / 2.0, 72.0, rd::INLINE_BUTTON_H);
             self.ai_save = rect;
             button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look { pressed: self.press.is(&SetHit::AiSave), ..Default::default() });
             if self.kb && !self.find_focus && self.ai_form_has_focus() && self.form.focus_on_close() {
@@ -4206,9 +4218,9 @@ impl Page {
         // The form keeps the full viewport for pointer, focus and its scrollbar. Only
         // the content column gets narrower.
         let form_width = (body.w - SCROLLBAR_LANE).clamp(1.0, self.column_limit());
-        // The toolkit's fixed text control is 230 px wide with a 14 px right inset. Use the
-        // width-aware inline controls once that would put the field outside the column.
-        let fit_text_fields = form_width < rd::FIELD_W + mdshared_ui::settings::INLINE_ROW_PAD_X;
+        // The form's text field is `rd::FIELD_W` wide inside its row's padding and the card's
+        // 1 px edges: the width-aware fields once that would not fit the row's insides.
+        let fit_text_fields = form_width < rd::FIELD_W + 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X + 2.0;
         self.fit_filter_toolbar(p, form_width, m.text);
         let field_width_changed = fit_text_fields != self.fit_text_fields;
         let restore = field_width_changed.then(|| (self.form.focus_id(), self.form.scroll()));
@@ -4403,7 +4415,8 @@ impl Page {
                 // a space's pitch: its height and the gap the form keeps after a heading row
                 let space = self.rows.iter().position(|r| r.kind == "filter-space")
                     .and_then(|i| self.row_rect_of(i)).map_or(41.0, |r| r.h + mdshared_ui::settings::INLINE_GROUP_GAP);
-                let extra = self.warning_rows(p, row, width, space);
+                // and a line of its own for its actions and delete buttons on a narrow card
+                let extra = self.warning_rows(p, row, width, space) + usize::from(filters::filter_actions_below(width));
                 return (extra > 0).then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: extra,
                     pad_help: false, pad_label: false, dropdown: false, above_control: false, wrap_choice: false });
             }
@@ -4487,15 +4500,13 @@ impl Page {
             }
             let above_control = match self.tab_id() {
                 settings::page::CALENDAR if row.kind == "calendar-heading" => {
-                    let available = (width - 8.0).max(1.0);
-                    let desc = self.section_desc(row);
-                    let wrap = mdshared_ui::gfx::Wrap::Anywhere;
-                    // its first line is in the heading's own row, under the title (`draw_calendar`)
-                    let own = rd::CONTROL_ROW - CALENDAR_DESC_TOP;
-                    return (p.measure(Face::Ui, 12.0, &desc) > available).then(|| WrappedSetting {
+                    // the heading's title, button and description measured as it paints them
+                    // (`calendar::heading_layout`): the rows after its own that the rest takes
+                    let help_rows = self.calendar_heading_rows(p, row, width);
+                    return (help_rows > 0).then(|| WrappedSetting {
                         key: row.key.clone(),
                         label_rows: 0,
-                        help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0 - own) / 38.0).ceil().max(1.0) as usize,
+                        help_rows,
                         pad_help: false, pad_label: false,
                         dropdown: false,
                         above_control: false,
@@ -4508,11 +4519,8 @@ impl Page {
                     && (key == AI_MEMORY_NOTE || matches!(row.kind.as_str(), "button" | "textarea" | "text" | "password" | "toggle" | "memory-note" | "model")) => true,
                 _ => return self.wrap_boxed_help(p, row, fi),
             };
-            let choices = row.options.iter().map(|s| {
-                let width = p.measure(Face::Ui, 13.0, s) + 26.0;
-                if above_control && key != ai::ACTION_MODE { width.ceil().max(54.0) } else { width }
-            }).sum::<f32>();
-            let dropdown = key == ai::ACTION_MODE && choices + 32.0 > width;
+            // (a choice takes every page's layout: `measured_choice`; none comes here)
+            let dropdown = false;
             let action_width = |p: &mut Painter, label: &str| button::width(p, label, button::Kind::Secondary).max(80.0);
             let control = match row.kind.as_str() {
                 "button" if above_control => action_width(p, &row.text),
@@ -4520,8 +4528,7 @@ impl Page {
                 "memory-note" => action_width(p, "Delete"),
                 "text" | "password" => if fit_text_fields { (width * 0.46).clamp(64.0, rd::FIELD_W) } else { rd::FIELD_W },
                 "value" => 0.0,
-                "select" if above_control && (dropdown || row.options.len() > 4 || choices > 330.0) => 200.0,
-                _ => choices.max(42.0),
+                _ => 42.0,
             };
             let side = (width - control - 48.0).max(0.0);
             let stack_label = p.measure(rd::LABEL_FACE, rd::LABEL_SIZE, &row.label) > side;
@@ -4546,7 +4553,7 @@ impl Page {
                 label_rows: if stack_label { blocks(height(p, &row.label, 13.0)).0 } else { 0 },
                 help_rows: if wrap_help { blocks(height(p, &help, 12.0)).0 } else { 0 },
                 pad_help: false, pad_label: false,
-                dropdown: choices + 32.0 > width,
+                dropdown: false,
                 above_control,
                 wrap_choice: false,
             })
@@ -4612,7 +4619,11 @@ impl Page {
             let value = if row.kind == "value" { p.measure(Face::Ui, 13.0, &row.text).ceil() } else { 0.0 };
             (rect.w - pad) - value.min((rect.w - pad - left - 52.0).max(0.0))
         };
-        let inline_width = (right - left - 12.0).max(40.0);
+        // less the pill before the control and Out of office's badge there (the help's line
+        // runs under them)
+        let pill = self.form.slot_rect(fi, Slot::Pill);
+        let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 };
+        let inline_width = (right - left - 12.0 - pill_room - self.vacation_label_room(p, row)).max(40.0);
         let help_fits = p.measure(Face::Ui, FORM_HELP_SIZE, &help).ceil() <= inline_width;
         if help_fits && label_rows == 0 { return None; }
         let width = (rect.w - left - pad).max(1.0);
@@ -4656,7 +4667,7 @@ impl Page {
         let left = if catalog::dependency(&row.key).is_some() { mdshared_ui::settings::INLINE_CHILD_INDENT } else { pad };
         let pill = self.form.slot_rect(fi, Slot::Pill);
         let pill_room = if pill.w > 0.0 { pill.w + 8.0 } else { 0.0 }
-            + if self.tab_id() == settings::page::VACATION { vacation::status_badge_room(p, row) } else { 0.0 };
+            + self.vacation_label_room(p, row);
         let beside = control.x - rect.x - left - LABEL_GAP - pill_room;
         if p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &row.label).ceil() + self.advanced_tag_room(p, row) <= beside { return (0, false); }
         let height = p.paragraph_height_wrapped(rd::LABEL_FACE, rd::LABEL_SIZE, (rect.w - left - pad).max(1.0), &row.label, mdshared_ui::gfx::Wrap::Anywhere)
@@ -6709,9 +6720,14 @@ mod tests {
                         assert_eq!(page.rows[help_i].kind, "wrapped-help", "dark={dark}: Calendar section description should wrap at 520x480 xx-large");
                         assert!(page.rows[help_i].label.starts_with("Saved with your account. "));
                         let count = page.rows[help_i].index as usize;
-                        // it starts under the title in the heading's row and goes on into its own rows
+                        // it starts under the title and the button (`calendar::heading_layout`)
+                        // and goes on into its own rows
                         let heading = page.row_rect_of(heading_i).unwrap();
-                        let first = scale_rect(Rect::new(heading.x, heading.y + CALENDAR_DESC_TOP, heading.w, heading.h), zoom);
+                        let cards = page.rows.iter().filter(|r| r.kind == "calendar-card").count();
+                        let title = calendar::heading_title(&page.rows[heading_i], cards);
+                        let mut scratch = mdshared_text::Bitmap::new(1, 1);
+                        let layout = calendar::heading_layout(&mut Painter::new(&mut scratch, &mut gfx, zoom), &title, &page.rows[heading_i].text, heading.y, page.form.column_rect());
+                        let first = scale_rect(Rect::new(heading.x, layout.desc_top, heading.w, heading.h), zoom);
                         let last = scale_rect(page.row_rect_of(help_i + count - 1).unwrap(), zoom);
                         let desc_rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
                         assert!(has_ink_in(&bmp, w, h, desc_rect, &pal), "dark={dark}: no ink painted inside wrapped Calendar description {desc_rect:?}");
@@ -7788,19 +7804,9 @@ mod tests {
                     paint(&mut page, &mut painter, open_h);
                     if tab == settings::page::AI {
                         assert!(page.window_rect(page.ai_save).bottom() <= open_h);
-                        // a control's room above Save, or what the title (whole at rest) leaves;
-                        // and once the header has scrolled away, a control's room in any case
-                        let room = page.ai_save.y - 10.0 - page.title_end - 2.0;
-                        assert!(page.form.body_rect().h + 0.5 >= 60.0_f32.min(room), "{size}: {:?} for {room}", page.form.body_rect());
-                        if page.form.body_rect().h < 60.0 {
-                            let body = page.form.body_rect();
-                            page.wheel(body.cx(), body.cy(), 10_000.0);
-                            paint(&mut page, &mut painter, open_h);
-                            assert!(page.form.body_rect().h + 0.5 >= 60.0, "{size}: the header makes way for a control ({:?})", page.form.body_rect());
-                            let body = page.form.body_rect();
-                            page.wheel(body.cx(), body.cy(), -10_000.0);
-                            paint(&mut page, &mut painter, open_h);
-                        }
+                        // a control's room above Save, with the title whole above the rows
+                        assert!(page.form.body_rect().h >= 60.0, "{size}: {:?}", page.form.body_rect());
+                        assert!(page.title_end > 0.0 && page.form.body_rect().y + 0.5 >= page.title_end, "{size}: the title is whole above the rows");
                     }
                     let i = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
                     assert_eq!(page.open_lines(i), Act::Redraw);

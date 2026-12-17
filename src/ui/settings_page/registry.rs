@@ -88,6 +88,11 @@ pub(super) struct PageSpec {
     /// The page's own line under its subtitle, for a page that acts on data rather than keeps
     /// settings (its icon and words); `None` for the storage line of where its settings are kept.
     pub statement: Option<(&'static str, &'static str)>,
+    /// Whether the page edits in place (rows it saves itself: a book, a folder, a calendar),
+    /// so its unsaved edits count with the settings' when leaving.
+    pub inline_edits: bool,
+    /// Whether the page keeps its focused row across a reload of its rows (a server refresh).
+    pub keeps_focus: bool,
     /// The content column at most ([`metrics::COLUMN`] on every page).
     pub column: f32,
     /// The rows and section headings that are Advanced: hidden while "Show advanced settings"
@@ -126,6 +131,8 @@ const PLAIN: PageSpec = PageSpec {
     subtitle: "",
     icon: icons::GEAR,
     statement: None,
+    inline_edits: false,
+    keeps_focus: false,
     column: metrics::COLUMN,
     advanced: none,
     icons: &[],
@@ -278,7 +285,7 @@ const ABOUT_ICONS: &[(&str, &str)] = &[("About", icons::INFO), ("Updates", icons
 
 /// Every page's entry, in the list's order.
 pub(super) const SPECS: &[PageSpec] = &[
-    PageSpec { id: settings::page::ACCOUNT, subtitle: "The accounts on this computer, and the details of each.", icon: icons::USER, advanced: account::advanced, icons: ACCOUNT_ICONS, draw: account_draw, ..PLAIN },
+    PageSpec { id: settings::page::ACCOUNT, keeps_focus: true, subtitle: "The accounts on this computer, and the details of each.", icon: icons::USER, advanced: account::advanced, icons: ACCOUNT_ICONS, draw: account_draw, ..PLAIN },
     PageSpec { id: settings::page::SECURITY, subtitle: "How you sign in, and the passwords and keys other apps use.", icon: icons::SHIELD, advanced: security_advanced, icons: SECURITY_ICONS,
         prepare: security_prepare, controls: security_controls, decorate: security_decorate, draw: security_draw, ..PLAIN },
     // the read-receipt answer is a drop-down, as the mockup draws it
@@ -296,18 +303,18 @@ pub(super) const SPECS: &[PageSpec] = &[
     // Composing's three short choices are drop-downs, as the mockup draws them
     PageSpec { id: settings::page::COMPOSING, subtitle: "Set up writing, replies and checks before sending.", icon: icons::EDIT, advanced: composing::advanced, icons: COMPOSING_ICONS,
         dropdowns: &composing::DROPDOWNS, controls: composing_controls, ..PLAIN },
-    PageSpec { id: settings::page::FOLDERS, subtitle: "Manage your folders, sidebar appearance, and the tags saved with your messages.", icon: icons::FOLDER, advanced: folders_advanced, icons: FOLDERS_ICONS,
+    PageSpec { id: settings::page::FOLDERS, inline_edits: true, subtitle: "Manage your folders, sidebar appearance, and the tags saved with your messages.", icon: icons::FOLDER, advanced: folders_advanced, icons: FOLDERS_ICONS,
         controls: folders_controls, draw: folders_draw, ..PLAIN },
-    PageSpec { id: settings::page::FILTERS, subtitle: "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.", icon: icons::FILTER, icons: FILTERS_ICONS, draw: filters_draw, ..PLAIN },
-    PageSpec { id: settings::page::VACATION, subtitle: "Set an automatic reply and forward mail while you\u{2019}re away.", icon: icons::REPLY, advanced: vacation_advanced, icons: VACATION_ICONS,
+    PageSpec { id: settings::page::FILTERS, keeps_focus: true, subtitle: "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.", icon: icons::FILTER, icons: FILTERS_ICONS, draw: filters_draw, ..PLAIN },
+    PageSpec { id: settings::page::VACATION, keeps_focus: true, subtitle: "Set an automatic reply and forward mail while you\u{2019}re away.", icon: icons::REPLY, advanced: vacation_advanced, icons: VACATION_ICONS,
         prepare: vacation_prepare, draw: vacation_draw, ..PLAIN },
     PageSpec { id: settings::page::RECOVERY, subtitle: "Restore items your mail server still has after permanent deletion.", icon: icons::DELETE, icons: RECOVERY_ICONS,
         statement: Some((icons::CLOUD, "Recoverable items live in your mail server\u{2019}s archive.")), ..PLAIN },
     // a calendar's colour is its swatches
-    PageSpec { id: settings::page::CALENDAR, subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
+    PageSpec { id: settings::page::CALENDAR, keeps_focus: true, inline_edits: true, subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
         own_choices: &[calendar::COLOR], prepare: calendar_prepare, controls: calendar_controls,
         decorate: calendar_decorate, draw: calendar_draw, ..PLAIN },
-    PageSpec { id: settings::page::CONTACTS, subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
+    PageSpec { id: settings::page::CONTACTS, inline_edits: true, subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
         controls: contacts_controls, decorate: contacts_decorate, draw: contacts_draw, ..PLAIN },
     PageSpec { id: settings::page::FILES, subtitle: "Set the default view for browsing your Files.", icon: icons::FOLDER_OPEN, icons: FILES_ICONS, ..PLAIN },
     // its tab strip and connection list take the mockup's wide column (`metrics::WIDE_COLUMN`);
@@ -434,7 +441,9 @@ impl Page {
         let clip = p.clip(area);
         for (i, row) in self.rows.iter().enumerate().filter(|(_, r)| r.kind == "section") {
             let Some(rect) = self.row_rect_of(i) else { continue };
-            if rect.y + metrics::HEADING_LINE <= area.y || rect.y >= area.bottom() { continue; }
+            // culled by the heading's whole height (a wrapped title's lines too)
+            let (h, _) = heading_layout(p, &row.label, heading_width(row, rect.w), (spec.advanced)(row));
+            if rect.y + h <= area.y || rect.y >= area.bottom() { continue; }
             let rect = Rect::new(rect.x, rect.y, heading_width(row, rect.w), rect.h);
             paint_heading(p, pal, rect, spec.section_icon(row), &row.label, pal.text, (spec.advanced)(row));
         }
