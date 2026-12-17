@@ -354,22 +354,47 @@ pub(super) fn advanced_tag_width(p: &mut Painter) -> f32 {
     p.measure(Face::Semibold, metrics::TAG_TEXT, ADVANCED).ceil() + 2.0 * metrics::TAG_PAD_X
 }
 
-/// Paints a section heading's line at `rect` (its top-left and width): the icon, the title and,
-/// for an Advanced section, the tag; the line under it (the description) is left as it is.
-/// The one heading painter of every page.
+/// How a heading's title lays out in a heading `w` wide: the height of its lines (at least the
+/// heading line) and the width they wrap in. The title and its Advanced tag stay on one line
+/// while they fit; else the title wraps on more lines beside the tag's room, the tag after its
+/// first line: never cut short, the tag never dropped.
+pub(super) fn heading_layout(p: &mut Painter, title: &str, w: f32, advanced: bool) -> (f32, f32) {
+    let tag = if advanced { advanced_tag_width(p) + metrics::TAG_GAP } else { 0.0 };
+    let room = (w - TITLE_INSET).max(1.0);
+    let title_w = p.measure(Face::Semibold, metrics::HEADING_TITLE, title).ceil();
+    if title_w + tag <= room { return (metrics::HEADING_LINE, room); }
+    let wrap_w = (room - tag).max(1.0);
+    let line = p.paragraph_height(Face::Semibold, metrics::HEADING_TITLE, f32::INFINITY, title);
+    let h = p.paragraph_height_wrapped(Face::Semibold, metrics::HEADING_TITLE, wrap_w, title, mdshared_ui::gfx::Wrap::Anywhere);
+    (metrics::HEADING_LINE + (h - line).max(0.0), wrap_w)
+}
+
+/// Paints a section heading at `rect` (its top-left and width): the icon, the title (wrapped
+/// as [`heading_layout`] measures it) and, for an Advanced section, the tag; the description
+/// under it is left as it is. The one heading painter of every page.
 pub(super) fn paint_heading(p: &mut Painter, pal: &Palette, rect: Rect, icon: &str, title: &str, ink: mdshared_ui::gfx::Rgb, advanced: bool) {
     let cy = rect.y + metrics::HEADING_LINE / 2.0;
-    p.fill(Rect::new(rect.x, rect.y, rect.w, metrics::HEADING_LINE), pal.page);
+    let (h, wrap_w) = heading_layout(p, title, rect.w, advanced);
+    p.fill(Rect::new(rect.x, rect.y, rect.w, h), pal.page);
     p.icon(icon, metrics::HEADING_ICON, rect.x + metrics::HEADING_ICON / 2.0, cy, pal.muted);
-    let x = rect.x + metrics::HEADING_ICON + metrics::HEADING_GAP;
-    let room = (rect.right() - x).max(0.0);
+    let x = rect.x + TITLE_INSET;
     let title_w = p.measure(Face::Semibold, metrics::HEADING_TITLE, title).ceil();
-    let tag = if advanced { advanced_tag_width(p) + metrics::TAG_GAP } else { 0.0 };
-    // the tag after the title when both fit; else the title alone, cut short
-    let show_tag = advanced && title_w + tag <= room;
-    p.text(Face::Semibold, metrics::HEADING_TITLE, x, cy, title, ink, room);
-    if show_tag { paint_advanced_tag(p, pal, x + title_w + metrics::TAG_GAP, cy, pal.page); }
+    if h > metrics::HEADING_LINE {
+        let line = p.paragraph_height(Face::Semibold, metrics::HEADING_TITLE, f32::INFINITY, title);
+        p.paragraph_wrapped(Face::Semibold, metrics::HEADING_TITLE, x, cy - line / 2.0, wrap_w, title, ink, mdshared_ui::gfx::Wrap::Anywhere);
+    } else {
+        p.text(Face::Semibold, metrics::HEADING_TITLE, x, cy, title, ink, (rect.right() - x).max(0.0));
+    }
+    if advanced { paint_advanced_tag(p, pal, x + title_w.min(wrap_w) + metrics::TAG_GAP, cy, pal.page); }
 }
+
+/// A section heading's width for its title: the filter editor's heading keeps room for its ×.
+pub(super) fn heading_width(row: &SettingRow, w: f32) -> f32 {
+    if row.key == "server.rule.heading" { (w - CLOSE_ROOM).max(1.0) } else { w }
+}
+
+/// The room the filter editor's × takes at its heading's right (`draw_filters`).
+pub(super) const CLOSE_ROOM: f32 = 36.0;
 
 /// Where a heading's title starts after its icon.
 pub(super) const TITLE_INSET: f32 = metrics::HEADING_ICON + metrics::HEADING_GAP;
@@ -386,6 +411,7 @@ impl Page {
         for (i, row) in self.rows.iter().enumerate().filter(|(_, r)| r.kind == "section") {
             let Some(rect) = self.row_rect_of(i) else { continue };
             if rect.y + metrics::HEADING_LINE <= area.y || rect.y >= area.bottom() { continue; }
+            let rect = Rect::new(rect.x, rect.y, heading_width(row, rect.w), rect.h);
             paint_heading(p, pal, rect, spec.section_icon(row), &row.label, pal.text, (spec.advanced)(row));
         }
         p.restore(clip);

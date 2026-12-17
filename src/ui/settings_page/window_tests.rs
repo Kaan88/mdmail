@@ -1326,6 +1326,16 @@ fn an_api_key_field_and_its_test_button_stay_in_their_card() {
                     assert_eq!(page.form.is_secret_shown(id), !shown, "{w}x{h} {font}: Show shows the key");
                     let s = page.rows.iter().position(|r| r.kind == "wrapped-ai-show" && r.key == format!("{key}#show")).unwrap();
                     assert_eq!(page.rows[s].text, if shown { "Show" } else { "Hide" }, "{w}x{h} {font}: the word follows");
+                    // and follows Ctrl+Shift+U in the field, both ways
+                    for _ in 0..2 {
+                        let id = page.control_id(field);
+                        assert!(page.form.focus_row(id));
+                        let before = page.form.is_secret_shown(id);
+                        page.key(&KeyName::Char('U'), Mods { ctrl: true, shift: true, ..Mods::default() }, None);
+                        assert_eq!(page.form.is_secret_shown(id), !before, "{w}x{h} {font}: Ctrl+Shift+U");
+                        let s = page.rows.iter().position(|r| r.kind == "wrapped-ai-show" && r.key == format!("{key}#show")).unwrap();
+                        assert_eq!(page.rows[s].text, if before { "Show" } else { "Hide" }, "{w}x{h} {font}: the word follows Ctrl+Shift+U");
+                    }
                 }
                 let i = page.rows.iter().position(|r| r.key == test).unwrap();
                 scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
@@ -1628,4 +1638,37 @@ fn every_page_keeps_its_look_around_an_open_menu() {
     // every page but AI Assistant (its tabs are its own), in both windows and both themes
     assert_eq!(checked.len(), (all_pages().len() - 1) * 4, "pages checked: {checked:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Round 2 review: the filter editor's × is painted after its heading (it was under the
+/// heading's fill: invisible and still pressed), the title keeps clear of it, and it closes the
+/// editor, in both windows at normal and 200% text.
+#[test]
+fn the_filter_editor_close_button_shows_and_closes() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    for (w, h) in WINDOWS {
+        for font in ["medium", "huge"] {
+            for dark in [false, true] {
+                let m = window_metrics(font);
+                let pal = crate::ui::metrics::Colours::new(dark).pal;
+                let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+                crate::server_settings::button("server.rule.edit:reviews", page.srv.as_ref().unwrap());
+                page.load();
+                let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
+                // the editor's top in view (it may have scrolled to its first field)
+                let body = page.form.body_rect();
+                page.form.wheel(body.cx(), body.cy(), -10_000.0);
+                paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+                let case = format!("{w}x{h} {font} dark={dark}");
+                let close = page.filter_close_rect().unwrap_or_else(|| panic!("{case}: the × is drawn"));
+                let shown = scale_rect(close.inset(6.0), page.zoom);
+                // the editor's own surface is the popup colour
+                assert!(off_page(&bmp, w, h, shown, pal.popup, 40), "{case}: the × is painted");
+                assert!(!ink_in(&bmp, w, h, shown, pal.text, 20), "{case}: the title keeps clear of the ×");
+                page.press(close.cx(), close.cy(), Mods::default(), 1);
+                assert_eq!(page.release(close.cx(), close.cy()), Act::Button("server.rule.close".into()), "{case}: the × closes");
+            }
+        }
+    }
 }

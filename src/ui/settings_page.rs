@@ -1845,7 +1845,7 @@ impl Page {
         if matches!(row.kind.as_str(), "section" | "calendar-heading") {
             return self.section_desc(row);
         }
-        let help = if row.kind == "textarea" { action_help(row) }
+        let help = if matches!(row.kind.as_str(), "textarea" | "details") { action_help(row) }
             else if row.key == vacation::FORWARD_TO { self.vacation_forward_help(row).into() }
             else { row.desc.clone() };
         self.scope_help(&row.key, &help).unwrap_or(help)
@@ -2341,6 +2341,13 @@ impl Page {
     /// What the inline form draws beyond its rows: each group's description under its heading,
     /// the theme as cards and the mail layout as previews (the mockups' appearance page).
     fn decorate(&mut self) {
+        // a narrow API key's Show or Hide button says what the key above it is now
+        for k in 1..self.rows.len() {
+            if self.rows[k].kind == "wrapped-ai-show" {
+                let shown = self.form.is_secret_shown(self.control_id(k - 1));
+                self.rows[k].text = if shown { "Hide" } else { "Show" }.into();
+            }
+        }
         // Keep Password & sign-in's taller end spacing from the redesigned form.
         if self.tab_id() == settings::page::SECURITY { self.form.describe_group(FORM_TAIL, " "); }
         for r in 0..self.rows.len() {
@@ -2413,6 +2420,11 @@ impl Page {
                     if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
                 }
                 if let Some(controls) = (self.spec().controls)(self, row) { c = controls; }
+                if row.kind == "wrapped-ai-show" {
+                    // the word follows the key above it however it was shown or hidden (this
+                    // button, Ctrl+Shift+U, the keys hidden on a reload)
+                    c = c.button(row.text.clone());
+                }
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
             if is_ai_model(&row.key) && row.kind == "text" {
@@ -2642,6 +2654,7 @@ impl Page {
         if self.tab_id() != crate::settings::page::AI { return; }
         let keys: Vec<usize> = self.rows.iter().enumerate().filter(|(_, r)| r.kind == "password" && r.key.starts_with("ai.")).map(|(i, _)| i).collect();
         for i in keys { self.form.set_secret_shown(self.control_id(i), false); }
+        if self.key_show_below { self.decorate(); }
     }
 
     fn row_status(&self, row: &SettingRow) -> Option<(String, mdshared_ui::menu::ChipTone)> {
@@ -2955,7 +2968,7 @@ impl Page {
                         // the Show or Hide word under a narrow key field: the key above it
                         let field = self.form_row_index(id).and_then(|i| i.checked_sub(1)).map(|k| self.control_id(k));
                         if let Some(field) = field { self.form.set_secret_shown(field, !self.form.is_secret_shown(field)); }
-                        self.reflow_form();
+                        self.decorate();
                         Act::Redraw
                     }
                     "wrapped-ai-test" => Act::Button(r.key.clone()),
@@ -3235,6 +3248,7 @@ impl Page {
                     self.form_row_index(id).is_some_and(|i| ai::key_test(&self.rows[i].key).is_some())
                 });
                 if key_id.is_some_and(|id| self.form.set_secret_shown(id, !self.form.is_secret_shown(id))) {
+                    self.decorate();
                     return Act::Redraw;
                 }
             }
@@ -4357,14 +4371,13 @@ impl Page {
         // look while it is open. A painter that records where its parts are (calendar cards,
         // folder actions, filter cards, the out-of-office editor) clears that record first, so
         // one call per uncovered band records each part once.
-        // what the page paints itself (`registry`); then, on every page, its section headings
-        // (an icon on each) and its rows' Advanced tags
+        // on every page its section headings (an icon on each); then what the page paints
+        // itself (`registry`: the filter editor's ×, cards over their rows); then its rows'
+        // Advanced tags
+        self.draw_clear_of_popup(p, body, |p, area| self.draw_section_headings(p, pal, area));
         let mut cx = registry::DrawCx { body, m, caret: lines_caret, filter_editor, anim: &mut *anim };
         (self.spec().draw)(self, p, pal, &mut cx);
-        self.draw_clear_of_popup(p, body, |p, area| {
-            self.draw_section_headings(p, pal, area);
-            self.draw_row_tags(p, pal, area);
-        });
+        self.draw_clear_of_popup(p, body, |p, area| self.draw_row_tags(p, pal, area));
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, self.window_rect(super::caret::clip(r, body))); }
@@ -4405,14 +4418,12 @@ impl Page {
 
     /// Whether the presentation of choice `row` (segments or a drop-down, its label beside or
     /// above it) is measured here (`wrap_form_help`) rather than left to the toolkit: every
-    /// choice, but those the page lays out itself (`PageSpec::own_choices`: pictures, swatches),
-    /// a choice whose help the page draws, and the controls of a compact form that stacks
-    /// every label (`PageSpec::stack_below`; its page switcher is measured).
+    /// choice, at every width, but those the page lays out itself (`PageSpec::own_choices`:
+    /// pictures, swatches) and a choice whose help the page draws.
     fn measured_choice(&self, row: &SettingRow) -> bool {
         let spec = self.spec();
         row.kind == "select" && !row.options.is_empty()
             && !spec.own_choices.contains(&row.key.as_str())
-            && (spec.stack_below.is_none() || row.key == ai::TAB)
             && !(self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row))
     }
 
@@ -4492,13 +4503,19 @@ impl Page {
             }
             if row.kind == "section" {
                 let desc = self.section_desc(row);
-                let available = if key == "server.rule.heading" { (width - 36.0).max(1.0) } else { width };
+                let available = registry::heading_width(row, width);
                 let wrap = mdshared_ui::gfx::Wrap::Anywhere;
                 let key = self.wrap_key(row)?.into_owned();
-                return (p.measure(Face::Ui, 12.0, &desc).ceil() > available).then(|| WrappedSetting {
+                // a title too long for its line (with its Advanced tag) wraps: its description
+                // then goes under its lines, in the rows after the heading
+                let title_extra = registry::heading_layout(p, &row.label, available, (spec.advanced)(row)).0 - rd::HEADING_LINE;
+                let desc_wraps = p.measure(Face::Ui, 12.0, &desc).ceil() > available;
+                let desc_h = if desc.is_empty() { 0.0 } else if desc_wraps { p.paragraph_height_wrapped(Face::Ui, 12.0, width, &desc, wrap) }
+                    else { p.paragraph_height(Face::Ui, 12.0, f32::INFINITY, &desc) };
+                return (desc_wraps || title_extra > 0.0).then(|| WrappedSetting {
                     key,
                     label_rows: 0,
-                    help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, width, &desc, wrap) + 4.0) / 39.0).ceil() as usize,
+                    help_rows: ((title_extra + desc_h + 4.0) / 39.0).ceil().max(1.0) as usize,
                     pad_help: false, pad_label: false,
                     dropdown: false,
                     above_control: false,
@@ -4525,7 +4542,7 @@ impl Page {
                 // a compact form that stacks every control's label (`PageSpec::stack_below`)
                 _ if spec.stack_below.is_some_and(|below| width < below) && !key.is_empty() && key != ai::TAB
                     && (!self.ai_split.wide || Self::in_ai_details_form(row))
-                    && (key == AI_MEMORY_NOTE || matches!(row.kind.as_str(), "button" | "textarea" | "text" | "password" | "toggle" | "select" | "memory-note" | "model")) => true,
+                    && (key == AI_MEMORY_NOTE || matches!(row.kind.as_str(), "button" | "textarea" | "text" | "password" | "toggle" | "memory-note" | "model")) => true,
                 _ => return self.wrap_boxed_help(p, row, fi),
             };
             let choices = row.options.iter().map(|s| {
@@ -4602,7 +4619,7 @@ impl Page {
         let trusted_list = row.kind == "textarea" && self.tab_id() == settings::page::PRIVACY;
         let own_help = self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row);
         let (label_rows, pad_label) = if own_help { (0, false) } else { self.label_rows(p, row, fi) };
-        if !(inline_editor || trusted_list || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "text" | "password" | "meter" | "identity" | "contacts-item"))
+        if !(inline_editor || trusted_list || matches!(row.kind.as_str(), "value" | "toggle" | "select" | "button" | "details" | "text" | "password" | "meter" | "identity" | "contacts-item"))
             || own_help
         {
             // a row whose help the page draws (or that has none to wrap) still stacks its label
@@ -4933,7 +4950,14 @@ impl Page {
             let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
             let section_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "section";
             let cal_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading";
-            let top_y = if section_desc { self.row_rect_of(i - 1).map_or(rect.y, |h| h.y + 21.0) }
+            let top_y = if section_desc {
+                // under the heading's title, on more lines when it wraps (`registry::heading_layout`)
+                let heading = &self.rows[i - 1];
+                self.row_rect_of(i - 1).map_or(rect.y, |h| {
+                    let title = registry::heading_layout(p, &heading.label, registry::heading_width(heading, h.w), (self.spec().advanced)(heading)).0;
+                    h.y + 21.0 + title - rd::HEADING_LINE
+                })
+            }
                 else if cal_desc { self.row_rect_of(i - 1).map_or(rect.y, |h| h.y + CALENDAR_DESC_TOP) }
                 else { rect.y };
             if last.bottom() <= body.y || top_y >= body.bottom() { continue; }
@@ -8142,6 +8166,12 @@ mod tests {
         for key in ["ai.lookups", "ai.instructions", "ai.effort", "ai.translateTo", "ai.actions", "ai.prompts", "ai.visible"] {
             let index = page.row_by_key(settings::page::AI, key).unwrap();
             let row = &page.rows[index];
+            if row.kind == "select" {
+                // a choice takes every page's choice layout (`wrap_form_help`): its label above
+                // it when it does not fit beside it, its help under it, both whole
+                assert_compact_choice(&page, &mut p, index);
+                continue;
+            }
             let note = page.rows.iter().position(|r| r.kind.starts_with("wrapped-") && r.label == row.label)
                 .unwrap_or_else(|| panic!("the full label for {key} must appear above its control"));
             let text = &page.rows[note];
@@ -8190,15 +8220,43 @@ mod tests {
         page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(104., 40., 416., 570.), &m, false, &mut Animator::new());
         let actions = page.row_by_key(settings::page::AI, "ai.actions").unwrap();
         assert_eq!(page.rows[actions].options, ["Off", "Ask first", "Automatic"]);
-        let control = page.form.control_rect(page.form_index(actions).unwrap());
-        let note = page.rows.iter().position(|r| r.kind.starts_with("wrapped-") && r.label == "Actions")
-            .expect("a compact Actions label");
-        assert_eq!(page.rows[note].desc, "Sending and deleting always ask for approval.");
-        let first = page.row_rect_of(note).unwrap();
-        let last = page.row_rect_of(note + page.rows[note].index as usize - 1).unwrap();
-        let h = p.paragraph_height(Face::Ui, 13.0, first.w - 20.0, "Actions")
-            + p.paragraph_height(Face::Ui, 12.0, first.w - 20.0, &page.rows[note].desc) + 6.0;
-        assert!(first.y + h <= control.y && last.bottom() <= control.y);
+        assert_eq!(page.wrapped_help(&page.rows[actions]), "Sending and deleting always ask for approval.");
+        // every page's choice layout: the label above the choices where it does not fit beside
+        // them, the approval note whole under them
+        assert_compact_choice(&page, &mut p, actions);
+    }
+
+    /// Choice `index` of a compact page: its label beside its control or standing above it,
+    /// whole, ending above the control; its help beside it or whole in the rows under it.
+    fn assert_compact_choice(page: &Page, p: &mut Painter, index: usize) {
+        let row = &page.rows[index];
+        let fi = page.form_index(index).unwrap();
+        let control = page.form.control_rect(fi);
+        let rect = page.form.rect_of_row(fi);
+        let layout = page.wrapped_for_row(row);
+        if let Some(l) = layout.filter(|l| l.label_rows > 0) {
+            let first = index - l.label_rows;
+            assert_eq!(page.rows[first].kind, "wrapped-label", "{}: its label stands above it", row.key);
+            assert_eq!(page.rows[first].label, row.label);
+            let (_, top, h) = page.stacked_text(p, first).unwrap();
+            assert!(top >= page.row_rect_of(first).unwrap().y && top + h <= control.y, "{}: the label ends above its control", row.key);
+        } else {
+            let room = control.x - rect.x - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0;
+            assert!(p.measure(Face::Ui, 13.5, &row.label) <= room + 0.5, "{}: the label fits beside its control", row.key);
+        }
+        let help = page.wrapped_help(row);
+        if help.is_empty() { return; }
+        if let Some(l) = layout.filter(|l| l.help_rows > 0) {
+            let note = index + 1;
+            assert_eq!(page.rows[note].kind, "wrapped-help", "{}: its help under it", row.key);
+            let first = page.row_rect_of(note).unwrap();
+            let last = page.row_rect_of(note + l.help_rows - 1).unwrap();
+            let h = p.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE, (first.w - 28.0).max(1.0), &help, mdshared_ui::gfx::Wrap::Anywhere);
+            assert!(first.y + h <= last.bottom() + 0.5, "{}: its help ends inside its rows", row.key);
+        } else {
+            let room = control.x - rect.x - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0;
+            assert!(p.measure(Face::Ui, FORM_HELP_SIZE, &help) <= room + 0.5, "{}: its help fits beside its control", row.key);
+        }
     }
 
     #[test]

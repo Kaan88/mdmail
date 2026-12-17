@@ -659,14 +659,18 @@ mod tests {
     fn assert_dropdowns_fit(page: &Page, case: &str) {
         let mut bitmap = mdshared_text::Bitmap::new(8, 8);
         let mut gfx = crate::ui::settings_page::test_gfx();
-        let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        // at the page's scale: text is measured and drawn there
+        let mut p = Painter::new(&mut bitmap, &mut gfx, page.zoom);
         for (i, row) in page.rows.iter().enumerate() {
             if row.kind != "select" { continue; }
+            // a choice too long for the drop-down stands above a Change button, whole
+            if page.wrapped_for_row(row).is_some_and(|l| l.wrap_choice) { continue; }
             let Some(fi) = page.form_index(i) else { continue };
             let control = page.form.control_rect(fi);
             if control.w <= 0.0 { continue; }
             for option in &row.options {
-                let need = p.measure(Face::Ui, 13.0, option).ceil() + 26.0;
+                // the drop-down's own chrome: its left inset and chevron
+                let need = p.measure(Face::Ui, 13.0, option).ceil() + super::super::DROPDOWN_CHROME;
                 assert!(need <= control.w + 1.0, "{case}: {} cuts {option:?} ({need} px in {} px)", row.key, control.w);
             }
         }

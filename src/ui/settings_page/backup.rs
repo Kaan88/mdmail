@@ -539,6 +539,52 @@ mod tests {
         }
     }
 
+    /// Round 2 review: a long sync status (its first line and how many more) wraps under its
+    /// View details button instead of being cut to one line, in the real 520×480 and 1280×800
+    /// windows, at normal and large text.
+    #[test]
+    fn a_long_sync_status_wraps_whole_in_the_real_window() {
+        let _scope = settings::CacheScope::new();
+        Settings::put(crate::device_sync::ENABLED, Some(json!(true)));
+        Settings::put(crate::device_sync::ACCOUNT, Some(json!("robin")));
+        view("Preferences synced. AI API keys are locked until the passphrase is entered on this device.\nMail files were skipped.",
+            &[("This computer", 0)], &[("robin", ROBIN)], false);
+        let mut gfx = crate::ui::settings_page::test_gfx();
+        let mut checked = 0;
+        for (w, h) in super::super::window_tests::WINDOWS {
+            for font in super::super::window_tests::TEXT_SIZES {
+                let m = super::super::window_tests::window_metrics(font);
+                let mut page = page();
+                super::super::window_tests::draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+                let case = format!("{w}x{h} {font}");
+                let i = page.row_by_key(settings::page::BACKUP, STATUS).expect("the status row");
+                let row = &page.rows[i];
+                let help = action_help(row);
+                assert!(help.contains("more in View details"), "{case}: {help:?}");
+                let fi = page.form_index(i).unwrap();
+                let rect = page.form.rect_of_row(fi);
+                let control = page.form.control_rect(fi);
+                let mut scratch = mdshared_text::Bitmap::new(1, 1);
+                let mut p = Painter::new(&mut scratch, &mut gfx, page.zoom);
+                match page.wrapped_for_row(row).filter(|l| l.help_rows > 0) {
+                    Some(l) => {
+                        // whole, in the rows reserved under the row
+                        let first = page.row_rect_of(i + 1).unwrap();
+                        let last = page.row_rect_of(i + l.help_rows).unwrap();
+                        let height = p.paragraph_height_wrapped(Face::Ui, FORM_HELP_SIZE, (first.w - 28.0).max(1.0), &help, mdshared_ui::gfx::Wrap::Anywhere);
+                        assert!(first.y + height <= last.bottom() + 0.5, "{case}: the status ends inside its rows");
+                        checked += 1;
+                    }
+                    None => {
+                        let room = control.x - rect.x - mdshared_ui::settings::INLINE_ROW_PAD_X - 12.0;
+                        assert!(p.measure(Face::Ui, FORM_HELP_SIZE, &help) <= room + 0.5, "{case}: the status is cut on one line ({room} px)");
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "the status wraps in the smallest window");
+    }
+
     #[test]
     fn backup_renders_for_review() {
         let _scope = settings::CacheScope::new();

@@ -559,11 +559,12 @@ impl Page {
         let clip = p.clip(content);
         if let Some(i) = self.rows.iter().position(|r| r.key == "server.rule.heading") {
             if let Some(r) = self.row_rect_of(i) {
-                let rect = Rect::new(r.right() - 32.0, r.y, 28.0, 23.0);
+                let rect = Rect::new(r.right() - super::registry::CLOSE_ROOM + 4.0, r.y, 28.0, 23.0);
                 let hit = Hit { action: Action::Close, row: i };
                 if self.filters.pointer.is_some_and(|(x, y)| rect.contains(x, y)) { p.rbox(rect, tokens::RADIUS, pal.hover); }
                 p.icon(icons::CROSS, 14.0, rect.cx(), rect.cy(), pal.muted);
-                self.filters.hits.push((hit, rect));
+                // pressed only where it shows
+                if rect.y >= content.y && rect.bottom() <= content.bottom() { self.filters.hits.push((hit, rect)); }
             }
             p.restore(clip);
             return;
@@ -1570,5 +1571,13 @@ impl Page {
         let heading = crate::ui_types::SettingRow { kind: "section".into(), label: "Server rules".into(), ..Default::default() };
         let icon = self.spec().section_icon(&heading);
         super::registry::paint_heading(p, pal, Rect::new(x, cy - line / 2.0, w, line), icon, title, pal.text, false);
+    }
+}
+
+#[cfg(test)]
+impl Page {
+    /// Where the filter editor's × was drawn (and is pressed), when it was.
+    pub(super) fn filter_close_rect(&self) -> Option<Rect> {
+        self.filters.hits.iter().find(|(h, _)| h.action == Action::Close).map(|(_, r)| *r)
     }
 }
