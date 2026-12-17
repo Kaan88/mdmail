@@ -2093,3 +2093,11 @@ impl Page {
         card_actions(&self.rows[i], self.calendar.arrows_shown(&self.rows[i].key)).count()
     }
 }
+
+#[cfg(test)]
+impl Page {
+    /// Whether the editor for a new calendar is open.
+    pub(super) fn calendar_new_editor_open(&self) -> bool {
+        self.calendar.panel.as_ref().is_some_and(|panel| panel.editor == Editor::New)
+    }
+}

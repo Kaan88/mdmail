@@ -89,8 +89,9 @@ pub(super) struct PageSpec {
     /// settings (its icon and words); `None` for the storage line of where its settings are kept.
     pub statement: Option<(&'static str, &'static str)>,
     /// Whether the page edits in place (rows it saves itself: a book, a folder, a calendar),
-    /// so its unsaved edits count with the settings' when leaving; the number orders their
-    /// saving (lowest first in the list: Contacts, Folders, Calendar).
+    /// so its unsaved edits count with the settings' when leaving. The number is the page's
+    /// place in the save run's list (Contacts 0, Folders 1, Calendar 2); the run takes them
+    /// from its end (`save_next_draft` pops), so they are saved Calendar, Folders, Contacts.
     pub inline_edits: Option<u8>,
     /// Whether the page keeps its focused row across a reload of its rows (a server refresh).
     pub keeps_focus: bool,
@@ -504,11 +505,23 @@ mod tests {
 
 #[cfg(test)]
 mod inline_order_tests {
-    /// Round 4 review: the pages that edit in place keep their saving order (Contacts,
-    /// Folders, Calendar), whatever their order in the registry.
+    use crate::settings::page::{CALENDAR, CONTACTS, FOLDERS};
+
+    /// Round 4 review: the pages that edit in place keep their saving order, whatever their
+    /// order in the registry: a save run with a draft on each saves them Calendar, Folders,
+    /// Contacts (its list is Contacts, Folders, Calendar, and `save_next_draft` pops).
     #[test]
     fn inline_pages_keep_their_saving_order() {
-        assert_eq!(super::super::inline_pages().collect::<Vec<_>>(),
-            [crate::settings::page::CONTACTS, crate::settings::page::FOLDERS, crate::settings::page::CALENDAR]);
+        let _scope = crate::settings::CacheScope::new();
+        assert_eq!(super::super::inline_pages().collect::<Vec<_>>(), [CONTACTS, FOLDERS, CALENDAR]);
+        let mut page = super::super::tests::white_boxes_fixture_page(crate::settings::page::GENERAL);
+        page.save_run = Some(super::super::SaveRun { back: page.tab_id().to_string(), query: String::new(), ready: true,
+            queue: vec![], forms: vec![], inline: super::super::inline_pages().collect(), search_return: None });
+        let mut saved = Vec::new();
+        for _ in 0..3 {
+            assert!(page.save_next_draft().is_some(), "a page saved");
+            saved.push(page.tab_id().to_string());
+        }
+        assert_eq!(saved, [CALENDAR, FOLDERS, CONTACTS]);
     }
 }

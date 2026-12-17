@@ -2081,16 +2081,18 @@ fn a_new_credentials_warning_is_painted_once() {
     assert!(wrapped > 0, "the warning wraps in the smallest window");
 }
 
-/// Round 4 review: pressing a filter's Edit in a tall card whose heading has scrolled above
-/// the view keeps the rows still until the release (the press used to scroll the heading into
-/// view, and the release missed), at 200% text in the smallest window, with a repaint between
-/// the press and the release as in the app.
+/// Round 4 review: pressing a filter's Edit or Delete in a tall card whose heading has
+/// scrolled above the view keeps the rows still until the release (the press used to scroll
+/// the heading into view, and the release missed), at 200% text in the smallest window, with a
+/// repaint between the press and the release as in the app.
 #[test]
 fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
     let _scope = settings::CacheScope::new();
     let mut gfx = test_gfx();
     let m = window_metrics("huge");
     let pal = crate::ui::metrics::Colours::new(false).pal;
+    // the card's actions right to left: Delete, Edit, Down, Up
+    for (which, name) in [(1usize, "Edit"), (0, "Delete")] {
     let mut page = white_boxes_fixture_page(settings::page::FILTERS);
     let mut bmp = draw_in_window(&mut page, &mut gfx, 520, 480, false, &m);
     let i = page.rows.iter().position(|r| r.kind == "rule" && !r.text.is_empty()).expect("a filter with a warning");
@@ -2115,7 +2117,7 @@ fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
         paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
         let actions = page.filter_action_rects(i);
         assert!(actions.len() >= 2, "the actions show ({actions:?})");
-        edit = actions[1];
+        edit = actions[which];
         let delta = edit.bottom() + 4.0 - body.bottom();
         if delta <= 0.0 { break; }
         page.form.wheel(body.cx(), body.cy(), delta);
@@ -2123,12 +2125,21 @@ fn pressing_a_partly_scrolled_filters_edit_keeps_it_under_the_pointer() {
     }
     let (head, body) = (page.row_rect_of(i).unwrap(), page.form.body_rect());
     assert!(head.bottom() <= body.y + 0.5, "the heading {head:?} is above the rows {body:?}");
-    assert!(edit.y >= body.y && edit.bottom() <= body.bottom(), "Edit {edit:?} is in view {body:?}");
+    assert!(edit.y >= body.y && edit.bottom() <= body.bottom(), "{name} {edit:?} is in view {body:?}");
     let scroll = page.form.scroll();
     page.press(edit.cx(), edit.cy(), Mods::default(), 1);
     paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
-    assert_eq!(page.form.scroll(), scroll, "the press does not scroll the rows");
-    assert_eq!(page.release(edit.cx(), edit.cy()), Act::Button(format!("server.rule.edit:{key}")), "the release opens the filter");
+    assert_eq!(page.form.scroll(), scroll, "{name}: the press does not scroll the rows");
+    let act = page.release(edit.cx(), edit.cy());
+    if which == 1 {
+        assert_eq!(act, Act::Button(format!("server.rule.edit:{key}")), "the release opens the filter");
+    } else {
+        // the delete question: only its Delete and Cancel left on the card
+        paint_in_window(&mut page, &mut bmp, &mut gfx, 520, 480, &pal, &m);
+        let buttons = page.filter_action_rects(i);
+        assert_eq!(buttons.len(), 2, "the release asks to delete the filter ({act:?}, {buttons:?})");
+    }
+    }
 }
 
 /// Round 4 review: with New calendar under the heading's title, the form's own button (left
@@ -2142,24 +2153,41 @@ fn the_calendar_heading_acts_only_through_its_painted_button() {
     for (w, h) in WINDOWS {
         for font in TEXT_SIZES {
             let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(false).pal;
             let mut page = white_boxes_fixture_page(settings::page::CALENDAR);
-            draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let case = format!("{w}x{h} {font}");
+            // the heading in the rows' view: at 200% the page's header first scrolls away
+            let in_view = |page: &Page| page.calendar_new_rect().is_some_and(|r| {
+                let body = page.form.body_rect();
+                r.y >= body.y - 0.5 && r.bottom() <= body.bottom() + 0.5
+            });
+            if !in_view(&page) {
+                let body = page.form.body_rect();
+                page.wheel(body.cx(), body.cy(), 10_000.0);
+                paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+                let body = page.form.body_rect();
+                page.form.wheel(body.cx(), body.cy(), -10_000.0);
+                paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+            }
+            assert!(in_view(&page), "{case}: New calendar is in view");
             let i = page.rows.iter().position(|r| r.kind == "calendar-heading").unwrap();
             let unseen = page.form.control_rect(page.form_index(i).unwrap());
             let area = page.calendar_heading_area().unwrap();
             let painted = page.calendar_new_rect().expect("New calendar is painted");
-            let case = format!("{w}x{h} {font}");
             // every point of the form's button off the painted one is dead
             if unseen.w > 0.0 && !painted.contains(unseen.cx(), unseen.cy()) && area.contains(unseen.cx(), unseen.cy()) {
                 stacked += 1;
                 assert_eq!(page.press(unseen.cx(), unseen.cy(), Mods::default(), 1), Act::None, "{case}: the unseen button does not take the press");
                 let released = page.release(unseen.cx(), unseen.cy());
                 assert!(matches!(released, Act::None | Act::Redraw), "{case}: nor the release ({released:?})");
-                assert!(page.calendar_new_rect().is_some(), "{case}: no editor opened");
+                assert!(!page.calendar_new_editor_open(), "{case}: no editor opened");
             }
+            assert!(!page.calendar_new_editor_open(), "{case}: no editor before New calendar");
             page.press(painted.cx(), painted.cy(), Mods::default(), 1);
-            let act = page.release(painted.cx(), painted.cy());
-            assert_ne!(act, Act::None, "{case}: New calendar acts");
+            paint_in_window(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m);
+            page.release(painted.cx(), painted.cy());
+            assert!(page.calendar_new_editor_open(), "{case}: New calendar opens its editor");
         }
     }
     assert!(stacked > 0, "New calendar stacks in the smallest window");
