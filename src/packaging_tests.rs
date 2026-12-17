@@ -51,6 +51,11 @@ fn iss_param<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Whether an Inno entry's `Flags:` holds `flag` (Inno reads flags case-insensitively).
+fn iss_has_flag(line: &str, flag: &str) -> bool {
+    iss_param(line, "Flags").is_some_and(|f| f.split_whitespace().any(|t| t.eq_ignore_ascii_case(flag)))
+}
+
 /// The attribute `name="..."` of an XML element's text.
 fn xml_attr<'a>(element: &'a str, name: &str) -> Option<&'a str> {
     let at = element.find(&format!(" {name}=\""))? + name.len() + 3;
@@ -79,6 +84,11 @@ fn the_notification_icon_is_a_small_square_png() {
     assert_eq!(w, h, "the icon is square");
     // the header icon is 16 effective pixels: 32 covers 200 % scaling, 256 is plenty for any
     assert!((32..=256).contains(&w), "the icon is {w} px");
+    // and it decodes, to that size
+    let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().unwrap_or_else(|e| panic!("{} does not decode: {e}", path.display()));
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels).unwrap_or_else(|e| panic!("{} does not decode: {e}", path.display()));
+    assert_eq!((frame.width, frame.height), (w, h));
 }
 
 #[test]
@@ -95,8 +105,7 @@ fn inno_installs_the_png_and_registers_it_as_the_icon() {
     assert_eq!(iss_param(icon, "Source"), Some("{#NotifyIconSource}"));
     assert_eq!(iss_param(icon, "DestDir"), Some("{app}"));
     for conditional in ["Check", "Tasks", "Components"] { assert_eq!(iss_param(icon, conditional), None, "the icon is always installed"); }
-    let flags = iss_param(icon, "Flags").unwrap_or("");
-    for f in ["uninsneveruninstall", "onlyifdoesntexist", "dontcopy"] { assert!(!flags.contains(f), "the icon entry has {f}"); }
+    for f in ["uninsneveruninstall", "onlyifdoesntexist", "dontcopy", "skipifsourcedoesntexist"] { assert!(!iss_has_flag(icon, f), "the icon entry has {f}"); }
 
     // the registration: the PNG, written on every install so an update replaces an older exe value,
     // and the key removed on uninstall
@@ -109,13 +118,12 @@ fn inno_installs_the_png_and_registers_it_as_the_icon() {
     assert_eq!(iss_param(icon_uri, "ValueType"), Some("string"));
     assert_eq!(iss_param(icon_uri, "ValueData"), Some(r"{app}\{#NotifyIcon}"));
     for conditional in ["Check", "Tasks", "Components"] { assert_eq!(iss_param(icon_uri, conditional), None, "IconUri is written on every install"); }
-    let flags = iss_param(icon_uri, "Flags").unwrap_or("");
     for f in ["createvalueifdoesntexist", "dontcreatekey", "uninsneveruninstall"] {
-        assert!(!flags.contains(f), "IconUri has {f}: an update must overwrite an exe value an older install left");
+        assert!(!iss_has_flag(icon_uri, f), "IconUri has {f}: an update must overwrite an exe value an older install left");
     }
     let display: Vec<_> = reg.iter().filter(key).filter(|l| iss_param(l, "ValueName") == Some("DisplayName")).collect();
     assert_eq!(display.len(), 1);
-    assert!(iss_param(display[0], "Flags").unwrap_or("").contains("uninsdeletekey"), "the uninstaller deletes the app id key");
+    assert!(iss_has_flag(display[0], "uninsdeletekey"), "the uninstaller deletes the app id key");
 }
 
 #[test]
@@ -143,34 +151,117 @@ fn the_msi_installs_the_png_and_registers_it_as_the_icon() {
     assert!(wxs.contains("<MajorUpgrade "), "an upgrade replaces the old registration");
 }
 
-/// Every text file of the repository (target, .git and dependency folders left out).
-fn text_files(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+/// The files the guard reads: hidden folders (other worktrees under .claude, .git, tool caches)
+/// are left out except .github, as are build output and links.
+fn repo_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {
-        let p = e.path();
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_symlink() { continue; }
         let name = e.file_name().to_string_lossy().to_string();
-        if p.is_dir() {
-            if !matches!(name.as_str(), "target" | ".git" | "node_modules" | "dist") { text_files(&p, out); }
-            continue;
+        if kind.is_dir() {
+            if (name.starts_with('.') && name != ".github") || matches!(name.as_str(), "target" | "node_modules" | "dist") { continue; }
+            repo_files(&e.path(), out);
+        } else if kind.is_file() {
+            out.push(e.path());
         }
-        if e.metadata().is_ok_and(|m| m.len() > 4 << 20) { continue; }
-        if let Ok(s) = std::fs::read_to_string(&p) { out.push((p, s)); }
     }
+}
+
+fn names_exe(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    [".exe", "appexe", "exesource", "current_exe"].iter().any(|x| l.contains(x))
+}
+
+/// The places in one file (by its name) where IconUri is given an exe, as "line: text". Prose
+/// (Markdown, text) is not read. Rust code may not mention IconUri at all: the installers own
+/// the registration, and a value the app built (`current_exe()`) would not show in the line. In
+/// the Inno script each entry, or [Code] statement, naming IconUri is read with its #define
+/// values filled in; in WiX the element; in scripts and workflows the lines around it.
+fn exe_icon_uris(name: &str, text: &str) -> Vec<String> {
+    let ext = name.rsplit_once('.').map(|(_, x)| x.to_ascii_lowercase()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let hits = || lines.iter().enumerate().filter(|(_, l)| l.to_ascii_lowercase().contains("iconuri")).map(|(n, _)| n);
+    let report = |n: usize| format!("{}: {}", n + 1, lines[n].trim());
+    match ext.as_str() {
+        "rs" => hits().map(report).collect(),
+        "iss" | "isi" => {
+            let defines: Vec<(String, String)> = lines.iter().filter_map(|l| {
+                let rest = l.trim_start().strip_prefix("#define ")?;
+                let (k, v) = rest.trim().split_once(char::is_whitespace)?;
+                Some((format!("{{#{k}}}"), v.trim().trim_matches('"').to_string()))
+            }).collect();
+            let expand = |s: &str| {
+                let mut s = s.to_string();
+                for _ in 0..4 { for (k, v) in &defines { s = s.replace(k.as_str(), v); } }
+                s
+            };
+            let code_from = lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[Code]")).unwrap_or(usize::MAX);
+            hits().filter(|&n| {
+                let t = lines[n].trim_start();
+                if t.starts_with(';') || t.starts_with("//") { return false; }
+                let mut entry = lines[n].to_string();
+                if n > code_from {
+                    // a Pascal statement runs to its semicolon
+                    let mut m = n;
+                    while !lines[m].trim_end().ends_with(';') && m + 1 < lines.len() && m < n + 5 { m += 1; entry.push_str(lines[m]); }
+                }
+                names_exe(&expand(&entry))
+            }).map(report).collect()
+        }
+        "wxs" | "wxi" | "xml" => {
+            let mut bad = vec![];
+            let mut at = 0;
+            let lower = text.to_ascii_lowercase();
+            while let Some(i) = lower[at..].find("iconuri").map(|i| i + at) {
+                at = i + 1;
+                let before = &text[..i];
+                if before.rfind("<!--") > before.rfind("-->") { continue; }
+                let from = before.rfind('<').unwrap_or(0);
+                let to = text[i..].find('>').map_or(text.len(), |j| i + j);
+                if names_exe(&text[from..to]) { bad.push(report(before.matches('\n').count())); }
+            }
+            bad
+        }
+        "ps1" | "psm1" | "psd1" | "yml" | "yaml" | "sh" | "bash" | "bat" | "cmd" | "reg" | "py" | "toml" | "json" | "js" | "ts" | "cs" | "nsi" => {
+            hits().filter(|&n| names_exe(&lines[n.saturating_sub(3)..(n + 4).min(lines.len())].join("\n"))).map(report).collect()
+        }
+        _ => vec![],
+    }
+}
+
+#[test]
+fn the_guard_finds_an_exe_icon_and_lets_prose_be() {
+    let iss = "#define AppExe \"mdmail.exe\"\n#define Png \"n.png\"\n#define Alias \"{#AppExe}\"\n[Registry]\n; never set IconUri to mdmail.exe\n\
+        Root: HKCU; ValueName: \"IconUri\"; ValueData: \"{app}\\{#Png}\"\n\
+        Root: HKCU; ValueName: \"IconUri\"; ValueData: \"{app}\\{#Alias}\"\n\
+        [Code]\nRegWriteStringValue(HKCU, 'Software\\Classes\\AppUserModelId\\mdmail.Mail', 'IconUri',\n  ExpandConstant('{app}\\mdmail.exe'));\n";
+    assert_eq!(exe_icon_uris("mdmail.iss", iss).len(), 2, "the aliased exe and the [Code] statement: {:?}", exe_icon_uris("mdmail.iss", iss));
+    let wxs = "<!-- IconUri was mdmail.exe -->\n<RegistryValue Name=\"IconUri\" Type=\"string\" Value=\"[APPLICATIONFOLDER]notification-icon.png\" />\n<RegistryValue Name=\"IconUri\"\n  Value=\"[APPLICATIONFOLDER]mdmail.exe\" />\n";
+    assert_eq!(exe_icon_uris("main.wxs", wxs), vec!["3: <RegistryValue Name=\"IconUri\"".to_string()]);
+    assert_eq!(exe_icon_uris("r.ps1", "$exe = Join-Path $dir 'mdmail.exe'\nSet-ItemProperty $key -Name IconUri -Value $exe\n").len(), 1);
+    assert_eq!(exe_icon_uris("r.ps1", "Set-ItemProperty $key -Name IconUri -Value $png\n").len(), 0);
+    assert_eq!(exe_icon_uris("win.rs", "set(\"IconUri\", &std::env::current_exe()?)").len(), 1);
+    assert_eq!(exe_icon_uris("NOTES.md", "never set IconUri to mdmail.exe").len(), 0);
 }
 
 #[test]
 fn nothing_registers_an_exe_as_the_notification_icon() {
     let this = root().join("src").join("packaging_tests.rs");
     let mut files = vec![];
-    text_files(root(), &mut files);
-    assert!(files.iter().any(|(p, _)| p.ends_with("mdmail.iss")) && files.iter().any(|(p, _)| p.ends_with("main.wxs")), "the walk reaches the installers");
-    let mut bad = vec![];
-    for (path, text) in files.iter().filter(|(p, _)| *p != this) {
-        for (n, line) in text.lines().enumerate() {
-            let l = line.to_ascii_lowercase();
-            if l.contains("iconuri") && (l.contains(".exe") || l.contains("appexe")) {
-                bad.push(format!("{}:{}: {}", path.strip_prefix(root()).unwrap_or(path).display(), n + 1, line.trim()));
-            }
+    repo_files(root(), &mut files);
+    assert!(files.iter().any(|p| p.ends_with("mdmail.iss")) && files.iter().any(|p| p.ends_with("main.wxs")), "the walk reaches the installers");
+    for p in &files {
+        let folders = p.strip_prefix(root()).unwrap().parent().into_iter().flat_map(|f| f.components());
+        for c in folders {
+            let c = c.as_os_str().to_string_lossy();
+            assert!(!c.starts_with('.') || c == ".github", "the walk read {} in a hidden folder", p.display());
         }
     }
-    assert!(bad.is_empty(), "IconUri must name the small PNG, never an exe (Windows' notification host keeps two copies of the whole file per notification):\n{}", bad.join("\n"));
+    let mut bad = vec![];
+    for path in files.iter().filter(|p| **p != this) {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let name = path.file_name().unwrap().to_string_lossy();
+        for hit in exe_icon_uris(&name, &text) { bad.push(format!("{}:{hit}", path.strip_prefix(root()).unwrap_or(path).display())); }
+    }
+    assert!(bad.is_empty(), "IconUri must name the small PNG, never an exe, and only the installers write it (Windows' notification host keeps two copies of the whole file per notification):\n{}", bad.join("\n"));
 }

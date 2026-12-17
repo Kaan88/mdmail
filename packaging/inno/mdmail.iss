@@ -58,9 +58,9 @@
 #define NotifyIcon "notification-icon.png"
 #define NotifyIconSource "..\icons\mdmail-64.png"
 #if FileSize(SourcePath + NotifyIconSource) < 0
-  #error The notification icon NotifyIconSource is missing
+  #pragma error "The notification icon " + SourcePath + NotifyIconSource + " is missing"
 #elif FileSize(SourcePath + NotifyIconSource) > 16384
-  #error The notification icon must stay a PNG of at most 16 KiB: Windows keeps two copies per notification
+  #pragma error "The notification icon " + SourcePath + NotifyIconSource + " must stay a PNG of at most 16 KiB: Windows keeps two copies per notification"
 #endif
 ; the exe before the rename (see the header)
 #define OldExe "barbican.exe"
