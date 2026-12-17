@@ -1442,3 +1442,178 @@ fn render_round3_cases() {
         }
     }
 }
+
+/// Phase 2: every page in the one column (AI Assistant in its wide one), left-aligned at the
+/// same edge, in the real 1280×800 window and the smallest, at normal and large text.
+#[test]
+fn every_page_takes_the_one_column_in_the_real_window() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let mut edge = None;
+            for tab in all_pages() {
+                let mut page = white_boxes_fixture_page(tab);
+                draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+                let col = page.form.column_rect();
+                let limit = super::registry::spec(tab).column;
+                let body = page.form.body_rect();
+                // as wide as the page allows, up to the one column, clear of the scrollbar's lane
+                let room = body.w - super::rd::SCROLLBAR_LANE;
+                if (col.w - limit.min(room)).abs() > 1.0 && !page.ai_split.wide {
+                    failures.push(format!("{tab} {w}x{h} {font}: column {} wide, not {}", col.w, limit.min(room)));
+                }
+                if col.right() > body.right() - super::rd::SCROLLBAR_LANE + 0.5 {
+                    failures.push(format!("{tab} {w}x{h} {font}: column {col:?} in the scrollbar's lane of {body:?}"));
+                }
+                // one left edge for every page's column
+                let x = page.window_rect(col).x;
+                match edge {
+                    None => edge = Some(x),
+                    Some(e) if (x - e).abs() > 1.0 && !page.ai_split.wide => failures.push(format!("{tab} {w}x{h} {font}: column at x={x}, the others at {e}")),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Phase 2: one row rule on every page: every row with a control has the round 3 padding
+/// above and below it (11 px: a row with the form's 28 px control is at least 50 high).
+#[test]
+fn every_row_follows_the_one_row_rule_on_every_page() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            for tab in all_pages() {
+                let mut page = white_boxes_fixture_page(tab);
+                draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+                for (fi, row) in page.form.rows().iter().enumerate() {
+                    let id = match row {
+                        Row::Toggle { id, .. } | Row::Choice { id, .. } | Row::Text { id, .. } | Row::Action { id, .. } => *id,
+                        _ => continue,
+                    };
+                    if id & (NOTE_ID | VALUE_ID) != 0 { continue; }
+                    let (rect, ctrl) = (page.form.rect_of_row(fi), page.form.control_rect(fi));
+                    if ctrl.h <= 0.0 || rect.h <= 0.0 { continue; }
+                    // the toolkit's theme pictures are a row of their own measure
+                    if ctrl.h > 40.0 { continue; }
+                    if rect.h + 0.5 < ctrl.h + 2.0 * super::rd::ROW_PAD_Y {
+                        failures.push(format!("{tab} {w}x{h} {font}: row {fi} is {} high for a {} px control", rect.h, ctrl.h));
+                    }
+                    if ctrl.h >= 28.0 && rect.h + 0.5 < super::rd::CONTROL_ROW {
+                        failures.push(format!("{tab} {w}x{h} {font}: row {fi} is {} high, under {}", rect.h, super::rd::CONTROL_ROW));
+                    }
+                }
+            }
+        }
+    }
+    failures.dedup();
+    assert!(failures.is_empty(), "{} problems:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Phase 2: one heading painter: every section heading on every page has its icon before its
+/// title, in both windows, light and dark, normal and large text.
+#[test]
+fn every_section_heading_has_its_icon_on_every_page() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    let mut seen = 0;
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            for dark in [false, true] {
+                let m = window_metrics(font);
+                let pal = crate::ui::metrics::Colours::new(dark).pal;
+                for tab in all_pages() {
+                    let mut page = white_boxes_fixture_page(tab);
+                    let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
+                    let headings: Vec<usize> = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "section").map(|(i, _)| i).collect();
+                    for i in headings {
+                        scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+                        let Some(rect) = page.row_rect_of(i) else { continue };
+                        let body = page.form.body_rect();
+                        if rect.y < body.y || rect.y + 19.0 > body.bottom() { continue; }
+                        // the 16 px icon in the muted ink at the column's edge; the title after it
+                        let icon = scale_rect(Rect::new(rect.x, rect.y + 1.0, 17.0, 17.0), page.zoom);
+                        let title = scale_rect(Rect::new(rect.x + super::registry::TITLE_INSET, rect.y + 2.0, 14.0, 15.0), page.zoom);
+                        // (a thin stroke's pixels are lighter than the muted ink itself; the
+                        // title's text colour never reaches into the icon's place)
+                        if !off_page(&bmp, w, h, icon, pal.page, 40) || ink_in(&bmp, w, h, icon, pal.text, 20) {
+                            failures.push(format!("{tab} {w}x{h} {font} dark={dark}: {:?} has no icon", page.rows[i].label));
+                        }
+                        if !letter_ink_in(&bmp, w, h, title, pal.text, pal.page, 40) {
+                            failures.push(format!("{tab} {w}x{h} {font} dark={dark}: {:?}'s title is not after its icon", page.rows[i].label));
+                        }
+                        seen += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen > 0);
+    failures.dedup();
+    assert!(failures.is_empty(), "{} problems:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Whether `bmp` (`w` wide) has a pixel in `r` at least `by` off the page colour `page` in a channel.
+fn off_page(bmp: &mdshared_text::Bitmap, w: u32, h: u32, r: Rect, page: [u8; 3], by: u8) -> bool {
+    let x0 = (r.x.floor().max(0.0) as u32).min(w);
+    let x1 = (r.right().ceil().max(0.0) as u32).min(w);
+    let y0 = (r.y.floor().max(0.0) as u32).min(h);
+    let y1 = (r.bottom().ceil().max(0.0) as u32).min(h);
+    (y0..y1).any(|y| (x0..x1).any(|x| {
+        let i = ((y * w + x) * 4) as usize;
+        let px = [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]];
+        (0..3).any(|c| px[c].abs_diff(page[c]) > by)
+    }))
+}
+
+/// Phase 2, with a menu open on every page: a drop-down opened before the page's first
+/// section's rows leaves everything outside it (and its shadow) as it was, in both windows.
+#[test]
+fn every_page_keeps_its_look_around_an_open_menu() {
+    let _scope = settings::CacheScope::new();
+    crate::tags::save_for("mail@kweb.ovh", &crate::tags::defaults());
+    let mut gfx = test_gfx();
+    let mut failures = Vec::new();
+    let mut checked = Vec::new();
+    for (w, h) in WINDOWS {
+        for dark in [false, true] {
+            let m = window_metrics("medium");
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            for tab in all_pages() {
+                let mut page = white_boxes_fixture_page(tab);
+                if page.ai_split.wide || tab == settings::page::AI { continue; }
+                let Some(at) = page.rows.iter().position(|r| r.kind != "section" && !r.kind.starts_with("wrapped-")) else { continue };
+                with_test_choice(&mut page, at);
+                let mut closed = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
+                let Some(i) = page.rows.iter().position(|r| r.key == "test.choice") else { continue };
+                scroll_into_view(&mut page, &mut closed, &mut gfx, w, h, &pal, &m, i);
+                if page.control_rect_of(i, None).is_none() { continue; }
+                let target = open_popup(&mut page, "test.choice", None);
+                let mut open = mdshared_text::Bitmap::new(w, h);
+                paint_in_window(&mut page, &mut open, &mut gfx, w, h, &pal, &m);
+                let body = page.form.body_rect();
+                let Some(cover) = page.popup_cover(&mut Painter::new(&mut mdshared_text::Bitmap::new(1, 1), &mut gfx, 1.0), body) else {
+                    failures.push(format!("{tab} {w}x{h} dark={dark}: the menu closed"));
+                    continue;
+                };
+                let zoom = page.zoom;
+                let skip = [scale_rect(cover.inset(-16.0), zoom), scale_rect(target.inset(-6.0), zoom)];
+                let (n, first) = changed_outside(&closed, &open, w, h, &skip);
+                if n > 0 { failures.push(format!("{tab} {w}x{h} dark={dark}: {n} pixels changed outside the menu {cover:?}, first at {first:?}")); }
+                checked.push(format!("{tab} {w}x{h} dark={dark}"));
+            }
+        }
+    }
+    // every page but AI Assistant (its tabs are its own), in both windows and both themes
+    assert_eq!(checked.len(), (all_pages().len() - 1) * 4, "pages checked: {checked:?}");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
