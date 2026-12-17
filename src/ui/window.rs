@@ -54,7 +54,7 @@ mod safety_tests;
 
 use crate::ui::textin::UndoPass;
 use list_head::{HeadPart, SelAct, Tab};
-use reading::Pick;
+use reading::{InstantBody, Pick};
 use searching::SearchUi;
 mod reader_actions;
 mod tag_new;
@@ -1154,6 +1154,7 @@ impl Shell {
     /// and its drafts are left as they are.
     fn begin_account_transition_keeping(&mut self, cx: &mut Cx<'_, Msg>, status: String, keep_settings: bool) -> Option<u64> {
         if !self.prepare_account_change(cx) { return None; }
+        self.drop_pending_open();
         if !keep_settings {
             self.cal_flush_task_ticks_now();
             // what was typed in Settings belongs to the account being left
@@ -1557,6 +1558,7 @@ impl Shell {
         self.search.field_mut().set_text("");
         self.timers.cancel(Timer::Search);
         self.timers.cancel(Timer::MarkRead);
+        self.drop_held_activation();
     }
 
     /// The server turned the session's push down (its sign-in was revoked): the session is
@@ -1642,6 +1644,7 @@ impl Shell {
     fn sign_out_saying(&mut self, cx: &mut Cx<'_, Msg>, why: Option<String>) {
         if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }
+        self.drop_pending_open();
         self.drop_settings_drafts();
         self.leave_settings();
         match &self.session {
@@ -2526,11 +2529,13 @@ impl Shell {
         if self.focus_in_reader() && self.list_shown() { self.focus.focus(Fid::List); }
         self.reader.kb_focus = false;
         if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
+        self.drop_pending_open();
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
         self.reader.many_emails = self.selected_emails();
         self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
+        self.drop_held_activation();
         self.timers.cancel(Timer::Open);
     }
 
@@ -2584,6 +2589,12 @@ impl Shell {
     }
 
     fn selection_changed_for(&mut self, cx: &mut Cx<'_, Msg>, mode: OpenMode) {
+        // what the list asks for now decides: a message waiting for its page (`defer_open`) that
+        // is no longer the one selected goes (the selection back on the message on screen, a
+        // check, the list alone); one still selected is asked for again below and waits on
+        if self.rx.pending_open.as_ref().is_some_and(|p| self.mlist.single().map(|m| m.id.as_str()) != Some(p.id.as_str()) || self.mlist.checks() || self.list_only()) {
+            self.drop_pending_open();
+        }
         if !self.mlist.checks() && (mode != OpenMode::RestoreChecks || self.list_only()) {
             self.checks_return = None;
         }
@@ -2647,6 +2658,21 @@ impl Shell {
     }
 
     fn open_message_in(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) {
+        crate::ui::framerec::stage(|| format!("click {id}"));
+        // a message whose body is cached waits, out of view, until its page is laid out, and
+        // the message on screen stays until then: both change in one frame (`defer_open`)
+        if self.defer_open(cx, id, may_mark_read, may_send_receipt, mode) { return; }
+        // one cached that cannot wait (nothing on screen to keep, a conversation, a text body)
+        // still shows in this call: its header never stands over an empty body for a frame
+        let instant = self.instant_body(id, mode);
+        self.open_message_now(cx, id, may_mark_read, may_send_receipt, mode, instant);
+    }
+
+    /// [`Self::open_message_in`] now. `instant`: the message as the cache holds it, shown in this
+    /// call (no worker, so no frame shows its header over an empty body).
+    fn open_message_now(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode, instant: Option<InstantBody>) {
+        self.drop_pending_open();
+        self.note_travel(id);
         if self.reader.guard.current() != Some(id) {
             self.reader_engaged = self.reading;
             self.reader_context_changed(cx, mode, Some(id));
@@ -2662,34 +2688,32 @@ impl Shell {
         if self.reader.guard.current() != Some(id) {
             #[cfg(feature = "servo-reader")]
             self.upgrade_reader_to_servo_on_open(cx);
-            self.page_away();
+            // (a message from the cache shows in this call: its page swaps in over the one on
+            // screen, or takes it from view itself, `defer_open`)
+            if instant.is_none() { self.page_away(); }
         }
         let seq = self.reader.opening(id, listed.as_ref(), &me);
         // the messages next to it are warmed now, alongside its own load
         self.prefetch_bodies(id, &[]);
         self.rx.layout_preview = mode == OpenMode::LayoutPreview;
         self.timers.cancel(Timer::MarkRead);
+        // (an earlier open's held activation never follows this one; a commit's own is kept)
+        if !self.rx.mark_on_reveal { self.drop_held_activation(); }
         self.timers.cancel(Timer::Open);
         let plan = if may_mark_read { rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true) } else { MarkRead::Never };
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
         // the mark waits for the message to show: one that fails to load is not marked read
+        if let Some(b) = instant {
+            crate::ui::framerec::stage(|| format!("instant {id}"));
+            let res = Ok((b.m, b.thread, Some((*b.prepared).clone())));
+            self.message_landed(cx, seq, id, res, plan, may_send_receipt, hide_inline, b.client, mode);
+            // (its page was taken by `show_page` if the message shows one; never by a later show)
+            self.drop_page_made();
+            return cx.request_redraw_all();
+        }
         match &self.session {
             Session::Demo { .. } => {
-                let mut m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
-                if self.rx.reader_fixture {
-                    if let Some(m) = m.as_mut() { crate::tnef::demo_message(m); }
-                }
-                if let (Some(b), Some(m)) = (self.rx.demo_body.as_ref(), m.as_mut()) {
-                    for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
-                }
-                let threading = crate::msgload::threading(&settings::snapshot());
-                if let Some(latest) = self.rx.demo_thread.last() {
-                    let mut latest = latest.clone();
-                    latest["id"] = json!(id);
-                    m = Some(latest);
-                }
-                let thread = if threading { self.listed_thread(id) } else { vec![] };
-                let res = m.map(|m| (Arc::new(m), thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
+                let res = self.demo_open_body(id).map(|(m, thread)| (m, thread, None)).ok_or_else(|| "The demo has no such message.".to_string());
                 // (`MDMAIL_DEMO_LATENCY_MS`: a message not opened before arrives after the delay, as a server's would)
                 let lat = preload::demo_latency();
                 let fresh = !lat.is_zero() && demo_opened().lock().map(|mut s| s.insert(id.to_string())).unwrap_or(false);
@@ -2738,10 +2762,38 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// The demo's message `id` as an open gets it, and its conversation (threading on).
+    pub(super) fn demo_open_body(&self, id: &str) -> Option<(Arc<Value>, Vec<Value>)> {
+        let mut m = if id == demo::LONG_ID { Some(demo::long_message(self.long_bytes, self.demo_now)) } else { demo::body(id, self.demo_now) };
+        if self.rx.reader_fixture {
+            if let Some(m) = m.as_mut() { crate::tnef::demo_message(m); }
+        }
+        // its keywords and folders as the list has them now (marked read or unread, moved), as a
+        // server returns them
+        if let (Some(listed), Some(m)) = (mail::email(id), m.as_mut()) {
+            for k in ["keywords", "mailboxIds"] { if !listed[k].is_null() { m[k] = listed[k].clone(); } }
+        }
+        if let (Some(b), Some(m)) = (self.rx.demo_bodies.get(id).or(self.rx.demo_body.as_ref()), m.as_mut()) {
+            for k in ["subject", "from", "to", "htmlBody", "textBody", "bodyValues", "attachments"] { m[k] = b[k].clone(); }
+        }
+        let threading = crate::msgload::threading(&settings::snapshot());
+        if let Some(latest) = self.rx.demo_thread.last() {
+            let mut latest = latest.clone();
+            latest["id"] = json!(id);
+            m = Some(latest);
+        }
+        let thread = if threading { self.listed_thread(id) } else { vec![] };
+        m.map(|m| (Arc::new(m), thread))
+    }
+
     /// The open message's body landed: the mark as read the setting asked for starts now, and
     /// only if it loaded and is still the one open.
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
+        // its page was not confirmed on screen at the open: the mark waits for its reveal
+        if self.rx.mark_on_reveal {
+            if let Some(h) = self.rx.held.as_mut().filter(|h| h.id == id) { h.plan = Some(plan); return; }
+        }
         match plan {
             MarkRead::Now => self.mark_read(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
@@ -2802,7 +2854,10 @@ impl Shell {
     /// The message after (`older`) or before the open one in the list, opened.
     fn step_message(&mut self, cx: &mut Cx<'_, Msg>, older: bool) {
         if !self.reader_shown() { return; }
-        let at = self.command_reader_id().and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
+        // from the message waiting for its page while it is still wanted (j j goes two on, j k
+        // comes back), else from the open one
+        let waiting = self.rx.pending_open.as_ref().filter(|_| self.pending_wanted()).map(|p| p.id.clone());
+        let at = waiting.as_deref().or(self.command_reader_id()).and_then(|id| self.mlist.index_of(id)).or(self.mlist.sel.cursor());
         let to = match at {
             Some(i) if older => i + 1,
             Some(i) => match i.checked_sub(1) { Some(j) => j, None => return },
@@ -2896,11 +2951,13 @@ impl Shell {
     /// Leaves full-width reading mode. Returns `true` when the reader had no ready message (e.g.
     /// an in-flight load) and must be closed to invalidate its pending activation.
     fn leave_full_reader(&mut self) -> bool {
+        self.drop_pending_open();
         self.dismiss_reader_overlays();
         self.reading = false;
         self.clear_reader_engaged();
         self.reader.mark = rp::PendingMark::default();
         self.timers.cancel(Timer::MarkRead);
+        self.drop_held_activation();
         self.timers.cancel(Timer::Open);
         !self.reader.is_ready()
     }
@@ -3101,6 +3158,8 @@ impl Shell {
     }
 
     fn set_theme_colours(&mut self, cx: &mut Cx<'_, Msg>) {
+        // a page made in the old colours never shows: the waiting message opens now, made anew
+        self.flush_pending_open(cx);
         let dark = dark_from(&self.theme, self.system_dark);
         let colours = Self::colours_for(&self.theme, self.system_dark);
         cx.request_redraw_all();
@@ -3125,6 +3184,8 @@ impl Shell {
             let live = self.rx.place == Some(crate::ui::webview::Place::Shown) && !self.rx.covered && self.reader.conv.is_none() && self.reader_shown();
             match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
                 Some((html, script, page_bg)) => if self.web.is_some() {
+                    // the pages kept in the old colours can never show again
+                    self.rx.kept.drop_kept();
                     // (the message the page shows stays under it, at its scroll position; not one
                     // the page showed before this message, which is still on its way)
                     self.page_show(&html, script, &page_bg, true);
@@ -3132,7 +3193,7 @@ impl Shell {
                     if !self.rx.covered { self.reader.show_still = false; }
                     hold = live && colours.pal != self.col.pal;
                 },
-                None => if let Some(w) = self.web.as_mut() { w.blank(&bg); },
+                None => if let Some(w) = self.web.as_mut() { w.blank(&bg); self.rx.kept.clear(); },
             }
         }
         if hold {
@@ -3613,6 +3674,8 @@ impl Shell {
     /// the list back to its top (`mail_page_returned`). True when it scrolled.
     fn switch_view(&mut self, view: RailItem) -> bool {
         if self.view == view { return false; }
+        // (a message waiting for its page does not open behind another page)
+        if view != RailItem::Mail { self.drop_pending_open(); }
         self.mail_page_left();
         self.timers.cancel(Timer::Search);
         self.search_input.cancel();
@@ -4723,6 +4786,27 @@ impl Shell {
         }
         if super::framerec::recording() { super::framerec::event(&format!("cmd {}", line.trim())); }
         if cmd == "rec" { return Some(super::framerec::command(rest)); }
+        // what a test probes or does next sees the message it opened (`defer_open`), except the
+        // probe of the switch itself and another open or selection (as a click, it gives the
+        // waiting message up, `drop_pending_open`)
+        if cmd == "switch-state" {
+            match rest {
+                "watch" => self.rx.switch_frames = Some(Vec::new()),
+                "stop" => self.rx.switch_frames = None,
+                // (demo, tests) the kept pages go, the one on screen stays: the next open of any
+                // other message waits for its page to be made (`MDMAIL_DEMO_PREP_DELAY_MS`)
+                "forget" if self.demo => {
+                    self.rx.kept.drop_kept();
+                    if let Some(w) = self.web.as_ref() { w.script(&format!("window.__bb.retain({})", json!(self.rx.kept.kept()))); }
+                }
+                _ => {}
+            }
+            return Some(self.switch_state().to_string());
+        }
+        // (a theme change makes the waiting page afresh itself, `set_theme_colours`; keys and text
+        // go through the window's input, which decides as for a person's, `opens_pending`; a
+        // reply composed is the toolbar's click, on the message on screen)
+        if !matches!(cmd, "select" | "open" | "theme" | "key" | "key-repeat" | "type" | "compose") { self.commit_pending_open(cx); }
         if cmd == "fixture-contacts-reload" && self.demo {
             self.contacts_reset();
             self.open_contacts(cx);
@@ -6319,6 +6403,13 @@ impl App for Shell {
         // than an earlier press in a card's text (`gesture_input`); a press in a card's text, or a
         // key that changes its selection, stamps itself after this
         if gesture_input(&event) { self.reader.bump_gesture(); }
+        // a message waiting for its page (`defer_open`) is the open one before a key acts on it (a
+        // press or the wheel acts where it lands: on the message on screen, or the list's row);
+        // a key that moves through the list opens the next one instead, and the waiting one,
+        // never shown, gives way to it
+        if self.opens_pending(&event) && self.view == RailItem::Mail && !self.modal_open() && self.composer.is_none() && !self.account_transition_active() {
+            self.commit_pending_open(cx);
+        }
         // a new window size: the ring's card is checked against the next layout
         if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.rx.ring_layout_check = true; }
         #[cfg(windows)]
@@ -7126,6 +7217,10 @@ impl App for Shell {
             Some(Timer::FilesThumb) => cx.request_redraw_all(),
             // a held page's limit: the frame drawn now shows it (`page_hold_now`)
             Some(Timer::PageHold) => { self.page_hold_wake(); cx.request_redraw_all(); }
+            // the page of a message opened from the cache took too long: it opens as any other
+            Some(Timer::OpenHold) => { self.rx.commit_timeout = true; self.commit_pending_open(cx); self.rx.commit_timeout = false; }
+            Some(Timer::FrontWatch) => self.front_watch_fired(cx),
+            Some(Timer::PrepAhead) => self.prep_ahead(cx),
             #[cfg(windows)]
             Some(Timer::WebStart) => self.reader_web_start_timeout(cx),
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
@@ -7449,6 +7544,8 @@ impl App for Shell {
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
         self.files_place_preview(cx, p.bmp, damage);
+        // a switch the automation watches (`switch-state watch`): what this frame showed
+        self.note_switch_frame();
         // the frame recorder (`rec start`, automation only): the bitmap as this call leaves it
         if super::framerec::recording() {
             super::framerec::frame(cx.now(), [damage.x, damage.y, damage.w, damage.h], p.bmp.width, p.bmp.height, &p.bmp.pixels);
@@ -7508,6 +7605,18 @@ pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)
 /// before any handler: every pointer press and wheel, every key and every typed text, except the
 /// menu request itself (Shift+F10, which reads the target), a modifier alone and Ctrl+C (copying
 /// keeps the target).
+/// A key that acts on a message: the mail actions (reply, delete, move, flag, mark...) as
+/// `shortcuts` resolves them in Mail, and the menu of the message (Shift+F10). A message waiting
+/// for its page opens first, so the action is on it. Every other key (moving through the list,
+/// next unread, Back and Escape, scrolling, search) goes to its handler with the message on screen
+/// open; one that opens or selects another message gives the waiting one up.
+pub(super) fn key_acts_on_message(k: &KeyPress, ctx: crate::shortcuts::Ctx) -> bool {
+    use crate::shortcuts::{self as keys, Action};
+    let Some(name) = &k.name else { return false };
+    if is_shift_f10(k) { return !ctx.typing; }
+    matches!(keys::resolve_key(keys::Place::Mail, ctx, name, k.mods), Action::Mail(_))
+}
+
 fn gesture_input(event: &Event) -> bool {
     match event {
         Event::Press { .. } | Event::Wheel { .. } | Event::Preedit(_) => true,

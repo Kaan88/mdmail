@@ -11,6 +11,7 @@
 //! view and `Shell::page_pointer`) and does not take first responder (so winit keeps keyboard
 //! focus and `Shell::servo_keys` drives the page).
 
+use super::is_show_script;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -274,6 +275,9 @@ impl ServoWeb {
     pub fn eval(&self, js: &str) {
         self.view.script(js, 0);
     }
+    /// Whether the view's network gate is open (its document may fetch remote content).
+    pub fn remote_open(&self) -> bool { self.remote_open.get() }
+
 
     /// Prepares the remote-content gate for the next show (`SM-03`).
     ///
@@ -521,6 +525,9 @@ pub struct ServoPage {
 }
 
 impl ServoPage {
+    /// Whether the view's network gate is open.
+    pub fn remote_open(&self) -> bool { self.view.remote_open() }
+
     pub fn create(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, servo::StartError> {
         let reader_gen = if tag == 0 {
             super::next_reader_gen()
@@ -605,8 +612,8 @@ impl ServoPage {
         if self.locked.get() {
             self.view.eval(&js);
         } else {
-            if js.starts_with("window.__bb.show(") {
-                self.pending.retain(|p| !p.starts_with("window.__bb.show("));
+            if is_show_script(&js) {
+                self.pending.retain(|p| !is_show_script(p));
             }
             self.pending.push(js);
         }
@@ -673,7 +680,8 @@ impl ServoPage {
         self.card_show.set((self.seq, 0));
         self.asked_bg.set((self.seq, super::rgb_of(bg)));
         let js = format!(
-            "window.__bb.show({},{},{},{},{}){}",
+            "{}window.__bb.show({},{},{},{},{}){}",
+            under.prefix(self.seq, bg),
             self.seq,
             serde_json::Value::from(page.as_ref()),
             serde_json::Value::from(bg),

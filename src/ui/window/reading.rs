@@ -440,6 +440,47 @@ pub struct Rx {
     /// The page's show number, and the one on screen.
     pub seq: u64,
     pub revealed: u64,
+    /// The pages the view keeps to show again at once (`webview::warm`).
+    pub(super) kept: webview::warm::Pages,
+    /// A message opened from the cache whose page lays out, out of view, while the message
+    /// before stays on screen (`defer_open`).
+    pub(super) pending_open: Option<PendingOpen>,
+    /// The list position of the last message opened, and whether the user went up the list to
+    /// it: which neighbour's page is made ahead first (`prep_ahead`).
+    pub(super) travel: (Option<usize>, bool),
+    /// The view the kept pages belong to (its `reader_gen`).
+    pub(super) kept_view: Option<u64>,
+    /// The message whose page went on screen ahead of its header (`front_pending`), while it opens.
+    pub(super) fronted: Option<String>,
+    /// The page went on screen ahead of the header: Servo's held frames show with the next draw.
+    pub(super) unfreeze: bool,
+    /// The window's scale as last drawn (`view_layout`).
+    pub(super) view_scale: f32,
+    /// The page that went on screen ahead of its header waits for Servo's frame with it.
+    pub(super) await_frame: Option<u64>,
+    /// Servo's frames are held back (`MailWeb::freeze`): every way out of a page put on screen
+    /// ahead of its header lets them out (`end_front`).
+    pub(super) frozen: bool,
+    /// The open being made now is not known to show its page (the watch or the wait's limit
+    /// opened it): its mark as read and its read receipt wait for the page's reveal (`held`).
+    pub(super) mark_on_reveal: bool,
+    /// What an open whose page was not confirmed does once that page shows (`HeldOpen`).
+    pub(super) held: Option<HeldOpen>,
+    /// The waiting open is being opened by a timeout (`Timer::OpenHold`), not by its page.
+    pub(super) commit_timeout: bool,
+    /// How often the watch on a page asked on screen fired (`switch-state`; none in a normal switch).
+    pub(super) front_watches: u32,
+    /// The demo's prepared bodies, as the body cache keeps them for a live account: by row and
+    /// a hash of the message's body.
+    pub(super) demo_prepared: HashMap<String, (u64, Arc<crate::Prepared>)>,
+    /// The page an open from the cache made for its message (`defer_open`), for `show_page`.
+    pub(super) page_made: Option<PageMade>,
+    /// The frames drawn while the automation watches a switch (`switch-state`).
+    pub(super) switch_frames: Option<Vec<Value>>,
+    /// How switches went, for `switch-state`: opens whose page was kept laid out (no wait), opens
+    /// that waited and showed once their page was laid out, and opens that waited and went on
+    /// without it.
+    pub(super) switch_counts: (u32, u32, u32),
     /// The list row whose message the page shows (as of its last reveal), and the row of the show
     /// it waits for (with its number): only that same message may stay under a new show
     /// (`webview::Under`); any other goes from view at once.
@@ -544,6 +585,8 @@ pub struct Rx {
     /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
     /// a real message's body parts, so a delivered mail can be shown in the demo window.
     pub demo_body: Option<Value>,
+    /// The demo's bodies for single messages, by id (`reader-pref body-for ID FILE`, automation).
+    pub demo_bodies: HashMap<String, Value>,
     /// An automation fixture replayed through the demo reader and cards.
     pub demo_thread: Vec<Value>,
     /// Copy code's preview, while it is up (`ui/code_dialog.rs`).
@@ -593,6 +636,98 @@ pub(super) fn overlays_needed_for_visible_backends(
 /// The longest a page laying out another message is kept out of view (`Shell::page_held`): one
 /// that never says it is laid out shows as it is after this.
 pub(super) const PAGE_HOLD_MAX: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// A page put on screen ahead of its header waits at most this long for its acknowledgement and
+/// (Servo) its frame (`Timer::FrontWatch`).
+pub(super) const FRONT_WAIT_MAX: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A message as the cache holds it for an open (`Shell::open_message_now`): its body, its
+/// conversation, its page prepared on the fetch thread, the client of its row (None: the demo).
+pub(super) struct InstantBody {
+    pub m: Arc<Value>,
+    pub thread: Vec<Value>,
+    pub prepared: Arc<crate::Prepared>,
+    pub client: Option<Arc<jmap::Client>>,
+}
+
+/// An open from the cache and the page it shows (`Shell::instant_page`).
+pub(super) struct InstantPage {
+    page: PageMade,
+    body: InstantBody,
+}
+
+/// A message's page as `show_page` would make it (`main.rs page_for_open`), and its key.
+pub(super) struct PageMade {
+    html: String,
+    script: bool,
+    bg: String,
+    key: webview::warm::Key,
+    /// What it was made with: remote content let in, links off.
+    allow: bool,
+    links_off: bool,
+}
+
+/// A message opened from the cache, waiting (out of view) for its page to lay out while the one
+/// before stays on screen (`Shell::defer_open`): page `pid`, and the open as it was asked for.
+pub(super) struct PendingOpen {
+    pub id: String,
+    pub pid: u64,
+    may_mark_read: bool,
+    may_send_receipt: bool,
+    mode: OpenMode,
+    body: InstantBody,
+    page: PageMade,
+    /// Its page was asked to go on screen ahead of the header (`front_pending`). It still opens
+    /// only while it is wanted (`pending_wanted`); given up, the open message's page comes back.
+    pub fronted: bool,
+    /// The view confirmed the page on screen: acknowledged (`fronted:pid:1`) and, where the
+    /// window holds the engine's frames (`MailWeb::holds_frames`), a frame with it received.
+    confirmed: bool,
+    /// It was the list's selection when it was asked for: it opens only while it still is.
+    selected: bool,
+}
+
+/// Whether a page may be made ahead in the view: Servo's network gate (`gate`, None for an engine
+/// whose pages each carry their own policy) must be what the page's remote content asks for
+/// (SL-03: no blocked page where the gate is open, no allowed one where opening it would reload
+/// the view), and a page not opened (`opened` false, a neighbour) must load nothing from the web.
+/// The activation of an open whose page was not confirmed on screen (opened by the watch or the
+/// wait's limit): its mark as read and its read receipt, done when that open's own page (`seq`)
+/// is revealed with the message still open. Anything that ends or replaces the open, or marks it
+/// read or unread itself, drops it (`drop_held_activation`).
+#[derive(Clone, Debug)]
+pub(super) struct HeldOpen {
+    pub id: String,
+    /// The page show that must be revealed (0 until the open made it).
+    pub seq: u64,
+    pub plan: Option<MarkRead>,
+    pub receipt: bool,
+}
+
+/// What the window does once the view answers a page asked on screen (`fronted:pid:ok`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fronted {
+    /// It could not go on screen: the open goes on with its page made afresh.
+    Failed,
+    /// On screen; the window waits for the engine's frame with it (it holds the frames).
+    AwaitFrame,
+    /// On screen and drawn: the header follows now.
+    Commit,
+}
+
+/// [`Fronted`] for an answer `ok`, from a view whose frames the window holds or not (only Servo on
+/// Windows, `MailWeb::holds_frames`: elsewhere no frame is ever reported, so none is waited for).
+pub(super) fn after_fronted(ok: bool, holds_frames: bool) -> Fronted {
+    match (ok, holds_frames) {
+        (false, _) => Fronted::Failed,
+        (true, true) => Fronted::AwaitFrame,
+        (true, false) => Fronted::Commit,
+    }
+}
+
+pub(super) fn may_stage(gate: Option<bool>, page_remote: bool, opened: bool) -> bool {
+    (opened || !page_remote) && gate.is_none_or(|open| open == page_remote)
+}
 
 /// Whether the page is kept out of view now: it waits for another message (`fresh`), asked for
 /// at `since`, not longer than `PAGE_HOLD_MAX`.
@@ -834,21 +969,41 @@ impl Shell {
                 }
             }
             WebEvent::Shell => {
+                // a new shell holds no page of the one before, and holds nothing back
+                self.rx.kept.clear();
+                self.end_front();
                 self.rx.shell_ready = true;
-                if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
+                if let Some(w) = self.web.as_mut() {
+                    w.shell_loaded();
+                    // WebView2 paints a kept page only while it draws it (`stow` in the shell)
+                    if cfg!(windows) && !w.is_servo() { w.script("window.__bb.keepPaint(true)"); }
+                    // Servo keeps only pages made ahead (`keepShown` in the shell)
+                    let servo = w.is_servo();
+                    if servo { w.script("window.__bb.keepShown(false)"); }
+                    self.rx.kept.set_keep_shown(!servo);
+                }
                 // the view may go on screen now (`place_web`)
                 cx.request_redraw_all();
             }
             // a page in new theme colours swaps in at once: the window's colours change with it
             // another message shows at once, in one frame (the reader's ground or skeleton before it);
             // the same message shown again fades in over itself
-            WebEvent::Ready(n) => { let fade = cx.anim().animates() && self.rx.theme_hold.is_none() && !self.reader.web_fresh; if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
+            WebEvent::Ready(n) => { crate::ui::framerec::stage(|| format!("ready {n}")); let fade = cx.anim().animates() && self.rx.theme_hold.is_none() && !self.reader.web_fresh; if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
             WebEvent::Revealed(n) => {
+                if n == self.rx.seq && self.rx.revealed != n { crate::ui::framerec::stage(|| format!("revealed {n}")); }
                 if n == self.rx.seq {
                     self.rx.revealed = n;
+                    self.rx.kept.revealed();
+                    // the reader is quiet a moment after: the neighbours' pages are made ahead
+                    self.timers.arm(Timer::PrepAhead, cx.now());
                     // shown before its limit: no wake for it
                     self.timers.cancel(Timer::PageHold);
                     if let Some((_, row)) = self.rx.page_next.take().filter(|(k, _)| *k == n) { self.rx.page_on = Some(row); }
+                    // the activation of a message whose page was not confirmed at its open: only
+                    // that open's own page, the message still open
+                    if let Some(h) = self.rx.held.take() {
+                        if h.seq == n && self.reader.guard.is_open(&h.id) { self.held_activation(cx, h); }
+                    }
                     self.reader.web_waiting = false;
                     self.reader.web_fresh = false;
                     self.end_theme_hold(cx);
@@ -889,6 +1044,22 @@ impl Shell {
             // a conversation's page passes the wheel on: the pane scrolls
             WebEvent::Wheel(dy) => { if self.reader.wheel(0.0, -dy) { self.engage_reader(); cx.request_redraw_all(); } }
             WebEvent::Height(..) | WebEvent::Selection(..) => {}
+            WebEvent::Prepped(pid, h, wide) => match preload::demo_prep_delay() {
+                Some(d) => { std::thread::spawn(move || { std::thread::sleep(d); post::hop(move |sh, cx| sh.page_prepped(cx, pid, h, wide)); }); }
+                None => self.page_prepped(cx, pid, h, wide),
+            },
+            WebEvent::Fronted(pid, ok) => self.page_fronted(cx, pid, ok),
+            // the kept frame of the message on screen could not come back: its page is made again
+            WebEvent::Unfronted => { if self.reader.html && self.reader.is_ready() && self.rx.pending_open.is_none() { self.rx.page_on = None; self.show_page(); cx.request_redraw_all(); } }
+            // the view had no such page: the open message's page is sent whole, as a new one
+            WebEvent::Miss(n) => {
+                if n == self.rx.seq {
+                    crate::ui::framerec::stage(|| format!("miss {n}"));
+                    self.rx.kept.clear();
+                    if self.reader.html && self.reader.is_ready() { self.show_page(); }
+                    cx.request_redraw_all();
+                }
+            }
             WebEvent::Preview(n, res) => {
                 let Some((want, purpose)) = self.rx.preview else { return };
                 if want != n { return; }
@@ -968,9 +1139,22 @@ impl Shell {
     /// Shows the open body (`main.rs current_page`: sanitised, its CSP, remote content by the
     /// policy) in the view.
     pub(super) fn show_page(&mut self) {
-        let prefs = settings::snapshot();
-        let Some((html, script, bg)) = crate::current_page(&prefs) else { return };
-        self.page_show(&html, script, &bg, false);
+        let t0 = std::time::Instant::now();
+        // the page an open from the cache made for this very message (`defer_open`), else made now
+        // (made with what the open decided: remote content and links as the message has them now)
+        let state = crate::current_state();
+        let made = self.rx.page_made.take().filter(|p| self.rx.shown_row.as_ref() == Some(&p.key.row)
+            && state.is_some_and(|(_, _, allow, links_off)| allow == p.allow && links_off == p.links_off));
+        let (html, script, bg, key) = match made {
+            Some(p) => (p.html, p.script, p.bg, Some(p.key)),
+            None => {
+                let Some((html, script, bg)) = crate::current_page(&settings::snapshot()) else { return };
+                (html, script, bg, None)
+            }
+        };
+        let built = t0.elapsed();
+        self.page_show_keyed(&html, script, &bg, false, key);
+        crate::ui::framerec::stage(|| format!("show {} page {:.1} ms send {:.1} ms {} bytes", self.rx.seq, built.as_secs_f64() * 1000.0, (t0.elapsed() - built).as_secs_f64() * 1000.0, html.len()));
     }
 
     /// Loads the open message's page. The message the page shows now stays under it only when
@@ -979,22 +1163,520 @@ impl Shell {
     /// out of view until the new one is laid out (`page_held`): the reader's own ground shows,
     /// then its skeleton if that takes `SHOW_AFTER`, and the new message fades in from the ground.
     pub(super) fn page_show(&mut self, html: &str, script: bool, bg: &str, keep: bool) {
+        self.page_show_keyed(html, script, bg, keep, None);
+    }
+
+    /// [`Self::page_show`], with the page's key when it is known already (`webview::warm`).
+    fn page_show_keyed(&mut self, html: &str, script: bool, bg: &str, keep: bool, key: Option<webview::warm::Key>) {
+        if self.web.is_none() { return; }
+        self.kept_view_check();
+        let still = self.kept_rows_still_cached();
+        let layout = self.view_layout();
+        let fronted = self.rx.fronted.as_ref().is_some_and(|f| self.rx.shown_row.as_ref() == Some(f));
+        // leaving a conversation: the page stops scrolling with the reader before it shows
+        if self.reader.conv.is_none() { if let Some(w) = self.web.as_mut() { w.conv(false); } }
         let Some(w) = self.web.as_mut() else { return };
         let row = self.rx.shown_row.clone();
         // another message's page not yet revealed: the frame on screen may be its, never kept under
         if self.rx.page_next.as_ref().is_some_and(|(_, r)| Some(r) != row.as_ref()) { self.rx.page_on = None; }
-        let under = match webview::Under::of(self.rx.page_on.as_deref(), row.as_deref()) {
+        let mut under = match webview::Under::of(self.rx.page_on.as_deref(), row.as_deref()) {
             webview::Under::Same if keep => webview::Under::Keep,
             u => u,
         };
-        self.rx.seq = w.show_under(html, script, bg, under);
+        // the pages the view keeps (`webview::warm`): this one may be one of them, and the one on
+        // screen is kept once it leaves
+        let gen = crate::bodycache::generation();
+        self.rx.kept.generation(gen);
+        let key = row.as_deref().map(|r| key.filter(|k| k.row == r).unwrap_or_else(|| webview::warm::Key::of(r, html, script, bg, &crate::search_ui::body_terms())));
+        let measure = webview::page_height().map(|h| (h, webview::page_wide()));
+        // (the page leaving is kept only while its message is still in the body cache)
+        let (plan, _) = self.rx.kept.show(key, measure, layout, &still);
+        self.rx.kept.sweep(&still);
+        let mut kept = self.rx.kept.kept();
+        // (a page swapped in stays until the swap took it: the shell drops what is not kept)
+        if let Some(webview::warm::Plan::Swap { pid, .. }) = plan { kept.push(pid); }
+        w.script(&format!("window.__bb.retain({})", json!(kept)));
+        let mut swapped = None;
+        if let Some(webview::warm::Plan::Swap { pid, ready, measure }) = plan {
+            under = webview::Under::SwapIn(pid);
+            if ready { swapped = Some(measure); }
+        }
+        // a kept page laid out is swapped in by its number: its document is not sent again (should
+        // the view not have it after all, `miss` sends it, `WebEvent::Miss`)
+        let sent = if swapped.is_some() { webview::kept_stub(crate::mailview::page_allows_remote(html)) } else { html };
+        self.rx.seq = w.show_under(sent, script, bg, under);
+        if let Some(webview::warm::Plan::Build { pid }) = plan { w.script(&format!("window.__bb.tag({pid})")); }
+        // a kept page laid out swaps in at once: the slot takes its size now, nothing is held
+        if let Some(Some((h, wide))) = swapped { webview::premeasure(self.rx.seq, h, wide); }
+        crate::ui::framerec::stage(|| format!("page {} {}", self.rx.seq, match plan { Some(webview::warm::Plan::Swap { ready: true, .. }) => "swap", Some(webview::warm::Plan::Swap { .. }) => "adopt", _ => "build" }));
         self.rx.page_next = row.map(|r| (self.rx.seq, r));
         let since = std::time::Instant::now();
         self.rx.page_since = Some(since);
         self.rx.page_asked = Some(webview::rgb_of(bg));
         self.reader.web_waiting = true;
-        self.reader.web_fresh = under == webview::Under::Ground;
+        self.reader.web_fresh = matches!(under, webview::Under::Ground) || (matches!(under, webview::Under::SwapIn(_)) && swapped.is_none());
+        // its page is on screen already (`front_pending`): it counts as shown from this frame, the
+        // frame that draws its header, and Servo's held frames come with it
+        if fronted && swapped.is_some() {
+            if let Some((_, r)) = self.rx.page_next.as_ref() { self.rx.page_on = Some(r.clone()); }
+            self.rx.unfreeze = true;
+        }
         arm_page_hold(&mut self.timers, self.reader.web_fresh, since);
+    }
+
+    /// Whether the kept page of a row may stay: its message is still in the body cache (the demo
+    /// keeps all of its own).
+    fn kept_rows_still_cached(&self) -> impl Fn(&str) -> bool + use<> {
+        let clients: Option<HashMap<String, String>> = match &self.session {
+            Session::Live { .. } => Some(self.rx.kept.rows().into_iter()
+                .filter_map(|row| self.row_client(&row).map(|c| (row, c.account_scope()))).collect()),
+            _ => None,
+        };
+        move |row: &str| match &clients {
+            None => true,
+            Some(c) => c.get(row).is_some_and(|acct| crate::bodycache::with(|b| b.contains(acct, row))),
+        }
+    }
+
+    // ---------------- switching from the cache ----------------
+
+    /// Opening `id` waits for its page when everything it shows is cached and a message's page
+    /// is on screen: the page is made out of view (`webview::warm`, the shell's `prep`) while the
+    /// message on screen stays, header and page. Once it is laid out it goes on screen first
+    /// (`__bb.front`), and once a frame with it has been drawn (`fronted`) the reader's own part,
+    /// the header, follows (`commit_pending_open`): Servo's frames are held back meanwhile and the
+    /// two show in one frame. A key acting on the message, an automation command or the wait's
+    /// limit (`Timer::OpenHold`, `PAGE_HOLD_MAX`) open it at once; another open, a selection that
+    /// no longer asks for it, the reader closing or leaving Mail give it up. True when the open
+    /// waits.
+    pub(super) fn defer_open(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) -> bool {
+        self.kept_view_check();
+        // asked for again while it waits (the selection reported again): it keeps waiting
+        if self.rx.pending_open.as_ref().is_some_and(|p| p.id == id) { return true; }
+        self.drop_pending_open();
+        if !self.can_defer_open(id) { return false; }
+        let Some(inst) = self.instant_page(id, mode) else { return false };
+        let remote = crate::mailview::page_allows_remote(&inst.page.html);
+        // Servo: a page whose remote content would open the view's gate reloads the whole view,
+        // and one that blocks it must not lay out where the gate is open (SL-03): the gate as the
+        // view itself has it decides
+        if !may_stage(self.web.as_ref().and_then(MailWeb::remote_gate), remote, true) { return false; }
+        let ready = self.rx.kept.ready(&inst.page.key);
+        let Some(pid) = ready.or_else(|| self.prep_page(&inst.page, true)) else { return false };
+        crate::ui::framerec::stage(|| format!("{} {id} {pid}", if ready.is_some() { "kept" } else { "prep" }));
+        if ready.is_some() { self.rx.switch_counts.0 += 1; }
+        let selected = self.mlist.single().is_some_and(|m| m.id == id);
+        self.rx.pending_open = Some(PendingOpen { id: id.to_string(), pid, may_mark_read, may_send_receipt, mode, body: inst.body, page: inst.page, fronted: false, confirmed: false, selected });
+        self.timers.arm_in(Timer::OpenHold, cx.now(), PAGE_HOLD_MAX);
+        if ready.is_some() { self.front_pending(cx); }
+        // the neighbours are warmed now, as an open does at the click
+        self.prefetch_bodies(id, &[]);
+        cx.request_redraw_all();
+        true
+    }
+
+    /// The screen a switch can wait on: another message open and shown, its page on screen.
+    fn can_defer_open(&self, id: &str) -> bool {
+        // (a conversation's page scrolls with the reader: its place would carry over)
+        self.reader.conv.is_none() && !self.composer_in_main() && self.reader.guard.current().is_some_and(|c| c != id)
+            && self.reader.is_ready() && self.reader.html && !self.reader.source_mode
+            && self.rx.shown_row.is_some() && self.rx.page_on == self.rx.shown_row && self.rx.revealed == self.rx.seq
+            && self.rx.shell_ready && self.web.is_some()
+            // (on screen in the frame drawn last: not a reader that comes into view with this open)
+            && self.rx.place == Some(Place::Shown)
+            && self.view == RailItem::Mail && self.reader_shown() && !self.account_transition_active()
+            && self.rx.theme_hold.is_none() && self.rx.code.is_none() && self.rx.source_on_open.is_none()
+    }
+
+    /// Message `id` as an open from the cache shows it, with its page: None when anything of it
+    /// is not cached, or it opens otherwise (a draft in the composer, a conversation's cards, a
+    /// message with no HTML).
+    pub(super) fn instant_page(&mut self, id: &str, mode: OpenMode) -> Option<InstantPage> {
+        let body = self.instant_body(id, mode)?;
+        // a conversation opens with its cards (their pages are made then)
+        if self.conv_visible(id, &body.thread).0.len() >= 2 { return None; }
+        let carried = self.rx.carry.as_deref() == Some(id);
+        // the policy of this message's own row and login, as its open decides it
+        let (html, script, bg, allow, links_off) = crate::page_for_open(&body.m, (*body.prepared).clone(), carried, id, body.client.as_deref(), &settings::snapshot())?;
+        let key = webview::warm::Key::of(id, &html, script, &bg, &crate::search_ui::body_terms());
+        Some(InstantPage { page: PageMade { html, script, bg, key, allow, links_off }, body })
+    }
+
+    /// Message `id` as the cache holds it for an open (no request, no wait), or None (not all of
+    /// it is cached, or it opens in the composer).
+    pub(super) fn instant_body(&mut self, id: &str, mode: OpenMode) -> Option<InstantBody> {
+        if id == demo::LONG_ID { return None; }
+        let (m, thread, prepared, client) = match &self.session {
+            Session::Demo { .. } => {
+                let lat = preload::demo_latency();
+                if !lat.is_zero() && !demo_opened().lock().is_ok_and(|s| s.contains(id)) { return None; }
+                let (m, thread) = self.demo_open_body(id)?;
+                let prepared = self.demo_prepared(id, &m);
+                (m, thread, prepared, None)
+            }
+            Session::Live { .. } => {
+                if mail::similar_thread(id).is_some() { return None; }
+                let c = self.row_client(id)?;
+                let want_thread = crate::msgload::threading(&settings::snapshot());
+                let (m, thread, prepared) = crate::msgload::cached_for_open(&c, id, want_thread)?;
+                (m, thread.map(|t| t.as_ref().clone()).unwrap_or_default(), prepared, Some(c))
+            }
+            _ => return None,
+        };
+        if activates_draft(mode, &m) { return None; }
+        Some(InstantBody { m, thread, prepared, client })
+    }
+
+    /// The demo's body of `id` prepared once (a live account's are, on the fetch thread).
+    fn demo_prepared(&mut self, id: &str, m: &Value) -> Arc<crate::Prepared> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        m["bodyValues"].to_string().hash(&mut h);
+        m["htmlBody"].to_string().hash(&mut h);
+        m["_tnefBody"].to_string().hash(&mut h);
+        let h = h.finish();
+        if let Some((_, p)) = self.rx.demo_prepared.get(id).filter(|(k, _)| *k == h) { return p.clone(); }
+        let p = Arc::new(crate::prepare_message_body(m));
+        if self.rx.demo_prepared.len() >= 32 { self.rx.demo_prepared.clear(); }
+        self.rx.demo_prepared.insert(id.to_string(), (h, p.clone()));
+        p
+    }
+
+    /// Makes `inst`'s page ahead in the view (hidden), or finds it made: its number. `stage`: the
+    /// page an open waits for (made whatever its size, `warm::Pages::stage`).
+    fn prep_page(&mut self, inst: &PageMade, stage: bool) -> Option<u64> {
+        let w = self.web.as_ref()?;
+        if let Some(pid) = self.rx.kept.ready(&inst.key) { return Some(pid); }
+        let made = if stage { self.rx.kept.stage(inst.key.clone()) } else { self.rx.kept.prep(inst.key.clone()) };
+        let (pid, kept) = match made {
+            Some(made) => made,
+            // laying out already (made ahead, not ready yet)
+            None => return self.rx.kept.pid_of(&inst.key),
+        };
+        let page = webview::engine_page(&inst.html, w.is_servo());
+        w.script(&format!("window.__bb.retain({})", json!(kept)));
+        w.script(&format!("window.__bb.prep({pid},{},{},{},{})", json!(page.as_ref()), json!(inst.bg),
+            json!(crate::mailview::mail_sandbox(inst.script)), json!(crate::search_ui::body_terms())));
+        Some(pid)
+    }
+
+    /// Whether the waiting open is still what the window asks for: Mail on screen with its reader,
+    /// no account change, no composer over the reader, and (asked for by the list) still the row
+    /// selected. One that is not never opens, its page on screen already or not.
+    pub(super) fn pending_wanted(&self) -> bool {
+        let Some(p) = self.rx.pending_open.as_ref() else { return false };
+        !self.account_transition_active() && self.view == RailItem::Mail && self.reader_shown() && !self.composer_in_main()
+            && (!p.selected || self.mlist.single().is_some_and(|m| m.id == p.id))
+    }
+
+    /// The activation of an open whose page was not confirmed (`HeldOpen`): now that its page
+    /// shows, its mark as read and its read receipt.
+    fn held_activation(&mut self, cx: &mut Cx<'_, Msg>, h: HeldOpen) {
+        if let Some(plan) = h.plan { self.mark_when_shown(cx, &h.id, plan); }
+        if h.receipt {
+            if let (Some(c), Some(m)) = (self.row_client(&h.id), self.rx.msg.clone()) {
+                if let Some(f) = crate::reader::auto_receipt_followup(c, &m, &h.id, &settings::snapshot()) {
+                    self.followup(f);
+                    self.refresh_banners();
+                }
+            }
+        }
+    }
+
+    /// A held activation never follows: the open ended, was replaced, or was marked by hand.
+    pub(super) fn drop_held_activation(&mut self) { self.rx.held = None; }
+
+    /// Input that opens a waiting message first: a key acting on a message (`key_acts_on_message`;
+    /// typed text never: a key's text follows its key event, which decided already).
+    pub(super) fn opens_pending(&self, event: &Event) -> bool {
+        let Event::Key(k) = event else { return false };
+        if self.rx.pending_open.is_none() { return false; }
+        // with the context the key's own handler resolves it in: the second key of a `g`
+        // sequence goes to a folder, never acts on the message
+        let g_pending = self.go_armed.is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE);
+        key_acts_on_message(k, crate::shortcuts::Ctx { has_mail: true, g_pending, ..self.key_ctx() })
+    }
+
+    /// The waiting message as the cache holds it now (keywords and folders as they are), and
+    /// whether the page made for it may still show: the same prepared body, and the same verdicts
+    /// on remote content and links for the message as it is now. None: no longer cached.
+    fn pending_fresh(&mut self) -> Option<(InstantBody, bool)> {
+        let (id, mode, prepared, allow, links_off) = {
+            let p = self.rx.pending_open.as_ref()?;
+            (p.id.clone(), p.mode, p.body.prepared.clone(), p.page.allow, p.page.links_off)
+        };
+        let fresh = self.instant_body(&id, mode)?;
+        let carried = self.rx.carry.as_deref() == Some(id.as_str());
+        let reuse = Arc::ptr_eq(&fresh.prepared, &prepared)
+            && crate::allow_remote_for(&fresh.m, &id, fresh.client.as_deref()) == allow
+            && actions::links_off_at_open(&fresh.m, carried) == links_off;
+        Some((fresh, reuse))
+    }
+
+    /// The page the waiting open asked for, laid out, goes on screen ahead of the header
+    /// (`__bb.front`); Servo's frames are held back until the header follows. An open no longer
+    /// wanted is given up first, and one whose message changed meanwhile (its links or remote
+    /// content decided otherwise now) opens at once with its page made afresh.
+    fn front_pending(&mut self, cx: &mut Cx<'_, Msg>) {
+        if !self.rx.pending_open.as_ref().is_some_and(|p| !p.fronted) { return; }
+        if !self.pending_wanted() { return self.drop_pending_open(); }
+        if !self.pending_fresh().is_some_and(|(_, reuse)| reuse) { return self.flush_pending_open(cx); }
+        let Some(p) = self.rx.pending_open.as_mut() else { return };
+        p.fronted = true;
+        let pid = p.pid;
+        let Some(w) = self.web.as_ref() else { return };
+        // the page on screen is kept (as the shell retires it now), the one coming in too
+        let mut keep = self.rx.kept.kept();
+        keep.extend(self.rx.kept.cur_pid());
+        w.script(&format!("window.__bb.retain({})", json!(keep)));
+        if w.holds_frames() { w.freeze(true); self.rx.frozen = true; }
+        // nothing waits on the page for long: past this, the open goes on or is given up
+        self.timers.arm_in(Timer::FrontWatch, cx.now(), FRONT_WAIT_MAX);
+        crate::ui::framerec::stage(|| format!("front {pid}"));
+        w.script(&format!("window.__bb.front({pid})"));
+    }
+
+    /// The page went on screen (`fronted`): the message opens, its header in the next frame.
+    fn page_fronted(&mut self, cx: &mut Cx<'_, Msg>, pid: u64, ok: bool) {
+        crate::ui::framerec::stage(|| format!("fronted {pid} {ok}"));
+        if !self.rx.pending_open.as_ref().is_some_and(|p| p.pid == pid) { return; }
+        let holds = self.web.as_ref().is_some_and(MailWeb::holds_frames);
+        match after_fronted(ok, holds) {
+            Fronted::Failed => {
+                // nothing changed in the view, and the page is not to be swapped in again: it opens
+                // as one whose page is still to be made
+                if let Some(p) = self.rx.pending_open.as_mut() { p.fronted = false; }
+                self.rx.kept.forget(pid);
+                self.end_front();
+                self.commit_pending_open(cx);
+            }
+            // a frame drawn from now on carries the page: one is asked for (one drawn before this
+            // acknowledgement may be the page before's), it comes held back (`servo_frame_held`),
+            // or the watch gives up on it (`Timer::FrontWatch`)
+            Fronted::AwaitFrame => {
+                if let Some(w) = self.web.as_ref() { w.mark_frames(); w.script("window.__bb.repaint()"); }
+                self.rx.await_frame = Some(pid);
+            }
+            Fronted::Commit => {
+                if let Some(p) = self.rx.pending_open.as_mut() { p.confirmed = true; }
+                self.commit_pending_open(cx);
+            }
+        }
+    }
+
+    /// Servo's first frame held back since the page was acknowledged on screen: the message opens
+    /// with it.
+    pub(crate) fn servo_frame_held(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(pid) = self.rx.await_frame.take() else { return };
+        if !self.rx.pending_open.as_ref().is_some_and(|p| p.pid == pid) { return; }
+        if let Some(p) = self.rx.pending_open.as_mut() { p.confirmed = true; }
+        self.commit_pending_open(cx);
+    }
+
+    /// The watch on a page asked on screen ahead of its header: its acknowledgement or its frame
+    /// never came (a renderer slower than `FRONT_WAIT_MAX`). The open goes on if still wanted, but
+    /// as one whose page is not known to be on screen: the page counts as shown, and the mark as
+    /// read starts, only once the view reports it shown (`WebEvent::Revealed`). Servo's frames are
+    /// let out with the frame that draws the header.
+    pub(super) fn front_watch_fired(&mut self, cx: &mut Cx<'_, Msg>) {
+        crate::ui::framerec::stage(|| "front watch".into());
+        self.rx.front_watches += 1;
+        if self.rx.pending_open.as_ref().is_some_and(|p| p.fronted) {
+            if let Some(p) = self.rx.pending_open.as_mut() { p.confirmed = false; }
+            self.rx.commit_timeout = true;
+            self.commit_pending_open(cx);
+            self.rx.commit_timeout = false;
+        }
+        if !self.rx.unfreeze { self.end_front(); }
+    }
+
+    /// Whatever a page put on screen ahead of its header held: the wait for Servo's frame, the
+    /// watch, and Servo's frames themselves (the newest shows now).
+    pub(super) fn end_front(&mut self) { self.end_front_showing(true); }
+
+    /// [`Self::end_front`]; `show`: the frame held back last shows now (false: it is dropped, the
+    /// page it shows is no longer the one to come).
+    fn end_front_showing(&mut self, show: bool) {
+        self.rx.await_frame = None;
+        self.timers.cancel(Timer::FrontWatch);
+        self.rx.unfreeze = false;
+        if std::mem::take(&mut self.rx.frozen) {
+            if let Some(w) = self.web.as_ref() { if show { w.freeze(false); } else { w.thaw_dropping(); } }
+        }
+    }
+
+    /// The waiting message opens now, laid out or not, with the message as the cache holds it now
+    /// (its page reused only when it may still show, `pending_fresh`); given up instead when it is
+    /// no longer what the window asks for, its page on screen already or not.
+    pub(super) fn commit_pending_open(&mut self, cx: &mut Cx<'_, Msg>) {
+        let stale = self.kept_view_check();
+        if self.rx.pending_open.is_none() { return; }
+        if !self.pending_wanted() { return self.drop_pending_open(); }
+        let fresh = self.pending_fresh();
+        let Some(p) = self.rx.pending_open.take() else { return };
+        self.timers.cancel(Timer::OpenHold);
+        let ready = self.rx.kept.ready(&p.page.key).is_some();
+        if !ready { self.rx.switch_counts.2 += 1; }
+        crate::ui::framerec::stage(|| format!("commit {}", p.id));
+        let reuse = fresh.as_ref().is_some_and(|(_, reuse)| *reuse) && !stale;
+        if reuse { self.rx.page_made = Some(p.page); if p.fronted && p.confirmed { self.rx.fronted = Some(p.id.clone()); } }
+        else { self.unstage_kept(); }
+        // opened by a timeout (the watch, the wait's limit) rather than by its page shown: the
+        // mark as read and the read receipt wait for that page's reveal
+        let timeout = std::mem::take(&mut self.rx.commit_timeout);
+        self.rx.mark_on_reveal = (p.fronted && !p.confirmed) || timeout;
+        self.rx.held = self.rx.mark_on_reveal.then(|| HeldOpen { id: p.id.clone(), seq: 0, plan: None, receipt: p.may_send_receipt });
+        let receipt = p.may_send_receipt && !self.rx.mark_on_reveal;
+        // (a message no longer cached opens as any other, through a worker)
+        self.open_message_now(cx, &p.id, p.may_mark_read, receipt, p.mode, fresh.map(|(b, _)| b));
+        self.rx.fronted = None;
+        if self.rx.mark_on_reveal {
+            // bound to the page this open showed
+            let seq = self.rx.seq;
+            if let Some(h) = self.rx.held.as_mut().filter(|h| h.id == p.id) { h.seq = seq; }
+        }
+        self.rx.mark_on_reveal = false;
+        // the page swapped in with its header: Servo's held frames show with this draw
+        // (`place_web`); any other way, nothing stays held
+        if self.rx.unfreeze { self.rx.await_frame = None; self.timers.cancel(Timer::FrontWatch); } else { self.end_front(); }
+    }
+
+    /// A theme change or another state that the page made for the waiting message no longer
+    /// matches: the message opens now (if still wanted) with its page made afresh.
+    pub(super) fn flush_pending_open(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.rx.pending_open.is_none() { return; }
+        if !self.pending_wanted() { return self.drop_pending_open(); }
+        let Some(p) = self.rx.pending_open.take() else { return };
+        self.timers.cancel(Timer::OpenHold);
+        self.unstage_kept();
+        self.end_front();
+        let fresh = self.instant_body(&p.id, p.mode);
+        self.open_message_now(cx, &p.id, p.may_mark_read, p.may_send_receipt, p.mode, fresh);
+    }
+
+    /// The waiting message does not open (another open, a selection elsewhere, the reader closed
+    /// or covered). Should its page be on screen already, the open message's page comes back: the
+    /// kept frame swapped back (`__bb.unfront`), or, where none is kept, made again.
+    pub(super) fn drop_pending_open(&mut self) {
+        let Some(p) = self.rx.pending_open.take() else { return };
+        self.timers.cancel(Timer::OpenHold);
+        let mut remade = false;
+        if p.fronted && self.reader.html && self.reader.is_ready() {
+            let old = self.rx.kept.cur_pid();
+            match (self.web.as_ref(), old) {
+                (Some(w), Some(old)) if !w.is_servo() => w.script(&format!("window.__bb.unfront({},{old})", p.pid)),
+                _ => {
+                    // the open message's page is made again; the page that went on screen leaves
+                    // the view with it (Servo keeps no page that showed): not kept, never swapped in
+                    self.rx.kept.forget(p.pid);
+                    self.rx.page_on = None;
+                    self.show_page();
+                    remade = true;
+                }
+            }
+        }
+        self.unstage_kept();
+        // (a frame of the page given up, held back, never shows under the open message's header:
+        // the page made again shows once laid out)
+        self.end_front_showing(!remade);
+    }
+
+    /// The page an open waited for is back under the bounds (`warm::Pages::unstage`).
+    fn unstage_kept(&mut self) {
+        if let (Some(keep), Some(w)) = (self.rx.kept.unstage(), self.web.as_ref()) { w.script(&format!("window.__bb.retain({})", json!(keep))); }
+    }
+
+    /// The page made for an open is for that open only.
+    pub(super) fn drop_page_made(&mut self) { self.rx.page_made = None; }
+
+    /// The kept pages belong to the view that made them: a view made again (a screen reader, Servo
+    /// starting or stopping) has none, and nothing waits on it. True when that happened.
+    pub(super) fn kept_view_check(&mut self) -> bool {
+        let gen = self.web.as_ref().map(MailWeb::reader_gen);
+        if self.rx.kept_view == gen { return false; }
+        self.rx.kept_view = gen;
+        self.rx.kept.clear();
+        // (a new view holds nothing back)
+        self.rx.frozen = false;
+        self.rx.await_frame = None;
+        true
+    }
+
+    /// The list position of `id`, and the way the user went to it (for `prep_ahead`).
+    pub(super) fn note_travel(&mut self, id: &str) {
+        let Some(i) = self.mlist.index_of(id) else { return };
+        let back = match self.rx.travel.0 { Some(l) if l != i => l > i, _ => self.rx.travel.1 };
+        self.rx.travel = (Some(i), back);
+    }
+
+    /// A page made ahead is laid out: the message waiting for it goes on screen.
+    fn page_prepped(&mut self, cx: &mut Cx<'_, Msg>, pid: u64, h: f32, wide: bool) {
+        crate::ui::framerec::stage(|| format!("prepped {pid}"));
+        if self.kept_view_check() { return; }
+        if !self.rx.kept.prepped(pid, (h, wide), self.view_layout()) { return; }
+        if self.rx.pending_open.as_ref().is_some_and(|p| p.pid == pid) {
+            self.rx.switch_counts.1 += 1;
+            self.front_pending(cx);
+            cx.request_redraw_all();
+        }
+        else { self.timers.arm(Timer::PrepAhead, cx.now()); }
+    }
+
+    /// The layout the page is measured at (`warm::layout`).
+    pub(super) fn view_layout(&self) -> u64 {
+        webview::warm::layout(self.reader.web_slot().map_or(0.0, |r| r.w), self.rx.view_scale)
+    }
+
+    /// The open message's neighbours in the list (the way the user goes first) are made ahead,
+    /// one at a time, when their bodies are cached: only pages that load nothing from the web
+    /// (remote content blocked or none), so no sender learns of a message the user has not opened.
+    pub(super) fn prep_ahead(&mut self, _cx: &mut Cx<'_, Msg>) {
+        self.kept_view_check();
+        // (tests holding pages back decide themselves which are laid out)
+        if preload::demo_prep_delay().is_some() { return; }
+        if self.rx.pending_open.is_some() || !self.reader.is_ready() || self.rx.revealed != self.rx.seq || !self.rx.shell_ready { return; }
+        let Some(open) = self.reader.guard.current().map(String::from) else { return };
+        if self.reader.conv.is_some() { return; }
+        let Some(i) = self.mlist.index_of(&open) else { return };
+        let back = self.rx.travel.1;
+        let near = [if back { i.checked_sub(1) } else { Some(i + 1) }, if back { Some(i + 1) } else { i.checked_sub(1) }];
+        let gate = self.web.as_ref().and_then(MailWeb::remote_gate);
+        for j in near.into_iter().flatten() {
+            let Some(id) = self.mlist.rows.get(j).map(|r| r.id.clone()) else { continue };
+            let Some(inst) = self.instant_page(&id, OpenMode::Activate) else { continue };
+            if self.rx.kept.has(&inst.page.key) { continue; }
+            if !may_stage(gate, crate::mailview::page_allows_remote(&inst.page.html), false) { continue; }
+            if let Some(pid) = self.prep_page(&inst.page, false) {
+                crate::ui::framerec::stage(|| format!("ahead {id} {pid}"));
+                // one at a time: the next when this one is laid out (`page_prepped`)
+                return;
+            }
+        }
+    }
+
+    /// The switch as the automation sees it, without ending a wait (`switch-state`); `watch`
+    /// starts recording the frames drawn, `frames` hands them over.
+    pub(super) fn switch_state(&self) -> Value {
+        json!({
+            "pending": self.rx.pending_open.as_ref().map(|p| p.id.clone()),
+            "open": self.reader.guard.current(),
+            "shown": match &self.reader.shown { rp::Shown::Ready => "ready", rp::Shown::Loading => "loading", rp::Shown::Empty => "empty", _ => "other" },
+            "page_on": self.rx.page_on, "seq": self.rx.seq, "revealed": self.rx.revealed,
+            "held": self.page_held(), "kept": self.rx.kept.len(), "frozen": self.rx.frozen,
+            "swaps": self.rx.switch_counts.0, "waited": self.rx.switch_counts.1, "went_on": self.rx.switch_counts.2, "watchdog": self.rx.front_watches,
+            "frames": self.rx.switch_frames,
+        })
+    }
+
+    /// A frame drawn while the automation watches a switch: what the reader showed in it.
+    pub(super) fn note_switch_frame(&mut self) {
+        if self.rx.switch_frames.is_none() { return; }
+        let f = json!({
+            "open": self.reader.guard.current(), "pending": self.rx.pending_open.as_ref().map(|p| p.id.clone()),
+            "shown": matches!(self.reader.shown, rp::Shown::Ready), "html": self.reader.html,
+            "held": self.page_hold_now(), "page_on": self.rx.page_on, "waiting": self.reader.web_waiting,
+        });
+        if let Some(v) = self.rx.switch_frames.as_mut() { if v.len() < 2000 { v.push(f); } }
     }
 
     /// The open message's page waits for another message to lay out, out of view: the reader's
@@ -1049,6 +1731,9 @@ impl Shell {
 
     /// Nothing is open: the page, the body state and the banners' state go.
     pub(super) fn reader_closed(&mut self) {
+        self.drop_pending_open();
+        // the view is blanked: it keeps no page
+        self.rx.kept.clear();
         crate::set_current(None, None);
         crate::reader::detach();
         self.rx.msg = None;
@@ -1301,7 +1986,11 @@ impl Shell {
         // Delays scheduled from the rendered viewport need to wake even on idle frames.
         self.apply_timers(cx);
         if self.rx.cards.moving { cx.animating(f.reader); }
+        self.rx.view_scale = cx.scale();
         let Some(w) = self.web.as_ref() else { return };
+        // a page that went on screen ahead of its header: this frame draws the header, Servo's
+        // frames held back since show with it
+        if std::mem::take(&mut self.rx.unfreeze) { w.freeze(false); self.rx.frozen = false; }
         #[cfg(any(windows, feature = "servo-reader"))]
         if self.page_hold_now() { w.hold(cx); self.rx.place = Some(Place::Parked); return; }
         let slot = self.reader_page_slot(f);
@@ -1353,6 +2042,7 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn message_landed(&mut self, cx: &mut Cx<'_, Msg>, seq: u64, id: &str, res: Result<(Arc<Value>, Vec<Value>, Option<crate::Prepared>), String>,
         plan: MarkRead, may_send_receipt: bool, hide_inline: bool, client: Option<Arc<jmap::Client>>, mode: OpenMode) {
+        crate::ui::framerec::stage(|| format!("landed {id}"));
         let me = self.me();
         let view = res.as_ref().map(|(m, _, _)| m.as_ref()).map_err(|e| e.clone());
         if !self.reader.landed(seq, id, view, &me, hide_inline) { return; }
@@ -1425,7 +2115,12 @@ impl Shell {
                 None
             }
         };
-        let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
+        let prepared = prepared.unwrap_or_else(|| {
+            let t0 = std::time::Instant::now();
+            let p = crate::prepare_message_body(&m);
+            crate::ui::framerec::stage(|| format!("prepared here {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0));
+            p
+        });
         let allow = crate::allow_remote(&m);
         let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();
         let has_html = prepared.html.is_some();
@@ -1981,6 +2676,8 @@ impl Shell {
         let action = action.as_str();
         // marked unread on purpose (any control): an expanded card of them in view is not marked
         // read again by itself (read tracking), under its list id or its server id
+        // read or unread by hand: an automatic mark (or receipt) still waiting never follows
+        if matches!(action, "read" | "read!" | "unread" | "unread!") { self.drop_held_activation(); }
         if matches!(action, "unread" | "unread!") {
             let kept: Vec<String> = ids.iter().flat_map(|id| [id.clone(), crate::unified::real_id(id).to_string()]).collect();
             self.rx.cards.keep_unread(&kept);
@@ -3713,6 +4410,12 @@ impl Shell {
                     "body-clear" => self.rx.demo_body = None,
                     "thread-clear" => self.rx.demo_thread.clear(),
                     "conv-expand-all" => self.conv_all(cx, true),
+                    // body-for ID FILE: the demo's body for that one message (several, unlike body-from)
+                    r if r.starts_with("body-for ") => match r[9..].trim().split_once(' ').and_then(|(id, f)| std::fs::read_to_string(f.trim()).ok().map(|s| (id, s)))
+                        .and_then(|(id, s)| serde_json::from_str::<Value>(&s).ok().filter(Value::is_object).map(|m| (id.to_string(), m))) {
+                        Some((id, m)) => { self.rx.demo_bodies.insert(id, m); }
+                        None => return Some("error body-for: usage body-for ID FILE (a message JSON)".into()),
+                    },
                     r if r.starts_with("body-from ") => match std::fs::read_to_string(r[10..].trim()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
                         Some(m) if m.is_object() => self.rx.demo_body = Some(m),
                         _ => return Some("error body-from: no message JSON there".into()),
@@ -4713,4 +5416,37 @@ mod page_hold_tests {
         page_hold_woke(&mut timers, page_held_at(true, true, Some(t1), due), Some(t1));
         assert!(!timers.is_armed(Timer::PageHold));
     }
+}
+
+/// Servo's network gate decides what may be made ahead (SL-03): no page that blocks remote content
+/// where the gate is open, no page that lets it in where the gate is shut (opening it reloads the
+/// whole view), and never a page not opened that would load anything from the web. Engines with a
+/// policy per page have no gate.
+#[test]
+fn what_may_be_made_ahead_follows_the_servo_gate() {
+    // Servo, gate shut (a blocked message on screen): a blocked page may wait or be made ahead
+    assert!(may_stage(Some(false), false, true));
+    assert!(may_stage(Some(false), false, false));
+    // ... a page that lets remote content in may not (it reloads the view)
+    assert!(!may_stage(Some(false), true, true));
+    // gate open (after blocked -> allowed): a blocked page, opened or a neighbour, may not
+    assert!(!may_stage(Some(true), false, true));
+    assert!(!may_stage(Some(true), false, false));
+    // the allowed page the user opens may; an allowed neighbour, never opened, may not
+    assert!(may_stage(Some(true), true, true));
+    assert!(!may_stage(Some(true), true, false));
+    // WebView2 / WebKit: each page its own policy; a neighbour still loads nothing from the web
+    assert!(may_stage(None, true, true));
+    assert!(may_stage(None, false, false));
+    assert!(!may_stage(None, true, false));
+}
+
+/// Only a view whose frames the window holds (Servo on Windows) waits for a frame after the page's
+/// acknowledgement; WebView2, WebKit and Servo on Linux and macOS report none, and open at once.
+#[test]
+fn only_a_view_holding_frames_waits_for_one() {
+    assert_eq!(after_fronted(true, false), Fronted::Commit, "no frame is ever reported: none is waited for");
+    assert_eq!(after_fronted(true, true), Fronted::AwaitFrame);
+    assert_eq!(after_fronted(false, true), Fronted::Failed);
+    assert_eq!(after_fronted(false, false), Fronted::Failed);
 }

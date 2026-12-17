@@ -963,6 +963,7 @@ impl Shell {
     }
 
     pub(super) fn reader_source(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        self.drop_pending_open();
         // a card of the conversation (the ring's, from More): it becomes the open message, and its
         // source shows once it has landed (`message_landed`)
         if !self.reader.guard.is_open(id) && self.card_is_here(id) {

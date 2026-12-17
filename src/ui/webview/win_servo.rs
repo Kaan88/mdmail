@@ -127,13 +127,24 @@ struct Screen {
     cursor: Cell<Cursor>,
     /// True while the layer is shown on screen; while hidden/parked we do not grow the swap chain.
     shown: Cell<bool>,
+    /// New frames are held back (`ServoWeb::freeze`): the one on the layer stays.
+    frozen: Cell<bool>,
+    /// Frames that came while held back.
+    held: Cell<u32>,
 }
 
 impl Screen {
     /// The page's newest frame onto the layer.
     fn present(&self) {
-        if !self.shown.get() { return; }
+        if self.frozen.get() {
+            crate::ui::framerec::stage(|| "servo frame held".into());
+            // the first frame held back: the window may show it with its own part now
+            if self.held.replace(self.held.get() + 1) == 0 { crate::ui::post::hop(|sh, cx| sh.servo_frame_held(cx)); }
+            return;
+        }
+        if !self.shown.get() { crate::ui::framerec::stage(|| "servo frame hidden".into()); return; }
         let Some(f) = servo::frame_of(self.view.get()) else { return };
+        crate::ui::framerec::stage(|| format!("servo frame {}x{}", f.width, f.height));
         if let Some(chain) = self.chain.borrow_mut().as_mut() { let _ = chain.show(&f); }
     }
 
@@ -213,7 +224,7 @@ impl ServoWeb {
         let shell_gen = Rc::new(Cell::new(1u64));
         let shell_watchdog: Rc<RefCell<Option<servo::ShellWatchdog>>> = Rc::new(RefCell::new(None));
         let alive = Arc::new(AtomicBool::new(true));
-        let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default), shown: Cell::new(true) });
+        let screen = Rc::new(Screen { view: Cell::new(0), chain: RefCell::new(None), cursor: Cell::new(Cursor::Default), shown: Cell::new(true), frozen: Cell::new(false), held: Cell::new(0) });
         let heard = screen.clone();
         let ipc_token = shell_token.clone();
         let watchdog_cb = shell_watchdog.clone();
@@ -313,6 +324,23 @@ impl ServoWeb {
     pub fn eval(&self, js: &str) {
         self.view.script(js, 0);
     }
+    /// Holds back new frames (the one on the layer stays), or lets them out: the newest shows now.
+    pub fn freeze(&self, on: bool) {
+        if on { self.screen.held.set(0); }
+        if self.screen.frozen.replace(on) && !on { self.screen.present(); }
+    }
+
+    /// Frames from now on count: one held back before (an animation of the page before, a resize)
+    /// does not stand for the page that went on screen.
+    pub fn mark_frames(&self) { self.screen.held.set(0); }
+
+    /// Lets frames out again, the one held back last dropped (it shows a page that is not coming):
+    /// the layer keeps what it shows until the next frame.
+    pub fn thaw_dropping(&self) { self.screen.frozen.set(false); }
+
+    /// Whether the view's network gate is open (its document may fetch remote content).
+    pub fn remote_open(&self) -> bool { self.remote_open.get() }
+
 
     /// Prepares the remote-content gate for the next show (`SL-03`/`SM-03`).
     ///
@@ -330,6 +358,8 @@ impl ServoWeb {
                 false
             }
             servo::RemoteTransition::ReloadFreshWebView => {
+                // a new document holds nothing back
+                self.screen.frozen.set(false);
                 let Ok(new_token) = servo::token() else {
                     return false;
                 };

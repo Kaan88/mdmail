@@ -1,5 +1,7 @@
 //! Linux HTML views: WebKitGTK inside X11 child slots (`linux-web`) and opt-in Servo pixel
 //! composition layers (`servo-reader`, `linux_servo.rs`).
+#[allow(unused_imports)]
+use super::is_show_script;
 #[cfg(feature = "linux-web")]
 use super::{file_tag, next_reader_gen, receive_page_for, send_from, send_from_for, send_input_for, WebEvent};
 use super::{FileFailure, Place, Under};
@@ -445,8 +447,8 @@ impl WebKitView {
         if self.ready {
             self.script(&js);
         } else {
-            if js.starts_with("window.__bb.show(") {
-                self.pending.retain(|p| !p.starts_with("window.__bb.show("));
+            if is_show_script(&js) {
+                self.pending.retain(|p| !is_show_script(p));
             }
             self.pending.push(js);
         }
@@ -497,7 +499,7 @@ impl WebKitView {
             crate::mailview::mail_sandbox(script),
             crate::search_ui::body_terms()
         ]);
-        self.run(format!("window.__bb.show(...{args}){}", under.suffix()));
+        self.run(format!("{}window.__bb.show(...{args}){}", under.prefix(seq, bg), under.suffix()));
         seq
     }
 
@@ -918,6 +920,29 @@ impl MailWeb {
     #[cfg(feature = "servo-reader")]
     pub fn is_servo(&self) -> bool {
         matches!(self.engine, Engine::Servo(_))
+    }
+
+    #[cfg(not(feature = "servo-reader"))]
+    pub fn is_servo(&self) -> bool { false }
+
+    /// Holds back the page's new frames (Windows Servo only; nothing here yet).
+    pub fn freeze(&self, _on: bool) {}
+
+    /// Whether the window holds the page's frames and is told of each (not here yet: no frame
+    /// is ever reported, so a page put on screen ahead of its header is never waited on).
+    pub fn holds_frames(&self) -> bool { false }
+
+    /// Lets held frames out without showing the last (nothing held here).
+    pub fn thaw_dropping(&self) {}
+
+    /// Frames from now on count as the page's (nothing here).
+    pub fn mark_frames(&self) {}
+
+    /// Servo's network gate (open or not, as the view stands); None for WebKit.
+    pub fn remote_gate(&self) -> Option<bool> {
+        #[cfg(feature = "servo-reader")]
+        if let Engine::Servo(s) = &self.engine { return Some(s.remote_open()); }
+        None
     }
 
     #[cfg(feature = "servo-reader")]

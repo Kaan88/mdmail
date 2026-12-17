@@ -759,7 +759,15 @@ fn filter_in_junk(filter: &Value) -> bool {
 }
 
 pub fn in_junk(m: &Value) -> bool {
-    m["keywords"]["$junk"] == true || message_roles(m["id"].as_str().unwrap_or(""), m).iter().any(|role| role == "junk")
+    // the row the reader opened it as (a unified row of another login or a shared account reads
+    // its folders in its own account), else the server's id
+    let row = m["__rowId"].as_str().or_else(|| m["id"].as_str()).unwrap_or("");
+    in_junk_row(row, m)
+}
+
+/// [`in_junk`] for message `m` of list row `row`: its folders read in the row's own account.
+pub fn in_junk_row(row: &str, m: &Value) -> bool {
+    m["keywords"]["$junk"] == true || message_roles(row, m).iter().any(|role| role == "junk")
 }
 
 /// Metadata only. No list rebuild, preload or message load starts a picture download.
@@ -5657,4 +5665,21 @@ mod similar_tests {
         assert_eq!(FOLDS.with(|n| n.get()), 1, "no action works the groups out again");
         forget_list();
     }
+}
+
+/// A message of another account's Spam folder is in Junk by that account's folders, not the
+/// active account's: read through its list row (the reader's `__rowId`, or the row a page is made
+/// ahead for), never through the bare server id.
+#[test]
+fn junk_is_read_in_the_rows_own_account() {
+    let row = crate::unified::row_id("junk-row-other@example.org", Some("shared-junk-acct"), "JM1");
+    let key = crate::unified::source_key("junk-row-other@example.org", Some("shared-junk-acct"));
+    crate::unified::remember_boxes(&key, vec![serde_json::json!({"id": "JSPAM", "role": "junk"}), serde_json::json!({"id": "JIN", "role": "inbox"})]);
+    let m = serde_json::json!({"id": "JM1", "mailboxIds": {"JSPAM": true}, "keywords": {}});
+    assert!(in_junk_row(&row, &m), "its own account's Spam folder");
+    assert!(!in_junk_row(&row, &serde_json::json!({"id": "JM1", "mailboxIds": {"JIN": true}, "keywords": {}})));
+    let mut opened = m.clone();
+    opened["__rowId"] = serde_json::json!(row);
+    assert!(in_junk(&opened), "the reader's copy carries its row");
+    crate::unified::forget_boxes(&key);
 }

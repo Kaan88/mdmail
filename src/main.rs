@@ -688,12 +688,23 @@ pub fn identity_addresses() -> Vec<String> {
 /// forged (its auth results do not tie it to the From domain) and not in Junk (F38): a spoofed
 /// "trusted" sender must not get its tracking pixels loaded. Policy `allow` still loads.
 pub fn allow_remote(m: &Value) -> bool {
+    remote_verdict(m, mail::in_junk(m), || reader::open_trust(m))
+}
+
+/// [`allow_remote`] for message `m` of list row `row`, read through `client` (None: the demo), before
+/// it is the open message: its own account's authentication results, never the open message's
+/// login's. The same verdict its open then gives.
+pub fn allow_remote_for(m: &Value, row: &str, client: Option<&jmap::Client>) -> bool {
+    remote_verdict(m, mail::in_junk_row(row, m), || client.map(|c| reader::trust_of(row, m, c)).unwrap_or_default())
+}
+
+fn remote_verdict(m: &Value, junk: bool, trust: impl FnOnce() -> auth::Trust) -> bool {
     let prefs = settings::snapshot();
     let from = m["from"][0]["email"].as_str().unwrap_or("");
     let policy = trust::policy(&prefs);
     if policy == trust::ContentPolicy::Allow { return true; }
     let trusted = trustbook::is_trusted(&prefs, from)
-        && !mail::in_junk(m) && !trust::forged(&reader::open_trust(m), from);
+        && !junk && !trust::forged(&trust(), from);
     trust::loads_on_open(policy, trusted)
 }
 
@@ -765,6 +776,25 @@ pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &sett
     let (html, script, bg) = page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a);
     mailview::set_links_off(was);
     (html, script, bg, blocked)
+}
+
+/// The reader's page for message `m` as opening it shows it (`carried`: its links stay on, see
+/// `ui::actions::links_off_at_open`), made before it is the open message: the document, whether it
+/// carries our script, its colour. The same as [`current_page`] gives once the message is open on
+/// its own (not in a conversation); None for a message with no HTML.
+pub(crate) fn page_for_open(m: &Value, prepared: Prepared, carried: bool, row: &str, client: Option<&jmap::Client>, prefs: &settings::Snapshot) -> Option<(String, bool, String, bool, bool)> {
+    prepared.html.as_ref()?;
+    let a = a11y::A11y::from(prefs, a11y::System::detect());
+    let links_off = ui::actions::links_off_at_open(m, carried);
+    let allow = allow_remote_for(m, row, client);
+    let cur = current_for(prepared, allow, links_off);
+    // `page` reads the click-time link switch and the conversation's card colour, which are the
+    // message on screen's: set for this page, put back
+    let was = mailview::links_off();
+    mailview::set_links_off(links_off);
+    let (html, script, bg) = mailview::with_conv_bg(None, || page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a));
+    mailview::set_links_off(was);
+    Some((html, script, bg, allow, links_off))
 }
 
 /// Whether a mail paints a background of its own (then it keeps the white it was made on): on the
