@@ -1523,7 +1523,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     let mut desc = t["subject"].as_str().unwrap_or("").to_string();
                     if let Some(c) = t["category"].as_str().filter(|c| !c.is_empty()) { desc = if desc.is_empty() { c.into() } else { format!("{c} · {desc}") }; }
                     if t["isHTML"] == true { desc = if desc.is_empty() { "Rich text".into() } else { format!("{desc} · rich text") }; }
-                    out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else if k.confirm_delete == format!("edit:{id}") { "Click again to discard what you typed" } else { "Edit" }, false));
+                    out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else { "Edit" }, false));
                     out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", "Delete", false));
                 }
                 let editing = !k.tpl_edit.is_empty();
@@ -1551,7 +1551,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("text", "server.tpl.bcc", "Bcc", "", &k.tpl_bcc, false));
                 out.push(row("toggle", "server.tpl.fav", "Favourite", "", "", k.tpl_fav));
                 if !k.tpl_error.is_empty() { out.push(row("value", "", "Not saved", &k.tpl_error, "", false)); }
-                out.push(row("button", "server.tpl.create", "", "", if editing { "Save changes" } else { "Save template" }, false));
+                out.push(row("button", "server.tpl.create", "", "", if k.tpl_saving.is_some() { "Saving\u{2026}" } else if editing { "Save changes" } else { "Save template" }, false));
                 out.push(row("button", "server.tpl.cancel", "", "", "Cancel", false));
             }
             return Some(out);
@@ -2092,14 +2092,11 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         clear_tpl_form(&mut cache.lock().unwrap_or_else(|e| e.into_inner()));
         return None;
     }
+    // a saved template opens in its editor on this page only (nothing goes to the server); what
+    // is typed in another is asked about first (`form_replaced_by`)
     if let Some(id) = key.strip_prefix("server.tpl.edit:") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.tpl_edit == id { return Some(Box::new(|_, _| Ok(()))); }
-        // what is half typed is not thrown away by one click
-        let dirty = tpl_dirty(&k);
-        let ask = format!("edit:{id}");
-        if dirty && k.confirm_delete != ask { k.confirm_delete = ask; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
+        if k.tpl_edit == id { return None; }
         if let Some(t) = k.templates.iter().find(|t| t["id"] == id).cloned() {
             let f = crate::templates::fields_of(&t);
             k.tpl_edit = id.to_string();
@@ -2109,16 +2106,22 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             k.tpl_error.clear();
             k.tpl_old = Some(t);
         }
-        return Some(Box::new(|_, _| Ok(())));
+        return None;
     }
     if key == "server.tpl.create" {
         let (old, f, generation) = {
             let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            // one save at a time: a second press (or Ctrl+S) while it is on its way would
+            // create the template twice
+            if k.tpl_saving.is_some() { return None; }
             if !k.tpl_edit.is_empty() && k.tpl_old.is_none() { return Some(Box::new(|_, k: &Shared| { let e = "This template is no longer in the list; reload and try again.".to_string(); k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) })); }
             (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen)
         };
         cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_saving = Some(generation);
+        let saving = TemplateSave { cache: cache.clone(), generation };
         return Some(Box::new(move |c: &Client, k: &Shared| {
+            // the save is over when the job ends (or is dropped without running: `TemplateSave`)
+            let _saving = saving;
             let res = crate::templates::save(c, old.as_ref(), &f);
             let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
             if k.tpl_saving == Some(generation) { k.tpl_saving = None; }
@@ -2248,7 +2251,8 @@ fn form_save_now(k: &Cache, form: &'static str) -> Option<&'static str> {
         "server.masked.create" => (k.masked_create_open && !k.masked_busy && !k.masked_no_create).then_some(form),
         MASKED_SAVE => (!k.masked_open.is_empty()).then_some(form),
         "server.ident.save" => (k.id_form.is_some() && !k.id_busy).then_some(form),
-        "server.tpl.create" => (k.tpl_open || !k.tpl_edit.is_empty()).then_some(form),
+        // one save at a time (`button`)
+        "server.tpl.create" => ((k.tpl_open || !k.tpl_edit.is_empty()) && k.tpl_saving.is_none()).then_some(form),
         // the reply switched while the message was typed: its Save confirms both, as on the page
         "server.vacation.saveMessage" => vac_current(k).then(|| if vac_switch_pending(k) { "server.vacation.saveAndSwitch" } else { form }),
         "server.vacation.forwardSave" => vac_current(k).then_some(form),
@@ -2276,6 +2280,20 @@ fn open_forms(cache: &Shared, page: &str) -> Vec<&'static str> {
     out.iter_mut().for_each(|f| if *f == MASKED_CREATE { *f = "server.masked.create"; });
     out.into_iter().filter_map(|f| form_save_now(&k, f)).collect()
 }
+
+/// A template's save on its way (`tpl_saving`), over when its job ends or is dropped without
+/// running (the demo, an account change): the form's Save works again.
+struct TemplateSave { cache: Shared, generation: u64 }
+
+impl Drop for TemplateSave {
+    fn drop(&mut self) {
+        let mut k = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.tpl_saving == Some(self.generation) { k.tpl_saving = None; }
+    }
+}
+
+/// A template's save is on its way: another press of its Save sends nothing.
+pub fn template_saving(cache: &Shared) -> bool { cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_saving.is_some() }
 
 /// A section of a server page typed into and not sent: its page, the key of its own Save
 /// button, and how a note names it.
@@ -2330,10 +2348,7 @@ pub fn discard_form(cache: &Shared, save: &str) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     match save {
         "server.rule.save" => crate::rule_settings::discard(&mut k),
-        "server.tpl.create" if tpl_unsaved(&k) => {
-            clear_tpl_form(&mut k);
-            if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
-        }
+        "server.tpl.create" if tpl_unsaved(&k) => clear_tpl_form(&mut k),
         "server.ident.save" if !k.id_busy => {
             k.id_form = None;
             k.id_gen += 1;
@@ -2369,7 +2384,6 @@ pub fn discard_unsaved(cache: &Shared) {
     }
     if tpl_unsaved(&k) {
         clear_tpl_form(&mut k);
-        if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
     }
     discard_masked_desc(&mut k);
     discard_masked_create(&mut k);
@@ -3097,8 +3111,9 @@ mod tests {
         // the addresses page no longer carries them
         assert!(rows("addresses", &cache, &prefs).is_none_or(|r| r.iter().all(|x| !x.key.starts_with("server.tpl."))));
         assert!(crate::ui::settings_page::server_tab(crate::settings::page::COMPOSING));
-        // Edit opens the form with the template's fields; the delete prompt names it
-        assert!(button("server.tpl.edit:t1", &cache).is_some());
+        // Edit opens the form with the template's fields, on the page only (no server job:
+        // review S6); the delete prompt names it
+        assert!(button("server.tpl.edit:t1", &cache).is_none());
         assert_eq!(cache.lock().unwrap().tpl_name, "Hello");
         let r = rows("composing", &cache, &prefs).unwrap();
         assert!(r.iter().any(|x| x.key == "server.tpl.name" && x.text == "Hello"));
@@ -3955,8 +3970,10 @@ mod tests {
         button("server.tpl.new", &shared);
         edit("server.tpl.name", &json!("Draft"), &shared);
         let dropped = button("server.tpl.create", &shared).expect("the template's Save");
+        assert!(!unsaved(&shared), "on its way");
         drop(dropped);
-        assert!(!unsaved(&shared));
+        assert!(unsaved(&shared), "a Save that never ran leaves its typing unsaved (review S4)");
+        assert!(button("server.tpl.create", &shared).is_some(), "and it can be saved again");
         edit("server.tpl.body", &json!("More"), &shared);
         assert!(unsaved(&shared), "typed after the Save: not carried by it");
         let _on_its_way = button("server.tpl.create", &shared).expect("the template's Save");

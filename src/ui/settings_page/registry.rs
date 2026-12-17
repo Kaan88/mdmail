@@ -456,7 +456,16 @@ pub(super) fn heading_width(row: &SettingRow, w: f32) -> f32 {
 /// Whether `key` is the heading of a dedicated editor (a filter's, a template's): the page
 /// is then only that editor, in its panel, with a × at the heading.
 pub(super) fn editor_heading(key: &str) -> bool {
-    matches!(key, "server.rule.heading" | composing::EDITOR_HEADING)
+    editor_page(key).is_some()
+}
+
+/// The page whose dedicated editor has heading `key`.
+pub(super) fn editor_page(key: &str) -> Option<&'static str> {
+    match key {
+        "server.rule.heading" => Some(settings::page::FILTERS),
+        composing::EDITOR_HEADING => Some(settings::page::COMPOSING),
+        _ => None,
+    }
 }
 
 /// The room the filter editor's × takes at its heading's right (`draw_filters`).

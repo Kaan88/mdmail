@@ -389,11 +389,12 @@ fn focus(p: &mut Page, key: &str) {
     assert!(p.form.focus_row(id), "{key}: focusable");
 }
 
-/// Applies what the page queued for the window (a server field's text), as `settings_act`
-/// does before the press that came with it; returns the keys of the edits.
+/// Applies what the page queued for the window (a server field's text, the field's own typing
+/// too), as `settings_act` does before the press that came with it; returns the edits' keys.
 fn apply_queued(p: &mut Page) -> Vec<String> {
     let cache = p.srv.clone().unwrap();
     let mut keys = vec![];
+    p.flush_deferred();
     for act in p.take_deferred() {
         let Act::Server(key, value) = act else { panic!("not an edit: {act:?}") };
         crate::server_settings::edit(&key, &value, &cache);
@@ -535,4 +536,161 @@ fn b3_a_tag_s_edit_is_drawn_and_pressed_where_it_shows() {
             assert_eq!(p.release(edit.cx(), edit.cy()), Act::Button(format!("folders.tag.edit:{id}")), "{case}");
         }
     }
+}
+
+/// A fake server that keeps templates: it answers the Inbox read and takes the write.
+fn template_server() -> crate::jmap::Client {
+    crate::jmap::Client::fake("https://mail.example.test", "A",
+        &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|c| {
+                let m = c[0].as_str().unwrap_or("");
+                let answer = match m {
+                    "Mailbox/get" => json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}),
+                    "Mailbox/set" => json!({"updated": {"mb1": null}}),
+                    _ => json!({}),
+                };
+                json!([m, answer, c[2]])
+            }).collect())
+        })
+}
+
+/// Presses `key` on the server page as the window does for a press with no server job.
+fn press_local(p: &mut Page, key: &str) {
+    assert!(crate::server_settings::button(key, p.srv.as_ref().unwrap()).is_none(), "{key} changes only the page");
+    p.local_press_done(key);
+}
+
+/// Review S2 and S6: a template opened from a search leaves the search for its editor (the
+/// query used to keep filtering the editor away) and the search shows again when the editor
+/// closes: by Cancel, Escape, Discard and a Save that went through. Opening and closing it
+/// are the page's own (no server job saying Saving… and Saved., refused in the demo).
+#[test]
+fn s2_s6_a_template_opened_from_a_search_comes_back_to_it() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    let search = |p: &mut Page| { p.find.field_mut().set_text("follow-up"); p.search("follow-up"); };
+    search(&mut p);
+    assert!(p.rows.iter().any(|r| r.key == "server.tpl.edit:t1"), "the template is a result");
+    // Cancel
+    press_local(&mut p, "server.tpl.edit:t1");
+    assert!(p.template_editor_open() && p.query.is_empty(), "its editor, out of the search");
+    press_local(&mut p, composing::CANCEL);
+    assert!(!p.template_editor_open());
+    assert_eq!(p.query, "follow-up", "back at the result");
+    // Escape is its Cancel
+    press_local(&mut p, "server.tpl.edit:t1");
+    let Act::Button(cancel) = p.key(&KeyName::Escape, Mods::default(), None) else { panic!("Escape cancels") };
+    press_local(&mut p, &cancel);
+    assert_eq!(p.query, "follow-up");
+    // Discard of what was typed (the unsaved question's answer)
+    press_local(&mut p, "server.tpl.edit:t1");
+    type_into(&mut p, "server.tpl.subject", "Changed");
+    apply_queued(&mut p);
+    let form = InlineEditorTarget::CloseForm { page: settings::page::COMPOSING, save: "server.tpl.create" };
+    assert!(p.editor_dirty(&form));
+    p.discard_editor(&form);
+    assert!(!p.template_editor_open());
+    assert_eq!(p.query, "follow-up");
+    // a Save that went through
+    press_local(&mut p, "server.tpl.edit:t1");
+    press_local(&mut p, composing::CANCEL);
+    press_local(&mut p, composing::NEW);
+    assert!(p.template_editor_open() && p.query.is_empty(), "New from the result too");
+    type_into(&mut p, "server.tpl.name", "Weekly");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    let job = crate::server_settings::button("server.tpl.create", &cache).expect("the template's Save");
+    job(&template_server(), &cache).expect("saved");
+    p.load();
+    assert!(!p.template_editor_open());
+    assert_eq!(p.query, "follow-up", "a saved template returns to the result");
+    // the demo opens it too: opening is no server job
+    cache.lock().unwrap().demo = true;
+    press_local(&mut p, "server.tpl.edit:t1");
+    assert!(p.template_editor_open());
+}
+
+/// Review S4: a template's Save on its way takes no second press, by the button or Ctrl+S: the
+/// second used to create the template twice.
+#[test]
+fn s4_a_template_s_second_save_waits_for_the_first() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    press_local(&mut p, composing::NEW);
+    type_into(&mut p, "server.tpl.name", "Weekly");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    let first = crate::server_settings::button("server.tpl.create", &cache).expect("the first Save");
+    p.load();
+    assert!(p.rows.iter().any(|r| r.key == "server.tpl.create" && r.text == "Saving\u{2026}"), "the button says so");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Redraw, "Ctrl+S again presses nothing");
+    assert!(crate::server_settings::template_saving(&cache));
+    assert!(crate::server_settings::button("server.tpl.create", &cache).is_none(), "nor does the button");
+    let log = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let writes = log.clone();
+    let server = crate::jmap::Client::fake("https://mail.example.test", "A",
+        &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], move |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|c| {
+                let m = c[0].as_str().unwrap_or("");
+                if m == "Mailbox/set" { *writes.lock().unwrap() += 1; }
+                json!([m, if m == "Mailbox/get" { json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}) } else { json!({"updated": {"mb1": null}}) }, c[2]])
+            }).collect())
+        });
+    first(&server, &cache).expect("saved");
+    assert_eq!(*log.lock().unwrap(), 1, "one template written");
+    assert!(!crate::server_settings::template_saving(&cache));
+}
+
+/// Review N3: going straight from the filter editor to the template editor (another page shown
+/// with its editor open) is a change of editor: closing the template returns to its row, not
+/// to the filter the old editor was opened from.
+#[test]
+fn n3_the_way_back_is_the_open_editor_s_own() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FILTERS);
+    let cache = p.srv.clone().unwrap();
+    { let mut k = cache.lock().unwrap(); k.tpl_state = 1; k.templates = vec![json!({"id": "t1", "name": "Follow-up", "body": "Hi"})]; }
+    paint(&mut p);
+    crate::server_settings::button("server.rule.edit:disk", &cache);
+    p.load();
+    assert!(p.filter_editor_open());
+    paint(&mut p);
+    crate::server_settings::button("server.tpl.edit:t1", &cache);
+    assert!(p.open_id(settings::page::COMPOSING));
+    assert!(p.template_editor_open());
+    paint(&mut p);
+    press_local(&mut p, composing::CANCEL);
+    paint(&mut p);
+    let row = p.row_by_key(settings::page::COMPOSING, "server.tpl.edit:t1").expect("the template's row");
+    assert_eq!(p.form.focus_id(), p.form_id(row), "the keyboard is back on the template it opened");
+}
+
+/// Review N2: the template editor's × answers the pointer as the filter editor's does: a hover
+/// pill, the hand, and a tooltip naming it.
+#[test]
+fn n2_the_template_editor_s_close_has_its_hover_hand_and_tooltip() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = super::window_tests::window_metrics("medium");
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    let mut p = super::composing::tests::page();
+    press_local(&mut p, "server.tpl.edit:t1");
+    super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m);
+    let close = p.editor_close;
+    assert!(close.w > 0.0, "the × is drawn");
+    let hover_px = |bmp: &mdshared_text::Bitmap| (close.y.ceil() as u32 + 2..close.bottom() as u32 - 2).filter(|&y| {
+        let k = ((y * 1280 + close.x.ceil() as u32 + 2) * 4) as usize;
+        [bmp.pixels[k + 2], bmp.pixels[k + 1], bmp.pixels[k]] == pal.hover
+    }).count();
+    let before = super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m);
+    assert_eq!(hover_px(&before), 0, "no pill without the pointer");
+    assert!(p.pointer_move(close.cx(), close.cy()), "the pointer over the × redraws");
+    let after = super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m);
+    assert!(hover_px(&after) > 0, "its hover pill");
+    assert_eq!(p.editor_close_cursor(close.cx(), close.cy()), Some(mdshared_ui::cursor::Cursor::Hand));
+    assert_eq!(p.window_tip(close.cx(), close.cy()).map(|t| t.text), Some("Close template editor".into()));
+    assert!(p.pointer_move(close.x - 40.0, close.cy()), "off it, the pill goes");
+    assert_eq!(p.editor_close_cursor(close.x - 40.0, close.cy()), None);
 }

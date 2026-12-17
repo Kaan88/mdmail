@@ -14,8 +14,10 @@ const ASSISTANT_CHECK_FEEDBACK_TIMER: &str = "mdmail.field.settings-assistant-re
 const ASSISTANT_FEEDBACK_LIFE: Duration = Duration::from_secs(6);
 const ASSISTANT_SAVED_TIMER: &str = "mdmail.field.settings-assistant-saved";
 
-fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool) -> bool {
-    *name == KeyName::Escape && !status.is_empty() && !popup_open
+/// Escape clears the status line when nothing on the page takes it first: an open menu, or a
+/// dedicated editor (a filter's, a template's), whose Escape is its Cancel.
+fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool, editor_open: bool) -> bool {
+    *name == KeyName::Escape && !status.is_empty() && !popup_open && !editor_open
 }
 
 /// The settings that change how a message list row reads: a change builds the rows again.
@@ -1796,12 +1798,14 @@ impl Shell {
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
                 if waiting {
                     self.status = sp::SERVER_WAIT.as_info();
+                } else if k == "server.tpl.create" && crate::server_settings::template_saving(&self.srv) {
+                    // one save at a time: a second would create the template twice
+                    self.status = "Saving\u{2026}".as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
                     self.fm.settings_job_words = Some(crate::server_settings::JobWords::of(k));
                     self.settings_server_job(job, None, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
-                    p.load();
-                    p.security_action_done(k);
+                    p.local_press_done(k);
                 }
             }
             _ => {
@@ -2207,7 +2211,8 @@ impl Shell {
                     let in_lines = page.lines_area(self.m.text / zoom, scale).is_some_and(|a| a.rect.contains(x, y));
                     let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) }
                         else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) || page.folder_hit(x, y).is_some() { Some(Cursor::Hand) }
-                        else { page.nav_cursor(x, y).or_else(|| page.calendar_cursor(x, y)).or_else(|| page.filter_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
+                        else { page.nav_cursor(x, y).or_else(|| page.calendar_cursor(x, y)).or_else(|| page.filter_cursor(x, y))
+                            .or_else(|| page.editor_close_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }
                 if a == Act::None { return ours(x, y); }
@@ -2263,7 +2268,7 @@ impl Shell {
                     cx.request_redraw(content);
                     return true;
                 }
-                if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
+                if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open(), page.dedicated_editor_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
                 if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
                 page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat)
             }
@@ -2885,12 +2890,37 @@ mod tests {
             Rect::new(0.0, 0.0, 1280.0, 1200.0), true);
         assert_eq!(page.open_identity_menu(i), Act::Redraw);
         for status in ["Saved.", "Not saved: the server refused."] {
-            assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open()));
+            assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open(), false));
         }
         assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(!page.dropdown_open());
-        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open()));
+        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), false));
     }
+    /// Review S6: with a dedicated editor open (a template's, a filter's), Escape is its Cancel
+    /// before it clears the status line; the template's opening used to leave "Saved." there,
+    /// which took the first Escape.
+    #[test]
+    fn escape_closes_an_open_editor_before_it_clears_the_status() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        let cache = crate::server_settings::demo_identities();
+        { let mut k = cache.lock().unwrap(); k.tpl_state = 1; k.templates = vec![json!({"id": "t1", "name": "Follow-up"})]; }
+        page.srv = Some(cache.clone());
+        assert!(page.open_id(settings::page::COMPOSING));
+        page.server_ready = true;
+        page.load();
+        assert!(crate::server_settings::button("server.tpl.edit:t1", &cache).is_none(), "opening it is no server job");
+        page.local_press_done("server.tpl.edit:t1");
+        assert!(page.dedicated_editor_open());
+        assert!(!escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), page.dedicated_editor_open()));
+        assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Button("server.tpl.cancel".into()));
+        assert!(crate::server_settings::button("server.tpl.cancel", &cache).is_none());
+        page.local_press_done("server.tpl.cancel");
+        assert!(!page.dedicated_editor_open());
+        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), page.dedicated_editor_open()));
+    }
+
     /// A client of a fake server: Identity/set answers `set`, everything else `{}`.
     fn identity_server(set: serde_json::Value) -> std::sync::Arc<crate::jmap::Client> {
         std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A",
