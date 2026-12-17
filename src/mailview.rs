@@ -863,7 +863,6 @@ fn quiet_pass(html: &str, faithful: bool) -> std::borrow::Cow<'_, str> {
 /// Whether a reader page (`page()` in main.rs) was made with remote content allowed: its CSP
 /// (main.rs `csp_with`) then lets pictures come from the web. The Servo reader lets web requests
 /// through for such a show only.
-#[cfg(any(feature = "servo-reader", test))]
 pub(crate) fn page_allows_remote(page: &str) -> bool {
     const META: &str = "http-equiv=\"Content-Security-Policy\" content=\"";
     let Some(at) = page.find(META) else { return false };
