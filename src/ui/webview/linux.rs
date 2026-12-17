@@ -920,6 +920,9 @@ impl MailWeb {
         matches!(self.engine, Engine::Servo(_))
     }
 
+    #[cfg(not(feature = "servo-reader"))]
+    pub fn is_servo(&self) -> bool { false }
+
     #[cfg(feature = "servo-reader")]
     pub fn servo_has_keyboard(&self) -> bool {
         match &self.engine {
