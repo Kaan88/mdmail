@@ -380,6 +380,13 @@ planned, or delete it:
   only inside `<style>` blocks, so the WebView follows the Windows dark setting. Servo does not follow
   it. Fix so the light theme always shows a mail light (and the dark theme through `email_dark.js`).
 
+## Later (0.18, WebView dark fix #127 follow-ups, 2026-12-17)
+
+- Engine-level colour scheme on WebKitGTK, WKWebView and Servo (#127 sets WebView2's profile only; the page-level pinning covers mail CSS, but a permitted external stylesheet on Linux/macOS still sees the desktop scheme).
+- A mail whose only scheme hook is an entity-encoded meta name (`color&#45;scheme`) skips the pass (the page's own `color-scheme:...!important` and meta still win).
+- Returning from a Files HTML preview to the same open message can leave WebView2's profile light until the next message (matters only for permitted external stylesheets).
+- A comment inside a replaced `color-scheme` value is dropped with the value (rendering unaffected); an svg `<style>` with `</style>` inside a CSS comment ends the scan early.
+
 ## 0.18: Settings consistency Phases 2 and 3 (owner moved them out of 0.17, 2026-12-16)
 
 - Phase 2, one page definition and one set of measurements: one registry entry per page replaces the hand-kept hook lists (boxed_page, stable_fields, dependency, hide_advanced, column, drop-down width, wrap, draw), and a test fails if a page is missing. The round 3 mockup measurements apply, with one 744 px column, one row-height rule, one heading painter (an icon on every section), one Advanced tag, one switch size, one inline button height, one drop-down width rule, one storage line and one section-box rule. Tests draw every page in the real 520x480 window (and 1280x800, light/dark, large text, menu open).
@@ -517,6 +524,8 @@ merge.
   before the destroy.
 - **Tests:** `avatars::tests::gravatar_on_asks_for_the_photo_once_and_falls_back_to_initials` fails
   when the suite runs one test at a time and passes in a normal run; the cause isn't traced yet.
+
+- **Wide pages (PR #131 review):** an earlier expanded conversation card does not use the wide flag, so its page stays in the text column (28 px narrower than the open card's wide slot) and is contained. A width-only change with no height change may not report wide (`mailview.rs` `m()` posts only when the height changed). There is no defensive clamp for a reader narrower than about 150 px.
 
 ## Later (0.14.0 release review, 2026-12-13)
 

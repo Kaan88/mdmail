@@ -832,6 +832,9 @@ pub struct Reader {
     /// kept at that width, so it lays out and measures as it will show).
     pub card_slots: Vec<CardSlot>,
     pub card_page_w: f32,
+    /// Tests: the page is wider than its view (the webview's measure is process-wide).
+    #[cfg(test)]
+    pub test_wide: bool,
     /// The cards' pages show their stills (a popup over them, a screenshot).
     pub card_stills: bool,
     /// The cards whose pages a popup covers (parked, their stills drawn).
@@ -926,6 +929,8 @@ impl Reader {
             page_top: 0.0,
             card_slots: Vec::new(),
             card_page_w: 0.0,
+            #[cfg(test)]
+            test_wide: false,
             card_stills: false,
             covered_cards: Vec::new(),
             sel_card: None,
@@ -1683,6 +1688,14 @@ pub enum Idle {
 /// The page's own side margin (main.rs page: messageSpacing auto/always).
 const WEB_MARGIN: f32 = 16.0;
 
+/// The slot of a page wider than the body column. In a conversation the open message sits in a
+/// framed card (`pad` in from each side, its text a further 15 px in), and the slot stays inside
+/// that inner area so the page never crosses the border; a single message has no card and takes
+/// the reader's width less its margin.
+fn wide_slot(conv: bool, pad: f32, w: f32, y: f32, h: f32) -> Rect {
+    if conv { Rect::new(pad + 15.0, y, (w - 2.0 * (pad + 15.0)).max(80.0), h) } else { Rect::new(pad / 2.0, y, w - pad, h) }
+}
+
 const LEFT_TOOLS: [Tool; 10] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Spam, Tool::Move, Tool::Tag, Tool::Unread, Tool::Star];
 const PRIORITY: [Tool; 12] = [Tool::Reply, Tool::ReplyAll, Tool::Forward, Tool::Archive, Tool::Delete, Tool::Move, Tool::Newer, Tool::Older, Tool::Tag, Tool::Unread, Tool::Star, Tool::Spam];
 
@@ -2419,9 +2432,13 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     // the page in the body's column, as plain text is: its own margin (main.rs page) sets the text
     // in from there, so the slot starts that much to the left
-    // a page wider than that column (a fixed-width newsletter) takes the reader's full width
+    // a page wider than that column (a fixed-width newsletter) takes the width of the area it sits
+    // in (the card's inner area in a conversation, the reader's width otherwise), and scrolls inside it
+    #[cfg(test)]
+    let wide = web && (super::webview::page_wide() || rd.test_wide);
+    #[cfg(not(test))]
     let wide = web && super::webview::page_wide();
-    rd.geo.body = if wide { Rect::new(pad / 2.0, body_y, w - pad, body_h) } else if web { Rect::new(body_x - WEB_MARGIN, body_y, body_w + WEB_MARGIN, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
+    rd.geo.body = if wide { wide_slot(conv, pad, w, body_y, body_h) } else if web { Rect::new(body_x - WEB_MARGIN, body_y, body_w + WEB_MARGIN, body_h) } else { Rect::new(body_x, body_y, body_w, body_h) };
     let (ox, oy) = rd.scroll.offset();
     let (ox, oy) = (ox as f32, oy as f32);
     let to_screen = move |r: Rect| Rect::new(r.x + view.x - ox, r.y + view.y - oy, r.w, r.h);
@@ -3702,6 +3719,78 @@ mod tests {
         assert_eq!(clip_to_view(below, view), None);
         assert_eq!(clip_to_view(Rect::new(580.0, 85.0, 40.0, 120.0), view),
             Some(Rect::new(600.0, 85.0, 20.0, 120.0)));
+    }
+
+    /// A page wider than the column (a fixed-width table, a long unbreakable line) stays inside its
+    /// card: in a conversation inside the frame's border and padding, in a single message inside
+    /// the reader, at the 520x480 and 1280x800 windows with the pane on and off.
+    #[test]
+    fn a_wide_page_stays_inside_its_card() {
+        let msg = json!({
+            "id": "wide", "subject": "Wide table",
+            "from": [{"name": "Sender", "email": "sender@example.net"}],
+            "to": [{"name": "Robin", "email": "robin@example.net"}],
+            "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "bodyValues": {"1": {"value": format!("<table style=\"width:1158pt\"><tr><td>x</td></tr></table><p>{}</p>", "w".repeat(400))}},
+        });
+        let senders = super::super::senders::Look {
+            access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false,
+        };
+        let cols = Colours::new(false);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        // (window, pane): 520 wide has the list or the message; 1280 has the pane (~740) or the message alone
+        for text_scale in [1.0_f32, 2.0] {
+        let m = Metrics { text_scale, text: Metrics::DEFAULT.text * text_scale, text_small: Metrics::DEFAULT.text_small * text_scale,
+            text_subject: Metrics::DEFAULT.text_subject * text_scale, text_body: Metrics::DEFAULT.text_body * text_scale, ..Metrics::DEFAULT };
+        for (w, h) in [(520.0_f32, 480.0_f32), (416.0, 480.0), (740.0, 800.0), (1280.0, 800.0)] {
+            // x 0: the reader alone; x 300: the reader pane beside a list (a split pane)
+            for (ax, conv, wide) in [(0.0_f32, true, true), (0.0, false, true), (300.0, true, true), (300.0, false, true), (0.0, true, false), (0.0, false, false), (300.0, true, false)] {
+                let mut rd = Reader::new();
+                let seq = rd.opening("wide", Some(&msg), &["robin@example.net".into()]);
+                assert!(rd.landed(seq, "wide", Ok(&msg), &["robin@example.net".into()], true));
+                rd.html = true;
+                rd.shown = Shown::Ready;
+                rd.show_still = false;
+                rd.test_wide = wide;
+                if conv {
+                    let cards = ["earlier", "wide"].map(|id| tv::Card { id: id.into(), ..Default::default() });
+                    rd.conv = Some(Conv::new(cards.to_vec(), "wide"));
+                }
+                let mut bmp = mdshared_text::Bitmap::new((ax + w) as u32, h as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let look = Look {
+                    toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
+                    pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
+                    blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose, scope: None,
+                };
+                draw(&mut p, &cols, &m, Rect::new(ax, 0.0, w, h), &mut rd, &look, &senders);
+                let view = rd.geo.view;
+                let vw = view.w;
+                let pad = if conv { 20.0 } else { 24.0 };
+                let b = rd.geo.body;
+                let what = format!("{w}x{h} x={ax} scale={text_scale} conv={conv} wide={wide}: body {b:?} view {view:?}");
+                let expect = if wide {
+                    // the card's inner area (border and padding left out) in a conversation, the reader less its margin otherwise
+                    if conv { (pad + 15.0, vw - 2.0 * (pad + 15.0)) } else { (pad / 2.0, vw - pad) }
+                } else {
+                    // the text column, and the page's own margin to its left
+                    let bx = if conv { pad + 59.0 } else { m.body_x.min((vw / 4.0).max(pad)) };
+                    let bw = if conv { (vw - bx - (pad + 15.0)).max(80.0) } else { (vw - bx - pad).max(40.0) };
+                    (bx - WEB_MARGIN, bw + WEB_MARGIN)
+                };
+                assert!((b.x - expect.0).abs() < 0.01 && (b.w - expect.1).abs() < 0.01, "{what}: expected x {} w {}", expect.0, expect.1);
+                let slot = rd.web_slot().unwrap_or_else(|| panic!("{what}: no page slot"));
+                assert!((slot.x - (view.x + expect.0)).abs() < 0.01 && (slot.w - expect.1).abs() < 0.01, "{what}: slot {slot:?}");
+                if conv {
+                    // never over the frame's 1 px border at pad
+                    assert!(slot.x > view.x + pad + 1.0 && slot.right() < view.right() - pad - 1.0, "{what}: slot {slot:?}");
+                }
+                assert!(slot.x >= view.x && slot.right() <= view.right() + 0.01, "{what}: slot {slot:?}");
+            }
+        }
+        }
+        assert_eq!(wide_slot(true, 20.0, 600.0, 10.0, 50.0), Rect::new(35.0, 10.0, 530.0, 50.0));
     }
 
     /// The parts the header pushes for a head, as the window's hit test sees them.
