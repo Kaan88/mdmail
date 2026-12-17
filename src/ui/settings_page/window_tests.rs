@@ -2236,6 +2236,24 @@ fn render_phase3_pages() {
         let bmp = draw_in_window(&mut page, &mut gfx, 1280, 2400, false, &m);
         crate::ui::shot::write_png(&out.join(format!("p3-{}.png", def.id)), 1280, 2400, &bmp.pixels).unwrap();
     }
+    // the editors, open
+    let srv = |page: &Page, key: &str| { crate::server_settings::button(key, page.srv.as_ref().unwrap()); };
+    let editors: [(&str, &str, &dyn Fn(&mut Page)); 7] = [
+        ("contacts-rename", settings::page::CONTACTS, &|p: &mut Page| { let _ = p.contacts_action("server.book.rename:work"); }),
+        ("folders-rename", settings::page::FOLDERS, &|p: &mut Page| { p.folders_editor(super::folders::Editor::RenameFolder { id: "p".into(), name: "Projects".into() }, "server.folder.rename:p"); }),
+        ("calendar-new", settings::page::CALENDAR, &|p: &mut Page| { p.calendar_open(super::calendar::Editor::New, ""); }),
+        ("account-address", settings::page::ACCOUNT, &|p: &mut Page| { srv(p, "server.ident.new"); p.toggle_account_addresses(); }),
+        ("security-app", settings::page::SECURITY, &|p: &mut Page| { srv(p, "server.sec.app.new"); }),
+        ("filter-editor", settings::page::FILTERS, &|p: &mut Page| { srv(p, "server.rule.new"); }),
+        ("composing-new", settings::page::COMPOSING, &|p: &mut Page| { srv(p, "server.tpl.new"); }),
+    ];
+    for (name, id, open) in editors {
+        let mut page = white_boxes_fixture_page(id);
+        open(&mut page);
+        page.load();
+        let bmp = draw_in_window(&mut page, &mut gfx, 1280, 2400, false, &m);
+        crate::ui::shot::write_png(&out.join(format!("p3e-{name}.png")), 1280, 2400, &bmp.pixels).unwrap();
+    }
 }
 
 /// Phase 3 (owner, 2026-12-16): the filters sit in one white box with a 1 px line between them,

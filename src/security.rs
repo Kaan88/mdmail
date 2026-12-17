@@ -1019,6 +1019,11 @@ pub fn delete_prompt(st: &State, what: &str) -> Option<(&'static str, String, &'
         if used { "Encryption at rest is turned off first: new mail is stored without encryption." } else { "Mail already stored stays as it is." }))
 }
 
+/// The Create of the new app password or API key form open on the page, if one is.
+pub fn open_create(st: &State) -> Option<&'static str> {
+    if st.app_form.open { Some("server.sec.app.create") } else if st.key_form.open { Some("server.sec.key.create") } else { None }
+}
+
 /// The careful question (Cancel first and focused, as Troubleshooting's Reset) a press that is
 /// not a delete but needs consent asks first: title, what it does, the action's words.
 pub fn confirm_prompt(st: &State, what: &str) -> Option<(&'static str, &'static str, &'static str)> {

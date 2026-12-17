@@ -379,15 +379,12 @@ impl Page {
         true
     }
 
+    /// Enter in the editor's name field: the name stays, nothing is written (every form's
+    /// rule: Save or Ctrl+S writes).
     pub(super) fn contact_editor_enter(&self) -> Option<Act> {
         let field = self.contacts_view.editor.as_ref()?.field()?;
         let i = self.row_by_key(settings::page::CONTACTS, &field)?;
-        (self.form.focused_text_id() == Some(self.control_id(i))).then(|| {
-            if !self.contacts_can_save() {
-                return Act::Redraw;
-            }
-            Act::Button(if field == NEW_NAME { "server.book.create" } else { SAVE }.into())
-        })
+        (self.form.focused_text_id() == Some(self.control_id(i))).then_some(Act::Redraw)
     }
 
     pub(super) fn close_contacts_editor(&mut self) -> bool {
@@ -831,7 +828,11 @@ pub(super) mod tests {
             page.outcome(super::super::Outcome::Changed { id, value: super::super::FormValue::Text("Relatives".into()) }),
             Act::Redraw
         );
-        assert_eq!(page.key(&super::super::KeyName::Enter, super::super::Mods::default(), None), Act::Button(SAVE.into()));
+        // Enter takes the name and writes nothing (every form's rule); Ctrl+S saves it, as Save does
+        assert_eq!(page.key(&super::super::KeyName::Enter, super::super::Mods::default(), None), Act::Redraw);
+        assert!(page.contacts_view.draft_save().is_some(), "still typed, not written");
+        let ctrl = super::super::Mods { ctrl: true, ..Default::default() };
+        assert_eq!(page.key(&super::super::KeyName::Char('s'), ctrl, None), Act::Button(SAVE.into()));
         assert!(
             matches!(page.contacts_action(SAVE), Ok(Some(Write::Category(Change::Rename { old, new })))
             if old == "Family" && new == "Relatives")

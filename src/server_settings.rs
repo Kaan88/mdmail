@@ -2174,6 +2174,21 @@ pub(crate) fn vacation_draft_dirty(k: &Cache) -> bool {
     })
 }
 
+/// The Save of the form open on `page` (an address, a template, a new masked address, a new
+/// app password or API key), typed into or not: what Ctrl+S presses there.
+pub fn open_form_save(cache: &Shared, page: &str) -> Option<&'static str> {
+    use crate::settings::page::{ACCOUNT, COMPOSING, SECURITY};
+    if let Some(form) = unsaved_forms(cache).into_iter().find(|f| f.page == page) { return Some(form.save); }
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    match page {
+        ACCOUNT if k.id_form.is_some() && !k.id_busy => Some("server.ident.save"),
+        COMPOSING if k.tpl_open || !k.tpl_edit.is_empty() => Some("server.tpl.create"),
+        SECURITY if k.masked_create_open => Some("server.masked.create"),
+        SECURITY => crate::security::open_create(&k.sec),
+        _ => None,
+    }
+}
+
 /// A section of a server page typed into and not sent: its page, the key of its own Save
 /// button, and how a note names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -45,6 +45,8 @@ mod security;
 pub(crate) mod vacation;
 #[cfg(test)]
 mod flows_tests;
+#[cfg(test)]
+mod phase3_tests;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
@@ -562,9 +564,9 @@ struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, fo
     /// The search an editor was opened from: given back when the save ends.
     search_return: Option<(String, String)> }
 
-/// The pages that edit in place, in their saving order (`PageSpec::inline_edits`).
+/// The pages that edit in place, in their saving order (`PageSpec::inline`).
 fn inline_pages() -> impl Iterator<Item = &'static str> {
-    let mut pages: Vec<(u8, &'static str)> = registry::SPECS.iter().filter_map(|s| s.inline_edits.map(|order| (order, s.id))).collect();
+    let mut pages: Vec<(u8, &'static str)> = registry::SPECS.iter().filter_map(|s| s.inline.map(|i| (i.order, s.id))).collect();
     pages.sort_by_key(|&(order, _)| order);
     pages.into_iter().map(|(_, id)| id)
 }
@@ -1432,32 +1434,15 @@ impl Page {
     }
 
     fn inline_dirty_on(&self, tab: &str) -> bool {
-        match tab {
-            settings::page::CONTACTS => self.contacts_view.draft_save().is_some(),
-            settings::page::FOLDERS => self.folder_draft_save().is_some(),
-            settings::page::CALENDAR => self.calendar_draft_dirty(),
-            _ => false,
-        }
+        registry::spec(tab).inline.is_some_and(|edits| (edits.dirty)(self))
     }
 
     pub(super) fn save_inline_editor(&mut self) -> Act {
-        let save = match self.tab_id() {
-            settings::page::CONTACTS => self.contacts_view.draft_save(),
-            settings::page::FOLDERS => self.folder_draft_save(),
-            settings::page::CALENDAR => return self.calendar_save(),
-            _ => None,
-        };
-        save.map_or(Act::None, |key| Act::Button(key.into()))
+        self.spec().inline.map_or(Act::None, |edits| (edits.save)(self))
     }
 
     pub(super) fn discard_inline_editor(&mut self) {
-        match self.tab_id() {
-            settings::page::CONTACTS => self.contacts_view.discard_draft(),
-            settings::page::FOLDERS => self.discard_folder_draft(),
-            settings::page::CALENDAR => { self.calendar_cancel_editor(); return; }
-            _ => {}
-        }
-        self.load();
+        if let Some(edits) = self.spec().inline { (edits.discard)(self); }
     }
 
     /// Whether the editor a Save / Discard / Cancel question is about still holds unsaved typing.
@@ -1502,15 +1487,12 @@ impl Page {
         self.find_focus = false;
         self.press.cancel();
         if self.lines.is_some() { return; }
-        match self.tab_id() {
-            settings::page::FOLDERS => self.refocus_folder_editor(),
-            settings::page::CONTACTS => self.refocus_contact_editor(),
-            settings::page::CALENDAR => self.refocus_calendar_editor(),
-            // a server form (a filter, a template, an address): the field typed in last, when the
-            // press that asked (its Cancel) took the keyboard to a button
-            tab => if let Some((_, key)) = self.last_text.clone().filter(|(page, key)| page == tab && self.row_by_key(tab, key).is_some()) {
-                self.reveal_form_control(key);
-            },
+        if let Some(edits) = self.spec().inline { return (edits.refocus)(self); }
+        // a server form (a filter, a template, an address): the field typed in last, when the
+        // press that asked (its Cancel) took the keyboard to a button
+        let tab = self.tab_id();
+        if let Some((_, key)) = self.last_text.clone().filter(|(page, key)| page == tab && self.row_by_key(tab, key).is_some()) {
+            self.reveal_form_control(key);
         }
     }
 
@@ -3153,6 +3135,21 @@ impl Page {
         self.key_with_repeat(key, mods, typed, false)
     }
 
+    /// The one key rule of every Settings form (Phase 3, M05): Ctrl+S saves the form the page has
+    /// open, its typing included, as its own Save does: an editor in the rows (a folder, a tag,
+    /// an address book, a calendar) or a server form (an address, a template, a masked
+    /// address); the filter editor, AI Assistant and the text editors keep their own. Enter in a
+    /// field only takes the field's text; Escape closes, asking first when something is typed.
+    fn form_save_key(&mut self, key: &KeyName, mods: Mods, repeat: bool) -> Option<Act> {
+        if !mods.ctrl || mods.alt || mods.shift || !matches!(key, KeyName::Char('s' | 'S')) || self.dropdown_open() { return None; }
+        if repeat { return Some(Act::None); }
+        self.flush_deferred();
+        if self.inline_editor_dirty() { return Some(self.save_inline_editor()); }
+        let save = self.srv.as_ref().and_then(|cache| crate::server_settings::open_form_save(cache, self.tab_id()));
+        // no form open: the key is taken (no other shortcut runs from a Settings page)
+        Some(save.map_or(Act::Redraw, |save| Act::Button(save.into())))
+    }
+
     /// One pane wide with the list showing: no page is on screen, so its rows get no key or
     /// pointer (a background read may have filled the form again).
     fn in_list(&self) -> bool { self.single && (self.back_list || self.find_focus) }
@@ -3183,6 +3180,9 @@ impl Page {
                 KeyName::Escape if !repeat => self.cancel_lines(),
                 KeyName::Escape => Act::None,
                 KeyName::Enter if mods.ctrl && !self.lines.as_ref().is_some_and(|l| l.key.starts_with("chat.view.")) => self.close_lines(true),
+                // Ctrl+S keeps the text as its Save or Done does, as in every form
+                KeyName::Char('s' | 'S') if mods.ctrl && !mods.alt && !self.lines.as_ref().is_some_and(|l| l.key.starts_with("chat.view.")) =>
+                    if repeat { Act::None } else { self.close_lines(true) },
                 _ => Act::Unused,
             };
         }
@@ -3206,6 +3206,7 @@ impl Page {
                 }
             }
         }
+        if let Some(act) = self.form_save_key(key, mods, repeat) { return act; }
         // Ctrl+PageUp / PageDown: the page before or after
         if mods.ctrl && matches!(key, KeyName::PageUp | KeyName::PageDown) {
             let n = self.shown.len();
@@ -3242,6 +3243,8 @@ impl Page {
         if !repeat && !self.dropdown_open() && self.tab_id() == settings::page::CONTACTS {
             if *key == KeyName::Escape && self.contacts_view.draft_save().is_some() { return Act::ReplaceInline(InlineEditorTarget::CloseContact); }
             if *key == KeyName::Escape && self.close_contacts_editor() { return Act::Redraw; }
+            // Enter takes the name only (as in a folder's or a calendar's editor); Save or
+            // Ctrl+S writes it
             if *key == KeyName::Enter {
                 if let Some(act) = self.contact_editor_enter() { return act; }
             }
