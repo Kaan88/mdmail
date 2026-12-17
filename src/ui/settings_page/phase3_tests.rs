@@ -377,7 +377,7 @@ fn m03_calendar_and_filter_rows_show_edit_and_more_without_a_hover() {
 }
 
 /// M03: a calendar's ⋯ menu is Default reminders…, Change colour…, Set as default (not for the
-/// default), Move up and Move down where it can go, then the red Delete calendar… last (not for
+/// default), Move up and Move down (enabled where it can go), then the red Delete calendar… last (not for
 /// the default); a filter's is Move up and Move down (enabled where it can go), then the red
 /// Delete filter… last. The page's own steps act through `row_menu_key`, the rest are the
 /// row's buttons (Delete through the shared dialog).
@@ -392,15 +392,15 @@ fn m03_row_menus_list_their_steps_with_the_red_delete_last() {
     for (n, (id, default)) in cards.iter().enumerate() {
         let menu = p.calendar_menu(id);
         let mut want = vec![
-            (format!("calendar.menu.reminders:{id}"), "Default reminders\u{2026}", false),
-            (format!("calendar.menu.colour:{id}"), "Change colour\u{2026}", false),
+            (format!("calendar.menu.reminders:{id}"), "Default reminders\u{2026}", true, false),
+            (format!("calendar.menu.colour:{id}"), "Change colour\u{2026}", true, false),
         ];
-        if !default { want.push((format!("server.cal.default:{id}"), "Set as default", false)); }
-        if n > 0 { want.push((format!("calendar.menu.up:{id}"), "Move up", false)); }
-        if n + 1 < cards.len() { want.push((format!("calendar.menu.down:{id}"), "Move down", false)); }
-        if !default { want.push((format!("server.cal.delete:{id}"), "Delete calendar\u{2026}", true)); }
-        assert_eq!(menu.iter().map(|(k, l, _, _, d)| (k.clone(), *l, *d)).collect::<Vec<_>>(), want, "calendar {id}");
-        assert!(menu.iter().all(|(_, _, _, enabled, _)| *enabled), "calendar {id}: every item it lists can be done");
+        if !default { want.push((format!("server.cal.default:{id}"), "Set as default", true, false)); }
+        // Move up and Move down always, unavailable where they cannot apply (as a filter's)
+        want.push((format!("calendar.menu.up:{id}"), "Move up", n > 0, false));
+        want.push((format!("calendar.menu.down:{id}"), "Move down", n + 1 < cards.len(), false));
+        if !default { want.push((format!("server.cal.delete:{id}"), "Delete calendar\u{2026}", true, true)); }
+        assert_eq!(menu.iter().map(|(k, l, _, e, d)| (k.clone(), *l, *e, *d)).collect::<Vec<_>>(), want, "calendar {id}");
         let red: Vec<_> = menu.iter().filter(|(.., danger)| *danger).collect();
         assert!(red.len() == usize::from(!default) && (red.is_empty() || menu.last().unwrap().4), "calendar {id}: the red delete is last, and only one");
     }

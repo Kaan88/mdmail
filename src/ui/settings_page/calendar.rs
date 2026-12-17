@@ -1793,7 +1793,7 @@ mod tests {
 
     /// Phase 3 (M03): a card's other actions are its ⋯ menu, which follows its place: Set as
     /// default and the red Delete… last only for a calendar that is not the default, Move up
-    /// and Move down only where it can go (they were a hover strip of icons).
+    /// and Move down always, unavailable where they cannot go (they were a hover strip of icons).
     #[test]
     fn calendar_menus_follow_each_cards_position() {
         let _prefs = CacheScope::new();
@@ -1801,9 +1801,13 @@ mod tests {
         draw(&mut page, 900);
         let items = |page: &Page, id| page.calendar_menu(id).into_iter().map(|(key, label, _, enabled, danger)| (key, label, enabled, danger)).collect::<Vec<_>>();
         let item = |key: &str, label, danger| (key.to_string(), label, true, danger);
+        // Move up and Move down are always there, unavailable where they cannot apply (a
+        // stable menu, as a filter's)
+        let off = |key: &str, label| (key.to_string(), label, false, false);
         assert_eq!(items(&page, "a"), [
             item("calendar.menu.reminders:a", "Default reminders\u{2026}", false),
             item("calendar.menu.colour:a", "Change colour\u{2026}", false),
+            off("calendar.menu.up:a", "Move up"),
             item("calendar.menu.down:a", "Move down", false),
         ], "the default calendar, first");
         assert_eq!(items(&page, "b"), [
@@ -1819,6 +1823,7 @@ mod tests {
             item("calendar.menu.colour:c", "Change colour\u{2026}", false),
             item("server.cal.default:c", "Set as default", false),
             item("calendar.menu.up:c", "Move up", false),
+            off("calendar.menu.down:c", "Move down"),
             item("server.cal.delete:c", "Delete calendar\u{2026}", true),
         ], "the last calendar");
         assert!(page.calendar_menu("gone").is_empty());
@@ -1981,7 +1986,7 @@ impl Page {
     }
 
     /// Calendar `id`'s ⋯ menu: Default reminders…, Change colour…, Set as default (not for the
-    /// default calendar), Move up and Move down where it can go, then the red Delete calendar…
+    /// default calendar), Move up and Move down (unavailable where it cannot go), then the red Delete calendar…
     /// last (not for the default calendar; the shared dialog asks first). Each item: the key it
     /// presses, its words, its icon, whether it is enabled and whether it is the red delete.
     pub(in crate::ui) fn calendar_menu(&self, id: &str) -> Vec<(String, &'static str, &'static str, bool, bool)> {
@@ -1994,8 +1999,9 @@ impl Page {
             (format!("{MENU_PREFIX}colour:{id}"), "Change colour\u{2026}", icons::PALETTE, true, false),
         ];
         if !is_default { items.push((format!("server.cal.default:{id}"), "Set as default", icons::STAR, true, false)); }
-        if up { items.push((format!("{MENU_PREFIX}up:{id}"), "Move up", icons::UP, true, false)); }
-        if down { items.push((format!("{MENU_PREFIX}down:{id}"), "Move down", icons::DOWN, true, false)); }
+        // always listed, unavailable where the calendar cannot go (a stable menu, as a filter's)
+        items.push((format!("{MENU_PREFIX}up:{id}"), "Move up", icons::UP, up, false));
+        items.push((format!("{MENU_PREFIX}down:{id}"), "Move down", icons::DOWN, down, false));
         if !is_default { items.push((format!("server.cal.delete:{id}"), "Delete calendar\u{2026}", icons::DELETE, true, true)); }
         items
     }
