@@ -1020,14 +1020,19 @@ mod imp {
             }
         }
 
-        /// The scheme the engine reports to pages (`prefers-color-scheme`): the app's theme, not
+        /// The scheme the engine reports to pages (`prefers-color-scheme`): the page's, not
         /// Windows' app mode (a profile setting; the page also pins its mail's hooks itself).
         fn set_scheme(&self, dark: bool) {
             let Some(core) = self.core() else { return };
-            // SAFETY: COM calls on live objects on the UI thread.
+            let want = if dark { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT };
+            // SAFETY: COM calls on live objects on the UI thread. The profile is shared by every
+            // view of the environment, so the profile itself says what is set (no copy of it here
+            // that another view could leave stale); it is written only when it differs.
             unsafe {
                 if let Ok(profile) = core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()) {
-                    let _ = profile.SetPreferredColorScheme(if dark { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT });
+                    let mut now = want;
+                    let known = profile.PreferredColorScheme(&mut now).is_ok();
+                    if !known || now != want { let _ = profile.SetPreferredColorScheme(want); }
                 }
             }
         }
@@ -1096,8 +1101,6 @@ mod imp {
         /// posted with `ready:` once it is revealed, else the colour asked for.
         ground: Rc<Cell<[u8; 3]>>,
         asked_bg: Rc<Cell<(u64, [u8; 3])>>,
-        /// The scheme last told to the engine (`Engine::set_scheme`).
-        scheme: Cell<Option<bool>>,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -1398,7 +1401,7 @@ mod imp {
             let mut token = 0i64;
             // the view is only used locked down: any step that fails refuses it (the text shows)
             let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
-            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, reader_gen, links_off, file: file.clone(), file_undo, link_check_monitor: false, conv_on: false, at_y: None, ground, asked_bg, scheme: Cell::new(None) };
+            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, reader_gen, links_off, file: file.clone(), file_undo, link_check_monitor: false, conv_on: false, at_y: None, ground, asked_bg };
             let locking = (|| {
                 // a Servo page is locked down by its engine (engines/servo: no navigation, no
                 // new window, no download, its own address only)
@@ -1785,9 +1788,8 @@ mod imp {
             #[cfg(feature = "servo-reader")]
             let html: &str = html_owned.as_deref().unwrap_or(html);
             // the engine reports the scheme this page is drawn in (`main.rs::page` says it first
-            // in <html>); any other page (a document preview) is light. A change only is sent.
-            let dark = html.starts_with("<!doctype html><html data-scheme=\"dark\"");
-            if self.scheme.get() != Some(dark) { self.engine.set_scheme(dark); self.scheme.set(Some(dark)); }
+            // in <html>); any other page (a document preview) is light.
+            self.engine.set_scheme(html.starts_with("<!doctype html><html data-scheme=\"dark\""));
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.asked_bg.set((self.seq, super::rgb_of(bg)));

@@ -270,17 +270,17 @@ mod reader_page_tests {
 <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"l.png\"></picture><p style=\"color:red\">x</p>";
         set_dark(false);
         let (h, _, _) = page(mail, true, true, &prefs, &a);
-        assert!(h.contains("<html data-scheme=\"light\" style=\"color-scheme:light\">") && h.contains("<meta name=color-scheme content=light>"), "{h}");
+        assert!(h.contains("<html data-scheme=\"light\" style=\"color-scheme:light!important\">") && h.contains("<meta name=color-scheme content=light>"), "{h}");
         assert!(!h.contains(" name=\"color-scheme\"") && !h.contains(" name=\"supported-color-schemes\"") && !h.contains("prefers-color-scheme"), "{h}");
         assert!(h.contains("@media (min-width:999999px){p{color:#fff}}") && h.contains(":root{color-scheme:light}"), "{h}");
         set_dark(true);
         let (h, _, _) = page(mail, true, true, &prefs, &a);
-        assert!(h.contains("style=\"color-scheme:dark\"") && !h.contains(" name=\"color-scheme\"") && !h.contains(" name=\"supported-color-schemes\"") && !h.contains("prefers-color-scheme"), "{h}");
+        assert!(h.contains("style=\"color-scheme:dark!important\"") && !h.contains(" name=\"color-scheme\"") && !h.contains(" name=\"supported-color-schemes\"") && !h.contains("prefers-color-scheme"), "{h}");
         assert!(h.contains("@media (min-width:0px){p{color:#fff}}") && h.contains(":root{color-scheme:dark}"), "{h}");
         // "always show emails in light mode" in the dark app: the page is light, so its hooks are
         let light: settings::Snapshot = std::sync::Arc::new(serde_json::from_str(r#"{"emailAlwaysLightMode":true}"#).unwrap());
         let (h, _, _) = page(mail, true, true, &light, &a);
-        assert!(h.contains("<html data-scheme=\"light\" style=\"color-scheme:light\">") && h.contains("@media (min-width:999999px){p{color:#fff}}"), "{h}");
+        assert!(h.contains("<html data-scheme=\"light\" style=\"color-scheme:light!important\">") && h.contains("@media (min-width:999999px){p{color:#fff}}"), "{h}");
         set_dark(true);
     }
 
@@ -321,7 +321,7 @@ mod reader_page_tests {
         set_dark(true);
         let (h, _, bg) = page(pic, true, true, &prefs, &a);
         assert_eq!(bg, "#0a0a0a");
-        assert!(h.contains("<html data-scheme=\"dark\" style=\"color-scheme:dark\">") && h.contains("<meta name=color-scheme content=dark>"), "{h}");
+        assert!(h.contains("<html data-scheme=\"dark\" style=\"color-scheme:dark!important\">") && h.contains("<meta name=color-scheme content=dark>"), "{h}");
         assert!(h.contains("<source media=\"(min-width:0px)\" srcset=\"dark.png\">"), "{h}");
         // the light theme with the override: a light page
         set_dark(false);
@@ -1174,10 +1174,10 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     if recolor {
         // the mail's own dark styles follow the app's theme, not the OS (pinned above)
         // and the page is dark, so its scrollbar is too (dark_mail::css paints the canvas)
-        return (format!("<!doctype html><html data-scheme=\"dark\" class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
+        return (format!("<!doctype html><html data-scheme=\"dark\" class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark!important\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
     }
     // the page says which scheme it is: a mail's `color-scheme: light dark` must not decide the canvas
-    (format!("<!doctype html><html data-scheme=\"{scheme}\" style=\"color-scheme:{scheme}\"><head><meta charset=utf-8><meta name=color-scheme content={scheme}>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
+    (format!("<!doctype html><html data-scheme=\"{scheme}\" style=\"color-scheme:{scheme}!important\"><head><meta charset=utf-8><meta name=color-scheme content={scheme}>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
 }
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;
