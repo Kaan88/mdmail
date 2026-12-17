@@ -1446,6 +1446,11 @@ impl Page {
     pub(super) fn filter_close_rect(&self) -> Option<Rect> {
         self.filters.hits.iter().find(|(h, _)| h.action == Action::Close).map(|(_, r)| *r)
     }
+
+    /// Where filter card `i`'s warning drew its fix, Move above it (and where it is pressed).
+    pub(super) fn filter_fix_rect(&self, i: usize) -> Option<Rect> {
+        self.filters.hits.iter().find(|(h, _)| h.row == i && h.action == Action::Above).map(|(_, r)| *r)
+    }
 }
 
 /// Whether a filter card `w` wide puts its Edit and ⋯ on a line of their own at its foot: its

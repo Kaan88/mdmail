@@ -380,6 +380,11 @@ planned, or delete it:
   only inside `<style>` blocks, so the WebView follows the Windows dark setting. Servo does not follow
   it. Fix so the light theme always shows a mail light (and the dark theme through `email_dark.js`).
 
+## Later (0.18.0 release run, 2026-12-17)
+
+- `tests/windows_shell.rs`: in the release run's Windows job (50127497774) four switching tests (`a_waiting_open_*` and `a_waiting_unread_message_is_not_marked_by_go_to_keys_nor_after_u`) stopped at "WebView2 did not finish starting", and `detached_compact_composer_at_minimum_size_keeps_send_note_and_more` read `dialog` as null where "Schedule send" was expected. All passed on PR CI and main's CI, so this was the runner. The composer test presses Down and Enter in the More menu and reads `dialog` once, without checking which row Down highlighted; checking the highlighted row first (or waiting for the dialog) would tell a slow runner from a real regression.
+- Settings window tests look for drawn text by colour with a 40-level tolerance. On Windows and Linux the RGB subpixel (ClearType) fringes of black text include pixels that close to the accent, so a band that misses its target can still pass there and fail only on macOS, which draws greyscale (how `a_filter_warning_wraps_with_its_fix_under_it` failed on macOS from #129 until it was fixed). Checks that look for accent ink should keep their band inside the control or banner that holds it.
+
 ## Later (0.18, WebView dark fix #127 follow-ups, 2026-12-17)
 
 - Engine-level colour scheme on WebKitGTK, WKWebView and Servo (#127 sets WebView2's profile only; the page-level pinning covers mail CSS, but a permitted external stylesheet on Linux/macOS still sees the desktop scheme).
