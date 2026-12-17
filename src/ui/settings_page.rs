@@ -4007,7 +4007,8 @@ impl Page {
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
         let subtitle_extra = ((m.text - Metrics::DEFAULT.text) * 1.38).max(0.0);
-        let width = (page.w - 2.0 * pad).max(0.0);
+        // the header's lines (the subtitle, the storage line) wrap in the page's column, as its rows do
+        let width = (page.w - 2.0 * pad).max(0.0).min(column_right - (page.x + pad - 3.0));
         let title_x = page.x + pad - 3.0;
         let title_y = page.y + 35.0 + title_extra / 2.0;
         let mut title_width = width;
