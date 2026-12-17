@@ -23,7 +23,7 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false,reportSelection=false;
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false,reportSelection=false,warm={},keepIds=[];
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e,f){tipKey=true;try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
@@ -242,10 +242,11 @@ function m(first){if(seq!==s||cur!==f)return;var h=height(f,last,conv),now=Date.
 // a settled height that grew again overflowed: not tried again
 if(hist.length===1&&hist[0].from&&h>last)bad[last]=1;
 hist.push({h:h,t:now});if(hist.length>4)hist.shift();last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
-m(true);try{new ResizeObserver(function(){m(false);checkW(f);if(cbox&&cur===f)requestAnimationFrame(codePlace)}).observe(gBody.call(f.contentDocument))}catch(e){}
+m(true);try{if(f._ro)f._ro.disconnect();f._ro=new ResizeObserver(function(){m(false);checkW(f);if(cbox&&cur===f)requestAnimationFrame(codePlace)});f._ro.observe(gBody.call(f.contentDocument))}catch(e){}
 // the view itself resized (the slot took the new height or width): what overflows it now counts
-// (in a conversation the view is cut to what shows, every scroll: that is no new height)
-try{addL.call(gView.call(f.contentDocument),'resize',function(){if(!conv)requestAnimationFrame(function(){m(false)})})}catch(e){}}
+// (in a conversation the view is cut to what shows, every scroll: that is no new height). A frame
+// kept and shown again (`swap`) is watched again: its listener calls the newest watch only.
+f._m=m;try{if(!f._rl){f._rl=1;addL.call(gView.call(f.contentDocument),'resize',function(){if(!conv)requestAnimationFrame(function(){if(f._m)f._m(false)})})}}catch(e){}}
 // "Copy code" over each <pre><code> of the page on screen (at most 80). The buttons are drawn in
 // the shell's own document, above the frame, so no style of the message reaches them: a message
 // cannot hide one, stretch it over the page or move it off its block. At the click the button is
@@ -326,7 +327,16 @@ b.style.left=Math.round(Math.min(r.right,vw)-w-4)+'px';b.style.top=Math.round(y)
 function codeOk(b){try{codePlace();var cs=gCS(b),pcs=gCS(cbox);if(cs.display==='none'||cs.visibility!=='visible'||cs.opacity!=='1'||pcs.opacity!=='1'||pcs.visibility!=='visible'||cs.position!=='fixed')return false;
 var r=b.getBoundingClientRect(),p=gBCR.call(b._pre);if(r.width<20||r.width>140||r.height<14||r.height>26)return false;
 return r.left>=p.left&&r.right<=p.right&&r.top>=p.top&&r.top<p.bottom&&(r.bottom<=p.bottom||p.height<r.height+6)&&blockShows(b._pre)}catch(e){return false}}
-addEventListener('resize',function(){if(cbox)requestAnimationFrame(codePlace)});
+addEventListener('resize',function(){if(cbox)requestAnimationFrame(codePlace);relayout(cur,4)});
+// Servo lays a frame's document out (and draws it) again only when something asks for its layout:
+// a kept page swapped in, at another width or not, would show its old picture (cut off, or the
+// message before) until the measure half a second later. Its layout is asked for over the next
+// frames instead, after a swap and after the view changes size.
+// Where frames are not kept once shown (Servo, `keepShown`), the frame's place in the shell is
+// also drawn again each of those frames (its stacking order flips and back, ending as it was:
+// `n` is even), so the picture that goes out has the frame's new drawing in it.
+function relayout(f,n){if(!f||n<=0)return;requestAnimationFrame(function(){if(cur!==f)return;try{gSW.call(gDE.call(f.contentDocument))}catch(e){}
+if(!keepShown)f.style.zIndex=n%2?'':'1';relayout(f,n-1)})}
 // a conversation's page has no vertical scrollbar of its own (the reader scrolls it) and stands where at() put it
 function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');f.contentWindow.scrollTo(0,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
 // a new show: the message on screen goes from view at once (and the frames still fading out
@@ -334,6 +344,30 @@ function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setPropert
 // in from the page's own ground, never over the message before (fix/reader-open-flash); the
 // same message shown again puts it back (`over`).
 function away(bg){codeClear();tipHide();selOn=false;if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}
+// Pages kept for the app to show again at once (`swap`): a message switched away from, the
+// neighbours of the open one made ahead (`prep`). Each is a hidden frame, laid out, under the
+// number the app gave its page (`_pid`); the app says which it keeps (`keepIds`, a few) and a
+// frame it does not keep goes. A frame leaving the screen is kept when the app keeps its page.
+function retire(f){if(!f)return;if(keepShown&&f._pid&&keepIds.indexOf(f._pid)>=0&&(!warm[f._pid]||warm[f._pid]===f)){f.style.transition='';f.style.zIndex='';f._keep=0;f._ready=true;
+try{f.contentWindow.scrollTo(0,0)}catch(e){}stow(f);warm[f._pid]=f}else f.remove()}
+// A kept frame out of sight. WebView2 (`keepPaint`) rasterises only what it draws, and decodes a
+// picture when it draws it: a hidden frame shown again would take its first frames to paint (the
+// message before, then pieces of the new one). So there a kept frame is drawn, at an opacity that
+// leaves no trace in 8-bit colour (0.001 of 255 rounds to nothing), above the one on screen, and
+// takes no pointer, keyboard or accessibility (`inert`). Elsewhere it is hidden.
+var keepPaint=false,keepShown=true;
+function stow(f){if(keepPaint){f.style.visibility='visible';f.style.opacity='0.001';f.style.pointerEvents='none';f.inert=true;f.setAttribute('aria-hidden','true')}
+else{f.style.visibility='hidden';f.style.opacity='0'}}
+function unstow(f){f.style.pointerEvents='';f.inert=false;f.removeAttribute('aria-hidden');f.style.visibility='hidden';f.style.opacity='0'}
+function trim(){for(var k in warm){if(keepIds.indexOf(+k)<0&&warm[k]!==cur&&warm[k]!==nxt){warm[k].remove();delete warm[k]}}}
+// a page made ahead is ready as a shown one is (laid out, the dark pass run, its images sized or
+// 350 ms past), then reports its height and width; one the app showed meanwhile reports `ready`
+function prepWait(f){var t0=0;function done(){if(f._ready||!f.isConnected)return;f._ready=true;
+if(f===nxt)post('ready:'+f._s+':'+pageBg(f));else{stow(f);post('prepped:'+f._pid+':'+height(f,0,true)+':'+wide(f))}}
+addL.call(f,'load',function(){try{fix(f.contentDocument,f)}catch(e){}done()});
+(function poll(){if(f._ready||!f.isConnected)return;var d=null;try{d=f.contentDocument}catch(e){}
+if(d&&laidOut(d)){fix(d,f);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(done);return}}
+requestAnimationFrame(poll)})()}
 window.__bb={
  linkCheck:function(on){linkCheck=on},
  show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}away(bg);
@@ -353,8 +387,8 @@ if(fade){f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibi
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own
 // (now fading) frame underneath until its own fade is done, so nothing flashes
-setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}},180)}
-else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
+setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)retire(g)}},180)}
+else{f.style.opacity='1';f.style.visibility='visible';if(old)retire(old)}
 // (posted once the frame that shows it has been drawn, at the next frame's start: a page held
 // out of view, `Shell::page_held`, comes back on it and must not bring the picture before along)
 watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
@@ -363,6 +397,31 @@ conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
 at:function(y,keep){tipHide();atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}
 var f=cur;if(keep){f._keepAnch=1;f._af=0}else{f._keepAnch=0;if(y<=1){f._anch=null}else{if(!f._anch)f._anch=capAnch(f.contentDocument);if(!f._af){f._af=1;requestAnimationFrame(function(){f._af=0;if(cur===f&&conv&&!f._keepAnch)f._anch=capAnch(f.contentDocument)})}}}if(cbox)codePlace()},
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
+// a page made ahead, hidden, under the app's number `pid` (nothing of it shows until `swap`)
+prep:function(pid,html,bg,sb,terms){if(warm[pid])return;var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
+f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;opacity:0;background:'+bg;
+f._bg=bg;f._s=0;f._pid=pid;f._terms=terms||[];warm[pid]=f;f.srcdoc=html;document.body.appendChild(f);prepWait(f)},
+// show `s` is the kept page `pid` (the app said to keep it, `retain`): one laid out swaps in now,
+// in this task, over the message on screen (no frame of the ground between them, nothing of
+// either mixed); one still laying out is shown as a new page is (the message on screen goes now,
+// `away`). True when it did; no such page: `miss`, false, and the show that follows makes it.
+swap:function(s,pid,bg){var f=warm[pid];
+// the page is still the one on screen, hidden while another laid out (switched back before that
+// one showed): it comes back
+if(!f&&cur&&cur._pid===pid){seq=s;if(nxt){nxt.remove();nxt=null}cur._s=s;window.__bb.over();watch(cur,s);post('ready:'+s+':'+pageBg(cur));
+requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})});return true}
+if(!f){post('miss:'+s);return false}delete warm[pid];seq=s;if(nxt){nxt.remove();nxt=null}
+f._s=s;f._keep=0;nxt=f;unstow(f);try{var w=f.contentWindow;w.scrollTo(0,0);var sel=gSel.call(w);if(sel)sel.removeAllRanges()}catch(e){}
+if(!f._ready){away(bg);return true}post('ready:'+s+':'+pageBg(f));window.__bb.reveal(s,false);relayout(f,4);return true},
+// the page of the show just made is the app's page `pid` (kept once it leaves, if the app keeps it)
+tag:function(pid){if(nxt)nxt._pid=pid},
+// the pages the app keeps (`warm.rs`); any other kept frame goes
+retain:function(keep){keepIds=keep||[];trim()},
+keepPaint:function(on){keepPaint=!!on},
+// Servo does not draw again a frame that showed, was hidden and shows again (it keeps the old
+// picture until something else makes it draw): there a message left is not kept, only pages made
+// ahead are
+keepShown:function(on){keepShown=!!on},
 // the same message shown again (images allowed, new colours, a conversation's fill): the frame on
 // screen comes back under the new one, which fades in over it (`away` took it from view)
 away:function(bg){if(nxt){nxt.remove();nxt=null}away(bg)},
@@ -378,7 +437,7 @@ v.push({shown:gCS(b).display!=='none',ok:gCS(b).display!=='none'&&codeOk(b),x:r.
 arrows:function(on){arrows=!!on},
 scroll:function(k){if(!cur)return;try{var w=cur.contentWindow,h=Math.max(40,w.innerHeight-40);
 if(k==='Home')w.scrollTo(0,0);else if(k==='End')w.scrollTo(0,1e9);else w.scrollBy(0,k==='Up'?-40:k==='Down'?40:k==='PageUp'?-h:h)}catch(e){}},
-blank:function(bg){seq++;codeClear();tipHide();selOn=false;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];document.documentElement.style.background=bg},
+blank:function(bg){seq++;codeClear();tipHide();selOn=false;if(nxt){nxt.remove();nxt=null}if(cur){cur.remove();cur=null}for(var i=0;i<going.length;i++)going[i].remove();going=[];for(var k in warm)warm[k].remove();warm={};keepIds=[];document.documentElement.style.background=bg},
 clear:function(bg){if(kept){kept.remove();kept=null}this.blank(bg)},
 // the Files preview takes the view: the reader's page is kept aside, hidden (its scroll
 // position too), and put back when the preview closes
@@ -401,6 +460,14 @@ thread_local! { static CONV_BG: std::cell::RefCell<Option<String>> = const { std
 pub fn set_conv_bg(hex: Option<String>) -> bool { CONV_BG.with(|c| { let ch = *c.borrow() != hex; if ch { *c.borrow_mut() = hex; } ch }) }
 
 fn conv_bg() -> Option<String> { CONV_BG.with(|c| c.borrow().clone()) }
+
+/// `f` run with the card colour `hex` (None: a message on its own), the one before put back.
+pub fn with_conv_bg<R>(hex: Option<String>, f: impl FnOnce() -> R) -> R {
+    let was = CONV_BG.with(|c| c.replace(hex));
+    let out = f();
+    CONV_BG.with(|c| *c.borrow_mut() = was);
+    out
+}
 
 /// The page colour of the light theme in use (Light, Warm and Cool differ); true when it changed.
 pub fn set_light_page(hex: &str) -> bool { LIGHT_PAGE_NOW.with(|p| { let ch = *p.borrow() != hex; if ch { *p.borrow_mut() = hex.to_string(); } ch }) }
@@ -1415,6 +1482,56 @@ setTimeout(function() {
         assert!(orig > 900, "anchored near char 1200: {v}");
         assert_eq!(final_off, orig, "NR-01: original DOM anchor must not drift across 20 incremental resizes: {v}");
         assert!((top_after - orig_gap).abs() <= 2, "NR-01: anchored character must stay at viewport top: {v}");
+    }
+
+    /// Kept pages in a real browser (headless Microsoft Edge, as WebView2; `ui/webview/warm.rs`):
+    /// a message left is kept hidden and swaps back in within the same task, over the one on
+    /// screen, never with a frame of the bare ground; a page made ahead swaps in once it is laid
+    /// out; what the app no longer keeps goes; a page the view does not have makes the show go on.
+    /// `cargo test -- --ignored kept_pages_swap_in_at_once`
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn kept_pages_swap_in_at_once() {
+        let sb = serde_json::Value::from(super::sandbox(false));
+        let page = format!(r#"<!doctype html><html><body style="margin:0"><script>window.__posted=[];window.ipc={{postMessage:function(m){{window.__posted.push(m)}}}};</script>
+<script>{shell}</script><script>
+var SB={sb};
+function posted(p){{return window.__posted.some(function(m){{return m.indexOf(p)===0}})}}
+function until(p,f){{(function w(){{if(!posted(p))return setTimeout(w,10);f()}})()}}
+function frames(){{var fs=document.querySelectorAll('iframe'),v=[];for(var i=0;i<fs.length;i++)v.push({{shown:fs[i].style.visibility!=='hidden'&&fs[i].style.opacity!=='0',text:fs[i].contentDocument.body.textContent}});return v}}
+function shown(){{return frames().filter(function(f){{return f.shown}}).map(function(f){{return f.text}})}}
+var out={{}};
+__bb.show(1,'<p>A</p>','#ffffff',SB,[]);__bb.tag(11);
+until('ready:1:',function(){{__bb.reveal(1,false);
+ __bb.retain([11]);__bb.show(2,'<p>B</p>','#ffffff',SB,[]);__bb.tag(12);
+ until('ready:2:',function(){{__bb.reveal(2,false);
+  out.afterB={{shown:shown(),frames:frames().length}};
+  // back to A: kept, laid out, swapped in now (no task between: nothing of the ground shows)
+  __bb.retain([12,11]);var ok=__bb.swap(3,11,'#ffffff');
+  out.swapA={{ok:ok,shown:shown(),frames:frames().length,ready:posted('ready:3:')}};
+  // a page made ahead: laid out out of view, then swapped in
+  __bb.retain([12]);__bb.prep(13,'<p>C</p>','#ffffff',SB,[]);
+  out.prepShown=shown();
+  until('prepped:13:',function(){{
+   __bb.retain([12,13]);out.swapC={{ok:__bb.swap(4,13,'#ffffff'),shown:shown()}};
+   // what the app no longer keeps goes; a page the view does not have: miss, and the show goes on
+   __bb.retain([]);out.dropped=frames().length;
+   out.miss={{ok:__bb.swap(5,99,'#ffffff'),posted:posted('miss:5')}};
+   console.log('RESULT'+JSON.stringify(out)+'END')}})}})}});
+</script></body></html>"#, shell = super::SHELL_JS);
+        let v = edge_page(&page);
+        assert_eq!(v["afterB"]["shown"], serde_json::json!(["B"]), "{v}");
+        assert_eq!(v["afterB"]["frames"], 2, "A kept, hidden: {v}");
+        assert_eq!(v["swapA"]["ok"], true, "{v}");
+        assert_eq!(v["swapA"]["shown"], serde_json::json!(["A"]), "A on screen in the same task: {v}");
+        assert_eq!(v["swapA"]["frames"], 2, "B kept in its turn: {v}");
+        assert_eq!(v["swapA"]["ready"], true, "{v}");
+        assert_eq!(v["prepShown"], serde_json::json!(["A"]), "a page made ahead does not show: {v}");
+        assert_eq!(v["swapC"]["ok"], true, "{v}");
+        assert_eq!(v["swapC"]["shown"], serde_json::json!(["C"]), "{v}");
+        assert_eq!(v["dropped"], 1, "only the page on screen is left: {v}");
+        assert_eq!(v["miss"]["ok"], false, "{v}");
+        assert_eq!(v["miss"]["posted"], true, "{v}");
     }
 
     /// Another message opening while a page still lays out (`away`): that page goes, so its late

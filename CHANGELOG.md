@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Mail: switching to a message you opened before, or one already fetched ahead, no longer shows its header over an empty body. The message on screen stays until the next one is laid out, then header and body change together; the last few messages you left and the ones next to the open message are kept ready (at most four, those without pictures from the web when not yet opened), so going back to one shows it at once, pictures included. Both message engines, WebView2 and Servo.
+
 ## 0.17.1 — 2026-12-17
 
 Every Settings page in the new look, with its sections in white boxes; Settings always asks before unsaved work is dropped; and runs of similar notifications from one sender show as one row.

@@ -146,6 +146,66 @@ impl Drop for Scratch {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
+/// Switching between messages whose bodies are cached (c18-switch-speed): one whose page is made
+/// out of view waits for it while the message before stays, header and page, and a message the
+/// view keeps swaps its page back in. No frame drawn in between shows a message still loading (its
+/// header over an empty body) or its page held out of view (the reader's bare ground).
+#[test]
+fn switching_between_cached_messages_never_draws_an_empty_body() {
+    let scratch = Scratch::new("switch-speed");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "mockups-html", &[("MDMAIL_WEBVIEW", "layers")]);
+    let json = |io: &mut BufReader<TcpStream>, line: &str| -> Value { serde_json::from_str(&command(io, line)).unwrap() };
+    // three single messages of the demo's Inbox, each with its own HTML body
+    let ids = ["a0-inbox-m2", "a0-inbox-m3", "a0-inbox-m4"];
+    for (i, id) in ids.iter().enumerate() {
+        let file = scratch.0.join(format!("m{i}.json"));
+        let body = format!("<div style='font:20px serif;padding:20px;background:#fff'>Message {i}<p>{}</p></div>", "Some text of the message. ".repeat(40));
+        std::fs::write(&file, json!({"subject": format!("Switch {i}"), "from": [{"name": "Sender", "email": "s@example.org"}],
+            "to": [{"name": "Robin", "email": "robin@example.com"}], "htmlBody": [{"partId": "1", "type": "text/html"}],
+            "textBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": body}}, "attachments": []}).to_string()).unwrap();
+        assert_eq!(command(&mut io, &format!("reader-pref body-for {id} {}", file.display())), "ok");
+    }
+    // the open message shown, its page on screen (`switch-state` ends no wait)
+    let settled = |io: &mut BufReader<TcpStream>, id: &str| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let s = json(io, "switch-state");
+            if s["pending"].is_null() && s["open"] == id && s["shown"] == "ready" && s["seq"] == s["revealed"] && s["page_on"] == id && s["held"] == false { return s; }
+            assert!(Instant::now() < deadline, "{id} never settled: {s}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    };
+    // each opened once (the first while the view starts: its page is made before the view can keep it)
+    for id in ids {
+        assert!(command(&mut io, &format!("open {id}")).starts_with("ok "));
+        settled(&mut io, id);
+    }
+    // watched from here: a kept page swapped back in, a page made while the message before stays,
+    // and a kept page again
+    let before = json(&mut io, "switch-state watch");
+    for id in [ids[1], ids[0], ids[2]] {
+        assert!(command(&mut io, &format!("open {id}")).starts_with("ok "));
+        settled(&mut io, id);
+    }
+    let s = json(&mut io, "switch-state");
+    let frames = s["frames"].as_array().expect("frames watched");
+    assert!(frames.len() >= 3, "{s}");
+    let count = |k: &str| s[k].as_u64().unwrap() - before[k].as_u64().unwrap();
+    // the second and third messages' pages were kept and swap back in; the first one's page is
+    // made ahead (as the open one's neighbour) or made while the message before stays
+    assert!(count("swaps") >= 2, "{s}");
+    assert_eq!(count("swaps") + count("waited") + count("went_on"), 3, "every open was from the cache: {s}");
+    // (a page made on a slow machine may miss the wait's limit; then that open goes on as before)
+    let in_time = count("went_on") == 0;
+    for f in frames {
+        assert_eq!(f["shown"], true, "a frame with a message still loading: {f} in {s}");
+        if in_time { assert_eq!(f["held"], false, "a frame with the page held out of view: {f} in {s}"); }
+        // while an open waits, the message before is the one on screen
+        if !f["pending"].is_null() { assert_ne!(f["open"], f["pending"], "{f}"); }
+    }
+    assert!(s["kept"].as_u64().unwrap() >= 2, "the two messages left are kept: {s}");
+}
+
 fn wait_for_success(demo: &mut Demo) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {

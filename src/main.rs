@@ -682,6 +682,24 @@ pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &sett
     (html, script, bg, blocked)
 }
 
+/// The reader's page for message `m` as opening it shows it (`carried`: its links stay on, see
+/// `ui::actions::links_off_at_open`), made before it is the open message: the document, whether it
+/// carries our script, its colour. The same as [`current_page`] gives once the message is open on
+/// its own (not in a conversation); None for a message with no HTML.
+pub(crate) fn page_for_open(m: &Value, prepared: Prepared, carried: bool, prefs: &settings::Snapshot) -> Option<(String, bool, String)> {
+    prepared.html.as_ref()?;
+    let a = a11y::A11y::from(prefs, a11y::System::detect());
+    let links_off = ui::actions::links_off_at_open(m, carried);
+    let cur = current_for(prepared, allow_remote(m), links_off);
+    // `page` reads the click-time link switch and the conversation's card colour, which are the
+    // message on screen's: set for this page, put back
+    let was = mailview::links_off();
+    mailview::set_links_off(links_off);
+    let page = mailview::with_conv_bg(None, || page(&shown_body(&cur, a.plain_view), cur.allow, true, prefs, &a));
+    mailview::set_links_off(was);
+    Some(page)
+}
+
 /// Whether a mail paints a background of its own (then it keeps the white it was made on): on the
 /// body or html, or a white or near-white one on any element (Outlook signatures and blocks are
 /// made on white; on the reader's cream they would show as white boxes).

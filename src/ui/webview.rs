@@ -128,6 +128,11 @@ pub enum WebEvent {
     Wheel(f32),
     /// Whether a conversation card's DOM currently holds a non-empty text selection in show `n`.
     Selection(u64, bool),
+    /// A page made ahead (`warm.rs`, the shell's `prep`) is laid out: its number, its height (CSS
+    /// px) and whether it is wider than its view.
+    Prepped(u64, f32, bool),
+    /// Show `n` asked for a kept page the view does not have: it was made as a new one.
+    Miss(u64),
 }
 
 impl WebEvent {
@@ -450,6 +455,10 @@ pub enum Under {
     Same,
     /// The same message in new colours: as `Same`, and the new frame takes its scroll position.
     Keep,
+    /// Another message whose page the view keeps as this number (`warm.rs`): swapped in, at once
+    /// when it is laid out, over the message on screen. Should the view not have it after all, the
+    /// page is made as for `Ground` (and the view says `miss`).
+    SwapIn(u64),
 }
 
 impl Under {
@@ -461,8 +470,56 @@ impl Under {
 
     /// The shell's call after `window.__bb.show(..)`, in the same script (no frame between them).
     pub fn suffix(self) -> &'static str {
-        match self { Under::Ground => "", Under::Same => ";window.__bb.over()", Under::Keep => ";window.__bb.keep()" }
+        match self { Under::Ground | Under::SwapIn(_) => "", Under::Same => ";window.__bb.over()", Under::Keep => ";window.__bb.keep()" }
     }
+
+    /// What comes before `window.__bb.show(..)` in show `seq`'s script: a kept page is swapped in
+    /// instead, and only a view that does not have it goes on to the show.
+    pub fn prefix(self, seq: u64, bg: &str) -> String {
+        match self {
+            Under::SwapIn(pid) => format!("window.__bb.swap({seq},{pid},{})||", serde_json::Value::from(bg)),
+            _ => String::new(),
+        }
+    }
+}
+
+/// The page show `seq` is known to measure before it shows (a kept page, `warm.rs`): the reader
+/// sizes its slot to it at once, not a frame after the page reports it.
+pub fn premeasure(seq: u64, h: f32, wide: bool) {
+    if !h.is_finite() || h <= 0.0 { return; }
+    if wide { WIDE_OF.store(seq, Ordering::Relaxed); }
+    HEIGHT.store(h.min(1.0e7) as u32, Ordering::Relaxed);
+    HEIGHT_OF.store(seq, Ordering::Relaxed);
+}
+
+/// What a show sends for a kept page laid out (`Under::SwapIn`): not its document, which the view
+/// has, but a stand-in that says the same of remote content (`mailview::page_allows_remote`, which
+/// Servo's gate follows). Shown only if the view does not have the page after all, and then
+/// replaced at once (`WebEvent::Miss`).
+pub fn kept_stub(remote: bool) -> &'static str {
+    if remote {
+        "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src https: data:\">"
+    } else {
+        "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">"
+    }
+}
+
+/// `prepped:pid:h:w` from the shell: page `pid` made ahead is laid out, `h` px tall, wider than
+/// its view when `w` is 1.
+pub fn parse_prepped(spec: &str) -> Option<WebEvent> {
+    let mut it = spec.split(':');
+    let pid = it.next()?.parse::<u64>().ok()?;
+    let h = it.next()?.parse::<f32>().ok().filter(|h| h.is_finite() && *h >= 0.0)?;
+    Some(WebEvent::Prepped(pid, h.min(1.0e7), it.next() == Some("1")))
+}
+
+/// The page as the view's engine is given it: Servo's has its remote sources moved aside when its
+/// policy lets none in (`servo::page`), the system engines' is as it is.
+pub fn engine_page(html: &str, servo: bool) -> std::borrow::Cow<'_, str> {
+    #[cfg(feature = "servo-reader")]
+    if servo { return servo::page(html).0; }
+    let _ = servo;
+    std::borrow::Cow::Borrowed(html)
 }
 
 /// How the view is placed in a frame.
@@ -584,6 +641,8 @@ fn receive_page_for(tag: u32, reader_gen: u64, b: &str, stamped_links: bool, rev
         // the first height comes before `revealed`; a later one (images, a resize) redraws
         else if let Some(m) = b.strip_prefix("height:") { measured(m); None }
         else if let Some(m) = b.strip_prefix("resize:") { measured(m).map(WebEvent::Revealed) }
+        else if let (0, Some(p)) = (tag, b.strip_prefix("prepped:")) { parse_prepped(p) }
+        else if let (0, Some(n)) = (tag, b.strip_prefix("miss:")) { n.parse().ok().map(WebEvent::Miss) }
         else if b == "input" { Some(WebEvent::Input) }
         else if let Some(ev) = parse_engaged(b) { Some(ev) }
         else if let Some(ev) = parse_anchor(b) { Some(ev) }
@@ -644,6 +703,9 @@ pub mod layer_input;
 #[cfg(feature = "servo-reader")]
 pub mod servo;
 pub use layer_input::parse_ready;
+
+/// The message pages the reader's view keeps to show again at once (c18-switch-speed).
+pub mod warm;
 
 /// Windows: the pages as composition layers (`win_layer.rs`).
 #[cfg(windows)]
@@ -1773,7 +1835,7 @@ mod imp {
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.asked_bg.set((self.seq, super::rgb_of(bg)));
-            let js = format!("window.__bb.show({},{},{},{},{}){}", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
+            let js = format!("{}window.__bb.show({},{},{},{},{}){}", under.prefix(self.seq, bg), self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()), under.suffix());
             self.run(js);
             if self.tag == 0 { super::shown(self.seq); }
@@ -2075,6 +2137,7 @@ impl MailWeb {
     pub fn layered(&self) -> bool { false }
     pub fn seq(&self) -> u64 { 0 }
     pub fn script(&self, _js: &str) {}
+    pub fn is_servo(&self) -> bool { false }
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}
     pub fn keep_order_this_frame(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
     pub fn capture(&self, _cx: &mdshared_ui::host::Cx<'_, super::Msg>) -> Option<(u32, u32, Vec<u8>)> { None }
@@ -2101,6 +2164,18 @@ mod tests {
         assert_eq!(Under::Ground.suffix(), "");
         assert_eq!(Under::Same.suffix(), ";window.__bb.over()");
         assert_eq!(Under::Keep.suffix(), ";window.__bb.keep()");
+        // a kept page: swapped in first, and only a view without it makes the page
+        assert_eq!(Under::SwapIn(7).suffix(), "");
+        assert_eq!(Under::SwapIn(7).prefix(12, "#fff"), "window.__bb.swap(12,7,\"#fff\")||");
+        assert_eq!(Under::Ground.prefix(12, "#fff"), "");
+        assert_eq!(Under::Same.prefix(12, "#fff"), "");
+        // the stand-in sent for a kept page says the same of remote content as the page
+        assert!(crate::mailview::page_allows_remote(kept_stub(true)));
+        assert!(!crate::mailview::page_allows_remote(kept_stub(false)));
+        assert_eq!(parse_prepped("13:840.5:1"), Some(WebEvent::Prepped(13, 840.5, true)));
+        assert_eq!(parse_prepped("13:840:0"), Some(WebEvent::Prepped(13, 840.0, false)));
+        assert_eq!(parse_prepped("13:-4:0"), None);
+        assert_eq!(parse_prepped("x:4:0"), None);
     }
     use super::*;
 

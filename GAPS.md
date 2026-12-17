@@ -325,14 +325,19 @@ planned, or delete it:
 
 ## 0.18: owner todos (2026-12-17)
 
-- **Switching messages is not instant, with either engine.** Owner's recording
-  (`Videos/Screen Recordings/mdmail - 2026-12-17 04_06_11 (trimmed).mp4`, Servo, three messages in turn):
-  every message had been opened before, so its body came from `bodycache` with no request, yet the
-  image-heavy illy mail shows its header at once and an empty body for 130 to 150 ms on every return,
-  and the Amazon order mail keeps changing for about 0.5 s after it appears. The system WebView is
-  faster but not instant either. Look at what each switch redoes (Servo layout and image decoding,
-  the WebView page load) and keep what can be kept: decoded images, a drawn page for the neighbours
-  prefetch already fetches, or showing the old body until the new one is drawn.
+- **Switching messages is not instant, with either engine.** Done in c18-switch-speed: a message
+  whose body is cached waits out of view for its page while the message on screen stays, the last
+  pages left and the open message's neighbours are kept laid out (`ui/webview/warm.rs`), and
+  `tools/flicker/switch_speed.py` measures it. Left over:
+  - WebView2: the header changes one frame before the page in about half of the switches (the page
+    is its own composition, it shows the swap on its next frame); Servo the same.
+  - Both: between a wide page (given the reader's full width) and a narrow one the page shows one or
+    two frames laid out at the old width before it fills the new slot.
+  - Servo keeps only pages made ahead: a frame that showed, was hidden and shows again is not drawn
+    again until its layout is asked for (`keepShown`), so a message left is made again when it is
+    opened again (out of view, with the message before on screen). Opening a message whose remote
+    content is let in after one that blocks it still reloads the whole Servo view (SL-03 gate).
+  - A conversation (two or more messages) is not kept or made ahead: its cards are made at the open.
 - **The system WebView draws the Amazon order mail ("Sipariş edildi", amazon.com.tr) dark while
   mdmail is light; Servo draws it light, as it should.** Likely, not yet checked against the mail's
   HTML: the light page never says `color-scheme: light`, the sanitiser keeps the mail's

@@ -497,7 +497,7 @@ impl WebKitView {
             crate::mailview::mail_sandbox(script),
             crate::search_ui::body_terms()
         ]);
-        self.run(format!("window.__bb.show(...{args}){}", under.suffix()));
+        self.run(format!("{}window.__bb.show(...{args}){}", under.prefix(seq, bg), under.suffix()));
         seq
     }
 

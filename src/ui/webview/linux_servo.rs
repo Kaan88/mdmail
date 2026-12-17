@@ -616,7 +616,8 @@ impl ServoPage {
         self.card_show.set((self.seq, 0));
         self.asked_bg.set((self.seq, super::rgb_of(bg)));
         let js = format!(
-            "window.__bb.show({},{},{},{},{}){}",
+            "{}window.__bb.show({},{},{},{},{}){}",
+            under.prefix(self.seq, bg),
             self.seq,
             serde_json::Value::from(page.as_ref()),
             serde_json::Value::from(bg),

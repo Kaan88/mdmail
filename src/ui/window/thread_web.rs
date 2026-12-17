@@ -1307,7 +1307,8 @@ impl Shell {
         let live_show = (w.owner.is_some() && w.seq == w.web.seq()).then_some(w.seq);
         if !card_input_current(&ev, show, live_show) { return; }
         match ev {
-            WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
+            // (the reader's own page only: a card's never makes pages ahead)
+            WebEvent::Input | WebEvent::FileNavigationFailed(_) | WebEvent::Prepped(..) | WebEvent::Miss(_) => {}
             WebEvent::Engaged(n) => {
                 if n == w.seq {
                     self.engage_reader();

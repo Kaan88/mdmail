@@ -132,8 +132,9 @@ struct Screen {
 impl Screen {
     /// The page's newest frame onto the layer.
     fn present(&self) {
-        if !self.shown.get() { return; }
+        if !self.shown.get() { crate::ui::framerec::stage(|| "servo frame held".into()); return; }
         let Some(f) = servo::frame_of(self.view.get()) else { return };
+        crate::ui::framerec::stage(|| format!("servo frame {}x{}", f.width, f.height));
         if let Some(chain) = self.chain.borrow_mut().as_mut() { let _ = chain.show(&f); }
     }
 
