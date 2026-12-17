@@ -36,6 +36,7 @@ pub(crate) mod delete;
 pub(crate) mod filters;
 mod list_reading;
 pub(crate) mod folders;
+mod footer;
 mod look_pages;
 mod registry;
 mod small_pages;
@@ -1009,6 +1010,12 @@ pub struct Page {
     /// The text field the keyboard was last in (its page and key), before a press or a key took
     /// it elsewhere (a Cancel clicked, Tab to a button): keep editing puts the keyboard back there.
     last_text: Option<(String, String)>,
+    /// The forms' footers on the page: each commit row and the Cancel it took in (`footer::join`).
+    footers: Vec<footer::Footer>,
+    /// Which footers take their short caption, as measured (`Page::fit_footers`).
+    footer_fit: footer::Fit,
+    /// The footers whose commit its page disabled, and why (`Page::hold_footers`).
+    footer_hold: Vec<(String, String)>,
 }
 
 impl Page {
@@ -1022,7 +1029,7 @@ impl Page {
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), editor_close: Rect::default(), editor_close_hover: false, editor_opener: None, filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
-            search_return: None, last_text: None };
+            search_return: None, last_text: None, footers: Vec::new(), footer_fit: Default::default(), footer_hold: Vec::new() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -1876,6 +1883,15 @@ impl Page {
         let tab = self.tab_id().to_string();
         let same_page = self.form_tab == Some(self.tab);
         rows.retain(|row| !row.kind.starts_with("wrapped-"));
+        // every form ends with one footer row: Cancel, then its commit (`footer`)
+        if !reflow {
+            let footers = footer::join(&mut rows);
+            if footers != self.footers {
+                self.footer_fit.decided.clear();
+                self.footer_fit.short.retain(|k| footers.iter().any(|f| f.commit == *k));
+            }
+            self.footers = footers;
+        }
         for layout in &self.wrapped {
             if let Some(i) = rows.iter().position(|row| self.wrap_key(row).as_deref() == Some(layout.key.as_str())) {
                 if rows[i].kind == "rule" {
@@ -2336,6 +2352,29 @@ impl Page {
         Ok(())
     }
 
+    /// The controls of action row `row`: an address's Edit, Primary pill and menu, the page's
+    /// own (`PageSpec::controls`), and a form's end, Cancel then its commit (`footer`), on every
+    /// page. None (`RowControls::new()`) for a plain action row.
+    pub(super) fn action_controls(&self, row: &SettingRow) -> RowControls {
+        let has = |f: &str| row.options.iter().any(|x| x == f);
+        let mut c = RowControls::new();
+        if row.kind == "account-card" {
+            c = account::card_controls(row);
+        } else if row.kind == "identity" {
+            c = c.button(row.text.clone());
+            if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
+            if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
+        }
+        if let Some(controls) = (self.spec().controls)(self, row) { c = controls; }
+        if let Some(controls) = self.footer_controls(row) { c = controls; }
+        if row.kind == "wrapped-ai-show" {
+            // the word follows the key above it however it was shown or hidden (this
+            // button, Ctrl+Shift+U, the keys hidden on a reload)
+            c = c.button(row.text.clone());
+        }
+        c
+    }
+
     /// What the inline form draws beyond its rows: each group's description under its heading,
     /// the theme as cards and the mail layout as previews (the mockups' appearance page).
     fn decorate(&mut self) {
@@ -2408,21 +2447,7 @@ impl Page {
             // rows have their mark taken off: marks are kept by
             // id through `set_rows`
             if matches!(control, Some(Row::Action { .. })) {
-                let has = |f: &str| row.options.iter().any(|x| x == f);
-                let mut c = RowControls::new();
-                if row.kind == "account-card" {
-                    c = account::card_controls(row);
-                } else if row.kind == "identity" {
-                    c = c.button(row.text.clone());
-                    if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
-                    if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
-                }
-                if let Some(controls) = (self.spec().controls)(self, row) { c = controls; }
-                if row.kind == "wrapped-ai-show" {
-                    // the word follows the key above it however it was shown or hidden (this
-                    // button, Ctrl+Shift+U, the keys hidden on a reload)
-                    c = c.button(row.text.clone());
-                }
+                let c = self.action_controls(row);
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
             if is_ai_model(&row.key) && row.kind == "text" {
@@ -2454,6 +2479,7 @@ impl Page {
             }
         }
         (self.spec().decorate)(self);
+        self.hold_footers();
         // a measured choice's presentation (`wrap_form_help`), on every page: segments while
         // they fit, else a drop-down (the toolkit would choose by its own threshold)
         for layout in self.wrapped.iter().filter(|layout| !layout.wrap_choice) {
@@ -2915,7 +2941,9 @@ impl Page {
                 let Some(key) = self.form_row_index(id).map(|i| self.rows[i].key.clone()) else { return Act::None };
                 let tab = self.tab_id().to_string();
                 self.flush_deferred();
-                if let Some(action) = self.calendar_action(&key, press.as_ref().map(|press| press.slot)) { return action; }
+                // a form's footer: its Cancel presses the Cancel's key, a held commit says why
+                if let Some(action) = self.footer_press(&key, press.as_ref().map(|press| press.slot)) { return action; }
+                if let Some(action) = self.calendar_action(&key) { return action; }
                 if tab == settings::page::VACATION && self.row_by_key(&tab, &key).is_some() {
                     if let Some(act) = self.vacation_action(&key, press) { return act; }
                 }
@@ -2994,6 +3022,8 @@ impl Page {
         if let Some(i) = self.rows.iter().position(|row| row.key == key) {
             let why = pending.text.trim().is_empty().then(|| "Enter a name to create it.".into());
             self.form.set_disabled(self.control_id(i), why);
+            // its footer's Cancel still answers: the reason is held for the commit (`footer`)
+            self.hold_footers();
         }
     }
 
@@ -4276,21 +4306,13 @@ impl Page {
             pal
         };
         self.layout_ai_split(body.w, m.text_scale);
-        if self.tab_id() == crate::settings::page::AI {
+        // AI Assistant's Save, under its form: the strip is kept here, the button placed once
+        // the form's column is known (below)
+        let ai_footer = (self.tab_id() == crate::settings::page::AI).then(|| {
             body.h = (body.h - AI_FOOTER).max(0.0);
             p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
-            // the pages' one button height, 8 px above and below
-            let rect = Rect::new(body.x, body.bottom() + (AI_FOOTER - rd::INLINE_BUTTON_H) / 2.0, 72.0, rd::INLINE_BUTTON_H);
-            self.ai_save = rect;
-            button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look { pressed: self.press.is(&SetHit::AiSave), ..Default::default() });
-            if self.kb && !self.find_focus && self.ai_form_has_focus() && self.form.focus_on_close() {
-                mdshared_ui::focus::draw_ring(p, pal, rect, 5.0);
-            }
-            if let Some((message, ok)) = self.ai_feedback.get(ai::SAVE) {
-                let ink = assistant_save_ink(pal, *ok);
-                p.text(Face::Ui, m.text, rect.right() + 12.0, rect.cy(), message, ink, (page.right() - rect.right() - 24.0).max(0.0));
-            }
-        }
+            (body.x, body.bottom())
+        });
         if self.ai_split.wide {
             // the tab strip and the connections beside their details take the wide column on
             // every tab; the forms under it the page's one column (below)
@@ -4316,6 +4338,7 @@ impl Page {
             self.fit_text_fields = fit_text_fields;
             if calendar { self.calendar_decorate(); }
         }
+        if let Some((left, top)) = ai_footer { self.draw_ai_save(p, pal, m, body, left, top); }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
         // move by the toolkit's own motion (`Form::draw_animated`)
         // named by the page and the filter: another page's rows at the same index start at rest
@@ -4329,6 +4352,7 @@ impl Page {
         style.dropdown_width = Some(dropdown_w);
         self.form.set_style(style);
         if vacation { self.vacation_layout(p, body, m.text); }
+        self.fit_footers(p, body);
         self.wrap_form_help(p, body, form_width, fit_text_fields, dropdown_w);
         if let Some((focus, scroll)) = restore {
             self.form.layout(p, body);
@@ -4475,6 +4499,29 @@ impl Page {
         row.kind == "select" && !row.options.is_empty()
             && !spec.own_choices.contains(&row.key.as_str())
             && !(self.tab_id() == settings::page::VACATION && vacation::draws_own_help(row))
+    }
+
+    /// AI Assistant's Save in the strip under its form (`top` its line, `left` the page body's
+    /// edge): the primary button at the right of the form's column, where every form's commit
+    /// is (`footer`), its words on how the save went to its left, never past the strip's start.
+    fn draw_ai_save(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, body: Rect, left: f32, top: f32) {
+        let w = button::width(p, "Save", button::Kind::Primary).max(72.0).round();
+        // the rows' right padding inside their box's 1 px edge (`Form`'s inline rows)
+        let right = body.x + self.form_width - 1.0 - mdshared_ui::settings::INLINE_ROW_PAD_X;
+        let x = (right - w).max(left).round();
+        // the pages' one button height, 8 px above and below
+        let rect = Rect::new(x, top + (AI_FOOTER - rd::INLINE_BUTTON_H) / 2.0, w, rd::INLINE_BUTTON_H);
+        self.ai_save = rect;
+        button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look { pressed: self.press.is(&SetHit::AiSave), ..Default::default() });
+        if self.kb && !self.find_focus && self.ai_form_has_focus() && self.form.focus_on_close() {
+            mdshared_ui::focus::draw_ring(p, pal, rect, 5.0);
+        }
+        if let Some((message, ok)) = self.ai_feedback.get(ai::SAVE) {
+            let ink = assistant_save_ink(pal, *ok);
+            let room = (rect.x - 12.0 - left).max(0.0);
+            let shown = p.measure(Face::Ui, m.text, message).ceil().min(room);
+            p.text(Face::Ui, m.text, rect.x - 12.0 - shown, rect.cy(), message, ink, room);
+        }
     }
 
     fn wrap_form_help(&mut self, p: &mut Painter, body: Rect, width: f32, fit_text_fields: bool, dropdown_w: f32) {

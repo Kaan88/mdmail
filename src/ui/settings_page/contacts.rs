@@ -360,6 +360,8 @@ impl Page {
             SAVE
         };
         out.push(row("button", key, title, help, button));
+        // the form ends with Cancel then its commit, in one row (`footer`)
+        out.push(super::footer::cancel_row(CANCEL));
         anchor != NEW_BOOK
     }
 
@@ -373,9 +375,6 @@ impl Page {
                 controls = controls.pill("Default");
             }
             return Some(controls);
-        }
-        if matches!(row.key.as_str(), SAVE | "server.book.create") {
-            return Some(controls.pill("Cancel").pill_pressable(true).button(row.text.clone()));
         }
         if row.key == CARDDAV {
             // its Advanced tag is the pages' own (`Page::draw_advanced_tag`), measured with the label
@@ -660,7 +659,6 @@ pub(super) fn decorate_action(form: &mut Form, id: u32, key: &str, saving: bool)
 pub(super) fn action(row: &SettingRow, press: Option<(Slot, Option<usize>)>) -> Act {
     let Some(press) = press else { return Act::None };
     match press {
-        (Slot::Pill, _) if matches!(row.key.as_str(), SAVE | "server.book.create") => Act::Button(CANCEL.into()),
         (Slot::More, Some(0)) if row.key.starts_with(CATEGORY) => {
             Act::Button(format!("{REMOVE_CATEGORY}{}", &row.key[CATEGORY.len()..]))
         }

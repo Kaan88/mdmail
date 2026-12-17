@@ -275,7 +275,7 @@ impl Page {
     /// A ⋯ menu item that is the page's own step rather than a row's button (a calendar's
     /// reminders, colour and order); `None` for a key the window presses as a button.
     pub(in crate::ui) fn row_menu_key(&mut self, key: &str) -> Option<Act> {
-        if key.starts_with(super::calendar::MENU_PREFIX) { return self.calendar_action(key, None); }
+        if key.starts_with(super::calendar::MENU_PREFIX) { return self.calendar_action(key); }
         None
     }
 

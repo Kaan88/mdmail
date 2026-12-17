@@ -429,8 +429,10 @@ impl Page {
             r.index = parent.and_then(|id| choices.iter().position(|(key, _)| key == id)).unwrap_or(0) as i32;
             r
         };
+        // the form ends with Cancel then its commit, in one row (`footer`)
         let save = |out: &mut Vec<_>, key, action| {
             out.push(row("button", key, "", "", action));
+            out.push(super::footer::cancel_row(CANCEL));
         };
         match editor {
             Editor::NewFolder { choices, parent, name, .. } => {
@@ -515,8 +517,6 @@ impl Page {
             FOLDER_CARD => RowControls::new().button(format!("{}  ▾", row.text)).more_items_full(more_items(row)),
             // a visible Edit and the ⋯ menu with the red Delete (Phase 3, M03: as Contacts' rows)
             TAG_CARD => RowControls::new().button("Edit").more_items_full(more_items(row)),
-            _ if matches!(row.key.as_str(), SAVE | "server.folder.create" | settings::TAG_NEW_CREATE)
-                && self.folders_view.editor.is_some() => RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true),
             _ => return None,
         };
         Some(controls)
@@ -531,7 +531,6 @@ impl Page {
             }
             return Some(Act::Button(row.key.clone()));
         }
-        if press.is_some_and(|p| p.slot == Slot::Pill) { return Some(Act::Button(CANCEL.into())); }
         // The legacy colour suffix is still used on search results.
         if self.folders_view.editor.is_some() && row.key.starts_with("tag.rename:") { return Some(Act::None); }
         None

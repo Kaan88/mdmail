@@ -232,9 +232,11 @@ pub(super) mod tests {
         editor.load();
         let keys = row_keys(&editor);
         for key in ["server.tpl.name", "server.tpl.category", "server.tpl.subject", "server.tpl.html", "server.tpl.body",
-            "server.tpl.to", "server.tpl.cc", "server.tpl.bcc", "server.tpl.fav", "server.tpl.create", "server.tpl.cancel"] {
+            "server.tpl.to", "server.tpl.cc", "server.tpl.bcc", "server.tpl.fav", "server.tpl.create"] {
             assert!(keys.contains(&key), "{key} is missing from the template form");
         }
+        // its Cancel is the Save row's footer (`footer`)
+        assert_eq!(editor.footer_of("server.tpl.create").map(|f| f.cancel.as_str()), Some(CANCEL));
         let category = editor.rows.iter().find(|r| r.key == "server.tpl.category").unwrap();
         assert_eq!(category.label, "Category (optional)");
         assert_eq!(editor.rows.iter().find(|r| r.key == "server.tpl.create").unwrap().text, "Save changes");

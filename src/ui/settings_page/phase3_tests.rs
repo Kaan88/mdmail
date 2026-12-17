@@ -921,3 +921,243 @@ fn n4_progress_words_of_deletes_copies_and_local_presses() {
     let answer = view.split("fn answer_settings_delete").nth(1).unwrap().split("fn contacts_settings_write").next().unwrap();
     assert!(answer.contains("JobWords::DELETE"), "a confirmed server delete says Deleting…");
 }
+
+/// A form that ends with its commit and its Cancel, as M04 opens it: its name, its page, its
+/// commit's key and its Cancel's key.
+struct EndedForm { name: &'static str, commit: &'static str, cancel: &'static str }
+
+/// Every Settings form that ends with Cancel and a commit (owner, 2026-12-17), from every page
+/// that has one: the inline editors (a folder, a tag, an address book, a calendar) and the
+/// forms of the server's settings.
+const ENDED_FORMS: [EndedForm; 13] = [
+    EndedForm { name: "address", commit: "server.ident.save", cancel: "server.ident.cancel" },
+    EndedForm { name: "app password", commit: "server.sec.app.create", cancel: "server.sec.app.cancel" },
+    EndedForm { name: "API key", commit: "server.sec.key.create", cancel: "server.sec.key.cancel" },
+    EndedForm { name: "masked address", commit: "server.masked.create", cancel: "server.masked.cancel" },
+    EndedForm { name: "password", commit: "server.sec.pw.change", cancel: "server.sec.pw.cancel" },
+    EndedForm { name: "two-step sign-in", commit: "server.sec.totp.confirm", cancel: "server.sec.totp.cancel" },
+    EndedForm { name: "encryption", commit: "server.sec.enc.enable", cancel: "server.sec.enc.cancel" },
+    EndedForm { name: "filter", commit: "server.rule.save", cancel: "server.rule.close" },
+    EndedForm { name: "template", commit: "server.tpl.create", cancel: "server.tpl.cancel" },
+    EndedForm { name: "folder", commit: "server.folder.create", cancel: folders::CANCEL },
+    EndedForm { name: "tag", commit: settings::TAG_NEW_CREATE, cancel: folders::CANCEL },
+    EndedForm { name: "address book", commit: "server.book.create", cancel: "contacts.manage.cancel" },
+    EndedForm { name: "calendar", commit: calendar::SAVE, cancel: calendar::CANCEL },
+];
+
+/// The page with form `name` open.
+fn open_ended_form(name: &str) -> Page {
+    let fixture = super::tests::white_boxes_fixture_page;
+    let srv = |p: &Page, key: &str| { crate::server_settings::button(key, p.srv.as_ref().unwrap()); };
+    let security = |key: &str| {
+        let p = fixture(settings::page::SECURITY);
+        {
+            let mut k = p.srv.as_ref().unwrap().lock().unwrap();
+            k.sec.api_keys_available = true;
+            k.sec.crypto_available = true;
+            k.sec.public_keys = vec![crate::security::PublicKey { id: "k1".into(), description: "Laptop".into(), expires_at: None, emails: vec![] }];
+            k.masked_state = 1;
+            k.masked_shown = true;
+        }
+        srv(&p, key);
+        p
+    };
+    let mut p = match name {
+        "address" => { let mut p = fixture(settings::page::ACCOUNT); srv(&p, "server.ident.new"); p.toggle_account_addresses(); p }
+        "app password" => security("server.sec.app.new"),
+        "API key" => security("server.sec.key.new"),
+        "masked address" => security("server.masked.new"),
+        "password" => security("server.sec.pw.open"),
+        "two-step sign-in" => security("server.sec.totp.start"),
+        "encryption" => security("server.sec.enc.pick:k1"),
+        "filter" => { let p = fixture(settings::page::FILTERS); srv(&p, "server.rule.new"); p }
+        "template" => { let p = super::composing::tests::page(); srv(&p, "server.tpl.new"); p }
+        "folder" => {
+            let mut p = fixture(settings::page::FOLDERS);
+            assert!(p.folders_editor(folders::Editor::NewFolder { choices: vec![], anchor: String::new(), parent: String::new(), name: String::new() }, folders::NEW_NAME));
+            p
+        }
+        "tag" => { let mut p = fixture(settings::page::FOLDERS); assert!(p.folders_editor(folders::Editor::NewTag, settings::TAG_NEW_NAME)); p }
+        "address book" => { let mut p = fixture(settings::page::CONTACTS); assert!(p.contacts_action("contacts.manage.newBook").is_ok()); p }
+        "calendar" => { let mut p = fixture(settings::page::CALENDAR); p.calendar_open(calendar::Editor::New, ""); p }
+        _ => unreachable!("{name}"),
+    };
+    p.load();
+    p
+}
+
+/// Types a name into a credential's form (its Create waits for one).
+fn name_credential(p: &mut Page, form: &EndedForm) {
+    if let Some(field) = form.commit.strip_suffix(".create").filter(|k| k.starts_with("server.sec.")) {
+        type_into(p, &format!("{field}.desc"), "Laptop");
+    }
+}
+
+/// Whether `rgb` is the palette's accent (the primary button's fill).
+fn is_accent(rgb: [u8; 3], accent: [u8; 3]) -> bool { (0..3).all(|c| rgb[c].abs_diff(accent[c]) <= 24) }
+
+/// The colour at window point `(x, y)` of `bmp`.
+fn pixel(bmp: &mdshared_text::Bitmap, x: f32, y: f32) -> [u8; 3] {
+    let i = (y as usize * bmp.width as usize + x as usize) * 4;
+    [bmp.pixels[i + 2], bmp.pixels[i + 1], bmp.pixels[i]]
+}
+
+/// M04 (owner, 2026-12-17): every Settings form ends with one row, Cancel then the primary Save
+/// or Create at its bottom right, both whole, in the real window, smallest and wide, light and
+/// dark, at 100% and 200% text. The keyboard goes Cancel then the commit (were they ever
+/// stacked, commit above Cancel, the Tab would still reach Cancel, the lower, first: allowed,
+/// but no form here stacks). Before, the inline editors had a Cancel pill before their Save, and
+/// the server forms a row of their own for Cancel under the commit.
+#[test]
+fn m04_every_form_ends_with_cancel_then_its_commit_at_the_bottom_right() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
+    for form in &ENDED_FORMS {
+        for (w, h) in super::window_tests::WINDOWS {
+            for dark in [false, true] {
+                for font in ["medium", "huge"] {
+                    let case = format!("{} {w}x{h} {font}{}", form.name, if dark { " dark" } else { "" });
+                    let m = super::window_tests::window_metrics(font);
+                    let pal = crate::ui::metrics::Colours::new(dark).pal;
+                    let mut p = open_ended_form(form.name);
+                    // a credential's Create waits for a name (drawn unavailable): give it one
+                    name_credential(&mut p, form);
+                    let mut bmp = super::window_tests::draw_in_window(&mut p, &mut gfx, w, h, dark, &m);
+                    let i = p.row_by_key(p.tab_id(), form.commit).unwrap_or_else(|| panic!("{case}: no {}", form.commit));
+                    super::window_tests::scroll_into_view(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+                    let i = p.row_by_key(p.tab_id(), form.commit).unwrap();
+                    // the Cancel row is gone: the commit's row is the form's end, with its footer
+                    assert!(p.rows.get(i + 1).is_none_or(|next| !footer::is_cancel(next)), "{case}: a Cancel row under the commit");
+                    assert_eq!(p.footer_of(form.commit).map(|f| f.cancel.as_str()), Some(form.cancel), "{case}");
+                    let controls = p.action_controls(&p.rows[i]);
+                    assert!(controls.is_footer() && controls.cancel_text() == Some("Cancel"), "{case}: {controls:?}");
+                    let fi = p.form_index(i).unwrap();
+                    let id = p.form.rows()[fi].id().unwrap();
+                    let row = p.form.rect_of_row(fi);
+                    let (cancel, commit) = (p.form.slot_rect(fi, Slot::Cancel), p.form.slot_rect(fi, Slot::Button));
+                    assert!(cancel.w > 0.0 && commit.w > 0.0, "{case}: {cancel:?} {commit:?}");
+                    // whole: side by side (or stacked). The one exception is a wide font at 200%
+                    // text in the smallest window (DejaVu Sans: "Cancel" and "Create" need 149 px
+                    // of a 145.5 px row): a footer row cannot be made taller to stack them
+                    // (`Form::footer_fits` is false), so the two fill the row, Cancel whole and the
+                    // commit a few px short of its padding, its caption still drawn whole (a
+                    // button cuts its words only past its own width) with 6 px or more each side
+                    let fits = p.form.footer_fits(id) || {
+                        let mut scratch = mdshared_text::Bitmap::new(1, 1);
+                        let mut painter = Painter::new(&mut scratch, &mut gfx, 1.0);
+                        painter.scale = p.zoom;
+                        let caption = controls.button_text().unwrap_or_default().to_owned();
+                        let text_w = painter.measure(Face::Semibold, mdshared_ui::controls::button::TEXT, &caption);
+                        let cancel_w = mdshared_ui::controls::button::width(&mut painter, "Cancel", mdshared_ui::controls::button::Kind::Secondary);
+                        font == "huge" && w == 520 && commit.w >= text_w + 12.0 && cancel.w >= cancel_w
+                    };
+                    assert!(fits, "{case}: a caption is cut ({:?}: {cancel:?} {commit:?} in {row:?})", p.rows[i].text);
+                    for (what, r) in [("Cancel", cancel), ("commit", commit)] {
+                        assert!(r.x >= row.x + pad - 0.5 && r.right() <= row.right() - pad + 0.5 && r.y >= row.y && r.bottom() <= row.bottom(),
+                            "{case}: {what} {r:?} outside its row {row:?}");
+                    }
+                    let (left, right) = p.form.column_rects();
+                    assert!([Some(left), right].into_iter().flatten().any(|c| row.x >= c.x && row.right() <= c.right()), "{case}: the row leaves its column");
+                    // the commit at the row's right padding; Cancel before it, or (stacked) under it
+                    assert!((commit.right() - (row.right() - pad)).abs() <= 0.5, "{case}: {commit:?} in {row:?}");
+                    if cancel.cy() == commit.cy() {
+                        assert!(cancel.right() < commit.x, "{case}: Cancel left of the commit");
+                    } else {
+                        assert!(cancel.y >= commit.bottom() && cancel.right() == commit.right(), "{case}: stacked, Cancel under the commit");
+                    }
+                    // the commit is the primary button, Cancel the secondary one
+                    let (c, k) = (p.window_rect(commit), p.window_rect(cancel));
+                    assert!(is_accent(pixel(&bmp, c.x + 4.0 * p.zoom, c.cy()), pal.accent), "{case}: the commit is the accent's fill");
+                    assert!(!is_accent(pixel(&bmp, k.x + 4.0 * p.zoom, k.cy()), pal.accent), "{case}: Cancel is not");
+                    // the keyboard: Cancel, then the commit
+                    assert!(p.form.focus_row(id), "{case}");
+                    assert_eq!(p.form.focus_slot(), Some((id, Slot::Cancel)), "{case}");
+                    for _ in 0..2 {
+                        if p.form.focus_slot() != Some((id, Slot::Cancel)) { break; }
+                        p.form.key(&KeyName::Tab, Mods::default(), None);
+                    }
+                    assert_eq!(p.form.focus_slot(), Some((id, Slot::Button)), "{case}: Tab goes from Cancel to the commit");
+                }
+            }
+        }
+    }
+}
+
+/// M04: the footer's Cancel presses its form's Cancel (asking first when something was typed,
+/// as the Cancel did), its commit the form's Save or Create, by the keyboard as by the pointer.
+#[test]
+fn m04_a_footers_cancel_and_commit_press_the_forms_own_keys() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let press = |p: &mut Page, gfx: &mut mdshared_ui::gfx::Gfx, key: &str, slot: Slot| -> Act {
+        super::window_tests::draw_in_window(p, gfx, 1280, 800, false, &Metrics::DEFAULT);
+        let fi = p.form_index(p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{key}: no row in {:?}", p.rows.iter().map(|r| &r.key).collect::<Vec<_>>()))).unwrap();
+        let id = p.form.rows()[fi].id().unwrap();
+        assert!(p.form.focus_row(id));
+        // Tab towards the commit, Shift+Tab back to Cancel (the keyboard may still be on the
+        // row's commit from an earlier press)
+        let back = Mods { shift: slot == Slot::Cancel, ..Default::default() };
+        for _ in 0..3 {
+            if p.form.focus_slot() == Some((id, slot)) { break; }
+            assert_eq!(p.form.focus_slot().map(|(row, _)| row), Some(id), "{key}: {slot:?} is a stop of its row");
+            p.form.key(&KeyName::Tab, back, None);
+        }
+        assert_eq!(p.form.focus_slot(), Some((id, slot)), "{key}");
+        let o = p.form.key(&KeyName::Enter, Mods::default(), None);
+        assert_eq!(o, Outcome::Action(id), "{key}");
+        p.outcome(o)
+    };
+    for form in &ENDED_FORMS {
+        let mut p = open_ended_form(form.name);
+        let act = press(&mut p, &mut gfx, form.commit, Slot::Cancel);
+        if form.name == "calendar" {
+            assert_eq!(act, Act::Redraw, "nothing typed: the editor closes");
+            assert!(!p.calendar_editing());
+        } else {
+            assert_eq!(act, Act::Button(form.cancel.into()), "{}: Cancel presses the form's Cancel", form.name);
+        }
+        let mut p = open_ended_form(form.name);
+        // a credential's Create waits for a name (it says so): give it one
+        name_credential(&mut p, form);
+        let act = press(&mut p, &mut gfx, form.commit, Slot::Button);
+        if form.name == "calendar" {
+            assert!(!matches!(act, Act::None | Act::Button(_)), "Create is the calendar's own save: {act:?}");
+        } else {
+            assert_eq!(act, Act::Button(form.commit.into()), "{}: the commit presses the form's Save", form.name);
+        }
+    }
+    // a typed calendar name: Cancel asks first, as Escape does
+    let mut p = open_ended_form("calendar");
+    let name = p.rows.iter().find(|r| r.kind == "text").map(|r| r.key.clone()).expect("the name field");
+    type_into(&mut p, &name, "Gym");
+    assert_eq!(press(&mut p, &mut gfx, calendar::SAVE, Slot::Cancel), Act::ReplaceInline(InlineEditorTarget::CloseCalendar));
+    // a credential without a name: its Create says why, its Cancel still answers
+    let mut p = open_ended_form("app password");
+    assert_eq!(press(&mut p, &mut gfx, "server.sec.app.create", Slot::Button), Act::Say("Enter a name to create it.".into()));
+    assert_eq!(press(&mut p, &mut gfx, "server.sec.app.create", Slot::Cancel), Act::Button("server.sec.app.cancel".into()));
+}
+
+/// M04: no Settings page keeps a Cancel pill beside a commit or a Cancel row under one: every
+/// page as it opens, and every form open.
+#[test]
+fn m04_no_page_keeps_a_cancel_pill_or_a_cancel_row_under_its_commit() {
+    let _scope = settings::CacheScope::new();
+    let check = |name: &str, p: &Page| {
+        for pair in p.rows.windows(2) {
+            assert!(!(pair[0].kind == "button" && footer::is_cancel(&pair[1])), "{name}: a Cancel row under {:?}", pair[0].key);
+        }
+        for row in p.rows.iter().filter(|r| form_row(0, r).is_some_and(|r| matches!(r, Row::Action { .. }))) {
+            assert_ne!(p.action_controls(row).pill_text(), Some("Cancel"), "{name}: a Cancel pill on {:?}", row.key);
+        }
+    };
+    for id in super::window_tests::all_pages() {
+        check(id, &super::tests::white_boxes_fixture_page(id));
+    }
+    for form in &ENDED_FORMS {
+        let p = open_ended_form(form.name);
+        check(form.name, &p);
+        let row = &p.rows[p.row_by_key(p.tab_id(), form.commit).unwrap_or_else(|| panic!("{}: no {}", form.name, form.commit))];
+        assert!(p.action_controls(row).is_footer(), "{}: its commit is the footer", form.name);
+    }
+}

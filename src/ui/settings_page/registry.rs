@@ -201,7 +201,6 @@ fn calendar_prepare(page: &mut Page, rows: &mut Vec<SettingRow>) { page.calendar
 fn security_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { let _ = page; security::controls(row) }
 fn contacts_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { page.contacts_controls(row) }
 fn folders_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { page.folder_controls(row) }
-fn calendar_controls(page: &Page, row: &SettingRow) -> Option<RowControls> { page.calendar_controls(row) }
 fn composing_controls(_: &Page, row: &SettingRow) -> Option<RowControls> { composing::controls(row) }
 
 fn security_decorate(page: &mut Page) { security::decorate(page); }
@@ -341,7 +340,7 @@ pub(super) const SPECS: &[PageSpec] = &[
         statement: Some((icons::CLOUD, "Recoverable items live in your mail server\u{2019}s archive.")), ..PLAIN },
     // a calendar's colour is its swatches
     PageSpec { id: settings::page::CALENDAR, keeps_focus: true, inline: Some(&CALENDAR_INLINE), subtitle: "Views, working days, invitations, calendars and tasks.", icon: icons::CALENDAR, advanced: calendar::advanced, icons: CALENDAR_ICONS,
-        own_choices: &[calendar::COLOR], prepare: calendar_prepare, controls: calendar_controls,
+        own_choices: &[calendar::COLOR], prepare: calendar_prepare,
         decorate: calendar_decorate, draw: calendar_draw, ..PLAIN },
     PageSpec { id: settings::page::CONTACTS, inline: Some(&CONTACTS_INLINE), subtitle: "Address books, contact order, and vCard import and export.", icon: icons::CONTACTS, advanced: contacts_advanced, icons: CONTACTS_ICONS,
         controls: contacts_controls, decorate: contacts_decorate, ..PLAIN },

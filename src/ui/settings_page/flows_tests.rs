@@ -94,7 +94,7 @@ fn h01_escape_on_a_changed_folder_and_cancel_or_escape_on_a_changed_calendar_ask
     assert_eq!(p.calendar_open(calendar::Editor::Edit, "a"), Act::Redraw);
     let i = p.row_by_key(settings::page::CALENDAR, "server.cal.rename:a").expect("the name field");
     p.apply(p.control_id(i), FormValue::Text("Home".into()));
-    assert_eq!(p.calendar_action(calendar::SAVE, Some(Slot::Pill)), Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar)));
+    assert_eq!(p.calendar_action(calendar::CANCEL), Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar)));
     assert!(p.calendar_draft_dirty(), "asking keeps the name");
     assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::ReplaceInline(InlineEditorTarget::CloseCalendar));
     assert!(p.editor_dirty(&InlineEditorTarget::CloseCalendar));
@@ -272,7 +272,7 @@ fn h05_a_search_shows_tags_and_calendars_with_the_normal_editor_and_returns_afte
     assert!(new.len() == 1 && new[0].kind == "button" && new[0].text == "New calendar", "{new:?}");
     let i = p.row_by_key(settings::page::CALENDAR, "server.cal.create").unwrap();
     assert_eq!(p.open_lines(i), Act::None);
-    assert_eq!(p.calendar_action("server.cal.create", None), Some(Act::Redraw));
+    assert_eq!(p.calendar_action("server.cal.create"), Some(Act::Redraw));
     assert!(p.query.is_empty(), "the editor shows on the page itself");
     assert_eq!(p.calendar_cancel_editor(), Act::Redraw);
     assert_eq!(p.query, "your calendars");
@@ -425,13 +425,13 @@ fn r2_r3_calendar_results_open_the_editor_again_and_colours_go_through_it() {
     assert!(p.rows.iter().any(|r| r.key == "calendar.colour:b" && r.kind == "button"));
     assert!(!p.rows.iter().any(|r| r.key == "calset:b" && r.kind == "button"), "the Edit result has its own key");
     // edit, type, search again: the same Edit brings the editor (and its draft) back
-    assert_eq!(p.calendar_action("calendar.edit:b", None), Some(Act::Redraw));
+    assert_eq!(p.calendar_action("calendar.edit:b"), Some(Act::Redraw));
     let i = p.row_by_key(settings::page::CALENDAR, "server.cal.rename:b").unwrap();
     p.apply(p.control_id(i), FormValue::Text("Family birthdays".into()));
     p.find.field_mut().set_text("calendar");
     p.search("calendar");
     assert!(p.row_by_key(settings::page::CALENDAR, "server.cal.rename:b").is_none(), "the results hide it");
-    assert_eq!(p.calendar_action("calendar.edit:b", None), Some(Act::Redraw));
+    assert_eq!(p.calendar_action("calendar.edit:b"), Some(Act::Redraw));
     assert!(p.query.is_empty(), "the search went");
     assert!(p.row_by_key(settings::page::CALENDAR, "server.cal.rename:b").is_some() && p.calendar_draft_dirty(), "the draft shows");
     // a colour picked from a stray chooser opens the colour editor, it writes nothing

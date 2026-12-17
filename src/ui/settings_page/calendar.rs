@@ -15,6 +15,8 @@ pub(super) const NEW: &str = "calendar.new";
 pub(in crate::ui) const MORE: &str = "calendar.more:";
 const DAYS: &str = "calendar.working-days";
 pub(super) const SAVE: &str = "calendar.save";
+/// The editor's Cancel: its footer's Cancel (`footer`), asking first when the editor changed.
+pub(super) const CANCEL: &str = "calendar.cancel";
 pub(super) const COLOR: &str = "calendar.draft.color";
 const HEX: &str = "calendar.draft.hex";
 const NAME: &str = "server.cal.newname";
@@ -600,6 +602,8 @@ impl View {
             _ => "Save",
         };
         out.push(button(SAVE, "", "", action));
+        // the form ends with Cancel then its Save, in one row (`footer`)
+        out.push(super::footer::cancel_row(CANCEL));
     }
 }
 
@@ -795,7 +799,7 @@ impl Page {
         Some(Act::Redraw)
     }
 
-    pub(super) fn calendar_action(&mut self, key: &str, slot: Option<Slot>) -> Option<Act> {
+    pub(super) fn calendar_action(&mut self, key: &str) -> Option<Act> {
         if self.tab_id() != settings::page::CALENDAR {
             return None;
         }
@@ -816,14 +820,15 @@ impl Page {
             };
             return Some(self.calendar_activate(Hit { row, action }));
         }
-        if key == SAVE {
+        if key == CANCEL {
             // Cancel on a changed calendar asks as Escape does (Save / Discard / Cancel)
-            if slot == Some(Slot::Pill) && self.calendar_draft_dirty() {
+            if self.calendar_draft_dirty() {
                 self.flush_deferred();
                 return Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar));
             }
-            return Some(if slot == Some(Slot::Pill) { self.calendar_cancel_editor() } else { self.calendar_save() });
+            return Some(self.calendar_cancel_editor());
         }
+        if key == SAVE { return Some(self.calendar_save()); }
         if let Some(group) = key.strip_prefix("calendar.add-alert:").and_then(|s| s.parse::<usize>().ok()) {
             if self.calendar.saving.is_some() {
                 return Some(Act::Redraw);
@@ -1131,9 +1136,6 @@ impl Page {
         None
     }
 
-    pub(super) fn calendar_controls(&self, row: &SettingRow) -> Option<RowControls> {
-        (row.key == SAVE).then(|| RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true))
-    }
 
     pub(super) fn calendar_decorate(&mut self) {
         let Some(row) = self.rows.iter().position(|r| r.key == COLOR) else {
@@ -1615,7 +1617,7 @@ mod tests {
         }
         // Delete is the shared dialog's: the row's press only names the key, the page keeps its rows
         let rows = page.rows.len();
-        assert_eq!(page.calendar_action("server.cal.delete:b", None), Some(Act::Button("server.cal.delete:b".into())));
+        assert_eq!(page.calendar_action("server.cal.delete:b"), Some(Act::Button("server.cal.delete:b".into())));
         assert_eq!(page.rows.len(), rows);
         assert!(page.calendar.panel.is_none(), "no inline question");
         assert!(page.delete_question("server.cal.delete:a", false).is_none(), "the default calendar is not deleted");
@@ -1737,9 +1739,9 @@ mod tests {
             assert!(page.row_by_key("calendar", key).is_some(), "{query}: {key}");
         }
         page.server_ready = false;
-        assert_eq!(page.calendar_action("calendar.reminders:a", None), Some(Act::Say(SERVER_WAIT.into())));
+        assert_eq!(page.calendar_action("calendar.reminders:a"), Some(Act::Say(SERVER_WAIT.into())));
         page.server_ready = true;
-        assert_eq!(page.calendar_action("calendar.reminders:a", None), Some(Act::Redraw));
+        assert_eq!(page.calendar_action("calendar.reminders:a"), Some(Act::Redraw));
         assert!(page.query.is_empty() && !page.rows.iter().any(advanced));
         assert!(page.row_by_key("calendar", "calendar.add-alert:0").is_some());
     }
@@ -1752,7 +1754,7 @@ mod tests {
         assert_eq!(page.calendar_save(), Act::Redraw);
         assert!(page.calendar.panel.is_none());
         page.calendar_open(Editor::Reminders, "a");
-        page.calendar_action("calendar.add-alert:0", None);
+        page.calendar_action("calendar.add-alert:0");
         page.apply(control(&page, "calendar.alert:0:keep"), FormValue::Choice(1));
         let Act::CalendarSave(key, data) = page.calendar_save() else {
             panic!("timed write");
