@@ -1149,6 +1149,34 @@ impl Shell {
         true
     }
 
+    /// A press that needs consent but deletes nothing asks the careful question first (Cancel
+    /// first and focused), never a second, timed press. `true` when asked.
+    pub(super) fn ask_settings_confirm(&mut self, key: &str) -> bool {
+        let Some(what) = key.strip_prefix("server.sec.") else { return false };
+        let Some(cache) = self.settings_page.as_ref().and_then(|p| p.srv.clone()) else { return false };
+        let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((title, body, action)) = crate::security::confirm_prompt(&k.sec, what) else { return false };
+        let epoch = k.sec.epoch;
+        drop(k);
+        self.ask_open(super::folder_menu::Ask::SettingsConfirm { key: key.into(), title: title.into(), body: body.into(), action, epoch });
+        true
+    }
+
+    /// The careful question's answer: the press runs once, for the account it was asked on.
+    pub(super) fn settings_confirmed(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64) {
+        let job = self.settings_page.as_ref().filter(|_| self.view == RailItem::Settings).and_then(|p| p.srv.as_ref()).and_then(|cache| {
+            let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if k.sec.epoch != epoch { return None; }
+            crate::security::confirmed_button(&mut k.sec, key.strip_prefix("server.sec.")?)
+        });
+        match job {
+            Some(job) => self.settings_server_job(job, None, None),
+            None => self.status = "The settings changed. Check the item and try again.".as_warning(),
+        }
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        cx.request_redraw_all();
+    }
+
     /// The delete dialog's answer (its Delete or Remove): the page's write for `key`, when the
     /// account and the item are still the ones asked about.
     pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, state: Option<String>) {
@@ -1320,7 +1348,7 @@ impl Shell {
     }
 
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
-        if self.ask_settings_delete(key) { cx.request_redraw_all(); return; }
+        if self.ask_settings_delete(key) || self.ask_settings_confirm(key) { cx.request_redraw_all(); return; }
         if self.folders_page_button(cx, key) { return; }
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }

@@ -470,9 +470,8 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
                     let at = k.masked_domains.iter().position(|d| *d == k.masked_domain).map_or(0, |i| i + 1);
                     out.push(sel("server.masked.newdomain", "Domain", &opts, at as i32));
                 }
-                let confirm = k.confirm_delete == "masked:create";
-                out.push(row("button", "server.masked.create", "", if confirm { "Mail sent to this new address will be delivered to your account." } else { "" },
-                    if confirm { "Confirm masked address creation" } else { "Create masked address" }, false));
+                // one press creates, as a folder's Create does
+                out.push(row("button", "server.masked.create", "", "Mail sent to this new address will be delivered to your account.", "Create masked address", false));
                 out.push(row("button", "server.masked.cancel", "", "", "Cancel", false));
             }
         }
@@ -1846,10 +1845,6 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         let (desc, site, domain) = {
             let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
             if k.masked_no_create || k.masked_busy { return Some(None); }
-            if k.confirm_delete != "masked:create" {
-                k.confirm_delete = "masked:create".into();
-                return Some(noop());
-            }
             k.confirm_delete.clear();
             (k.masked_new_desc.clone(), k.masked_new_site.clone(), k.masked_domain.clone())
         };
@@ -3053,13 +3048,11 @@ mod tests {
         let cache: Shared = Arc::new(Mutex::new(Cache { masked_state: 1, masked_shown: true, ..Cache::default() }));
         assert!(keys(&masked_rows(&cache.lock().unwrap())).iter().any(|row| row.ends_with("New masked address")));
         assert!(button("server.masked.new", &cache).is_none());
-        assert!(button("server.masked.create", &cache).is_some());
-        assert!(!cache.lock().unwrap().masked_busy);
-        assert!(keys(&masked_rows(&cache.lock().unwrap())).iter().any(|row| row.ends_with("Confirm masked address creation")));
+        // one press creates (M17): no "Confirm masked address creation" step
+        assert!(keys(&masked_rows(&cache.lock().unwrap())).iter().any(|row| row.ends_with("=Create masked address")));
+        assert!(!keys(&masked_rows(&cache.lock().unwrap())).iter().any(|row| row.contains("Confirm")));
         edit("server.masked.newsite", &json!("shop.example"), &cache);
         assert!(cache.lock().unwrap().confirm_delete.is_empty());
-        assert!(button("server.masked.create", &cache).is_some());
-        assert!(!cache.lock().unwrap().masked_busy);
         // the job, held until it runs: on its way
         let create = button("server.masked.create", &cache).expect("the create job");
         assert!(cache.lock().unwrap().masked_busy);

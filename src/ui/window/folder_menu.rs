@@ -105,6 +105,9 @@ pub enum Ask {
     /// state, a folder's subtree, a category's contacts), checked again on the answer.
     SettingsDelete { key: String, title: String, body: String, verb: &'static str, epoch: u64, state: Option<String> },
     SettingsReset,
+    /// A Settings press that needs consent but deletes nothing (encryption at rest on or off):
+    /// the careful question, Cancel first and focused, as Troubleshooting's Reset.
+    SettingsConfirm { key: String, title: String, body: String, action: &'static str, epoch: u64 },
     /// Cancelling the held send of list row `row` (its `submission`).
     CancelSend { row: String, submission: String },
     A11yReset,
@@ -188,7 +191,7 @@ impl Ask {
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } | Ask::RetryForward { .. } => Plain,
             Ask::RemoveLogin { sign_out: true, .. } | Ask::MergeContacts { .. } | Ask::EditableDraftCopy(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
-            | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
+            | Ask::SettingsReset | Ask::SettingsConfirm { .. } | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
             | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } | Ask::MarkRead { .. } => Careful,
         }
     }
@@ -1166,6 +1169,7 @@ impl Shell {
             Ask::SettingsDelete { title, body, verb, .. } => (title.clone(), body.clone(), verb),
             Ask::ClaudeExecutable(path) => ("Approve this Claude executable?".into(),
                 format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
+            Ask::SettingsConfirm { title, body, action, .. } => (title.clone(), body.clone(), action),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "This restores the defaults and turns Settings sync back on. Other devices can receive the defaults on their next sync.".into(), "Reset"),
             Ask::A11yReset => ("Reset accessibility settings?".into(),
@@ -1376,6 +1380,7 @@ impl Shell {
             Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
             Ask::SettingsDelete { key, epoch, state, .. } => self.settings_delete(cx, &key, epoch, state),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::SettingsConfirm { key, epoch, .. } => self.settings_confirmed(cx, &key, epoch),
             Ask::A11yReset => self.a11y_reset(cx),
             Ask::SettingsImport => self.settings_import(cx),
             Ask::DeviceSyncReupload => crate::device_sync::reupload(),
@@ -2238,6 +2243,7 @@ mod careful_tests {
             (Ask::LoseSettings { login: login(), count: 1, sign_out: true }, Tone::Careful),
             (Ask::settings_delete("k".into(), "Delete this rule?".into(), "It goes.", 0, None), Tone::Destructive),
             (Ask::SettingsReset, Tone::Careful),
+            (Ask::SettingsConfirm { key: "server.sec.enc.disable".into(), title: "Turn off?".into(), body: String::new(), action: "Turn off", epoch: 0 }, Tone::Careful),
             (Ask::CancelSend { row: "r".into(), submission: "s".into() }, Tone::Careful),
             (Ask::A11yReset, Tone::Careful),
             (Ask::SettingsImport, Tone::Plain),

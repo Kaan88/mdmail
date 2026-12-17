@@ -580,9 +580,8 @@ fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
             out.push(row("value", "server.sec.permission-warning", "This sign-in may limit AI and archive permissions.",
                 "For full access, set up your own sign-in client above and sign in again.", "", false));
         }
-        let create = format!("server.sec.{p}.create");
-        let label = if st.confirm == create { "Confirm creation" } else { "Create" };
-        out.push(row("button", &create, "", "", label, false));
+        // one press creates, as a folder's Create does (no second, timed press)
+        out.push(row("button", &format!("server.sec.{p}.create"), "", "", "Create", false));
         out.push(row("button", &format!("server.sec.{p}.cancel"), "", "", "Cancel", false));
     }
     if let Some(sh) = st.shown.as_ref().filter(|x| x.kind == kind) {
@@ -700,8 +699,8 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
     let algo = ALGOS.iter().find(|a| a.0 == enc.kind).map(|a| a.1).unwrap_or(&enc.kind);
     out.push(row("value", "", if enc.enabled() { "Encryption is on" } else { "Encryption is off" }, "", if enc.enabled() { algo } else { "Disabled" }, false));
     if enc.enabled() {
-        let key = if st.confirm == "server.sec.enc.disable" { "Click again to turn off" } else { "Turn off encryption" };
-        out.push(row("button", "server.sec.enc.disable", "", "New mail is stored without encryption from then on.", key, false));
+        // asked with the window's careful question (`confirm_prompt`)
+        out.push(row("button", "server.sec.enc.disable", "", "New mail is stored without encryption from then on.", "Turn off encryption\u{2026}", false));
     }
     out.push(row("section", "", "Public keys", "", "", false));
     if st.public_keys.is_empty() { out.push(row("value", "", "No public keys yet.", "", "", false)); }
@@ -724,13 +723,12 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
         out.push(row("section", "", "Turn on encryption with this key", "", "", false));
         out.push(row("toggle", "server.sec.enc.append", "Encrypt new emails on upload", "", "", st.enc_append));
         out.push(row("toggle", "server.sec.enc.spam", "Allow spam training before encrypting emails", "", "", st.enc_spam));
-        out.push(row("button", "server.sec.enc.enable", "", "", if st.confirm == "server.sec.enc.enable" { "Click again to turn on" } else { "Turn on" }, false));
+        out.push(row("button", "server.sec.enc.enable", "", "", "Turn on\u{2026}", false));
         out.push(row("button", "server.sec.enc.cancel", "", "", "Cancel", false));
     }
     out.push(row("text", "server.sec.pk.desc", "Public key name", "e.g. My Key", &st.pk_desc, false));
     out.push(row("textarea", "server.sec.pk.key", "Public key (S/MIME or PGP, ASCII-armored)", "Paste the public key here.", &st.pk_key, false));
-    let label = if st.confirm == "server.sec.pk.add" { "Confirm addition" } else { "Add public key" };
-    out.push(row("button", "server.sec.pk.add", "", "", label, false));
+    out.push(row("button", "server.sec.pk.add", "", "", "Add public key", false));
 }
 
 // ---------------------------------------------------------------- edits and buttons
@@ -962,7 +960,7 @@ pub fn classify_session(header_pass: &str, typed_current: &str, otp_on: bool) ->
 /// The message when the key was in use: encryption is already off, the key is still there.
 pub fn key_not_deleted(err: &str) -> String { format!("Encryption was turned off, but the key was not deleted: {err}") }
 
-const ENCRYPT_WARNING: &str = "You will lose access to the contents of new encrypted mail without your private key. mdmail cannot decrypt message content. Keep your key to read that mail in a compatible app. Turning this off does not decrypt mail already stored. Press the button again to turn encryption on.";
+const ENCRYPT_WARNING: &str = "You will lose access to the contents of new encrypted mail without your private key. mdmail cannot decrypt message content. Keep your key to read that mail in a compatible app. Turning this off does not decrypt mail already stored.";
 
 /// Buttons that only change which part of the page is open.
 pub fn disclosure(st: &mut State, action: &str) -> bool {
@@ -1021,10 +1019,21 @@ pub fn delete_prompt(st: &State, what: &str) -> Option<(&'static str, String, &'
         if used { "Encryption at rest is turned off first: new mail is stored without encryption." } else { "Mail already stored stays as it is." }))
 }
 
-/// A delete the shared dialog has asked about: its Delete is the confirmation, so the press
-/// runs at once (no second press).
+/// The careful question (Cancel first and focused, as Troubleshooting's Reset) a press that is
+/// not a delete but needs consent asks first: title, what it does, the action's words.
+pub fn confirm_prompt(st: &State, what: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match what {
+        "enc.enable" if st.enc_pick.is_some() => Some(("Turn on encryption at rest?", ENCRYPT_WARNING, "Turn on")),
+        "enc.disable" if st.encryption.enabled() => Some(("Turn off encryption at rest?",
+            "New mail is stored without encryption from then on. Mail already stored stays encrypted.", "Turn off")),
+        _ => None,
+    }
+}
+
+/// A delete or a careful press the window's dialog has asked about: its answer is the
+/// confirmation, so the press runs at once (no second press).
 pub fn confirmed_button(st: &mut State, what: &str) -> Option<Job> {
-    delete_prompt(st, what)?;
+    if delete_prompt(st, what).is_none() && confirm_prompt(st, what).is_none() { return None; }
     let now = std::time::Instant::now();
     st.confirm = format!("server.sec.{what}");
     st.confirm_at = now.checked_sub(CONFIRM_DELAY);
@@ -1138,7 +1147,6 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             let expires_at = match expiry_from_date(exp) { Ok(e) => e, Err(e) => return refuse(st, &e) };
             let input = CredentialInput { description: desc.trim().to_string(), expires_at, allowed_ips: parse_ip_list(ips) };
             if kind == Kind::ApiKey && !st.api_keys_available { return None; }
-            if !confirmed { arm(st); return noop(); }
             run(st, move |c| {
                 let r = send(c, create_credential_calls(&c.account, kind, &input)).map_err(credential_creation_error)?;
                 let (_id, secret) = parse_created_credential(&r, kind)?;
@@ -1191,7 +1199,6 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 return refuse(st, "This text contains a private key. Paste only your public key.");
             }
             if st.pk_desc.trim().is_empty() || st.pk_key.trim().is_empty() { return refuse(st, "Give the key a name and paste the public key."); }
-            if !confirmed { arm(st); return noop(); }
             let (d, key) = (st.pk_desc.trim().to_string(), st.pk_key.trim().to_string());
             run(st, move |c| {
                 let r = send(c, create_public_key_calls(&c.account, &d, &key))?;
@@ -1218,7 +1225,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
         "enc.cancel" => { st.enc_pick = None; noop() }
         "enc.enable" => {
             let key = st.enc_pick.clone()?;
-            if !confirmed { arm(st); st.status = ENCRYPT_WARNING.into(); return noop(); }
+            if !confirmed { arm(st); return noop(); }
             let (a, sp) = (st.enc_append, st.enc_spam);
             run(st, move |c| {
                 enable_encryption(c, &key, a, sp)?;
@@ -1612,10 +1619,11 @@ mod tests {
     fn one_server_job_at_a_time() {
         let mut st = page();
         edit(&mut st, "app.desc", &json!("Phone"));
-        let first = std::time::Instant::now();
-        assert!(button_at(&mut st, "app.create", first).is_some());
-        assert!(!st.busy);
-        assert!(button_at(&mut st, "app.create", first + CONFIRM_DELAY).is_some());
+        // one press creates (M17: no second, timed press, as a folder's Create)
+        assert_eq!(rows(&st).unwrap().iter().find(|x| x.key == "server.sec.app.create").map(|x| x.text.as_str()), None);
+        st.app_form.open = true;
+        assert_eq!(rows(&st).unwrap().iter().find(|x| x.key == "server.sec.app.create").unwrap().text.as_str(), "Create");
+        assert!(button(&mut st, "app.create").is_some());
         assert!(st.busy);
         // a double click: the second press only says to wait
         assert!(button(&mut st, "app.create").is_some());
@@ -1675,16 +1683,21 @@ mod tests {
     }
 
     #[test]
-    fn turning_encryption_on_warns_and_needs_a_second_press() {
+    fn turning_encryption_on_is_asked_by_the_careful_question() {
         let mut st = page();
         st.enc_pick = Some("k1".into());
-        let t0 = std::time::Instant::now();
-        assert!(button_at(&mut st, "enc.enable", t0).is_some());
-        assert!(!st.busy);
-        assert!(st.status.contains("private key") && st.status.contains("cannot decrypt message content"));
+        // the row opens the question (an ellipsis); the question warns, Cancel first
         let r = rows(&st).unwrap();
-        assert_eq!(r.iter().find(|x| x.key == "server.sec.enc.enable").unwrap().text.as_str(), "Click again to turn on");
-        assert!(button_at(&mut st, "enc.enable", t0 + std::time::Duration::from_millis(700)).is_some());
+        assert_eq!(r.iter().find(|x| x.key == "server.sec.enc.enable").unwrap().text.as_str(), "Turn on\u{2026}");
+        let (title, body, action) = confirm_prompt(&st, "enc.enable").unwrap();
+        assert_eq!((title, action), ("Turn on encryption at rest?", "Turn on"));
+        assert!(body.contains("private key") && body.contains("cannot decrypt message content"));
+        assert!(!body.contains("again"), "no second press is asked for");
+        assert!(confirm_prompt(&st, "enc.disable").is_none(), "off already: nothing to turn off");
+        // a direct press still never starts it alone; the question's answer does, once
+        assert!(button(&mut st, "enc.enable").is_some());
+        assert!(!st.busy);
+        assert!(confirmed_button(&mut st, "enc.enable").is_some());
         assert!(st.busy);
     }
 
