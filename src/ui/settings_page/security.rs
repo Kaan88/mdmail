@@ -185,8 +185,9 @@ pub(super) fn draw_details(page: &Page, p: &mut Painter, pal: &Palette, body: Re
                     p.fill(Rect::new(cancel.right(), commit.y, commit.x - cancel.right(), commit.h), fill);
                 }
                 if let Some(reason) = page.footer_held(&data.key) {
+                    // the reason where it fits whole (pressing Create says it too)
                     let w = (cancel.x.min(commit.x) - x - 7.0).max(0.0);
-                    p.text(Face::Ui, 11.5, x, row.cy(), reason, pal.muted, w);
+                    if p.measure(Face::Ui, 11.5, reason) <= w { p.text(Face::Ui, 11.5, x, row.cy(), reason, pal.muted, w); }
                     let caption = super::footer::short_caption(&data.text).filter(|_| page.footer_short(&data.key)).unwrap_or(&data.text);
                     button::draw(p, pal, commit, caption, button::Kind::Primary, button::Look {
                         disabled: true, focused: page.kb && page.form.focus_slot() == Some((id, Slot::Button)), ..Default::default()

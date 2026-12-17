@@ -2270,6 +2270,27 @@ fn render_phase3_pages() {
         paint_in_window(&mut page, &mut bmp, &mut gfx, 1280, 2400, &crate::ui::metrics::Colours::new(false).pal, &m);
         crate::ui::shot::write_png(&out.join(format!("p3e-{name}.png")), 1280, 2400, &bmp.pixels).unwrap();
     }
+    // AI Assistant's Save at the right of its form's column, its words to its left (M04)
+    for (w, h, font) in [(1280u32, 800u32, "medium"), (520, 480, "huge")] {
+        let mut page = ai_connections_page();
+        page.ai_feedback.insert(ai::SAVE.into(), ("Address changed. Re-enter the API key for this address.".into(), None));
+        let bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &window_metrics(font));
+        crate::ui::shot::write_png(&out.join(format!("p3f-ai-{w}-{font}.png")), w, h, &bmp.pixels).unwrap();
+    }
+    // every form's end (M04): its footer in view, wide and in the smallest window at 200% text
+    for form in &super::phase3_tests::ENDED_FORMS {
+        for (w, h, font, dark) in [(1280u32, 800u32, "medium", false), (520, 480, "huge", false), (520, 480, "huge", true)] {
+            let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut page = super::phase3_tests::open_ended_form(form.name);
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
+            if let Some(i) = page.row_by_key(page.tab_id(), form.commit) {
+                scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
+            }
+            let name = form.name.replace(' ', "-");
+            crate::ui::shot::write_png(&out.join(format!("p3f-{name}-{w}-{font}{}.png", if dark { "-dark" } else { "" })), w, h, &bmp.pixels).unwrap();
+        }
+    }
 }
 
 /// Phase 3 (owner, 2026-12-16): the filters sit in one white box with a 1 px line between them,

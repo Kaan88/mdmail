@@ -924,12 +924,12 @@ fn n4_progress_words_of_deletes_copies_and_local_presses() {
 
 /// A form that ends with its commit and its Cancel, as M04 opens it: its name, its page, its
 /// commit's key and its Cancel's key.
-struct EndedForm { name: &'static str, commit: &'static str, cancel: &'static str }
+pub(super) struct EndedForm { pub name: &'static str, pub commit: &'static str, pub cancel: &'static str }
 
 /// Every Settings form that ends with Cancel and a commit (owner, 2026-12-17), from every page
 /// that has one: the inline editors (a folder, a tag, an address book, a calendar) and the
 /// forms of the server's settings.
-const ENDED_FORMS: [EndedForm; 13] = [
+pub(super) const ENDED_FORMS: [EndedForm; 13] = [
     EndedForm { name: "address", commit: "server.ident.save", cancel: "server.ident.cancel" },
     EndedForm { name: "app password", commit: "server.sec.app.create", cancel: "server.sec.app.cancel" },
     EndedForm { name: "API key", commit: "server.sec.key.create", cancel: "server.sec.key.cancel" },
@@ -946,7 +946,7 @@ const ENDED_FORMS: [EndedForm; 13] = [
 ];
 
 /// The page with form `name` open.
-fn open_ended_form(name: &str) -> Page {
+pub(super) fn open_ended_form(name: &str) -> Page {
     let fixture = super::tests::white_boxes_fixture_page;
     let srv = |p: &Page, key: &str| { crate::server_settings::button(key, p.srv.as_ref().unwrap()); };
     let security = |key: &str| {
@@ -1159,5 +1159,41 @@ fn m04_no_page_keeps_a_cancel_pill_or_a_cancel_row_under_its_commit() {
         check(form.name, &p);
         let row = &p.rows[p.row_by_key(p.tab_id(), form.commit).unwrap_or_else(|| panic!("{}: no {}", form.name, form.commit))];
         assert!(p.action_controls(row).is_footer(), "{}: its commit is the footer", form.name);
+    }
+}
+
+/// M04: AI Assistant's Save, its form's one commit (it has no Cancel), stands where every form's
+/// commit does, at the right of the form's column, the primary button, with how the save went
+/// to its left (it used to stand at the left, its words running on to its right).
+#[test]
+fn m04_ai_assistants_save_is_at_the_right_of_its_forms_column() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    for (w, h) in super::window_tests::WINDOWS {
+        for font in ["medium", "huge"] {
+            let case = format!("{w}x{h} {font}");
+            let m = super::window_tests::window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(false).pal;
+            let mut p = super::tests::white_boxes_fixture_page(settings::page::AI);
+            p.ai_feedback.insert(ai::SAVE.into(), ("Saved.".into(), Some(true)));
+            let bmp = super::window_tests::draw_in_window(&mut p, &mut gfx, w, h, false, &m);
+            let save = p.ai_save;
+            let column = p.form.column_rect();
+            assert!(save.w > 0.0 && column.w > 0.0, "{case}");
+            // the rows' right padding inside their box's edge
+            let right = column.right() - 1.0 - mdshared_ui::settings::INLINE_ROW_PAD_X;
+            assert!((save.right() - right).abs() <= 1.0, "{case}: {save:?} in {column:?}");
+            assert!(save.x >= column.x, "{case}");
+            let s = p.window_rect(save);
+            assert!(is_accent(pixel(&bmp, s.x + 4.0 * p.zoom, s.cy()), pal.accent), "{case}: the primary button");
+            // the words are to its left: the strip right of it is the page's
+            let after = Rect::new(s.right() + 2.0, s.y, (w as f32 - s.right() - 4.0).max(0.0), s.h);
+            let page = pixel(&bmp, after.right() - 1.0, after.cy());
+            for x in (after.x as u32..after.right() as u32).step_by(3) {
+                assert_eq!(pixel(&bmp, x as f32, s.cy()), page, "{case}: nothing drawn right of Save at {x}");
+            }
+            let before = (s.x as u32).saturating_sub(40)..(s.x as u32).saturating_sub(4);
+            assert!(before.clone().any(|x| pixel(&bmp, x as f32, s.cy()) != page), "{case}: its words left of it");
+        }
     }
 }
