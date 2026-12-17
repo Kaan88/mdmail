@@ -323,6 +323,23 @@ planned, or delete it:
 - Settings flows phase 1: compact Back and Ctrl+Page Up/Down put an open editor's text aside (as a sidebar page change does) rather than asking, and leaving Settings asks with the list.
 - General (#109): at 520x480 the Date format help drops under the controls (shared layout).
 
+## 0.18: owner todos (2026-12-17)
+
+- **Switching messages is not instant, with either engine.** Owner's recording
+  (`Videos/Screen Recordings/mdmail - 2026-12-17 04_06_11 (trimmed).mp4`, Servo, three messages in turn):
+  every message had been opened before, so its body came from `bodycache` with no request, yet the
+  image-heavy illy mail shows its header at once and an empty body for 130 to 150 ms on every return,
+  and the Amazon order mail keeps changing for about 0.5 s after it appears. The system WebView is
+  faster but not instant either. Look at what each switch redoes (Servo layout and image decoding,
+  the WebView page load) and keep what can be kept: decoded images, a drawn page for the neighbours
+  prefetch already fetches, or showing the old body until the new one is drawn.
+- **The system WebView draws the Amazon order mail ("Sipariş edildi", amazon.com.tr) dark while
+  mdmail is light; Servo draws it light, as it should.** Likely, not yet checked against the mail's
+  HTML: the light page never says `color-scheme: light`, the sanitiser keeps the mail's
+  `<meta name="color-scheme">`, and `dark_mail::resolve_color_scheme_media` pins `prefers-color-scheme`
+  only inside `<style>` blocks, so the WebView follows the Windows dark setting. Servo does not follow
+  it. Fix so the light theme always shows a mail light (and the dark theme through `email_dark.js`).
+
 ## 0.18: Settings consistency Phases 2 and 3 (owner moved them out of 0.17, 2026-12-16)
 
 - Phase 2, one page definition and one set of measurements: one registry entry per page replaces the hand-kept hook lists (boxed_page, stable_fields, dependency, hide_advanced, column, drop-down width, wrap, draw), and a test fails if a page is missing. The round 3 mockup measurements apply, with one 744 px column, one row-height rule, one heading painter (an icon on every section), one Advanced tag, one switch size, one inline button height, one drop-down width rule, one storage line and one section-box rule. Tests draw every page in the real 520x480 window (and 1280x800, light/dark, large text, menu open).
