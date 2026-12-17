@@ -1693,3 +1693,32 @@ fn ai_assistant_forms_take_the_one_column_on_every_tab() {
         }
     }
 }
+
+/// Round 2 review: Account's address-tag character sits in "My other addresses", an Advanced
+/// section: the section's heading carries the tag (one tag for the section), in both windows.
+#[test]
+fn the_address_tag_characters_advanced_section_keeps_its_tag() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    for (w, h) in WINDOWS {
+        for font in TEXT_SIZES {
+            let m = window_metrics(font);
+            let pal = crate::ui::metrics::Colours::new(false).pal;
+            let mut page = white_boxes_fixture_page(settings::page::ACCOUNT);
+            let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, false, &m);
+            let spec = super::registry::spec(settings::page::ACCOUNT);
+            let delimiter = page.rows.iter().position(|r| r.key == "subAddressDelimiter").expect("the delimiter");
+            let section = page.rows[..delimiter].iter().rposition(|r| r.kind == "section").unwrap();
+            assert_eq!(page.rows[section].key, super::OTHER_ADDRESSES_SECTION, "its section");
+            assert!((spec.advanced)(&page.rows[section]) && !spec.tags_row(&page.rows, delimiter), "one tag, on the section");
+            let wrapped = page.wrapped_for_row(&page.rows[section]).map_or(0, |l| l.help_rows);
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, section + wrapped);
+            scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, section);
+            let rect = page.row_rect_of(section).unwrap();
+            // the tag after the title, or after its first line when the title wraps
+            let line = Rect::new(rect.x, rect.y, rect.w, 19.0);
+            assert!(super::tests::rect_has_rgb(&bmp, w, h, scale_rect(line, page.zoom), super::registry::tag_fill(&pal, pal.page), 6),
+                "{w}x{h} {font}: My other addresses has its Advanced tag");
+        }
+    }
+}

@@ -375,13 +375,12 @@ mod tests {
             let mut covered = 0;
             for (s, section) in page.rows.iter().enumerate().filter(|(_, r)| r.kind == "section") {
                 let Some(rect) = page.row_rect_of(s) else { continue };
-                // the heading's own line (the description under it is the form's, which the
-                // menu's shadow may darken as it darkens any row beside the menu)
-                let title = Rect::new(rect.x, rect.y, rect.w, registry::metrics::HEADING_LINE - 1.0);
+                let title = Rect::new(rect.x, rect.y, rect.w, 20.0);
                 if title.bottom() <= body.y || title.y >= body.bottom() { continue; }
                 let outside = |r: Rect| r.right() <= menu.x - 2.0 || r.x >= menu.right() + 2.0 || r.bottom() <= menu.y - 2.0 || r.y >= menu.bottom() + 2.0;
-                // the icon, the title and the tag look as they did before the menu opened
-                let left = Rect::new(title.x, title.y, (menu.x - 2.0 - title.x).min(title.w), title.h);
+                // the icon, the title and the tag look as they did before the menu opened, all
+                // of the heading but where the menu's shadow falls (16 px round it)
+                let left = Rect::new(title.x, title.y, (menu.x - 16.0 - title.x).min(title.w), title.h);
                 if left.w > 0.0 && (outside(title) || left.right() <= menu.x - 2.0) {
                     assert_eq!(pixels(&before, w, h, left), pixels(&after, w, h, left), "dark={dark} {}: heading changed while the menu is open", section.label);
                 }

@@ -156,6 +156,11 @@ mod tests {
                                 // as on every page: a label too long for its switch's row stands above the switch
                                 let l = layout.unwrap_or_else(|| panic!("{case}: {} is cut short", row.key));
                                 assert!(l.label_rows > 0 && page.rows[i - l.label_rows].kind == "wrapped-label", "{case}: {} stacks above its switch", row.key);
+                                // and the wrapped label ends inside the rows reserved for it, above the switch
+                                let first = i - l.label_rows;
+                                let (_, top, h) = page.stacked_text(&mut mp, first).unwrap();
+                                assert!(top >= page.row_rect_of(first).unwrap().y && top + h <= rect.y + 0.5,
+                                    "{case}: {}'s label ({top}+{h}) leaves its rows (to {})", row.key, rect.y);
                                 continue;
                             }
                             if layout.is_none_or(|l| l.label_rows == 0) {
