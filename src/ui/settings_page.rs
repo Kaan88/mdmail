@@ -189,6 +189,8 @@ fn stacked_rows(height: f32) -> usize {
 /// A stacked label's room above its first line, and between its last line and its control
 /// (`.r3-stack { gap: 8px }`).
 const STACK_TOP: f32 = 4.0;
+/// The least room an API key's field keeps for the key itself beside its Show word.
+const KEY_TEXT_MIN: f32 = 96.0;
 /// Where the calendar heading's description starts in its row (under the title).
 const CALENDAR_DESC_TOP: f32 = 31.0;
 const STACK_GAP: f32 = 8.0;
@@ -652,7 +654,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     Some(match r.kind.as_str() {
         "wrapped-filter-toolbar" | "wrapped-filter-space" => Row::header(" "),
         // an API key's Test connection under its field (`Page::tests_below`)
-        "wrapped-ai-test" => Row::action(id, "", r.text.clone()),
+        "wrapped-ai-test" | "wrapped-ai-show" => Row::action(id, "", r.text.clone()),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" if r.text == "section" => Row::header(" "),
         "wrapped-help" if r.text == "padded" => Row::text(VALUE_ID | id, String::new(), String::new()).help(" "),
         "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-above" | "wrapped-space" | "folder-swatches" =>
@@ -950,6 +952,9 @@ pub struct Page {
     /// The API key rows whose Test connection button goes under the field (`wrap_form_help`):
     /// the field and the button do not fit in the row together.
     tests_below: Vec<String>,
+    /// The API key fields are too narrow to show their text beside their Show word (200% text in
+    /// the smallest window): the word stands under the field, with Test connection.
+    key_show_below: bool,
     /// The chosen page's row is scrolled into view at the next draw.
     nav_reveal: bool,
     /// The window is one pane wide (`layout::Responsive::single`), set before each draw: the list
@@ -1035,7 +1040,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), key_show_below: false, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
@@ -1891,6 +1896,11 @@ impl Page {
         for key in &self.tests_below {
             if let Some((i, test)) = rows.iter().position(|r| &r.key == key).zip(ai::key_test(key)) {
                 rows.insert(i + 1, row_of("wrapped-ai-test", test, "", "", "Test connection"));
+                if self.key_show_below {
+                    // the field's Show or Hide word, under it (`key_show_below`)
+                    let shown = self.editor_ids.get(key).is_some_and(|&id| self.form.is_secret_shown(id));
+                    rows.insert(i + 1, row_of("wrapped-ai-show", format!("{key}#show"), "", "", if shown { "Hide" } else { "Show" }));
+                }
             }
         }
         if tab == settings::page::FILTERS && self.query.is_empty()
@@ -2354,7 +2364,10 @@ impl Page {
                     }
                 }
                 if matches!(control, Some(Row::Text { .. })) {
-                    let suffix = if ai::key_test(&row.key).is_some() && self.tests_below.contains(&row.key) {
+                    let suffix = if ai::key_test(&row.key).is_some() && self.key_show_below {
+                        // its Show word is under it, beside Test connection
+                        FieldSuffix::default()
+                    } else if ai::key_test(&row.key).is_some() && self.tests_below.contains(&row.key) {
                         FieldSuffix::new().show_secret("Show", "Hide")
                     } else if ai::key_test(&row.key).is_some() {
                         FieldSuffix::new().show_secret("Show", "Hide").button("Test connection")
@@ -2924,6 +2937,13 @@ impl Page {
                         }
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), frame: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None, header: Default::default(), text_viewport: None,
                             original: r.text.clone(), editable: r.kind != "details", login: self.login.clone(), ready: false });
+                        Act::Redraw
+                    }
+                    "wrapped-ai-show" => {
+                        // the Show or Hide word under a narrow key field: the key above it
+                        let field = self.form_row_index(id).and_then(|i| i.checked_sub(1)).map(|k| self.control_id(k));
+                        if let Some(field) = field { self.form.set_secret_shown(field, !self.form.is_secret_shown(field)); }
+                        self.reflow_form();
                         Act::Redraw
                     }
                     "wrapped-ai-test" => Act::Button(r.key.clone()),
@@ -4078,7 +4098,12 @@ impl Page {
             // scrolls away. The AI page keeps room for a control above its Save footer; its
             // header then shows whole lines only (below).
             let least = if footer > 0.0 { min_body } else { 0.0 };
-            (unscrolled_top - self.form_heading.from_end.min(unscrolled_top - page.y)).min(page.bottom() - least).max(page.y)
+            let top = (unscrolled_top - self.form_heading.from_end.min(unscrolled_top - page.y)).min(page.bottom() - least);
+            // at rest the page's title shows whole, even where that leaves the rows less than a
+            // control's room above the Save footer (AI Assistant at 200% in the smallest window)
+            let title_end = title_y + title_line / 2.0 + title_wrap + 2.0;
+            let top = if footer > 0.0 && self.form_heading.from_end == 0.0 { top.max(title_end.min(page.bottom() - footer)) } else { top };
+            top.max(page.y)
         } else {
             unscrolled_top.min(page.bottom() - min_body).max(page.y)
         };
@@ -4086,12 +4111,18 @@ impl Page {
         let header = self.lines.as_ref().map(|l| &l.header).filter(|_| lines_layout.is_some()).unwrap_or(&self.form_heading);
         let offset = header.offset();
         let (mut header_rect, header_cut) = (header.rect, header.overflow > 0.0 || offset > 0.0);
-        if header.overflow > 0.0 && lines_layout.is_none() {
+        // (a header taller than the page at rest, with no rows in view yet, runs to the page's
+        // end as the rows would, a line cut there, rather than leaving the page blank under its
+        // last whole part: 200% text in the smallest window)
+        if header.overflow > 0.0 && lines_layout.is_none() && body_top < page.bottom() - footer - 0.5 {
             // the rows cover the header's end: end it after its last whole part (the title,
             // the address, the subtitle, the storage line), 8 px clear of the rows, never
             // through a line
-            let parts = [title_y + title_line / 2.0 + title_wrap, sub_bottom, stmt_layout.map_or(0.0, |(_, h)| stmt_y + h)];
-            let end = parts.iter().map(|b| b - offset).filter(|&b| b <= header_rect.bottom() - 8.0).fold(page.y, f32::max);
+            // (the title whole wherever it fits above the rows at all)
+            let title_end = title_y + title_line / 2.0 + title_wrap - offset;
+            let parts = [sub_bottom, stmt_layout.map_or(0.0, |(_, h)| stmt_y + h)];
+            let end = parts.iter().map(|b| b - offset).filter(|&b| b <= header_rect.bottom() - 8.0)
+                .fold(if title_end <= header_rect.bottom() - 1.0 { title_end } else { page.y }, f32::max);
             header_rect = Rect::new(header_rect.x, header_rect.y, header_rect.w, (end + 1.0 - header_rect.y).max(0.0));
         }
         // a header scrolled up with the rows stays above them, under the Back bar
@@ -4527,12 +4558,16 @@ impl Page {
         // under the field when the three do not fit in the row's insides
         let button = button::width(p, "Test connection", button::Kind::Secondary).max(80.0);
         let field = if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
+        // the Show word goes under the field too when it would leave the key too little room
+        let word = p.measure(Face::Ui, 13.0, "Show").max(p.measure(Face::Ui, 13.0, "Hide")).ceil() + 16.0;
+        let show_below = field - word < KEY_TEXT_MIN;
         let below: Vec<String> = self.rows.iter().filter(|r| ai::key_test(&r.key).is_some())
-            .filter(|_| field + 8.0 + button > width - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X)
+            .filter(|_| show_below || field + 8.0 + button > width - 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X)
             .map(|r| r.key.clone()).collect();
-        if self.wrapped != layout || self.tests_below != below {
+        if self.wrapped != layout || self.tests_below != below || self.key_show_below != show_below {
             self.wrapped = layout;
             self.tests_below = below;
+            self.key_show_below = show_below;
             self.reflow_form();
         }
     }
@@ -4541,8 +4576,7 @@ impl Page {
         if row.kind == "account-card" {
             // the card's caption (where the account is and how it signs in) wraps under its name
             let rect = self.form.rect_of_row(fi);
-            let (_, w) = account::caption_span(self, row, fi, rect);
-            let extra = account::card_text_extra(p, row, w);
+            let extra = account::card_layout(self, p, row, fi, rect).extra;
             if extra <= 0.0 { return None; }
             let (help_rows, pad_help) = boxed_help_rows(extra);
             return Some(WrappedSetting { key: self.wrap_key(row)?.into_owned(), label_rows: 0, help_rows, pad_help,

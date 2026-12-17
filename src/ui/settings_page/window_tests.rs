@@ -817,8 +817,8 @@ fn account_cards_have_no_empty_button_and_say_their_caption_in_full() {
                 assert!(one_line || wrapped.is_some(), "{case}: {:?} / {:?} is cut ({width} px)", row.label, row.desc);
                 if let Some(layout) = wrapped {
                     let last = page.row_rect_of(i + layout.help_rows).unwrap();
-                    let (name_line, name, caption_line, caption) = account::card_text(&mut p, row, width);
-                    let bottom = rect.cy() + 9.0 - caption_line / 2.0 + (name - name_line) + caption;
+                    // as the card paints it (`card_layout`): beside the avatar, or across the card under it
+                    let bottom = account::card_layout(&page, &mut p, row, fi, rect).caption.bottom();
                     assert!(bottom <= last.bottom(), "{case}: {:?}'s wrapped text fits its rows", row.label);
                 }
             }
@@ -889,12 +889,14 @@ fn a_wrapped_account_caption_stays_painted_while_its_card_scrolls_away() {
                     let row = &page.rows[i];
                     let fi = page.form_index(i).unwrap();
                     let rect = page.form.rect_of_row(fi);
-                    let (x, width) = account::caption_span(&page, row, fi, rect);
                     let mut scratch = mdshared_text::Bitmap::new(1, 1);
                     let mut p = Painter::new(&mut scratch, &mut gfx, 1.0);
                     p.scale = page.zoom;
-                    let (name_line, name, caption_line, caption) = account::card_text(&mut p, row, width);
-                    let top = rect.cy() + 9.0 - caption_line / 2.0 + (name - name_line);
+                    // where the card paints its caption (`card_layout`)
+                    let (_, width) = account::caption_span(&page, row, fi, rect);
+                    let (_, _, caption_line, _) = account::card_text(&mut p, row, width);
+                    let text = account::card_layout(&page, &mut p, row, fi, rect);
+                    let (x, width, top, caption) = (text.caption.x, text.caption.w, text.caption.y, text.caption.h);
                     if top + caption <= body.y { break; }
                     // the caption's part in view: three quarters of a line show its letters
                     let shown = Rect::new(x, top.max(body.y), width, (top + caption).min(body.bottom()) - top.max(body.y));
@@ -1282,7 +1284,7 @@ fn an_api_key_field_and_its_test_button_stay_in_their_card() {
     let mut failures = Vec::new();
     let mut keys = 0;
     for (w, h) in WINDOWS {
-        for font in TEXT_SIZES {
+        for font in TEXT_SIZES.into_iter().chain(["huge"]) {
             let m = window_metrics(font);
             let mut page = ai_connections_page();
             draw_in_window(&mut page, &mut gfx, w, h, false, &m);
@@ -1296,12 +1298,30 @@ fn an_api_key_field_and_its_test_button_stay_in_their_card() {
             for key in page.tests_below.clone() {
                 let test = ai::key_test(&key).unwrap();
                 let i = page.rows.iter().position(|r| r.key == test).expect("Test connection under the field");
-                assert_eq!(page.rows.iter().position(|r| r.key == key).map(|k| k + 1), Some(i), "right under its field");
+                let field = page.rows.iter().position(|r| r.key == key).unwrap();
+                // right under its field, or under the field's Show word when that went under it too
+                let show = page.key_show_below.then_some(field + 1);
+                assert_eq!(field + 1 + usize::from(show.is_some()), i, "right under its field");
+                if let Some(s) = show {
+                    // the key keeps room for its text: the Show word is a button of its own under it
+                    assert_eq!(page.rows[s].kind, "wrapped-ai-show", "{w}x{h} {font}: Show under the field");
+                    scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, s);
+                    let id = page.control_id(field);
+                    let shown = page.form.is_secret_shown(id);
+                    let b = page.control_rect_of(s, None).expect("the Show button");
+                    page.press(b.cx(), b.cy(), Mods::default(), 1);
+                    page.release(b.cx(), b.cy());
+                    assert_eq!(page.form.is_secret_shown(id), !shown, "{w}x{h} {font}: Show shows the key");
+                    let s = page.rows.iter().position(|r| r.kind == "wrapped-ai-show" && r.key == format!("{key}#show")).unwrap();
+                    assert_eq!(page.rows[s].text, if shown { "Show" } else { "Hide" }, "{w}x{h} {font}: the word follows");
+                }
+                let i = page.rows.iter().position(|r| r.key == test).unwrap();
                 scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, i);
                 let b = page.control_rect_of(i, None).expect("its button");
                 page.press(b.cx(), b.cy(), Mods::default(), 1);
                 assert_eq!(page.release(b.cx(), b.cy()), Act::Button(test), "{w}x{h} {font}: it tests the connection");
             }
+            assert!(font != "huge" || w != 520 || page.key_show_below, "{w}x{h} {font}: at 200% in this window the key's Show word goes under it");
         }
     }
     assert!(keys > 0, "a key field is shown");
