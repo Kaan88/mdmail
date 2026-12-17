@@ -189,12 +189,20 @@ fn stacked_rows(height: f32) -> usize {
 /// A stacked label's room above its first line, and between its last line and its control
 /// (`.r3-stack { gap: 8px }`).
 const STACK_TOP: f32 = 4.0;
+/// Where the calendar heading's description starts in its row (under the title).
+const CALENDAR_DESC_TOP: f32 = 31.0;
 const STACK_GAP: f32 = 8.0;
 
+/// The rows a help paragraph `height` high takes under its control's row, and whether the first
+/// is a padded (help-height) row: plain note rows, or a padded row and plain ones after it,
+/// whichever is the least height that holds the paragraph with its room above and below (no
+/// whole empty row under a paragraph that a padded row would hold).
 fn boxed_help_rows(height: f32) -> (usize, bool) {
-    let rows = (height / NOTE_ROW_HEIGHT).ceil();
-    let needs_padding = rows > 0.0 && height + WRAPPED_HELP_TOP + WRAPPED_HELP_BOTTOM > rows * NOTE_ROW_HEIGHT;
-    (rows as usize, needs_padding)
+    if height <= 0.0 { return (0, false); }
+    let need = height + WRAPPED_HELP_TOP + WRAPPED_HELP_BOTTOM;
+    let plain = (need / NOTE_ROW_HEIGHT).ceil().max(1.0);
+    let padded = ((need - rd::HELP_ROW) / NOTE_ROW_HEIGHT).ceil().max(0.0) + 1.0;
+    if rd::HELP_ROW + (padded - 1.0) * NOTE_ROW_HEIGHT < plain * NOTE_ROW_HEIGHT { (padded as usize, true) } else { (plain as usize, false) }
 }
 
 /// The section card fill shared by Appearance (`mdshared_ui::settings::Form`) and every
@@ -3817,17 +3825,19 @@ impl Page {
         self.advanced_rect = Rect::default();
         if !self.accounts_only && area.w >= 96.0 && area.h >= 160.0 {
             let label = "Show advanced settings";
-            let label_w = area.w - 67.0;
-            let wrapped = p.measure(Face::Ui, 12.0, label) > label_w;
-            let label_h = if wrapped { p.paragraph_height(Face::Ui, 12.0, label_w, label) } else { 0.0 };
+            // the pages' one switch (`registry::metrics`), 8 px in; the caption (11.5) 6 px before it
+            let label_w = area.w - 20.0 - rd::SWITCH_W - 16.0;
+            let size = super::tokens::TEXT_CAPTION;
+            let wrapped = p.measure(Face::Ui, size, label) > label_w;
+            let label_h = if wrapped { p.paragraph_height(Face::Ui, size, label_w, label) } else { 0.0 };
             let h = NAV_ROW.max(label_h + 12.0);
             bottom -= h;
             let r = Rect::new(area.x + 4.0, bottom, area.w - 12.0, h);
             self.advanced_rect = r;
             p.fill(Rect::new(r.x + 8.0, r.y, r.w - 16.0, 1.0), pal.line);
-            if wrapped { p.paragraph(Face::Ui, 12.0, r.x + 10.0, r.cy() - label_h / 2.0, label_w, label, pal.muted); }
-            else { p.text(Face::Ui, 12.0, r.x + 10.0, r.cy(), label, pal.muted, label_w); }
-            let switch = Rect::new(r.right() - 43.0, r.cy() - 9.0, 32.0, 18.0);
+            if wrapped { p.paragraph(Face::Ui, size, r.x + 10.0, r.cy() - label_h / 2.0, label_w, label, pal.muted); }
+            else { p.text(Face::Ui, size, r.x + 10.0, r.cy(), label, pal.muted, label_w); }
+            let switch = Rect::new(r.right() - 8.0 - rd::SWITCH_W, (r.cy() - rd::SWITCH_H / 2.0).round(), rd::SWITCH_W, rd::SWITCH_H);
             let look = toggle::Look { pressed: self.press.is(&SetHit::Advanced), ..Default::default() };
             toggle::draw_toggle(p, pal, switch, &Toggle::new(self.show_advanced), look);
         }
@@ -4453,10 +4463,12 @@ impl Page {
                     let available = (width - 8.0).max(1.0);
                     let desc = self.section_desc(row);
                     let wrap = mdshared_ui::gfx::Wrap::Anywhere;
+                    // its first line is in the heading's own row, under the title (`draw_calendar`)
+                    let own = rd::CONTROL_ROW - CALENDAR_DESC_TOP;
                     return (p.measure(Face::Ui, 12.0, &desc) > available).then(|| WrappedSetting {
                         key: row.key.clone(),
                         label_rows: 0,
-                        help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0) / 38.0).ceil() as usize,
+                        help_rows: ((p.paragraph_height_wrapped(Face::Ui, 12.0, available, &desc, wrap) + 4.0 - own) / 38.0).ceil().max(1.0) as usize,
                         pad_help: false,
                         dropdown: false,
                         above_control: false,
@@ -4858,13 +4870,18 @@ impl Page {
                 _ => continue,
             };
             if note_rows == 0 && is_card_wrapped(row) != in_card { continue; }
+            // the calendar heading paints its own description (`draw_calendar`)
+            if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading" { continue; }
             // an account card paints its own wrapped caption (`account::draw_rows`)
             if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "account-card" { continue; }
             let Some(rect) = self.row_rect_of(i) else { continue; };
             let count = if note_rows > 0 { note_rows } else { row.index.max(1) as usize };
             let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
             let section_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "section";
-            let top_y = if section_desc { self.row_rect_of(i - 1).map_or(rect.y, |h| h.y + 21.0) } else { rect.y };
+            let cal_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading";
+            let top_y = if section_desc { self.row_rect_of(i - 1).map_or(rect.y, |h| h.y + 21.0) }
+                else if cal_desc { self.row_rect_of(i - 1).map_or(rect.y, |h| h.y + CALENDAR_DESC_TOP) }
+                else { rect.y };
             if last.bottom() <= body.y || top_y >= body.bottom() { continue; }
             let mut row_clip = None;
             if let Some((anchor, menu_h)) = popup_anchor {
@@ -4886,7 +4903,6 @@ impl Page {
                 continue;
             }
             let wrap = mdshared_ui::gfx::Wrap::Anywhere;
-            let cal_desc = row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading";
             if in_card {
                 // Keep the wrapped text visually attached to its paired control row inside the card.
                 if row.kind == "wrapped-help" {
@@ -4902,7 +4918,7 @@ impl Page {
             }
             let pad = mdshared_ui::settings::INLINE_ROW_PAD_X;
             let (x, y, width) = if cal_desc {
-                (rect.x, rect.y + 2.0, (rect.w - 4.0).max(1.0))
+                (rect.x, top_y, (rect.w - 4.0).max(1.0))
             } else if section_desc {
                 (rect.x, top_y, rect.w.max(1.0))
             } else if in_card && row.kind == "wrapped-help" {
@@ -6652,7 +6668,9 @@ mod tests {
                         assert_eq!(page.rows[help_i].kind, "wrapped-help", "dark={dark}: Calendar section description should wrap at 520x480 xx-large");
                         assert!(page.rows[help_i].label.starts_with("Saved with your account. "));
                         let count = page.rows[help_i].index as usize;
-                        let first = scale_rect(page.row_rect_of(help_i).unwrap(), zoom);
+                        // it starts under the title in the heading's row and goes on into its own rows
+                        let heading = page.row_rect_of(heading_i).unwrap();
+                        let first = scale_rect(Rect::new(heading.x, heading.y + CALENDAR_DESC_TOP, heading.w, heading.h), zoom);
                         let last = scale_rect(page.row_rect_of(help_i + count - 1).unwrap(), zoom);
                         let desc_rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
                         assert!(has_ink_in(&bmp, w, h, desc_rect, &pal), "dark={dark}: no ink painted inside wrapped Calendar description {desc_rect:?}");

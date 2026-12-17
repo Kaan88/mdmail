@@ -717,7 +717,9 @@ impl Page {
         let cy = head.cy();
         let grip = Rect::new(rect.x + 6.0, cy - 12.0, 22.0, 24.0);
         p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
-        let switch = Rect::new(grip.right() + 3.0, cy - 10.0, 36.0, 20.0);
+        // the pages' one switch (`registry::metrics`)
+        let (sw, sh) = (super::registry::metrics::SWITCH_W, super::registry::metrics::SWITCH_H);
+        let switch = Rect::new(grip.right() + 3.0, (cy - sh / 2.0).round(), sw, sh);
         toggle::draw_toggle(p, pal, switch, &Toggle::new(rule.on), toggle::Look::default());
         if !pending { self.filters.hits.push((Hit { action: Action::Grip, row: i }, grip)); }
         self.filters.hits.push((Hit { action: Action::Toggle, row: i }, switch));
@@ -781,7 +783,8 @@ impl Page {
             let cy = tail.cy().min(rect.bottom() - 19.0);
             for (action, kind) in [(Action::ConfirmDelete, button::Kind::Destructive), (Action::CancelDelete, button::Kind::Secondary)] {
                 let w = (p.measure(Face::Ui, small, action.title()) + 24.0).max(60.0);
-                let r = Rect::new(right - w, cy - 13.0, w, 26.0);
+                let h = super::registry::metrics::INLINE_BUTTON_H;
+                let r = Rect::new(right - w, (cy - h / 2.0).round(), w, h);
                 let hit = Hit { action, row: i };
                 let hovered = self.filters.pointer.is_some_and(|(x, y)| r.contains(x, y));
                 button::draw(p, pal, r, action.title(), kind, button::Look { hovered, pressed: self.filters.press.is(&hit), ..Default::default() });

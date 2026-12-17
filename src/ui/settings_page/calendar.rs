@@ -1211,18 +1211,31 @@ impl Page {
             let mut starts_group = false;
             if row.kind == "calendar-card" {
                 starts_group = i == 0 || self.rows[i - 1].kind != "calendar-card";
+                let first = i - self.rows[..i].iter().rev().take_while(|r| r.kind == "calendar-card").count();
+                let count = self.rows[first..].iter().take_while(|r| r.kind == "calendar-card").count();
+                // the section's one box (`registry`): the CalDAV row after the calendars is in
+                // the same outline, a divider apart, not a box of its own
+                let joined = self.caldav_after(first + count);
                 let ends_group = self.rows.get(i + 1).is_none_or(|next| next.kind != "calendar-card");
                 let top = rect.y + if starts_group { 2.0 } else { 0.0 };
-                let bottom = rect.bottom() - if ends_group { 2.0 } else { 0.0 };
+                let bottom = rect.bottom() - if ends_group && !joined { 2.0 } else { 0.0 };
                 card_row = Rect::new(col.x, top, col.w, (bottom - top).max(0.0));
                 self.calendar.cards.push((i, card_row));
                 if starts_group {
-                    let count = self.rows[i..].iter().take_while(|r| r.kind == "calendar-card").count();
                     let last = self.row_rect_of(i + count - 1).unwrap_or(rect);
                     if last.bottom() > body.y && rect.y < body.bottom() {
-                        p.fill(Rect::new(col.x, rect.y - 2.0, col.w, last.bottom() - rect.y + 4.0), pal.page);
-                        let group = Rect::new(col.x, top, col.w, (last.bottom() - 2.0 - top).max(0.0));
-                        super::draw_card_box(p, group, card, pal.line);
+                        if joined {
+                            // the box's top and sides down to the CalDAV row, which the form's box ends
+                            p.fill(Rect::new(col.x, rect.y - 2.0, col.w, 2.0 + (top - rect.y)), pal.page);
+                            let open = p.clip(Rect::new(col.x, top, col.w, (last.bottom() - top).max(0.0)));
+                            super::draw_card_box(p, Rect::new(col.x, top, col.w, last.bottom() - top + 2.0 * CARD_RADIUS), card, pal.line);
+                            p.restore(open);
+                            p.fill(Rect::new(col.x + 1.0, last.bottom() - 1.0, (col.w - 2.0).max(0.0), 1.0), pal.line);
+                        } else {
+                            p.fill(Rect::new(col.x, rect.y - 2.0, col.w, last.bottom() - rect.y + 4.0), pal.page);
+                            let group = Rect::new(col.x, top, col.w, (last.bottom() - 2.0 - top).max(0.0));
+                            super::draw_card_box(p, group, card, pal.line);
+                        }
                     }
                 }
             }
@@ -1237,8 +1250,10 @@ impl Page {
                     let wrapped_desc = self.wrapped_for(&row.key).is_some_and(|l| l.help_rows > 0);
                     let title = if count == 0 { row.label.clone() } else { format!("{}  {count}", row.label) };
                     let w = (p.measure(Face::Ui, text, &row.text) + 23.0).min(col.w * 0.46);
-                    let heading_y = if wrapped_desc { cy } else { cy - 9.0 };
-                    let button_rect = Rect::new(col.right() - w, heading_y - 13.0, w, 26.0);
+                    // the description under the title, on more lines in the rows after it when it wraps
+                    let heading_y = cy - 9.0;
+                    let h = super::registry::metrics::INLINE_BUTTON_H;
+                    let button_rect = Rect::new(col.right() - w, (heading_y - h / 2.0).round(), w, h);
                     let hit = Hit { row: i, action: Action::New };
                     button::draw(
                         p,
@@ -1255,10 +1270,16 @@ impl Page {
                     if focused {
                         mdshared_ui::focus::draw_ring(p, pal, button_rect, 5.0);
                     }
+                    // the pages' one heading, with its icon (`registry::paint_heading`)
                     let width = (button_rect.x - col.x - 10.0).max(0.0);
-                    p.text(Face::Semibold, text + 1.0, col.x, heading_y, &title, pal.text, width);
-                    if !wrapped_desc {
-                        let desc = self.section_desc(row);
+                    let line = super::registry::metrics::HEADING_LINE;
+                    let icon = self.spec().section_icon(row);
+                    super::registry::paint_heading(p, pal, Rect::new(col.x, heading_y - line / 2.0, width, line), icon, &title, pal.text, false);
+                    let desc = self.section_desc(row);
+                    if wrapped_desc {
+                        // on into the rows after the heading's (`wrap_form_help`)
+                        p.paragraph_wrapped(Face::Ui, 12.0, col.x, rect.y + super::CALENDAR_DESC_TOP, (col.w - 4.0).max(1.0), &desc, pal.muted, mdshared_ui::gfx::Wrap::Anywhere);
+                    } else {
                         p.text(Face::Ui, small, col.x, cy + 13.0, &desc, pal.muted, col.w);
                     }
                     self.calendar.hits.push((hit, button_rect));
@@ -1342,7 +1363,9 @@ impl Page {
                     }
                     let grip = Rect::new(card_row.x + 4.0, cy - 12.0, 21.0, 24.0);
                     let dot = Rect::new(grip.right() + 3.0, cy - 11.0, 22.0, 22.0);
-                    let switch = Rect::new(card_row.right() - 44.0, cy - 10.0, 36.0, 20.0);
+                    // the pages' one switch, where the form puts its own (14 px in)
+                    let (sw, sh) = (super::registry::metrics::SWITCH_W, super::registry::metrics::SWITCH_H);
+                    let switch = Rect::new(card_row.right() - mdshared_ui::settings::INLINE_ROW_PAD_X - sw, (cy - sh / 2.0).round(), sw, sh);
                     let rgb = swatch(&row.text, pal.accent);
                     p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
                     p.rbox(Rect::new(dot.cx() - 7.0, cy - 7.0, 14.0, 14.0), 7.0, rgb);
@@ -1409,7 +1432,9 @@ impl Page {
                 }
             }
         }
-        if let Some(rect) = caldav_after_cards.filter(|r| r.bottom() > body.y && r.y < body.bottom()) {
+        if let Some(rect) = caldav_after_cards.filter(|r| r.bottom() > body.y && r.y < body.bottom())
+            .filter(|_| !self.rows.iter().enumerate().any(|(i, r)| r.kind == "calendar-card" && self.caldav_after(i + 1)))
+        {
             let caldav_card = Rect::new(col.x, rect.y + 1.0, col.w, rect.h);
             super::draw_card_top_edge(p, pal, caldav_card, card);
         }
@@ -1918,5 +1943,15 @@ mod tests {
         let before = order_of(&spaced);
         let ids = moved(&before, "c", 0).unwrap();
         assert_eq!(reorder_patch(&spaced, &before, "c", &ids), Ok(json!({"c":{"sortOrder":4}})));
+    }
+}
+
+impl Page {
+    /// Whether the CalDAV row (or the label standing above it) is row `i`: what follows the
+    /// calendars directly, in their box.
+    fn caldav_after(&self, i: usize) -> bool {
+        self.rows[i.min(self.rows.len())..].iter().find(|r| !r.kind.starts_with("wrapped-"))
+            .is_some_and(|r| r.key == "calendar.link.caldav")
+            && self.rows.get(i).is_some_and(|r| r.key == "calendar.link.caldav" || r.kind == "wrapped-label")
     }
 }

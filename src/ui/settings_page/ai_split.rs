@@ -284,13 +284,16 @@ impl Page {
         let selected = self.ai_selected_index();
         let default = form.default_conn().map(|c| c.id.as_str());
         let scale = m.text_scale.max(1.0);
-        // the form's own heading: 14 px semibold on a 19 px line, its note 12 px muted under it
-        p.text(Face::Semibold, tk::TEXT_HEAD, area.x, area.y + HEADING_LINE / 2.0, "Connections", pal.text, area.w);
+        // the pages' one heading (its icon, 14 px semibold on a 19 px line), its note 12 px muted under it
+        let heading = crate::ui_types::SettingRow { kind: "section".into(), key: ai::LIST_HEADING.into(), label: "Connections".into(), ..Default::default() };
+        let icon = self.spec().section_icon(&heading);
+        super::registry::paint_heading(p, pal, Rect::new(area.x, area.y, area.w, HEADING_LINE), icon, &heading.label, pal.text, false);
         let note_h = p.paragraph_height(Face::Ui, tk::TEXT_SMALL, area.w, ai::LIST_NOTE).max(DESCRIPTION_LINE);
         p.paragraph(Face::Ui, tk::TEXT_SMALL, area.x, area.y + HEADING_LINE + (DESCRIPTION_LINE - 15.0).max(0.0) / 2.0, area.w, ai::LIST_NOTE, pal.muted);
         let card_y = area.y + HEADING_LINE + note_h + mdshared_ui::settings::INLINE_HEADING_GAP;
         let row_h = ROW_H * scale;
-        let add_h = button::HEIGHT + 2.0 * ADD_PAD_Y;
+        // the pages' one inline button height (`registry::metrics`)
+        let add_h = super::registry::metrics::INLINE_BUTTON_H + 2.0 * ADD_PAD_Y;
         let full = form.connections.len() as f32 * row_h;
         let room = (area.bottom() - card_y - add_h - 2.0).max(0.0);
         let height = full.min(room);
@@ -344,7 +347,7 @@ impl Page {
         if !form.connections.is_empty() { p.fill(Rect::new(view.x, line_y - 1.0, view.w, 1.0), pal.line); }
         let label = "Add connection";
         let w = button::width(p, label, button::Kind::Secondary).min((card.w - 2.0 * ROW_PAD_X).max(0.0));
-        let add = Rect::new(card.x + ROW_PAD_X, line_y + ADD_PAD_Y, w, button::HEIGHT);
+        let add = Rect::new(card.x + ROW_PAD_X, line_y + ADD_PAD_Y, w, super::registry::metrics::INLINE_BUTTON_H);
         if add.bottom() <= area.bottom() {
             let hit = Hit::Add;
             self.ai_split.hits.push((hit, add));
