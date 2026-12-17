@@ -829,7 +829,7 @@ pub(crate) fn has_remote_stylesheet(html: &str) -> bool {
 
 /// One attribute of a start tag as written: its lowercase name, where it starts and ends (value
 /// included) and where its name ends.
-pub(crate) struct TagAttr { pub(crate) name: String, pub(crate) start: usize, name_end: usize, pub(crate) end: usize }
+pub(crate) struct TagAttr { pub(crate) name: String, pub(crate) start: usize, pub(crate) name_end: usize, pub(crate) end: usize }
 
 impl TagAttr {
     /// The value without its quotes (empty for none), as written.

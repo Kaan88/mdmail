@@ -1096,6 +1096,8 @@ mod imp {
         /// posted with `ready:` once it is revealed, else the colour asked for.
         ground: Rc<Cell<[u8; 3]>>,
         asked_bg: Rc<Cell<(u64, [u8; 3])>>,
+        /// The scheme last told to the engine (`Engine::set_scheme`).
+        scheme: Cell<Option<bool>>,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
@@ -1396,7 +1398,7 @@ mod imp {
             let mut token = 0i64;
             // the view is only used locked down: any step that fails refuses it (the text shows)
             let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
-            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, reader_gen, links_off, file: file.clone(), file_undo, link_check_monitor: false, conv_on: false, at_y: None, ground, asked_bg };
+            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, reader_gen, links_off, file: file.clone(), file_undo, link_check_monitor: false, conv_on: false, at_y: None, ground, asked_bg, scheme: Cell::new(None) };
             let locking = (|| {
                 // a Servo page is locked down by its engine (engines/servo: no navigation, no
                 // new window, no download, its own address only)
@@ -1782,7 +1784,10 @@ mod imp {
             }
             #[cfg(feature = "servo-reader")]
             let html: &str = html_owned.as_deref().unwrap_or(html);
-            self.engine.set_scheme(crate::DARK.with(|d| d.get()));
+            // the engine reports the scheme this page is drawn in (`main.rs::page` says it first
+            // in <html>); any other page (a document preview) is light. A change only is sent.
+            let dark = html.starts_with("<!doctype html><html data-scheme=\"dark\"");
+            if self.scheme.get() != Some(dark) { self.engine.set_scheme(dark); self.scheme.set(Some(dark)); }
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.asked_bg.set((self.seq, super::rgb_of(bg)));
