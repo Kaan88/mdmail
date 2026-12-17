@@ -2222,3 +2222,57 @@ fn a_calendar_cards_keyboard_actions_are_the_drawn_ones() {
     }
     assert!(narrow > 0, "some card is too narrow for Up and Down");
 }
+
+/// `MDMAIL_SETTINGS_RENDER_OUT=<dir>` writes every page whole (a tall 1280 window), light, and
+/// the editors Phase 3 unified, for the review of one pattern per task.
+#[test]
+fn render_phase3_pages() {
+    let _scope = settings::CacheScope::new();
+    let Some(out) = std::env::var_os("MDMAIL_SETTINGS_RENDER_OUT").map(std::path::PathBuf::from) else { return };
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = window_metrics("medium");
+    for def in settings::PAGES.iter() {
+        let mut page = white_boxes_fixture_page(def.id);
+        let bmp = draw_in_window(&mut page, &mut gfx, 1280, 2400, false, &m);
+        crate::ui::shot::write_png(&out.join(format!("p3-{}.png", def.id)), 1280, 2400, &bmp.pixels).unwrap();
+    }
+}
+
+/// Phase 3 (owner, 2026-12-16): the filters sit in one white box with a 1 px line between them,
+/// like the other lists, not in separate cards with page between them; in the real window,
+/// wide and smallest, light and dark, at 100% and 200% text.
+#[test]
+fn the_filters_are_one_box_with_a_line_between_them() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = test_gfx();
+    for (w, h) in [(1280u32, 800u32), (520, 480)] {
+        for dark in [false, true] {
+            for font in ["medium", "huge"] {
+                let m = window_metrics(font);
+                let pal = crate::ui::metrics::Colours::new(dark).pal;
+                let mut page = white_boxes_fixture_page(settings::page::FILTERS);
+                let mut bmp = draw_in_window(&mut page, &mut gfx, w, h, dark, &m);
+                // the second filter in view, with the line above it
+                let second = page.rows.iter().enumerate().filter(|(_, r)| r.kind == "rule").map(|(i, _)| i).nth(1).expect("two filters");
+                scroll_into_view(&mut page, &mut bmp, &mut gfx, w, h, &pal, &m, second);
+                let cards = page.filters.card_rects();
+                assert!(cards.len() >= 2, "{w}x{h} {font}: the fixture's filters ({cards:?})");
+                let body = page.form.body_rect();
+                let mut checked = 0;
+                for pair in cards.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
+                    assert!((a.bottom() - b.y).abs() < 0.5, "{w}x{h} {font}: a gap between filters {a:?} and {b:?}");
+                    if b.y - 4.0 < body.y || b.y + 2.0 > body.bottom() { continue; }
+                    // (in the window's pixels: the page draws zoomed at 200% text)
+                    let probe = page.window_rect(Rect::new(b.cx() - 20.0, b.y, 40.0, 1.0));
+                    assert!(ink_in(&bmp, w, h, probe, pal.line, 8), "{w}x{h} {font} dark {dark}: the line between filters at {b:?}");
+                    let above = page.window_rect(Rect::new(b.cx() - 20.0, b.y - 3.0, 40.0, 2.0));
+                    assert!(!ink_in(&bmp, w, h, above, pal.page, 0) || pal.page == card_fill(&pal),
+                        "{w}x{h} {font} dark {dark}: page background between filters at {b:?}");
+                    checked += 1;
+                }
+                assert!(checked > 0, "{w}x{h} {font}: no two filters in view to check");
+            }
+        }
+    }
+}

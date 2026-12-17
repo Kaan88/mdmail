@@ -158,6 +158,8 @@ pub(super) struct FilterList {
     seed: Vec<(Id, f32)>,
     summary_tips: Vec<(usize, &'static str, Rect, String)>,
     pub(super) toolbar_extra_rows: usize,
+    /// The top and bottom of the filters' one box, as painted.
+    box_ends: Option<(f32, f32)>,
     toolbar_title: Option<Rect>,
     reorder_hint: Option<Rect>,
 }
@@ -586,7 +588,8 @@ impl Page {
                 let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 2.0);
                 let fill = card_fill(pal);
                 draw_card_top_edge(p, pal, details_card, fill);
-                draw_card_bottom_edge(p, pal, details_card, fill);
+                // the filters go on in the same box under it
+                if !self.rows.iter().any(|r| r.kind == "rule") { draw_card_bottom_edge(p, pal, details_card, fill); }
                 let toggle = self.form_index(row).map(|i| self.form.control_rect(i)).unwrap_or_default();
                 let label_w = p.measure(crate::ui::settings_page::rd::LABEL_FACE, crate::ui::settings_page::rd::LABEL_SIZE, &self.rows[row].label);
                 let hint_w = p.measure(Face::Ui, small, REORDER_HINT);
@@ -611,13 +614,20 @@ impl Page {
             let warning_row = i + usize::from(details) + usize::from(warn) + self.warning_extra(rule);
             let tail = self.row_rect_of(warning_row + actions_line).unwrap_or(head);
             let warning_bottom = self.row_rect_of(warning_row).unwrap_or(head).bottom();
-            let rect = Rect::new(col.x, head.y + 4.0, col.w, (tail.bottom() - head.y - 8.0).max(0.0));
+            // the filters sit in one white box, a 1 px line between them (owner, 2026-12-16)
+            let rect = Rect::new(col.x, head.y, col.w, (tail.bottom() - head.y).max(0.0));
             let number = rule.index as usize;
             let surface = Rect::new(col.x, head.y, col.w, tail.bottom() - head.y);
             let track = Id::new(("filter-card", rule.key.as_str()));
             self.filters.cards.push(Card { row: i, slot: number, number, track, head, tail, warning_bottom, rect, surface, offset: 0.0 });
         }
 
+        // one box: each filter reaches the next one's top (the form keeps a pixel between rows)
+        for k in 1..self.filters.cards.len() {
+            let next = self.filters.cards[k].rect.y;
+            let card = &mut self.filters.cards[k - 1];
+            if next > card.rect.bottom() && next - card.rect.bottom() < 4.0 { card.rect.h = next - card.rect.y; }
+        }
         let reordering = self.filter_reordering();
         let (lifted, ghost) = if reordering { self.filters.position_cards(anim) } else { (None, None) };
         self.filters.lifted = lifted;
@@ -631,6 +641,13 @@ impl Page {
             p.rbox_a(ghost, CARD_RADIUS, pal.accent, 0.16);
         }
         let lifted_card = lifted.and_then(|id| self.filters.cards.iter().copied().find(|card| card.track == id));
+        // the box's ends: the topmost and bottommost filters where they are painted (a filter
+        // lifted out of the box has its own)
+        let placed = self.filters.cards.iter().filter(|c| Some(c.track) != lifted).map(|c| c.painted(c.rect));
+        let ends = placed.fold(None, |ends: Option<(f32, f32)>, r| Some(ends.map_or((r.y, r.bottom()), |(t, b)| (t.min(r.y), b.max(r.bottom())))));
+        // the box begins with the "Show each filter's conditions" row above the filters
+        let details_top = self.rows.iter().position(|r| r.key == DETAILS).and_then(|row| self.row_rect_of(row)).map(|r| r.y);
+        self.filters.box_ends = ends.map(|(top, bottom)| (details_top.map_or(top, |d| d.min(top)), bottom));
         for index in 0..self.filters.cards.len() {
             let card = self.filters.cards[index];
             if Some(card.track) != lifted {
@@ -645,7 +662,7 @@ impl Page {
                 let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 1.0);
                 let fill = card_fill(pal);
                 draw_card_top_edge(p, pal, details_card, fill);
-                draw_card_bottom_edge(p, pal, details_card, fill);
+                if self.filters.cards.is_empty() { draw_card_bottom_edge(p, pal, details_card, fill); }
             }
         }
         p.restore(clip);
@@ -680,10 +697,15 @@ impl Page {
         let line = if focused || lifted { pal.accent } else if hovered { pal.popup_line } else { pal.line };
         let ink = if rule.on { pal.text } else { pal.muted };
         if !reordering {
-            p.fill(Rect::new(card.surface.x, card.surface.y - 1.0, card.surface.w, card.surface.h + 2.0), pal.page);
+            // the form's rows under the filter cleared, not the filter above it in the box
+            p.fill(Rect::new(card.surface.x, rect.y, card.surface.w, rect.h.max(card.surface.h)), pal.page);
         }
-        if lifted { p.shadow(rect, CARD_RADIUS, pal.dark); }
-        draw_card_box(p, rect, fill, line);
+        if lifted {
+            p.shadow(rect, CARD_RADIUS, pal.dark);
+            draw_card_box(p, rect, fill, line);
+        } else {
+            self.draw_filter_box_part(p, pal, rect, fill, hovered, focused);
+        }
 
         let cy = head.cy();
         let grip = Rect::new(rect.x + 6.0, cy - 12.0, 22.0, 24.0);
@@ -754,6 +776,31 @@ impl Page {
                 p.text(Face::Semibold, small, fix.x + 4.0, note.cy(), text, pal.accent, (fix.w - 8.0).max(0.0));
                 self.filters.hits.push((Hit { action: Action::Above, row: i }, fix));
             }
+        }
+    }
+}
+
+impl Page {
+    /// Filter `rect`'s part of the filters' one white box: its sides, the box's rounded top or
+    /// bottom when it is at an end, and the 1 px line above it otherwise; a hovered filter is
+    /// tinted, a focused one ringed in the accent inside the box.
+    fn draw_filter_box_part(&self, p: &mut Painter, pal: &Palette, rect: Rect, fill: mdshared_ui::gfx::Rgb, hovered: bool, focused: bool) {
+        let (top, bottom) = self.filters.box_ends.unwrap_or((rect.y, rect.bottom()));
+        let first = (rect.y - top).abs() < 0.5;
+        let last = (rect.bottom() - bottom).abs() < 0.5;
+        let r = CARD_RADIUS;
+        // the box's frame, cut to this filter: rounded only where the box ends
+        let above = if first { 0.0 } else { 2.0 * r };
+        let below = if last { 0.0 } else { 2.0 * r };
+        let frame = Rect::new(rect.x, rect.y - above, rect.w, rect.h + above + below);
+        let clip = p.clip(rect);
+        p.frame(frame, r, if hovered { mix(fill, pal.text, 0.03) } else { fill }, pal.line);
+        p.restore(clip);
+        // the 1 px line above each filter, the first's under the "Show each filter's" row
+        if !first { p.fill(Rect::new(rect.x, rect.y, rect.w, 1.0), pal.line); }
+        if focused {
+            let ring = Rect::new(rect.x + 1.0, rect.y + 1.0, (rect.w - 2.0).max(0.0), (rect.h - 2.0).max(0.0));
+            p.outline(ring, tokens::RADIUS, pal.accent);
         }
     }
 }
