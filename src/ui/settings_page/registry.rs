@@ -318,7 +318,7 @@ pub(super) const SPECS: &[PageSpec] = &[
     PageSpec { id: settings::page::PRIVACY, subtitle: "Control what messages can load and when mdmail sends receipts.", icon: icons::EYE_OFF, advanced: privacy_advanced, icons: PRIVACY_ICONS,
         dropdowns: &["readReceiptResponse"], ..PLAIN },
     PageSpec { id: settings::page::NOTIFICATIONS, subtitle: "Choose the mail and calendar alerts you receive.", icon: icons::BELL, icons: NOTIFICATIONS_ICONS, ..PLAIN },
-    PageSpec { id: settings::page::GENERAL, subtitle: "", icon: icons::GEAR, icons: GENERAL_ICONS, ..PLAIN },
+    PageSpec { id: settings::page::GENERAL, subtitle: "Choose how dates and times are shown.", icon: icons::GEAR, icons: GENERAL_ICONS, ..PLAIN },
     PageSpec { id: settings::page::DESKTOP, subtitle: "Control how mdmail starts and handles links on this computer.", icon: icons::MONITOR, icons: DESKTOP_ICONS, ..PLAIN },
     // the mockups' Density is four segments wherever they fit; Theme is its pictures
     PageSpec { id: settings::page::APPEARANCE, subtitle: "Choose the theme, accent and layout of mdmail.", icon: icons::PALETTE, advanced: look_pages::advanced, icons: APPEARANCE_ICONS,
@@ -349,7 +349,7 @@ pub(super) const SPECS: &[PageSpec] = &[
     // the sync account is a drop-down even with one address
     PageSpec { id: settings::page::BACKUP, subtitle: "Share settings between devices or save a copy yourself.", icon: icons::ARCHIVE, advanced: backup::advanced, icons: BACKUP_ICONS,
         dropdowns: &[crate::device_sync::ACCOUNT], prepare: backup_prepare, ..PLAIN },
-    PageSpec { id: settings::page::TROUBLESHOOTING, subtitle: "", icon: icons::RELOAD, icons: TROUBLESHOOTING_ICONS,
+    PageSpec { id: settings::page::TROUBLESHOOTING, subtitle: "Fix problems by refreshing or resetting what this computer keeps.", icon: icons::RELOAD, icons: TROUBLESHOOTING_ICONS,
         statement: Some((icons::MONITOR, "These actions work on this computer\u{2019}s cached data and settings.")), ..PLAIN },
     PageSpec { id: settings::page::ABOUT, subtitle: "Version and update settings for mdmail.", icon: icons::INFO, icons: ABOUT_ICONS,
         statement: Some((icons::MONITOR, "Kept on this computer.")), ..PLAIN },

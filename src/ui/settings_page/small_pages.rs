@@ -159,7 +159,8 @@ pub(super) mod tests {
     fn small_pages_say_what_the_mockups_say() {
         let _scope = settings::CacheScope::new();
         assert_eq!(subtitle(settings::page::RECOVERY), "Restore items your mail server still has after permanent deletion.");
-        assert_eq!(subtitle(settings::page::TROUBLESHOOTING), "");
+        // Phase 3 (L03): every page has its one purpose sentence (the mockup left this one out)
+        assert_eq!(subtitle(settings::page::TROUBLESHOOTING), "Fix problems by refreshing or resetting what this computer keeps.");
         assert_eq!(subtitle(settings::page::ABOUT), "Version and update settings for mdmail.");
         // the two action-only pages say which data they act on, not where settings are stored; About keeps its storage line
         let said = |id: &str| statement(id).map(|s| s.text);

@@ -1349,7 +1349,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             out.push(row("section", "", "Filters", "", "", false));
             let locked = k.rule_lock_reason();
             if locked.is_none() && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
-                out.push(row("empty", "", "No filters yet", "Add a filter to act on incoming mail.", "filter", false));
+                out.push(row("empty", "", "No filters yet.", "Add a filter to act on incoming mail.", "filter", false));
             }
             if let Some(reason) = locked {
                 if k.filters_loaded { out.push(row("section", "server.rule.toolbar", "Your filters", "", "", false)); }
@@ -1477,7 +1477,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             if tab == "addresses" && (k.ids_loaded || !k.identities.is_empty()) {
                 // Bulwark's identity manager: the first is the primary (default) sender
                 out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
-                if list.is_empty() { out.push(row("value", "", "No addresses yet", "", "", false)); }
+                if list.is_empty() { out.push(row("value", "", "No addresses yet.", "", "", false)); }
                 let reply_only = crate::identities::reply_only_ids(crate::settings::Settings::load().prefs.get(crate::identities::KEY_REPLY_ONLY), &k.owner_key);
                 for (n, i) in list.iter().enumerate() {
                     let id = i["id"].as_str().unwrap_or("");
@@ -4319,7 +4319,7 @@ mod tests {
         let plan = take_run_plan(&mut k).unwrap().unwrap();
         assert_eq!(plan.patch["isEnabled"], false);
         assert!(plan.touches_filters && !plan.after.is_enabled);
-        // "Try again" asks for that write
+        // "Retry" asks for that write
         drop(k);
         assert!(button("server.vacation.retry", &shared).is_some());
         assert!(shared.lock().unwrap_or_else(|e| e.into_inner()).vac_sync_dirty);

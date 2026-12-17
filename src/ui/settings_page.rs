@@ -8695,7 +8695,8 @@ b@x.org
         let _scope = settings::CacheScope::new();
         assert_eq!(subtitle(settings::page::PRIVACY), "Control what messages can load and when mdmail sends receipts.");
         assert_eq!(subtitle(settings::page::NOTIFICATIONS), "Choose the mail and calendar alerts you receive.");
-        assert_eq!(subtitle(settings::page::GENERAL), "");
+        // Phase 3 (L03): every page has its one purpose sentence (the mockup left this one out)
+        assert_eq!(subtitle(settings::page::GENERAL), "Choose how dates and times are shown.");
         assert_eq!(subtitle(settings::page::DESKTOP), "Control how mdmail starts and handles links on this computer.");
         let labels = |tab: &str| -> Vec<String> {
             white_boxes_fixture_page(tab).rows.iter().filter(|r| !is_card_wrapped(r)).map(|r| r.label.clone()).collect()

@@ -106,7 +106,7 @@ impl View {
                 }
             }
             has_identity_manager |= row.key == "server.ident.new";
-            if identities && !show_identities && (row.key.starts_with("server.ident.") || row.label == "No addresses yet") {
+            if identities && !show_identities && (row.key.starts_with("server.ident.") || row.label == "No addresses yet.") {
                 continue;
             }
             if row.key.starts_with("all-mail:folder:") && !searching
@@ -122,7 +122,7 @@ impl View {
         if let Some(at) = summary_at.filter(|_| has_identity_manager) {
             let mut summary = emails.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
             if emails.len() > 2 { summary.push_str(&format!(" and {} more", emails.len() - 2)); }
-            if emails.is_empty() { summary = "No addresses yet".into(); }
+            if emails.is_empty() { summary = "No addresses yet.".into(); }
             visible.insert(at, row_of("button", ADDRESSES.into(), "Your addresses", &summary,
                 if show_identities && !searching { "Hide addresses" } else { "Edit addresses…" }));
         }

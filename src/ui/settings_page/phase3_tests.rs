@@ -79,3 +79,29 @@ fn every_page_with_an_editor_in_its_rows_has_its_registry_entry() {
     unique.dedup();
     assert_eq!(unique.len(), orders.len(), "one saving place per page");
 }
+
+/// L03: every page's header has its title and one purpose sentence (General and
+/// Troubleshooting had none).
+#[test]
+fn l03_every_page_says_what_it_is_for() {
+    for s in registry::SPECS {
+        assert!(s.subtitle.ends_with('.') && s.subtitle.len() > 20, "{}: {:?}", s.id, s.subtitle);
+    }
+}
+
+/// L02: the same command has the same word on every page: Set as default (not Make default),
+/// Retry (not Try again), and an empty list is a full sentence.
+#[test]
+fn l02_one_word_per_command() {
+    let sources = [include_str!("../assistant_settings.rs"), include_str!("vacation.rs"), include_str!("contacts.rs"),
+        include_str!("calendar.rs"), include_str!("../../server_settings.rs"), include_str!("../../security.rs")];
+    for src in sources {
+        for word in ["\"Make default\"", "\"Try again\""] {
+            assert!(!src.contains(word), "{word} is still a Settings word");
+        }
+        // "No address books yet." as "No templates yet.": an empty list is a sentence
+        for line in src.lines().filter(|l| l.contains("\"No ") && l.contains(" yet\"")) {
+            panic!("an empty list without its full stop: {}", line.trim());
+        }
+    }
+}

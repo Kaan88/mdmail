@@ -174,7 +174,7 @@ impl Page {
                 }
             }
             if cache.as_ref().unwrap().books.is_empty() {
-                out.push(row("value", "contacts.emptyBooks", "No address books yet", "", ""));
+                out.push(row("value", "contacts.emptyBooks", "No address books yet.", "", ""));
             }
         } else {
             if cache.is_none() {
@@ -268,7 +268,7 @@ impl Page {
         }
         match snapshot {
             Some(Ok(s)) if s.counts().is_empty() => {
-                out.push(row("value", "contacts.emptyCategories", "No categories in use", "", ""))
+                out.push(row("value", "contacts.emptyCategories", "No categories in use.", "", ""))
             }
             Some(Ok(snapshot)) => {
                 let mut categories: Vec<_> = snapshot.counts().iter().collect();

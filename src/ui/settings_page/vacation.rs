@@ -46,7 +46,7 @@ pub(crate) fn rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
     if k.vac_off_failed && v["isEnabled"] != true && f.includes_vacation {
         // switching off reached the server, but the filters script still includes its vacation
         // script (an edit not written yet is not a failure: the script still has it until then)
-        out.push(row("button", "server.vacation.retry", "Still running", "The reply is off here, but the filters script still sends it: switching it off there did not go through. It is tried again with your next change.", "Try again", false));
+        out.push(row("button", "server.vacation.retry", "Still running", "The reply is off here, but the filters script still sends it: switching it off there did not go through. It is tried again with your next change.", "Retry", false));
     }
     if f.not_running {
         out.push(row("value", "", "Not running yet", "Forwarding or reply recipients are stored, but the server's own vacation script took over. Switch the reply off and on to set it right.", "", false));
