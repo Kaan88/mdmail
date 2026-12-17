@@ -115,6 +115,19 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Owner todos (2026-12-18)
+
+- **A single Outlook message is folded whole behind "Show quoted text".** Some Outlook messages put the
+  sender's own text, signature included, inside `<div id="divRplyFwdMsg">` as the body's first element,
+  with only Outlook's head `<style> P {margin-top:0;margin-bottom:0;} </style>` before it. `fold_range`
+  (`src/ui/reader_pane.rs`) means to leave a message with nothing before its quote unfolded, but its
+  "visible text before the quote" scan counts any text outside a tag, so the CSS inside `<style>` (and
+  `<title>`, comments, `<head>`) counts as visible and the whole message folds, leaving the reader
+  with only the toggle and the attachment. Fix: skip `<head>`, `<style>`, `<script>`, `<title>` and
+  comments in that scan, and also leave it unfolded when what is folded holds no Outlook header
+  (no From:/Sent: block inside `divRplyFwdMsg`), since then it is not a quote. Test with a synthetic
+  Outlook body (style in head, divRplyFwdMsg first, no From: block) in both layouts and engines.
+
 ## Owner todos (2026-12-16)
 
 - Done in 0.16.0: **White boxes on the redesigned Settings pages.** The redesigned pages read better, but the boxes of
