@@ -360,6 +360,10 @@ planned, or delete it:
     do). Commands should act on the waiting message without opening it visually; not done.
   - When the open message's frame cannot come back after a waiting open is given up (Servo, or no
     kept frame), its page is made again: a moment of its ground.
+  - Later: the kept pages' decoded pictures and GPU memory are not bounded (see below).
+  - Not covered by a test: a message opened by the watch while its page is on screen but not
+    confirmed, then marked unread by hand (`u`) before the page shows. The held mark is dropped on
+    any read or unread action (`drop_held_activation`); the demo cannot hold a confirmation back.
   - Later: Servo's held-frame report (`servo_frame_held`) carries no switch number: a frame of an
     earlier switch arriving late could count for the next (the page's number is checked, the
     frame's is not). `Unfronted` (the open message's kept frame could not come back) is ignored

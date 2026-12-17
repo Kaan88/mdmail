@@ -1558,6 +1558,7 @@ impl Shell {
         self.search.field_mut().set_text("");
         self.timers.cancel(Timer::Search);
         self.timers.cancel(Timer::MarkRead);
+        self.drop_held_activation();
     }
 
     /// The server turned the session's push down (its sign-in was revoked): the session is
@@ -2534,6 +2535,7 @@ impl Shell {
         self.reader.many_emails = self.selected_emails();
         self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
+        self.drop_held_activation();
         self.timers.cancel(Timer::Open);
     }
 
@@ -2695,6 +2697,8 @@ impl Shell {
         self.prefetch_bodies(id, &[]);
         self.rx.layout_preview = mode == OpenMode::LayoutPreview;
         self.timers.cancel(Timer::MarkRead);
+        // (an earlier open's held activation never follows this one; a commit's own is kept)
+        if !self.rx.mark_on_reveal { self.drop_held_activation(); }
         self.timers.cancel(Timer::Open);
         let plan = if may_mark_read { rp::mark_plan(crate::msgload::mark_delay(&settings::snapshot()), true) } else { MarkRead::Never };
         let hide_inline = settings::bool_pref("hideInlineImageAttachments", true);
@@ -2787,7 +2791,9 @@ impl Shell {
     fn mark_when_shown(&mut self, cx: &mut Cx<'_, Msg>, id: &str, plan: MarkRead) {
         if !self.reader.is_ready() || !self.reader.guard.is_open(id) { return; }
         // its page was not confirmed on screen at the open: the mark waits for its reveal
-        if self.rx.mark_on_reveal { self.rx.mark_held = Some((id.to_string(), plan)); return; }
+        if self.rx.mark_on_reveal {
+            if let Some(h) = self.rx.held.as_mut().filter(|h| h.id == id) { h.plan = Some(plan); return; }
+        }
         match plan {
             MarkRead::Now => self.mark_read(cx, id),
             MarkRead::After(d) => { self.reader.mark.arm(id); self.timers.arm_in(Timer::MarkRead, cx.now(), d); }
@@ -2951,6 +2957,7 @@ impl Shell {
         self.clear_reader_engaged();
         self.reader.mark = rp::PendingMark::default();
         self.timers.cancel(Timer::MarkRead);
+        self.drop_held_activation();
         self.timers.cancel(Timer::Open);
         !self.reader.is_ready()
     }
@@ -7205,7 +7212,7 @@ impl App for Shell {
             // a held page's limit: the frame drawn now shows it (`page_hold_now`)
             Some(Timer::PageHold) => { self.page_hold_wake(); cx.request_redraw_all(); }
             // the page of a message opened from the cache took too long: it opens as any other
-            Some(Timer::OpenHold) => self.commit_pending_open(cx),
+            Some(Timer::OpenHold) => { self.rx.commit_timeout = true; self.commit_pending_open(cx); self.rx.commit_timeout = false; }
             Some(Timer::FrontWatch) => self.front_watch_fired(cx),
             Some(Timer::PrepAhead) => self.prep_ahead(cx),
             #[cfg(windows)]
@@ -7600,7 +7607,7 @@ pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)
 pub(super) fn key_acts_on_message(k: &KeyPress, ctx: crate::shortcuts::Ctx) -> bool {
     use crate::shortcuts::{self as keys, Action};
     let Some(name) = &k.name else { return false };
-    if is_shift_f10(k) { return true; }
+    if is_shift_f10(k) { return !ctx.typing; }
     matches!(keys::resolve_key(keys::Place::Mail, ctx, name, k.mods), Action::Mail(_))
 }
 

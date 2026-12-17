@@ -461,11 +461,13 @@ pub struct Rx {
     /// Servo's frames are held back (`MailWeb::freeze`): every way out of a page put on screen
     /// ahead of its header lets them out (`end_front`).
     pub(super) frozen: bool,
-    /// The open being made now had its page asked on screen without confirmation: its mark as
-    /// read waits for the page's reveal (`mark_held`).
+    /// The open being made now is not known to show its page (the watch or the wait's limit
+    /// opened it): its mark as read and its read receipt wait for the page's reveal (`held`).
     pub(super) mark_on_reveal: bool,
-    /// A mark as read waiting for the open message's page to show.
-    pub(super) mark_held: Option<(String, MarkRead)>,
+    /// What an open whose page was not confirmed does once that page shows (`HeldOpen`).
+    pub(super) held: Option<HeldOpen>,
+    /// The waiting open is being opened by a timeout (`Timer::OpenHold`), not by its page.
+    pub(super) commit_timeout: bool,
     /// How often the watch on a page asked on screen fired (`switch-state`; none in a normal switch).
     pub(super) front_watches: u32,
     /// The demo's prepared bodies, as the body cache keeps them for a live account: by row and
@@ -689,6 +691,19 @@ pub(super) struct PendingOpen {
 /// whose pages each carry their own policy) must be what the page's remote content asks for
 /// (SL-03: no blocked page where the gate is open, no allowed one where opening it would reload
 /// the view), and a page not opened (`opened` false, a neighbour) must load nothing from the web.
+/// The activation of an open whose page was not confirmed on screen (opened by the watch or the
+/// wait's limit): its mark as read and its read receipt, done when that open's own page (`seq`)
+/// is revealed with the message still open. Anything that ends or replaces the open, or marks it
+/// read or unread itself, drops it (`drop_held_activation`).
+#[derive(Clone, Debug)]
+pub(super) struct HeldOpen {
+    pub id: String,
+    /// The page show that must be revealed (0 until the open made it).
+    pub seq: u64,
+    pub plan: Option<MarkRead>,
+    pub receipt: bool,
+}
+
 /// What the window does once the view answers a page asked on screen (`fronted:pid:ok`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fronted {
@@ -984,8 +999,11 @@ impl Shell {
                     // shown before its limit: no wake for it
                     self.timers.cancel(Timer::PageHold);
                     if let Some((_, row)) = self.rx.page_next.take().filter(|(k, _)| *k == n) { self.rx.page_on = Some(row); }
-                    // the mark as read of a message whose page was not confirmed at its open
-                    if let Some((id, plan)) = self.rx.mark_held.take() { self.mark_when_shown(cx, &id, plan); }
+                    // the activation of a message whose page was not confirmed at its open: only
+                    // that open's own page, the message still open
+                    if let Some(h) = self.rx.held.take() {
+                        if h.seq == n && self.reader.guard.is_open(&h.id) { self.held_activation(cx, h); }
+                    }
                     self.reader.web_waiting = false;
                     self.reader.web_fresh = false;
                     self.end_theme_hold(cx);
@@ -1351,12 +1369,32 @@ impl Shell {
             && (!p.selected || self.mlist.single().is_some_and(|m| m.id == p.id))
     }
 
+    /// The activation of an open whose page was not confirmed (`HeldOpen`): now that its page
+    /// shows, its mark as read and its read receipt.
+    fn held_activation(&mut self, cx: &mut Cx<'_, Msg>, h: HeldOpen) {
+        if let Some(plan) = h.plan { self.mark_when_shown(cx, &h.id, plan); }
+        if h.receipt {
+            if let (Some(c), Some(m)) = (self.row_client(&h.id), self.rx.msg.clone()) {
+                if let Some(f) = crate::reader::auto_receipt_followup(c, &m, &h.id, &settings::snapshot()) {
+                    self.followup(f);
+                    self.refresh_banners();
+                }
+            }
+        }
+    }
+
+    /// A held activation never follows: the open ended, was replaced, or was marked by hand.
+    pub(super) fn drop_held_activation(&mut self) { self.rx.held = None; }
+
     /// Input that opens a waiting message first: a key acting on a message (`key_acts_on_message`;
     /// typed text never: a key's text follows its key event, which decided already).
     pub(super) fn opens_pending(&self, event: &Event) -> bool {
         let Event::Key(k) = event else { return false };
         if self.rx.pending_open.is_none() { return false; }
-        key_acts_on_message(k, crate::shortcuts::Ctx { has_mail: true, ..self.key_ctx() })
+        // with the context the key's own handler resolves it in: the second key of a `g`
+        // sequence goes to a folder, never acts on the message
+        let g_pending = self.go_armed.is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE);
+        key_acts_on_message(k, crate::shortcuts::Ctx { has_mail: true, g_pending, ..self.key_ctx() })
     }
 
     /// The waiting message as the cache holds it now (keywords and folders as they are), and
@@ -1445,7 +1483,9 @@ impl Shell {
         self.rx.front_watches += 1;
         if self.rx.pending_open.as_ref().is_some_and(|p| p.fronted) {
             if let Some(p) = self.rx.pending_open.as_mut() { p.confirmed = false; }
+            self.rx.commit_timeout = true;
             self.commit_pending_open(cx);
+            self.rx.commit_timeout = false;
         }
         if !self.rx.unfreeze { self.end_front(); }
     }
@@ -1481,11 +1521,20 @@ impl Shell {
         let reuse = fresh.as_ref().is_some_and(|(_, reuse)| *reuse) && !stale;
         if reuse { self.rx.page_made = Some(p.page); if p.fronted && p.confirmed { self.rx.fronted = Some(p.id.clone()); } }
         else { self.unstage_kept(); }
-        // a page asked on screen but not confirmed there: the mark as read waits for its reveal
-        self.rx.mark_on_reveal = p.fronted && !p.confirmed;
+        // opened by a timeout (the watch, the wait's limit) rather than by its page shown: the
+        // mark as read and the read receipt wait for that page's reveal
+        let timeout = std::mem::take(&mut self.rx.commit_timeout);
+        self.rx.mark_on_reveal = (p.fronted && !p.confirmed) || timeout;
+        self.rx.held = self.rx.mark_on_reveal.then(|| HeldOpen { id: p.id.clone(), seq: 0, plan: None, receipt: p.may_send_receipt });
+        let receipt = p.may_send_receipt && !self.rx.mark_on_reveal;
         // (a message no longer cached opens as any other, through a worker)
-        self.open_message_now(cx, &p.id, p.may_mark_read, p.may_send_receipt, p.mode, fresh.map(|(b, _)| b));
+        self.open_message_now(cx, &p.id, p.may_mark_read, receipt, p.mode, fresh.map(|(b, _)| b));
         self.rx.fronted = None;
+        if self.rx.mark_on_reveal {
+            // bound to the page this open showed
+            let seq = self.rx.seq;
+            if let Some(h) = self.rx.held.as_mut().filter(|h| h.id == p.id) { h.seq = seq; }
+        }
         self.rx.mark_on_reveal = false;
         // the page swapped in with its header: Servo's held frames show with this draw
         // (`place_web`); any other way, nothing stays held
@@ -2625,6 +2674,8 @@ impl Shell {
         let action = action.as_str();
         // marked unread on purpose (any control): an expanded card of them in view is not marked
         // read again by itself (read tracking), under its list id or its server id
+        // read or unread by hand: an automatic mark (or receipt) still waiting never follows
+        if matches!(action, "read" | "read!" | "unread" | "unread!") { self.drop_held_activation(); }
         if matches!(action, "unread" | "unread!") {
             let kept: Vec<String> = ids.iter().flat_map(|id| [id.clone(), crate::unified::real_id(id).to_string()]).collect();
             self.rx.cards.keep_unread(&kept);
