@@ -2929,6 +2929,94 @@ mod tests {
         }
     }
 
+    /// A fake server that records every call it is sent and answers `answer(method)`.
+    fn recording_server(answer: fn(&str) -> serde_json::Value) -> (crate::jmap::Client, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = log.clone();
+        let mut client = crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"], move |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    kept.lock().unwrap().push(c.clone());
+                    let m = c[0].as_str().unwrap_or("");
+                    serde_json::json!([m, answer(m), c[2]])
+                }).collect())
+            });
+        client.session["accounts"]["A"]["accountCapabilities"][crate::security::CAPABILITIES[0]] = serde_json::json!({});
+        (client, log)
+    }
+
+    /// The page's typing queued by a key (`take_deferred`), applied as the window applies it.
+    fn apply_typing(sh: &mut super::Shell) {
+        let page = sh.settings_page.as_mut().unwrap();
+        let cache = page.srv.clone().unwrap();
+        for act in page.take_deferred() {
+            let super::Act::Server(key, value) = act else { panic!("not an edit: {act:?}") };
+            let _ = crate::server_settings::edit(&key, &value, &cache);
+        }
+    }
+
+    /// Review A6: a footer's commit, by its press or Ctrl+S, goes all the way: the page's check,
+    /// the window's question where it asks one, and the request the server is sent, for an app
+    /// password, an address and turning on encryption at rest (a template's: the template tests).
+    #[test]
+    fn a_footers_commit_reaches_its_check_question_and_server_request() {
+        use super::*;
+        use mdshared_ui::settings::Slot;
+        let _scope = settings::CacheScope::new();
+        // an app password: a name first (said on the page), then one create with that name
+        let mut page = sp::test_pages::ended_form("app password");
+        assert_eq!(sp::test_pages::press_footer(&mut page, "server.sec.app.create", Slot::Button), Act::Say("Enter a name to create it.".into()));
+        let cache = page.srv.clone().unwrap();
+        sp::test_pages::type_into(&mut page, "server.sec.app.desc", "Laptop");
+        let (client, log) = recording_server(|m| if m == "x:AppPassword/set" { json!({"created": {"new": {"id": "ap1", "secret": "s3cret-value"}}}) } else { json!({}) });
+        cache.lock().unwrap().sec.owner = client.state_key();
+        let (mut sh, act) = ctrl_s_on(page, "server.sec.app.desc");
+        assert_eq!(act, Act::Button("server.sec.app.create".into()));
+        apply_typing(&mut sh);
+        assert!(!sh.ask_settings_delete("server.sec.app.create") && !sh.ask_settings_confirm("server.sec.app.create"), "nothing to ask");
+        crate::server_settings::button("server.sec.app.create", &cache).expect("a server job")(&client, &cache).expect("created");
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!((calls[0][0].as_str(), &calls[0][1]["create"]["new"]["description"]), (Some("x:AppPassword/set"), &json!("Laptop")));
+        assert_eq!(cache.lock().unwrap().sec.shown.as_ref().map(|s| s.secret.as_str()), Some("s3cret-value"), "shown once");
+
+        // an address: a bad email is refused with its reason and nothing sent; a good one is created
+        let mut page = sp::test_pages::ended_form("address");
+        let cache = page.srv.clone().unwrap();
+        sp::test_pages::type_into(&mut page, "server.ident.f.email", "not-an-address");
+        let (client, log) = recording_server(|m| if m == "Identity/set" { json!({"created": {"new-identity": {"id": "i9"}}}) } else { json!({}) });
+        cache.lock().unwrap().owner = client.state_key();
+        let (mut sh, act) = ctrl_s_on(page, "server.ident.f.email");
+        assert_eq!(act, Act::Button("server.ident.save".into()));
+        apply_typing(&mut sh);
+        assert!(!sh.ask_settings_delete("server.ident.save") && !sh.ask_settings_confirm("server.ident.save"));
+        let refused = crate::server_settings::button("server.ident.save", &cache).expect("the refusal")(&client, &cache);
+        assert!(refused.as_ref().is_err_and(|e| !e.is_empty()), "{refused:?}");
+        assert!(log.lock().unwrap().is_empty(), "nothing sent");
+        let _ = crate::server_settings::edit("server.ident.f.email", &json!("robin@example.com"), &cache);
+        crate::server_settings::button("server.ident.save", &cache).expect("the save")(&client, &cache).expect("created");
+        let calls = log.lock().unwrap().clone();
+        let set: Vec<_> = calls.iter().filter(|c| c[0] == "Identity/set").collect();
+        assert_eq!(set.len(), 1, "{calls:?}");
+        assert_eq!(set[0][1]["create"]["new-identity"]["email"], "robin@example.com");
+
+        // encryption at rest: Ctrl+S asks the careful question; its answer sends the setting
+        let page = sp::test_pages::ended_form("encryption");
+        let cache = page.srv.clone().unwrap();
+        let (client, log) = recording_server(|m| if m == "x:AccountSettings/set" { json!({"updated": {"singleton": null}}) } else { json!({}) });
+        cache.lock().unwrap().sec.owner = client.state_key();
+        let (mut sh, act) = ctrl_s_on(page, "server.sec.enc.append");
+        let Act::Button(key) = act else { panic!("{act:?}") };
+        assert!(sh.ask_settings_confirm(&key), "asked first");
+        assert!(log.lock().unwrap().is_empty(), "nothing sent before the answer");
+        let job = crate::security::confirmed_button(&mut cache.lock().unwrap().sec, "enc.enable").expect("the answer's job");
+        job(&client, &cache).expect("turned on");
+        let calls = log.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0][0], "x:AccountSettings/set");
+        assert_eq!(calls[0][1]["update"]["singleton"]["encryptionAtRest"]["publicKey"], "k1");
+    }
+
     /// Escape through the window's key dispatcher: the act.
     fn escape_in(sh: &mut super::Shell) -> super::Act {
         use super::*;
@@ -3728,6 +3816,26 @@ mod tests {
         assert!(!answer(&mut sh, "server.cal.delete:rev"));
         assert!(sh.status.contains("Not in the demo"), "{}", sh.status);
         assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "the delete's words go with it");
+
+        // asked, then the account changed before the answer (its epoch moved): nothing runs
+        let mut defs = crate::tags::defs_for(login);
+        crate::tags::add_path(&mut defs, "Invoices", "red").unwrap();
+        crate::tags::save_for(login, &defs);
+        let invoices = crate::tags::defs_for(login).into_iter().find(|t| t.label == "Invoices").unwrap().id;
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.login = Some(login.into());
+        let cache = crate::server_settings::demo_identities();
+        page.srv = Some(cache.clone());
+        assert!(page.open_id(crate::settings::page::FOLDERS));
+        page.server_ready = true;
+        page.load();
+        sh.settings_page = Some(page);
+        let key = format!("tag.delete:{invoices}");
+        assert!(sh.ask_settings_delete(&key));
+        let Some(Ask::SettingsDelete { key, epoch, state, .. }) = sh.fm.ask.take() else { panic!("the one delete dialog") };
+        cache.lock().unwrap().sec.epoch += 1;
+        assert!(!sh.answer_settings_delete(&key, epoch, state), "nothing to tell the folder list");
+        assert!(crate::tags::defs_for(login).iter().any(|t| t.id == invoices), "the tag is kept: the answer was for another account");
     }
 
     /// Review N4: a delete the dialog asked about says Deleting… while it runs (it said Saving…).
