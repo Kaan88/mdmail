@@ -829,11 +829,11 @@ pub(crate) fn has_remote_stylesheet(html: &str) -> bool {
 
 /// One attribute of a start tag as written: its lowercase name, where it starts and ends (value
 /// included) and where its name ends.
-struct TagAttr { name: String, start: usize, name_end: usize, end: usize }
+pub(crate) struct TagAttr { pub(crate) name: String, pub(crate) start: usize, pub(crate) name_end: usize, pub(crate) end: usize }
 
 impl TagAttr {
     /// The value without its quotes (empty for none), as written.
-    fn value<'a>(&self, html: &'a str) -> &'a str {
+    pub(crate) fn value<'a>(&self, html: &'a str) -> &'a str {
         let rest = html[self.name_end..self.end].trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
         let Some(v) = rest.strip_prefix('=') else { return "" };
         let v = v.trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
@@ -847,7 +847,7 @@ impl TagAttr {
 /// The attributes of the start tag whose name ends at `from`, split as the HTML tokenizer does
 /// (as `sanitize_pass` does), and the index of the `>` that ends the tag. `None` when the text
 /// ends first.
-fn tag_attrs(s: &str, from: usize) -> Option<(Vec<TagAttr>, usize)> {
+pub(crate) fn tag_attrs(s: &str, from: usize) -> Option<(Vec<TagAttr>, usize)> {
     let b = s.as_bytes();
     let mut attrs = Vec::new();
     let mut p = from;
