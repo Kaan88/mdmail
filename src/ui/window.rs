@@ -4793,6 +4793,12 @@ impl Shell {
             match rest {
                 "watch" => self.rx.switch_frames = Some(Vec::new()),
                 "stop" => self.rx.switch_frames = None,
+                // (demo, tests) the kept pages go, the one on screen stays: the next open of any
+                // other message waits for its page to be made (`MDMAIL_DEMO_PREP_DELAY_MS`)
+                "forget" if self.demo => {
+                    self.rx.kept.drop_kept();
+                    if let Some(w) = self.web.as_ref() { w.script(&format!("window.__bb.retain({})", json!(self.rx.kept.kept()))); }
+                }
                 _ => {}
             }
             return Some(self.switch_state().to_string());

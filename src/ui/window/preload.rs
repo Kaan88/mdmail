@@ -33,7 +33,8 @@ pub(super) fn demo_latency() -> Duration {
 }
 
 /// `MDMAIL_DEMO_PREP_DELAY_MS` (demo only, tests): a page made out of view reports itself laid
-/// out this much later, so a test can act while an open waits for it.
+/// out this much later, so a test can act while an open waits for it; and no page is made ahead
+/// (`prep_ahead`), so only the test's own opens decide which pages are laid out.
 pub(super) fn demo_prep_delay() -> Option<Duration> {
     static MS: OnceLock<u64> = OnceLock::new();
     let ms = *MS.get_or_init(|| std::env::var("MDMAIL_DEMO_PREP_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));

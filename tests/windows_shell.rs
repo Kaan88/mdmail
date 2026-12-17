@@ -210,6 +210,14 @@ fn switching_between_cached_messages_never_draws_an_empty_body() {
     assert!(s["kept"].as_u64().unwrap() >= 2, "the two messages left are kept: {s}");
 }
 
+/// The pages the view keeps go (the one on screen stays), so the next open of another message
+/// waits for its page, held back by `MDMAIL_DEMO_PREP_DELAY_MS` (which also makes none ahead):
+/// a test sees the wait itself, never a page laid out by an earlier step.
+fn forget_pages(io: &mut BufReader<TcpStream>) {
+    let s: Value = serde_json::from_str(&command(io, "switch-state forget")).unwrap();
+    assert!(s["pending"].is_null(), "nothing waits while the pages are forgotten: {s}");
+}
+
 /// Message `id` made unread (the demo's own messages are read), checked: a test of a read mark
 /// that never happens needs a message that is not read already.
 fn make_unread(io: &mut BufReader<TcpStream>, id: &str) {
@@ -265,6 +273,7 @@ fn a_waiting_open_gives_way_to_the_selection_and_to_a_theme_change() {
         settled(&mut io, id);
     }
     // the third waits for its page; the selection goes back to the second, on screen
+    forget_pages(&mut io);
     assert!(command(&mut io, "select 4").starts_with("ok "));
     let s = json(&mut io, "switch-state");
     assert_eq!(s["pending"], ids[2], "it waits for its page: {s}");
@@ -277,6 +286,7 @@ fn a_waiting_open_gives_way_to_the_selection_and_to_a_theme_change() {
     assert_eq!(s["open"], ids[1], "the given-up message never opened: {s}");
     assert_ne!(read_mark(&mut io, ids[2]), Value::Bool(true), "nor was it marked read");
     // waiting again, then the theme changes: it opens now, its page made in the new colours
+    forget_pages(&mut io);
     assert!(command(&mut io, "select 4").starts_with("ok "));
     assert_eq!(json(&mut io, "switch-state")["pending"], ids[2]);
     let before = json(&mut io, "switch-state");
@@ -323,6 +333,7 @@ fn a_waiting_open_never_opens_unwanted_or_half_made() {
         settled(&mut io, id);
     }
     // typed text (a key's text: `j` in the reader) is no command: the waiting open stays waiting
+    forget_pages(&mut io);
     assert!(command(&mut io, "select 4").starts_with("ok "));
     assert_eq!(json(&mut io, "switch-state")["pending"], ids[2]);
     command(&mut io, "type j");
@@ -337,6 +348,7 @@ fn a_waiting_open_never_opens_unwanted_or_half_made() {
     // a reply opened over the reader: the waiting message is no longer wanted, it never opens
     command(&mut io, "select 3");
     settled(&mut io, ids[1]);
+    forget_pages(&mut io);
     command(&mut io, "select 4");
     assert_eq!(json(&mut io, "switch-state")["pending"], ids[2]);
     assert!(command(&mut io, "compose reply").starts_with("ok"));
@@ -379,6 +391,7 @@ fn a_waiting_open_passed_over_by_the_keyboard_or_clicks_never_opens() {
     assert!(command(&mut io, &format!("open {}", ids[0])).starts_with("ok "));
     settled(&mut io, ids[0]);
     // m3 waits for its page; Down moves the list to m4 before m3's page is laid out
+    forget_pages(&mut io);
     assert!(command(&mut io, "select 3").starts_with("ok "));
     assert_eq!(json(&mut io, "switch-state")["pending"], ids[1]);
     command(&mut io, "key Down");
@@ -389,6 +402,7 @@ fn a_waiting_open_passed_over_by_the_keyboard_or_clicks_never_opens() {
     assert!(s["pending"].is_null(), "{s}");
     assert_ne!(read_mark(&mut io, ids[1]), Value::Bool(true), "the message passed over was never marked read");
     // clicks A -> B -> C while B waits: C opens, B never does
+    forget_pages(&mut io);
     assert!(command(&mut io, "select 3").starts_with("ok "));
     assert!(command(&mut io, "select 2").starts_with("ok "));
     settled(&mut io, ids[0]);
@@ -439,6 +453,7 @@ fn reader_j_and_k_count_from_the_waiting_message() {
     }
     assert!(in_reader(&mut io), "the reader has the keyboard: {}", json(&mut io, "shell")["focus"]);
     // j j: the first j waits for m3's page, the second goes on from m3 to m4
+    forget_pages(&mut io);
     command(&mut io, "key j");
     assert_eq!(json(&mut io, "switch-state")["pending"], ids[1], "m3 waits for its page");
     command(&mut io, "key j");
@@ -448,6 +463,7 @@ fn reader_j_and_k_count_from_the_waiting_message() {
     assert_eq!(s["open"], ids[2], "j j went two messages on: {s}");
     assert_ne!(read_mark(&mut io, ids[1]), Value::Bool(true), "m3, passed over, was never marked read");
     // k k: back two, to m2
+    forget_pages(&mut io);
     command(&mut io, "key k");
     assert_eq!(json(&mut io, "switch-state")["pending"], ids[1], "m3 waits for its page again");
     command(&mut io, "key k");
@@ -490,6 +506,7 @@ fn a_waiting_unread_message_is_not_marked_by_go_to_keys_nor_after_u() {
     let starred = |io: &mut BufReader<TcpStream>| json(io, &format!("keywords {}", ids[1]))["$flagged"].clone();
     let star_before = starred(&mut io);
     // g s while m3 waits: Starred opens, m3 is neither opened nor starred nor marked read
+    forget_pages(&mut io);
     assert!(command(&mut io, "select 3").starts_with("ok "));
     let before = json(&mut io, "switch-state");
     assert_eq!(before["pending"], ids[1]);
@@ -515,6 +532,7 @@ fn a_waiting_unread_message_is_not_marked_by_go_to_keys_nor_after_u() {
     assert!(command(&mut io, &format!("open {}", ids[0])).starts_with("ok "));
     settled(&mut io, ids[0]);
     make_unread(&mut io, ids[1]);
+    forget_pages(&mut io);
     assert!(command(&mut io, "select 3").starts_with("ok "));
     assert_eq!(json(&mut io, "switch-state")["pending"], ids[1]);
     command(&mut io, "key u");

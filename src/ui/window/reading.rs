@@ -1632,6 +1632,8 @@ impl Shell {
     /// (remote content blocked or none), so no sender learns of a message the user has not opened.
     pub(super) fn prep_ahead(&mut self, _cx: &mut Cx<'_, Msg>) {
         self.kept_view_check();
+        // (tests holding pages back decide themselves which are laid out)
+        if preload::demo_prep_delay().is_some() { return; }
         if self.rx.pending_open.is_some() || !self.reader.is_ready() || self.rx.revealed != self.rx.seq || !self.rx.shell_ready { return; }
         let Some(open) = self.reader.guard.current().map(String::from) else { return };
         if self.reader.conv.is_some() { return; }
