@@ -1317,6 +1317,38 @@ impl Shell {
         if changed { page.load(); cx.request_redraw_all(); }
     }
 
+    /// A filter's ⋯ menu, under its button (`Page::filter_menu`): Move up, Move down, then the
+    /// red Delete filter… last.
+    fn settings_filter_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == crate::settings::page::FILTERS) else { return };
+        let Some(anchor) = page.filter_more_anchor(id) else { return };
+        let items: Vec<MarkedItem<Pick>> = page.filter_menu(id).into_iter().map(|(key, label, icon, enabled, danger)| {
+            let item = Item::new(Pick::SettingsKey(key), label).icon(icon).enabled(enabled);
+            if danger { item.sep().danger() } else { item.into() }
+        }).collect();
+        self.open_settings_row_menu(cx, items, anchor);
+    }
+
+    /// Opens a Settings row's ⋯ menu under `anchor` (window pixels), its right edge on the button's.
+    fn open_settings_row_menu(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<MarkedItem<Pick>>, anchor: mdshared_ui::gfx::Rect) {
+        if items.is_empty() { return; }
+        let mut menu = Menu::new_marked(items, anchor.right(), anchor.bottom() + 4.0, true).around(anchor);
+        menu.set_high_contrast(cx.high_contrast());
+        self.menu = Some(menu.into());
+        cx.request_redraw_all();
+    }
+
+    /// An item of a Settings row's ⋯ menu: its key pressed, as a row's button (a delete asks
+    /// the shared dialog first), or the page's own step (a calendar's reminders, colour, order).
+    pub(super) fn settings_row_menu_pick(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if let Some(act) = self.settings_page.as_mut().and_then(|p| p.row_menu_key(key)) {
+            self.settings_act(cx, act);
+        } else {
+            self.settings_button(cx, key);
+        }
+        cx.request_redraw_all();
+    }
+
     fn settings_tag_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == crate::settings::page::FOLDERS) else { return };
         let key = format!("tag.rename:{id}");
@@ -1461,6 +1493,7 @@ impl Shell {
                 cx.request_redraw_all();
             }
             k if let Some(id) = k.strip_prefix("tag.menu:") => self.settings_tag_menu(cx, id),
+            k if let Some(id) = k.strip_prefix(sp::filters::MORE) => self.settings_filter_menu(cx, id),
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
                 let (draft, login) = (draft.to_owned(), login.to_owned());

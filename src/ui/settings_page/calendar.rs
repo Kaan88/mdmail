@@ -397,6 +397,9 @@ pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
 
 /// A calendar's Name and Colour in search results (`search_results`): they open its editors.
 pub(super) const SEARCH_EDIT: &str = "calendar.edit:";
+/// The keys of a calendar row's ⋯ menu items that are the page's own steps
+/// (`Page::row_menu_key`): `calendar.menu.<reminders|colour|up|down>:<id>`.
+pub(super) const MENU_PREFIX: &str = "calendar.menu.";
 const SEARCH_COLOUR: &str = "calendar.colour:";
 
 /// A search shows New calendar as the one button that opens the page's own editor (with its

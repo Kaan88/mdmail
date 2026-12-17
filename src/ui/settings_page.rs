@@ -33,7 +33,7 @@ mod catalog;
 mod composing;
 pub(crate) mod contacts;
 pub(crate) mod delete;
-mod filters;
+pub(crate) mod filters;
 mod list_reading;
 pub(crate) mod folders;
 mod look_pages;
@@ -1900,18 +1900,6 @@ impl Page {
                 }
             }
         }
-        if tab == settings::page::FILTERS && self.query.is_empty()
-            && !rows.iter().any(|r| r.key == "server.rule.heading")
-            && self.filters.toolbar_extra_rows > 0
-        {
-            let toolbar = rows.iter().position(|r| r.key == filters::NEW)
-                .or_else(|| rows.iter().position(|r| r.key == "server.rule.toolbar"));
-            if let Some(i) = toolbar {
-                let extra = (0..self.filters.toolbar_extra_rows)
-                    .map(|_| row_of("wrapped-filter-toolbar", String::new(), "", "", ""));
-                rows.splice(i + 1..i + 1, extra);
-            }
-        }
         if !same_page { self.editor_ids.clear(); }
         // A preview can arrive while another field still has local typing. When the
         // toolkit receives the same text under the same id it retains the field and caret.
@@ -1953,7 +1941,6 @@ impl Page {
                 || (old.key.is_empty() && old.label != new.label)
         });
         if !same_page {
-            self.filters.toolbar_extra_rows = 0;
         }
         if !same_page || ids_changed || self.rows.len() != rows.len() {
             let keep_landing = same_page && tab == settings::page::FILTERS && self.query.is_empty()
@@ -4273,7 +4260,6 @@ impl Page {
         // The form's text field is `rd::FIELD_W` wide inside its row's padding and the card's
         // 1 px edges: the width-aware fields once that would not fit the row's insides.
         let fit_text_fields = form_width < rd::FIELD_W + 2.0 * mdshared_ui::settings::INLINE_ROW_PAD_X + 2.0;
-        self.fit_filter_toolbar(p, form_width, m.text);
         let field_width_changed = fit_text_fields != self.fit_text_fields;
         let restore = field_width_changed.then(|| (self.form.focus_id(), self.form.scroll()));
         if form_width != self.form_width || field_width_changed {
@@ -4706,8 +4692,6 @@ impl Page {
         let tagged_value = row.kind == "value" && !row.text.is_empty() && self.shows_advanced_tag(row);
         if row.label.trim().is_empty()
             || !(tagged_value || matches!(row.kind.as_str(), "button" | "toggle" | "text" | "password" | "textarea" | "details" | "identity" | "contacts-item" | "meter" | "memory-note"))
-            // Filters' toolbar paints its own title and buttons, measured there
-            || (self.tab_id() == settings::page::FILTERS && matches!(row.key.as_str(), filters::NEW | "server.rule.toolbar"))
         {
             return (0, false);
         }

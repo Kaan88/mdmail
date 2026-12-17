@@ -431,7 +431,10 @@ pub(crate) fn demo_rules() -> Vec<Value> {
 
 pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
     let Some(e) = &k.rule_editor else {
-        out.push(button("new", "Your filters", "", "New filter"));
+        // the list's heading and, first in its box, New filter: as every list page's New
+        // (Settings Phase 3, M02)
+        out.push(row("section", "server.rule.toolbar", &format!("Your filters  \u{b7}  {}", k.rules.len()), "", "", false));
+        out.push(button("new", "Create a filter", "", "New filter"));
         if !k.rules.is_empty() {
             out.push(toggle("details", "Show each filter's conditions and actions", "", !k.rules_compact));
         }

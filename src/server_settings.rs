@@ -1348,9 +1348,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         "filters" => {
             out.push(row("section", "", "Filters", "", "", false));
             let locked = k.rule_lock_reason();
-            if locked.is_none() && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
-                out.push(row("empty", "", "No filters yet.", "Add a filter to act on incoming mail.", "filter", false));
-            }
+            let empty = locked.is_none() && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none();
             if let Some(reason) = locked {
                 if k.filters_loaded { out.push(row("section", "server.rule.toolbar", "Your filters", "", "", false)); }
                 out.push(row("value", "", "Edit the mail filter script", reason, "", false));
@@ -1359,6 +1357,8 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             } else if !k.error.is_empty() {
                 out.push(row("button", "server.rule.reload", "Filters and folders", "Read the filters and available folders again.", "Retry", false));
             }
+            // (under New filter, in the list's box)
+            if empty { out.push(row("empty", "", "No filters yet.", "Add a filter to act on incoming mail.", "filter", false)); }
             if locked.is_none() && k.rule_editor.is_some() { return Some(out); }
             server_rules_rows(&k, &mut out);
             out.push(row("section", "", "Script", "The mail filter script your server runs (advanced).", "", false));
