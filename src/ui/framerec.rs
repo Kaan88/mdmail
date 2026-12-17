@@ -60,6 +60,33 @@ fn qpf() -> i64 {
 
 pub fn recording() -> bool { REC.with(|r| r.borrow().is_some()) }
 
+thread_local! {
+    /// When the message switch being traced began (its `click` stage).
+    static SWITCH_T0: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `MDMAIL_SWITCH_TRACE` asks for the switch stages on stderr.
+fn switch_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MDMAIL_SWITCH_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// A stage of switching the reader to another message (`tools/flicker/switch_speed.py`): an event
+/// `switch <what>` while recording, and with `MDMAIL_SWITCH_TRACE` a line on stderr with the ms
+/// since the switch's `click`. `what` is only made when one of them listens.
+pub fn stage(what: impl FnOnce() -> String) {
+    let trace = switch_trace();
+    if !trace && !recording() { return; }
+    let what = what();
+    if trace {
+        let now = Instant::now();
+        if what.starts_with("click") { SWITCH_T0.with(|t| t.set(Some(now))); }
+        let ms = SWITCH_T0.with(|t| t.get()).map_or(0.0, |t0| now.duration_since(t0).as_secs_f64() * 1000.0);
+        eprintln!("mdmail: switch {ms:7.1} ms {what}");
+    }
+    event(&format!("switch {what}"));
+}
+
 /// `rec start DIR` / `rec stop` / `rec mark TEXT` (automation only).
 pub fn command(rest: &str) -> String {
     let (cmd, arg) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));

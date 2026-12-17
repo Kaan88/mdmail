@@ -325,14 +325,54 @@ planned, or delete it:
 
 ## 0.18: owner todos (2026-12-17)
 
-- **Switching messages is not instant, with either engine.** Owner's recording
-  (`Videos/Screen Recordings/mdmail - 2026-12-17 04_06_11 (trimmed).mp4`, Servo, three messages in turn):
-  every message had been opened before, so its body came from `bodycache` with no request, yet the
-  image-heavy illy mail shows its header at once and an empty body for 130 to 150 ms on every return,
-  and the Amazon order mail keeps changing for about 0.5 s after it appears. The system WebView is
-  faster but not instant either. Look at what each switch redoes (Servo layout and image decoding,
-  the WebView page load) and keep what can be kept: decoded images, a drawn page for the neighbours
-  prefetch already fetches, or showing the old body until the new one is drawn.
+- **Switching messages: header and page do not always change in one frame.** c18-switch-speed
+  (#128) removed the empty body (a cached message waits out of view while the message on screen
+  stays; kept pages in `ui/webview/warm.rs`; measured with `tools/flicker/switch_speed.py`), but
+  the owner's requirement (header and body change together, no partial frame) is not fully met:
+  - WebView2 composes its page separately from the window: the window shows the header after the
+    page reports, three animation frames after it went on screen, that it was drawn (`fronted`).
+    About one frame shows the old header over the new page in most switches (the accepted interim
+    limit; a snapshot or composition transition would be the real fix). The opposite, a new header
+    over the old page, breaks the requirement: none in two runs of 15 switches on an idle machine after review round 4 (2 frames in round 3). Cause of the earlier 2
+    frames (round 3, `fronted` after two animation frames): the second frame's callbacks run
+    before WebView2's compositor has shown the first frame with the page, so the window could draw
+    its header first; `fronted` now waits a third frame. When the WebView2 renderer itself stalls
+    (measured with two CI jobs running on the machine: its posts came 600-700 ms late), the watch
+    (`FRONT_WAIT_MAX`) opens the message with its page unconfirmed, and later switches open
+    without waiting until a page is shown again: blank and mismatched frames then, as before
+    this work.
+  - Servo: the window holds Servo's frames back until it draws the header (`freeze`, Windows
+    only: `MailWeb::holds_frames`). Linux and macOS Servo do not hold or report frames yet: there
+    the header follows the page's acknowledgement, as with WebView2 (no frame is waited for).
+    Between a wide page (the reader's full width) and
+    a narrow one the page is laid out again at the new width after the header changes: one to
+    three partial frames, in both engines.
+  - Servo keeps only pages made ahead (a frame shown, hidden and shown again is not drawn again
+    until its layout is asked for, `keepShown`); a page left is made again on return. Opening a
+    remote-allowed message after a blocked one still reloads the whole Servo view (SL-03 gate).
+  - Conversations (two or more messages) are neither kept nor waited for.
+  - A page put on screen ahead of its header waits up to 400 ms (`FRONT_WAIT_MAX`) for its
+    acknowledgement and Servo's frame; a shorter deadline is a follow-up. A waiting open is given
+    up when the view is replaced only at its next use (`kept_view_check`), not at once.
+  - A mail action key (Delete, Reply, Archive, Star, Mark read...) or the message's menu while its
+    page is still being made opens it at once, half made: the reader's ground shows until the page
+    is laid out (`key_acts_on_message`; navigation, Back, Escape, next unread and typed text never
+    do). Commands should act on the waiting message without opening it visually; not done.
+  - When the open message's frame cannot come back after a waiting open is given up (Servo, or no
+    kept frame), its page is made again: a moment of its ground.
+  - Later: the kept pages' decoded pictures and GPU memory are not bounded (see below).
+  - Not covered by a test: a message opened by the watch while its page is on screen but not
+    confirmed, then marked unread by hand (`u`) before the page shows. The held mark is dropped on
+    any read or unread action (`drop_held_activation`); the demo cannot hold a confirmation back.
+  - Later: Servo's held-frame report (`servo_frame_held`) carries no switch number: a frame of an
+    earlier switch arriving late could count for the next (the page's number is checked, the
+    frame's is not). `Unfronted` (the open message's kept frame could not come back) is ignored
+    while another waiting open has started.
+  - Later: the kept pages are bounded by HTML size, not by decoded pictures; WebView2 keeps kept
+    frames drawn (opacity 0.001), so an animated mail kept keeps the GPU busy: measure the working
+    set with large inline pictures and animated mail, and evict under memory pressure. Reading
+    preference changes leave up to four stale kept frames until the next open; the first message
+    opened while the view starts is never kept.
 - **The system WebView draws the Amazon order mail ("Sipariş edildi", amazon.com.tr) dark while
   mdmail is light; Servo draws it light, as it should.** Likely, not yet checked against the mail's
   HTML: the light page never says `color-scheme: light`, the sanitiser keeps the mail's
@@ -346,6 +386,46 @@ planned, or delete it:
 - A mail whose only scheme hook is an entity-encoded meta name (`color&#45;scheme`) skips the pass (the page's own `color-scheme:...!important` and meta still win).
 - Returning from a Files HTML preview to the same open message can leave WebView2's profile light until the next message (matters only for permitted external stylesheets).
 - A comment inside a replaced `color-scheme` value is dropped with the value (rendering unaffected); an svg `<style>` with `</style>` inside a CSS comment ends the scan early.
+
+## Later (0.18 reviews of #128, #129 and #131, 2026-12-17)
+
+Reviewers' notes left for later under the owner's bar (realistic problems were fixed before merging).
+
+- **Switching (#128): an unread action can lose to an automatic read mark.** Marking a message
+  unread from its list-row button while it still waits for its page clears `rx.held`, but the
+  waiting open (`pending_open`) keeps `may_mark_read` and marks it read when it commits; a
+  configured delayed read timer also survives an explicit unread action. Suppress the automatic
+  mark for that message and cancel its delayed timer, matching by id (`reading.rs` around 1527 and
+  2678, `window.rs` around 2794 and 7198).
+- **Switching (#128): Ignore on a read receipt can be overridden.** With automatic receipts on, a
+  timeout opens the message with receipts held, which can show the manual receipt banner; choosing
+  Ignore before the page shows does not stop `held_activation` from sending the automatic receipt.
+  Clear the held receipt on Ignore or manual Send, or hide the banner while a receipt is held
+  (`reading.rs` around 1374 and 2270, `reader.rs` around 403-455).
+- **Switching (#128): a timeout after cache eviction binds the held open to the old page.** If
+  the waiting message leaves `bodycache` before `OpenHold` or `FrontWatch` fires, the open goes
+  to a worker while `HeldOpen.seq` keeps the previous page's number: the automatic receipt can be
+  lost, or a late `Revealed` of the old page can count for the new message. Bind at landing, with
+  the reader's revision, or skip `mark_on_reveal` when the body was not cached (`reading.rs`
+  around 1515-1538).
+- **Switching (#128): account change and sign-out drop the held open only when they finish**
+  (`clear_mail_view`); drop it when they start as well.
+- **Switching (#128): a held open can activate with the reader hidden,** when its `Revealed`
+  lands after a rail switch or the composer opens. Check the reader is shown, or drop the held
+  open on those switches (`reading.rs` around 1004).
+- **Switching (#128): the keyboard's Menu key** (`Event::MenuKey`) reaches `opens_pending` before
+  `menu_key_as_shift_f10`, so it opens the menu on the message on screen instead of committing
+  the waiting one first, unlike Shift+F10. Normalise it first (`window.rs` around 6404 and 6520).
+- **Switching (#128): the unread test does not hold a confirmation back after the page is on
+  screen;** add a fixture or a unit test for held open, explicit unread and a late reveal.
+- **Settings Phase 2 (#129): the save-order test checks collection order only.** With three
+  unsaved inline editors, `pop()` saves Calendar, Folders, Contacts (the behaviour before #129);
+  the test's comment describes the opposite order. Fix the comment and test the actual order
+  (`settings_page/registry.rs` around 510, `settings_page.rs` around 1596).
+- **Settings Phase 2 (#129): the filter repaint test presses Edit only;** Delete shares the fixed
+  path, so add a Delete case with the same repaint (`settings_page/window_tests.rs` around 2089).
+- **Wide emails (#131): Home and End reset a sideways-scrolled wide email to its left edge** in a
+  single message (scrolling with the wheel or keys keeps it).
 
 ## 0.18: Settings consistency Phases 2 and 3 (owner moved them out of 0.17, 2026-12-16)
 

@@ -49,3 +49,11 @@ toolkit's painter, keys it as the host's present does and lays it over a Mica co
 (`MDMAIL_FLICKER_OUT=<dir> cargo test frosted` writes its frames).
 
 Needs Python 3.11+, numpy, opencv-python, Pillow, websockets, windows-capture.
+
+`switch_speed.py` (c18-switch-speed) switches between three realistic HTML mails opened before (an
+image-heavy one, an order with product pictures, a newsletter) and classes the reader's header and page
+in every composed frame (old, new, blank, partial): the time to the whole new message, blank and partial
+time and mixed frames per switch, with the app's `switch` stage events. `--engine servo` needs
+`MDMAIL_SERVO_LIBRARY` and a `servo-reader` build.
+
+    python tools/flicker/switch_speed.py EXE OUT [--engine webview|servo] [--rounds 4]

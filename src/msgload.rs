@@ -242,6 +242,19 @@ pub fn fetch_for_open_in(c: &jmap::Client, id: &str, want_thread: bool, tid: Opt
     fetch_in(c, id, mail::shared_account(id).as_ref(), want_thread, false, tid.as_deref())
 }
 
+/// An open of `id` from the cache alone (the UI thread, no request and no wait): the body, its
+/// page prepared on the fetch thread, and with `want_thread` its conversation. None when any of
+/// them is not cached (the open then goes through [`fetch_for_open_in`]).
+pub fn cached_for_open(c: &jmap::Client, id: &str, want_thread: bool) -> Option<(Arc<Value>, Option<Arc<Vec<Value>>>, Arc<crate::Prepared>)> {
+    let acct = c.account_scope();
+    let (m, prepared) = bodycache::with(|b| Some((b.get(&acct, id)?, b.get_prepared(&acct, id)?)))?;
+    let thread = if want_thread {
+        Some(m["threadId"].as_str().and_then(|t| bodycache::with(|b| b.thread(&acct, t)))?)
+    } else { None };
+    if m["keywords"]["$draft"] == true { crate::assistant::draft_origins::warm(); }
+    Some((for_row(m, id, mail::shared_account(id).as_deref()), thread, prepared))
+}
+
 /// The conversation of a listed message, from the list's copy (the UI thread).
 pub fn list_thread(id: &str) -> Option<String> {
     mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from))
@@ -753,6 +766,30 @@ mod tests {
         let (_, thread) = fetch_in(&c, "C1", None, true, false, Some("TC")).unwrap();
         assert_eq!(thread.map(|t| t.len()), Some(2));
         bodycache::with(|b| { b.remove(&acct, "C1"); b.drop_thread(&acct, "TC"); });
+    }
+
+    /// An open from the cache alone needs the body, its prepared page and (with threading) its
+    /// conversation all cached; it asks the server for nothing.
+    #[test]
+    fn an_open_from_the_cache_alone() {
+        let c = jmap::Client::fake("https://cached-open.test", "A1", &[], |_| panic!("no request from the cache"));
+        let acct = c.account_scope();
+        assert!(cached_for_open(&c, "K1", false).is_none(), "nothing cached");
+        bodycache::with(|b| { b.put(&acct, "K1", json!({"id": "K1", "threadId": "TK", "subject": "s"})); });
+        assert!(cached_for_open(&c, "K1", false).is_none(), "no prepared page: the fetch thread prepares it");
+        let prepared = Arc::new(crate::Prepared { html: Some("<p>k</p>".into()), text: "k".into(), remote: false, sanitized: "<p>k</p>".into() });
+        bodycache::with(|b| b.put_prepared(&acct, "K1", prepared.clone()));
+        let (m, thread, p) = cached_for_open(&c, "K1", false).expect("all cached");
+        assert_eq!(m["subject"], "s");
+        assert!(thread.is_none() && Arc::ptr_eq(&p, &prepared));
+        assert!(cached_for_open(&c, "K1", true).is_none(), "its conversation is not cached");
+        bodycache::with(|b| { b.put_thread(&acct, "TK", vec![json!({"id": "K1"})]); });
+        assert_eq!(cached_for_open(&c, "K1", true).and_then(|(_, t, _)| t).map(|t| t.len()), Some(1));
+        // the row's own routing, as an open through the fetch has it
+        let qualified = unified::row_id(c.login_key(), Some("shared"), "K1");
+        assert_eq!(cached_for_open(&c, &qualified, false).unwrap().0["__rowId"], qualified);
+        bodycache::with(|b| { b.remove(&acct, "K1"); b.drop_thread(&acct, "TK"); });
+        assert!(cached_for_open(&c, "K1", false).is_none(), "gone with the cache");
     }
 
     #[test]
