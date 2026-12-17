@@ -1329,6 +1329,18 @@ impl Shell {
         self.open_settings_row_menu(cx, items, anchor);
     }
 
+    /// A calendar's ⋯ menu, under its button (`Page::calendar_menu`): Default reminders…, Change
+    /// colour…, Set as default, Move up, Move down, then the red Delete calendar… last.
+    fn settings_calendar_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == crate::settings::page::CALENDAR) else { return };
+        let Some(anchor) = page.calendar_more_anchor(id) else { return };
+        let items: Vec<MarkedItem<Pick>> = page.calendar_menu(id).into_iter().map(|(key, label, icon, enabled, danger)| {
+            let item = Item::new(Pick::SettingsKey(key), label).icon(icon).enabled(enabled);
+            if danger { item.sep().danger() } else { item.into() }
+        }).collect();
+        self.open_settings_row_menu(cx, items, anchor);
+    }
+
     /// Opens a Settings row's ⋯ menu under `anchor` (window pixels), its right edge on the button's.
     fn open_settings_row_menu(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<MarkedItem<Pick>>, anchor: mdshared_ui::gfx::Rect) {
         if items.is_empty() { return; }
@@ -1494,6 +1506,7 @@ impl Shell {
             }
             k if let Some(id) = k.strip_prefix("tag.menu:") => self.settings_tag_menu(cx, id),
             k if let Some(id) = k.strip_prefix(sp::filters::MORE) => self.settings_filter_menu(cx, id),
+            k if let Some(id) = k.strip_prefix(sp::calendar::MORE) => self.settings_calendar_menu(cx, id),
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
                 if self.draft_open_blocked(cx) { return; }
                 let (draft, login) = (draft.to_owned(), login.to_owned());

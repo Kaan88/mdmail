@@ -129,6 +129,9 @@ pub(super) struct FilterList {
     summary_tips: Vec<(usize, &'static str, Rect, String)>,
     /// The top and bottom of the filters' one box, as painted.
     box_ends: Option<(f32, f32)>,
+    /// The first filter's slot top when the "Show each filter's conditions" row is right above
+    /// it: the form's 1 px line between the two rows is that filter's line.
+    under_details: Option<f32>,
     reorder_hint: Option<Rect>,
 }
 
@@ -513,11 +516,13 @@ impl Page {
         // (Phase 3, M02); "Your filters" is the section's heading
         let count = self.rows.iter().filter(|r| r.kind == "rule").count();
         let col = self.form.column_rect();
+        // the conditions row is the box's second row, a line under New filter (no top of its own)
+        let details_joined = self.details_joined();
         if let Some(row) = self.rows.iter().position(|r| r.key == DETAILS) {
             if let Some(rect) = self.row_rect_of(row) {
                 let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 2.0);
                 let fill = card_fill(pal);
-                draw_card_top_edge(p, pal, details_card, fill);
+                if !details_joined { draw_card_top_edge(p, pal, details_card, fill); }
                 // the filters go on in the same box under it
                 if !self.rows.iter().any(|r| r.kind == "rule") { draw_card_bottom_edge(p, pal, details_card, fill); }
                 let toggle = self.form_index(row).map(|i| self.form.control_rect(i)).unwrap_or_default();
@@ -578,6 +583,7 @@ impl Page {
         // the box begins with the "Show each filter's conditions" row above the filters
         let details_top = self.rows.iter().position(|r| r.key == DETAILS).and_then(|row| self.row_rect_of(row)).map(|r| r.y);
         self.filters.box_ends = ends.map(|(top, bottom)| (details_top.map_or(top, |d| d.min(top)), bottom));
+        self.filters.under_details = details_top.and(self.filters.cards.first().map(|c| c.surface.y));
         for index in 0..self.filters.cards.len() {
             let card = self.filters.cards[index];
             if Some(card.track) != lifted {
@@ -591,7 +597,7 @@ impl Page {
             if let Some(rect) = self.row_rect_of(row) {
                 let details_card = Rect::new(col.x, rect.y - 1.0, col.w, rect.h + 1.0);
                 let fill = card_fill(pal);
-                draw_card_top_edge(p, pal, details_card, fill);
+                if !details_joined { draw_card_top_edge(p, pal, details_card, fill); }
                 if self.filters.cards.is_empty() { draw_card_bottom_edge(p, pal, details_card, fill); }
             }
         }
@@ -713,6 +719,13 @@ impl Page {
 }
 
 impl Page {
+    /// Whether the "Show each filter's conditions" row follows New filter in the filters' box
+    /// (the box's first row, Phase 3 M02): it is then a row of the box, not the box's top.
+    fn details_joined(&self) -> bool {
+        let Some(details) = self.rows.iter().position(|r| r.key == DETAILS) else { return false };
+        self.rows[..details].iter().rev().find(|r| !r.kind.starts_with("wrapped-")).is_some_and(|r| r.key == NEW)
+    }
+
     /// Filter `rect`'s part of the filters' one white box: its sides, the box's rounded top or
     /// bottom when it is at an end, and the 1 px line above it otherwise; a hovered filter is
     /// tinted, a focused one ringed in the accent inside the box.
@@ -728,8 +741,12 @@ impl Page {
         let clip = p.clip(rect);
         p.frame(frame, r, if hovered { mix(fill, pal.text, 0.03) } else { fill }, pal.line);
         p.restore(clip);
-        // the 1 px line above each filter, the first's under the "Show each filter's" row
-        if !first { p.fill(Rect::new(rect.x, rect.y, rect.w, 1.0), pal.line); }
+        // the 1 px line above each filter; the first's is the form's line under the "Show each
+        // filter's" row, a pixel above it (redrawn: a reorder clears the rows under the cards)
+        if !first {
+            let top_slot = self.filters.under_details.is_some_and(|y| (rect.y - y).abs() < 0.5);
+            p.fill(Rect::new(rect.x, rect.y - if top_slot { 1.0 } else { 0.0 }, rect.w, 1.0), pal.line);
+        }
         if focused {
             let ring = Rect::new(rect.x + 1.0, rect.y + 1.0, (rect.w - 2.0).max(0.0), (rect.h - 2.0).max(0.0));
             p.outline(ring, tokens::RADIUS, pal.accent);
@@ -995,30 +1012,32 @@ mod tests {
         }
     }
 
+    /// Phase 3 (M03): a filter's Edit, ⋯ and switch are drawn without a hover, left to right,
+    /// the switch at the card's right; the gaps between them (over the form's row beneath) take
+    /// no press and toggle nothing, and the painted switch is the one that toggles.
     #[test]
-    fn click_between_card_actions_does_not_toggle_the_hidden_switch() {
-        let shared = Shared::default();
-        {
-            let mut cache = shared.lock().unwrap();
-            cache.demo = true;
-            cache.rules = crate::rule_settings::demo_rules();
-        }
+    fn click_between_card_buttons_does_not_toggle_the_row_beneath() {
+        let shared = demo();
         let mut page = page_with_cache(&shared);
         let (i, card) = {
             let card = &page.filters.cards[0];
             (card.row, card.rect)
         };
-        page.pointer_move(card.cx(), card.y + 10.0);
-        draw(&mut page);
-        let old_switch = page.control_rect_of(i, None).unwrap();
-        let action_rect = |action| page.filters.hits.iter().find(|(h, _)| h.row == i && h.action == action).unwrap().1;
-        let gutter = (action_rect(Action::Edit).right() + action_rect(Action::Delete).x) / 2.0;
-        let y = old_switch.cy();
-        assert!(old_switch.contains(gutter, y), "the hidden switch occupies the gutter");
-        assert!(page.filters.at(gutter, y).is_none());
-        assert_eq!(page.press(gutter, y, Mods::default(), 1), Act::Redraw);
-        assert_eq!(page.release(gutter, y), Act::Redraw);
-        assert!(matches!(page.form.value(page.control_id(i)), Some(FormValue::Bool(true))));
+        // no pointer over the card: its buttons are drawn all the same
+        assert!(page.filters.pointer.is_none());
+        let action_rect = |page: &Page, action| page.filters.hits.iter().find(|(h, _)| h.row == i && h.action == action).unwrap().1;
+        let (edit, more, switch) = (action_rect(&page, Action::Edit), action_rect(&page, Action::More), action_rect(&page, Action::Toggle));
+        assert!(edit.right() < more.x && more.right() < switch.x, "Edit {edit:?}, ⋯ {more:?}, switch {switch:?} in order");
+        assert!((switch.right() - (card.right() - 14.0)).abs() < 0.5, "the switch {switch:?} at the card's right {card:?}");
+        let y = edit.cy();
+        for gutter in [(edit.right() + more.x) / 2.0, (more.right() + switch.x) / 2.0] {
+            assert!(page.filters.at(gutter, y).is_none(), "the gap at {gutter} is no button");
+            assert_eq!(page.press(gutter, y, Mods::default(), 1), Act::Redraw);
+            assert_eq!(page.release(gutter, y), Act::Redraw);
+            assert!(matches!(page.form.value(page.control_id(i)), Some(FormValue::Bool(true))), "the gap at {gutter} toggled the filter");
+        }
+        page.press(switch.cx(), switch.cy(), Mods::default(), 1);
+        assert_eq!(page.release(switch.cx(), switch.cy()), Act::Server("server.rule.toggle:reviews".into(), json!(false)));
         assert_eq!(page.key(&KeyName::Space, Mods::default(), None),
             Act::Server("server.rule.toggle:reviews".into(), json!(false)));
     }
@@ -1035,14 +1054,15 @@ mod tests {
         run(&mut page, &shared, action);
         assert_eq!(shared.lock().unwrap().rules[0]["id"], "family");
 
+        // the ⋯ menu's Move down (Phase 3, M03: the row's other actions are in its menu)
         draw(&mut page);
-        let grip = hit_rect(&page, "family", Action::Grip);
-        page.pointer_move(grip.cx(), grip.cy());
-        draw(&mut page);
-        let arrow = hit_rect(&page, "family", Action::Down);
-        page.press(arrow.cx(), arrow.cy(), Mods::default(), 1);
-        let action = page.release(arrow.cx(), arrow.cy());
-        run(&mut page, &shared, action);
+        let more = hit_rect(&page, "family", Action::More);
+        page.press(more.cx(), more.cy(), Mods::default(), 1);
+        assert_eq!(page.release(more.cx(), more.cy()), Act::Button(format!("{MORE}family")));
+        let (key, label, _, enabled, _) = page.filter_menu("family").into_iter().nth(1).unwrap();
+        assert_eq!((key.as_str(), label, enabled), ("server.rule.down:family", "Move down", true));
+        assert_eq!(page.row_menu_key(&key), None, "the window presses it as the row's button");
+        run(&mut page, &shared, Act::Button(key));
         assert_eq!(shared.lock().unwrap().rules[1]["id"], "family");
 
         draw(&mut page);
@@ -1065,14 +1085,12 @@ mod tests {
         assert!(page.rows.iter().find(|r| r.key == "disk").unwrap().text.is_empty());
 
         draw(&mut page);
-        let grip = hit_rect(&page, "family", Action::Grip);
-        page.pointer_move(grip.cx(), grip.cy());
-        draw(&mut page);
-        let arrow = hit_rect(&page, "family", Action::Up);
-        page.press(arrow.cx(), arrow.cy(), Mods::default(), 1);
-        let action = page.release(arrow.cx(), arrow.cy());
-        assert_eq!(action, Act::Button("server.rule.up:family".into()));
-        run(&mut page, &shared, action);
+        let more = hit_rect(&page, "family", Action::More);
+        page.press(more.cx(), more.cy(), Mods::default(), 1);
+        assert_eq!(page.release(more.cx(), more.cy()), Act::Button(format!("{MORE}family")));
+        let (key, label, _, enabled, _) = page.filter_menu("family").into_iter().next().unwrap();
+        assert_eq!((key.as_str(), label, enabled), ("server.rule.up:family", "Move up", true));
+        run(&mut page, &shared, Act::Button(key));
         let cache = shared.lock().unwrap();
         assert_eq!(cache.rules[0]["id"], "family");
         assert_eq!(cache.script_text, crate::sieve::generate(&cache.rules, ""));
@@ -1343,12 +1361,21 @@ mod tests {
                     let heading = page.rows.iter().position(|r| r.kind == "section" && r.key == "server.rule.toolbar").expect("the list's heading");
                     assert_eq!(page.rows[heading].label, format!("Your filters  \u{b7}  {count}"));
                     let new = page.rows.iter().position(|r| r.key == NEW).expect("New filter");
-                    assert_eq!(new, heading + 1, "{win_w}x{win_h} {scale_label}: New filter is the box's first row");
-                    assert_eq!((page.rows[new].kind.as_str(), page.rows[new].text.as_str()), ("button", "New filter"));
+                    assert_eq!((page.rows[new].kind.as_str(), page.rows[new].label.as_str(), page.rows[new].text.as_str()),
+                        ("button", "Create a filter", "New filter"));
+                    // right after the heading: only its own label, when it stands above its button
+                    let stacked = page.wrapped_for(NEW).map_or(0, |l| l.label_rows);
+                    assert_eq!(new, heading + 1 + stacked, "{win_w}x{win_h} {scale_label}: New filter is the box's first row");
+                    assert!(page.rows[heading + 1..new].iter().all(|r| r.kind == "wrapped-label" && r.label == "Create a filter"),
+                        "{win_w}x{win_h} {scale_label}: {:?} between the heading and New filter", &page.rows[heading + 1..new]);
                     let col = page.form.column_rect();
                     let control = page.form.control_rect(page.form_index(new).unwrap());
                     assert!(control.x >= col.x && control.right() <= col.right() + 0.5,
                         "{win_w}x{win_h} {scale_label} dark={dark}: New filter {control:?} outside the column {col:?}");
+                    // the conditions row is next in the same box, a line under New filter
+                    let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details toggle");
+                    assert!(page.rows[new + 1..details_i].iter().all(|r| r.kind.starts_with("wrapped-")), "{win_w}x{win_h} {scale_label}: New filter, then the conditions row");
+                    assert!(page.details_joined());
 
                     let details_i = page.rows.iter().position(|r| r.key == DETAILS).expect("details toggle");
                     let details_rect = page.row_rect_of(details_i).expect("details row rect");
@@ -1403,10 +1430,21 @@ const FILTER_NAME_MIN: f32 = 90.0;
 
 #[cfg(test)]
 impl Page {
-    /// The action buttons drawn on filter card `i` (its hover actions).
+    /// The action buttons drawn on filter card `i`: its ⋯ and its Edit.
     pub(super) fn filter_action_rects(&self, i: usize) -> Vec<Rect> {
         self.filters.hits.iter().filter(|(h, _)| h.row == i && !matches!(h.action, Action::Grip | Action::Toggle | Action::Close | Action::Above))
             .map(|(_, r)| *r).collect()
+    }
+
+    /// Filter card `i`'s Edit, ⋯ and switch, where they were drawn.
+    pub(super) fn filter_buttons(&self, i: usize) -> Option<(Rect, Rect, Rect)> {
+        let find = |action| self.filters.hits.iter().find(|(h, _)| h.row == i && h.action == action).map(|(_, r)| *r);
+        Some((find(Action::Edit)?, find(Action::More)?, find(Action::Toggle)?))
+    }
+
+    /// Where filter card `i` (with its foot line, as one part of the box) was painted.
+    pub(super) fn filter_card_rect(&self, i: usize) -> Option<Rect> {
+        self.filters.cards.iter().find(|c| c.row == i).map(|c| c.painted(c.rect))
     }
 }
 

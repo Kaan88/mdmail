@@ -288,7 +288,7 @@ fn action_help(r: &SettingRow) -> String {
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
         "details" if r.key == backup::STATUS => r.desc.clone(),
         "button" | "meter" | "identity" | "account-card" | "memory-note" | "contacts-item"
-        | "folder-card" | "tag-card" | "calendar-days" | "calendar-heading" => r.desc.clone(),
+        | "folder-card" | "tag-card" | "calendar-days" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -722,7 +722,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "account-card" if account::card_is_static(r) => Row::text(VALUE_ID | id, r.label.clone(), String::new()).help(r.desc.clone()),
         "identity" | "account-card" | "contacts-item" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
-        "button" | "folder-card" | "tag-card" | "calendar-heading" | "calendar-card" | "calendar-days" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
+        "button" | "folder-card" | "tag-card" | "calendar-card" | "calendar-days" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
         // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
         // server", `Form::show_as_note`). Their ids are their own (`VALUE_ID`, `NOTE_ID`): the
@@ -1827,7 +1827,7 @@ impl Page {
     }
 
     fn wrapped_help(&self, row: &SettingRow) -> String {
-        if matches!(row.kind.as_str(), "section" | "calendar-heading") {
+        if row.kind == "section" {
             return self.section_desc(row);
         }
         let help = if matches!(row.kind.as_str(), "textarea" | "details") { action_help(row) }
@@ -1858,7 +1858,7 @@ impl Page {
                     rows.splice(at..at, (0..layout.help_rows).map(|_| SettingRow { kind: "wrapped-filter-space".into(), ..Default::default() }));
                     continue;
                 }
-                let section_tag = if matches!(rows[i].kind.as_str(), "section" | "calendar-heading") { "section" } else { "" };
+                let section_tag = if rows[i].kind == "section" { "section" } else { "" };
                 let block = |kind: &str, count: usize, text: &str, help: &str| {
                     let mut row = row_of(kind, String::new(), text, help, section_tag);
                     let padded = if kind == "wrapped-help" { layout.pad_help } else { layout.pad_label && kind != "wrapped-help" };
@@ -4538,14 +4538,13 @@ impl Page {
                 });
             }
             let above_control = match self.tab_id() {
-                settings::page::CALENDAR if row.kind == "calendar-heading" => {
-                    // the heading's title, button and description measured as it paints them
-                    // (`calendar::heading_layout`): the rows after its own that the rest takes
-                    let help_rows = self.calendar_heading_rows(p, row, width);
-                    return (help_rows > 0).then(|| WrappedSetting {
+                settings::page::CALENDAR if row.kind == "calendar-card" => {
+                    // a narrow card's Edit and ⋯ take a row of their own under its name
+                    // (`calendar::card_actions_below`)
+                    return calendar::card_actions_below(p, width).then(|| WrappedSetting {
                         key: row.key.clone(),
                         label_rows: 0,
-                        help_rows,
+                        help_rows: 1,
                         pad_help: false, pad_label: false,
                         dropdown: false,
                         above_control: false,
@@ -4955,8 +4954,8 @@ impl Page {
                 _ => continue,
             };
             if note_rows == 0 && is_card_wrapped(row) != in_card { continue; }
-            // the calendar heading paints its own description (`draw_calendar`)
-            if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-heading" { continue; }
+            // a narrow calendar card's row for its buttons is the card's (`draw_calendar`)
+            if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "calendar-card" { continue; }
             // an account card paints its own wrapped caption (`account::draw_rows`)
             if row.kind == "wrapped-help" && i > 0 && self.rows[i - 1].kind == "account-card" { continue; }
             let Some(rect) = self.row_rect_of(i) else { continue; };
@@ -6334,7 +6333,7 @@ mod tests {
         }
         page.srv = Some(cache.clone());
         assert!(page.open_id(settings::page::CALENDAR));
-        let cal_sec = row_of("calendar-heading", "calendar.new".into(), "Your calendars", "Manage calendars on this account.", "New calendar");
+        let cal_sec = page.rows.iter().find(|r| r.kind == "section" && r.label.starts_with("Your calendars")).cloned().expect("the calendars' heading");
         // With 8 account calendars and sync off, the page statement stays local and "Your calendars"
         // gets one section-level note; view/hour rows do not repeat "Only on this computer.".
         assert_eq!(page.storage_statement.as_ref().map(|s| (s.icon, s.text.as_str())),
@@ -6754,27 +6753,28 @@ mod tests {
                         "{name} dark={dark} {w}x{h} {size}: statement overlaps body ({stmt:?} vs {body:?}) with a header that does not scroll");
 
                     // M3 + L5: At 520x480 with 150% text, Calendar's combined section description wraps into
-                    // reserved rows with ink inside its own bounds and stays clear of the New calendar button and first card.
+                    // reserved rows with ink inside its own bounds and stays clear of the New calendar row and first card.
                     if name == "calendar" && w == 520 && size == "xx-large" {
-                        let heading_i = page.rows.iter().position(|r| r.kind == "calendar-heading").unwrap();
+                        let heading_i = page.rows.iter().position(|r| r.kind == "section" && r.label.starts_with("Your calendars")).unwrap();
                         let help_i = heading_i + 1;
                         assert_eq!(page.rows[help_i].kind, "wrapped-help", "dark={dark}: Calendar section description should wrap at 520x480 xx-large");
                         assert!(page.rows[help_i].label.starts_with("Saved with your account. "));
                         let count = page.rows[help_i].index as usize;
-                        // it starts under the title and the button (`calendar::heading_layout`)
-                        // and goes on into its own rows
+                        // it starts under the heading's title, as every section's
+                        // (`registry::heading_layout`), and goes on into its own rows
                         let heading = page.row_rect_of(heading_i).unwrap();
-                        let cards = page.rows.iter().filter(|r| r.kind == "calendar-card").count();
-                        let title = calendar::heading_title(&page.rows[heading_i], cards);
-                        let mut scratch = mdshared_text::Bitmap::new(1, 1);
-                        let layout = calendar::heading_layout(&mut Painter::new(&mut scratch, &mut gfx, zoom), &title, &page.rows[heading_i].text, heading.y, page.form.column_rect());
-                        let first = scale_rect(Rect::new(heading.x, layout.desc_top, heading.w, heading.h), zoom);
+                        let first = scale_rect(Rect::new(heading.x, heading.y + 21.0, heading.w, heading.h), zoom);
                         let last = scale_rect(page.row_rect_of(help_i + count - 1).unwrap(), zoom);
                         let desc_rect = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
                         assert!(has_ink_in(&bmp, w, h, desc_rect, &pal), "dark={dark}: no ink painted inside wrapped Calendar description {desc_rect:?}");
+                        // then New calendar, the box's first row (its label may stand above it), then the calendars
+                        let new_i = page.rows.iter().position(|r| r.key == calendar::NEW).unwrap();
+                        assert!(page.rows[help_i + count..new_i].iter().all(|r| r.kind == "wrapped-label"), "dark={dark}: New calendar follows the description");
+                        let new_rect = scale_rect(page.row_rect_of(help_i + count).unwrap(), zoom);
+                        assert!(new_rect.y >= last.bottom() - 1.0, "dark={dark}: New calendar overlaps wrapped description ({new_rect:?} vs {last:?})");
                         let card_i = page.rows.iter().position(|r| r.kind == "calendar-card").unwrap();
                         let card_rect = scale_rect(page.row_rect_of(card_i).unwrap(), zoom);
-                        assert!(card_rect.y >= last.bottom() - 1.0, "dark={dark}: first calendar card overlaps wrapped description ({card_rect:?} vs {last:?})");
+                        assert!(card_rect.y >= scale_rect(page.row_rect_of(new_i).unwrap(), zoom).bottom() - 1.0, "dark={dark}: first calendar card overlaps New calendar ({card_rect:?})");
                     }
                 }
             }
