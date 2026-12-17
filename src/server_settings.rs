@@ -447,7 +447,7 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
                     }
                     // Delete asks with the shared dialog (`delete_prompt`)
                     if !k.masked_no_delete && !k.masked_needs_refresh {
-                        out.push(row("button", &format!("server.masked.delete:{}", m.id), "", "", "Delete", false));
+                        out.push(row("button", &format!("server.masked.delete:{}", m.id), "", "", "Delete\u{2026}", false));
                     }
                 }
             }
@@ -1523,7 +1523,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     let mut desc = t["subject"].as_str().unwrap_or("").to_string();
                     if let Some(c) = t["category"].as_str().filter(|c| !c.is_empty()) { desc = if desc.is_empty() { c.into() } else { format!("{c} · {desc}") }; }
                     if t["isHTML"] == true { desc = if desc.is_empty() { "Rich text".into() } else { format!("{desc} · rich text") }; }
-                    out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else if k.confirm_delete == format!("edit:{id}") { "Click again to discard what you typed" } else { "Edit" }, false));
+                    out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else { "Edit" }, false));
                     out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", "Delete", false));
                 }
                 let editing = !k.tpl_edit.is_empty();
@@ -1551,7 +1551,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("text", "server.tpl.bcc", "Bcc", "", &k.tpl_bcc, false));
                 out.push(row("toggle", "server.tpl.fav", "Favourite", "", "", k.tpl_fav));
                 if !k.tpl_error.is_empty() { out.push(row("value", "", "Not saved", &k.tpl_error, "", false)); }
-                out.push(row("button", "server.tpl.create", "", "", if editing { "Save changes" } else { "Save template" }, false));
+                out.push(row("button", "server.tpl.create", "", "", if k.tpl_saving.is_some() { "Saving\u{2026}" } else if editing { "Save changes" } else { "Save template" }, false));
                 out.push(row("button", "server.tpl.cancel", "", "", "Cancel", false));
             }
             return Some(out);
@@ -1724,26 +1724,28 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
     use crate::identities as ids;
     // one identity change at a time: nothing else of the identities while one is on its way
     if key.starts_with("server.ident.") && cache.lock().unwrap_or_else(|e| e.into_inner()).id_busy { return Some(None); }
+    // opening, switching and closing the address form change only the page (no server job,
+    // no Saving… and Saved.: review N4)
     if key == "server.ident.new" || key == "server.ident.cancel" {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         // what is half typed is not thrown away by one click (Bulwark confirmDiscard)
         let ask = if key == "server.ident.new" { "identnew" } else { "identcancel" };
-        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask.into(); return Some(noop()); }
+        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask.into(); return Some(None); }
         k.confirm_delete.clear();
         k.id_gen += 1;
         k.id_form = (key == "server.ident.new").then(IdForm::default);
-        return Some(noop());
+        return Some(None);
     }
     if let Some(id) = key.strip_prefix("server.ident.edit:") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.id_form.as_ref().is_some_and(|x| x.id == id) { return Some(noop()); }
+        if k.id_form.as_ref().is_some_and(|x| x.id == id) { return Some(None); }
         let ask = format!("identedit:{id}");
-        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask; return Some(noop()); }
+        if form_dirty(&k) && k.confirm_delete != ask { k.confirm_delete = ask; return Some(None); }
         k.confirm_delete.clear();
-        let Some(old) = k.identities.iter().find(|i| i["id"] == id).cloned() else { return Some(noop()) };
+        let Some(old) = k.identities.iter().find(|i| i["id"] == id).cloned() else { return Some(None) };
         k.id_gen += 1;
         k.id_form = Some(IdForm { id: id.to_string(), f: ids::form_of(Some(&old), plain_only()), old: Some(old), error: String::new() });
-        return Some(noop());
+        return Some(None);
     }
     if key == "server.ident.save" {
         let (owner, form, plain, generation) = {
@@ -1919,8 +1921,11 @@ pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)
         let list = ordered_identities(&k);
         let pos = list.iter().position(|i| i["id"] == id)?;
         if pos == 0 || !crate::identities::may_delete(&list[pos]) { return None; }
-        let name = list[pos]["email"].as_str().unwrap_or("");
-        return Some((named("address", name), "You can no longer send from it. Messages you sent from it are kept."));
+        // addresses can share an email: its name tells them apart (review S5)
+        let email = list[pos]["email"].as_str().unwrap_or("");
+        let name = list[pos]["name"].as_str().map(str::trim).filter(|n| !n.is_empty() && *n != email)
+            .map_or_else(|| email.to_string(), |n| format!("{n} <{email}>"));
+        return Some((named("address", &name), "You can no longer send from it. Messages you sent from it are kept."));
     }
     if kind == "server.masked" {
         if k.masked_no_delete || k.masked_needs_refresh || k.masked_busy { return None; }
@@ -2092,14 +2097,11 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         clear_tpl_form(&mut cache.lock().unwrap_or_else(|e| e.into_inner()));
         return None;
     }
+    // a saved template opens in its editor on this page only (nothing goes to the server); what
+    // is typed in another is asked about first (`form_replaced_by`)
     if let Some(id) = key.strip_prefix("server.tpl.edit:") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.tpl_edit == id { return Some(Box::new(|_, _| Ok(()))); }
-        // what is half typed is not thrown away by one click
-        let dirty = tpl_dirty(&k);
-        let ask = format!("edit:{id}");
-        if dirty && k.confirm_delete != ask { k.confirm_delete = ask; return Some(Box::new(|_, _| Ok(()))); }
-        k.confirm_delete.clear();
+        if k.tpl_edit == id { return None; }
         if let Some(t) = k.templates.iter().find(|t| t["id"] == id).cloned() {
             let f = crate::templates::fields_of(&t);
             k.tpl_edit = id.to_string();
@@ -2109,16 +2111,22 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             k.tpl_error.clear();
             k.tpl_old = Some(t);
         }
-        return Some(Box::new(|_, _| Ok(())));
+        return None;
     }
     if key == "server.tpl.create" {
         let (old, f, generation) = {
             let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            // one save at a time: a second press (or Ctrl+S) while it is on its way would
+            // create the template twice
+            if k.tpl_saving.is_some() { return None; }
             if !k.tpl_edit.is_empty() && k.tpl_old.is_none() { return Some(Box::new(|_, k: &Shared| { let e = "This template is no longer in the list; reload and try again.".to_string(); k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) })); }
             (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen)
         };
         cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_saving = Some(generation);
+        let saving = TemplateSave { cache: cache.clone(), generation };
         return Some(Box::new(move |c: &Client, k: &Shared| {
+            // the save is over when the job ends (or is dropped without running: `TemplateSave`)
+            let _saving = saving;
             let res = crate::templates::save(c, old.as_ref(), &f);
             let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
             if k.tpl_saving == Some(generation) { k.tpl_saving = None; }
@@ -2188,6 +2196,8 @@ pub struct JobWords { pub running: &'static str, pub done: &'static str, pub fai
 
 impl JobWords {
     pub const SAVE: JobWords = JobWords { running: "Saving\u{2026}", done: "Saved.", failed: "Not saved" };
+    /// A delete the shared dialog asked about.
+    pub const DELETE: JobWords = JobWords { running: "Deleting\u{2026}", done: "Deleted.", failed: "Not deleted" };
 
     pub fn of(key: &str) -> JobWords {
         if key.starts_with("server.restore:") {
@@ -2198,26 +2208,100 @@ impl JobWords {
             || matches!(key, "server.masked.prev" | "server.masked.next" | "server.masked.refresh" | "server.masked.new" | "server.masked.cancel") {
             // the page says what happened (Address copied.) or only shows another part
             JobWords { running: "", done: "", failed: "Not done" }
+        } else if matches!(key, "server.sec.totp.copy" | "server.sec.secret.copy") || key.starts_with("server.sec.mailapp.copy:") {
+            // a copy says on the page what it copied (Copied., Link copied.)
+            JobWords { running: "", done: "", failed: "Not copied" }
         } else {
             JobWords::SAVE
         }
     }
 }
 
-/// The Save of the form open on `page` (an address, a template, a new masked address, a new
-/// app password or API key), typed into or not: what Ctrl+S presses there.
-pub fn open_form_save(cache: &Shared, page: &str) -> Option<&'static str> {
-    use crate::settings::page::{ACCOUNT, COMPOSING, SECURITY};
-    if let Some(form) = unsaved_forms(cache).into_iter().find(|f| f.page == page) { return Some(form.save); }
-    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    match page {
-        ACCOUNT if k.id_form.is_some() && !k.id_busy => Some("server.ident.save"),
-        COMPOSING if k.tpl_open || !k.tpl_edit.is_empty() => Some("server.tpl.create"),
-        SECURITY if k.masked_create_open => Some("server.masked.create"),
-        SECURITY => crate::security::open_create(&k.sec),
-        _ => None,
+/// The Save Ctrl+S presses on server page `page` (Phase 3, M05; review B2): the Save of the
+/// form the keyboard is in (`focused`: the key of the focused row, a field or a button of the
+/// form), typed into or not; with the keyboard outside every form, the one form open on the
+/// page, if only one is. A form the keyboard is in whose Save cannot run now (an address on its
+/// way, a closed form) presses nothing: another form is never saved in its place.
+pub fn open_form_save(cache: &Shared, page: &str, focused: Option<&str>) -> Option<&'static str> {
+    if let Some(form) = focused.and_then(form_of_row) {
+        return form_save_now(&cache.lock().unwrap_or_else(|e| e.into_inner()), form);
+    }
+    let forms = open_forms(cache, page);
+    match forms.as_slice() { [only] => Some(*only), _ => None }
+}
+
+/// The form of a server page's row `key` (one of its fields or buttons), named by its Save.
+fn form_of_row(key: &str) -> Option<&'static str> {
+    let field = |prefix: &str, buttons: &[&str]| key.strip_prefix(prefix).is_some_and(|rest| !buttons.contains(&rest));
+    Some(match key {
+        _ if field("server.sec.app.", &["new"]) => "server.sec.app.create",
+        _ if field("server.sec.key.", &["new"]) => "server.sec.key.create",
+        "server.masked.newsite" | "server.masked.newdesc" | "server.masked.newdomain" | "server.masked.create" | "server.masked.cancel" => "server.masked.create",
+        "server.masked.desc" => MASKED_SAVE,
+        _ if key.starts_with("server.masked.savedesc:") => MASKED_SAVE,
+        _ if field("server.ident.f.", &[]) || matches!(key, "server.ident.save" | "server.ident.cancel") => "server.ident.save",
+        _ if field("server.tpl.", &["new"]) && !key.starts_with("server.tpl.edit:") && !key.starts_with("server.tpl.delete:") => "server.tpl.create",
+        _ if field("server.sec.pw.", &["open"]) => "server.sec.pw.change",
+        "server.sec.totp.pw" | "server.sec.totp.code" | "server.sec.totp.copy" | "server.sec.totp.confirm" | "server.sec.totp.disable" | "server.sec.totp.cancel" => "server.sec.totp.confirm",
+        "server.sec.pk.desc" | "server.sec.pk.key" | "server.sec.pk.add" => "server.sec.pk.add",
+        "server.sec.client.id" | "server.sec.client.secret" | "server.sec.client.remove-secret" | "server.sec.client.save" => "server.sec.client.save",
+        "server.vacation.subject" | "server.vacation.textBody" | "server.vacation.htmlBody" | "server.vacation.template" | "server.vacation.useTemplate"
+            | "server.vacation.discardMessage" | "server.vacation.saveMessage" | "server.vacation.saveAndSwitch" => "server.vacation.saveMessage",
+        "server.vacation.forwardTo" | "server.vacation.forwardSave" | "server.vacation.forwardDiscard" => "server.vacation.forwardSave",
+        _ => return None,
+    })
+}
+
+/// Form `form`'s Save as it is now: `None` while the form is closed or its save cannot run.
+fn form_save_now(k: &Cache, form: &'static str) -> Option<&'static str> {
+    match form {
+        _ if form.starts_with("server.sec.") => crate::security::form_save(&k.sec, form),
+        "server.masked.create" => (k.masked_create_open && !k.masked_busy && !k.masked_no_create).then_some(form),
+        MASKED_SAVE => (!k.masked_open.is_empty()).then_some(form),
+        "server.ident.save" => (k.id_form.is_some() && !k.id_busy).then_some(form),
+        // one save at a time (`button`)
+        "server.tpl.create" => ((k.tpl_open || !k.tpl_edit.is_empty()) && k.tpl_saving.is_none()).then_some(form),
+        // the reply switched while the message was typed: its Save confirms both, as on the page
+        "server.vacation.saveMessage" => vac_current(k).then(|| if vac_switch_pending(k) { "server.vacation.saveAndSwitch" } else { form }),
+        "server.vacation.forwardSave" => vac_current(k).then_some(form),
+        _ => Some(form),
     }
 }
+
+/// The forms open (or typed into) on server page `page`, each by its Save.
+fn open_forms(cache: &Shared, page: &str) -> Vec<&'static str> {
+    use crate::settings::page::{ACCOUNT, COMPOSING, SECURITY};
+    let mut out: Vec<&'static str> = unsaved_forms(cache).into_iter().filter(|f| f.page == page).map(|f| f.save).collect();
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let open: Vec<(bool, &'static str)> = match page {
+        ACCOUNT => vec![(k.id_form.is_some() && !k.id_busy, "server.ident.save")],
+        COMPOSING => vec![(k.tpl_open || !k.tpl_edit.is_empty(), "server.tpl.create")],
+        SECURITY => std::iter::once((k.masked_create_open, "server.masked.create"))
+            .chain(crate::security::open_forms(&k.sec).into_iter().map(|f| (true, f))).collect(),
+        _ => vec![],
+    };
+    for (is_open, save) in open {
+        // the question's Save of the new masked address is the form's own Create
+        let known = out.iter().any(|&f| f == save || (save == "server.masked.create" && f == MASKED_CREATE));
+        if is_open && !known { out.push(save); }
+    }
+    out.iter_mut().for_each(|f| if *f == MASKED_CREATE { *f = "server.masked.create"; });
+    out.into_iter().filter_map(|f| form_save_now(&k, f)).collect()
+}
+
+/// A template's save on its way (`tpl_saving`), over when its job ends or is dropped without
+/// running (the demo, an account change): the form's Save works again.
+struct TemplateSave { cache: Shared, generation: u64 }
+
+impl Drop for TemplateSave {
+    fn drop(&mut self) {
+        let mut k = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.tpl_saving == Some(self.generation) { k.tpl_saving = None; }
+    }
+}
+
+/// A template's save is on its way: another press of its Save sends nothing.
+pub fn template_saving(cache: &Shared) -> bool { cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_saving.is_some() }
 
 /// A section of a server page typed into and not sent: its page, the key of its own Save
 /// button, and how a note names it.
@@ -2272,10 +2356,7 @@ pub fn discard_form(cache: &Shared, save: &str) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     match save {
         "server.rule.save" => crate::rule_settings::discard(&mut k),
-        "server.tpl.create" if tpl_unsaved(&k) => {
-            clear_tpl_form(&mut k);
-            if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
-        }
+        "server.tpl.create" if tpl_unsaved(&k) => clear_tpl_form(&mut k),
         "server.ident.save" if !k.id_busy => {
             k.id_form = None;
             k.id_gen += 1;
@@ -2311,7 +2392,6 @@ pub fn discard_unsaved(cache: &Shared) {
     }
     if tpl_unsaved(&k) {
         clear_tpl_form(&mut k);
-        if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
     }
     discard_masked_desc(&mut k);
     discard_masked_create(&mut k);
@@ -3039,8 +3119,9 @@ mod tests {
         // the addresses page no longer carries them
         assert!(rows("addresses", &cache, &prefs).is_none_or(|r| r.iter().all(|x| !x.key.starts_with("server.tpl."))));
         assert!(crate::ui::settings_page::server_tab(crate::settings::page::COMPOSING));
-        // Edit opens the form with the template's fields; the delete prompt names it
-        assert!(button("server.tpl.edit:t1", &cache).is_some());
+        // Edit opens the form with the template's fields, on the page only (no server job:
+        // review S6); the delete prompt names it
+        assert!(button("server.tpl.edit:t1", &cache).is_none());
         assert_eq!(cache.lock().unwrap().tpl_name, "Hello");
         let r = rows("composing", &cache, &prefs).unwrap();
         assert!(r.iter().any(|x| x.key == "server.tpl.name" && x.text == "Hello"));
@@ -3156,7 +3237,8 @@ mod tests {
     #[test]
     fn the_identity_form_checks_before_saving_and_keeps_what_is_typed() {
         let c = identities_page();
-        assert!(button("server.ident.new", &c).is_some());
+        // opening the form is the page's own: no server job (review N4)
+        assert!(button("server.ident.new", &c).is_none());
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().is_some_and(|x| x.id.is_empty()));
         edit("server.ident.f.email", &json!("not an address"), &c);
         edit("server.ident.f.bcc", &json!("copy@example.test, nope"), &c);
@@ -3389,7 +3471,7 @@ mod tests {
         assert!(!keys(&r).contains(&"server.masked.next=Next".to_string()));
         button("server.masked.open:m10", &c);
         let b = keys(&rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap());
-        assert!(b.contains(&"server.masked.toggle:m10=Disable".to_string()) && b.contains(&"server.masked.delete:m10=Delete".to_string()));
+        assert!(b.contains(&"server.masked.toggle:m10=Disable".to_string()) && b.contains(&"server.masked.delete:m10=Delete\u{2026}".to_string()));
         // an id that is not in the list just read is not touched
         assert!(button("server.masked.toggle:zzz", &c).is_some());
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).masked_busy);
@@ -3897,8 +3979,10 @@ mod tests {
         button("server.tpl.new", &shared);
         edit("server.tpl.name", &json!("Draft"), &shared);
         let dropped = button("server.tpl.create", &shared).expect("the template's Save");
+        assert!(!unsaved(&shared), "on its way");
         drop(dropped);
-        assert!(!unsaved(&shared));
+        assert!(unsaved(&shared), "a Save that never ran leaves its typing unsaved (review S4)");
+        assert!(button("server.tpl.create", &shared).is_some(), "and it can be saved again");
         edit("server.tpl.body", &json!("More"), &shared);
         assert!(unsaved(&shared), "typed after the Save: not carried by it");
         let _on_its_way = button("server.tpl.create", &shared).expect("the template's Save");

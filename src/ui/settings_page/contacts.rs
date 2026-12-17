@@ -28,7 +28,20 @@ pub(super) struct View {
     original: String,
     reveal: Option<String>,
     saving: Option<std::sync::Arc<()>>,
+    /// What the write under way is to the editor: its own Save, or another change (a delete,
+    /// a Remove, Set as default) that ends only an editor of the item it deletes.
+    write: Option<Owner>,
     feedback: Option<(String, bool, bool)>,
+}
+
+/// The editor a write belongs to ([`View::write`]).
+#[derive(Clone, PartialEq, Eq)]
+enum Owner {
+    /// The open editor's own Save (Create, a rename): it closes when the write goes through.
+    EditorSave,
+    /// Any other change: an editor open on another item keeps its typing; one open on the
+    /// item deleted (`Some`) closes when the delete goes through.
+    Other(Option<Editor>),
 }
 
 impl View {
@@ -36,15 +49,29 @@ impl View {
         self.saving.is_some()
     }
 
+    /// The open editor's own Save is on its way (a delete of another item is not its write).
+    fn editor_saving(&self) -> bool {
+        self.saving() && !matches!(self.write, Some(Owner::Other(_)))
+    }
+
     /// A name editor is open.
     pub(super) fn editing(&self) -> bool { self.editor.is_some() }
 
     pub(super) fn draft_save(&self) -> Option<&'static str> {
-        if self.saving() || self.draft == self.original { return None; }
+        if self.editor_saving() || self.draft == self.original { return None; }
         match self.editor.as_ref()? {
             Editor::NewBook => Some("server.book.create"),
             Editor::RenameBook(_) | Editor::RenameCategory(_) => Some(SAVE),
         }
+    }
+
+    /// The open editor's Save, changed or not (Ctrl+S): `None` while its own save is on its way.
+    pub(super) fn editor_save(&self) -> Option<&'static str> {
+        if self.editor_saving() { return None; }
+        Some(match self.editor.as_ref()? {
+            Editor::NewBook => "server.book.create",
+            Editor::RenameBook(_) | Editor::RenameCategory(_) => SAVE,
+        })
     }
 
     /// What the unsaved name is, for the list of drafts a Save or Discard covers.
@@ -58,7 +85,7 @@ impl View {
     }
 
     pub(super) fn retain_draft(&mut self) {
-        if self.draft_save().is_none() && !self.saving() {
+        if self.draft_save().is_none() && !self.editor_saving() {
             self.editor = None;
             self.draft.clear();
         }
@@ -66,11 +93,13 @@ impl View {
     }
 
     pub(super) fn discard_draft(&mut self) {
-        if !self.saving() { *self = Self::default(); }
+        if self.editor_saving() { return; }
+        // a delete of another item still on its way keeps its token for its answer
+        *self = Self { saving: self.saving.take(), write: self.write.take(), ..Self::default() };
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Editor {
     NewBook,
     RenameBook(String),
@@ -502,9 +531,17 @@ impl Page {
         Ok(Some(write))
     }
 
-    pub(crate) fn contacts_write_started(&mut self) -> std::sync::Arc<()> {
+    /// A write goes out: the editor it belongs to is remembered ([`Owner`]), so its answer
+    /// closes only that editor.
+    pub(crate) fn contacts_write_started(&mut self, write: &Write) -> std::sync::Arc<()> {
         let save = std::sync::Arc::new(());
         self.contacts_view.saving = Some(save.clone());
+        self.contacts_view.write = Some(match write {
+            Write::Book(BookChange::Create(_) | BookChange::Rename { .. }) | Write::Category(Change::Rename { .. }) => Owner::EditorSave,
+            Write::Book(BookChange::Delete { id, .. }) => Owner::Other(Some(Editor::RenameBook(id.clone()))),
+            Write::Category(Change::Remove { name, .. }) => Owner::Other(Some(Editor::RenameCategory(name.clone()))),
+            Write::Book(BookChange::Default(_)) => Owner::Other(None),
+        });
         self.contacts_view.feedback = None;
         self.load();
         save
@@ -525,6 +562,18 @@ impl Page {
         }
         self.contacts_view.saving = None;
         self.contacts_view.feedback = Some((text.into(), ok, category));
+        if let Some(Owner::Other(deleted)) = self.contacts_view.write.take() {
+            // a delete, a Remove or Set as default: an editor open on another item keeps its
+            // typing; one open on the item deleted goes with it
+            let gone = (ok || partial) && deleted.is_some() && self.contacts_view.editor == deleted;
+            if gone {
+                self.contacts_view.editor = None;
+                self.contacts_view.draft.clear();
+            }
+            self.load();
+            if gone { self.return_to_search(); }
+            return;
+        }
         let closes = ok || partial;
         if closes {
             self.contacts_view.reveal = self.contacts_view.editor.as_ref().map(Editor::anchor);

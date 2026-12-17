@@ -14,8 +14,10 @@ const ASSISTANT_CHECK_FEEDBACK_TIMER: &str = "mdmail.field.settings-assistant-re
 const ASSISTANT_FEEDBACK_LIFE: Duration = Duration::from_secs(6);
 const ASSISTANT_SAVED_TIMER: &str = "mdmail.field.settings-assistant-saved";
 
-fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool) -> bool {
-    *name == KeyName::Escape && !status.is_empty() && !popup_open
+/// Escape clears the status line when nothing on the page takes it first: an open menu, or a
+/// dedicated editor (a filter's, a template's), whose Escape is its Cancel.
+fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool, editor_open: bool) -> bool {
+    *name == KeyName::Escape && !status.is_empty() && !popup_open && !editor_open
 }
 
 /// The settings that change how a message list row reads: a change builds the rows again.
@@ -817,6 +819,9 @@ impl Shell {
     }
 
     fn settings_server_job_for(&mut self, job: crate::security::Job, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>, folder: Option<Arc<()>>, calendar: Option<Arc<()>>) {
+        // what the press that started it set: for this job only, even when it does not run
+        let words = self.fm.settings_job_words.take().unwrap_or(crate::server_settings::JobWords::SAVE);
+        let deletes = self.fm.settings_job_deletes.take();
         let Session::Live { client, .. } = &self.session else {
             self.status = "Not in the demo: this is saved on the server.".as_warning();
             if let (Some(p), Some((_, save))) = (self.settings_page.as_mut(), script) { p.finish_script_save(&save, None); }
@@ -829,7 +834,6 @@ impl Shell {
         };
         let (c, srv) = (client.clone(), self.srv.clone());
         let tab = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
-        let words = self.fm.settings_job_words.take().unwrap_or(crate::server_settings::JobWords::SAVE);
         self.status = words.running.as_info();
         // one write at a time, in the order made: two filter changes each rebuild the whole Sieve
         // script, so a later one must not reach the server first
@@ -874,12 +878,17 @@ impl Shell {
                         p.finish_script_save(&save, ok.then_some(text.as_str()));
                     }
                     if let Some(drop) = filter_drop { p.filter_drop_finished(&drop); }
+                    // a delete the dialog asked about: an editor of the item deleted goes with it
+                    if let Some(key) = deletes.as_deref().filter(|_| ok) { p.forget_deleted(key); }
                     if let Some(token) = folder {
                         if p.folders_view.saving.as_ref().is_some_and(|save| Arc::ptr_eq(save, &token)) {
                             p.folders_view.saving = None;
-                            // a delete the dialog asked about ends no editor
-                            let deleted = std::mem::take(&mut p.folders_view.deleting);
-                            if ok && !deleted { p.close_folders_editor(); }
+                            // a delete the dialog asked about ends only an editor of what it deleted
+                            match std::mem::take(&mut p.folders_view.deleting) {
+                                Some(ids) if ok => p.forget_deleted_folders(&ids),
+                                None if ok => { p.close_folders_editor(); }
+                                _ => {}
+                            }
                         }
                     }
                     if p.tab_id() == tab { p.load(); }
@@ -1181,34 +1190,40 @@ impl Shell {
     /// The delete dialog's answer (its Delete or Remove): the page's write for `key`, when the
     /// account and the item are still the ones asked about.
     pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, state: Option<String>) {
+        if self.answer_settings_delete(key, epoch, state) { self.folders_changed(cx); }
+        cx.request_redraw_all();
+    }
+
+    /// [`settings_delete`](Self::settings_delete) without the window: `true` when folders or
+    /// tags changed here at once (the folder list is then told). A write of the delete ends
+    /// only the editor of what it deleted; every other editor keeps its typing.
+    pub(super) fn answer_settings_delete(&mut self, key: &str, epoch: u64, state: Option<String>) -> bool {
         // the AI page's own deletes: a saved note (by its text) or a saved chat
         let local = key.strip_prefix(MEMORY_NOTE).map(|note| (true, note)).or_else(|| key.strip_prefix(sp::CHAT_DELETE).map(|id| (false, id)));
         if let Some((note, what)) = local {
-            let Some(page) = self.settings_page.as_mut().filter(|_| self.view == RailItem::Settings) else { return };
+            let Some(page) = self.settings_page.as_mut().filter(|_| self.view == RailItem::Settings) else { return false };
             self.status = match (note, if note { page.delete_memory_note(what) } else { page.delete_chat(what) }) {
                 (true, Ok(())) => Status::success("Deleted the note."),
                 (false, Ok(())) => Status::success("Deleted the chat."),
                 (true, Err(e)) => Status::error(format!("Could not delete the note: {e}")),
                 (false, Err(e)) => Status::error(format!("Could not delete the chat: {e}")),
             };
-            cx.request_redraw_all();
-            return;
+            return false;
         }
         let cache = self.settings_page.as_ref().and_then(|p| p.srv.as_ref());
         let current = self.view == RailItem::Settings
             && cache.is_none_or(|c| c.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch == epoch);
         // a tag leaves the list on this computer
         if let Some(id) = key.strip_prefix(sp::delete::TAG).filter(|_| current) {
-            self.delete_tag_definition(cx, id);
-            return cx.request_redraw_all();
+            return self.remove_tag_definition(id);
         }
         // a folder with the subfolders its question named
         if let Some(id) = key.strip_prefix(sp::delete::FOLDER).filter(|_| current && state.is_some()) {
             match sp::delete::folder_subtree(state.as_deref()) {
-                Some(subtree) => self.delete_settings_folder(cx, id.to_string(), subtree),
+                Some(subtree) => return self.delete_settings_folder(id.to_string(), subtree),
                 None => self.status = "The settings changed. Check the item and try again.".as_warning(),
             }
-            return cx.request_redraw_all();
+            return false;
         }
         // an address book or a category: the page's own write, with its feedback in the list
         if current && (key.starts_with("server.book.delete:") || key.starts_with(sp::contacts::REMOVE_CATEGORY)) {
@@ -1217,7 +1232,7 @@ impl Shell {
                 Some(Err(e)) => self.status = e.as_warning(),
                 None => {}
             }
-            return cx.request_redraw_all();
+            return false;
         }
         if let Some(cache) = cache.filter(|_| current) {
             let job = match state.filter(|_| key.starts_with("server.rule.delete:")) {
@@ -1225,12 +1240,14 @@ impl Shell {
                 None => crate::server_settings::confirmed_delete(key, cache),
             };
             if let Some(job) = job {
+                self.fm.settings_job_words = Some(crate::server_settings::JobWords::DELETE);
+                self.fm.settings_job_deletes = Some(key.to_string());
                 self.settings_server_job(job, None, None);
-                return;
+                return false;
             }
         }
         self.status = "The settings changed. Check the item and try again.".as_warning();
-        cx.request_redraw_all();
+        false
     }
 
     fn contacts_settings_write(&mut self, write: sp::contacts::Write) {
@@ -1243,8 +1260,12 @@ impl Shell {
         let Some(page) = self.settings_page.as_mut() else { return };
         let c = client.clone();
         let srv = self.srv.clone();
-        let save = page.contacts_write_started();
-        self.status = "Saving changes…".as_info();
+        let save = page.contacts_write_started(&write);
+        self.status = match &write {
+            Write::Book(crate::server_settings::BookChange::Delete { .. }) => "Deleting\u{2026}",
+            Write::Category(Change::Remove { .. }) => "Removing\u{2026}",
+            _ => "Saving changes\u{2026}",
+        }.as_info();
         self.settings_write_started();
         server_queue(Box::new(move || {
             let follow = match &write {
@@ -1790,12 +1811,14 @@ impl Shell {
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
                 if waiting {
                     self.status = sp::SERVER_WAIT.as_info();
+                } else if k == "server.tpl.create" && crate::server_settings::template_saving(&self.srv) {
+                    // one save at a time: a second would create the template twice
+                    self.status = "Saving\u{2026}".as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
                     self.fm.settings_job_words = Some(crate::server_settings::JobWords::of(k));
                     self.settings_server_job(job, None, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
-                    p.load();
-                    p.security_action_done(k);
+                    p.local_press_done(k);
                 }
             }
             _ => {
@@ -2201,7 +2224,8 @@ impl Shell {
                     let in_lines = page.lines_area(self.m.text / zoom, scale).is_some_and(|a| a.rect.contains(x, y));
                     let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) }
                         else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) || page.folder_hit(x, y).is_some() { Some(Cursor::Hand) }
-                        else { page.nav_cursor(x, y).or_else(|| page.calendar_cursor(x, y)).or_else(|| page.filter_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
+                        else { page.nav_cursor(x, y).or_else(|| page.calendar_cursor(x, y)).or_else(|| page.filter_cursor(x, y))
+                            .or_else(|| page.editor_close_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }
                 if a == Act::None { return ours(x, y); }
@@ -2257,7 +2281,7 @@ impl Shell {
                     cx.request_redraw(content);
                     return true;
                 }
-                if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
+                if !k.repeat && escape_clears_status(&name, &self.status, page.dropdown_open(), page.dedicated_editor_open()) { self.status.clear(); cx.request_redraw_all(); return true; }
                 if k.repeat && (combo_key || page.repeats_activation(&name)) { return true; }
                 page.key_with_repeat(&name, k.mods, k.text.as_deref(), k.repeat)
             }
@@ -2879,12 +2903,37 @@ mod tests {
             Rect::new(0.0, 0.0, 1280.0, 1200.0), true);
         assert_eq!(page.open_identity_menu(i), Act::Redraw);
         for status in ["Saved.", "Not saved: the server refused."] {
-            assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open()));
+            assert!(!escape_clears_status(&KeyName::Escape, status, page.dropdown_open(), false));
         }
         assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(!page.dropdown_open());
-        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open()));
+        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), false));
     }
+    /// Review S6: with a dedicated editor open (a template's, a filter's), Escape is its Cancel
+    /// before it clears the status line; the template's opening used to leave "Saved." there,
+    /// which took the first Escape.
+    #[test]
+    fn escape_closes_an_open_editor_before_it_clears_the_status() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        let cache = crate::server_settings::demo_identities();
+        { let mut k = cache.lock().unwrap(); k.tpl_state = 1; k.templates = vec![json!({"id": "t1", "name": "Follow-up"})]; }
+        page.srv = Some(cache.clone());
+        assert!(page.open_id(settings::page::COMPOSING));
+        page.server_ready = true;
+        page.load();
+        assert!(crate::server_settings::button("server.tpl.edit:t1", &cache).is_none(), "opening it is no server job");
+        page.local_press_done("server.tpl.edit:t1");
+        assert!(page.dedicated_editor_open());
+        assert!(!escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), page.dedicated_editor_open()));
+        assert_eq!(page.key(&KeyName::Escape, Mods::default(), None), Act::Button("server.tpl.cancel".into()));
+        assert!(crate::server_settings::button("server.tpl.cancel", &cache).is_none());
+        page.local_press_done("server.tpl.cancel");
+        assert!(!page.dedicated_editor_open());
+        assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open(), page.dedicated_editor_open()));
+    }
+
     /// A client of a fake server: Identity/set answers `set`, everything else `{}`.
     fn identity_server(set: serde_json::Value) -> std::sync::Arc<crate::jmap::Client> {
         std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A",
@@ -3249,21 +3298,25 @@ mod tests {
             k.books = vec![json!({"id":"main","name":"Personal","isDefault":true}), json!({"id":"work","name":"Work"})];
             k.templates = vec![json!({"id":"t1","name":"Follow-up"})];
             k.rules = vec![json!({"id":"news","name":"Newsletters"})];
-            k.mailboxes = vec![json!({"id":"in","role":"inbox","name":"Inbox"}), json!({"id":"p","name":"Projects"})];
+            k.mailboxes = vec![json!({"id":"in","role":"inbox","name":"Inbox"}), json!({"id":"p","name":"Projects"}),
+                json!({"id":"c","name":"Clients","parentId":"p"})];
             k.masked = vec![crate::masked::Masked { id: "m1".into(), email: "x7@mask.example".into(), for_domain: None, description: None, enabled: true }];
             k.sec.app_passwords = vec![crate::security::Credential { id: "a1".into(), description: "Phone".into(), created_at: None, expires_at: None, allowed_ips: vec![] }];
             k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(vec![
                 json!({"id":"c1","keywords":{"Family":true},"addressBookIds":{"main":true}})])));
         }
-        let cases: [(&str, String, &str, &str); 11] = [
+        let cases: [(&str, String, &str, &str); 12] = [
             (crate::settings::page::CALENDAR, "server.cal.delete:rev".into(), "Delete calendar \u{201c}Review\u{201d}?", "Delete"),
             (crate::settings::page::CONTACTS, "server.book.delete:work".into(), "Delete address book \u{201c}Work\u{201d}?", "Delete"),
             (crate::settings::page::CONTACTS, "contacts.manage.remove:Family".into(), "Remove category \u{201c}Family\u{201d}?", "Remove"),
             (crate::settings::page::COMPOSING, "server.tpl.delete:t1".into(), "Delete template \u{201c}Follow-up\u{201d}?", "Delete"),
             (crate::settings::page::FILTERS, "server.rule.delete:news".into(), "Delete filter \u{201c}Newsletters\u{201d}?", "Delete"),
             (crate::settings::page::FOLDERS, "server.folder.delete:p".into(), "Delete folder \u{201c}Projects\u{201d}?", "Delete"),
+            // a subfolder by its whole path (review S5)
+            (crate::settings::page::FOLDERS, "server.folder.delete:c".into(), "Delete folder \u{201c}Projects / Clients\u{201d}?", "Delete"),
             (crate::settings::page::FOLDERS, format!("tag.delete:{tag}"), "Delete tag \u{201c}Clients\u{201d}?", "Delete"),
-            (crate::settings::page::ACCOUNT, "server.ident.delete:i2".into(), "Delete address \u{201c}robin@example.com\u{201d}?", "Delete"),
+            // addresses sharing an email told apart by their names (review S5)
+            (crate::settings::page::ACCOUNT, "server.ident.delete:i2".into(), "Delete address \u{201c}Robin (work) <robin@example.com>\u{201d}?", "Delete"),
             (crate::settings::page::SECURITY, "server.masked.delete:m1".into(), "Delete masked address \u{201c}x7@mask.example\u{201d}?", "Delete"),
             (crate::settings::page::SECURITY, "server.sec.revoke.app:a1".into(), "Delete app password \u{201c}Phone\u{201d}?", "Delete"),
             (crate::settings::page::FOLDERS, "server.folder.delete:in".into(), "", ""),
@@ -3300,6 +3353,95 @@ mod tests {
             assert_eq!(page.rows.len(), rows.len(), "{key}: the page grew a question");
             assert!(!page.rows.iter().any(|r| r.text == "Keep" || r.text.contains("Click again") || r.text == "Delete permanently"), "{key}");
         }
+    }
+
+    /// Review S3/S7: the delete dialog answered in the window. Deleting another tag keeps the
+    /// open tag editor and its typing; deleting the tag being edited ends its editor, so no
+    /// invisible draft is left; a press asked about again on a changed account runs nothing.
+    #[test]
+    fn answering_the_delete_dialog_ends_only_the_editor_of_what_it_deleted() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        use crate::ui::settings_page::folders::Editor;
+        let _scope = crate::settings::CacheScope::new();
+        let login = "s3-delete-test";
+        let mut defs = vec![];
+        crate::tags::add_path(&mut defs, "Clients", "blue").unwrap();
+        crate::tags::add_path(&mut defs, "Receipts", "green").unwrap();
+        crate::tags::save_for(login, &defs);
+        let defs = crate::tags::defs_for(login);
+        let id = |label: &str| defs.iter().find(|t| t.label == label).unwrap().id.clone();
+        let (clients, receipts) = (id("Clients"), id("Receipts"));
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.login = Some(login.into());
+        page.srv = Some(crate::server_settings::demo_identities());
+        assert!(page.open_id(crate::settings::page::FOLDERS));
+        page.server_ready = true;
+        page.load();
+        let field = format!("tag.rename:{clients}");
+        assert!(page.folders_editor(Editor::EditTag { id: clients.clone(), name: "Clients".into(), colour: "blue".into() }, &field));
+        let i = page.row_by_key(crate::settings::page::FOLDERS, &field).expect("the tag's name field");
+        page.apply(page.control_id(i), mdshared_ui::settings::Value::Text("Customers".into()));
+        assert!(page.folder_draft_changed());
+        sh.settings_page = Some(page);
+        sh.view = RailItem::Settings;
+        let answer = |sh: &mut Shell, key: &str| {
+            assert!(sh.ask_settings_delete(key), "{key} asks");
+            let Some(Ask::SettingsDelete { key, epoch, state, .. }) = sh.fm.ask.take() else { panic!("{key}: the one delete dialog") };
+            sh.answer_settings_delete(&key, epoch, state)
+        };
+        assert!(answer(&mut sh, &format!("tag.delete:{receipts}")), "the folder list is told");
+        let page = sh.settings_page.as_ref().unwrap();
+        assert!(!crate::tags::defs_for(login).iter().any(|t| t.id == receipts), "Receipts is deleted");
+        assert!(matches!(&page.folders_view.editor, Some(Editor::EditTag { id, .. }) if *id == clients), "the Clients editor stays");
+        assert!(page.folder_draft_changed(), "with its typing");
+        assert!(page.rows.iter().any(|r| r.key == field && r.text == "Customers"), "shown as typed");
+        assert!(answer(&mut sh, &format!("tag.delete:{clients}")));
+        let page = sh.settings_page.as_ref().unwrap();
+        assert!(page.folders_view.editor.is_none() && !page.has_unsaved(), "the deleted tag's editor is gone, nothing left unsaved");
+        assert!(!page.rows.iter().any(|r| r.key == field));
+        // a calendar delete in the demo: nothing is written (no server), the editor stays
+        let mut page = Page::new(false, crate::settings::Account::default());
+        let cache = crate::server_settings::demo_identities();
+        cache.lock().unwrap().calendars = vec![json!({"id":"home","name":"Home","isDefault":true}), json!({"id":"rev","name":"Review"})];
+        page.srv = Some(cache);
+        assert!(page.open_id(crate::settings::page::CALENDAR));
+        page.server_ready = true;
+        page.load();
+        assert_eq!(page.calendar_open(sp::calendar::Editor::Edit, "rev"), Act::Redraw);
+        sh.settings_page = Some(page);
+        assert!(!answer(&mut sh, "server.cal.delete:rev"));
+        assert!(sh.status.contains("Not in the demo"), "{}", sh.status);
+        assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "the delete's words go with it");
+    }
+
+    /// Review N4: a delete the dialog asked about says Deleting… while it runs (it said Saving…).
+    #[test]
+    fn a_confirmed_delete_says_deleting() {
+        use super::*;
+        use super::super::folder_menu::Ask;
+        let _scope = crate::settings::CacheScope::new();
+        let mut sh = Shell::new(true);
+        let client = std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A", &["urn:ietf:params:jmap:core"],
+            |calls| Ok(calls.as_array().unwrap().iter().map(|c| json!([c[0], {}, c[2]])).collect())));
+        sh.session = Session::Live { client };
+        let cache = crate::server_settings::demo_identities();
+        cache.lock().unwrap().calendars = vec![json!({"id":"home","name":"Home","isDefault":true}), json!({"id":"rev","name":"Review"})];
+        sh.srv = cache.clone();
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.srv = Some(cache);
+        assert!(page.open_id(crate::settings::page::CALENDAR));
+        page.server_ready = true;
+        page.load();
+        sh.settings_page = Some(page);
+        sh.view = RailItem::Settings;
+        assert!(sh.ask_settings_delete("server.cal.delete:rev"));
+        let Some(Ask::SettingsDelete { key, epoch, state, .. }) = sh.fm.ask.take() else { panic!("the one delete dialog") };
+        assert!(!sh.answer_settings_delete(&key, epoch, state));
+        assert_eq!(sh.status.to_string(), "Deleting\u{2026}");
+        assert!(sh.fm.settings_job_words.is_none() && sh.fm.settings_job_deletes.is_none(), "taken by its job");
     }
 
     #[test]

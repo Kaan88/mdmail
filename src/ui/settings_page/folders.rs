@@ -36,8 +36,9 @@ pub(crate) enum Editor {
 pub(crate) struct View {
     pub(crate) editor: Option<Editor>,
     pub(crate) saving: Option<std::sync::Arc<()>>,
-    /// The write under way is a delete the shared dialog asked about: it ends no editor.
-    pub(crate) deleting: bool,
+    /// The write under way is a delete the shared dialog asked about, with the folders it
+    /// deletes: it ends only an editor of one of them (`forget_deleted_folders`).
+    pub(crate) deleting: Option<Vec<String>>,
     pub(crate) scan: Option<Scan>,
     hex: String,
     original: Option<Editor>,
@@ -99,6 +100,17 @@ impl Page {
             },
             _ => None,
         }
+    }
+
+    /// The open editor's Save, changed or not (Ctrl+S): an unchanged or empty one says why, as
+    /// its button does. `None` while a write is on its way.
+    pub(super) fn folder_editor_save(&self) -> Option<&'static str> {
+        if self.folders_view.saving.is_some() { return None; }
+        Some(match self.folders_view.editor.as_ref()? {
+            Editor::NewFolder { .. } => "server.folder.create",
+            Editor::NewTag => settings::TAG_NEW_CREATE,
+            Editor::RenameFolder { .. } | Editor::Move { .. } | Editor::EditTag { .. } => SAVE,
+        })
     }
 
     /// What the unsaved folder or tag change is, for the list of drafts a Save or Discard covers.
@@ -217,6 +229,26 @@ impl Page {
         self.load();
         self.focus_folder_control(&return_to);
         true
+    }
+
+    /// Folders `ids` (a folder and its subfolders) were deleted: an editor open on one of them
+    /// (renaming or moving it, or a new subfolder under it) goes with it, its typing too; an
+    /// editor of any other folder or tag stays as it is.
+    pub(crate) fn forget_deleted_folders(&mut self, ids: &[String]) {
+        let gone = |id: &String| ids.contains(id);
+        let affected = match &self.folders_view.editor {
+            Some(Editor::RenameFolder { id, .. } | Editor::Move { id, .. }) => gone(id),
+            Some(Editor::NewFolder { anchor, parent, .. }) => gone(anchor) || gone(parent),
+            _ => false,
+        };
+        if affected { self.close_folders_editor(); }
+    }
+
+    /// Tag `id` was deleted: its open editor goes with it; any other editor stays.
+    pub(crate) fn forget_deleted_tag(&mut self, id: &str) {
+        if matches!(&self.folders_view.editor, Some(Editor::EditTag { id: editing, .. }) if editing == id) {
+            self.close_folders_editor();
+        }
     }
 
     pub(super) fn add_folder_search_rows(&self, rows: &mut Vec<SettingRow>) {
@@ -557,7 +589,9 @@ impl Page {
             if rect.bottom() <= body.y || rect.y >= body.bottom() { continue; }
             if matches!(row.kind.as_str(), FOLDER_CARD | TAG_CARD) {
                 let hover = self.folders_view.pointer.is_some_and(|(x, y)| rect.contains(x, y));
-                let control = self.form.slot_rect(fi, if row.kind == FOLDER_CARD { Slot::Button } else { Slot::More });
+                // the card is painted up to its first control (a folder's count, a tag's Edit),
+                // never over it: the toolkit draws the controls before this
+                let control = self.form.slot_rect(fi, Slot::Button);
                 let right = if control.w > 0.0 { control.x - 5.0 } else { rect.right() - 10.0 };
                 let left = Rect::new(rect.x + 1.0, rect.y + 1.0, (right - rect.x - 1.0).max(0.0), rect.h - 2.0);
                 p.fill(left, if hover { pal.hover } else { fill });
@@ -574,7 +608,8 @@ impl Page {
                     label_x -= 4.0;
                 }
                 let mut end = left.right() - 6.0;
-                if hover && left.w >= 320.0 {
+                // a folder's quick actions on hover; a tag's are its visible Edit and its menu
+                if hover && left.w >= 320.0 && row.kind == FOLDER_CARD {
                     for (key, label, glyph) in actions(row).into_iter().rev().filter(|(k, _, _)| !k.starts_with("folder.icon:")) {
                         let hit = Rect::new(end - 25.0, left.cy() - 13.0, 24.0, 26.0);
                         end -= 26.0;

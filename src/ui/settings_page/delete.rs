@@ -53,7 +53,9 @@ impl Page {
             if crate::folders::subtree_has_role(&boxes, id) {
                 return Some(Err("That folder holds a system folder and is not deleted.".into()));
             }
-            let name = m["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("this folder");
+            // its whole path: two folders can share a name (review S5)
+            let name = crate::folders::display_path(&boxes, id).filter(|n| !n.trim().is_empty())
+                .or_else(|| m["name"].as_str().map(str::to_string)).unwrap_or_else(|| "this folder".into());
             let body = if crate::folders::has_children(&boxes, id) {
                 "Its subfolders go too.\nMessages only in these folders move to Trash."
             } else { "Messages only in this folder move to Trash." };
@@ -73,6 +75,15 @@ impl Page {
         let (title, body) = crate::server_settings::delete_prompt(key, cache)?;
         let state = crate::server_settings::rule_delete_state(key, &cache.lock().unwrap_or_else(|e| e.into_inner()));
         Some(ask(title, body.into(), "Delete", state))
+    }
+}
+
+impl Page {
+    /// A delete the dialog asked about went through on the server: an editor open on the item
+    /// deleted goes with it (a folder's, a tag's and a contacts editor are told by their own
+    /// writes; a template's, a filter's and an address's form by the server job).
+    pub(crate) fn forget_deleted(&mut self, key: &str) {
+        if let Some(id) = key.strip_prefix("server.cal.delete:") { self.calendar_forget_deleted(id); }
     }
 }
 

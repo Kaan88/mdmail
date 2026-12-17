@@ -262,6 +262,9 @@ pub struct FolderUi {
     /// The words of the next Settings server job (`server_settings::JobWords`), set by the
     /// press that starts it; a save's when none was set.
     pub(super) settings_job_words: Option<crate::server_settings::JobWords>,
+    /// The delete press (its key) the next Settings server job runs, set by the delete
+    /// dialog's answer: when it goes through, an editor of the item deleted goes with it.
+    pub(super) settings_job_deletes: Option<String>,
     pub(super) settings_after: Option<AfterSave>,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
@@ -702,6 +705,14 @@ impl Shell {
     }
 
     pub(super) fn delete_tag_definition(&mut self, cx: &mut Cx<'_, Msg>, id: &str) -> bool {
+        let removed = self.remove_tag_definition(id);
+        if removed { self.folders_changed(cx); }
+        removed
+    }
+
+    /// [`delete_tag_definition`](Self::delete_tag_definition) before the folder list is told:
+    /// the tag leaves the list, and a Settings editor of it goes with it (any other stays).
+    pub(super) fn remove_tag_definition(&mut self, id: &str) -> bool {
         let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
         let mut defs = crate::tags::defs_for(&login);
         if let Err(e) = crate::tags::remove(&mut defs, id) {
@@ -710,8 +721,10 @@ impl Shell {
         }
         crate::tags::save_for(&login, &defs);
         self.status = "Tag deleted".into();
-        if let Some(p) = self.settings_page.as_mut() { p.load(); }
-        self.folders_changed(cx);
+        if let Some(p) = self.settings_page.as_mut() {
+            p.forget_deleted_tag(id);
+            p.load();
+        }
         true
     }
 

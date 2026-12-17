@@ -595,7 +595,7 @@ fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
         let key = format!("server.sec.revoke.{p}:{}", c.id);
         let name = if c.description.is_empty() { &c.id } else { &c.description };
         // Delete asks with the shared dialog (`delete_prompt`)
-        out.push(row("button", &key, name, &credential_desc(c), "Delete", false));
+        out.push(row("button", &key, name, &credential_desc(c), "Delete\u{2026}", false));
     }
 }
 
@@ -717,7 +717,7 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
             out.push(row("value", "", label, &d.join(" · "), if used { "In use" } else { "Selected" }, false));
         }
         let del = format!("server.sec.pk.remove:{}", k.id);
-        out.push(row("button", &del, "", if used { "Deleting this key turns encryption off first." } else { "" }, "Delete key", false));
+        out.push(row("button", &del, "", if used { "Deleting this key turns encryption off first." } else { "" }, "Delete key\u{2026}", false));
     }
     if st.enc_pick.is_some() {
         out.push(row("section", "", "Turn on encryption with this key", "", "", false));
@@ -998,7 +998,7 @@ pub fn disclosure(st: &mut State, action: &str) -> bool {
 
 /// A button on the page (`what` is the key after `server.sec.`). Validation problems are written to
 /// the page's status line right away; the job does the server work on a background thread.
-pub fn button(st: &mut State, what: &str) -> Option<Job> { button_at(st, what, std::time::Instant::now()) }
+pub fn button(st: &mut State, what: &str) -> Option<Job> { button_at(st, what, std::time::Instant::now(), false) }
 
 /// The item a delete press names, for the shared delete dialog: its noun, its name and what
 /// deleting it does. `None` for a press that deletes nothing, or an item no longer listed.
@@ -1019,9 +1019,26 @@ pub fn delete_prompt(st: &State, what: &str) -> Option<(&'static str, String, &'
         if used { "Encryption at rest is turned off first: new mail is stored without encryption." } else { "Mail already stored stays as it is." }))
 }
 
-/// The Create of the new app password or API key form open on the page, if one is.
-pub fn open_create(st: &State) -> Option<&'static str> {
-    if st.app_form.open { Some("server.sec.app.create") } else if st.key_form.open { Some("server.sec.key.create") } else { None }
+/// The Save of security form `form` (named by its Save: a Create, Change password, Turn on)
+/// as it is now, what Ctrl+S presses in it: `None` while that form is closed.
+pub fn form_save(st: &State, form: &'static str) -> Option<&'static str> {
+    match form {
+        "server.sec.app.create" => st.app_form.open.then_some(form),
+        "server.sec.key.create" => st.key_form.open.then_some(form),
+        "server.sec.pw.change" => st.password_form.then_some(form),
+        // setting it up turns it on; managing it turns it off
+        "server.sec.totp.confirm" => if st.totp.is_some() { Some(form) } else { st.totp_manage.then_some("server.sec.totp.disable") },
+        "server.sec.client.save" => st.own_client_ready().then_some(form),
+        _ => Some(form),
+    }
+}
+
+/// The security forms open now (a new app password or API key, the password change, two-step
+/// sign-in), each by its Save.
+pub fn open_forms(st: &State) -> Vec<&'static str> {
+    [(st.app_form.open, "server.sec.app.create"), (st.key_form.open, "server.sec.key.create"),
+        (st.password_form, "server.sec.pw.change"), (st.totp.is_some() || st.totp_manage, "server.sec.totp.confirm")]
+        .into_iter().filter(|(open, _)| *open).filter_map(|(_, form)| form_save(st, form)).collect()
 }
 
 /// The careful question (Cancel first and focused, as Troubleshooting's Reset) a press that is
@@ -1039,13 +1056,12 @@ pub fn confirm_prompt(st: &State, what: &str) -> Option<(&'static str, &'static 
 /// confirmation, so the press runs at once (no second press).
 pub fn confirmed_button(st: &mut State, what: &str) -> Option<Job> {
     if delete_prompt(st, what).is_none() && confirm_prompt(st, what).is_none() { return None; }
-    let now = std::time::Instant::now();
-    st.confirm = format!("server.sec.{what}");
-    st.confirm_at = now.checked_sub(CONFIRM_DELAY);
-    button_at(st, what, now)
+    button_at(st, what, std::time::Instant::now(), true)
 }
 
-fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job> {
+/// A press at `now`. `asked`: the window's dialog has asked about it (its answer is the
+/// confirmation); otherwise a press that needs one is armed and a second, later press confirms.
+fn button_at(st: &mut State, what: &str, now: std::time::Instant, asked: bool) -> Option<Job> {
     if st.busy && matches!(what, "app.create" | "key.create" | "pk.add") {
         return refuse(st, "Wait for the previous action to finish.");
     }
@@ -1053,7 +1069,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
     let key = format!("server.sec.{what}");
     let pending = std::mem::take(&mut st.confirm);
     let armed = st.confirm_at.take();
-    let confirmed = pending == key && armed.is_some_and(|t| now.saturating_duration_since(t) >= CONFIRM_DELAY);
+    let confirmed = asked || (pending == key && armed.is_some_and(|t| now.saturating_duration_since(t) >= CONFIRM_DELAY));
     if pending == key && !confirmed { st.confirm = pending; st.confirm_at = armed; return noop(); }
     let arm = |st: &mut State| { st.confirm = key.clone(); st.confirm_at = Some(now); };
     st.status.clear();
@@ -1095,14 +1111,16 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 }) as Update)
             })
         }
+        // what only opens, closes or picks on the page is no server job (no Saving… and
+        // Saved.: review N4); the page reads the state again after every press
         "totp.start" => {
             st.totp_pw.clear(); st.totp_code.clear();
             match Totp::generate(&st.account, TOTP_ISSUER) {
-                Ok(t) => { st.totp = Some(t); noop() }
+                Ok(t) => { st.totp = Some(t); None }
                 Err(e) => refuse(st, &e),
             }
         }
-        "totp.cancel" => { st.totp = None; st.totp_manage = false; st.totp_pw.clear(); st.totp_code.clear(); noop() }
+        "totp.cancel" => { st.totp = None; st.totp_manage = false; st.totp_pw.clear(); st.totp_code.clear(); None }
         "totp.copy" => {
             let uri = st.totp.as_ref()?.uri.clone();
             Some(Box::new(move |_, k: &Shared| {
@@ -1177,7 +1195,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 Ok(())
             }))
         }
-        "secret.done" => { st.shown = None; noop() }
+        "secret.done" => { st.shown = None; None }
         w if w.starts_with("mailapp.copy:") => {
             let n: usize = w["mailapp.copy:".len()..].parse().ok()?;
             let (label, _, text) = crate::mail_apps::copy_list(&st.mail_apps, &st.account).into_iter().nth(n)?;
@@ -1223,11 +1241,15 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 }
                 let deleted = send(c, destroy_calls(&c.account, "x:PublicKey/set", &id)).and_then(|r| check_destroyed(&r, "x:PublicKey/set", &id));
                 if let Err(e) = deleted { return Err(if in_use { key_not_deleted(&e) } else { e }); }
-                Ok(Box::new(|s: &mut State| s.status = "Public key deleted.".into()) as Update)
+                Ok(Box::new(move |s: &mut State| {
+                    // a key picked for encryption and then deleted is no longer the pick
+                    if s.enc_pick.as_deref() == Some(id.as_str()) { s.enc_pick = None; }
+                    s.status = "Public key deleted.".into();
+                }) as Update)
             })
         }
-        w if w.starts_with("enc.pick:") => { st.enc_pick = Some(w.split_once(':')?.1.to_string()); st.enc_append = false; st.enc_spam = false; noop() }
-        "enc.cancel" => { st.enc_pick = None; noop() }
+        w if w.starts_with("enc.pick:") => { st.enc_pick = Some(w.split_once(':')?.1.to_string()); st.enc_append = false; st.enc_spam = false; None }
+        "enc.cancel" => { st.enc_pick = None; None }
         "enc.enable" => {
             let key = st.enc_pick.clone()?;
             if !confirmed { arm(st); return noop(); }
@@ -1641,14 +1663,14 @@ mod tests {
         let mut st = page();
         let t0 = std::time::Instant::now();
         let key = "revoke.app:p1";
-        assert!(button_at(&mut st, key, t0).is_some());
+        assert!(button_at(&mut st, key, t0, false).is_some());
         assert_eq!(st.confirm, "server.sec.revoke.app:p1");
         // 100 ms later: still waiting, nothing started
-        assert!(button_at(&mut st, key, t0 + std::time::Duration::from_millis(100)).is_some());
+        assert!(button_at(&mut st, key, t0 + std::time::Duration::from_millis(100), false).is_some());
         assert!(!st.busy);
         assert_eq!(st.confirm, "server.sec.revoke.app:p1");
         // a real second click starts the job
-        assert!(button_at(&mut st, key, t0 + std::time::Duration::from_millis(600)).is_some());
+        assert!(button_at(&mut st, key, t0 + std::time::Duration::from_millis(600), false).is_some());
         assert!(st.busy && st.confirm.is_empty());
     }
 
@@ -1708,6 +1730,33 @@ mod tests {
 
     fn page() -> State {
         State { cap: Some("urn:stalwart:jmap"), password_session: true, api_keys_available: true, crypto_available: true, ..Default::default() }
+    }
+
+    /// Review L1 and N7: a key picked for encryption and then deleted is no longer the pick; and
+    /// the dialog's answer runs the delete at once, by its own flag (it used to backdate the
+    /// press with `Instant::checked_sub`, which fails soon after the computer starts).
+    #[test]
+    fn a_deleted_public_key_is_no_longer_the_encryption_pick() {
+        let mut c = Client::fake("https://mail.example.test", "test", &[], |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|call| json!([call[0], {"destroyed": [call[1]["destroy"][0]]}, call[2]])).collect())
+        });
+        c.session["accounts"]["test"]["accountCapabilities"]["urn:stalwart:jmap"] = json!({});
+        let mut st = page();
+        st.owner = c.state_key();
+        st.public_keys = vec![PublicKey { id: "k1".into(), description: "Laptop".into(), expires_at: None, emails: vec![] }];
+        st.enc_pick = Some("k1".into());
+        let r = rows(&st).unwrap();
+        assert_eq!(r.iter().find(|x| x.key == "server.sec.pk.remove:k1").map(|x| x.text.as_str()), Some("Delete key\u{2026}"));
+        assert!(button(&mut st, "pk.remove:k1").is_some() && !st.busy, "a press alone deletes nothing");
+        let job = confirmed_button(&mut st, "pk.remove:k1").expect("the dialog's answer deletes at once");
+        assert!(st.busy);
+        let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(crate::server_settings::Cache::default()));
+        shared.lock().unwrap().sec = st;
+        job(&c, &shared).expect("deleted");
+        let k = shared.lock().unwrap();
+        assert_eq!(k.sec.enc_pick, None, "the deleted key is not the pick");
+        assert_eq!(k.sec.status, "Public key deleted.");
+        assert!(!include_str!("security.rs").split("fn confirmed_button").nth(1).unwrap().split("\n}").next().unwrap().contains("checked_sub"));
     }
 
     #[test]
@@ -1860,7 +1909,7 @@ mod tests {
         // the row keeps its name and its Delete: no inline question, no Keep button
         let r = rows(&st).unwrap();
         let row = r.iter().find(|x| x.key == "server.sec.revoke.app:p1").unwrap();
-        assert_eq!((row.label.as_str(), row.text.as_str()), ("Phone", "Delete"));
+        assert_eq!((row.label.as_str(), row.text.as_str()), ("Phone", "Delete\u{2026}"), "its dialog asks first (the ellipsis)");
         assert!(!r.iter().any(|x| x.key == "server.sec.revoke.keep"));
         // the dialog names it; its Delete deletes at once (no second press)
         assert_eq!(delete_prompt(&st, key), Some(("app password", "Phone".to_string(), "Apps using this app password will lose access.")));

@@ -467,3 +467,457 @@ fn m03_the_keyboard_reaches_edit_and_the_row_menu() {
     assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), Act::Redraw, "Enter on the ringed Edit");
     assert_eq!(p.calendar_editor(), Some((calendar::Editor::Edit, "b")));
 }
+
+/// Review B1: a delete in Contacts ends only the editor of what it deleted. A new address book
+/// typed ("Family") stays, typed and unsaved, through another book's delete and a category's
+/// Remove (the answer used to close whatever editor was open and drop its name); the editor of
+/// the book deleted goes with it.
+#[test]
+fn b1_a_contacts_delete_keeps_the_draft_of_another_item() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::contacts::tests::page();
+    assert!(p.contacts_action("contacts.manage.newBook").is_ok());
+    type_into(&mut p, "server.book.newname", "Family");
+    let field = |p: &Page| p.rows.iter().find(|r| r.key == "server.book.newname").map(|r| r.text.clone());
+    // another book deleted, as the dialog's answer runs it
+    let write = p.contacts_confirmed_write("server.book.delete:work", None).expect("the delete");
+    let save = p.contacts_write_started(&write);
+    assert_eq!(p.contacts_view.draft_save(), Some("server.book.create"), "still unsaved while the delete runs (a leave asks)");
+    p.contacts_write_finished(&save, "Address books updated.", true, false, false);
+    assert!(p.contacts_view.editing(), "the new book's editor stays");
+    assert_eq!(p.contacts_view.draft_save(), Some("server.book.create"), "and its name is still unsaved");
+    assert_eq!(field(&p).as_deref(), Some("Family"));
+    // a category removed: the same
+    let (_, _, verb, state) = p.contacts_delete_question("contacts.manage.remove:Family").unwrap().unwrap();
+    assert_eq!(verb, "Remove");
+    let write = p.contacts_confirmed_write("contacts.manage.remove:Family", state.as_deref()).expect("the Remove");
+    let save = p.contacts_write_started(&write);
+    p.contacts_write_finished(&save, "Removed from 2 contacts.", true, true, false);
+    assert_eq!(field(&p).as_deref(), Some("Family"), "the typed name survives a Remove");
+    assert_eq!(p.contacts_view.draft_save(), Some("server.book.create"));
+    // the editor of the book deleted goes with it, its typing too
+    p.discard_editor(&InlineEditorTarget::CloseContact);
+    assert!(p.contacts_action("server.book.rename:work").is_ok());
+    type_into(&mut p, "server.book.rename:work", "Office");
+    let write = p.contacts_confirmed_write("server.book.delete:work", None).expect("the delete");
+    let save = p.contacts_write_started(&write);
+    p.contacts_write_finished(&save, "Could not delete", false, false, false);
+    assert_eq!(p.contacts_view.draft_save(), Some("contacts.manage.save"), "a refused delete keeps the rename");
+    let write = p.contacts_confirmed_write("server.book.delete:work", None).expect("the delete");
+    let save = p.contacts_write_started(&write);
+    p.contacts_write_finished(&save, "Address books updated.", true, false, false);
+    assert!(!p.contacts_view.editing() && p.contacts_view.draft_save().is_none(), "the deleted book's editor is gone");
+    // the editor's own Save still closes it when it goes through
+    assert!(p.contacts_action("contacts.manage.newBook").is_ok());
+    type_into(&mut p, "server.book.newname", "Friends");
+    let Ok(Some(write)) = p.contacts_action("server.book.create") else { panic!("the Create") };
+    let save = p.contacts_write_started(&write);
+    assert_eq!(p.contacts_view.draft_save(), None, "its own save is on its way");
+    p.contacts_write_finished(&save, "Address books updated.", true, false, false);
+    assert!(!p.contacts_view.editing());
+}
+
+/// Review S3: deleting the item being edited ends its editor (it used to stay, open on nothing,
+/// still counted unsaved); deleting another keeps it. A folder's subtree counts: renaming
+/// Clients, then deleting Projects (its parent).
+#[test]
+fn s3_a_delete_ends_only_the_editor_of_what_it_deleted() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+    assert!(p.folders_editor(folders::Editor::RenameFolder { id: "c".into(), name: "Clients".into() }, "server.folder.rename:c"));
+    type_into(&mut p, "server.folder.rename:c", "Customers");
+    p.flush_deferred();
+    assert_eq!(p.folder_draft_save(), Some(folders::SAVE));
+    p.forget_deleted_folders(&["a".into()]);
+    assert_eq!(p.folder_draft_save(), Some(folders::SAVE), "another folder's delete keeps the rename");
+    p.forget_deleted_folders(&["p".into(), "c".into()]);
+    assert!(p.folders_view.editor.is_none() && p.folder_draft_save().is_none(), "the parent's delete ends the subfolder's rename");
+    assert!(!p.has_unsaved(), "nothing invisible is left to save");
+    // a new subfolder under the folder deleted goes too
+    assert!(p.folders_editor(folders::Editor::NewFolder { choices: vec![], anchor: "p".into(), parent: "p".into(), name: String::new() }, folders::NEW_NAME));
+    type_into(&mut p, folders::NEW_NAME, "Drafts 2027");
+    p.forget_deleted_folders(&["p".into(), "c".into()]);
+    assert!(p.folders_view.editor.is_none());
+    // a tag: its own editor ends, another tag's delete keeps it
+    let login = p.login.clone().unwrap();
+    let mut defs = vec![];
+    crate::tags::add_path(&mut defs, "Clients", "blue").unwrap();
+    crate::tags::add_path(&mut defs, "Receipts", "green").unwrap();
+    crate::tags::save_for(&login, &defs);
+    let defs = crate::tags::defs_for(&login);
+    let id = |label: &str| defs.iter().find(|t| t.label == label).unwrap().id.clone();
+    let (clients, receipts) = (id("Clients"), id("Receipts"));
+    p.load();
+    assert!(p.folders_editor(folders::Editor::EditTag { id: clients.clone(), name: "Clients".into(), colour: "blue".into() }, &format!("tag.rename:{clients}")));
+    type_into(&mut p, &format!("tag.rename:{clients}"), "Customers");
+    p.flush_deferred();
+    p.forget_deleted_tag(&receipts);
+    assert_eq!(p.folder_draft_save(), Some(folders::SAVE), "another tag's delete keeps the edit");
+    p.forget_deleted_tag(&clients);
+    assert!(p.folders_view.editor.is_none(), "the tag's delete ends its editor");
+    // a calendar: the same
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CALENDAR);
+    assert_eq!(p.calendar_open(calendar::Editor::Edit, "b"), Act::Redraw);
+    type_into(&mut p, "server.cal.rename:b", "Office");
+    p.flush_deferred();
+    p.forget_deleted("server.cal.delete:c");
+    assert!(p.calendar_draft_dirty(), "another calendar's delete keeps the rename");
+    p.forget_deleted("server.cal.delete:b");
+    assert!(!p.calendar_editing() && !p.calendar_draft_dirty(), "the calendar's delete ends its editor");
+}
+
+/// Puts the keyboard on row `key` of the page shown, as Tab or a click does.
+fn focus(p: &mut Page, key: &str) {
+    paint(p);
+    let i = p.row_by_key(p.tab_id(), key).unwrap_or_else(|| panic!("{}: no row {key}", p.tab_id()));
+    let id = p.form_id(i).unwrap_or_else(|| panic!("{key}: no control"));
+    assert!(p.form.focus_row(id), "{key}: focusable");
+}
+
+/// Applies what the page queued for the window (a server field's text, the field's own typing
+/// too), as `settings_act` does before the press that came with it; returns the edits' keys.
+fn apply_queued(p: &mut Page) -> Vec<String> {
+    let cache = p.srv.clone().unwrap();
+    let mut keys = vec![];
+    p.flush_deferred();
+    for act in p.take_deferred() {
+        let Act::Server(key, value) = act else { panic!("not an edit: {act:?}") };
+        crate::server_settings::edit(&key, &value, &cache);
+        keys.push(key);
+    }
+    p.load();
+    keys
+}
+
+/// Review B2: with two forms open, Ctrl+S saves the form the keyboard is in. New app password
+/// named, then New API key typed into: Ctrl+S used to create the app password (checked
+/// first), and an open New masked address won over both. With the keyboard outside every form
+/// it saves only when one form is open.
+#[test]
+fn b2_ctrl_s_saves_the_form_the_keyboard_is_in() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::SECURITY);
+    let cache = p.srv.clone().unwrap();
+    { let mut k = cache.lock().unwrap(); (k.masked_state, k.masked_shown) = (1, true); }
+    let press = |p: &mut Page, key: &str| { assert!(crate::server_settings::button(key, p.srv.as_ref().unwrap()).is_none(), "{key} only opens"); p.load(); };
+    press(&mut p, "server.sec.app.new");
+    type_into(&mut p, "server.sec.app.desc", "Tablet");
+    press(&mut p, "server.sec.key.new");
+    type_into(&mut p, "server.sec.key.desc", "Backup");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.key.create".into()), "the API key the keyboard is in");
+    // its typing goes first, then the one Save
+    assert_eq!(apply_queued(&mut p), ["server.sec.app.desc", "server.sec.key.desc"], "in the order typed");
+    assert_eq!(cache.lock().unwrap().sec.key_desc, "Backup");
+    focus(&mut p, "server.sec.app.desc");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.app.create".into()), "back in the app password");
+    apply_queued(&mut p);
+    // a New masked address open too: it does not win over the form the keyboard is in
+    press(&mut p, "server.masked.new");
+    assert!(cache.lock().unwrap().masked_create_open);
+    focus(&mut p, "server.sec.key.desc");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.key.create".into()));
+    focus(&mut p, "server.masked.newsite");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.masked.create".into()));
+    // a form's own button counts as in it
+    focus(&mut p, "server.sec.app.create");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.app.create".into()));
+    // outside every form with three open: nothing is guessed
+    focus(&mut p, "server.sec.pw.open");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Redraw);
+    // only one open: that one
+    press(&mut p, "server.sec.key.cancel");
+    press(&mut p, "server.masked.cancel");
+    focus(&mut p, "server.sec.pw.open");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.sec.app.create".into()));
+}
+
+/// Review S1: Ctrl+S right after typing, the keyboard still in the field: the field's edit is
+/// queued first and the form's Save follows once. The out-of-office message's first edit used
+/// to be read from the server cache before the window applied it, so nothing was saved.
+#[test]
+fn s1_ctrl_s_right_after_typing_sends_the_edit_then_the_save() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::VACATION);
+    let cache = p.srv.clone().unwrap();
+    assert!(!crate::server_settings::unsaved(&cache), "nothing typed yet");
+    type_into(&mut p, "server.vacation.subject", "Back Monday");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.vacation.saveMessage".into()));
+    assert_eq!(apply_queued(&mut p), ["server.vacation.subject"], "the edit, once, before the Save");
+    assert!(crate::server_settings::button("server.vacation.saveMessage", &cache).is_some(), "the Save sends the typed message");
+    assert_eq!(cache.lock().unwrap().vacation.as_ref().map(|v| v["subject"].clone()), Some(json!("Back Monday")));
+    // a held key saves nothing more
+    assert_eq!(p.key_with_repeat(&KeyName::Char('s'), ctrl(), None, true), Act::None);
+    assert!(p.take_deferred().is_empty());
+}
+
+/// Review N5: an editor open in the rows, untouched, saves on Ctrl+S as its Save button does
+/// (an empty name says why); Ctrl+S did nothing until something was typed.
+#[test]
+fn n5_ctrl_s_presses_an_untouched_inline_editor_s_save() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+    assert!(p.folders_editor(folders::Editor::RenameFolder { id: "c".into(), name: "Clients".into() }, "server.folder.rename:c"));
+    assert!(p.folder_draft_save().is_none(), "untouched");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button(folders::SAVE.into()));
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CONTACTS);
+    assert!(p.contacts_action("contacts.manage.newBook").is_ok());
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.book.create".into()));
+    assert!(matches!(p.contacts_action("server.book.create"), Err(super::contacts::ActionError::Message(m)) if m.contains("name")), "its Save says why");
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::CALENDAR);
+    assert_eq!(p.calendar_open(calendar::Editor::Edit, "b"), Act::Redraw);
+    assert!(!p.calendar_draft_dirty());
+    // its Save with nothing changed closes it, as the button does
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Redraw);
+    assert!(!p.calendar_editing(), "the untouched editor's Save ran");
+}
+
+/// Review B3: a tag's visible Edit is drawn where the toolkit puts it, and pressing it there
+/// opens the tag, in the real window at its smallest and at 1280×800. The page's tag card used
+/// to be painted up to the ⋯, over the Edit, with the old hover icons on top of where it was.
+#[test]
+fn b3_a_tag_s_edit_is_drawn_and_pressed_where_it_shows() {
+    use super::window_tests::{draw_in_window, paint_in_window, window_metrics};
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = window_metrics("medium");
+    for (w, h) in [(520u32, 480u32), (1280, 800)] {
+        for dark in [false, true] {
+            let case = format!("{w}x{h} dark={dark}");
+            let pal = crate::ui::metrics::Colours::new(dark).pal;
+            let mut p = super::tests::white_boxes_fixture_page(settings::page::FOLDERS);
+            let login = p.login.clone().unwrap();
+            let mut defs = vec![];
+            crate::tags::add_path(&mut defs, "Receipts", "green").unwrap();
+            crate::tags::save_for(&login, &defs);
+            let id = crate::tags::defs_for(&login)[0].id.clone();
+            p.load();
+            let mut bmp = draw_in_window(&mut p, &mut gfx, w, h, dark, &m);
+            let i = p.rows.iter().position(|r| r.kind == "tag-card").expect("the tag's card");
+            for _ in 0..60 {
+                let (Some(r), body) = (p.row_rect_of(i), p.form.body_rect()) else { break };
+                if r.y >= body.y && r.bottom() <= body.bottom() { break; }
+                let dy = if r.y < body.y { r.y - body.y - 8.0 } else { r.bottom() - body.bottom() + 8.0 };
+                if !p.form.wheel(body.cx(), body.cy(), dy) { break; }
+                paint_in_window(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m);
+            }
+            let fi = p.form_index(i).expect("on the form");
+            let (edit, more, body) = (p.form.slot_rect(fi, Slot::Button), p.form.slot_rect(fi, Slot::More), p.form.body_rect());
+            assert!(edit.w > 0.0 && edit.y >= body.y && edit.bottom() <= body.bottom(), "{case}: Edit {edit:?} in view {body:?}");
+            assert!(edit.right() <= more.x, "{case}: Edit left of the ⋯");
+            // its pixels: the button's frame and word, not the card's fill painted over them
+            let fill = super::card_fill(&pal);
+            let inked = (edit.y.ceil() as u32..edit.bottom().floor() as u32).flat_map(|y| {
+                (edit.x.ceil() as u32..edit.right().floor() as u32).map(move |x| ((y * w + x) * 4) as usize)
+            }).filter(|&k| (0..3).any(|c| [bmp.pixels[k + 2], bmp.pixels[k + 1], bmp.pixels[k]][c].abs_diff(fill[c]) > 40)).count();
+            assert!(inked >= 20, "{case}: the Edit is covered ({inked} pixels of it drawn)");
+            // the pointer over the card: no hover icons of the tag's own (its Edit and ⋯ are the actions)
+            p.folder_pointer(edit.x - 40.0, edit.cy());
+            paint_in_window(&mut p, &mut bmp, &mut gfx, w, h, &pal, &m);
+            let card = p.row_rect_of(i).unwrap();
+            let icons: Vec<String> = (0..((edit.x - card.x) / 4.0) as i32).filter_map(|n| p.folder_hit(card.x + n as f32 * 4.0, edit.cy()).map(str::to_string)).collect();
+            assert!(icons.is_empty(), "{case}: hover icons on the tag: {icons:?}");
+            // pressed where it shows, it opens the tag's editor
+            assert_eq!(p.press(edit.cx(), edit.cy(), Mods::default(), 1), Act::Redraw, "{case}");
+            assert_eq!(p.release(edit.cx(), edit.cy()), Act::Button(format!("folders.tag.edit:{id}")), "{case}");
+        }
+    }
+}
+
+/// A fake server that keeps templates: it answers the Inbox read and takes the write.
+fn template_server() -> crate::jmap::Client {
+    crate::jmap::Client::fake("https://mail.example.test", "A",
+        &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|c| {
+                let m = c[0].as_str().unwrap_or("");
+                let answer = match m {
+                    "Mailbox/get" => json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}),
+                    "Mailbox/set" => json!({"updated": {"mb1": null}}),
+                    _ => json!({}),
+                };
+                json!([m, answer, c[2]])
+            }).collect())
+        })
+}
+
+/// Presses `key` on the server page as the window does for a press with no server job.
+fn press_local(p: &mut Page, key: &str) {
+    assert!(crate::server_settings::button(key, p.srv.as_ref().unwrap()).is_none(), "{key} changes only the page");
+    p.local_press_done(key);
+}
+
+/// Review S2 and S6: a template opened from a search leaves the search for its editor (the
+/// query used to keep filtering the editor away) and the search shows again when the editor
+/// closes: by Cancel, Escape, Discard and a Save that went through. Opening and closing it
+/// are the page's own (no server job saying Saving… and Saved., refused in the demo).
+#[test]
+fn s2_s6_a_template_opened_from_a_search_comes_back_to_it() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    let search = |p: &mut Page| { p.find.field_mut().set_text("follow-up"); p.search("follow-up"); };
+    search(&mut p);
+    assert!(p.rows.iter().any(|r| r.key == "server.tpl.edit:t1"), "the template is a result");
+    // Cancel
+    press_local(&mut p, "server.tpl.edit:t1");
+    assert!(p.template_editor_open() && p.query.is_empty(), "its editor, out of the search");
+    press_local(&mut p, composing::CANCEL);
+    assert!(!p.template_editor_open());
+    assert_eq!(p.query, "follow-up", "back at the result");
+    // Escape is its Cancel
+    press_local(&mut p, "server.tpl.edit:t1");
+    let Act::Button(cancel) = p.key(&KeyName::Escape, Mods::default(), None) else { panic!("Escape cancels") };
+    press_local(&mut p, &cancel);
+    assert_eq!(p.query, "follow-up");
+    // Discard of what was typed (the unsaved question's answer)
+    press_local(&mut p, "server.tpl.edit:t1");
+    type_into(&mut p, "server.tpl.subject", "Changed");
+    apply_queued(&mut p);
+    let form = InlineEditorTarget::CloseForm { page: settings::page::COMPOSING, save: "server.tpl.create" };
+    assert!(p.editor_dirty(&form));
+    p.discard_editor(&form);
+    assert!(!p.template_editor_open());
+    assert_eq!(p.query, "follow-up");
+    // a Save that went through
+    press_local(&mut p, "server.tpl.edit:t1");
+    press_local(&mut p, composing::CANCEL);
+    press_local(&mut p, composing::NEW);
+    assert!(p.template_editor_open() && p.query.is_empty(), "New from the result too");
+    type_into(&mut p, "server.tpl.name", "Weekly");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    let job = crate::server_settings::button("server.tpl.create", &cache).expect("the template's Save");
+    job(&template_server(), &cache).expect("saved");
+    p.load();
+    assert!(!p.template_editor_open());
+    assert_eq!(p.query, "follow-up", "a saved template returns to the result");
+    // the demo opens it too: opening is no server job
+    cache.lock().unwrap().demo = true;
+    press_local(&mut p, "server.tpl.edit:t1");
+    assert!(p.template_editor_open());
+}
+
+/// Review S4: a template's Save on its way takes no second press, by the button or Ctrl+S: the
+/// second used to create the template twice.
+#[test]
+fn s4_a_template_s_second_save_waits_for_the_first() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::composing::tests::page();
+    let cache = p.srv.clone().unwrap();
+    press_local(&mut p, composing::NEW);
+    type_into(&mut p, "server.tpl.name", "Weekly");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Button("server.tpl.create".into()));
+    apply_queued(&mut p);
+    let first = crate::server_settings::button("server.tpl.create", &cache).expect("the first Save");
+    p.load();
+    assert!(p.rows.iter().any(|r| r.key == "server.tpl.create" && r.text == "Saving\u{2026}"), "the button says so");
+    assert_eq!(p.key(&KeyName::Char('s'), ctrl(), None), Act::Redraw, "Ctrl+S again presses nothing");
+    assert!(crate::server_settings::template_saving(&cache));
+    assert!(crate::server_settings::button("server.tpl.create", &cache).is_none(), "nor does the button");
+    let log = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let writes = log.clone();
+    let server = crate::jmap::Client::fake("https://mail.example.test", "A",
+        &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], move |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|c| {
+                let m = c[0].as_str().unwrap_or("");
+                if m == "Mailbox/set" { *writes.lock().unwrap() += 1; }
+                json!([m, if m == "Mailbox/get" { json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}) } else { json!({"updated": {"mb1": null}}) }, c[2]])
+            }).collect())
+        });
+    first(&server, &cache).expect("saved");
+    assert_eq!(*log.lock().unwrap(), 1, "one template written");
+    assert!(!crate::server_settings::template_saving(&cache));
+}
+
+/// Review N3: going straight from the filter editor to the template editor (another page shown
+/// with its editor open) is a change of editor: closing the template returns to its row, not
+/// to the filter the old editor was opened from.
+#[test]
+fn n3_the_way_back_is_the_open_editor_s_own() {
+    let _scope = settings::CacheScope::new();
+    let mut p = super::tests::white_boxes_fixture_page(settings::page::FILTERS);
+    let cache = p.srv.clone().unwrap();
+    { let mut k = cache.lock().unwrap(); k.tpl_state = 1; k.templates = vec![json!({"id": "t1", "name": "Follow-up", "body": "Hi"})]; }
+    paint(&mut p);
+    crate::server_settings::button("server.rule.edit:disk", &cache);
+    p.load();
+    assert!(p.filter_editor_open());
+    paint(&mut p);
+    crate::server_settings::button("server.tpl.edit:t1", &cache);
+    assert!(p.open_id(settings::page::COMPOSING));
+    assert!(p.template_editor_open());
+    paint(&mut p);
+    press_local(&mut p, composing::CANCEL);
+    paint(&mut p);
+    let row = p.row_by_key(settings::page::COMPOSING, "server.tpl.edit:t1").expect("the template's row");
+    assert_eq!(p.form.focus_id(), p.form_id(row), "the keyboard is back on the template it opened");
+}
+
+/// Review N2: the template editor's × answers the pointer as the filter editor's does: a hover
+/// pill, the hand, and a tooltip naming it.
+#[test]
+fn n2_the_template_editor_s_close_has_its_hover_hand_and_tooltip() {
+    let _scope = settings::CacheScope::new();
+    let mut gfx = crate::ui::settings_page::test_gfx();
+    let m = super::window_tests::window_metrics("medium");
+    let pal = crate::ui::metrics::Colours::new(false).pal;
+    let mut p = super::composing::tests::page();
+    press_local(&mut p, "server.tpl.edit:t1");
+    super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m);
+    let close = p.editor_close;
+    assert!(close.w > 0.0, "the × is drawn");
+    let hover_px = |bmp: &mdshared_text::Bitmap| (close.y.ceil() as u32 + 2..close.bottom() as u32 - 2).filter(|&y| {
+        let k = ((y * 1280 + close.x.ceil() as u32 + 2) * 4) as usize;
+        [bmp.pixels[k + 2], bmp.pixels[k + 1], bmp.pixels[k]] == pal.hover
+    }).count();
+    let before = super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m);
+    assert_eq!(hover_px(&before), 0, "no pill without the pointer");
+    assert!(p.pointer_move(close.cx(), close.cy()), "the pointer over the × redraws");
+    let after = super::window_tests::draw_in_window(&mut p, &mut gfx, 1280, 800, false, &m);
+    assert!(hover_px(&after) > 0, "its hover pill");
+    assert_eq!(p.editor_close_cursor(close.cx(), close.cy()), Some(mdshared_ui::cursor::Cursor::Hand));
+    assert_eq!(p.window_tip(close.cx(), close.cy()).map(|t| t.text), Some("Close template editor".into()));
+    assert!(p.pointer_move(close.x - 40.0, close.cy()), "off it, the pill goes");
+    assert_eq!(p.editor_close_cursor(close.x - 40.0, close.cy()), None);
+}
+
+/// Review S5/N6: a folder role question names the folders involved by their paths (it said
+/// "here" and "the previous Sent folder"). Giving a role nobody holds to a folder (Sent,
+/// Drafts) still asks nothing.
+#[test]
+fn s5_a_role_question_names_its_folders() {
+    let boxes = [json!({"id": "s", "name": "Sent Items", "role": "sent"}), json!({"id": "p", "name": "Projects"}),
+        json!({"id": "ps", "name": "Sent", "parentId": "p"}), json!({"id": "a", "name": "Old", "role": "archive"})];
+    let consent = Default::default();
+    let label = crate::ctxmenu::role_confirm_label(&boxes, "ps", Some("sent"), "acct", &consent).expect("moving a role asks");
+    assert_eq!(label, "Move the Sent role to \u{201c}Projects / Sent\u{201d}.\n\u{201c}Sent Items\u{201d} will lose the Sent role.");
+    let label = crate::ctxmenu::role_confirm_label(&boxes, "a", None, "acct", &consent).expect("removing a role asks");
+    assert_eq!(label, "Remove the Archive role from \u{201c}Old\u{201d}.");
+    let label = crate::ctxmenu::role_confirm_label(&boxes, "ps", Some("trash"), "acct", &consent).expect("Trash always asks");
+    assert!(label.contains("\u{201c}Projects / Sent\u{201d}"), "{label}");
+    // a role nobody holds, given directly
+    assert_eq!(crate::ctxmenu::role_confirm_label(&boxes, "p", Some("drafts"), "acct", &consent), None);
+}
+
+/// Review N4: a confirmed delete says Deleting… and Deleted. (not Saving… and Saved.); a copy
+/// says on the page what it copied; what only opens, closes or picks on the page (an address
+/// form, two-step set-up, the shown secret's Done, an encryption key's pick) is no server job.
+#[test]
+fn n4_progress_words_of_deletes_copies_and_local_presses() {
+    use crate::server_settings::JobWords;
+    assert_eq!((JobWords::DELETE.running, JobWords::DELETE.done, JobWords::DELETE.failed), ("Deleting\u{2026}", "Deleted.", "Not deleted"));
+    for copy in ["server.sec.secret.copy", "server.sec.totp.copy", "server.sec.mailapp.copy:0"] {
+        let w = JobWords::of(copy);
+        assert!(w.running.is_empty() && w.done.is_empty() && w.failed == "Not copied", "{copy}");
+    }
+    let _scope = settings::CacheScope::new();
+    let p = super::tests::white_boxes_fixture_page(settings::page::SECURITY);
+    let cache = p.srv.clone().unwrap();
+    { let mut k = cache.lock().unwrap(); k.sec.account = "mail@kweb.ovh".into(); k.sec.public_keys = vec![crate::security::PublicKey { id: "k1".into(), description: "Laptop".into(), expires_at: None, emails: vec![] }]; }
+    for local in ["server.ident.new", "server.ident.edit:id2", "server.ident.cancel", "server.sec.totp.start", "server.sec.totp.cancel",
+        "server.sec.secret.done", "server.sec.enc.pick:k1", "server.sec.enc.cancel"] {
+        assert!(crate::server_settings::button(local, &cache).is_none(), "{local} is no server job");
+    }
+    let view = include_str!("../window/settings_view.rs");
+    let answer = view.split("fn answer_settings_delete").nth(1).unwrap().split("fn contacts_settings_write").next().unwrap();
+    assert!(answer.contains("JobWords::DELETE"), "a confirmed server delete says Deleting…");
+}

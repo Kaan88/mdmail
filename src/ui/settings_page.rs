@@ -987,8 +987,11 @@ pub struct Page {
     /// The × at a dedicated editor's heading (the template editor's; the filter editor keeps
     /// its own), where it was drawn and is pressed.
     editor_close: Rect,
-    /// The row a dedicated editor was opened from (a filter, a template, or its New button).
-    editor_opener: Option<String>,
+    /// The pointer is over that × (its hover pill, as the filter editor's).
+    editor_close_hover: bool,
+    /// The row a dedicated editor was opened from (a filter, a template, or its New button),
+    /// and its page (`load`).
+    editor_opener: Option<(String, String)>,
     filters: filters::FilterList,
     contacts_view: contacts::View,
     editor_ids: std::collections::HashMap<String, u32>,
@@ -1018,7 +1021,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, fit_text_fields: false, form_viewport: None, form_heading: LinesHeader::from_top(), account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), section_notes: Default::default(), storage_statement: None, storage_rect: Rect::default(), storage_text_rect: Rect::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_drag: None, zoom: 1.0, wrapped: Vec::new(), tests_below: Vec::new(), key_show_below: false, title_end: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, back: Rect::default(), title: String::new(), title_lines: 1,
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), editor_close: Rect::default(), editor_opener: None, filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), editor_close: Rect::default(), editor_close_hover: false, editor_opener: None, filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), row_ids: Vec::new(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![],
             search_return: None, last_text: None };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -1097,7 +1100,8 @@ impl Page {
 
     pub(super) fn window_tip(&self, x: f32, y: f32) -> Option<mdshared_ui::tooltip::Over<String>> {
         let (x, y) = self.form_point(x, y);
-        let mut tip = self.folder_tip(x, y).or_else(|| self.calendar_tip(x, y)).or_else(|| self.filter_tip(x, y))?;
+        let mut tip = self.folder_tip(x, y).or_else(|| self.calendar_tip(x, y)).or_else(|| self.filter_tip(x, y))
+            .or_else(|| self.editor_close_tip(x, y))?;
         tip.anchor = self.window_rect(tip.anchor);
         Some(tip)
     }
@@ -1211,7 +1215,7 @@ impl Page {
     }
 
     /// A dedicated editor (a filter's, a template's) is open.
-    pub(super) fn dedicated_editor_open(&self) -> bool {
+    pub(in crate::ui) fn dedicated_editor_open(&self) -> bool {
         self.filter_editor_open() || self.template_editor_open()
     }
 
@@ -1222,11 +1226,27 @@ impl Page {
         let Some(r) = self.rows.iter().position(|r| r.key == composing::EDITOR_HEADING).and_then(|i| self.row_rect_of(i)) else { return };
         let rect = Rect::new(r.right() - registry::CLOSE_ROOM + 4.0, r.y, 28.0, 23.0);
         let clip = p.clip(body);
-        if self.press.is(&SetHit::EditorClose) { p.rbox(rect, super::tokens::RADIUS, pal.hover); }
+        if self.press.is(&SetHit::EditorClose) || self.editor_close_hover { p.rbox(rect, super::tokens::RADIUS, pal.hover); }
         p.icon(super::icons::CROSS, 14.0, rect.cx(), rect.cy(), pal.muted);
         p.restore(clip);
         let y = rect.y.max(body.y);
         self.editor_close = Rect::new(rect.x, y, rect.w, (rect.bottom().min(body.bottom()) - y).max(0.0));
+    }
+
+    /// The template editor's × under the pointer.
+    fn over_editor_close(&self, x: f32, y: f32) -> bool {
+        self.template_editor_open() && !self.dropdown_open() && self.editor_close.contains(x, y)
+    }
+
+    /// The hand over the template editor's ×, as over the filter editor's (`filter_cursor`).
+    pub(in crate::ui) fn editor_close_cursor(&self, x: f32, y: f32) -> Option<mdshared_ui::cursor::Cursor> {
+        self.over_editor_close(x, y).then_some(mdshared_ui::cursor::Cursor::Hand)
+    }
+
+    /// The template editor's ×'s tooltip, as the filter editor's (`filter_tip`).
+    fn editor_close_tip(&self, x: f32, y: f32) -> Option<mdshared_ui::tooltip::Over<String>> {
+        self.over_editor_close(x, y).then(|| mdshared_ui::tooltip::Over {
+            key: "settings-editor-close".into(), text: "Close template editor".into(), anchor: self.editor_close })
     }
 
     pub(super) fn header_account_anchor(&self) -> Option<Rect> {
@@ -1344,17 +1364,23 @@ impl Page {
         if let Some(reason) = self.hidden_reason(&id).filter(|_| !self.accounts_only) {
             small_pages::unavailable(&id, reason, &mut rows);
         }
-        let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| registry::editor_heading(&r.key));
-        let editor_changed = is_editor(&self.rows) != is_editor(&rows);
-        // the filter editor closed (Cancel, Discard, or its Save went through)
-        let filter_closed = editor_changed && is_editor(&self.rows);
+        // the dedicated editor shown (a filter's, a template's), by its heading's key: going
+        // straight from one to the other is a change too (review N3)
+        let editor_of = |rows: &[SettingRow]| rows.iter().find(|r| registry::editor_heading(&r.key)).map(|r| r.key.clone());
+        let (was_editor, is_editor) = (editor_of(&self.rows), editor_of(&rows));
+        let editor_changed = was_editor != is_editor;
+        // the editor of this page closed (Cancel, Discard, or its Save went through; another
+        // page shown leaves it as it is): the row it was opened from
+        let editor_closed = editor_changed && is_editor.is_none()
+            && was_editor.as_deref().and_then(registry::editor_page) == Some(id.as_str());
+        let opener = if editor_closed { self.editor_opener.take().filter(|(page, _)| *page == id).map(|(_, key)| key) } else { None };
         // a dedicated editor opening: the row it was opened from, for the way back (M06: the
         // list keeps its place and the keyboard goes back to that row, as Contacts' does)
-        if editor_changed && is_editor(&rows) { self.editor_opener = self.dedicated_editor_opener(&id); }
+        if editor_changed && is_editor.is_some() { self.editor_opener = self.dedicated_editor_opener(&id).map(|key| (id.clone(), key)); }
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
-        if id == settings::page::FILTERS && !is_editor(&rows) {
+        if id == settings::page::FILTERS && is_editor.is_none() {
             if self.query.is_empty() {
                 let mut cards = Vec::new();
                 for mut row in rows {
@@ -1393,12 +1419,10 @@ impl Page {
             self.form.jump_to_category(0);
         }
         self.restore_draft();
-        // a filter opened from a search result: the result shows again
-        if filter_closed && id == settings::page::FILTERS { self.return_to_search(); }
+        // a filter or a template opened from a search result: the result shows again
+        if editor_closed { self.return_to_search(); }
         // back from a dedicated editor: the row it was opened from, focused and in view
-        if filter_closed {
-            if let Some(key) = self.editor_opener.take().filter(|_| self.query.is_empty()) { self.reveal_form_control(key); }
-        }
+        if let Some(key) = opener.filter(|_| self.query.is_empty()) { self.reveal_form_control(key); }
     }
 
     /// The open editor, when typed into (or saving), is put aside for its row; otherwise it closes.
@@ -1483,7 +1507,10 @@ impl Page {
         registry::spec(tab).inline.is_some_and(|edits| (edits.dirty)(self))
     }
 
+    /// The changed inline editor's Save (the unsaved question's, a save of every draft): one
+    /// whose change is gone meanwhile writes nothing. Ctrl+S presses it changed or not.
     pub(super) fn save_inline_editor(&mut self) -> Act {
+        if !self.inline_editor_dirty() { return Act::None; }
         self.spec().inline.map_or(Act::None, |edits| (edits.save)(self))
     }
 
@@ -3172,15 +3199,19 @@ impl Page {
 
     /// The one key rule of every Settings form (Phase 3, M05): Ctrl+S saves the form the page has
     /// open, its typing included, as its own Save does: an editor in the rows (a folder, a tag,
-    /// an address book, a calendar) or a server form (an address, a template, a masked
-    /// address); the filter editor, AI Assistant and the text editors keep their own. Enter in a
+    /// an address book, a calendar), changed or not, or a server form (an address, a template,
+    /// a masked address): the form the keyboard is in, else the only one open
+    /// (`server_settings::open_form_save`); the filter editor, AI Assistant and the text
+    /// editors keep their own. The field's last typing goes first: it is queued
+    /// (`take_deferred`), and the window applies it before the Save it returns. Enter in a
     /// field only takes the field's text; Escape closes, asking first when something is typed.
     fn form_save_key(&mut self, key: &KeyName, mods: Mods, repeat: bool) -> Option<Act> {
         if !mods.ctrl || mods.alt || mods.shift || !matches!(key, KeyName::Char('s' | 'S')) || self.dropdown_open() { return None; }
         if repeat { return Some(Act::None); }
         self.flush_deferred();
-        if self.inline_editor_dirty() { return Some(self.save_inline_editor()); }
-        let save = self.srv.as_ref().and_then(|cache| crate::server_settings::open_form_save(cache, self.tab_id()));
+        if let Some(edits) = self.spec().inline.filter(|edits| (edits.open)(self)) { return Some((edits.save)(self)); }
+        let focused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone());
+        let save = self.srv.as_ref().and_then(|cache| crate::server_settings::open_form_save(cache, self.tab_id(), focused.as_deref()));
         // no form open: the key is taken (no other shortcut runs from a Settings page)
         Some(save.map_or(Act::Redraw, |save| Act::Button(save.into())))
     }
@@ -3505,7 +3536,9 @@ impl Page {
         let account = self.header_account_anchor().is_some_and(|r| r.contains(x, y));
         let account_changed = std::mem::replace(&mut self.account_heading.hovered, account) != account;
         let folder = self.folder_pointer(x, y);
-        self.ai_split.pointer_move(x, y) || changed || card || account_changed || folder
+        let close = self.over_editor_close(x, y);
+        let close_changed = std::mem::replace(&mut self.editor_close_hover, close) != close;
+        self.ai_split.pointer_move(x, y) || changed || card || account_changed || folder || close_changed
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -3551,6 +3584,16 @@ impl Page {
         if rect.w <= 0.0 || rect.h <= 0.0 || body.h <= 0.0 { return false; }
         let dy = reveal_delta(rect, body);
         dy != 0.0 && self.wheel(body.cx(), body.cy(), dy)
+    }
+
+    /// A server page's press that changed only the page (a form opened or closed, a template
+    /// opened in its editor): the page shows it, the keyboard where the press leads. A
+    /// template's editor is the page's own, as a filter's: a search it was opened from shows
+    /// again when it closes (`load`).
+    pub(in crate::ui) fn local_press_done(&mut self, key: &str) {
+        if key == composing::NEW || key.starts_with("server.tpl.edit:") { self.leave_search_for_editor(); }
+        self.load();
+        self.security_action_done(key);
     }
 
     pub(super) fn security_action_done(&mut self, key: &str) {
