@@ -48,8 +48,16 @@ jobs:
       - name: Test
         if: github.event_name != 'pull_request'
         run: cargo test --release --locked -j 4
+      - name: Install pinned Rust for Windows PR tests
+        if: github.event_name == 'pull_request' && runner.os == 'Windows'
+        run: rustup toolchain install nightly-2026-12-16 --profile minimal --no-self-update
+      - name: Test (Windows PR)
+        if: github.event_name == 'pull_request' && runner.os == 'Windows'
+        env:
+          RUSTFLAGS: -Zthreads=4
+        run: cargo +nightly-2026-12-16 test --locked -j 4
       - name: Test (PR)
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && runner.os != 'Windows'
         run: cargo test --locked -j 4
       - name: Bundle and launch the macOS demo
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.build.outcome == 'success' }}
