@@ -1357,7 +1357,15 @@ fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
         Ok((enc, list)) => { g.sec.encryption = enc; g.sec.public_keys = list; g.sec.crypto_available = true; }
         Err(_) => { g.sec.crypto_available = false; }
     }
+    drop_gone_pick(&mut g.sec);
     Ok(())
+}
+
+/// The key picked to turn encryption on with is gone from a fresh read (deleted elsewhere, or the
+/// section is hidden now): its form closes, so its Turn on… never names a key that is not there.
+fn drop_gone_pick(st: &mut State) {
+    let gone = st.enc_pick.as_ref().is_some_and(|id| !st.crypto_available || !st.public_keys.iter().any(|k| k.id == *id));
+    if gone { st.enc_pick = None; }
 }
 
 #[cfg(test)]
@@ -1759,6 +1767,29 @@ mod tests {
         assert_eq!(k.sec.enc_pick, None, "the deleted key is not the pick");
         assert_eq!(k.sec.status, "Public key deleted.");
         assert!(!include_str!("security.rs").split("fn confirmed_button").nth(1).unwrap().split("\n}").next().unwrap().contains("checked_sub"));
+    }
+
+    /// Review: a public key deleted elsewhere is not left as the pick after a fresh read (its
+    /// Turn on… named a key the server no longer has).
+    #[test]
+    fn a_public_key_gone_from_a_fresh_read_is_no_longer_the_pick() {
+        let mut st = page();
+        st.crypto_available = true;
+        st.public_keys = vec![PublicKey { id: "k2".into(), description: "Desk".into(), expires_at: None, emails: vec![] }];
+        st.enc_pick = Some("k2".into());
+        drop_gone_pick(&mut st);
+        assert_eq!(st.enc_pick.as_deref(), Some("k2"), "still there: kept");
+        st.public_keys.clear();
+        drop_gone_pick(&mut st);
+        assert_eq!(st.enc_pick, None, "gone: its form closes");
+        assert!(!rows(&st).unwrap().iter().any(|r| r.key == "server.sec.enc.enable"));
+        st.public_keys = vec![PublicKey { id: "k2".into(), description: "Desk".into(), expires_at: None, emails: vec![] }];
+        st.enc_pick = Some("k2".into());
+        st.crypto_available = false;
+        drop_gone_pick(&mut st);
+        assert_eq!(st.enc_pick, None, "the section hidden: no pick");
+        let load = include_str!("security.rs").split("fn load_page(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(load.contains("drop_gone_pick(&mut g.sec)"), "a fresh read checks the pick");
     }
 
     #[test]
