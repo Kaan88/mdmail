@@ -11,8 +11,11 @@ const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Per
 /// Task Manager's "Startup apps" switches for the Run values (a value per app; none: on).
 const STARTUP_APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-/// The app id toasts, the taskbar and the Start menu shortcut share. The MSI writes the
-/// shortcut with this id and registers it under HKCU\Software\Classes\AppUserModelId.
+/// The app id toasts, the taskbar and the Start menu shortcut share. The installer writes the
+/// shortcut with this id and registers it under HKCU\Software\Classes\AppUserModelId, with the
+/// small notification-icon.png next to the exe as its icon, never the exe itself (Windows'
+/// notification host keeps a copy of the whole icon file for every notification; see
+/// packaging/inno/mdmail.iss and src/packaging_tests.rs).
 pub const APP_ID: &str = "mdmail.Mail";
 
 /// Hold the per-session "mdmail is running" mutex for the life of the process. False when

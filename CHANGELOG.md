@@ -5,6 +5,12 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+Windows notifications no longer make the system's notification host use more and more memory.
+
+- Windows: mdmail's notifications use a small icon file instead of the program file. Windows kept a copy of the program file (about 100 MB) in memory for every notification until you signed out or restarted, which could add up to several gigabytes, and the icon never showed. Notifications now show the mdmail icon. Updating replaces the old setting; Windows may keep using the old one until you next sign in.
+
 ## 0.18.1 — 2026-12-18
 
 Switching between messages you've opened no longer flashes an empty body; every Settings page now looks and works the same way, from New and Edit to deleting and saving; mail stays light in the light theme; and wide mails stay inside their card.
