@@ -342,9 +342,10 @@ planned, or delete it:
 
 ## 0.18: Settings consistency Phases 2 and 3 (owner moved them out of 0.17, 2026-12-16)
 
-- Phase 2, one page definition and one set of measurements: one registry entry per page replaces the hand-kept hook lists (boxed_page, stable_fields, dependency, hide_advanced, column, drop-down width, wrap, draw), and a test fails if a page is missing. The round 3 mockup measurements apply, with one 744 px column, one row-height rule, one heading painter (an icon on every section), one Advanced tag, one switch size, one inline button height, one drop-down width rule, one storage line and one section-box rule. Tests draw every page in the real 520x480 window (and 1280x800, light/dark, large text, menu open).
+- Done in 0.18 (branch c18-phase2): Phase 2, one page definition and one set of measurements: `src/ui/settings_page/registry.rs` holds one entry per page (a test fails if a page is missing), with one 744 px column, one row rule (11 px padding), one heading painter with an icon on every section, one Advanced tag, one switch size, one inline button height, one drop-down width rule and one box per section; tests draw every page in the real 520x480 and 1280x800 windows, light and dark, large text and with a menu open. The AI key field, the header and AI's title at 200% text, and Account captions at 200% are fixed with it.
+- Phase 2 left for the shared toolkit (mdshared-ui has no knob for them, so the round 3 numbers are not reached yet): 31 px drop-downs and fields (the form's controls are 28), 34x18 switches (the form's switch is 40x20, and every switch a page draws matches it), 13 px semibold labels (the form's are 13.5 regular), the 210 px default field (230), a 48 px least height for a switch row (the form's row is its padding plus the 20 px switch: 42), and a stacked control that starts at the label's left edge (the form puts every control at the right). A `Style` knob for each in mdshared-ui, then one line each in `registry::metrics`.
+- Phase 2 follow-ups: at 200% text in the smallest window an account card's name (an address) still wraps beside its avatar a few letters a line; Password & sign-in's first box (Two-step sign-in, Password) has no heading of its own when signed in; a stacked label stands 13 px over its control (round 3: 8) because a note row cannot be shorter than its padding.
 - Phase 3, one pattern per task: one delete confirmation for every delete; "New ..." in one place; row actions are a visible Edit plus a "..." menu with a red Delete last; forms end with Cancel then Save at the bottom right; Enter, Tab, Ctrl+S and Escape behave the same everywhere; invalid input shows beside the field; the same rule for choosing buttons, a drop-down or a switch; the same empty, loading and error rows; the same words (Set as default, Retry, Delete vs Remove). Filters sit in one white box; email templates get their own editor.
-- Known Phase 2 items already found: the AI key field width at 520x480, and the header at 200% text in the smallest window.
 
 ## Later (0.18, Settings Phase 1 #118/#119 follow-ups, 2026-12-16)
 
@@ -352,9 +353,9 @@ planned, or delete it:
 - Masked descriptions: reconcile after a lost acknowledgement when the refreshed list already matches; settle domain-only selection and its discard; queue a description save and a new-address save made at the same time.
 - After a failed masked-description save from Quit, the kept field can sit below the view without the caret; scroll it into view and focus it.
 - Sign out while a Settings write is running says "Settings are still being saved. Try again when they are saved." and needs a second try (accepted for 0.17; it protects the draft).
-- AI Assistant opens with no title at 200% text (the area above the selector is blank until you scroll).
+- Done in 0.18 (Phase 2): AI Assistant opens with no title at 200% text (the area above the selector is blank until you scroll).
 - AI model combo filters by the opened text instead of the edited text (combo_row.rs).
-- Account captions at 200% text can break into short word fragments; readable and inside the card, polish only.
+- Done in 0.18 (Phase 2): Account captions at 200% text can break into short word fragments; readable and inside the card, polish only.
 
 ## Later (0.18, group similar emails #120 follow-ups, 2026-12-16)
 

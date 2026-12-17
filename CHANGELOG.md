@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings: every page has the same measurements. Every page uses one column, as wide as the mockups' (AI Assistant a wider one, the same on all its tabs), and the same left edge. Every row has the same padding, a label too long for its row sits just above its control on every page, and every section heading has its icon before its title. The "Advanced" tag looks the same everywhere: on the heading of an advanced section, or after the name of an advanced setting, and never dropped when the name is long. Drop-downs on a page share one width rule, and every switch and every button in a row is the same size.
+- Settings: Calendar's calendars and "Use calendars in other apps (CalDAV)" share one box, and the calendar heading's description starts right under it. A wrapped help paragraph no longer leaves an empty row under it.
+- Settings: at 200% text in the smallest window, AI Assistant opens with its title, an API key's Show button sits under its field so the key itself has room, a page header taller than the window no longer leaves a blank page under it, and an account card's details read across the card instead of breaking into one or two words a line.
+
 ## 0.17.1 — 2026-12-17
 
 Every Settings page in the new look, with its sections in white boxes; Settings always asks before unsaved work is dropped; and runs of similar notifications from one sender show as one row.
