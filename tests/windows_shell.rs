@@ -101,7 +101,7 @@ fn warm_up_webview2() {
             let ms = begun.elapsed().as_millis();
             match attempt {
                 Ok(web) if web["made"] == true => { tries.push(format!("ready in {ms} ms")); break "ready"; }
-                Ok(web) if web["error"].is_null() && web["starting"].is_null() => { tries.push(format!("no page started: {web}")); break "not needed"; }
+                Ok(web) if web["error"].is_null() && web["starting"].is_null() && web["start_dropped"] == 0 => { tries.push(format!("no page started: {web}")); break "not needed"; }
                 Ok(web) => tries.push(format!("not ready after {ms} ms: {}", web["error"])),
                 Err(_) => tries.push(format!("the demo failed after {ms} ms")),
             }
@@ -176,6 +176,150 @@ fn reader_answers_and_switches_messages_during_slow_webview_startup() {
         assert!(Instant::now() < deadline, "WebView2 startup never settled: {current}");
         std::thread::sleep(Duration::from_millis(30));
     }
+}
+
+/// A WebView2 start slower than `Timer::WebStart` (shortened here by
+/// `MDMAIL_DEMO_WEBVIEW_START_WAIT_MS`) is not a failure (#137 review): the message shows as text,
+/// the status line says the view is slow, and the page takes over when the view is ready.
+#[test]
+fn a_webview_start_slower_than_its_timer_still_shows_the_page_when_ready() {
+    let scratch = Scratch::new("slow-web-ready");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[
+        ("MDMAIL_WEBVIEW", "layers"),
+        // 8 waits of 2.5 s: room for WebView2's own start under load after the 3 s delay
+        ("MDMAIL_DEMO_WEBVIEW_START_DELAY_MS", "3000"),
+        ("MDMAIL_DEMO_WEBVIEW_START_WAIT_MS", "2500"),
+    ]);
+    let json = |io: &mut BufReader<TcpStream>, line: &str| -> Value { serde_json::from_str(&command(io, line)).unwrap() };
+    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let slow = loop {
+        let r = json(&mut io, "reader");
+        if r["web"]["start_waits"].as_u64().unwrap() >= 1 { break r; }
+        assert!(Instant::now() < deadline, "the start timer never ran out: {r}");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    if slow["web"]["starting"].is_null() {
+        // the view was ready just as the timer ran out
+        assert_eq!(slow["web"]["made"], true, "{slow}");
+    } else {
+        assert_eq!(slow["web"]["starting"], 0, "the start goes on: {slow}");
+        assert!(slow["web"]["error"].is_null(), "a slow start is not a failure: {slow}");
+        assert_eq!(slow["shown"], "ready", "the message shows (as text) meanwhile: {slow}");
+        let status = json(&mut io, "shell")["status"].as_str().unwrap_or("").to_string();
+        assert!(status.contains("slow to start"), "{status}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let ready = loop {
+        let r = json(&mut io, "reader");
+        if r["web"]["starting"].is_null() { break r; }
+        assert!(Instant::now() < deadline, "WebView2 startup never settled: {r}");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(ready["web"]["made"], true, "{ready}");
+    assert!(ready["web"]["error"].is_null(), "{ready}");
+    assert_eq!(ready["web"]["start_dropped"], 0, "{ready}");
+    assert_eq!(ready["id"], "a0-inbox-m3");
+    assert_eq!(ready["html"], true, "the open message switched to its page: {ready}");
+    let status = json(&mut io, "shell")["status"].as_str().unwrap_or("").to_string();
+    assert!(!status.contains("slow to start"), "the slow line goes with the view ready: {status}");
+}
+
+/// A start that never finishes is dropped, and the next message opened starts the view again;
+/// only the last of those turns the HTML view off for the session.
+#[test]
+fn a_webview_start_that_never_finishes_is_tried_again_before_the_view_turns_off() {
+    let scratch = Scratch::new("slow-web-retry");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[
+        ("MDMAIL_WEBVIEW", "layers"),
+        // longer than the 8 waits of 150 ms each: every start is dropped
+        ("MDMAIL_DEMO_WEBVIEW_START_DELAY_MS", "12000"),
+        ("MDMAIL_DEMO_WEBVIEW_START_WAIT_MS", "150"),
+    ]);
+    let reader = |io: &mut BufReader<TcpStream>| -> Value { serde_json::from_str(&command(io, "reader")).unwrap() };
+    let settled = |io: &mut BufReader<TcpStream>| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = reader(io);
+            if r["web"]["starting"].is_null() { return r; }
+            assert!(Instant::now() < deadline, "the start was never given up: {r}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    // each open starts the view again after a dropped start (for the reader or, in a
+    // conversation, a card page), and nothing starts it in between
+    let ids = ["a0-inbox-m1", "a0-inbox-m3"];
+    let mut opens = 0;
+    let r = loop {
+        assert!(command(&mut io, &format!("open {}", ids[opens % 2])).starts_with("ok "));
+        opens += 1;
+        let r = reader(&mut io);
+        assert!(!r["web"]["starting"].is_null(), "the view starts (again) with open {opens}: {r}");
+        let r = settled(&mut io);
+        assert_eq!(r["web"]["made"], false, "{r}");
+        assert_eq!(r["shown"], "ready", "the message shows as text: {r}");
+        if r["web"]["error"].is_string() { break r; }
+        assert!(r["web"]["error"].is_null(), "{r}");
+        assert_eq!(r["web"]["start_dropped"], opens as u64, "a dropped start leaves the view to the next open: {r}");
+        // nothing starts it again before the next open
+        std::thread::sleep(Duration::from_millis(400));
+        let r = reader(&mut io);
+        assert!(r["web"]["starting"].is_null() && r["web"]["start_dropped"] == opens as u64, "{r}");
+        assert!(opens < 3, "the view never turned off: {r}");
+    };
+    assert!(r["web"]["error"].as_str().unwrap().contains("did not finish"), "{r}");
+    assert_eq!(opens, 3, "{r}");
+    assert_eq!(r["web"]["start_dropped"], 2, "two starts were dropped before the third ended it: {r}");
+    let last = ids[opens % 2];
+    // no further start: the text stays for the session
+    assert!(command(&mut io, &format!("open {last}")).starts_with("ok "));
+    let r = reader(&mut io);
+    assert!(r["web"]["starting"].is_null(), "{r}");
+    assert_eq!(r["web"]["made"], false, "{r}");
+}
+
+/// While WebView2 is slow to start, and after a slow start was given up, a conversation's open
+/// cards show their text, not a page's loading skeleton until the next open.
+#[test]
+fn conversation_cards_show_their_text_while_webview2_is_slow_to_start() {
+    let scratch = Scratch::new("slow-web-cards");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[
+        ("MDMAIL_WEBVIEW", "layers"),
+        ("MDMAIL_DEMO_WEBVIEW_START_DELAY_MS", "12000"),
+        ("MDMAIL_DEMO_WEBVIEW_START_WAIT_MS", "400"),
+    ]);
+    let reader = |io: &mut BufReader<TcpStream>| -> Value { serde_json::from_str(&command(io, "reader")).unwrap() };
+    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+    assert_eq!(command(&mut io, "thread all"), "ok");
+    // the open cards other than the main one (theirs are the card pages)
+    let bodies = |r: &Value| -> Vec<String> {
+        r["conv"]["cards"].as_array().expect("a conversation").iter()
+            .filter(|c| c["open"] == true && c["main"] == false && !c["body"].is_null())
+            .map(|c| c["body"].as_str().unwrap().to_string()).collect()
+    };
+    let settle = |io: &mut BufReader<TcpStream>, ok: &dyn Fn(&Value) -> bool, what: &str| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = reader(io);
+            if ok(&r) { return r; }
+            assert!(Instant::now() < deadline, "{what}: {r}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let r = settle(&mut io, &|r| r["web"]["start_waits"].as_u64().unwrap() >= 1 && !r["web"]["starting"].is_null()
+        && bodies(r).iter().all(|b| b != "loading"), "the start never became slow");
+    assert!(!bodies(&r).is_empty(), "the conversation has open cards besides the main one: {r}");
+    std::thread::sleep(Duration::from_millis(100));
+    let r = reader(&mut io);
+    if !r["web"]["starting"].is_null() {
+        assert!(bodies(&r).iter().all(|b| b == "text"), "the cards show their text while the view is slow: {r}");
+    }
+    let r = settle(&mut io, &|r| r["web"]["start_dropped"] == 1, "the start was never given up");
+    std::thread::sleep(Duration::from_millis(300));
+    let r2 = reader(&mut io);
+    assert!(r2["web"]["starting"].is_null(), "nothing starts the view before the next open: {r2} (was {r})");
+    assert!(bodies(&r2).iter().all(|b| b == "text"), "the cards show their text after the start was given up: {r2}");
+    assert!(r2["web"]["error"].is_null(), "{r2}");
 }
 
 struct Scratch(PathBuf);
