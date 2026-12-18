@@ -204,7 +204,8 @@ impl Shell {
     #[cfg(feature = "servo-reader")]
     pub(super) fn servo_keys(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.rx.web_key_replay || !webview::servo_pages() { return false; }
-        let over = self.popups().any() || self.modal_open();
+        // (an attachment's preview over the reader takes the keys as a popup does)
+        let over = self.popups().any() || self.modal_open() || self.files_has_preview();
         match event {
             Event::Key(k) => self.servo_key_target(
                 k, over, self.keyed_servo(), self.web.as_ref().is_some_and(MailWeb::servo_has_keyboard),

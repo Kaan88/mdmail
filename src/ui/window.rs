@@ -6408,7 +6408,8 @@ impl App for Shell {
         // press or the wheel acts where it lands: on the message on screen, or the list's row);
         // a key that moves through the list opens the next one instead, and the waiting one,
         // never shown, gives way to it
-        if self.opens_pending(&event) && self.view == RailItem::Mail && !self.modal_open() && self.composer.is_none() && !self.account_transition_active() {
+        if self.opens_pending(&event) && self.view == RailItem::Mail && !self.modal_open() && self.composer.is_none() && !self.account_transition_active()
+            && !self.files_has_preview() {
             self.commit_pending_open(cx);
         }
         // a new window size: the ring's card is checked against the next layout
@@ -6618,7 +6619,7 @@ impl App for Shell {
         }
         // the scrollbars of the list and the tree take the pointer before what is under them
         // (not under a dialog or question: the dimmed page takes nothing)
-        if !self.modal_open() && !self.cal_modal() && self.scrollbars_event(cx, &event) { self.after(cx); return; }
+        if !self.modal_open() && !self.cal_modal() && !self.files_has_preview() && self.scrollbars_event(cx, &event) { self.after(cx); return; }
         if self.page_scroll(cx, kit::scroll::Input::Event(&event)) { self.after(cx); return; }
         let popup_owns_pointer = popup::event_point(&event, self.pointer)
             .is_some_and(|(x, y)| self.popups().over(x, y));
@@ -6639,7 +6640,8 @@ impl App for Shell {
                 return;
             }
             // not from the search box: there the key is the text's (Option+Left by word on a Mac)
-            if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() && !self.focus.is_focused(Fid::Search) {
+            if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() && !self.focus.is_focused(Fid::Search)
+                && !self.files_has_preview() {
                 if !k.repeat { self.back_to_list(cx); }
                 self.after(cx);
                 return;

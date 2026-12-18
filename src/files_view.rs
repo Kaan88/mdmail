@@ -297,7 +297,7 @@ fn ext_of(name: &str) -> String {
     match name.rsplit_once('.') { Some((stem, e)) if !stem.is_empty() => e.to_lowercase(), _ => String::new() }
 }
 
-const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "svg", "webp", "bmp", "ico", "avif"];
+const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "svg", "webp", "bmp", "ico", "avif", "tif", "tiff"];
 const TEXT_ICON_EXT: &[&str] = &["txt", "md", "markdown", "json", "xml", "html", "htm", "css", "js", "ts", "jsx", "tsx", "py", "rb", "java", "c", "cpp", "h", "hpp", "go", "rs",
     "sh", "bash", "zsh", "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "log", "csv", "sql", "graphql", "vue", "svelte", "astro", "php", "pl", "swift", "kt", "scala", "r", "lua", "vim"];
 
@@ -351,19 +351,27 @@ pub fn icon_path(kind: &str) -> &'static str {
 // ---------------------------------------------------------------- preview kinds and caps (pure)
 
 /// Bulwark FilePreviewKind (lib/file-preview.ts); SVG is split from the raster images: Bulwark
-/// shows it in an <img>, mdmail opens it in another app (see [`plan`]).
+/// shows it in an <img>, mdmail opens it in another app (see [`plan`]). mdmail adds three kinds
+/// drawn by the toolkit's own Markdown page: a CSV or TSV file as a table, a .vcf file's
+/// contacts (read by `vcard`) and an .ics file's events (read by the server, CalendarEvent/parse).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Image, Svg, Html, Eml, Pdf, Audio, Video, Markdown, Text, Unsupported }
+pub enum Kind { Image, Svg, Html, Eml, Pdf, Audio, Video, Markdown, Csv, Contacts, Calendar, Text, Unsupported }
 
-const PREVIEW_IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "svg", "avif", "bmp", "ico"];
+const PREVIEW_IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "svg", "avif", "bmp", "ico", "tif", "tiff"];
 const AUDIO_EXT: &[&str] = &["mp3", "wav", "ogg", "m4a", "flac", "aac", "opus"];
 const VIDEO_EXT: &[&str] = &["mp4", "webm", "ogv", "mov", "m4v", "avi", "mkv"];
 const TEXT_EXT: &[&str] = &["txt", "text", "log", "csv", "json", "xml", "css", "js", "mjs", "cjs", "ts", "tsx", "jsx",
-    "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "sql", "graphql", "html", "htm", "md", "markdown"];
+    "yaml", "yml", "toml", "ini", "cfg", "conf", "env", "sql", "graphql", "html", "htm", "md", "markdown",
+    // source code and other plain text, shown as text (never run)
+    "rs", "py", "rb", "go", "java", "kt", "kts", "c", "h", "cc", "cpp", "hpp", "cs", "swift", "php", "pl", "lua", "r",
+    "scala", "dart", "vue", "svelte", "scss", "sass", "less", "sh", "bash", "zsh", "ps1", "psm1", "bat", "cmd",
+    "diff", "patch", "srt", "vtt", "properties", "gradle", "rst", "adoc", "tex", "bib", "nfo", "jsonl", "ndjson"];
+const CSV_MIME: &[&str] = &["text/csv", "text/comma-separated-values", "text/tab-separated-values", "application/csv"];
+const CONTACTS_MIME: &[&str] = &["text/vcard", "text/x-vcard", "text/directory"];
 const TEXT_MIME: &[&str] = &["application/json", "application/ld+json", "application/xml", "application/javascript", "application/x-javascript", "application/typescript"];
 /// The raster formats the `image` crate here decodes.
-const DECODABLE: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "ico"];
-const DECODABLE_MIME: &[&str] = &["image/png", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/webp", "image/bmp", "image/x-icon", "image/vnd.microsoft.icon"];
+const DECODABLE: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "ico", "tif", "tiff"];
+const DECODABLE_MIME: &[&str] = &["image/png", "image/jpeg", "image/jpg", "image/pjpeg", "image/gif", "image/webp", "image/bmp", "image/x-icon", "image/vnd.microsoft.icon", "image/tiff"];
 
 fn essence(mime: &str) -> String { mime.split(';').next().unwrap_or("").trim().to_lowercase() }
 
@@ -379,6 +387,9 @@ pub fn preview_kind(name: &str, mime: &str) -> Kind {
     if m.starts_with("audio/") || AUDIO_EXT.contains(&e) { return Kind::Audio; }
     if m.starts_with("video/") || VIDEO_EXT.contains(&e) { return Kind::Video; }
     if e == "md" || e == "markdown" { return Kind::Markdown; }
+    if CSV_MIME.contains(&m) || e == "csv" || e == "tsv" { return Kind::Csv; }
+    if CONTACTS_MIME.contains(&m) || e == "vcf" || e == "vcard" { return Kind::Contacts; }
+    if m == "text/calendar" || e == "ics" || e == "ical" || e == "ifb" { return Kind::Calendar; }
     if m.starts_with("text/") || TEXT_MIME.contains(&m) || TEXT_EXT.contains(&e) { return Kind::Text; }
     Kind::Unsupported
 }
@@ -388,6 +399,8 @@ pub const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_HTML_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_EML_BYTES: u64 = 50 * 1024 * 1024;
+/// A .vcf or .ics file is read whole (contacts may carry photos); bigger ones open elsewhere.
+pub const MAX_CARD_BYTES: u64 = 5 * 1024 * 1024;
 /// The text shown of a text file; the rest is left to Download.
 pub const TEXT_SHOW_BYTES: usize = 256 * 1024;
 /// A picture is refused above this many pixels, read from its header before it is decoded.
@@ -420,7 +433,8 @@ pub fn plan(name: &str, mime: &str, size: u64) -> Plan {
         // file. Previewing it would need a sandboxed child process (a job object with a memory
         // cap, killed after a wall-clock limit), which is not built; it opens like a PDF.
         Kind::Svg => return Plan::External(k),
-        Kind::Text | Kind::Markdown => MAX_TEXT_BYTES,
+        Kind::Text | Kind::Markdown | Kind::Csv => MAX_TEXT_BYTES,
+        Kind::Contacts | Kind::Calendar => MAX_CARD_BYTES,
         Kind::Html => MAX_HTML_BYTES,
         Kind::Eml => MAX_EML_BYTES,
         Kind::Pdf => MAX_IMAGE_BYTES,
@@ -785,8 +799,13 @@ pub const CUT_NOTE: &str = "Only the beginning of the file is shown. Download it
 pub fn load_preview(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind) -> Shown {
     (|| -> Result<Shown, String> {
         if kind == Kind::Eml { return Ok(eml_preview(&crate::reader::parse_eml_preview(c, acc, blob)?)); }
+        // the server reads the calendar; one it cannot read shows as its text
+        if kind == Kind::Calendar {
+            if let Ok(events) = crate::cal_extra::parse_ics_blob(c, blob) { return Ok(calendar_preview(&events)); }
+        }
         let bytes = match kind {
-            Kind::Text | Kind::Markdown => c.download_prefix(acc, blob, mime, TEXT_SHOW_BYTES)?,
+            Kind::Text | Kind::Markdown | Kind::Csv | Kind::Calendar => c.download_prefix(acc, blob, mime, TEXT_SHOW_BYTES)?,
+            Kind::Contacts => c.download_capped(acc, blob, "text/vcard", MAX_CARD_BYTES as usize)?,
             Kind::Pdf => c.download_capped(acc, blob, "application/pdf", MAX_IMAGE_BYTES as usize)?,
             Kind::Html => c.download_capped(acc, blob, "text/html", MAX_HTML_BYTES as usize)?,
             _ => c.download_capped(acc, blob, mime, MAX_IMAGE_BYTES as usize)?,
@@ -843,8 +862,195 @@ pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
         Kind::Eml => Shown::Error("The message preview requires the server's mail parser.".into()),
         _ if binary_text(bytes, mime) => Shown::Error("This file contains binary data. Download it to open it.".into()),
         Kind::Markdown => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Markdown(text, cut) }
+        Kind::Csv => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Markdown(csv_markdown(&text, cut), false) }
+        Kind::Contacts => {
+            let (text, _) = decode_text(bytes, mime, MAX_CARD_BYTES as usize);
+            let (cards, report) = crate::vcard::parse_report(&text);
+            if cards.is_empty() { return Shown::Error("There are no contacts in this file.".into()); }
+            Shown::Markdown(contacts_markdown(&cards, report.cards_truncated || report.file_too_large), false)
+        }
+        // (the events come from the server, `load_preview`): without it, the file's text
         _ => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Text(text, cut) }
     }
+}
+
+// ---------------------------------------------------------------- tables, contacts, events (pure)
+
+/// The rows of a CSV preview; the rest is left to Download.
+pub const CSV_MAX_ROWS: usize = 1000;
+/// The columns of a CSV preview.
+pub const CSV_MAX_COLS: usize = 50;
+/// A cell's text in a CSV preview, in characters.
+const CSV_CELL_CHARS: usize = 200;
+/// The contacts or events one preview lists.
+pub const MAX_LISTED: usize = 200;
+/// An event's description in a calendar preview, in characters.
+const DESCRIPTION_CHARS: usize = 2000;
+
+/// `s` as Markdown text that reads as itself: every ASCII punctuation mark escaped (no markup, no
+/// HTML, no link syntax), line breaks as spaces.
+pub fn md_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_ascii_punctuation() => { out.push('\\'); out.push(c); }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn clip_chars(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max { return s.to_string(); }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+/// The separator a CSV file uses: the one of comma, semicolon and tab that its first line has
+/// most of outside quotes (comma when none).
+fn csv_separator(text: &str) -> char {
+    let line = text.lines().next().unwrap_or("");
+    let mut quoted = false;
+    let mut counts = [0usize; 3];
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => counts[0] += 1,
+            ';' if !quoted => counts[1] += 1,
+            '\t' if !quoted => counts[2] += 1,
+            _ => {}
+        }
+    }
+    let best = (0..3).max_by_key(|&i| (counts[i], 3 - i)).unwrap_or(0);
+    if counts[best] == 0 { ',' } else { [',', ';', '\t'][best] }
+}
+
+/// The rows of a CSV text (RFC 4180: quoted fields, doubled quotes, line breaks inside quotes),
+/// at most `max_rows`; true when there were more.
+pub fn csv_rows(text: &str, sep: char, max_rows: usize) -> (Vec<Vec<String>>, bool) {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let (mut row, mut field) = (Vec::new(), String::new());
+    let (mut quoted, mut was_quoted) = (false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => { chars.next(); field.push('"'); }
+                '"' => quoted = false,
+                '\n' => field.push(' '),
+                c => field.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() && !was_quoted => { quoted = true; was_quoted = true; }
+            c if c == sep => { row.push(std::mem::take(&mut field)); was_quoted = false; }
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                was_quoted = false;
+                if rows.len() == max_rows { return (rows, true); }
+                rows.push(std::mem::take(&mut row));
+            }
+            c => field.push(c),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() || was_quoted {
+        row.push(field);
+        if rows.len() == max_rows { return (rows, true); }
+        rows.push(row);
+    }
+    (rows, false)
+}
+
+/// A CSV or TSV file as a Markdown table: its first row the header, at most [`CSV_MAX_ROWS`] rows
+/// of [`CSV_MAX_COLS`] columns, every cell's text escaped. `cut`: the text is the beginning of
+/// the file (its last line may be half a row, and is left out). Empty when there are no rows.
+pub fn csv_markdown(text: &str, cut: bool) -> String {
+    let (mut rows, more) = csv_rows(text, csv_separator(text), CSV_MAX_ROWS);
+    if cut && !more && rows.len() > 1 { rows.pop(); }
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.is_empty() || cols == 0 || (rows.len() == 1 && rows[0].iter().all(|c| c.trim().is_empty())) { return String::new(); }
+    let shown = cols.min(CSV_MAX_COLS);
+    let line = |row: &[String]| {
+        let mut l = String::from("|");
+        for i in 0..shown {
+            let cell = row.get(i).map(|c| md_escape(&clip_chars(c, CSV_CELL_CHARS))).unwrap_or_default();
+            l.push(' ');
+            l.push_str(&cell);
+            l.push_str(" |");
+        }
+        l.push('\n');
+        l
+    };
+    let mut md = line(&rows[0]);
+    md.push('|');
+    for _ in 0..shown { md.push_str(" --- |"); }
+    md.push('\n');
+    for row in &rows[1..] { md.push_str(&line(row)); }
+    let mut notes = Vec::new();
+    if more || cut { notes.push(format!("Only the first {} rows are shown. Download the file to see all of it.", rows.len())); }
+    if cols > shown { notes.push(format!("Only the first {shown} of {cols} columns are shown.")); }
+    for n in notes { md.push_str(&format!("\n{}\n", md_escape(&n))); }
+    md
+}
+
+/// A .vcf file's contacts as a Markdown page: each one's name, then its addresses, phones,
+/// organisation, postal address, birthday and note (all text escaped). `more`: the file had more
+/// than the parser keeps.
+pub fn contacts_markdown(cards: &[Value], more: bool) -> String {
+    let mut md = String::new();
+    for card in cards.iter().take(MAX_LISTED) {
+        let d = crate::contacts::detail_of(card);
+        let name = if d.name.trim().is_empty() { "(no name)".to_string() } else { clip_chars(&no_bidi(&d.name), 200) };
+        md.push_str(&format!("## {}\n\n", md_escape(&name)));
+        let org = [d.company.trim(), d.title.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        for (label, value) in [("Email", d.emails.as_str()), ("Phone", d.phones.as_str()), ("Organization", org.as_str()),
+            ("Address", d.address.as_str()), ("Birthday", d.birthday.as_str()), ("Note", d.notes.as_str())] {
+            let value = clip_chars(&no_bidi(value), DESCRIPTION_CHARS);
+            if !value.is_empty() { md.push_str(&format!("- **{label}:** {}\n", md_escape(&value))); }
+        }
+        md.push('\n');
+    }
+    if more || cards.len() > MAX_LISTED {
+        md.push_str(&md_escape(&format!("Only the first {} contacts are shown.", cards.len().min(MAX_LISTED))));
+        md.push('\n');
+    }
+    md
+}
+
+/// An .ics file's events (as CalendarEvent/parse returns them) as a Markdown page: each one's
+/// title, when, where, organiser and description (all text escaped).
+pub fn calendar_markdown(events: &[Value], zone: &str) -> String {
+    let mut md = String::new();
+    for ev in events.iter().take(MAX_LISTED) {
+        let title = ev["title"].as_str().map(no_bidi).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "(untitled event)".into());
+        md.push_str(&format!("## {}\n\n", md_escape(&clip_chars(&title, 200))));
+        let organizer = crate::invite::organizer(ev).map(|(name, email)| {
+            if name != email && !email.is_empty() { format!("{name} <{email}>") } else { name }
+        }).unwrap_or_default();
+        for (label, value) in [("When", crate::invite::when(ev, zone)), ("Where", crate::invite::location(ev)), ("Organizer", organizer)] {
+            let value = clip_chars(&no_bidi(&value), 500);
+            if !value.is_empty() { md.push_str(&format!("- **{label}:** {}\n", md_escape(&value))); }
+        }
+        let description = ev["description"].as_str().map(no_bidi).unwrap_or_default();
+        let description = clip_chars(&description, DESCRIPTION_CHARS);
+        if !description.is_empty() { md.push_str(&format!("\n{}\n", md_escape(&description))); }
+        md.push('\n');
+    }
+    if events.len() > MAX_LISTED {
+        md.push_str(&md_escape(&format!("Only the first {MAX_LISTED} of {} events are shown.", events.len())));
+        md.push('\n');
+    }
+    md
+}
+
+/// The preview of a calendar's events (in this computer's time zone).
+pub fn calendar_preview(events: &[Value]) -> Shown {
+    if events.is_empty() { return Shown::Error("There are no events in this file.".into()); }
+    Shown::Markdown(calendar_markdown(events, &iana_time_zone::get_timezone().unwrap_or_default()), false)
 }
 
 pub fn thumb_key(node: &Value) -> Option<String> {
@@ -1039,6 +1245,101 @@ Attachments: a.pdf (1 KB)
         assert_eq!(preview_kind("notes", "text/plain"), Kind::Text);
         assert_eq!(preview_kind("a.docx", ""), Kind::Unsupported);
         assert_eq!(preview_kind(".env", ""), Kind::Unsupported);
+    }
+
+    #[test]
+    fn attachment_kinds_add_tables_contacts_events_code_and_tiff() {
+        assert_eq!(preview_kind("report.csv", "application/octet-stream"), Kind::Csv);
+        assert_eq!(preview_kind("data", "text/csv; charset=utf-8"), Kind::Csv);
+        assert_eq!(preview_kind("table.TSV", ""), Kind::Csv);
+        assert_eq!(preview_kind("card.vcf", ""), Kind::Contacts);
+        assert_eq!(preview_kind("x", "text/x-vcard"), Kind::Contacts);
+        assert_eq!(preview_kind("invite.ics", ""), Kind::Calendar);
+        assert_eq!(preview_kind("x", "text/calendar; method=REQUEST"), Kind::Calendar);
+        for code in ["main.rs", "a.py", "run.ps1", "fix.patch", "a.cpp"] { assert_eq!(preview_kind(code, ""), Kind::Text, "{code}"); }
+        assert_eq!(plan("scan.tiff", "image/tiff", 10), Plan::Preview(Kind::Image, true));
+        assert_eq!(plan("a.csv", "", MAX_TEXT_BYTES + 1), Plan::Preview(Kind::Csv, false));
+        assert_eq!(plan("a.vcf", "", MAX_CARD_BYTES + 1), Plan::Preview(Kind::Contacts, false));
+        assert_eq!(plan("a.ics", "", MAX_CARD_BYTES), Plan::Preview(Kind::Calendar, true));
+        // office documents, archives and programs stay with another app
+        for other in ["a.docx", "a.xlsx", "a.pptx", "a.odt", "a.zip", "a.exe", "a.hta"] {
+            assert!(matches!(plan(other, "", 10), Plan::External(Kind::Unsupported)), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_tiff_picture_decodes() {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255])).write_to(&mut out, image::ImageFormat::Tiff).unwrap();
+        assert!(matches!(preview_bytes(out.get_ref(), "image/tiff", Kind::Image), Shown::Image(i) if i.width() == 4 && i.height() == 3));
+    }
+
+    #[test]
+    fn markdown_escaping_leaves_no_markup() {
+        assert_eq!(md_escape("a|b *c* [x](javascript:y) <b>"), "a\\|b \\*c\\* \\[x\\]\\(javascript\\:y\\) \\<b\\>");
+        assert_eq!(md_escape("one\ntwo\tthree"), "one two three");
+        assert_eq!(md_escape("Grüße 2026"), "Grüße 2026");
+    }
+
+    #[test]
+    fn csv_rows_follow_rfc_4180() {
+        let (rows, more) = csv_rows("a,\"b,c\",\"say \"\"hi\"\"\"\n1,\"two\nlines\",3\n", ',', 10);
+        assert!(!more);
+        assert_eq!(rows, vec![vec!["a".to_string(), "b,c".into(), "say \"hi\"".into()], vec!["1".into(), "two lines".into(), "3".into()]]);
+        let (rows, more) = csv_rows("1\n2\n3\n", ',', 2);
+        assert!(more && rows.len() == 2);
+        assert_eq!(csv_separator("a;b;c\n1;2;3"), ';');
+        assert_eq!(csv_separator("a\tb\n"), '\t');
+        assert_eq!(csv_separator("\"x;y\",z"), ',');
+        assert_eq!(csv_separator("single"), ',');
+    }
+
+    #[test]
+    fn a_csv_file_previews_as_an_escaped_table_with_caps() {
+        let md = csv_markdown("Name,Note\nAnn,<script>alert(1)</script>\nBob,a|b\n", false);
+        assert_eq!(md.lines().next(), Some("| Name | Note |"));
+        assert_eq!(md.lines().nth(1), Some("| --- | --- |"));
+        assert!(md.contains("\\<script\\>") && md.contains("a\\|b") && !md.contains("<script>"), "{md}");
+        // the toolkit's renderer reads it as a table
+        let doc = mdshared_md_core::parse(&md);
+        assert!(doc.blocks.iter().any(|b| b.kind == mdshared_md_core::model::BlockKind::Table), "{md}");
+        // the escapes are gone from the drawn text: the cell reads as typed, and nothing is a link
+        assert!(doc.text.contains("<script>alert(1)</script>") && doc.text.contains("a|b") && !doc.text.contains('\\'), "{}", doc.text);
+        assert!(doc.links.is_empty());
+        // rows past the cap, and a cut file's half row, are left out and said so
+        let long: String = (0..CSV_MAX_ROWS + 5).map(|i| format!("{i},x\n")).collect();
+        let md = csv_markdown(&long, false);
+        assert_eq!(md.lines().filter(|l| l.starts_with('|')).count(), CSV_MAX_ROWS + 1);
+        assert!(md.contains("Only the first 1000 rows are shown"), "{md}");
+        let md = csv_markdown("a,b\n1,2\n3,4\n5,", true);
+        assert!(!md.contains("| 5 |") && md.contains("Only the first 3 rows"), "{md}");
+        let wide: String = (0..CSV_MAX_COLS + 3).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let md = csv_markdown(&wide, false);
+        assert!(md.contains(&format!("Only the first {CSV_MAX_COLS} of {} columns", CSV_MAX_COLS + 3)), "{md}");
+        assert_eq!(csv_markdown("", false), "");
+        assert!(matches!(preview_bytes(b"MZ\x00\x01\x02", "text/csv", Kind::Csv), Shown::Error(_)));
+        assert!(matches!(preview_bytes(b"a,b\n1,2\n", "text/csv", Kind::Csv), Shown::Markdown(md, false) if md.starts_with("| a | b |")));
+    }
+
+    #[test]
+    fn a_vcf_file_previews_its_contacts() {
+        let vcf = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann *Example*\r\nEMAIL:ann@example.test\r\nTEL:+1 555 0100\r\nORG:Example Co\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD\r\n";
+        let Shown::Markdown(md, false) = preview_bytes(vcf, "text/vcard", Kind::Contacts) else { panic!("not a contacts page") };
+        assert!(md.contains("## Ann \\*Example\\*") && md.contains("## Bob"), "{md}");
+        assert!(md.contains("**Email:** ann\\@example\\.test") && md.contains("**Organization:** Example Co"), "{md}");
+        assert!(matches!(preview_bytes(b"not a card", "text/vcard", Kind::Contacts), Shown::Error(_)));
+    }
+
+    #[test]
+    fn an_ics_file_previews_its_events_or_its_text() {
+        let events = vec![json!({"@type": "Event", "title": "Review [draft]", "start": "2026-12-17T10:00:00", "duration": "PT1H",
+            "locations": {"l": {"name": "Room 3"}}, "description": "Bring <notes>"})];
+        let md = calendar_markdown(&events, "");
+        assert!(md.starts_with("## Review \\[draft\\]"), "{md}");
+        assert!(md.contains("**When:**") && md.contains("**Where:** Room 3") && md.contains("Bring \\<notes\\>"), "{md}");
+        assert!(matches!(calendar_preview(&[]), Shown::Error(_)));
+        // without the server's parser (a winmail.dat's file, the demo): the file's text
+        assert!(matches!(preview_bytes(b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", "text/calendar", Kind::Calendar), Shown::Text(t, false) if t.starts_with("BEGIN:VCALENDAR")));
     }
 
     #[test]

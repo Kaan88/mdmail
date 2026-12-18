@@ -5,6 +5,12 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+Attachments open in mdmail's own preview: PDFs, pictures, text and code, CSV tables, contacts and calendar files, without leaving the reader.
+
+- Reader: clicking an attachment previews it in mdmail, in the same preview Files uses, when Settings > Reading > Attachment click action is "Preview when possible" (the default). PDFs, pictures (now TIFF too), text, source code, Markdown, HTML files and forwarded messages show as they do in Files, with the same size limits: nothing in them runs and nothing loads from the web. A CSV or TSV file shows as a table (its first 1,000 rows and 50 columns), a .vcf file lists its contacts and an .ics file its events. Escape or × closes the preview; Download saves the file and "Open in another app" hands it to the system's app as before (asking first about a file that can run a program). Word, Excel and PowerPoint files, archives, audio, video, SVG and files too large to preview still open in another app. The attachment's ⋯ menu has Preview and "Open in another app", and a conversation card's attachments preview too instead of being saved at once.
+
 ## 0.18.1 — 2026-12-18
 
 Switching between messages you've opened no longer flashes an empty body; every Settings page now looks and works the same way, from New and Edit to deleting and saving; mail stays light in the light theme; and wide mails stay inside their card.

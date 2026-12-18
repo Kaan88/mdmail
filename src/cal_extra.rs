@@ -965,6 +965,14 @@ pub fn parse_ics(c: &Client, data: Vec<u8>) -> Result<Vec<Value>, String> {
     parsed_calendar(method_body(&r, "CalendarEvent/parse")?, &blob)
 }
 
+/// Let the server read an iCalendar file it already holds (a mail attachment, a file in Files):
+/// its events, as `parse_ics` returns them.
+pub fn parse_ics_blob(c: &Client, blob: &str) -> Result<Vec<Value>, String> {
+    let acc = c.account_for(CAL);
+    let r = c.call(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [blob]}, "p"]]))?;
+    parsed_calendar(method_body(&r, "CalendarEvent/parse")?, blob)
+}
+
 fn method_body<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
     responses.first().filter(|r| r[0] == method).and_then(|r| r.get(1)).filter(|r| r.is_object())
         .ok_or_else(|| format!("The server did not return a {method} result."))

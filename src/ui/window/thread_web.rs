@@ -1160,12 +1160,16 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// A card's attachment `k`: saved through the same dialog as the open message's.
+    /// A card's attachment `k`: previewed in the app when it can be (Settings > Reading >
+    /// Attachment click action), else saved through the same dialog as the open message's.
     pub(super) fn card_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize, k: usize) {
         let Some(id) = self.reader.conv.as_ref().and_then(|c| c.cards.get(i)).map(|c| c.id.clone()) else { return };
         let Some(b) = self.reader.cards.get(&id) else { return };
         let (Some(a), Some(m)) = (b.atts.get(k), b.msg.as_ref()) else { return };
         let Some(v) = crate::tnef::shown_attachments(m).get(a.index).cloned() else { return };
+        // Settings > Reading > Attachment click action "Preview when possible": the app's preview
+        // when it has one, else saved as before
+        if settings::str_pref("mailAttachmentAction", "preview") != "download" && self.preview_att_value(cx, &id, v.clone()) { return; }
         self.save_att_value(cx, v);
     }
 
@@ -1795,7 +1799,7 @@ impl Shell {
     /// card's slot (the same pages `place_card_webs` shows after the frame).
     #[cfg(any(windows, feature = "servo-reader"))]
     pub(super) fn put_card_layers(&self, cx: &mut Cx<'_, Msg>, p: &mut mdshared_ui::gfx::Painter) {
-        let on = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
+        let on = self.reader_pages_on();
         if !on || self.reader.card_stills { return; }
         for w in self.rx.cards.webs.iter().filter(|w| w.shell && w.web.layered()) {
             let Some(o) = w.owner.as_ref() else { continue };

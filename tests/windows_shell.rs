@@ -178,6 +178,57 @@ fn reader_answers_and_switches_messages_during_slow_webview_startup() {
     }
 }
 
+/// An attachment previews in the Files preview over the reader (owner todo 2026-12-14): the
+/// reader's page goes from view while it is up, Escape closes it and the page comes back; a PDF
+/// shows in the preview's own page; opening another message closes it.
+#[test]
+fn an_attachment_previews_over_the_reader_and_escape_closes_it() {
+    let scratch = Scratch::new("att-preview");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[("MDMAIL_WEBVIEW", "layers")]);
+    let reader = |io: &mut BufReader<TcpStream>| -> Value { serde_json::from_str(&command(io, "reader")).unwrap() };
+    let preview = |io: &mut BufReader<TcpStream>| -> Value {
+        let answer = command(io, "files preview state");
+        if answer == "closed" { Value::Null } else { serde_json::from_str(&answer).unwrap() }
+    };
+    let wait = |io: &mut BufReader<TcpStream>, what: &str, f: &dyn Fn(&mut BufReader<TcpStream>) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !f(io) {
+            assert!(Instant::now() < deadline, "{what}: reader {} preview {}", reader(io), preview(io));
+            // a frame between polls
+            let _ = command(io, &format!("screenshot {}", scratch.0.join("frame.png").display()));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+    wait(&mut io, "the message's page shows", &|io| reader(io)["web"]["place"] == "Shown");
+
+    // the picture: drawn by the preview itself, the reader's page out of view under it
+    assert!(command(&mut io, "att preview 0").contains("preview lake-house.jpg"));
+    wait(&mut io, "the picture shows", &|io| preview(io)["kind"] == "image");
+    let p = preview(&mut io);
+    assert_eq!(p["attachment"], true, "{p}");
+    assert_eq!(p["name"], "lake-house.jpg");
+    wait(&mut io, "the reader's page goes from view", &|io| reader(io)["web"]["place"] == "Hidden");
+    keys(&mut io, &["Escape"]);
+    assert!(preview(&mut io).is_null(), "Escape closes the preview");
+    assert_eq!(reader(&mut io)["id"], "a0-inbox-m3", "the message stays open");
+    wait(&mut io, "the reader's page comes back", &|io| reader(io)["web"]["place"] == "Shown");
+
+    // the PDF: in the preview's own page
+    assert!(command(&mut io, "att preview 1").contains("preview Q3-agenda-draft.pdf"));
+    wait(&mut io, "the PDF starts in its page", &|io| { let p = preview(io); p["kind"] == "pdf" && (p["web_started"] == true || p["web_error"].is_string()) });
+    let p = preview(&mut io);
+    assert!(p["web_error"].is_null(), "{p}");
+    keys(&mut io, &["Escape"]);
+    wait(&mut io, "the PDF preview closes", &|io| preview(io).is_null());
+
+    // opening another message closes a preview left up
+    assert!(command(&mut io, "att preview 0").starts_with("ok "));
+    wait(&mut io, "the picture shows again", &|io| preview(io)["kind"] == "image");
+    assert!(command(&mut io, "open a0-inbox-m1").starts_with("ok "));
+    wait(&mut io, "another message closes the preview", &|io| preview(io).is_null());
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
