@@ -1192,14 +1192,28 @@ impl Composer {
         crate::rte::embed_template_images(&mut blocks);
         if blocks.is_empty() { return content; }
         if let Some(rich_body) = &self.rich_body {
-            let shown = crate::rte::template_doc(&rich_body.editor.doc, crate::rte::model::Pos::new(0, 0), crate::rte::model::Pos::new(0, 0), blocks.clone());
+            let sel = rich_body.editor.sel;
+            let shown = crate::rte::template_doc(&rich_body.editor.doc, sel.start(), sel.end(), blocks.clone());
             if shown.as_ref().is_some_and(RichBody::supported) {
                 let has_images = blocks.iter().any(|b| matches!(b.kind, crate::rte::model::Kind::Image(_)));
                 if self.format_edit(|e| e.insert_template_blocks(blocks)) && has_images { self.sync_body(); }
                 return content;
             }
-            // blocks the opt-in editor cannot show (tables, images, rules, code) go out all the
-            // same: the text area takes over, with the caret and selection where they were
+            // blocks the opt-in editor cannot show (rules, some images) go out all the same: the
+            // text area takes over with them put in at the formatted editor's selection (its
+            // text can differ from the text area's, as around a table), one step to undo
+            let full = rich_body.full_doc();
+            if let Some(doc) = crate::rte::template_doc(&full, sel.start(), sel.end(), blocks.clone()) {
+                self.body_dirty = true;
+                self.sync_body();
+                self.reload_body_with_editor(false);
+                let before = crate::rte::doc();
+                self.retain_draft();
+                self.discard_armed = None;
+                self.template_html = true;
+                self.commit_text_area_doc(before, doc);
+                return content;
+            }
             let sel = self.body.selection();
             self.body_dirty = true;
             self.sync_body();
@@ -1210,6 +1224,26 @@ impl Composer {
         }
         self.insert_template_in_text_area(blocks, &content);
         content
+    }
+
+    /// Show `doc` (`before` with a template put in) in the text area as one undoable step, else
+    /// (past the undo memory) rebuilt with its history restarting. The caret goes after the
+    /// inserted part.
+    fn commit_text_area_doc(&mut self, before: crate::rte::model::Doc, doc: crate::rte::model::Doc) {
+        use crate::rte::quote::QuoteView;
+        let original = self.body.text().to_string();
+        let (new, _) = QuoteView::lift(&self.writing_projection(&doc, &original));
+        let prefix = original.char_indices().zip(new.chars()).take_while(|((_, a), b)| a == b)
+            .last().map_or(0, |((at, ch), _)| at + ch.len_utf8());
+        let suffix: usize = original[prefix..].chars().rev().zip(new[prefix..].chars().rev())
+            .take_while(|(a, b)| a == b).map(|(ch, _)| ch.len_utf8()).sum();
+        if !self.commit_doc_edit(before, doc.clone(), &original, prefix..original.len() - suffix) {
+            compose::commit_rich_document(doc);
+            self.reload_body_with_editor(false);
+        }
+        let mut at = self.body.text().len().saturating_sub(suffix);
+        while !self.body.text().is_char_boundary(at) { at -= 1; }
+        self.body.set_caret(at);
     }
 
     fn insert_template_in_text_area(&mut self, blocks: Vec<crate::rte::model::Block>, content: &crate::tplflow::Rendered) {
@@ -6624,7 +6658,18 @@ mod tests {
         c.rich_body.as_mut().unwrap().select(end..end);
         c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<p>Above</p><hr><p>Below</p>"}), &Default::default());
         assert!(!c.rich_body_active());
-        assert!(crate::rte::to_html().contains("<hr"));
+        c.sync_body();
+        let html = crate::rte::to_html();
+        // the rule goes where the formatted editor's caret was, after the table and the draft
+        let (cell, draft, rule) = (html.find("cell").unwrap(), html.find("Draft").unwrap(), html.find("<hr").unwrap());
+        assert!(cell < draft && draft < rule, "{html}");
+        assert_eq!(html.matches("<hr").count(), 1, "{html}");
+        // one undo takes the rule out again
+        assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
+        c.body_dirty = true;
+        c.sync_body();
+        let html = crate::rte::to_html();
+        assert!(!html.contains("<hr") && html.contains("cell") && html.contains("Draft"), "{html}");
     }
 
     /// What Windows hands over for three rows copied in Excel: the CF_HTML fragment only,
@@ -7252,7 +7297,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
         let source = html::export(&Doc { blocks: html::import(
-            r#"<h2>Title</h2><p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table>"#) });
+            r#"<h2>Title</h2><p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let draft = json!({
             "id":"saved", "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":source}},
             "attachments":[{"cid":"plan","blobId":"plan-blob","name":"Plan.pdf","type":"application/pdf","size":5}]
@@ -7386,7 +7431,7 @@ mod tests {
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
-        let source = html::export(&Doc { blocks: html::import(r#"<p><a href="cid:outside">Outside</a></p><table><tr><td>Cell <a href="cid:inside">Inside</a></td><td>Other</td></tr></table>"#) });
+        let source = html::export(&Doc { blocks: html::import(r#"<p><a href="cid:outside">Outside</a></p><table><tr><td>Cell <a href="cid:inside">Inside</a></td><td>Other</td></tr></table><hr>"#) });
         let draft = json!({"id":"saved","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":source}},
             "attachments":[
                 {"cid":"outside","blobId":"outer-blob","name":"Outside.pdf","type":"application/pdf"},
@@ -7539,7 +7584,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
-        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let before = compose::outgoing(&c.form());
         let at = c.body.text().find("/report>").unwrap();
@@ -7563,7 +7608,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
-        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let before = compose::outgoing(&c.form());
         assert!(c.replace_body_range(0..0, "Now "));
@@ -7626,7 +7671,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
-        rte::set_doc(Doc { blocks: html::import(r#"<p>Before</p><p><a href="https://example.test/report">Report</a></p><p>After</p><table><tr><td>Keep</td><td><a href="https://example.test/cell">Cell</a></td></tr></table>"#) });
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Before</p><p><a href="https://example.test/report">Report</a></p><p>After</p><table><tr><td>Keep</td><td><a href="https://example.test/cell">Cell</a></td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let before = compose::outgoing(&c.form());
         let start = c.body.text().find(" <https://").unwrap();
@@ -7660,7 +7705,7 @@ mod tests {
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
         crate::rte::set_doc(crate::rte::model::Doc { blocks: crate::rte::html::import(
-            r#"<p><a href="https://example.test/report">Report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+            r#"<p><a href="https://example.test/report">Report</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let at = c.body.text().find(" <https://").unwrap();
         assert!(!c.replace_body_range(at + 1..at + 1, "X"));

@@ -1674,7 +1674,7 @@ mod tests {
         crate::settings::set_pref("plainTextMode", json!(false));
         let draft = json!({
             "id":"draft", "htmlBody":[{"partId":"h","type":"text/html"}],
-            "bodyValues":{"h":{"value":"<p>Draft</p><p><a href=\"cid:plan\">Plan</a></p><table><tr><td>Keep</td></tr></table>"}},
+            "bodyValues":{"h":{"value":"<p>Draft</p><p><a href=\"cid:plan\">Plan</a></p><table><tr><td>Keep</td></tr></table><hr>"}},
             "attachments":[{"cid":"plan","blobId":"inline-plan","name":"Plan.pdf","type":"application/pdf","size":5}]
         });
         let (opening, _) = compose::start_draft(&draft);
@@ -1730,7 +1730,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
         let draft = json!({"htmlBody":[{"partId":"h","type":"text/html"}],
-            "bodyValues":{"h":{"value":r#"<p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table>"#}},
+            "bodyValues":{"h":{"value":r#"<p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table><hr>"#}},
             "attachments":[{"cid":"plan","blobId":"plan-blob","name":"Plan.pdf","type":"application/pdf","size":5}]
         });
         let (opening, _) = compose::start_draft(&draft);
