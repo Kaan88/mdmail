@@ -1241,6 +1241,74 @@ impl Composer {
         self.body.set_caret(at);
     }
 
+    /// A pasted table (a spreadsheet's cells) at the caret, replacing the selection. The
+    /// formatting body cannot show tables, so like a template's table it moves the draft to the
+    /// text area, which shows the document's tables; there the paste is one undoable step with
+    /// the caret after the table. False, with nothing changed, where no table can go: inside a
+    /// table cell (a table never goes inside a table), over an image or the folded quote.
+    fn paste_table(&mut self, blocks: Vec<crate::rte::model::Block>) -> bool {
+        if let Some(rich) = &self.rich_body {
+            let (shown, sel) = (rich.full_doc(), rich.editor.sel);
+            let Some(doc) = crate::rte::template_doc(&shown, sel.start(), sel.end(), blocks) else { return false; };
+            self.body_dirty = true;
+            self.sync_body();
+            self.reload_body_with_editor(false);
+            let before = crate::rte::doc();
+            self.retain_draft();
+            self.discard_armed = None;
+            return self.commit_table_doc(before, doc);
+        }
+        self.sync_body();
+        let (body, sel) = (self.body.text().to_string(), self.body.selection());
+        let before = crate::rte::doc();
+        let projected = self.writing_projection(&before, &body);
+        let Some(doc) = crate::rte::projected_pos(&before, &projected, &body, sel.start)
+            .zip(crate::rte::projected_pos(&before, &projected, &body, sel.end))
+            .and_then(|(a, b)| crate::rte::template_doc(&before, a, b, blocks)) else { return false; };
+        self.retain_draft();
+        self.discard_armed = None;
+        self.commit_table_doc(before, doc)
+    }
+
+    /// Show `doc` (`before` with a table pasted in) in the text area as one undoable step, else
+    /// (past the undo memory) rebuilt with its history restarting. The caret goes after the table.
+    fn commit_table_doc(&mut self, before: crate::rte::model::Doc, doc: crate::rte::model::Doc) -> bool {
+        use crate::rte::quote::QuoteView;
+        let original = self.body.text().to_string();
+        let (new, _) = QuoteView::lift(&self.writing_projection(&doc, &original));
+        let prefix = original.char_indices().zip(new.chars()).take_while(|((_, a), b)| a == b)
+            .last().map_or(0, |((at, ch), _)| at + ch.len_utf8());
+        let suffix: usize = original[prefix..].chars().rev().zip(new[prefix..].chars().rev())
+            .take_while(|(a, b)| a == b).map(|(ch, _)| ch.len_utf8()).sum();
+        if !self.commit_doc_edit(before, doc.clone(), &original, prefix..original.len() - suffix) {
+            compose::commit_rich_document(doc);
+            self.reload_body_with_editor(false);
+        }
+        let mut at = self.body.text().len().saturating_sub(suffix);
+        while !self.body.text().is_char_boundary(at) { at -= 1; }
+        self.body.set_caret(at);
+        true
+    }
+
+    /// The table the formatting body handed over from a paste: put in (see `paste_table`), or
+    /// where no table can go its cells as text. False when no table was pasted.
+    fn take_rich_table_paste(&mut self) -> bool {
+        let Some(blocks) = self.rich_body.as_mut().and_then(|rich| rich.take_pasted_table()) else { return false; };
+        let text = crate::rte::html::to_text(&crate::rte::model::Doc { blocks: blocks.clone() });
+        if !self.paste_table(blocks) {
+            if let Some(rich) = self.rich_body.as_mut() { rich.paste_plain(&text); }
+            self.sync_rich_preview();
+            self.show_rich_body_note();
+        }
+        true
+    }
+
+    /// The text area's own paste takes only text: a table on the clipboard goes in whole.
+    fn paste_clipboard_table(&mut self) -> bool {
+        if self.rich_body.is_some() || !compose::rich_editor_enabled() || !self.rich_format_active() { return false; }
+        super::composer_rich::clipboard_table().is_some_and(|blocks| self.paste_table(blocks))
+    }
+
     /// At an image boundary, printable input starts its own paragraph. The text area's
     /// grapheme navigation and undo handle the image token itself as one character.
     pub fn insert_body_text(&mut self, text: &str) -> bool {
@@ -1499,13 +1567,14 @@ impl Composer {
             let outcome = rich.menu(action);
             self.sync_rich_preview();
             self.show_rich_body_note();
-            return outcome == mdshared_ui::textarea::Outcome::Edited;
+            return self.take_rich_table_paste() || outcome == mdshared_ui::textarea::Outcome::Edited;
         }
         if compose::rich_editor_enabled() && matches!(action, MenuAction::Undo | MenuAction::Redo) {
             self.sync_body();
         }
         if matches!(action, MenuAction::Cut | MenuAction::Paste)
             && self.reject_partial_link_edit(self.body.selection()) { return false; }
+        if action == MenuAction::Paste && self.paste_clipboard_table() { return true; }
         self.edit_body(|body| body.apply_menu(action))
     }
 
@@ -1785,6 +1854,7 @@ impl Composer {
             let outcome = rich.event(cx, area, focused, event);
             if outcome.redraw() { self.sync_rich_preview(); }
             self.show_rich_body_note();
+            if self.take_rich_table_paste() { return mdshared_ui::textarea::Outcome::Edited; }
             return outcome;
         }
         if compose::rich_editor_enabled() && self.body_dirty {
@@ -1830,6 +1900,11 @@ impl Composer {
                 },
                 _ => {}
             }
+        }
+        if focused && !self.body.menu_open() && matches!(event, mdshared_ui::host::Event::Key(key)
+            if super::composer_rich::editing_shortcut(key) == Some(mdshared_ui::textarea::MenuAction::Paste))
+            && self.paste_clipboard_table() {
+            return mdshared_ui::textarea::Outcome::Edited;
         }
         let outcome = self.body.on_event(cx, area, focused, event);
         if self.body.menu_open() { self.body.end_undo_step(); }
@@ -3421,17 +3496,39 @@ fn warning_part(part: Part) -> bool {
     matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend | Part::WarnImagePrevious | Part::WarnImageNext)
 }
 
+/// Height of one failed image's row in the send review.
+const IMAGE_REVIEW_ROW: f32 = 66.0;
+
+/// The failed-image review's page: `visible` rows from `first` of `count`. The buttons and keys
+/// move a page; the wheel over the rows (`list`) moves a row per row height it has turned.
 #[derive(Default)]
-struct ImageReviewPage { first: usize, visible: usize, count: usize }
+struct ImageReviewPage { first: usize, visible: usize, count: usize, list: Rect, pointer: Option<(f32, f32)>, wheel: f32 }
 
 impl ImageReviewPage {
     fn step(&mut self, forward: bool) -> bool {
+        self.wheel = 0.0;
         let next = if forward {
             (self.first + self.visible).min(self.count.saturating_sub(self.visible))
         } else {
             self.first.saturating_sub(self.visible)
         };
         std::mem::replace(&mut self.first, next) != next
+    }
+
+    /// A wheel turn (`dy` as the host gives it: negative moves on). None when the pointer is
+    /// not over the rows.
+    fn wheel(&mut self, dy: f32) -> Option<bool> {
+        if !self.pointer.is_some_and(|(x, y)| self.list.contains(x, y)) { return None; }
+        let last = self.count.saturating_sub(self.visible);
+        // turning on at the last page, or back at the first, is not saved up for later
+        if (dy < 0.0 && self.first >= last) || (dy > 0.0 && self.first == 0) { self.wheel = 0.0; return Some(false); }
+        if self.wheel * dy > 0.0 { self.wheel = 0.0; }
+        self.wheel -= dy;
+        let rows = (self.wheel / IMAGE_REVIEW_ROW).trunc();
+        if rows == 0.0 { return Some(false); }
+        self.wheel -= rows * IMAGE_REVIEW_ROW;
+        let next = (self.first as f32 + rows).clamp(0.0, last as f32) as usize;
+        Some(std::mem::replace(&mut self.first, next) != next)
     }
 }
 
@@ -3574,6 +3671,11 @@ impl Composer {
                 self.part_at(x, y).filter(|&p| warning_part(p)),
             _ => None,
         };
+        match *event {
+            Event::PointerMove { x, y } => self.image_review.pointer = Some((x, y)),
+            Event::PointerLeave => self.image_review.pointer = None,
+            _ => {}
+        }
         let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
         if w.kind == WarnKind::Missing {
             if let Some(outcome) = self.missing_review.event(event) {
@@ -3637,7 +3739,7 @@ impl Composer {
                 }
             }
             Event::Wheel { dy, .. } if w.kind == WarnKind::InlineImages && dy != 0.0 =>
-                WarnDo::Take(self.image_review.step(dy < 0.0)),
+                WarnDo::Take(self.image_review.wheel(dy).unwrap_or(false)),
             // typed text, the wheel, the other buttons, a native child (the reader's page) asking
             // for the keyboard: nothing behind the dialog gets them
             Event::Wheel { dy, .. } if w.scroll_max > 0.0 => w.scroll_by(-dy),
@@ -3759,7 +3861,7 @@ pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialo
 
 fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, w: &SendWarn, high_contrast: bool) {
     let Some(body) = c.rich_body.as_ref() else { return };
-    const ROW: f32 = 66.0;
+    const ROW: f32 = IMAGE_REVIEW_ROW;
     let (action, delivery) = w.image_omission_action();
     let schedule_space = if delivery.is_some() { 22.0 } else { 0.0 };
     let count = body.failed_image_review().count();
@@ -3768,7 +3870,9 @@ fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &m
     let visible = rows.min(count);
     let paging = visible < count;
     let first = c.image_review.first.min(count - visible);
-    c.image_review = ImageReviewPage { first, visible, count };
+    c.image_review.first = first;
+    c.image_review.visible = visible;
+    c.image_review.count = count;
     let height = 36.0 + schedule_space + ROW * visible as f32 + if paging { 36.0 } else { 0.0 };
     let dlg = super::confirm::dialog_with(w.heading(), "", "Back to editing", action, super::confirm::Tone::Careful).width(WARN_W).content(height);
     let button_index = |part| match part { Part::WarnBack => Some(0), Part::WarnSend => Some(1), _ => None };
@@ -3782,6 +3886,7 @@ fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &m
     p.text(Face::Ui, tk::TEXT, area.x, area.y + 12.0, &w.title, pal.danger, area.w);
     if let Some(delivery) = delivery { p.text(Face::Ui, tk::TEXT, area.x, area.y + 28.0, &delivery, pal.text, area.w); }
     let mut y = area.y + 32.0 + schedule_space;
+    c.image_review.list = Rect::new(area.x, y, area.w, ROW * visible as f32);
     for (position, image, error) in body.failed_image_review().skip(first).take(visible) {
         let tile = Rect::new(area.x, y + 4.0, 64.0, 52.0);
         p.rbox(tile, tk::RADIUS_SM, pal.hover);
@@ -5408,11 +5513,27 @@ mod tests {
         let next = c.rect(Part::WarnImageNext).unwrap();
         let send = c.rect(Part::WarnSend).unwrap();
         assert!(next.bottom() <= send.y && send.bottom() <= window.bottom(), "next {next:?}, send {send:?}");
+        // [PR69-20] the wheel moves the rows only over them, by the distance it turned
         let wheel = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: -48.0, precise: false };
+        c.warn_event(&mdshared_ui::host::Event::PointerMove { x: send.x, y: send.cy() });
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(false));
+        assert_eq!(c.image_review.first, 0);
+        let list = c.image_review.list;
+        assert_eq!(c.image_review.visible, 3);
+        c.warn_event(&mdshared_ui::host::Event::PointerMove { x: list.cx(), y: list.cy() });
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(false), "less than a row");
         assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
-        assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
+        assert_eq!(c.image_review.first, 1);
+        let back = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: 30.0, precise: true };
+        assert_eq!(c.warn_event(&back), WarnDo::Take(false), "a turn back starts over");
+        assert_eq!(c.image_review.first, 1);
+        // the keys and buttons still move a page
+        let down = mdshared_ui::host::Event::Key(mdshared_ui::host::KeyPress { name: Some(mdshared_ui::keys::KeyName::Down), mods: Default::default(), text: None, repeat: false });
+        assert_eq!(c.warn_event(&down), WarnDo::Take(true));
         draw_warn(&mut painter, pal, window, &mut c, false);
         assert_eq!(c.image_review.first + c.image_review.visible, 7);
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(false), "nothing past the end");
+        assert_eq!(c.image_review.wheel, 0.0);
         assert!(c.rect(Part::WarnImagePrevious).is_some());
     }
 
@@ -6565,6 +6686,80 @@ mod tests {
         c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<table><tr><td>cell</td></tr></table>"}), &Default::default());
         assert!(!c.rich_body_active());
         assert!(crate::rte::to_html().contains("cell"));
+    }
+
+    /// What Windows hands over for three rows copied in Excel: the CF_HTML fragment only,
+    /// which opens inside the first row (made up, in Excel's shape).
+    pub(super) const EXCEL_FRAGMENT: &str = "<td height=20 class=xl65 width=64 style='height:15.0pt;width:48pt'>Item</td>\r\n  \
+        <td class=xl65 width=64 style='width:48pt'>Qty</td>\r\n  <td class=xl65 width=80 style='width:60pt'>Note</td>\r\n </tr>\r\n \
+        <tr height=20 style='height:15.0pt'>\r\n  <td height=20 style='height:15.0pt'><b>Apples</b></td>\r\n  \
+        <td align=right>3</td>\r\n  <td class=xl66></td>\r\n </tr>\r\n <tr height=20 style='height:15.0pt'>\r\n  \
+        <td height=20 style='height:15.0pt'><a href=\"https://example.test/pears\">Pears</a></td>\r\n  \
+        <td align=right>12</td>\r\n  <td><i>ripe</i></td>\r\n </tr>\r\n";
+
+    #[test]
+    fn excel_paste_keeps_its_table_in_the_sent_html_and_aligned_plain_text() {
+        let (_feature, _prefs) = rich_prefs();
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Order"));
+        type_at(&mut c, 0, "Order:");
+        let at = c.rich_body.as_ref().unwrap().text().len();
+        type_at(&mut c, at, "\n");
+        assert!(c.rich_body.as_mut().unwrap().paste_html(EXCEL_FRAGMENT));
+        assert!(c.take_rich_table_paste());
+        // the formatting body cannot show the table: the text area takes the draft
+        assert!(!c.rich_body_active());
+        // the caret is after the table
+        let caret = c.body.selection();
+        assert!(c.body.text()[..caret.start].ends_with("ripe"), "{:?} {caret:?}", c.body.text());
+        c.sync_body();
+        let doc = crate::rte::doc();
+        let cells: Vec<_> = doc.blocks.iter().filter(|b| b.kind.is_cell()).collect();
+        assert_eq!(cells.iter().map(|b| b.text()).collect::<Vec<_>>(),
+            ["Item", "Qty", "Note", "Apples", "3", "", "Pears", "12", "ripe"]);
+        assert!(cells[3].runs[0].marks.bold && cells[8].runs[0].marks.italic);
+        assert_eq!(cells[6].runs[0].marks.link.as_deref(), Some("https://example.test/pears"));
+        assert_eq!(cells[4].align, crate::rte::model::Align::Right);
+        let compose::SendCheck::Go(out, _, _) = c.check_send(&prefs, None) else { panic!("draft failed validation") };
+        let html = out.html.unwrap();
+        assert_eq!(html.matches("<tr>").count(), 3, "{html}");
+        assert!(html.contains("<strong>Apples</strong>") && html.contains("href=\"https://example.test/pears\""), "{html}");
+        assert!(!html.contains("xl65") && !html.contains("15.0pt"), "{html}");
+        // the text/plain part lines the columns up
+        let pears = "Pears <https://example.test/pears>";
+        let w = pears.len();
+        let table = format!("{:w$} | Qty | Note\n{:w$} | 3   | \n{pears} | 12  | ripe", "Item", "Apples");
+        assert!(out.text.contains(&table), "{}", out.text);
+        // undo takes the whole table out again, in the text area
+        assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
+        c.body_dirty = true;
+        c.sync_body();
+        assert!(!crate::rte::doc().blocks.iter().any(|b| b.kind.is_cell()));
+        assert!(crate::rte::to_text().starts_with("Order:"));
+    }
+
+    #[test]
+    fn pasting_a_table_into_a_table_cell_is_refused_for_its_text() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Order"));
+        assert!(c.rich_body.as_mut().unwrap().paste_html(EXCEL_FRAGMENT));
+        assert!(c.take_rich_table_paste());
+        assert!(!c.rich_body_active());
+        // the caret in the table's text: no table goes there
+        c.body.set_caret(1);
+        let blocks = crate::rte::html::import_tsv("a\tb\nc\td").unwrap();
+        assert!(!c.paste_table(blocks));
+        c.sync_body();
+        assert_eq!(crate::rte::doc().blocks.iter().filter(|b| b.kind.is_cell()).count(), 9);
+        // writing on after the table keeps it
+        let end = c.body.text().len();
+        c.body.set_caret(end);
+        assert!(c.insert_body_text("\nThanks"));
+        c.body_dirty = true;
+        c.sync_body();
+        let doc = crate::rte::doc();
+        assert_eq!(doc.blocks.iter().filter(|b| b.kind.is_cell()).count(), 9, "{doc:?}");
+        assert!(doc.blocks.iter().any(|b| b.kind == crate::rte::model::Kind::Para && b.text() == "Thanks"), "{doc:?}");
     }
 
     #[test]

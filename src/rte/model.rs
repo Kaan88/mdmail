@@ -515,9 +515,17 @@ impl Doc {
         }
         let in_cell = self.blocks[p.b].kind.is_cell();
         if in_cell {
-            // paste text into the cell, as lines
-            let text: Vec<String> = frag.iter().map(|b| b.text()).collect();
-            let s = text.join("\n");
+            // paste text into the cell, as lines: no table goes inside a table, so a pasted
+            // table's rows become lines with their cells separated by tabs
+            let mut s = String::new();
+            for (k, b) in frag.iter().enumerate() {
+                if k > 0 {
+                    let same_row = matches!((&frag[k - 1].kind, &b.kind),
+                        (Kind::Cell { table: t0, row: r0, .. }, Kind::Cell { table: t1, row: r1, .. }) if t0 == t1 && r0 == r1);
+                    s.push(if same_row { '\t' } else { '\n' });
+                }
+                s.push_str(&b.text());
+            }
             let m = self.blocks[p.b].marks_at(p.o);
             return self.insert_text(p, &s, &m);
         }
@@ -680,6 +688,16 @@ mod tests {
         let texts: Vec<String> = d.blocks.iter().map(|b| b.text()).collect();
         assert_eq!(texts, vec!["helloA", "B", "Cworld"]);
         assert_eq!(p, Pos::new(2, 1));
+    }
+
+    #[test]
+    fn a_table_pasted_into_a_cell_goes_in_as_text() {
+        let cell = |row, col, text| Block::with_text(Kind::Cell { table: 0, row, col, header: false }, text, Marks::default());
+        let mut d = Doc { blocks: vec![cell(0, 0, "in"), Block::para("after")] };
+        let p = d.insert_blocks(Pos::new(0, 2), vec![cell(0, 0, "a"), cell(0, 1, "b"), cell(1, 0, "c"), cell(1, 1, "d")]);
+        assert_eq!(d.blocks.iter().filter(|b| b.kind.is_cell()).count(), 1);
+        assert_eq!(d.blocks[0].text(), "ina\tb\nc\td");
+        assert_eq!(p, Pos::new(0, 9));
     }
 
     #[test]

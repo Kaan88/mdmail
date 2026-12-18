@@ -5,6 +5,13 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+Cells copied from a spreadsheet paste into a formatted message as a table.
+
+- Composer: cells copied in Excel paste as a table instead of one paragraph per cell, with their bold, italic and links; Excel's own styles are left out. With no formatted copy on the clipboard (some Google Sheets and LibreOffice copies), tab-separated rows of the same width paste as a table too. The formatted editor can't show tables yet, so, as with a template's table, the message moves to the text editor, where the paste is one step to undo. A table pasted inside a table cell goes in as text. In the plain-text part of the message a table's columns now line up.
+- Composer: the list of images that failed to upload, shown before sending, moves a row at a time as the mouse wheel turns over it, and only over it; Previous, Next and the arrow keys still move a page.
+
 ## 0.18.1 — 2026-12-18
 
 Switching between messages you've opened no longer flashes an empty body; every Settings page now looks and works the same way, from New and Edit to deleting and saving; mail stays light in the light theme; and wide mails stay inside their card.

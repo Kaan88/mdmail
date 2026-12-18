@@ -286,6 +286,8 @@ pub(super) struct RichBody {
     oversized_paste: bool,
     clipboard_image_unavailable: bool,
     pasted_image: bool,
+    /// A pasted table, for the composer to put in: this body cannot show tables.
+    pasted_table: Option<Vec<Block>>,
     image_blobs: HashMap<String, String>,
     downloaded_images: HashMap<String, Arc<Vec<u8>>>,
     image_failures: HashMap<String, String>,
@@ -528,6 +530,7 @@ impl RichBody {
             oversized_paste: false,
             clipboard_image_unavailable: false,
             pasted_image: false,
+            pasted_table: None,
             image_blobs: HashMap::new(),
             downloaded_images: HashMap::new(),
             image_failures: HashMap::new(),
@@ -1337,6 +1340,13 @@ impl RichBody {
                 if let Some(html) = html.as_deref().filter(|html| html.len() <= MAX_CLIPBOARD_HTML) {
                     if self.paste_html(html) { return Outcome::Edited; }
                 }
+                // no HTML: a spreadsheet's tab-separated cells still paste as a table
+                if html.is_none() {
+                    if let Some(table) = clipboard.get_text().ok().as_deref().and_then(tsv_table) {
+                        self.pasted_table = Some(table);
+                        return Outcome::Edited;
+                    }
+                }
                 if let Ok(image) = clipboard.get_image() {
                     if self.paste_image(image) { return Outcome::Edited; }
                 }
@@ -1351,34 +1361,9 @@ impl RichBody {
         }).unwrap_or(Outcome::Taken)
     }
 
-    fn paste_html(&mut self, html: &str) -> bool {
-        use crate::rte::{clipboard_fragment, html::safe_html_link};
-        let mut blocks = crate::rte::html::import(&clipboard_fragment(html));
-        let mut has_image = false;
-        // Only local image bytes can become a new MIME part. Never import the original CID or
-        // fetch a resource referred to by clipboard HTML.
-        blocks.retain_mut(|block| {
-            if let Kind::Image(image) = &mut block.kind {
-                let Some(new) = crate::rte::clipboard_encoded_image(image) else { return false; };
-                *image = new;
-                has_image = true;
-                return true;
-            }
-            if block.kind.is_atomic() { return false; }
-            if !matches!(block.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote | Kind::Code) {
-                block.kind = Kind::Para;
-            }
-            block.signature = false;
-            for run in &mut block.runs {
-                run.text = clean(&run.text);
-                if run.marks.link.as_ref().is_some_and(|link| !safe_html_link(link)
-                    || link.split_once(':').is_some_and(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("cid"))) {
-                    run.marks.link = None;
-                }
-            }
-            true
-        });
-        if blocks.iter().flat_map(|b| &b.runs).map(|r| r.text.len()).sum::<usize>() > mdshared_ui::textarea::MAX_PASTE_BYTES {
+    pub(super) fn paste_html(&mut self, html: &str) -> bool {
+        let (blocks, has_image) = clipboard_blocks(html);
+        if paste_bytes(&blocks) > mdshared_ui::textarea::MAX_PASTE_BYTES {
             self.oversized_paste = true;
             return false;
         }
@@ -1386,6 +1371,11 @@ impl RichBody {
         if !has_image && self.editor.focus_block().kind == Kind::Code {
             let text = blocks.iter().map(Block::text).collect::<Vec<_>>().join("\n");
             return self.paste_plain(&text) == Outcome::Edited;
+        }
+        // this body cannot show a table: the composer moves the draft to the text area for it
+        if blocks.iter().any(|b| b.kind.is_cell()) {
+            self.pasted_table = with_table(blocks);
+            return true;
         }
         if has_image {
             let mut content = blocks.iter().filter(|b| b.kind.is_atomic() || !b.is_empty());
@@ -1416,6 +1406,8 @@ impl RichBody {
     }
 
     pub(super) fn take_pasted_image(&mut self) -> bool { std::mem::take(&mut self.pasted_image) }
+
+    pub(super) fn take_pasted_table(&mut self) -> Option<Vec<Block>> { self.pasted_table.take() }
 
     pub(super) fn take_oversized_paste(&mut self) -> bool {
         std::mem::take(&mut self.oversized_paste)
@@ -1626,7 +1618,7 @@ impl RichBody {
     }
 }
 
-fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
+pub(super) fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
     use KeyName::*;
     let mods = key.mods;
     if mods.alt {
@@ -1645,6 +1637,67 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
         },
         _ => None,
     }
+}
+
+/// Clipboard HTML as blocks a draft may take: an image only with its own bytes (never the
+/// original CID or a resource the HTML refers to), no quote or rule objects, the other blocks
+/// as text, lists, code or table cells, with unsafe links dropped. Also whether an image came.
+fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
+    use crate::rte::{clipboard_fragment, html::safe_html_link};
+    let mut blocks = crate::rte::html::import(&clipboard_fragment(html));
+    let mut has_image = false;
+    blocks.retain_mut(|block| {
+        if let Kind::Image(image) = &mut block.kind {
+            let Some(new) = crate::rte::clipboard_encoded_image(image) else { return false; };
+            *image = new;
+            has_image = true;
+            return true;
+        }
+        if block.kind.is_atomic() { return false; }
+        if !matches!(block.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote | Kind::Code | Kind::Cell { .. }) {
+            block.kind = Kind::Para;
+        }
+        block.signature = false;
+        for run in &mut block.runs {
+            run.text = clean(&run.text);
+            if run.marks.link.as_ref().is_some_and(|link| !safe_html_link(link)
+                || link.split_once(':').is_some_and(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("cid"))) {
+                run.marks.link = None;
+            }
+        }
+        true
+    });
+    (blocks, has_image)
+}
+
+fn paste_bytes(blocks: &[Block]) -> usize { blocks.iter().flat_map(|b| &b.runs).map(|r| r.text.len()).sum() }
+
+/// Pasted blocks that hold a table, without images (a spreadsheet's picture of the same cells).
+fn with_table(mut blocks: Vec<Block>) -> Option<Vec<Block>> {
+    if !blocks.iter().any(|b| b.kind.is_cell()) { return None; }
+    blocks.retain(|b| !b.kind.is_atomic());
+    Some(blocks)
+}
+
+/// Tab-separated text copied from a spreadsheet, as a table (see `import_tsv`).
+fn tsv_table(text: &str) -> Option<Vec<Block>> {
+    if text.len() > mdshared_ui::textarea::MAX_PASTE_BYTES { return None; }
+    crate::rte::html::import_tsv(&clean(text))
+}
+
+/// A table on the clipboard for the text area to paste (its own paste takes only text): the
+/// HTML's table, or with no HTML tab-separated cells. `None` when there is none.
+pub(super) fn clipboard_table() -> Option<Vec<Block>> {
+    with_clipboard(|clipboard| {
+        match clipboard.get().html() {
+            Ok(html) if html.len() <= MAX_CLIPBOARD_HTML => {
+                let (blocks, _) = clipboard_blocks(&html);
+                (paste_bytes(&blocks) <= mdshared_ui::textarea::MAX_PASTE_BYTES).then(|| with_table(blocks)).flatten()
+            }
+            Ok(_) => None,
+            Err(_) => clipboard.get_text().ok().as_deref().and_then(tsv_table),
+        }
+    }).flatten()
 }
 
 fn paste_plain_shortcut(key: &KeyPress) -> bool {
