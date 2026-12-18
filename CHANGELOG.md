@@ -9,6 +9,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Mail (Windows): a slow first start of the HTML view, as after booting with a slow disk or a virus scan, no longer leaves every mail as plain text until mdmail restarts. Messages show as text while it starts, the status line says it is slow to start, and the open message switches to its formatted view as soon as it is ready. A start that never finishes (two minutes) is tried again when you open the next message; only after three such starts does mdmail stay with plain text for the session.
 - Compose window: a menu opened in a popped-out compose window keeps the row you lit with the arrow keys when another window opens or closes under a resting pointer, so Enter chooses it. Windows reports a pointer move then without the pointer moving, and the compose window now ignores such repeats, as the main window already did.
+- AI assistant: it can pin and unpin messages and find pinned mail; empty Trash or Junk in one step (always asked first, and mail also filed in another folder is kept); rename, recolour and delete tags (deleting asks); mute or unmute a folder's notifications and subscribe to or hide a folder; list, save and delete saved searches (deleting asks); list, trust and stop trusting senders whose pictures load (trusting asks); and save a message as a template, as the reader's Save as template does.
 
 ## 0.18.1 — 2026-12-18
 

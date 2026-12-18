@@ -102,7 +102,27 @@ pub trait Mail: Send + Sync + 'static {
     fn tags_for(&self, _login: &str) -> Vec<TagDef> { self.tags() }
     /// Create a tag; returns its key (its id).
     fn create_tag(&self, name: &str, color: &str) -> Result<String, String>;
+    /// Change the active login's tag list in one read-modify-write; nothing is saved when `edit`
+    /// fails. Returns `edit`'s text.
+    fn edit_tags(&self, _edit: &mut dyn FnMut(&mut Vec<TagDef>) -> Result<String, String>) -> Result<String, String> {
+        Err("Tags cannot be changed here.".into())
+    }
+    /// The active login's saved searches (the search box's list).
+    fn saved_searches(&self) -> Result<Vec<crate::saved_searches::Saved>, String> { Err(LOCAL_UNAVAILABLE.into()) }
+    fn add_saved_search(&self, _name: &str, _query: &str) -> Result<(), String> { Err(LOCAL_UNAVAILABLE.into()) }
+    /// `Ok(false)`: it was already gone.
+    fn remove_saved_search(&self, _id: &str) -> Result<bool, String> { Err(LOCAL_UNAVAILABLE.into()) }
+    /// The senders whose remote images load (Settings > Trusted senders), for the active login.
+    fn trusted_senders(&self) -> Result<Vec<String>, String> { Err(LOCAL_UNAVAILABLE.into()) }
+    /// Trust a sender as the reader's Trust sender does; returns what happened.
+    fn trust_sender(&self, _address: &str) -> Result<String, String> { Err(LOCAL_UNAVAILABLE.into()) }
+    fn untrust_sender(&self, _address: &str) -> Result<(), String> { Err(LOCAL_UNAVAILABLE.into()) }
+    /// Mute or unmute a folder's new-mail notifications (`scope`: `Client::account_scope`).
+    fn mute_folder(&self, _scope: &str, _folder: &str, _muted: bool) -> Result<(), String> { Err(LOCAL_UNAVAILABLE.into()) }
 }
+
+/// What the local-settings tools answer where the app's settings are not reachable.
+pub const LOCAL_UNAVAILABLE: &str = "This is unavailable here.";
 
 /// The app's own [`Mail`]: the logins it was built with and the tag list it keeps, saved through
 /// the callback the app gives it (the settings writer, in M12).
@@ -165,6 +185,15 @@ impl Mail for MailStore {
             }
         }
         Ok(key)
+    }
+
+    fn edit_tags(&self, edit: &mut dyn FnMut(&mut Vec<TagDef>) -> Result<String, String>) -> Result<String, String> {
+        let mut defs = self.tags.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = defs.clone();
+        let done = edit(&mut next)?;
+        if let Some(save) = &self.save { save(&next)?; }
+        *defs = next;
+        Ok(done)
     }
 }
 
@@ -656,6 +685,7 @@ pub fn tools() -> Vec<Tool> {
                     "subject": str_("Part of the subject."),
                     "unread": bool_(""),
                     "flagged": bool_("Starred only."),
+                    "pinned": bool_("true = pinned only, false = not pinned."),
                     "hasAttachment": bool_(""),
                     "tag": str_("Tag name or key."),
                     "days": int_("Only the last N days."),
@@ -777,12 +807,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "mark_messages",
-            description: "Mark messages read/unread, starred or junk, and add or remove tags. Give only what changes.",
+            description: "Mark messages read/unread, starred, pinned or junk, and add or remove tags. Give only what changes.",
             parameters: obj(
                 json!({
                     "ids": ids_schema(),
                     "read": bool_(""),
                     "flagged": bool_("true = starred"),
+                    "pinned": bool_("true = pin to the top of the list, false = unpin"),
                     "junk": bool_(""),
                     "addTags": str_list("Tag names or keys to add."),
                     "removeTags": str_list("Tag names or keys to remove."),
@@ -988,6 +1019,9 @@ fn search_filter(a: &Value, folder: Option<&Folder>, folders: &[Folder], tags: &
     if let Some(flagged) = bool_arg(a, "flagged") {
         conditions.push(keyword_filter("$flagged", flagged));
     }
+    if let Some(pinned) = bool_arg(a, "pinned") {
+        conditions.push(keyword_filter("$pinned", pinned));
+    }
     if let Some(has) = bool_arg(a, "hasAttachment") {
         f.insert("hasAttachment".into(), json!(has));
     }
@@ -1148,6 +1182,9 @@ fn summary(m: &Value, login: &str, account: &str, folders: &[Folder], tags: &[Ta
     let kw = &m["keywords"];
     s.insert("read".into(), json!(kw["$seen"].as_bool() == Some(true)));
     s.insert("flagged".into(), json!(kw["$flagged"].as_bool() == Some(true)));
+    if kw["$pinned"].as_bool() == Some(true) {
+        s.insert("pinned".into(), json!(true));
+    }
     let labels: Vec<_> = kw.as_object().into_iter().flatten().filter(|(_, v)| **v == true)
         .filter_map(|(k, _)| k.strip_prefix("$label:")).collect();
     if !labels.is_empty() {
@@ -1904,6 +1941,11 @@ fn describe_mark(a: &Value, ctx: &Ctx) -> Result<String, String> {
         Some(false) => what.push("not starred".to_string()),
         None => {}
     }
+    match bool_arg(a, "pinned") {
+        Some(true) => what.push("pinned".to_string()),
+        Some(false) => what.push("not pinned".to_string()),
+        None => {}
+    }
     match bool_arg(a, "junk") {
         Some(true) => what.push("junk (move to Junk)".to_string()),
         Some(false) => what.push("not junk (move to Inbox)".to_string()),
@@ -1925,6 +1967,7 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let ids = message_ids(a)?;
     let read = bool_arg(a, "read");
     let flagged = bool_arg(a, "flagged");
+    let pinned = bool_arg(a, "pinned");
     let junk = bool_arg(a, "junk");
     let groups = groups(&ids, ctx)?;
     let add = str_list_arg(a, "addTags");
@@ -1935,7 +1978,7 @@ fn mark_messages(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         let mut set = |key: &str, on: bool| {
             patch.insert(crate::jmap::keyword_path(key), if on { json!(true) } else { Value::Null });
         };
-        for (key, on) in [("$seen", read), ("$flagged", flagged), ("$junk", junk), ("$notjunk", junk.map(|v| !v))] {
+        for (key, on) in [("$seen", read), ("$flagged", flagged), ("$pinned", pinned), ("$junk", junk), ("$notjunk", junk.map(|v| !v))] {
             if let Some(on) = on { set(key, on); }
         }
         for (names, on) in [(&add, true), (&remove, false)] {
@@ -2673,6 +2716,21 @@ mod tests {
         assert_eq!(f.call("mark_messages", json!({"ids": [fake::message("M2")]})),
             fake::with_clean_sources(Outcome::ok("Done."), &["M2"]));
         assert_eq!(f.host.asked().last().unwrap().description, "Mark “Invoice 42” as …");
+    }
+
+    #[test]
+    fn pin_and_unpin_set_the_pinned_keyword_and_search_finds_pinned_mail() {
+        let f = Fixture::new();
+        assert_eq!(f.call("mark_messages", json!({"ids": [fake::message("M2")], "pinned": true})).content, "Done.");
+        assert_eq!(f.host.asked().last().unwrap().description, "Mark “Invoice 42” as pinned");
+        assert_eq!(f.store.email_of("a", "M2")["keywords"]["$pinned"], true);
+        let found = f.call("search_mail", json!({"pinned": true, "days": 3650})).content;
+        assert!(found.contains("Invoice 42") && found.contains("\"pinned\": true") && !found.contains("Lunch"), "{found}");
+        let others = f.call("search_mail", json!({"pinned": false, "days": 3650})).content;
+        assert!(!others.contains("\"Invoice 42\"") && others.contains("Lunch") && !others.contains("\"pinned\""), "{others}");
+        f.call("mark_messages", json!({"ids": [fake::message("M2")], "pinned": false}));
+        assert_eq!(f.host.asked().last().unwrap().description, "Mark “Invoice 42” as not pinned");
+        assert!(f.store.email_of("a", "M2")["keywords"]["$pinned"].is_null());
     }
 
     #[test]

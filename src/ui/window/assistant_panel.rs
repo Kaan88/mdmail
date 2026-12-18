@@ -566,6 +566,96 @@ impl Mail for AppMail {
         });
         result
     }
+
+    fn edit_tags(&self, edit: &mut dyn FnMut(&mut Vec<crate::tags::TagDef>) -> Result<String, String>) -> Result<String, String> {
+        let login = self.memory_client()?.login_key().to_owned();
+        let mut result = Err(tools::LOGGED_OUT.into());
+        settings::with_live(|s| {
+            if self.memory_client().is_err() { return; }
+            let mut defs = crate::tags::parse(crate::tags::value_for(s.prefs.get(crate::tags::KEY), &login));
+            result = edit(&mut defs);
+            if result.is_ok() {
+                crate::tags::store(&mut s.prefs, &login, crate::tags::to_value(&defs));
+                s.save();
+            }
+        });
+        if result.is_ok() { self.refresh_window(); }
+        result
+    }
+
+    fn saved_searches(&self) -> Result<Vec<crate::saved_searches::Saved>, String> {
+        Ok(crate::saved_searches::load(self.memory_client()?.login_key()))
+    }
+
+    fn add_saved_search(&self, name: &str, query: &str) -> Result<(), String> {
+        crate::saved_searches::add(self.memory_client()?.login_key(), name, query)
+    }
+
+    fn remove_saved_search(&self, id: &str) -> Result<bool, String> {
+        crate::saved_searches::remove(self.memory_client()?.login_key(), id)
+    }
+
+    fn trusted_senders(&self) -> Result<Vec<String>, String> {
+        self.memory_client()?;
+        Ok(crate::trustbook::view_list(&settings::snapshot()))
+    }
+
+    fn trust_sender(&self, address: &str) -> Result<String, String> {
+        let (key, _, _) = self.list.first().ok_or(tools::LOGGED_OUT)?;
+        self.memory_client()?;
+        let client = crate::unified::cached_client(key).ok_or(tools::LOGGED_OUT)?;
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let on = crate::trustbook::setting_on(&settings::snapshot());
+        crate::trustbook::trust_sender(Arc::new(move |m: Option<Result<String, String>>| { let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(m); }),
+            Some(client), address.to_owned(), on);
+        let answer = rx.recv_timeout(Duration::from_secs(15)).map_err(|_| tools::OUTCOME_UNKNOWN.to_string())?;
+        self.refresh_window();
+        match answer {
+            Some(Ok(text)) => Ok(text),
+            Some(Err(e)) => Err(e),
+            None => Err(tools::LOGGED_OUT.into()),
+        }
+    }
+
+    fn untrust_sender(&self, address: &str) -> Result<(), String> {
+        let (key, _, _) = self.list.first().ok_or(tools::LOGGED_OUT)?;
+        self.memory_client()?;
+        let client = crate::unified::cached_client(key).ok_or(tools::LOGGED_OUT)?;
+        let result = if crate::trustbook::setting_on(&settings::snapshot()) {
+            crate::trustbook::remove(&client, address, crate::trustbook::generation())
+        } else {
+            let addr = crate::trust::sender_key(address);
+            settings::trusted_local_update(|l| l.retain(|e| *e != addr));
+            Ok(())
+        };
+        self.refresh_window();
+        result
+    }
+
+    fn mute_folder(&self, scope: &str, folder: &str, muted: bool) -> Result<(), String> {
+        if !self.active() { return Err(tools::LOGGED_OUT.into()); }
+        settings::update_pref(crate::folders::KEY_MUTES, |v| {
+            let mut m = crate::folders::Mutes::decode(v);
+            m.set_muted(scope, folder, muted);
+            m.encode()
+        });
+        self.refresh_window();
+        Ok(())
+    }
+}
+
+impl AppMail {
+    /// After a local-settings change: the sidebar, the tag list and an open Settings page show it.
+    fn refresh_window(&self) {
+        let generation = self.generation;
+        post::hop(move |sh, cx| {
+            if !app::is_current(generation) { return; }
+            sh.folders_changed(cx);
+            if let Some(p) = sh.settings_page.as_mut() { p.load(); }
+            cx.request_redraw_all();
+        });
+    }
 }
 
 struct UiHost {

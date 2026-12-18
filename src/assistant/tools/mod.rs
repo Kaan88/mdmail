@@ -23,6 +23,7 @@ mod records;
 mod extras;
 mod writing;
 mod attachment;
+mod organise;
 pub(crate) use writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
 
 #[cfg(test)]
@@ -554,6 +555,7 @@ pub fn all() -> &'static [Tool] {
         tools.extend(calendar::tools());
         tools.extend(jmap::tools());
         tools.extend(extras::tools());
+        tools.extend(organise::tools());
         tools
     })
 }
