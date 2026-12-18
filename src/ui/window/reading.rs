@@ -890,8 +890,10 @@ impl Shell {
         self.rx.web_start = None;
         self.timers.cancel(Timer::WebStart);
         if result.is_ok() {
-            // a start that was slow said so: that line goes once the view is there
+            // a start that was slow said so: that line goes once the view is there, and starts
+            // given up before it no longer count against a later one
             self.status.clear_answered(SLOW_WEB_START, 0);
+            self.rx.web_start_dropped = 0;
         }
         match result {
             Ok(web) if tag == 0 => {
@@ -920,17 +922,24 @@ impl Shell {
         match slow_web_start(self.rx.web_start_waits, self.rx.web_start_dropped) {
             SlowWebStart::Wait => {
                 webview::win_layer::trace_start("slow", &format!("still starting after {} waits", self.rx.web_start_waits));
-                if self.rx.web_start_waits == 1 && tag == 0 {
+                // (a line about something that went wrong stays)
+                if self.rx.web_start_waits == 1 && tag == 0 && !self.status.is_problem() {
                     self.status = "The HTML view is slow to start. Messages show as text until it is ready."
                         .as_info().tied(SLOW_WEB_START, 0);
                 }
                 self.timers.arm_in(Timer::WebStart, cx.now(), web_start_wait());
+                // the line shows, and conversation cards go to their text (`cards_web_ok`)
+                cx.request_redraw_all();
             }
             SlowWebStart::Drop => {
                 webview::win_layer::trace_start("dropped", "not ready; tried again with the next message");
                 self.rx.web_start = None;
                 self.rx.web_start_dropped += 1;
                 self.rx.web_start_held = true;
+                if self.status.clear_answered(SLOW_WEB_START, 0) {
+                    self.status = "The HTML view did not start. Messages show as text; it tries again with the next message you open."
+                        .as_info().tied(SLOW_WEB_START, 0);
+                }
                 cx.request_redraw_all();
             }
             SlowWebStart::Fail => {
