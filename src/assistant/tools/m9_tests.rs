@@ -148,7 +148,7 @@ fn task_reminders_need_a_due_date() {
     // clearing the due date takes the reminders off, as the task editor does
     assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "due": ""})).starts_with("Updated:"));
     assert!(h.asked().last().unwrap().description.contains("reminders → none (they need a due date)"));
-    let patch = &s.calls("CalendarEvent/set").last().unwrap()["update"]["rent"];
+    let patch = s.calls("CalendarEvent/set").last().unwrap()["update"]["rent"].clone();
     assert!(patch["due"].is_null() && patch["alerts"].is_null());
 }
 
@@ -289,7 +289,7 @@ fn update_changes_task_fields_and_moves_only_with_move_to() {
     assert!(fail(&c, "update_calendar_item", json!({"id": "l1/a/rent", "moveTo": "Nowhere"})).starts_with("No task list called Nowhere"));
     // repeat: never takes the rule (and its occurrences' changes) off
     call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "repeat": "never"}));
-    let p = &s.calls("CalendarEvent/set").last().unwrap()["update"]["milk"];
+    let p = s.calls("CalendarEvent/set").last().unwrap()["update"]["milk"].clone();
     assert!(p["recurrenceRules"].is_null() && p["recurrenceOverrides"].is_null());
     // fields of the other kind are refused, not dropped
     let writes = s.calls("CalendarEvent/set").len();
