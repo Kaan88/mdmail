@@ -623,13 +623,14 @@ pub fn clipboard_fragment(h: &str) -> String {
 /// Excel opens its fragment inside the first row, so the fragment (all Windows hands over)
 /// starts with cells whose `<table>` and first `<tr>` were left outside. Put them back.
 fn orphan_cells(fragment: &str) -> Option<String> {
-    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)<(table|tr|td|th)[\s>/]").unwrap()
+    // only a fragment whose first tag (past white space and comments) is a row or a cell
+    static FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(tr|td|th)[\s>/]").unwrap()
     });
-    let first = TAG.captures(fragment)?;
-    match first[1].to_ascii_lowercase().as_str() {
-        "tr" => Some(format!("<table>{fragment}</table>")),
-        "td" | "th" => Some(format!("<table><tr>{fragment}</table>")),
-        _ => None,
+    let first = FIRST.captures(fragment)?;
+    if first[1].eq_ignore_ascii_case("tr") {
+        Some(format!("<table>{fragment}</table>"))
+    } else {
+        Some(format!("<table><tr>{fragment}</table>"))
     }
 }

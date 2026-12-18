@@ -99,6 +99,8 @@ struct Projection {
     text: String,
     starts: Vec<usize>,
     revisions: Vec<u64>,
+    /// Where each table cell sits: its column, its table's column count and its row's blocks.
+    cells: Vec<Option<CellSpan>>,
     quote_regions: OnceCell<Arc<[String]>>,
     quote_key: u64,
 }
@@ -129,6 +131,30 @@ impl Projection {
             }
             out.revisions.push(hash.finish());
         }
+        out.cells = vec![None; doc.blocks.len()];
+        let mut i = 0;
+        while i < doc.blocks.len() {
+            let Some(range) = doc.table_range(i) else { i += 1; continue; };
+            let (_, cols) = doc.table_dims(&range);
+            let row = |k: usize| match doc.blocks[k].kind { Kind::Cell { row, .. } => row, _ => u32::MAX };
+            let (mut first, mut last) = (range.start, range.start);
+            for j in range.clone() {
+                if j > last {
+                    first = j;
+                    last = j;
+                }
+                if j == first {
+                    while last + 1 < range.end && row(last + 1) == row(j) { last += 1; }
+                }
+                let (col, header) = match doc.blocks[j].kind { Kind::Cell { col, header, .. } => (col, header), _ => (0, false) };
+                out.cells[j] = Some(CellSpan { col, cols: cols.max(1), first, last, header });
+                // a cell's width follows its table's column count
+                let mut hash = DefaultHasher::new();
+                (out.revisions[j], cols).hash(&mut hash);
+                out.revisions[j] = hash.finish();
+            }
+            i = range.end;
+        }
         let mut hash = DefaultHasher::new();
         for (i, _) in crate::rte::spell::document_quote_blocks(doc) { out.revisions[i].hash(&mut hash); }
         out.quote_key = hash.finish();
@@ -152,6 +178,10 @@ impl Projection {
         self.starts[block]..self.starts.get(block + 1).map_or(self.text.len(), |start| start - 1)
     }
 }
+
+/// A table cell's place: column `col` of `cols`, in the row made of blocks `first..=last`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CellSpan { col: u32, cols: u32, first: usize, last: usize, header: bool }
 
 #[derive(Clone, Copy)]
 struct Style {
@@ -276,6 +306,10 @@ const QUOTE_INSET: f32 = 12.0;
 const CODE_PAD_X: f32 = 13.0;
 const CODE_PAD_Y: f32 = 8.0;
 const CONTENT_MAX: f32 = 680.0;
+const CELL_PAD_X: f32 = 8.0;
+const CELL_PAD_Y: f32 = 5.0;
+/// Table cells are square: their borders meet.
+const CELL_RADIUS: f32 = 0.0;
 
 pub(super) struct RichBody {
     pub(super) editor: Editor,
@@ -286,8 +320,6 @@ pub(super) struct RichBody {
     oversized_paste: bool,
     clipboard_image_unavailable: bool,
     pasted_image: bool,
-    /// A pasted table, for the composer to put in: this body cannot show tables.
-    pasted_table: Option<Vec<Block>>,
     image_blobs: HashMap<String, String>,
     downloaded_images: HashMap<String, Arc<Vec<u8>>>,
     image_failures: HashMap<String, String>,
@@ -313,6 +345,9 @@ impl RichBody {
             Kind::Quoted { .. } => true,
             Kind::Image(image) => !b.signature && image.cid.is_some()
                 && (image.blob_id.is_some() || image.bytes.is_some()),
+            // a table cell is drawn in its column and edited like a paragraph
+            Kind::Cell { .. } => !b.signature
+                && crate::rte::model::rich_surface_supported(&Doc { blocks: vec![Block { kind: Kind::Para, ..b.clone() }] }),
             _ => crate::rte::model::rich_surface_supported(&Doc { blocks: vec![b.clone()] }),
         })
     }
@@ -530,7 +565,6 @@ impl RichBody {
             oversized_paste: false,
             clipboard_image_unavailable: false,
             pasted_image: false,
-            pasted_table: None,
             image_blobs: HashMap::new(),
             downloaded_images: HashMap::new(),
             image_failures: HashMap::new(),
@@ -681,16 +715,38 @@ impl RichBody {
         inset.min((style.area.rect.w - 32.0).max(0.0))
     }
 
+    fn cell(&self, index: usize) -> Option<CellSpan> { self.projected.cells.get(index).copied().flatten() }
+
+    /// A cell's column: its left edge and width in the body. A table spans the text width
+    /// (at most `CONTENT_MAX`), its columns equal.
+    fn column(&self, style: Style, cell: CellSpan) -> (f32, f32) {
+        let width = (style.area.rect.w - 8.0).min(CONTENT_MAX).max(1.0) / cell.cols as f32;
+        (cell.col as f32 * width, width)
+    }
+
+    /// The table cell in `index`'s row whose column holds `x` (from the body's left edge).
+    fn cell_at_x(&self, style: Style, index: usize, x: f32) -> usize {
+        let Some(cell) = self.cell(index) else { return index; };
+        (cell.first..=cell.last).find(|&j| {
+            let (left, width) = self.cell(j).map_or((0.0, 0.0), |c| self.column(style, c));
+            x < left + width
+        }).unwrap_or(cell.last)
+    }
+
     fn row_left(&self, style: Style, index: usize, layout: &RichBlock) -> f32 {
+        if let Some(cell) = self.cell(index) { return self.column(style, cell).0 + CELL_PAD_X; }
         if self.in_code(index) { return CODE_PAD_X; }
         if layout.base_rtl() { 0.0 } else { self.row_gutter(style, index) }
     }
 
     fn in_code(&self, index: usize) -> bool { self.editor.doc.blocks[index].kind == Kind::Code }
 
-    fn row_pad_y(&self, index: usize) -> f32 { if self.in_code(index) { CODE_PAD_Y } else { 0.0 } }
+    fn row_pad_y(&self, index: usize) -> f32 {
+        if self.in_code(index) { CODE_PAD_Y } else if self.cell(index).is_some() { CELL_PAD_Y } else { 0.0 }
+    }
 
     fn row_width(&self, style: Style, index: usize) -> f32 {
+        if let Some(cell) = self.cell(index) { return (self.column(style, cell).1 - 2.0 * CELL_PAD_X).max(1.0); }
         let room = style.area.rect.w - 8.0;
         if self.in_code(index) { (room.min(CONTENT_MAX) - 2.0 * CODE_PAD_X).max(1.0) }
         else { (room - self.row_gutter(style, index)).max(1.0) }
@@ -723,6 +779,8 @@ impl RichBody {
             Align::Justify => block::Align::Justify,
         };
         let heading = matches!(paragraph.kind, Kind::Heading(_));
+        // a header cell is sent bold (`th`), so it is drawn bold
+        let strong = heading || matches!(paragraph.kind, Kind::Cell { header: true, .. });
         let mask = ghost.is_some_and(|ghost| ghost.mask);
         let (ink, link) = if mask { ([0; 3], [0; 3]) } else { (style.colors.text, style.link) };
         let mut base = BlockStyle::new(self.row_size(style, index), ink, link)
@@ -737,9 +795,9 @@ impl RichBody {
             for run in &self.editor.doc.blocks[b].runs {
                 let next = at + run.text.len();
                 let m = &run.marks;
-                if heading || !m.is_plain() {
+                if strong || !m.is_plain() {
                     let mut style = RunStyle::default();
-                    if heading || m.bold {
+                    if strong || m.bold {
                         style = style.bold();
                     }
                     if m.italic {
@@ -861,6 +919,14 @@ impl RichBody {
         tops.push(0.0);
         let mut y = 0.0;
         for i in 0..self.heights.len() {
+            // the cells of a table row share their top; the row is as tall as its tallest cell
+            if let Some(cell) = self.cell(i) {
+                if i == cell.last {
+                    y += (cell.first..=cell.last).map(|j| self.height(style, j)).fold(0.0, f32::max);
+                }
+                tops.push(y);
+                continue;
+            }
             y += match composition {
                 Some((start, _, h)) if i == start => h,
                 Some((start, end, _)) if i > start && i <= end => 0.0,
@@ -871,8 +937,15 @@ impl RichBody {
         self.tops = tops;
     }
 
+    /// The block at height `y`; in a table row, the row's first cell.
     fn row_at(&self, y: f32) -> usize {
-        self.tops[1..].partition_point(|&bottom| bottom <= y).min(self.heights.len() - 1)
+        let index = self.tops[1..].partition_point(|&bottom| bottom <= y).min(self.heights.len() - 1);
+        self.cell(index).map_or(index, |cell| cell.first)
+    }
+
+    /// The bottom of block `index`'s row (a table row's, for a cell).
+    fn row_bottom(&self, index: usize) -> f32 {
+        self.tops[self.cell(index).map_or(index, |cell| cell.last) + 1]
     }
 
     fn content_height(&self) -> f32 {
@@ -936,7 +1009,7 @@ impl RichBody {
                 _ => {
                     let h = self.row_height(gfx, style, i);
                     self.heights[i] = Some(h);
-                    y += h;
+                    if self.cell(i).is_none_or(|cell| i == cell.last) { y += h; }
                 }
             }
         }
@@ -974,13 +1047,20 @@ impl RichBody {
         let mut images = Vec::new();
         let (selection_pal, hc) = super::selection::palette(palette, hc);
         let colors = BlockColors::from_palette(palette).high_contrast(&selection_pal, hc);
+        let hidden = self.composition_rows();
         for i in self.row_at(self.scroll)..self.heights.len() {
             let y = view.y + self.tops[i] - self.scroll;
             if y >= view.bottom() {
                 break;
             }
-            if self.tops[i] == self.tops[i + 1] {
+            if hidden.is_some_and(|(start, end)| i > start && i <= end) {
                 continue;
+            }
+            if let Some(cell) = self.cell(i) {
+                let (left, width) = self.column(style, cell);
+                let rect = Rect::new(view.x + left, y, width + 1.0, self.row_bottom(i) - self.tops[i] + 1.0);
+                let fill = if cell.header { mdshared_ui::gfx::mix(palette.page, palette.text, 0.05) } else { palette.page };
+                p.frame(rect, CELL_RADIUS, fill, palette.line);
             }
             let (layout, range) = self.layout_row(p.gfx, style, i);
             let y = y + self.row_pad_y(i);
@@ -1135,7 +1215,7 @@ impl RichBody {
         self.prepare(gfx, style);
         let view = style.area.rect;
         let dy = y.clamp(view.y, view.bottom()) - view.y + self.scroll;
-        let index = self.row_at(dy);
+        let index = self.cell_at_x(style, self.row_at(dy), x - view.x);
         let block = self.layout_row(gfx, style, index).0;
         let at = block.hit_test(x - view.x - self.row_left(style, index, &block), dy - self.tops[index] - self.row_pad_y(index));
         (index, block, at)
@@ -1205,10 +1285,17 @@ impl RichBody {
                 goal = Some(x);
                 let down = *name == KeyName::Down;
                 let step = if down { layout.line_down(caret, x - left) } else { layout.line_up(caret, x - left) };
-                self.neighbor(index, step).map(|(other, at)| {
+                // out of a table cell goes to the row above or below, not the cell beside it
+                let (step, from) = match (step, self.cell(index)) {
+                    (Step::After, Some(cell)) => (Step::After, cell.last),
+                    (Step::Before, Some(cell)) => (Step::Before, cell.first),
+                    (step, _) => (step, index),
+                };
+                self.neighbor(from, step).map(|(other, at)| {
                     if other == index {
                         (index, at)
                     } else {
+                        let other = self.cell_at_x(style, other, x);
                         let next = self.layout_row(gfx, style, other).0;
                         let line = if down { 0 } else { next.lines().len().saturating_sub(1) };
                         (other, next.caret_on_line(line, x - self.row_left(style, other, &next)))
@@ -1343,8 +1430,7 @@ impl RichBody {
                 // no HTML: a spreadsheet's tab-separated cells still paste as a table
                 if html.is_none() {
                     if let Some(table) = clipboard.get_text().ok().as_deref().and_then(tsv_table) {
-                        self.pasted_table = Some(table);
-                        return Outcome::Edited;
+                        return edit_outcome(self.insert_pasted(table, false));
                     }
                 }
                 if let Ok(image) = clipboard.get_image() {
@@ -1372,11 +1458,6 @@ impl RichBody {
             let text = blocks.iter().map(Block::text).collect::<Vec<_>>().join("\n");
             return self.paste_plain(&text) == Outcome::Edited;
         }
-        // this body cannot show a table: the composer moves the draft to the text area for it
-        if blocks.iter().any(|b| b.kind.is_cell()) {
-            self.pasted_table = with_table(blocks);
-            return true;
-        }
         if has_image {
             let mut content = blocks.iter().filter(|b| b.kind.is_atomic() || !b.is_empty());
             if let Some(Block { kind: Kind::Image(image), .. }) = content.next() {
@@ -1387,6 +1468,11 @@ impl RichBody {
                 }
             }
         }
+        self.insert_pasted(blocks, has_image)
+    }
+
+    /// Pasted blocks at the caret. A table goes in whole; inside a table cell its text does.
+    fn insert_pasted(&mut self, blocks: Vec<Block>, has_image: bool) -> bool {
         let structure = blocks.first().is_some_and(|b| b.kind != Kind::Para || b.align != Align::Left);
         let changed = self.apply_format(|editor| {
             if structure {
@@ -1407,7 +1493,6 @@ impl RichBody {
 
     pub(super) fn take_pasted_image(&mut self) -> bool { std::mem::take(&mut self.pasted_image) }
 
-    pub(super) fn take_pasted_table(&mut self) -> Option<Vec<Block>> { self.pasted_table.take() }
 
     pub(super) fn take_oversized_paste(&mut self) -> bool {
         std::mem::take(&mut self.oversized_paste)
@@ -1423,6 +1508,30 @@ impl RichBody {
             return Outcome::Redraw;
         }
         edit_outcome(self.edit(self.selection(), text, EditKind::Other, false))
+    }
+
+    /// Tab and Shift+Tab in a table: the next or previous cell, its text selected. Tab in the
+    /// last cell adds a row and goes to its first cell; Shift+Tab in the first stays.
+    fn tab_cell(&mut self, back: bool) -> Outcome {
+        let index = self.editor.sel.focus.b;
+        let Some(range) = self.editor.doc.table_range(index) else { return Outcome::Unused; };
+        let next = if back {
+            if index == range.start { return Outcome::Taken; }
+            index - 1
+        } else if index + 1 < range.end {
+            index + 1
+        } else {
+            if !self.apply_format(|editor| { editor.table_op("row-below"); }) { return Outcome::Taken; }
+            let first = self.cell(self.editor.sel.focus.b).map_or(self.editor.sel.focus.b, |cell| cell.first);
+            self.editor.select(Pos::new(first, 0), Pos::new(first, 0));
+            return Outcome::Edited;
+        };
+        let len = self.editor.doc.blocks[next].len();
+        self.editor.select(Pos::new(next, 0), Pos::new(next, len));
+        self.editor.goal_x = None;
+        self.affinity = Affinity::Downstream;
+        self.reveal = true;
+        Outcome::Redraw
     }
 
     fn key(&mut self, gfx: &mut Gfx, style: Style, key: &KeyPress) -> Outcome {
@@ -1450,6 +1559,9 @@ impl RichBody {
                 self.editor.enter(mods.shift);
                 self.changed();
                 Outcome::Edited
+            }
+            Some(Tab) if !mods.ctrl && !mods.control && !mods.alt && self.cell(self.editor.sel.focus.b).is_some() => {
+                self.tab_cell(mods.shift)
             }
             Some(Tab) if !mods.ctrl && !mods.control && !mods.alt && !mods.shift
                 && self.editor.focus_block().kind == Kind::Code =>
@@ -1618,7 +1730,7 @@ impl RichBody {
     }
 }
 
-pub(super) fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
+fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
     use KeyName::*;
     let mods = key.mods;
     if mods.alt {
@@ -1642,9 +1754,25 @@ pub(super) fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
 /// Clipboard HTML as blocks a draft may take: an image only with its own bytes (never the
 /// original CID or a resource the HTML refers to), no quote or rule objects, the other blocks
 /// as text, lists, code or table cells, with unsafe links dropped. Also whether an image came.
+/// Only a grid stays a table (two rows and two columns or more, as a spreadsheet's copy): a
+/// single cell, or a web page's one-column layout table, comes as paragraphs.
 fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
     use crate::rte::{clipboard_fragment, html::safe_html_link};
     let mut blocks = crate::rte::html::import(&clipboard_fragment(html));
+    let mut i = 0;
+    while i < blocks.len() {
+        let Some(table) = blocks[i].kind.table() else { i += 1; continue; };
+        let start = i;
+        let (mut rows, mut cols) = (0, 0);
+        while let Some(Kind::Cell { table: t, row, col, .. }) = blocks.get(i).map(|b| &b.kind) {
+            if *t != table { break; }
+            (rows, cols) = (rows.max(row + 1), cols.max(col + 1));
+            i += 1;
+        }
+        if rows < 2 || cols < 2 {
+            for block in &mut blocks[start..i] { block.kind = Kind::Para; }
+        }
+    }
     let mut has_image = false;
     blocks.retain_mut(|block| {
         if let Kind::Image(image) = &mut block.kind {
@@ -1672,32 +1800,10 @@ fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
 
 fn paste_bytes(blocks: &[Block]) -> usize { blocks.iter().flat_map(|b| &b.runs).map(|r| r.text.len()).sum() }
 
-/// Pasted blocks that hold a table, without images (a spreadsheet's picture of the same cells).
-fn with_table(mut blocks: Vec<Block>) -> Option<Vec<Block>> {
-    if !blocks.iter().any(|b| b.kind.is_cell()) { return None; }
-    blocks.retain(|b| !b.kind.is_atomic());
-    Some(blocks)
-}
-
 /// Tab-separated text copied from a spreadsheet, as a table (see `import_tsv`).
 fn tsv_table(text: &str) -> Option<Vec<Block>> {
     if text.len() > mdshared_ui::textarea::MAX_PASTE_BYTES { return None; }
     crate::rte::html::import_tsv(&clean(text))
-}
-
-/// A table on the clipboard for the text area to paste (its own paste takes only text): the
-/// HTML's table, or with no HTML tab-separated cells. `None` when there is none.
-pub(super) fn clipboard_table() -> Option<Vec<Block>> {
-    with_clipboard(|clipboard| {
-        match clipboard.get().html() {
-            Ok(html) if html.len() <= MAX_CLIPBOARD_HTML => {
-                let (blocks, _) = clipboard_blocks(&html);
-                (paste_bytes(&blocks) <= mdshared_ui::textarea::MAX_PASTE_BYTES).then(|| with_table(blocks)).flatten()
-            }
-            Ok(_) => None,
-            Err(_) => clipboard.get_text().ok().as_deref().and_then(tsv_table),
-        }
-    }).flatten()
 }
 
 fn paste_plain_shortcut(key: &KeyPress) -> bool {
@@ -2239,5 +2345,60 @@ mod tests {
         body.menu(MenuAction::Undo);
         assert_eq!(body.text(), "1abc");
         assert!(!body.editor.can_undo());
+    }
+
+    #[test]
+    fn a_pasted_table_is_drawn_in_columns_and_tab_arrows_and_delete_work_in_it() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut gfx = Gfx::new();
+        let style = Style { area: Area::new(Rect::new(10.0, 10.0, 300.0, 400.0), Face::Ui, 14.0, 1.0), ..style() };
+        let mut body = RichBody::new(Doc::from_text("Order:"));
+        body.select(6..6);
+        assert!(body.paste_html("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>"));
+        assert!(RichBody::supported(&body.editor.doc));
+        let texts: Vec<_> = body.editor.doc.blocks.iter().map(|b| (b.kind.is_cell(), b.text())).collect();
+        assert_eq!(texts, [(false, "Order:".into()), (true, "a".into()), (true, "b".into()), (true, "c".into()),
+            (true, "d".into()), (false, String::new())]);
+        // a row's cells share their top and sit side by side; the next row is below
+        body.prepare(&mut gfx, style);
+        assert_eq!(body.tops[1], body.tops[2]);
+        assert!(body.tops[3] > body.tops[1] && body.tops[5] > body.tops[3]);
+        let a = body.layout_row(&mut gfx, style, 1).0;
+        let b = body.layout_row(&mut gfx, style, 2).0;
+        assert!(body.row_left(style, 2, &b) > body.row_left(style, 1, &a) + body.row_width(style, 1));
+        // a click in the second column of the first row lands in its cell
+        let (x, y) = (style.area.rect.x + body.row_left(style, 2, &b) + 2.0, style.area.rect.y + body.tops[2] + 8.0);
+        assert_eq!(body.hit(&mut gfx, style, x, y).0, 2);
+        let key = |name, shift| KeyPress { name: Some(name), mods: mdshared_ui::keys::Mods { shift, ..Default::default() }, text: None, repeat: false };
+        // Tab: the next cell, its text selected; Shift+Tab back
+        body.editor.select(Pos::new(1, 1), Pos::new(1, 1));
+        assert_eq!(body.key(&mut gfx, style, &key(KeyName::Tab, false)), Outcome::Redraw);
+        assert_eq!((body.editor.sel.anchor, body.editor.sel.focus), (Pos::new(2, 0), Pos::new(2, 1)));
+        body.key(&mut gfx, style, &key(KeyName::Tab, true));
+        assert_eq!(body.editor.sel.focus.b, 1);
+        // Down goes to the cell below, then out under the table; Up comes back by column
+        body.editor.select(Pos::new(2, 1), Pos::new(2, 1));
+        for (name, index) in [(KeyName::Down, 4), (KeyName::Down, 5), (KeyName::Up, 4), (KeyName::Up, 2), (KeyName::Up, 0)] {
+            body.navigate(&mut gfx, style, &name, false, false);
+            assert_eq!(body.editor.sel.focus.b, index, "{name:?}");
+        }
+        // typing goes into the cell
+        body.editor.select(Pos::new(3, 1), Pos::new(3, 1));
+        let at = body.selection().start;
+        assert!(body.replace(at..at, "!"));
+        assert_eq!(body.editor.doc.blocks[3].text(), "c!");
+        // Tab in the last cell adds a row
+        body.editor.select(Pos::new(4, 1), Pos::new(4, 1));
+        assert_eq!(body.key(&mut gfx, style, &key(KeyName::Tab, false)), Outcome::Edited);
+        assert_eq!(body.editor.doc.blocks.iter().filter(|b| b.kind.is_cell()).count(), 6);
+        assert_eq!(body.editor.sel.focus, Pos::new(5, 0));
+        // what is sent keeps the table
+        let html = crate::rte::html::export(&body.full_doc());
+        assert_eq!(html.matches("<tr>").count(), 3, "{html}");
+        // a selection over the whole table deletes it
+        body.editor.select(Pos::new(1, 0), Pos::new(7, 0));
+        assert!(body.delete(&mut gfx, style, true, false));
+        assert!(!body.editor.doc.blocks.iter().any(|b| b.kind.is_cell()), "{:?}", body.editor.doc);
+        assert_eq!(body.text(), "Order:\n");
     }
 }

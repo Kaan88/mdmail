@@ -403,6 +403,21 @@ impl Doc {
     pub fn delete(&mut self, a: Pos, b: Pos) -> Pos {
         let (a, b) = (a.min(b), a.max(b));
         if a == b { return a; }
+        // a table the range covers whole goes (a partly covered one keeps its shape below)
+        let mut i = a.b;
+        while i <= b.b.min(self.blocks.len() - 1) {
+            let Some(r) = self.table_range(i) else { i += 1; continue; };
+            let last = r.end - 1;
+            if a <= Pos::new(r.start, 0) && b >= Pos::new(last, self.blocks[last].len()) {
+                let n = r.len();
+                self.blocks.drain(r.clone());
+                let moved = |p: Pos| if p.b >= r.end { Pos::new(p.b - n, p.o) } else if p.b >= r.start { Pos::new(r.start, 0) } else { p };
+                let (a, b) = (moved(a), moved(b));
+                self.fix();
+                return self.delete(self.clamp(a), self.clamp(b));
+            }
+            i = r.end;
+        }
         if a.b == b.b {
             if self.blocks[a.b].kind.is_atomic() { return a; }
             self.blocks[a.b].cut(a.o, b.o);

@@ -539,6 +539,8 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                     "td" | "th" => {
                         if b.table_depth == 1 {
                             b.flush();
+                            // an unclosed cell's marks end where the next cell starts
+                            b.pop_to("th");
                             if let Some(t) = &mut b.table {
                                 if t.1 < 0 { t.1 = 0; }
                                 t.2 += 1;
@@ -547,9 +549,9 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                 b.cur = Some(blk);
                             }
                             // bold and italic set on the cell itself (Google Sheets, Outlook)
-                            let weight = style_prop(&attrs, "font-weight");
-                            let slant = style_prop(&attrs, "font-style");
-                            if n == "th" || weight.is_some() || slant.is_some() {
+                            let weight = style_prop(&attrs, "font-weight").map(|w| w.to_ascii_lowercase());
+                            let slant = style_prop(&attrs, "font-style").map(|s| s.to_ascii_lowercase());
+                            if !self_close && (n == "th" || weight.is_some() || slant.is_some()) {
                                 b.push_marks("th", |m| {
                                     m.bold |= n == "th";
                                     if let Some(w) = weight { m.bold = w == "bold" || w == "bolder" || w.parse::<u32>().is_ok_and(|n| n >= 600); }
@@ -635,9 +637,9 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                     "td" | "th" => {
                         if b.table_depth == 1 { b.flush(); b.pop_to("th"); }
                     }
-                    "tr" => { if b.table_depth == 1 { b.flush(); } }
+                    "tr" => { if b.table_depth == 1 { b.flush(); b.pop_to("th"); } }
                     "table" => {
-                        if b.table_depth == 1 { b.flush(); b.table = None; }
+                        if b.table_depth == 1 { b.flush(); b.pop_to("th"); b.table = None; }
                         b.table_depth = b.table_depth.saturating_sub(1);
                     }
                     _ => b.pop_to(n),
@@ -697,7 +699,7 @@ pub fn import_tsv(text: &str) -> Option<Vec<Block>> {
     let text = text.replace("\r\n", "\n");
     let rows: Vec<Vec<&str>> = text.trim_end_matches('\n').split('\n').map(|line| line.split('\t').collect()).collect();
     let cols = rows.first()?.len();
-    if rows.len() < 2 || cols < 2 || rows.len() * cols > MAX_TSV_CELLS
+    if rows.len() < 2 || cols < 2 || rows.len().saturating_mul(cols) > MAX_TSV_CELLS
         || rows.iter().any(|row| row.len() != cols) || rows.iter().all(|row| row[0].trim().is_empty()) {
         return None;
     }
@@ -1276,6 +1278,24 @@ mod tests {
         // bold and italic set on a cell itself (Google Sheets) are kept
         let sheets = import("<table><tr><td style=\"font-weight:bold\">Head</td><td style=\"font-style:italic\">note</td><td>plain</td></tr></table>");
         assert!(sheets[0].runs[0].marks.bold && sheets[1].runs[0].marks.italic && sheets[2].runs[0].marks.is_plain());
+    }
+
+    #[test]
+    fn a_styled_empty_or_unclosed_cell_does_not_bold_what_follows() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for html in [
+            "<table><tr><td style=\"font-weight:bold\"/><td>after</td></tr><tr><td>x</td><td>y</td></tr></table><p>Below</p>",
+            "<table><tr><td style=\"font-weight:BOLD\"></td><td>after</td></tr><tr><td>x</td><td>y</td></tr></table><p>Below</p>",
+            "<table><tr><td style=\"font-weight:700\">Head<td>after</tr><tr><td style=\"font-style:italic\">x<td>y</table><p>Below</p>",
+        ] {
+            let b = import(html);
+            for block in b.iter().filter(|block| ["after", "x", "y", "Below"].contains(&block.text().as_str())) {
+                let marks = &block.runs[0].marks;
+                if block.text() == "x" && html.contains("italic") { assert!(marks.italic && !marks.bold, "{html}: {b:?}"); continue; }
+                assert!(marks.is_plain(), "{html}: {:?} in {b:?}", block.text());
+            }
+            assert!(b.iter().any(|block| block.text() == "Below"), "{html}: {b:?}");
+        }
     }
 
     #[test]
