@@ -147,6 +147,18 @@ planned, or delete it:
   mdmail could draw its own bar over the Servo layer from the page's scrollWidth and scrollLeft (the
   bridge already reads scrollLeft), matching `kit::scroll`, with drag and click-to-page.
 
+- **Rich paste into the rich text editor: a copied spreadsheet (Excel) loses its table.** Excel puts
+  the cells on the clipboard as HTML (CF_HTML, with its `<style>` and `mso` classes) plus a tab-separated
+  text copy. `rte::html::import` reads `<table>/<tr>/<td>` into `Kind::Cell` blocks, but
+  `paste_html` (`src/ui/composer_rich.rs` around 1370) turns every kind other than Para, Heading,
+  lists, Quote and Code into Para, so each cell lands as its own paragraph. Keep pasted cells as a
+  table (renumber the table id as `Doc` insertion already does, `rte/model.rs` around 486; a paste
+  inside an existing table cell needs a rule: plain text or a nested table refused), keep bold,
+  italic and links from the cells, ignore Excel's stylesheet and conditional comments, and when
+  there is no HTML build the table from tab-separated text (Google Sheets, LibreOffice). Test with a
+  made-up Excel CF_HTML fragment of a few rows, including a header row and an empty cell; check the
+  sent HTML keeps the table and the plain-text part stays tab- or space-aligned.
+
 ## Owner todos (2026-12-16)
 
 - Done in 0.16.0: **White boxes on the redesigned Settings pages.** The redesigned pages read better, but the boxes of
