@@ -151,6 +151,18 @@ pub(super) struct PopoutOrigin {
     pub message_id: String,
 }
 
+/// Windows sends the popout WM_MOUSEMOVE / WM_NCMOUSEMOVE on its own when the pointer did not
+/// move (a window opening or closing under it, among other times). Only a move to a new place is
+/// passed on as a pointer move: a repeat would put an open menu's highlight back under the
+/// pointer (none, beside the rows) and lose the row Down lit, so Enter chose nothing. The main
+/// window gets the same from winit, which drops such repeats too (and, like it, the last place is
+/// kept across a leave). True when `at` (client device pixels) differs from the last one, which
+/// it remembers.
+#[cfg(any(windows, test))]
+fn fresh_pointer_move(last: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
+    last.replace(at) != Some(at)
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TestPopoutNative {
@@ -836,6 +848,17 @@ impl Shell {
             let _ = cx;
             if let Some(p) = self.popout.as_mut() { p.dirty = false; }
         }
+    }
+
+    /// Automation: the popout's window gets a native pointer move to `at`, or with none to where
+    /// the screen's pointer rests, as Windows sends it when a window opens or closes under it.
+    #[cfg(windows)]
+    pub(super) fn native_move_popout_for_automation(&mut self, cx: &mut Cx<'_, Msg>, at: Option<(f32, f32)>) -> bool {
+        let Some(p) = self.popout.as_ref() else { return false; };
+        let Some(native) = p.native.as_ref() else { return false; };
+        native.send_mouse_move(at, p.scale);
+        self.drain_popout_events(cx);
+        true
     }
 
     #[cfg(windows)]
@@ -1535,6 +1558,8 @@ pub(super) mod win32 {
         max_btn_dev: Option<[i32; 4]>,
         cursor: Cursor,
         tracking_leave: bool,
+        /// The last pointer place passed on, client device pixels ([`super::fresh_pointer_move`]).
+        last_move: Option<(i32, i32)>,
         background: bool,
         high_surrogate: Option<u16>,
     }
@@ -1677,6 +1702,7 @@ pub(super) mod win32 {
                         max_btn_dev: None,
                         cursor: Cursor::Default,
                         tracking_leave: false,
+                        last_move: None,
                         background,
                         high_surrogate: None,
                     });
@@ -1726,6 +1752,24 @@ pub(super) mod win32 {
         pub(super) fn resize(&self, w: u32, h: u32, scale: f32) -> bool {
             let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
             unsafe { SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok() }
+        }
+
+        /// Automation: a WM_MOUSEMOVE through the window procedure (so a repeat at the last place
+        /// is dropped there, as a real one is), to the logical point `at`, or with none to where
+        /// the screen's pointer rests (what Windows sends on its own when a window opens or closes
+        /// under it).
+        pub(super) fn send_mouse_move(&self, at: Option<(f32, f32)>, scale: f32) {
+            let (px, py) = match at {
+                Some((x, y)) => ((x * scale).round() as i32, (y * scale).round() as i32),
+                None => unsafe {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(self.hwnd, &mut pt);
+                    (pt.x, pt.y)
+                },
+            };
+            let lp = ((u32::from(py as i16 as u16) << 16) | u32::from(px as i16 as u16)) as isize;
+            unsafe { let _ = SendMessageW(self.hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(LPARAM(lp))); }
         }
 
         pub(super) fn set_max_button(&mut self, rect: Option<Rect>, scale: f32) {
@@ -1987,6 +2031,14 @@ pub(super) mod win32 {
         })
     }
 
+    /// A move of the popout `hid` to `at` (client device pixels) is a new place, not a repeat
+    /// Windows sent on its own ([`super::fresh_pointer_move`]).
+    fn fresh_move(hid: isize, at: (i32, i32)) -> bool {
+        ACTIVE.with(|slot| {
+            slot.borrow_mut().as_mut().filter(|s| s.hwnd == hid).is_none_or(|s| super::fresh_pointer_move(&mut s.last_move, at))
+        })
+    }
+
     fn lp_point(lparam: LPARAM) -> (i32, i32) {
         let l = lparam.0 as u32;
         (i32::from(l as u16 as i16), i32::from((l >> 16) as u16 as i16))
@@ -2064,7 +2116,9 @@ pub(super) mod win32 {
                 let (sx, sy) = lp_point(lparam);
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = ScreenToClient(hwnd, &mut pt);
-                push_msg(WinMsg::Event(Event::PointerMove { x: pt.x as f32 / scale, y: pt.y as f32 / scale }));
+                if fresh_move(hid, (pt.x, pt.y)) {
+                    push_msg(WinMsg::Event(Event::PointerMove { x: pt.x as f32 / scale, y: pt.y as f32 / scale }));
+                }
                 return LRESULT(0);
             }
             WM_NCLBUTTONDOWN if wparam.0 == HTMAXBUTTON as usize => {
@@ -2115,7 +2169,9 @@ pub(super) mod win32 {
                     let _ = TrackMouseEvent(&mut tme);
                 }
                 let (px, py) = lp_point(lparam);
-                push_msg(WinMsg::Event(Event::PointerMove { x: px as f32 / scale, y: py as f32 / scale }));
+                if fresh_move(hid, (px, py)) {
+                    push_msg(WinMsg::Event(Event::PointerMove { x: px as f32 / scale, y: py as f32 / scale }));
+                }
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => {
@@ -2342,6 +2398,53 @@ mod tests {
             when: "13 Dec, 10:42".into(),
         });
         c
+    }
+
+    #[test]
+    fn a_repeated_pointer_move_at_the_same_place_keeps_the_row_down_lit() {
+        use super::super::reading::{Cmd, Pick};
+        use super::super::winmenu::WinMenu;
+        use mdshared_ui::keys::KeyName;
+        use mdshared_ui::menu::{Item, Look, Menu};
+        let pick = |t: &str| Pick::Do(Cmd::Mail(format!("tag:{t}")));
+        let mut bmp = Bitmap::new(520, 480);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut menu: WinMenu = Menu::new(vec![Item::new(pick("a"), "Send later"), Item::new(pick("b"), "Templates")], 200.0, 100.0, false).into();
+        menu.place(&mut p, Rect::new(0.0, 0.0, 520.0, 480.0), Look::ROUNDED, false);
+        // the popout's window procedure: a move is passed on only when it is a new place
+        let mut last = None;
+        let mut move_to = |menu: &mut WinMenu, at: (i32, i32)| {
+            if fresh_pointer_move(&mut last, at) { menu.route_pointer(at.0 as f32, at.1 as f32, std::time::Instant::now()); }
+        };
+        // the pointer rests beside the rows; Down lights the first row
+        let beside = (20, 460);
+        assert!(!menu.contains(beside.0 as f32, beside.1 as f32));
+        move_to(&mut menu, beside);
+        assert_eq!(menu.hover, None);
+        menu.key(&KeyName::Down);
+        assert_eq!(menu.hover, Some(0));
+        // Windows repeats the move at the same place (a window opened or closed under it):
+        // the lit row stays, so Enter chooses it
+        move_to(&mut menu, beside);
+        assert_eq!(menu.hover, Some(0), "a repeat at the same place left the lit row alone");
+        assert!(matches!(menu.key(&KeyName::Enter), super::super::winmenu::KeyOut::Chose(id, false) if id == pick("a")));
+        // a real move still moves the highlight: off the rows, none is lit
+        let mut menu: WinMenu = Menu::new(vec![Item::new(pick("a"), "Send later")], 200.0, 100.0, false).into();
+        menu.place(&mut p, Rect::new(0.0, 0.0, 520.0, 480.0), Look::ROUNDED, false);
+        menu.key(&KeyName::Down);
+        move_to(&mut menu, (21, 460));
+        assert_eq!(menu.hover, None, "a move to a new place is still a pointer move");
+    }
+
+    #[test]
+    fn only_a_move_to_a_new_place_is_a_fresh_pointer_move() {
+        let mut last = None;
+        assert!(fresh_pointer_move(&mut last, (10, 20)), "the first move");
+        assert!(!fresh_pointer_move(&mut last, (10, 20)), "a repeat at the same place");
+        assert!(fresh_pointer_move(&mut last, (11, 20)));
+        assert!(fresh_pointer_move(&mut last, (10, 20)), "back to an earlier place is a move");
+        assert_eq!(last, Some((10, 20)));
     }
 
     #[test]
