@@ -1300,17 +1300,22 @@ fn detached_compact_composer_at_minimum_size_keeps_send_note_and_more() {
         let state = composer_state(&mut test.io);
         (state["layout"]["menu_lit"].clone(), state)
     };
+    // the move Windows sends where the screen's pointer rests (beside the rows, it lights none)
+    test.send("composer popout-native-move");
     let (before, _) = lit(&mut test);
     test.send("composer popout-key Down");
     let (mut now, mut state) = lit(&mut test);
-    if !before.is_null() {
-        for _ in 0..labels.len() {
-            if now == "Send later" || state["layout"]["menu_rows"].is_null() { break; }
-            test.send("composer popout-key Down");
-            (now, state) = lit(&mut test);
-        }
+    for _ in 0..labels.len() {
+        if now == "Send later" || state["layout"]["menu_rows"].is_null() { break; }
+        test.send("composer popout-key Down");
+        (now, state) = lit(&mut test);
     }
     assert_eq!(now, "Send later", "Down lit Send later in the open menu (lit before Down: {before}): {state}");
+    // Windows sends the same move again on its own (a window opening or closing under the
+    // resting pointer): a repeat at the same place is no move, and the row Down lit stays
+    test.send("composer popout-native-move");
+    let (now, state) = lit(&mut test);
+    assert_eq!(now, "Send later", "a repeated move at the same place kept the lit row: {state}");
     test.send("composer popout-key Enter");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

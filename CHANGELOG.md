@@ -10,6 +10,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 Attachments open in mdmail's own preview: PDFs, pictures, text and code, CSV tables, contacts and calendar files, without leaving the reader.
 
 - Reader: clicking an attachment previews it in mdmail, in the same preview Files uses, when Settings > Reading > Attachment click action is "Preview when possible" (the default). PDFs, pictures (now TIFF too), text, source code, Markdown, HTML files and forwarded messages show as they do in Files, with the same size limits: nothing in them runs and nothing loads from the web. A CSV or TSV file shows as a table (its first 1,000 rows and 50 columns), a .vcf file lists its contacts and an .ics file its events. Escape or × closes the preview; Download saves the file and "Open in another app" hands it to the system's app as before (asking first about a file that can run a program). Word, Excel and PowerPoint files, archives, audio, video, SVG and files too large to preview still open in another app. The attachment's ⋯ menu has Preview and "Open in another app", and a conversation card's attachments preview too instead of being saved at once.
+- Compose window: a menu opened in a popped-out compose window keeps the row you lit with the arrow keys when another window opens or closes under a resting pointer, so Enter chooses it. Windows reports a pointer move then without the pointer moving, and the compose window now ignores such repeats, as the main window already did.
 
 ## 0.18.1 — 2026-12-18
 
