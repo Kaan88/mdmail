@@ -117,6 +117,17 @@ planned, or delete it:
 
 ## Owner todos (2026-12-18)
 
+- **One slow WebView2 start turns HTML mail off until restart (Astra, #137 review: fix in a follow-up
+  release).** `reader_web_start_timeout` sets `rx.web_error` after 15 s (`reading.rs` around 897-921)
+  and `web_ok` (around 809) never tries again, so after a slow cold boot every message shows as text
+  for the rest of the session. Allow a bounded retry on the next message open while keeping the
+  plain-text fallback, with a test for a timeout followed by a successful start.
+- Later (#137 review): the composer test accepts "Send later" already lit by the pointer without
+  proving Down moved (require Down to move away first); `start_live_app` skips `warm_up_webview2`;
+  a failure only at cold start is logged by the warm-up and not failed on its own; GAPS' wording that
+  the runner's cold start takes "most of the 15 s" overstates the measured 6.5 s (concurrent starts
+  are the likely cause, not proven).
+
 - **A single Outlook message is folded whole behind "Show quoted text".** Some Outlook messages put the
   sender's own text, signature included, inside `<div id="divRplyFwdMsg">` as the body's first element,
   with only Outlook's head `<style> P {margin-top:0;margin-bottom:0;} </style>` before it. `fold_range`
@@ -128,38 +139,35 @@ planned, or delete it:
   (no From:/Sent: block inside `divRplyFwdMsg`), since then it is not a quote. Test with a synthetic
   Outlook body (style in head, divRplyFwdMsg first, no From: block) in both layouts and engines.
 
-## Owner todos (2026-12-16)
+- **See whether the Servo reader can show a horizontal scrollbar.** A message wider than its view
+  (a fixed-width newsletter, #131) pans sideways with the wheel and keys, but only the system webview
+  draws a horizontal scrollbar under it (`mailview::scrollbar_css`, `::-webkit-scrollbar`; `height()`
+  in `src/mailview.rs` adds its height). Servo's view shows none, so nothing says the page is wider
+  or how far it is panned. Check whether the pinned Servo paints overflow scrollbars at all; if not,
+  mdmail could draw its own bar over the Servo layer from the page's scrollWidth and scrollLeft (the
+  bridge already reads scrollLeft), matching `kit::scroll`, with drag and click-to-page.
 
-- Done in 0.16.0: **White boxes on the redesigned Settings pages.** The redesigned pages read better, but the boxes of
-  the older pages, such as Appearance, look better: each section's rows sit in one white, rounded,
-  outlined box, with dividers across its full width. On Account and Password & sign-in most sections
-  are bare rows between lines on the page background, and the boxes that exist are not white. Use the
-  Appearance box for every section of every redesigned page, and keep the redesign's content, order
-  and left-aligned column. The same screenshots show things to fix with it on Account: the buttons
-  beside the selected account's heading and beside "Your name" both say the email address, the bare
-  rows sit 10 px in from the headings, and the account cards touch the next heading.
+- **Rich paste into the rich text editor: a copied spreadsheet (Excel) loses its table.** Excel puts
+  the cells on the clipboard as HTML (CF_HTML, with its `<style>` and `mso` classes) plus a tab-separated
+  text copy. `rte::html::import` reads `<table>/<tr>/<td>` into `Kind::Cell` blocks, but
+  `paste_html` (`src/ui/composer_rich.rs` around 1370) turns every kind other than Para, Heading,
+  lists, Quote and Code into Para, so each cell lands as its own paragraph. Keep pasted cells as a
+  table (renumber the table id as `Doc` insertion already does, `rte/model.rs` around 486; a paste
+  inside an existing table cell needs a rule: plain text or a nested table refused), keep bold,
+  italic and links from the cells, ignore Excel's stylesheet and conditional comments, and when
+  there is no HTML build the table from tab-separated text (Google Sheets, LibreOffice). Test with a
+  made-up Excel CF_HTML fragment of a few rows, including a header row and an empty cell; check the
+  sent HTML keeps the table and the plain-text part stays tab- or space-aligned.
 
 ## Owner todos (2026-12-14)
 
-- **Copying a masked address says "Saving…" and "Saved".** In Settings > Password & sign-in > Masked
-  addresses, Copy only puts the address on the clipboard, but the page shows "Saving…" and a "Saved"
-  notification as if something was written to the server. The copy is local
-  (`src/server_settings.rs:1674`) yet returns the same `noop()` step that server writes go through; Copy
-  (and likely Open, Prev and Next there) should show only "Address copied." with no save state.
 - **Preview PDFs and other attachments from the reader.** Files already previews PDFs, images,
   HTML, .eml, Markdown and text in the app, and hands audio, video and SVG to another app
   (`src/files_view.rs`: `preview_kind`, `preview_start`, `load_preview`). The reader's attachments
   (`src/attachments.rs`) only get image thumbnails, so a PDF attachment has to be saved and opened
   elsewhere. Reuse the Files preview for mail attachments: opening an attachment shows the same
   preview, with the same size caps and the same kinds left to another app.
-- **Light mode shows part of an HTML mail dark.** A Discourse notification (the Stalwart forum reply of
-  2026-12-13) renders in light mode with a black frame around the message and its middle section on a
-  near-black background with light text, while the header and footer stay white. Bulwark shows the
-  whole message white. `dark_mail::resolve_color_scheme_media` already pins the mail's
-  `prefers-color-scheme` queries to the app theme, so the cause is elsewhere (the dark-mail pass running
-  in light mode, another dark-mode selector, or a background the renderer reads wrongly); not traced yet.
-  Reproduce with a Discourse notification email (owner's screenshots of 2026-12-14 were not kept).
-
+  Owner 2026-12-18: approved, with other formats too; in progress.
 
 ## Owner todos (2026-12-11)
 
@@ -167,29 +175,13 @@ planned, or delete it:
   (body truncation, context size, or a fetch cap) and make long mail readable to it.
 - Done in 0.12.0 (#32): **Leaving Mail loses the AI chat.** Going to Options or another page closes the AI panel and
   the conversation is lost. Keep the panel's chat across page changes.
-- **Calendar and Tasks flicker and task completion feedback** (done in 0.13.0). Calendar
-  refreshes keep the displayed rows until the replacement is ready. A task tick fills and strikes through
-  its row in place, with an outline on hover. Tick again to cancel, or wait four seconds after the
-  last tick to move the batch to Done. The completion toast offers Undo.
-- **Calendar and task editors.**
-  **Copy Bulwark's behaviour** (owner, 2026-12-11, replaces "both as a window"):
-  - Done in 0.13.0: One click on an event opens a preview beside it with its colour, title,
-    date and time, duration, calendar and description. The Edit, Delete, More and Close icons
-    are available, and Add a note opens the description for editing. Escape or an outside click
-    dismisses the preview. Printing was cut.
-  - Done in 0.13.0: Double-click or Edit opens the event in a side panel. Full view uses the
-    calendar workspace and returns to the same draft. The editor adds an IANA time-zone field,
-    visibility with a hint, calendar colour or a swatch, calendar-default reminders, linked
-    attachments and a Duplicate footer action. Custom colour entry and managed file uploads
-    remain outside this change.
+- **Calendar and task editors.** The main editors shipped (event editor #41 in 0.13.0; task panel
+  `src/ui/task_panel.rs`); the owner accepted on 2026-12-18 that the task panel saves each change at once
+  (no Cancel/Save). Still open:
   - Later: Verify the default-reminder source. The editor shows the calendar's current defaults.
     The local scheduler still uses the server's stored copy for events using calendar defaults
     when one exists. Changing that precedence needs verification of Stalwart's acknowledgement
     and default-alert IDs.
-  - *Task, edit:* side panel only, no full view. Fields: title, description, add subtask, due date
-    with "Include time", recurrence, priority, status, reminder; Delete, Cancel, Save.
-  - *Task row right-click menu (done in 0.12.0, #29):* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
-    (Del).
   - Later: Normalize surrounding whitespace in guest names and rebase one-off guest overrides when splitting a series.
   - Later: Preserve the intended instant when moving or duplicating an event in the repeated hour at the end of daylight saving time.
   - Later: Verify which saved occurrence or series should supply the copy when Duplicate first saves a recurring event.
@@ -224,21 +216,10 @@ planned, or delete it:
   with the toolkit's own Markdown renderer (markdown-shared-rs `mdshared-md-render` /
   `mdshared-md-engine`, as mdview uses) instead of as plain text or in the web view
   (`files_preview.rs` already has `Kind::Markdown`).
-- **Image paste.** Pasting an image (screenshot or copied picture) into the composer puts it in
-  the message as an inline image. Part of the Rich composer item (Open 1, [N-004, G-058]); the
-  owner asked for it on 2026-12-11.
 - Done in 0.12.0 (#30): **New mail scrolls into view.** Going back to a folder that has new mail leaves the list
   scrolled where it was, so the new message stays hidden above. When new mail arrives in a folder
   that is scrolled down (or on returning to it), scroll to the top, or at least show a
   "new mail" pill that jumps there.
-- **Window stops drawing after Send (Windows, seen on a pre-0.11 test build).** After sending, the
-  window froze on its last frame: the "Message sent. Undo 4 s" toast's countdown stopped, the
-  reader showed its grey skeleton bars, and Windows did not mark the window as not responding (so
-  the message loop ran; only drawing stopped). No hang or crash report was logged for it. Suspect
-  the reader's page hold or the layer frame hold (`win_layer.rs` `hold_layers`) not releasing
-  while the composer closes and the undo toast animates; the review fixes added a page-hold wake
-  (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
-  (`procdump -ma <pid>`) to see the UI thread.
 - Done in 0.13.0: **AI panel toggle needs two clicks after another page.** The rail and reader
   drawer buttons use the panel's open state, so the first click closes it after returning to Mail.
 - Done in 0.13.0: **Smarter completion and name-aware spell check (owner, 2026-12-11).**
@@ -395,7 +376,8 @@ planned, or delete it:
 
 ## Later (0.18.0 release run, 2026-12-17)
 
-- `tests/windows_shell.rs`: in the release run's Windows job (50127497774) four switching tests (`a_waiting_open_*` and `a_waiting_unread_message_is_not_marked_by_go_to_keys_nor_after_u`) stopped at "WebView2 did not finish starting", and `detached_compact_composer_at_minimum_size_keeps_send_note_and_more` read `dialog` as null where "Schedule send" was expected. All passed on PR CI and main's CI, so runner timing is suspected, not proven (not reproduced). The composer test presses Down and Enter in the More menu and reads `dialog` once, without checking which row Down highlighted; checking the highlighted row first (or waiting for the dialog) would tell a slow runner from a real regression.
+- `tests/windows_shell.rs` (found and fixed in #137): in main CI 50127492216 and release run 50127497774, four switching tests (`a_waiting_open_*` and `a_waiting_unread_message_is_not_marked_by_go_to_keys_nor_after_u`) stopped at "WebView2 did not finish starting" (the 15 s `Timer::WebStart`). Those were the binary's first four tests by name, started together on a fresh runner, where WebView2's first start takes most of the 15 s. The same four took 15 to 20 s in the main and PR runs that passed, against 5.7 s locally (also with the process tree held to 4 CPUs). Each test had its own WebView2 folder (its own `LOCALAPPDATA` and profile), and `MDMAIL_DEMO_PREP_DELAY_MS` was not the cause (`reader_j_and_k_count_from_the_waiting_message` sets it and passed later in both runs). The binary now starts one page alone before any test's demo (`warm_up_webview2`, its time in the test output). `detached_compact_composer_at_minimum_size_keeps_send_note_and_more` (dialog null in the release run only) is still unexplained, since its menu path is synchronous; it now reads the row Down lit (`menu_lit`), steps on from a row the screen's real pointer lit, and waits for the dialog, so a failure shows which row was lit.
+- **A cold start can leave a whole session without HTML mail (Windows).** The same slow first start can happen to a user after a boot (slow disk, antivirus scanning the runtime): when the controller is not ready in 15 s, `reader_web_start_failed` sets `rx.web_error`, and `web_ok` never tries again, so every message shows as text until mdmail restarts. Try again on the next open (or once after a longer wait) instead of giving up for the session; the 15 s itself can stay.
 - Settings window tests look for drawn text by colour with a 40-level tolerance. On Windows and Linux the RGB subpixel (ClearType) fringes of black text include pixels that close to the accent, so a band that misses its target can still pass there and fail only on macOS, which draws greyscale (how `a_filter_warning_wraps_with_its_fix_under_it` failed on macOS from #129 until it was fixed). Checks that look for accent ink should keep their band inside the control or banner that holds it.
 
 ## Later (0.18, WebView dark fix #127 follow-ups, 2026-12-17)
