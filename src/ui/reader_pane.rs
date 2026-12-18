@@ -1984,15 +1984,25 @@ pub fn fold_text(text: &str) -> Option<usize> {
 /// element, so it needs no script): Gmail's `gmail_quote`, a `blockquote type="cite"` (Apple,
 /// Thunderbird, with its attribution above it) and Outlook's `divRplyFwdMsg` block with what
 /// follows it. A forward is left as it is, and so is a message with nothing before its quote.
-/// `html` is the sanitised body.
+/// `html` is the sanitised body. Open, the toggle reads "Hide quoted text" (as the card pill,
+/// `quote_pill`, does) and a second click folds the quote again; its label follows the
+/// `details` element's `open` state through CSS, so it still needs no script, in either engine.
 pub fn fold_html(html: &str) -> String {
     match fold_range(html) {
-        Some((a, b)) => format!(
-            "{}<details style=\"margin:10px 0\"><summary aria-label=\"Show quoted text\" title=\"Show quoted text\" style=\"display:inline-block;cursor:pointer;padding:0 10px;line-height:18px;border-radius:10px;opacity:.7;font-size:12px;user-select:none\">\u{2022}\u{2022}\u{2022}  Show quoted text</summary>{}</details>{}",
-            &html[..a], &html[a..b], &html[b..]),
+        Some((a, b)) => format!("{}<details class=\"mdq-fold\" style=\"margin:10px 0\">{QUOTE_SUMMARY}{}</details>{}", &html[..a], &html[a..b], &html[b..]),
         None => html.to_string(),
     }
 }
+
+/// The fold's toggle: "•••  Show quoted text" closed, "•••  Hide quoted text" open. The hover
+/// fill stands in for the card pill's (a neutral tint, as the body's own background can be any
+/// colour). The hidden label is `display:none`, so the accessible name is the visible one, and
+/// `summary` reports its expanded state itself.
+const QUOTE_SUMMARY: &str = "<summary style=\"display:inline-block;cursor:pointer;padding:0 10px;line-height:18px;border-radius:10px;opacity:.7;font-size:12px;user-select:none\">\
+<style>details.mdq-fold>summary::-webkit-details-marker{display:none}\
+details.mdq-fold>summary:hover{opacity:1!important;background:rgba(128,128,128,.18)!important}\
+details.mdq-fold[open]>summary>.mdq-show,details.mdq-fold:not([open])>summary>.mdq-hide{display:none!important}</style>\
+<span class=\"mdq-show\">\u{2022}\u{2022}\u{2022}  Show quoted text</span><span class=\"mdq-hide\">\u{2022}\u{2022}\u{2022}  Hide quoted text</span></summary>";
 
 /// The byte range `fold_html` folds.
 fn fold_range(html: &str) -> Option<(usize, usize)> {
@@ -4401,6 +4411,24 @@ mod tests {
         let only = "<div class=\"gmail_quote\"><blockquote type=\"cite\">q</blockquote></div>";
         assert_eq!(fold_html(only), only);
         assert_eq!(fold_html("<p>plain</p>"), "<p>plain</p>");
+    }
+
+    /// The HTML fold's toggle shows its state: "Show quoted text" closed, "Hide quoted text" open
+    /// (the card pill's wording), switched by the `details` element's own `open`, so a second
+    /// click folds the quote again; the static label no longer names it whatever its state.
+    #[test]
+    fn the_html_fold_toggle_reads_hide_when_open() {
+        let f = fold_html("<p>Yes</p><div>On Mon, Ada wrote:</div><blockquote type=\"cite\"><p>q</p></blockquote>");
+        assert!(f.contains("<details class=\"mdq-fold\""), "{f}");
+        assert!(!f.contains("<details open") && !f.contains("aria-label=\"Show quoted text\""), "starts folded, no fixed name: {f}");
+        let summary = &f[f.find("<summary").unwrap()..f.find("</summary>").unwrap()];
+        assert!(summary.contains("<span class=\"mdq-show\">\u{2022}\u{2022}\u{2022}  Show quoted text</span>"), "{summary}");
+        assert!(summary.contains("<span class=\"mdq-hide\">\u{2022}\u{2022}\u{2022}  Hide quoted text</span>"), "{summary}");
+        // closed shows only "Show", open only "Hide"
+        assert!(summary.contains("details.mdq-fold[open]>summary>.mdq-show"), "{summary}");
+        assert!(summary.contains("details.mdq-fold:not([open])>summary>.mdq-hide{display:none"), "{summary}");
+        assert!(summary.contains("summary:hover{"), "the toggle answers the pointer: {summary}");
+        assert_eq!(f.matches("<details").count(), 1);
     }
 
     /// Outlook's own markup (made-up bodies): its head style is not text, a divRplyFwdMsg that holds
