@@ -257,6 +257,7 @@ impl Shell {
         #[cfg(windows)]
         if self.rx.web_start.take().is_some() {
             self.timers.cancel(Timer::WebStart);
+            self.status.clear_answered(super::reading::SLOW_WEB_START, 0);
             changed = true;
         }
         if self.web.as_ref().is_some_and(|w| !w.is_servo()) {

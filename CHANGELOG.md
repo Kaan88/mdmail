@@ -5,6 +5,10 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+- Mail (Windows): a slow first start of the HTML view, as after booting with a slow disk or a virus scan, no longer leaves every mail as plain text until mdmail restarts. Messages show as text while it starts, the status line says it is slow to start, and the open message switches to its formatted view as soon as it is ready. A start that never finishes (two minutes) is tried again when you open the next message; only after three such starts does mdmail stay with plain text for the session.
+
 ## 0.18.1 — 2026-12-18
 
 Switching between messages you've opened no longer flashes an empty body; every Settings page now looks and works the same way, from New and Edit to deleting and saving; mail stays light in the light theme; and wide mails stay inside their card.

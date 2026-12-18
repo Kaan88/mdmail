@@ -178,6 +178,95 @@ fn reader_answers_and_switches_messages_during_slow_webview_startup() {
     }
 }
 
+/// A WebView2 start slower than `Timer::WebStart` (shortened here by
+/// `MDMAIL_DEMO_WEBVIEW_START_WAIT_MS`) is not a failure (#137 review): the message shows as text,
+/// the status line says the view is slow, and the page takes over when the view is ready.
+#[test]
+fn a_webview_start_slower_than_its_timer_still_shows_the_page_when_ready() {
+    let scratch = Scratch::new("slow-web-ready");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[
+        ("MDMAIL_WEBVIEW", "layers"),
+        ("MDMAIL_DEMO_WEBVIEW_START_DELAY_MS", "4000"),
+        ("MDMAIL_DEMO_WEBVIEW_START_WAIT_MS", "1500"),
+    ]);
+    let json = |io: &mut BufReader<TcpStream>, line: &str| -> Value { serde_json::from_str(&command(io, line)).unwrap() };
+    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let slow = loop {
+        let r = json(&mut io, "reader");
+        if r["web"]["start_waits"].as_u64().unwrap() >= 1 { break r; }
+        assert!(Instant::now() < deadline, "the start timer never ran out: {r}");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    if slow["web"]["starting"].is_null() {
+        // the view was ready just as the timer ran out
+        assert_eq!(slow["web"]["made"], true, "{slow}");
+    } else {
+        assert_eq!(slow["web"]["starting"], 0, "the start goes on: {slow}");
+        assert!(slow["web"]["error"].is_null(), "a slow start is not a failure: {slow}");
+        assert_eq!(slow["shown"], "ready", "the message shows (as text) meanwhile: {slow}");
+        let status = json(&mut io, "shell")["status"].as_str().unwrap_or("").to_string();
+        assert!(status.contains("slow to start"), "{status}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let ready = loop {
+        let r = json(&mut io, "reader");
+        if r["web"]["starting"].is_null() { break r; }
+        assert!(Instant::now() < deadline, "WebView2 startup never settled: {r}");
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert_eq!(ready["web"]["made"], true, "{ready}");
+    assert!(ready["web"]["error"].is_null(), "{ready}");
+    assert_eq!(ready["web"]["start_dropped"], 0, "{ready}");
+    assert_eq!(ready["id"], "a0-inbox-m3");
+    assert_eq!(ready["html"], true, "the open message switched to its page: {ready}");
+    let status = json(&mut io, "shell")["status"].as_str().unwrap_or("").to_string();
+    assert!(!status.contains("slow to start"), "the slow line goes with the view ready: {status}");
+}
+
+/// A start that never finishes is dropped, and the next message opened starts the view again;
+/// only the last of those turns the HTML view off for the session.
+#[test]
+fn a_webview_start_that_never_finishes_is_tried_again_before_the_view_turns_off() {
+    let scratch = Scratch::new("slow-web-retry");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[
+        ("MDMAIL_WEBVIEW", "layers"),
+        // longer than the 8 waits of 150 ms each: every start is dropped
+        ("MDMAIL_DEMO_WEBVIEW_START_DELAY_MS", "12000"),
+        ("MDMAIL_DEMO_WEBVIEW_START_WAIT_MS", "150"),
+    ]);
+    let reader = |io: &mut BufReader<TcpStream>| -> Value { serde_json::from_str(&command(io, "reader")).unwrap() };
+    let settled = |io: &mut BufReader<TcpStream>| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = reader(io);
+            if r["web"]["starting"].is_null() { return r; }
+            assert!(Instant::now() < deadline, "the start was never given up: {r}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let ids = ["a0-inbox-m3", "a0-inbox-m1"];
+    for tries in 1..=2u64 {
+        assert!(command(&mut io, &format!("open {}", ids[tries as usize % 2])).starts_with("ok "));
+        assert_eq!(reader(&mut io)["web"]["starting"], 0, "the view starts (again) with the open");
+        let r = settled(&mut io);
+        assert_eq!(r["web"]["start_dropped"], tries, "{r}");
+        assert!(r["web"]["error"].is_null(), "a dropped start leaves the view to the next open: {r}");
+        assert_eq!(r["web"]["made"], false, "{r}");
+        assert_eq!(r["shown"], "ready", "{r}");
+    }
+    assert!(command(&mut io, "open a0-inbox-m1").starts_with("ok "));
+    assert_eq!(reader(&mut io)["web"]["starting"], 0, "the third start");
+    let r = settled(&mut io);
+    assert!(r["web"]["error"].as_str().is_some_and(|e| e.contains("did not finish")), "{r}");
+    assert_eq!(r["shown"], "ready", "the message shows as text: {r}");
+    // no fourth start: the text stays for the session
+    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+    let r = reader(&mut io);
+    assert!(r["web"]["starting"].is_null(), "{r}");
+    assert_eq!(r["web"]["made"], false, "{r}");
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {

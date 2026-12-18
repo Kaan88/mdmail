@@ -497,6 +497,12 @@ pub struct Rx {
     pub web_error: Option<String>,
     #[cfg(windows)]
     pub(super) web_start: Option<(u32, webview::win_layer::LayerStartup)>,
+    /// How many times `Timer::WebStart` ran out while the current start went on, and how many
+    /// starts were given up for being slow (`slow_web_start`): a slow start is not a failure.
+    #[cfg(windows)]
+    pub(super) web_start_waits: u32,
+    #[cfg(windows)]
+    pub(super) web_start_dropped: u32,
     /// The next show of this message keeps its links off (a reload, an attached .eml).
     pub carry: Option<String>,
     /// Banners closed for the open message.
@@ -860,7 +866,8 @@ impl Shell {
         match win_layer::LayerStartup::start(cx, bg) {
             Ok(startup) => {
                 self.rx.web_start = Some((tag, startup));
-                self.timers.arm(Timer::WebStart, cx.now());
+                self.rx.web_start_waits = 0;
+                self.timers.arm_in(Timer::WebStart, cx.now(), web_start_wait());
             }
             Err(error) => self.reader_web_start_failed(tag, error),
         }
@@ -879,6 +886,10 @@ impl Shell {
         };
         self.rx.web_start = None;
         self.timers.cancel(Timer::WebStart);
+        if result.is_ok() {
+            // a start that was slow said so: that line goes once the view is there
+            self.status.clear_answered(SLOW_WEB_START, 0);
+        }
         match result {
             Ok(web) if tag == 0 => {
                 self.rx.web_gen = web.reader_gen();
@@ -893,11 +904,37 @@ impl Shell {
         self.reader_resume_html(cx);
     }
 
+    /// `Timer::WebStart` ran out: WebView2 has not finished starting. A slow start (a cold boot,
+    /// a slow disk, antivirus reading the runtime) is waited for while the message shows as text,
+    /// and the page takes over when it is ready (`reader_web_start_wake`). A start that never
+    /// finishes is given up and tried again with the next message opened; only after
+    /// `WEB_START_TRIES` such starts does the text stay for the session.
     #[cfg(windows)]
     pub(super) fn reader_web_start_timeout(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Some((tag, _)) = self.rx.web_start.take() {
-            self.reader_web_start_failed(tag, "WebView2 did not finish starting.".into());
-            self.reader_resume_html(cx);
+        let Some((tag, _)) = self.rx.web_start.as_ref() else { return };
+        let tag = *tag;
+        self.rx.web_start_waits += 1;
+        match slow_web_start(self.rx.web_start_waits, self.rx.web_start_dropped) {
+            SlowWebStart::Wait => {
+                webview::win_layer::trace_start("slow", &format!("still starting after {} waits", self.rx.web_start_waits));
+                if self.rx.web_start_waits == 1 && tag == 0 {
+                    self.status = "The HTML view is slow to start. Messages show as text until it is ready."
+                        .as_info().tied(SLOW_WEB_START, 0);
+                }
+                self.timers.arm_in(Timer::WebStart, cx.now(), web_start_wait());
+            }
+            SlowWebStart::Drop => {
+                webview::win_layer::trace_start("dropped", "not ready; tried again with the next message");
+                self.rx.web_start = None;
+                self.rx.web_start_dropped += 1;
+                cx.request_redraw_all();
+            }
+            SlowWebStart::Fail => {
+                self.rx.web_start = None;
+                self.status.clear_answered(SLOW_WEB_START, 0);
+                self.reader_web_start_failed(tag, "WebView2 did not finish starting.".into());
+                self.reader_resume_html(cx);
+            }
         }
     }
 
@@ -4333,6 +4370,10 @@ impl Shell {
         let web_starting = self.rx.web_start.as_ref().map(|(tag, _)| *tag);
         #[cfg(not(windows))]
         let web_starting = Option::<u32>::None;
+        #[cfg(windows)]
+        let start_slow = [self.rx.web_start_waits, self.rx.web_start_dropped];
+        #[cfg(not(windows))]
+        let start_slow = [0u32, 0];
         let state = json!({
             "id": self.reader.guard.current(),
             "shown": match &self.reader.shown { rp::Shown::Ready => "ready".to_string(), rp::Shown::Loading => "loading".into(), rp::Shown::Failed(e) => format!("failed: {e}"), rp::Shown::Empty => "empty".into(), rp::Shown::Many(n) => format!("{n} selected") },
@@ -4345,7 +4386,7 @@ impl Shell {
                 "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "cover_captures": self.rx.cover_captures, "focus": self.rx.web_focus,
                 "cover": { "scrim": self.rx.web_cover.scrim, "rects": self.rx.web_cover.rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>(), "cards": self.reader.covered_cards },
                 "layers": self.layers_probe(),
-                "starting": web_starting,
+                "starting": web_starting, "start_waits": start_slow[0], "start_dropped": start_slow[1],
             },
             "remote": st.map(|s| s.1), "images": st.map(|s| s.2), "links_off": st.map(|s| s.3),
             "banners": self.reader.banners.iter().map(|b| json!({"key": b.key, "severity": format!("{:?}", b.severity), "title": b.title, "message": b.message,
@@ -4810,6 +4851,63 @@ mod menu_target_tests {
 /// The status line when the HTML view could not be made: a warning that names the failure (the
 /// reader only says there is no HTML view and shows the text).
 fn web_start_failed(why: &str) -> Status { format!("The HTML view could not start: {why}").as_warning() }
+
+/// The status tie of "the HTML view is slow to start" (it goes when the view is ready).
+#[cfg(windows)]
+pub(super) const SLOW_WEB_START: &str = "web-start";
+/// How many `Timer::WebStart` waits (15 s each) one start is given before it is dropped, and how
+/// many dropped starts turn the HTML view off for the session.
+#[cfg(any(windows, test))]
+const WEB_START_WAITS: u32 = 8;
+#[cfg(any(windows, test))]
+const WEB_START_TRIES: u32 = 3;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum SlowWebStart {
+    /// Keep waiting for this start (the message shows as text).
+    Wait,
+    /// Give this start up; the next message opened starts the view again.
+    Drop,
+    /// Give up for the session: the messages show as text until mdmail restarts.
+    Fail,
+}
+
+/// What a start does when `Timer::WebStart` runs out for the `waits`th time, `dropped` starts
+/// having been given up before it.
+#[cfg(any(windows, test))]
+fn slow_web_start(waits: u32, dropped: u32) -> SlowWebStart {
+    if waits < WEB_START_WAITS { SlowWebStart::Wait }
+    else if dropped + 1 < WEB_START_TRIES { SlowWebStart::Drop }
+    else { SlowWebStart::Fail }
+}
+
+/// One `Timer::WebStart` wait; the demo can shorten it (`MDMAIL_DEMO_WEBVIEW_START_WAIT_MS`) to
+/// test a slow start without waiting minutes.
+#[cfg(windows)]
+fn web_start_wait() -> std::time::Duration {
+    crate::automation::enabled().then(|| std::env::var("MDMAIL_DEMO_WEBVIEW_START_WAIT_MS").ok()).flatten()
+        .and_then(|v| v.parse::<u64>().ok()).filter(|&ms| ms > 0)
+        .map_or(Timer::WebStart.delay(), std::time::Duration::from_millis)
+}
+
+#[cfg(test)]
+mod slow_web_start_tests {
+    use super::{slow_web_start, SlowWebStart, WEB_START_TRIES, WEB_START_WAITS};
+
+    #[test]
+    fn a_slow_start_is_waited_for_then_tried_again_before_the_view_turns_off() {
+        // the first timeouts of a start only wait: a start that is slow is not a failure
+        for waits in 1..WEB_START_WAITS { assert_eq!(slow_web_start(waits, 0), SlowWebStart::Wait); }
+        // a start that never finishes is dropped, and the next one tried
+        assert_eq!(slow_web_start(WEB_START_WAITS, 0), SlowWebStart::Drop);
+        for dropped in 0..WEB_START_TRIES - 1 { assert_eq!(slow_web_start(WEB_START_WAITS, dropped), SlowWebStart::Drop); }
+        // a later start still waits as long
+        assert_eq!(slow_web_start(1, WEB_START_TRIES - 1), SlowWebStart::Wait);
+        // the last start's end turns the view off for the session
+        assert_eq!(slow_web_start(WEB_START_WAITS, WEB_START_TRIES - 1), SlowWebStart::Fail);
+    }
+}
 
 #[cfg(test)]
 mod web_start_failed_tests {
