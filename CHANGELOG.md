@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- AI assistant: it can now give a task a reminder, change it or take it off, when adding the task or later, and it sees the reminders a task has. As in the task editor, a task's reminder is a set time before it is due (when due, 15 minutes, a day…), so it needs a due date; without one the assistant says so instead of guessing, and clearing a task's due date takes its reminders off. Events work the same way: the assistant can set, change and remove an event's reminders (minutes before its start) and sees them, the calendar's default reminders included. Each change is shown on the card you approve, as before.
 - Mail (Windows): a slow first start of the HTML view, as after booting with a slow disk or a virus scan, no longer leaves every mail as plain text until mdmail restarts. Messages show as text while it starts, the status line says it is slow to start, and the open message switches to its formatted view as soon as it is ready. A start that never finishes (two minutes) is tried again when you open the next message; only after three such starts does mdmail stay with plain text for the session.
 - Compose window: a menu opened in a popped-out compose window keeps the row you lit with the arrow keys when another window opens or closes under a resting pointer, so Enter chooses it. Windows reports a pointer move then without the pointer moving, and the compose window now ignores such repeats, as the main window already did.
 

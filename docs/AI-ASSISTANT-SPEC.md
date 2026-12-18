@@ -1903,7 +1903,15 @@ Empty: `No tasks.`
 
 **Item shape** (`aiCalendar convertItem`): `{id, calendarId, calendarName, title, location?,
 description? (2000 chars), kind: "task" | "event", start, due?, completed (tasks), end, allDay
-(events), recurring?}`. Dates: all-day → `YYYY-MM-DD`; else ISO UTC.
+(events), recurring?, reminders?, otherReminders?}`. Dates: all-day → `YYYY-MM-DD`; else ISO UTC.
+
+mdmail addition (not in Bulwark): `reminders` is a list of whole minutes before an event's start
+or a task's due time (display alerts at an offset; an event using its calendar's defaults shows
+those); `otherReminders` counts alerts in another form (a set time, email, after the anchor, from a
+task's start). `create_event`, `create_task` and `update_calendar_item` take `reminders` (minutes;
+`[]` none); on an update it replaces all of the item's reminders and keeps the id of one that stays.
+Task reminders are relative to `due` (`relativeTo: end`, `-PT{n}M`, as the task editor writes
+them), so a task without a due date refuses one, and clearing `due` removes them.
 
 ```js
   {

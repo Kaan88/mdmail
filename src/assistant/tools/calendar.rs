@@ -14,6 +14,17 @@ const NO_CALENDAR: &str = "There is no calendar that can take this. Turn on or a
 const UNCONFIRMED: &str = "The calendar didn't confirm this change. Tell the user briefly to check before repeating it.";
 
 pub(super) const TASKS_OFF: &str = "Calendar Tasks is switched off in Settings.";
+/// A task's reminder is relative to its due date, as in the task editor (which offers a reminder
+/// only with one): without a due date there is nothing for it to fire from.
+pub(super) const TASK_NEEDS_DUE: &str = "A task reminder fires a set time before the task is due, so the task needs a due date first. Give due as well, or ask the user when it is due.";
+const MAX_REMINDERS: usize = 10;
+/// The longest lead a reminder can have: a year (366 days) in minutes.
+const MAX_REMINDER_MINUTES: i64 = 366 * 1440;
+
+const EVENT_REMINDERS: &str = "Reminders as whole minutes before the start, for example [15] or [0, 1440] (0 = at the start, 60 = an hour before, 1440 = a day before). Give [] for none.";
+const TASK_REMINDERS: &str = "Reminders as whole minutes before the due time, for example [15] or [0, 1440] (0 = when due, 60 = an hour before, 1440 = a day before). Needs due. Give [] for none.";
+const UPDATE_REMINDERS: &str = "Replace all reminders of the item with these, as whole minutes before an event's start or a task's due time (0 = at that time, 1440 = a day before); [] removes them all; leave out to keep them. A task needs a due date to have a reminder.";
+const UPDATE_EVENT_REMINDERS: &str = "Replace all reminders of the event with these, as whole minutes before its start (0 = at the start, 1440 = a day before); [] removes them all; leave out to keep them.";
 
 pub(super) fn task_only_tool(name: &str) -> bool { matches!(name, "list_tasks" | "create_task") }
 
@@ -21,10 +32,11 @@ pub(super) fn describe_event_only(def: &mut crate::assistant::ToolDef) {
     match def.name.as_str() {
         "list_calendars" => def.description = "List event calendars.".into(),
         "update_calendar_item" => {
-            def.description = "Change an event by id. Changes to a recurring event affect the entire series.".into();
+            def.description = "Change an event by id, including its reminders. Changes to a recurring event affect the entire series.".into();
             if let Some(properties) = def.parameters["properties"].as_object_mut() {
                 properties.remove("due");
                 properties.remove("completed");
+                properties.insert("reminders".into(), reminders_param(UPDATE_EVENT_REMINDERS));
             }
         }
         "delete_calendar_item" => def.description = "Delete an event by id. A recurring event deletes the whole series. The user is always asked first.".into(),
@@ -48,22 +60,23 @@ pub(super) fn tools() -> Vec<Tool> {
     };
     vec![
         read("list_calendars", "List calendars and whether they take events or tasks.", obj(json!({}), &[]), list),
-        read("list_events", "List calendar events between two ISO 8601 dates or times, defaulting to the next 7 days.",
+        read("list_events", "List calendar events between two ISO 8601 dates or times, defaulting to the next 7 days. Each event lists its reminders as minutes before its start.",
             obj(json!({"from": p(), "to": p(), "calendar": p(), "text": str_("Match title, place or notes.")}), &[]), events),
-        read("list_tasks", "List tasks (to-dos) with ids.",
+        read("list_tasks", "List tasks (to-dos) with ids. Each task lists its reminders as minutes before its due time.",
             obj(json!({"includeCompleted": bool_("")}), &[]), tasks),
         Tool {
             details: Some(|a| a["description"].as_str().filter(|text| !text.is_empty()).map(str::to_owned)),
-            ..action("create_event", "Add an event using ISO 8601 local times, or dates with allDay true.",
+            ..action("create_event", "Add an event using ISO 8601 local times, or dates with allDay true, optionally with reminders.",
             obj(json!({"title": p(), "start": p(), "end": p(), "allDay": bool_(""), "location": p(),
-                "description": p(), "calendar": p()}), &["title", "start"]), Risk::Change, describe_event, create)
+                "description": p(), "calendar": p(), "reminders": reminders_param(EVENT_REMINDERS)}), &["title", "start"]), Risk::Change, describe_event, create)
         },
-        action("create_task", "Add a task, optionally with a due date or time in ISO 8601.",
-            obj(json!({"title": p(), "due": p(), "description": p(), "calendar": p()}), &["title"]),
+        action("create_task", "Add a task, optionally with a due date or time in ISO 8601 and reminders before it is due.",
+            obj(json!({"title": p(), "due": p(), "description": p(), "calendar": p(), "reminders": reminders_param(TASK_REMINDERS)}), &["title"]),
             Risk::Change, describe_task, create),
-        action("update_calendar_item", "Change an event or task by id. Changes to a recurring event affect the entire series.",
+        action("update_calendar_item", "Change an event or task by id, including its reminders. Changes to a recurring event affect the entire series.",
             obj(json!({"id": p(), "calendar": p(), "title": p(), "start": p(), "end": p(), "allDay": bool_(""),
-                "due": p(), "location": p(), "description": p(), "completed": bool_("")}), &["id"]),
+                "due": p(), "location": p(), "description": p(), "completed": bool_(""),
+                "reminders": reminders_param(UPDATE_REMINDERS)}), &["id"]),
             Risk::Change, describe_update, update),
         Tool {
             confirm_label: Some(|_| Some("Delete".into())),
@@ -195,7 +208,115 @@ fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occu
     } else {
         row["allDay"] = json!(all_day);
     }
+    let (minutes, other) = reminders_of(e, calendar);
+    if !minutes.is_empty() { row["reminders"] = json!(minutes); }
+    if other > 0 { row["otherReminders"] = json!(other); }
     row
+}
+
+// ---------------- reminders ----------------
+
+fn reminders_param(description: &str) -> Value {
+    json!({"type": "array", "items": {"type": "integer"},"description": description})
+}
+
+/// The minutes before its anchor (an event's start, a task's due time) of a reminder the tools
+/// write themselves: a notification at an offset. None for the rest (a set time, an email, one
+/// after the anchor, or one from a task's start), which the tools count but don't spell out.
+fn reminder_minutes(alert: &Value, e: &Value) -> Option<i64> {
+    let trigger = &alert["trigger"];
+    if trigger["@type"].as_str().unwrap_or("OffsetTrigger") != "OffsetTrigger" { return None; }
+    if alert["action"].as_str().unwrap_or("display") != "display" { return None; }
+    // as the task editor reads them: from the due date, or from a start the task does not have
+    let anchored = if cal::is_task(e) {
+        e["due"].is_string() && (trigger["relativeTo"] == "end" || !e["start"].is_string())
+    } else { trigger["relativeTo"] != "end" };
+    if !anchored { return None; }
+    let ms = crate::reminders::offset_ms(trigger["offset"].as_str()?)?;
+    (ms <= 0 && ms % 60_000 == 0).then_some(-ms / 60_000)
+}
+
+/// An item's reminders as minutes before (smallest first), and how many others it has. An event
+/// that uses its calendar's default reminders shows those, as they are the ones that fire.
+fn reminders_of(e: &Value, calendar: &Value) -> (Vec<i64>, usize) {
+    let alerts = if cal::is_task(e) { Some(e["alerts"].clone()) } else { crate::reminders::effective_alerts(e, Some(calendar)) };
+    let mut minutes = vec![];
+    let mut other = 0;
+    for a in alerts.as_ref().and_then(Value::as_object).into_iter().flat_map(|m| m.values()) {
+        match reminder_minutes(a, e) { Some(m) => minutes.push(m), None => other += 1 }
+    }
+    minutes.sort_unstable();
+    (minutes, other)
+}
+
+/// The `reminders` asked for: None when left out, else whole minutes, without repeats.
+fn requested_reminders(a: &Value) -> Result<Option<Vec<i64>>, String> {
+    let bad = || "Give reminders as a list of whole minutes before, such as [15] or [0, 1440].".to_string();
+    let Some(list) = a.get("reminders").filter(|v| !v.is_null()) else { return Ok(None) };
+    let mut out = vec![];
+    for v in list.as_array().ok_or_else(bad)? {
+        let m = v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)).ok_or_else(bad)?;
+        if m < 0 { return Err("A reminder can't come after the start or due time: give minutes before (0 or more).".into()); }
+        if m > MAX_REMINDER_MINUTES { return Err("A reminder can be at most 366 days (527040 minutes) before.".into()); }
+        if !out.contains(&m) { out.push(m); }
+    }
+    if out.len() > MAX_REMINDERS { return Err(format!("Give at most {MAX_REMINDERS} reminders.")); }
+    out.sort_unstable();
+    Ok(Some(out))
+}
+
+/// How a list of reminders reads in the card the user approves.
+fn reminders_text(minutes: &[i64], task: bool) -> String {
+    if minutes.is_empty() { return "none".into(); }
+    let one = |m: i64| {
+        let (n, unit) = if m == 0 { return if task { "when due".to_string() } else { "at the start".to_string() } }
+            else if m % 1440 == 0 { (m / 1440, "day") } else if m % 60 == 0 { (m / 60, "hour") } else { (m, "minute") };
+        format!("{n} {unit}{} before", if n == 1 { "" } else { "s" })
+    };
+    minutes.iter().map(|m| one(*m)).collect::<Vec<_>>().join(", ")
+}
+
+/// A new reminder as the editors write it: a notification before an event's start (the event
+/// editor's units) or before a task's due time (the task editor's `-PT{n}M`, relative to `end`).
+fn new_alert(minutes: i64, task: bool) -> Value {
+    let offset = if minutes == 0 { "PT0S".to_string() }
+        else if task { format!("-PT{minutes}M") }
+        else if minutes % 1440 == 0 { format!("-P{}D", minutes / 1440) }
+        else if minutes % 60 == 0 { format!("-PT{}H", minutes / 60) }
+        else { format!("-PT{minutes}M") };
+    json!({"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": offset, "relativeTo": if task { "end" } else { "start" }}, "action": "display"})
+}
+
+/// The fields that give item `e` (as it will be after the change; None for a new one) exactly the
+/// reminders `minutes`. A reminder it already has keeps its alert and id; new ones get ids that are
+/// not the calendar's default-alert ids (Stalwart drops alerts under those), and an item that used
+/// its calendar's defaults leaves them, as in the editors.
+fn alerts_patch(e: Option<&Value>, minutes: &[i64], task: bool, calendar: &Value) -> Map<String, Value> {
+    let own = e.and_then(|e| e["alerts"].as_object()).cloned().unwrap_or_default();
+    let uses_defaults = e.is_some_and(|e| e["useDefaultAlerts"] == true);
+    let mut kept = Map::new();
+    let mut added = vec![];
+    for &m in minutes {
+        let same = own.iter().find(|(id, a)| !kept.contains_key(id.as_str()) && e.is_some_and(|e| reminder_minutes(a, e) == Some(m)));
+        match same {
+            Some((id, a)) => { kept.insert(id.clone(), a.clone()); }
+            None => added.push(new_alert(m, task)),
+        }
+    }
+    let mut taken: Vec<String> = own.keys().cloned().collect();
+    taken.extend(crate::cal_editor::reserved_alert_ids(std::slice::from_ref(calendar), str_arg(calendar, "id"), None));
+    let alerts = if uses_defaults {
+        crate::reminders::with_own_ids(kept.into_iter().map(|(_, a)| a).chain(added).collect(), &taken)
+    } else {
+        let mut m = kept;
+        m.extend(crate::reminders::with_own_ids(added, &taken));
+        m
+    };
+    let mut patch = Map::new();
+    if e.is_none() || uses_defaults { patch.insert("useDefaultAlerts".into(), json!(false)); }
+    if !alerts.is_empty() { patch.insert("alerts".into(), Value::Object(alerts)); }
+    else if e.is_some() { patch.insert("alerts".into(), Value::Null); }
+    patch
 }
 
 fn in_calendar(e: &Value, c: &Value) -> bool { e["calendarIds"][str_arg(c, "id")] == true }
@@ -296,7 +417,11 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
     let mut e = json!({"@type": if task { "Task" } else { "Event" }, "title": title, "uid": cal::new_uid(),
         "calendarIds": {str_arg(&c, "id"): true}});
     if let Some(d) = a["description"].as_str() { e["description"] = json!(d); }
-    let desc = if task {
+    let reminders = requested_reminders(a)?;
+    if task && reminders.as_ref().is_some_and(|r| !r.is_empty()) && str_arg(a, "due").trim().is_empty() {
+        return Err(TASK_NEEDS_DUE.into());
+    }
+    let mut desc = if task {
         let due = str_arg(a, "due");
         e["progress"] = json!("needs-action");
         if !due.is_empty() {
@@ -321,6 +446,10 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         let place = if place.is_empty() { String::new() } else { format!(" at {place}") };
         format!("Add event “{title}” in {label} on {start} – {end}{place}")
     };
+    if let Some(minutes) = reminders {
+        if let Some(fields) = e.as_object_mut() { fields.extend(alerts_patch(None, &minutes, task, &c)); }
+        desc.push_str(&format!(", reminders: {}", reminders_text(&minutes, task)));
+    }
     a["_target"] = records::pin(&t);
     a["_calendar"] = c;
     a["_set"] = json!({"create": {"n": e}});
@@ -341,7 +470,7 @@ fn lookup(ctx: &Ctx, id: &str, spec: &str) -> Result<(Target, Value, Value, Valu
     found.ok_or_else(|| format!("No event or task with id {id}."))
 }
 
-fn edit_fields(a: &Value, e: &Value, user: Tz) -> Result<Map<String, Value>, String> {
+fn edit_fields(a: &Value, e: &Value, calendar: &Value, user: Tz) -> Result<Map<String, Value>, String> {
     let mut patch = Map::new();
     for key in ["title", "description"] {
         if let Some(text) = a.get(key) {
@@ -393,18 +522,41 @@ fn edit_fields(a: &Value, e: &Value, user: Tz) -> Result<Map<String, Value>, Str
             }
         }
     }
+    let task = cal::is_task(e);
+    let mut after = e.clone();
+    for (key, v) in &patch { after[key] = v.clone(); }
+    match requested_reminders(a)? {
+        Some(minutes) => {
+            if task && !minutes.is_empty() && !after["due"].is_string() { return Err(TASK_NEEDS_DUE.into()); }
+            patch.extend(alerts_patch(Some(&after), &minutes, task, calendar));
+        }
+        // the task editor takes a task's reminders off with its due date: nothing to fire from
+        None if task && patch.get("due").is_some_and(Value::is_null) && has_own_alerts(e) => {
+            patch.insert("alerts".into(), Value::Null);
+            if e["useDefaultAlerts"] == true { patch.insert("useDefaultAlerts".into(), json!(false)); }
+        }
+        None => {}
+    }
     if patch.is_empty() { return Err("Give at least one field to change.".into()); }
     Ok(patch)
 }
+
+fn has_own_alerts(e: &Value) -> bool { e["alerts"].as_object().is_some_and(|m| !m.is_empty()) }
 
 fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let (t, e, c, state) = lookup(ctx, str_arg(a, "id"), str_arg(a, "calendar").trim())?;
     require_tasks(ctx, cal::is_task(&e))?;
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
-    let patch = edit_fields(a, &e, crate::vacation::user_tz())?;
+    let patch = edit_fields(a, &e, &c, crate::vacation::user_tz())?;
     let redactor = ctx.settings.provider_redactor();
-    let changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed"].into_iter()
+    let mut changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed"].into_iter()
         .filter_map(|k| a.get(k).map(|v| format!("{k} → {}", super::cap_publication(&v.to_string(), 200, &redactor)))).collect();
+    let task = cal::is_task(&e);
+    if let Some(minutes) = requested_reminders(a)? {
+        changes.push(format!("reminders → {}", reminders_text(&minutes, task)));
+    } else if task && patch.contains_key("alerts") {
+        changes.push("reminders → none (they need a due date)".into());
+    }
     let series = if recurring(&e) { " (the whole series)" } else { "" };
     let desc = format!("Change “{}” in {}{series}: {}", str_arg(&e, "title"), str_arg(&c, "name"), changes.join(", "));
     let mut set = json!({"update": {str_arg(&e, "id"): patch}});
