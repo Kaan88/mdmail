@@ -459,8 +459,13 @@ impl Shell {
         opening.subject = str_("subject");
         let body = args["body"].as_str().unwrap_or_default();
         if !body.is_empty() {
-            let mut doc = crate::rte::model::Doc::from_text(body);
+            // a Markdown body comes as the HTML the tool showed for review
+            let mut doc = match p["bodyHtml"].as_str() {
+                Some(html) => crate::rte::model::Doc { blocks: crate::rte::html::import(html) },
+                None => crate::rte::model::Doc::from_text(body),
+            };
             if original.is_some() { doc.blocks.extend(crate::rte::doc().blocks); }
+            doc.fix();
             crate::rte::set_doc(doc);
         }
         if let Some(identity) = p["identity"].as_str() { compose::choose_identity(identity); }
@@ -477,7 +482,23 @@ impl Shell {
         self.open_composer(cx, title, raw_of, opening, true);
         if let Some(k) = self.composer.as_mut() {
             k.source_row_id = source_row;
+            // the composer's menus as the assistant set them: importance, receipts and tags
+            k.priority = p["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8;
+            k.read_receipt |= p["readReceipt"] == true;
+            k.request_dsn |= p["deliveryNotice"] == true;
+            for tag in p["keywords"].as_array().into_iter().flatten().filter_map(|t| t.as_str()) {
+                if !k.recovered_keywords.iter().any(|known| known == tag) { k.recovered_keywords.push(tag.to_owned()); }
+            }
         }
+        // a revised draft: this composer's saves and its send replace it
+        if let Some(id) = p["replacesDraft"].as_str() { compose::set_draft_id(id, crate::autosave::gen()); }
+        let parts: Vec<jmap::Attachment> = p["parts"].as_array().into_iter().flatten().map(|part| jmap::Attachment {
+            blob_id: part["blobId"].as_str().unwrap_or_default().to_owned(),
+            name: part["name"].as_str().unwrap_or("attachment").to_owned(),
+            mime: part["type"].as_str().unwrap_or("application/octet-stream").to_owned(),
+            size: part["size"].as_u64().unwrap_or(0) as usize,
+        }).filter(|a| !a.blob_id.is_empty()).collect();
+        if !parts.is_empty() { compose::add_attachments(parts); }
         Ok(())
     }
 
