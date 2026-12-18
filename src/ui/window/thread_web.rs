@@ -1293,7 +1293,11 @@ impl Shell {
     }
 
     /// Whether card pages can be made here (WebView2 exists; the reader's own view says so).
+    /// Not while WebView2 is slow to start or a slow start was given up (`slow_web_start`): the
+    /// cards show their text then, not a page's skeleton for minutes.
     fn cards_web_ok(&self, embedding: bool) -> bool {
+        #[cfg(windows)]
+        if self.rx.web_start_held || (self.rx.web_start.is_some() && self.rx.web_start_waits > 0) { return false; }
         self.rx.web_error.is_none() && self.rx.cards.error.is_none() && embedding
     }
 
@@ -1681,7 +1685,7 @@ impl Shell {
     /// show their text from then on).
     fn new_card_web(&mut self, cx: &mut Cx<'_, Msg>) -> Option<usize> {
         #[cfg(windows)]
-        if self.rx.web_start.is_some() { return None; }
+        if self.rx.web_start.is_some() || self.rx.web_start_held { return None; }
         self.rx.cards.next_tag += 1;
         let tag = self.rx.cards.next_tag;
         #[cfg(windows)]
