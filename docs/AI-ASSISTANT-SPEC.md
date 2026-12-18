@@ -1913,6 +1913,18 @@ task's start). `create_event`, `create_task` and `update_calendar_item` take `re
 Task reminders are relative to `due` (`relativeTo: end`, `-PT{n}M`, as the task editor writes
 them), so a task without a due date refuses one, and clearing `due` removes them.
 
+mdmail additions for tasks (the task editor's fields): rows also carry `status` (not started, in
+progress, completed, cancelled), `priority` (high/normal/low; absent for none), `repeat` (the
+simple frequency or the rule's summary), `steps` (`[{title, done}]`) and `parent` (the parent
+task's id). `list_tasks` filters by `calendar`, `from`/`to` (due), `text` (title, notes, steps) and
+`parent`. `create_task` takes `start`, `priority`, `status`, `repeat` + `repeatInterval`, `steps`
+and `parent` (the subtask goes in the parent's list, `relatedTo` parent). `update_calendar_item`
+takes the same plus `parent: ""` (top level) and `moveTo` (another calendar or list in the same
+account; `calendar` only finds the item). Fields of the other kind (`end`, `allDay`, `location` on a
+task; `due`, `completed`, `status`, `priority`, `repeat`, `repeatInterval`, `steps`, `parent` on an
+event) are refused, not dropped. Completing a repeating task goes through `series_progress_patch`
+(its next open occurrence), as the Tasks list does.
+
 ```js
   {
     name: "create_event",

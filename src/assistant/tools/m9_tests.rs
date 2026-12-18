@@ -180,6 +180,155 @@ fn event_reminders_use_the_same_minutes() {
     assert_eq!(patch["alerts"]["alert1"]["trigger"]["offset"], "-PT5M");
 }
 
+fn task_store() -> fake::Store {
+    reminder_store()
+        .object("a", "Calendar", json!({"id": "errands", "name": "Errands", "isTasksOnly": true, "sortOrder": 4}))
+        .object("a", "CalendarEvent", json!({"id": "trip", "@type": "Task", "uid": "u-trip", "calendarIds": {"tasks": true}, "title": "Plan trip",
+            "progress": "in-process", "priority": 1, "due": "2026-12-20T00:00:00", "showWithoutTime": true, "start": "2026-12-10T00:00:00",
+            "checklist": [{"title": "Book hotel", "done": true}, {"title": "Buy tickets", "done": false}]}))
+        .object("a", "CalendarEvent", json!({"id": "pack", "@type": "Task", "uid": "u-pack", "calendarIds": {"tasks": true}, "title": "Pack bags",
+            "progress": "needs-action", "relatedTo": {"u-trip": {"@type": "Relation", "relation": {"parent": true}}}}))
+        .object("a", "CalendarEvent", json!({"id": "milk", "@type": "Task", "uid": "u-milk", "calendarIds": {"errands": true}, "title": "Buy milk",
+            "progress": "needs-action", "due": "2026-12-02T00:00:00", "showWithoutTime": true, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "interval": 1}]}))
+}
+
+fn tasks_of(c: &Ctx, args: Value) -> Vec<Value> {
+    let out = call(c, "list_tasks", args);
+    if out == "No tasks." { return vec![]; }
+    serde_json::from_str::<Value>(&out).unwrap().as_array().unwrap().clone()
+}
+
+fn titles(rows: &[Value]) -> Vec<String> { rows.iter().map(|r| r["title"].as_str().unwrap().to_owned()).collect() }
+
+#[test]
+fn list_tasks_shows_task_fields_and_filters() {
+    let s = task_store();
+    let (c, _) = context(&s, Actions::Off, true);
+    let trip = task_row(&c, "trip");
+    assert_eq!(trip["status"], "in progress");
+    assert_eq!(trip["priority"], "high");
+    assert_eq!(trip["start"], "2026-12-10");
+    assert_eq!(trip["due"], "2026-12-20");
+    assert_eq!(trip["steps"], json!([{"title": "Book hotel", "done": true}, {"title": "Buy tickets", "done": false}]));
+    assert_eq!(task_row(&c, "pack")["parent"], "l1/a/trip");
+    assert_eq!(task_row(&c, "milk")["repeat"], "weekly");
+    assert_eq!(task_row(&c, "someday")["status"], "not started");
+    assert!(task_row(&c, "someday").get("priority").is_none());
+    assert_eq!(titles(&tasks_of(&c, json!({"calendar": "Errands"}))), ["Buy milk"]);
+    assert_eq!(titles(&tasks_of(&c, json!({"parent": "l1/a/trip"}))), ["Pack bags"]);
+    assert!(tasks_of(&c, json!({"parent": "l1/a/pack"})).is_empty());
+    assert_eq!(titles(&tasks_of(&c, json!({"from": "2026-11-30", "to": "2026-12-03"}))), ["Pay rent", "Buy milk"]);
+    assert_eq!(titles(&tasks_of(&c, json!({"text": "tickets"}))), ["Plan trip"]);
+    assert_eq!(fail(&c, "list_tasks", json!({"calendar": "Nowhere"})), "No task list called Nowhere.");
+    assert_eq!(fail(&c, "list_tasks", json!({"parent": "l1/a/missing"})), "No task with id l1/a/missing.");
+}
+
+#[test]
+fn create_task_takes_start_priority_status_repeat_steps_and_parent() {
+    let s = task_store();
+    let (c, h) = context(&s, Actions::Ask, true);
+    let out = call(&c, "create_task", json!({"title": "Report", "calendar": "Tasks", "due": "2026-12-10", "start": "2026-12-01",
+        "priority": "low", "status": "in progress", "repeat": "weekly", "repeatInterval": 2,
+        "steps": ["Draft", {"title": "Send", "done": false}]}));
+    assert!(out.starts_with("Added to Tasks"), "{out}");
+    assert_eq!(h.asked().last().unwrap().description,
+        "Add task “Report” to Tasks, due 2026-12-10, starts 2026-12-01, priority low, status in progress, repeats weekly (every 2), steps: Draft; Send");
+    let n = s.calls("CalendarEvent/set")[0]["create"]["n"].clone();
+    assert_eq!(n["start"], "2026-12-01T00:00:00");
+    assert_eq!(n["due"], "2026-12-10T00:00:00");
+    assert_eq!(n["priority"], 9);
+    assert_eq!(n["progress"], "in-process");
+    assert_eq!(n["recurrenceRules"][0]["frequency"], "weekly");
+    assert_eq!(n["recurrenceRules"][0]["interval"], 2);
+    assert_eq!(n["checklist"], json!([{"title": "Draft", "done": false}, {"title": "Send", "done": false}]));
+    assert!(n.as_object().unwrap().values().all(|v| !v.is_null()));
+    // a repeating task with only a due date repeats from it (the task editor's rule)
+    call(&c, "create_task", json!({"title": "Water plants", "due": "2026-12-03", "repeat": "daily"}));
+    assert_eq!(s.calls("CalendarEvent/set")[1]["create"]["n"]["start"], "2026-12-03T00:00:00");
+    // a subtask goes in its parent's list, linked to it
+    let out = call(&c, "create_task", json!({"title": "Renew passport", "parent": "l1/a/trip"}));
+    assert!(out.starts_with("Added to Tasks"), "{out}");
+    assert!(h.asked().last().unwrap().description.contains("as a subtask of “Plan trip”"));
+    let n = &s.calls("CalendarEvent/set")[2]["create"]["n"];
+    assert_eq!(n["calendarIds"], json!({"tasks": true}));
+    assert_eq!(n["relatedTo"]["u-trip"]["relation"]["parent"], true);
+    let asked = h.asked().len();
+    assert_eq!(fail(&c, "create_task", json!({"title": "X", "parent": "l1/a/trip", "calendar": "Errands"})),
+        "A subtask goes in its parent's list (Tasks). Leave calendar out.");
+    assert_eq!(fail(&c, "create_task", json!({"title": "X", "repeat": "daily"})),
+        "A repeating task repeats from its due date: give the task a due date (due) as well.");
+    assert!(fail(&c, "create_task", json!({"title": "X", "priority": "urgent"})).starts_with("Give priority as one of: none, high, normal, low"));
+    assert!(fail(&c, "create_task", json!({"title": "X", "repeatInterval": 3})).contains("with repeatInterval"));
+    assert_eq!(fail(&c, "create_task", json!({"title": "X", "location": "Home"})), "This is a task: location only applies to events. Leave it out.");
+    assert_eq!(fail(&c, "create_event", json!({"title": "X", "start": "2026-12-01", "due": "2026-12-02"})), "This is an event: due only applies to tasks. Leave it out.");
+    assert_eq!(h.asked().len(), asked);
+    assert_eq!(s.calls("CalendarEvent/set").len(), 3);
+}
+
+#[test]
+fn update_changes_task_fields_and_moves_only_with_move_to() {
+    let s = task_store();
+    let (c, h) = context(&s, Actions::Ask, true);
+    let out = call(&c, "update_calendar_item", json!({"id": "l1/a/trip", "priority": "normal", "status": "not started",
+        "steps": [{"title": "Book hotel", "done": true}]}));
+    assert!(out.starts_with("Updated:"), "{out}");
+    let p = s.calls("CalendarEvent/set")[0]["update"]["trip"].clone();
+    assert_eq!((p["priority"].clone(), p["progress"].clone(), p["percentComplete"].clone()), (json!(5), json!("needs-action"), json!(0)));
+    assert_eq!(p["checklist"], json!([{"title": "Book hotel", "done": true}]));
+    assert_eq!(task_row(&c, "trip")["priority"], "normal");
+    // `calendar` only finds the item; moveTo moves it, within the account
+    call(&c, "update_calendar_item", json!({"id": "l1/a/someday", "calendar": "Tasks", "title": "Someday soon"}));
+    assert!(s.calls("CalendarEvent/set")[1]["update"]["someday"].get("calendarIds").is_none());
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/someday", "moveTo": "Errands"})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.ends_with("move to Errands"));
+    assert_eq!(s.calls("CalendarEvent/set")[2]["update"]["someday"]["calendarIds"], json!({"errands": true}));
+    assert_eq!(task_row(&c, "someday")["calendarName"], "Errands");
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/timed", "moveTo": "Personal"})), "It is already in Personal.");
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/timed", "moveTo": "Errands"})), "Errands can't take this event.");
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/rent", "moveTo": "Tasks"})), "It is already in Tasks.");
+    assert!(fail(&c, "update_calendar_item", json!({"id": "l1/a/rent", "moveTo": "Nowhere"})).starts_with("No task list called Nowhere"));
+    // repeat: never takes the rule (and its occurrences' changes) off
+    call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "repeat": "never"}));
+    let p = &s.calls("CalendarEvent/set").last().unwrap()["update"]["milk"];
+    assert!(p["recurrenceRules"].is_null() && p["recurrenceOverrides"].is_null());
+    // fields of the other kind are refused, not dropped
+    let writes = s.calls("CalendarEvent/set").len();
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/rent", "location": "Bank"})), "This is a task: location only applies to events. Leave it out.");
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/timed", "due": "2026-12-01", "completed": true})),
+        "This is an event: due, completed only apply to tasks. Leave them out.");
+    assert_eq!(s.calls("CalendarEvent/set").len(), writes);
+}
+
+#[test]
+fn completing_a_repeating_task_ticks_off_one_occurrence() {
+    let s = task_store();
+    let (c, _) = context(&s, Actions::Ask, true);
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "completed": true})).starts_with("Updated:"));
+    let p = &s.calls("CalendarEvent/set")[0]["update"]["milk"];
+    assert!(p.get("progress").is_none(), "{p}");
+    assert_eq!(p["recurrenceOverrides"]["2026-12-02T00:00:00"]["progress"], "completed");
+}
+
+#[test]
+fn subtasks_link_and_unlink_within_one_list() {
+    let s = task_store();
+    let (c, h) = context(&s, Actions::Ask, true);
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/someday", "parent": "l1/a/trip"})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.ends_with("subtask of → “Plan trip”"));
+    assert_eq!(s.calls("CalendarEvent/set")[0]["update"]["someday"]["relatedTo"]["u-trip"]["relation"]["parent"], true);
+    assert_eq!(titles(&tasks_of(&c, json!({"parent": "l1/a/trip"}))), ["Someday", "Pack bags"]);
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/pack", "parent": ""})).starts_with("Updated:"));
+    assert!(s.calls("CalendarEvent/set")[1]["update"]["pack"]["relatedTo"].is_null());
+    assert!(task_row(&c, "pack").get("parent").is_none());
+    // no loops, no other list, not itself
+    call(&c, "update_calendar_item", json!({"id": "l1/a/pack", "parent": "l1/a/trip"}));
+    assert!(fail(&c, "update_calendar_item", json!({"id": "l1/a/trip", "parent": "l1/a/pack"})).contains("can't be under its own subtask"));
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/trip", "parent": "l1/a/trip"})), "A task can't be its own subtask.");
+    assert!(fail(&c, "update_calendar_item", json!({"id": "l1/a/milk", "parent": "l1/a/trip"})).starts_with("A subtask goes in its parent's list"));
+    // moving into the parent's list in the same change is fine
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "parent": "l1/a/trip", "moveTo": "Tasks"})).starts_with("Updated:"));
+}
+
 #[test]
 fn missing_approval_means_no_calendar_writes() {
     for mode in [Actions::Off, Actions::Ask, Actions::Auto] {
