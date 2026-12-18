@@ -2091,7 +2091,7 @@ fn opens_with_header(lower: &str, a: usize) -> bool {
     if text.starts_with("from:") { return true; }
     let label = text[..text.find('<').unwrap_or(text.len())].trim_end();
     let tags = &lower[open_end..v];
-    let bold = tags.contains("<b>") || tags.contains("<b ") || tags.contains("<strong") || tags.contains("font-weight:bold") || tags.contains("font-weight:700") || tags.contains("font-weight: bold");
+    let bold = tags.contains("<b>") || tags.contains("<b ") || tags.contains("<strong") || tags.contains("font-weight:bold") || tags.contains("font-weight:700") || tags.contains("font-weight: bold") || tags.contains("font-weight: 700");
     // a translated header has more than one label ("Von:", "Gesendet:", ...)
     let mut head_end = (v + 1200).min(end);
     while !lower.is_char_boundary(head_end) { head_end -= 1; }
@@ -2102,16 +2102,19 @@ fn opens_with_header(lower: &str, a: usize) -> bool {
 /// `s`, or the start of the rule (`<hr>`) right above it and of an empty `appendonsend` div above that.
 fn rule_start(lower: &str, mut s: usize) -> usize {
     let before = lower[..s].trim_end();
-    if let Some(h) = before.rfind("<hr") { if before.len() - h < 240 && !before[h..].contains("</") { s = h; } }
+    if let Some(h) = before.rfind("<hr") { if before.len() - h < 240 && !before[h..].contains("</") && visible_at(lower, h, s).is_none() { s = h; } }
     if let Some(x) = lower[..s].trim_end().strip_suffix("<div id=\"appendonsend\"></div>") { s = x.len(); }
     s
 }
 
 /// Where a fold that starts at `s` of `lower` ends: at the close tag of the element `s` sits in
 /// (a `divRplyFwdMsg`, Word's `WordSection1`, the body), so the fold holds whole elements and
-/// its `details` is not closed early by the wrapper's close tag.
+/// its `details` is not closed early by the wrapper's close tag. A stray close tag of an inline
+/// element (`</font>`, `</b>`, `</p>` in Word's markup) does not end it; the raw text of a
+/// `style` or `script` is skipped whole.
 fn fold_end(lower: &str, s: usize) -> usize {
     const VOID: [&str; 15] = ["br", "hr", "img", "meta", "link", "input", "wbr", "col", "area", "base", "source", "track", "embed", "param", "frame"];
+    const CONTAINER: [&str; 23] = ["body", "html", "div", "td", "th", "tr", "tbody", "thead", "tfoot", "table", "blockquote", "section", "article", "main", "center", "li", "ul", "ol", "header", "footer", "aside", "nav", "figure"];
     let mut open: Vec<&str> = Vec::new();
     let mut i = s;
     while let Some(x) = lower[i..].find('<') {
@@ -2125,15 +2128,21 @@ fn fold_end(lower: &str, s: usize) -> usize {
         let name = body.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
         if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) { continue; }
         if closing {
+            if VOID.contains(&name) { continue; }
             match open.iter().rposition(|&o| o == name) {
                 Some(k) => open.truncate(k),
-                // the close tag of the element the fold starts in
-                None => return at,
+                // the close tag of the container the fold starts in
+                None if CONTAINER.contains(&name) => return at,
+                None => {}
             }
         } else if !VOID.contains(&name) && !tag.ends_with('/') {
             if matches!(name, "script" | "style") {
+                // past its close tag; one left open runs to the end
                 let close = format!("</{name}");
-                if let Some(y) = lower[i..].find(&close) { i += y; }
+                match lower[i..].find(&close).and_then(|y| lower[i + y..].find('>').map(|z| i + y + z + 1)) {
+                    Some(e) => i = e,
+                    None => break,
+                }
                 continue;
             }
             open.push(name);
@@ -4451,6 +4460,17 @@ mod tests {
         let f = fold_html(&two);
         assert!(f.contains("My text</div></div><details") && f.contains("</summary><hr>"), "{f}");
         balanced(&f);
+        // a newsletter's style and misnested inline tags in the history stay inside the fold
+        let news = format!("{head}<body><div class=\"WordSection1\"><p>Thanks</p><div style=\"border:none;border-top:solid #E1E1E1 1.0pt\"><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me<br><b>Subject:</b> x</p></div><style>q{{color:red}} div{{}}</style><p><font><b>bold</font></b> text</span></p><p>after style</p><script>if (a</div>) {{}}</script><p>last old</p></div></body></html>");
+        let f = fold_html(&news);
+        let folded = &f[f.find("</summary>").expect(&f)..f.find("</details>").expect(&f)];
+        assert!(folded.contains("q{color:red}") && folded.contains("after style") && folded.contains("last old"), "{f}");
+        assert!(f.contains("last old</p></details></div></body>"), "{f}");
+        assert_eq!(folded.matches("<div").count(), folded.matches("</div").count() - 1, "the script's text holds one: {f}");
+        // a sender line between the rule and the header stays out of the fold
+        let line = format!("{head}<body><p>Thanks</p><hr>Sent from my desk<br><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me</p><p>old</p></body></html>");
+        let f = fold_html(&line);
+        assert!(f.contains("Sent from my desk<br><details"), "{f}");
         // a character of more than one byte across the header's look-ahead window: no panic
         let pre = "<p>Thanks</p><p>";
         let hdr = "<b>From:</b> Ada<br><b>Sent:</b> Monday<br>";
