@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Mail (Windows): a slow first start of the HTML view, as after booting with a slow disk or a virus scan, no longer leaves every mail as plain text until mdmail restarts. Messages show as text while it starts, the status line says it is slow to start, and the open message switches to its formatted view as soon as it is ready. A start that never finishes (two minutes) is tried again when you open the next message; only after three such starts does mdmail stay with plain text for the session.
 - Compose window: a menu opened in a popped-out compose window keeps the row you lit with the arrow keys when another window opens or closes under a resting pointer, so Enter chooses it. Windows reports a pointer move then without the pointer moving, and the compose window now ignores such repeats, as the main window already did.
 - Reader: an Outlook message is no longer folded whole behind "Show quoted text". A message whose own text sits in Outlook's reply block with no From:/Sent: header, or that has only Outlook's style before it, shows all of it; a reply folds only its quoted history, from Outlook's rule or its line above the header block.
 - Reader: the "••• Show quoted text" toggle of an HTML message reads "Hide quoted text" once open, lights up under the pointer, and a second click folds the quote again, as the toggle in a conversation's cards already did.
