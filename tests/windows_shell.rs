@@ -245,23 +245,33 @@ fn a_webview_start_that_never_finishes_is_tried_again_before_the_view_turns_off(
             std::thread::sleep(Duration::from_millis(30));
         }
     };
-    let ids = ["a0-inbox-m3", "a0-inbox-m1"];
-    for tries in 1..=2u64 {
-        assert!(command(&mut io, &format!("open {}", ids[tries as usize % 2])).starts_with("ok "));
-        assert_eq!(reader(&mut io)["web"]["starting"], 0, "the view starts (again) with the open");
+    // each open starts the view again after a dropped start (for the reader or, in a
+    // conversation, a card page), and nothing starts it in between
+    let ids = ["a0-inbox-m1", "a0-inbox-m3"];
+    let mut opens = 0;
+    let r = loop {
+        assert!(command(&mut io, &format!("open {}", ids[opens % 2])).starts_with("ok "));
+        opens += 1;
+        let r = reader(&mut io);
+        assert!(!r["web"]["starting"].is_null(), "the view starts (again) with open {opens}: {r}");
         let r = settled(&mut io);
-        assert_eq!(r["web"]["start_dropped"], tries, "{r}");
-        assert!(r["web"]["error"].is_null(), "a dropped start leaves the view to the next open: {r}");
         assert_eq!(r["web"]["made"], false, "{r}");
-        assert_eq!(r["shown"], "ready", "{r}");
-    }
-    assert!(command(&mut io, "open a0-inbox-m1").starts_with("ok "));
-    assert_eq!(reader(&mut io)["web"]["starting"], 0, "the third start");
-    let r = settled(&mut io);
-    assert!(r["web"]["error"].as_str().is_some_and(|e| e.contains("did not finish")), "{r}");
-    assert_eq!(r["shown"], "ready", "the message shows as text: {r}");
-    // no fourth start: the text stays for the session
-    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+        assert_eq!(r["shown"], "ready", "the message shows as text: {r}");
+        if r["web"]["error"].is_string() { break r; }
+        assert!(r["web"]["error"].is_null(), "{r}");
+        assert_eq!(r["web"]["start_dropped"], opens as u64, "a dropped start leaves the view to the next open: {r}");
+        // nothing starts it again before the next open
+        std::thread::sleep(Duration::from_millis(400));
+        let r = reader(&mut io);
+        assert!(r["web"]["starting"].is_null() && r["web"]["start_dropped"] == opens as u64, "{r}");
+        assert!(opens < 3, "the view never turned off: {r}");
+    };
+    assert!(r["web"]["error"].as_str().unwrap().contains("did not finish"), "{r}");
+    assert_eq!(opens, 3, "{r}");
+    assert_eq!(r["web"]["start_dropped"], 2, "two starts were dropped before the third ended it: {r}");
+    let last = ids[(opens + 1) % 2];
+    // no further start: the text stays for the session
+    assert!(command(&mut io, &format!("open {last}")).starts_with("ok "));
     let r = reader(&mut io);
     assert!(r["web"]["starting"].is_null(), "{r}");
     assert_eq!(r["web"]["made"], false, "{r}");

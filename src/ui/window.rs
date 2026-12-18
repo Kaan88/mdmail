@@ -2659,6 +2659,9 @@ impl Shell {
 
     fn open_message_in(&mut self, cx: &mut Cx<'_, Msg>, id: &str, may_mark_read: bool, may_send_receipt: bool, mode: OpenMode) {
         crate::ui::framerec::stage(|| format!("click {id}"));
+        // a start of the HTML view given up for being slow is tried again with this open
+        #[cfg(windows)]
+        { self.rx.web_start_held = false; }
         // a message whose body is cached waits, out of view, until its page is laid out, and
         // the message on screen stays until then: both change in one frame (`defer_open`)
         if self.defer_open(cx, id, may_mark_read, may_send_receipt, mode) { return; }

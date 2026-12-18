@@ -503,6 +503,9 @@ pub struct Rx {
     pub(super) web_start_waits: u32,
     #[cfg(windows)]
     pub(super) web_start_dropped: u32,
+    /// A start was dropped: none starts again (reader or card page) until a message is opened.
+    #[cfg(windows)]
+    pub(super) web_start_held: bool,
     /// The next show of this message keeps its links off (a reload, an attached .eml).
     pub carry: Option<String>,
     /// Banners closed for the open message.
@@ -861,7 +864,7 @@ impl Shell {
         }
         let can = cx.layer_capabilities();
         if !can.embedding || !can.system { return false; }
-        if self.rx.web_start.is_some() { return true; }
+        if self.rx.web_start.is_some() || self.rx.web_start_held { return true; }
         let bg = webview::rgb_of(&crate::mailview::reader_bg());
         match win_layer::LayerStartup::start(cx, bg) {
             Ok(startup) => {
@@ -927,6 +930,7 @@ impl Shell {
                 webview::win_layer::trace_start("dropped", "not ready; tried again with the next message");
                 self.rx.web_start = None;
                 self.rx.web_start_dropped += 1;
+                self.rx.web_start_held = true;
                 cx.request_redraw_all();
             }
             SlowWebStart::Fail => {
