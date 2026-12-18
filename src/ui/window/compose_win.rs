@@ -2415,7 +2415,7 @@ mod tests {
         // the popout's window procedure: a move is passed on only when it is a new place
         let mut last = None;
         let mut move_to = |menu: &mut WinMenu, at: (i32, i32)| {
-            if fresh_pointer_move(&mut last, at) { menu.route_pointer(at.0 as f32, at.1 as f32, std::time::Instant::now()); }
+            if fresh_pointer_move(&mut last, at) { let _ = menu.route_pointer(at.0 as f32, at.1 as f32, std::time::Instant::now()); }
         };
         // the pointer rests beside the rows; Down lights the first row
         let beside = (20, 460);
