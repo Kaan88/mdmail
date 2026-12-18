@@ -128,17 +128,6 @@ planned, or delete it:
   the runner's cold start takes "most of the 15 s" overstates the measured 6.5 s (concurrent starts
   are the likely cause, not proven).
 
-- **A single Outlook message is folded whole behind "Show quoted text".** Some Outlook messages put the
-  sender's own text, signature included, inside `<div id="divRplyFwdMsg">` as the body's first element,
-  with only Outlook's head `<style> P {margin-top:0;margin-bottom:0;} </style>` before it. `fold_range`
-  (`src/ui/reader_pane.rs`) means to leave a message with nothing before its quote unfolded, but its
-  "visible text before the quote" scan counts any text outside a tag, so the CSS inside `<style>` (and
-  `<title>`, comments, `<head>`) counts as visible and the whole message folds, leaving the reader
-  with only the toggle and the attachment. Fix: skip `<head>`, `<style>`, `<script>`, `<title>` and
-  comments in that scan, and also leave it unfolded when what is folded holds no Outlook header
-  (no From:/Sent: block inside `divRplyFwdMsg`), since then it is not a quote. Test with a synthetic
-  Outlook body (style in head, divRplyFwdMsg first, no From: block) in both layouts and engines.
-
 - **See whether the Servo reader can show a horizontal scrollbar.** A message wider than its view
   (a fixed-width newsletter, #131) pans sideways with the wheel and keys, but only the system webview
   draws a horizontal scrollbar under it (`mailview::scrollbar_css`, `::-webkit-scrollbar`; `height()`

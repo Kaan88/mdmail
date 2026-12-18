@@ -5,6 +5,10 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+- Reader: an Outlook message is no longer folded whole behind "Show quoted text". A message whose own text sits in Outlook's reply block with no From:/Sent: header, or that has only Outlook's style before it, shows all of it; a reply folds only its quoted history, from Outlook's rule or its line above the header block.
+
 ## 0.18.1 — 2026-12-18
 
 Switching between messages you've opened no longer flashes an empty body; every Settings page now looks and works the same way, from New and Edit to deleting and saving; mail stays light in the light theme; and wide mails stay inside their card.
