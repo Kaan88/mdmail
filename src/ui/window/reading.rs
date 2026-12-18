@@ -948,8 +948,6 @@ impl Shell {
         if ev.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
         if self.page_event_in_switch(cx, &ev) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
-        // an attachment's preview covers the reader: its page takes no keys meanwhile
-        if matches!(ev, WebEvent::Key { .. }) && self.files_has_preview() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..))
             && (self.rx.covered || self.popups().any() || self.files_has_preview() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()
@@ -4620,6 +4618,14 @@ impl Shell {
             }
             "att" if rest == "confirm" => { self.risky_answer(cx, 1); format!("ok {} asked={}", self.rx.last, self.rx.risky.is_some()) }
             "att" if rest == "cancel" => { self.risky_close(); cx.request_redraw_all(); "ok".into() }
+            // `att preview-as NAME`: a made-up attachment NAME of the open message previewed (the
+            // demo's own files: an .html one is a page)
+            "att" if rest.starts_with("preview-as ") && self.demo => {
+                let name = rest["preview-as ".len()..].trim();
+                let msg = self.reader.guard.current().unwrap_or("").to_string();
+                let a = json!({"name": name, "type": "", "size": 64, "disposition": "attachment", "blobId": format!("demo-as-{name}")});
+                if self.preview_att_value(cx, &msg, a) { format!("ok {}", self.rx.last) } else { "not previewed".into() }
+            }
             "att" => {
                 let (what, n) = (args.next().unwrap_or(""), args.next().and_then(|s| s.parse::<usize>().ok()));
                 match (what, n) {

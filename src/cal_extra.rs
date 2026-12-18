@@ -965,12 +965,28 @@ pub fn parse_ics(c: &Client, data: Vec<u8>) -> Result<Vec<Value>, String> {
     parsed_calendar(method_body(&r, "CalendarEvent/parse")?, &blob)
 }
 
-/// Let the server read an iCalendar file it already holds (a mail attachment, a file in Files):
-/// its events, as `parse_ics` returns them.
-pub fn parse_ics_blob(c: &Client, blob: &str) -> Result<Vec<Value>, String> {
-    let acc = c.account_for(CAL);
+/// Let the server read an iCalendar file it already holds in account `acc` (a mail attachment,
+/// a file in Files, a shared account's): its events and tasks, as `parse_ics` returns them. Err
+/// when the server did not find or could not read the blob, or returned nothing for it (the
+/// caller then shows the file's text); the result may be one object or a list.
+pub fn parse_ics_blob(c: &Client, acc: &str, blob: &str) -> Result<Vec<Value>, String> {
     let r = c.call(json!([["CalendarEvent/parse", {"accountId": acc, "blobIds": [blob]}, "p"]]))?;
-    parsed_calendar(method_body(&r, "CalendarEvent/parse")?, blob)
+    parsed_blob(method_body(&r, "CalendarEvent/parse")?, blob)
+}
+
+fn parsed_blob(response: &Value, blob: &str) -> Result<Vec<Value>, String> {
+    let listed = |key: &str| response[key].as_array().is_some_and(|a| a.iter().any(|x| x == blob));
+    if listed("notFound") || listed("notParsable") { return Err("The server could not read this calendar.".into()); }
+    let parsed = &response["parsed"][blob];
+    let items: Vec<&Value> = match parsed {
+        Value::Array(a) => a.iter().collect(),
+        Value::Object(_) => vec![parsed],
+        _ => return Err("The server returned no calendar for this file.".into()),
+    };
+    let list = items.into_iter().flat_map(|e| {
+        if e["@type"] == "Group" { e["entries"].as_array().map(Vec::as_slice).unwrap_or_default() } else { std::slice::from_ref(e) }
+    }).filter(|e| e["@type"] == "Event" || e["@type"] == "Task" || e["start"].is_string());
+    validate_calendar(list).map(|items| items.into_iter().cloned().collect())
 }
 
 fn method_body<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
@@ -1760,6 +1776,24 @@ mod tests {
         assert!(method_body(&[], "CalendarEvent/parse").unwrap_err().contains("parse result"));
         let empty = Client::fake("https://example.test", "a", &[CAL], |_| Ok(vec![]));
         assert!(import_events(&empty, "target", vec![], true).err().unwrap().contains("no method responses"));
+    }
+
+    #[test]
+    fn a_held_calendar_is_parsed_in_its_own_account_and_a_missing_one_is_an_error() {
+        let ev = json!({"@type": "Event", "title": "Review", "start": "2026-12-17T10:00:00"});
+        let answer = |parsed: Value| { move |calls: &Value| -> Result<Vec<Value>, String> {
+            assert_eq!(calls[0][0], "CalendarEvent/parse");
+            assert_eq!(calls[0][1]["accountId"], "shared-7", "the blob's own account");
+            Ok(vec![json!(["CalendarEvent/parse", parsed.clone(), "p"])])
+        } };
+        let c = Client::fake("https://example.test", "a", &[CAL], answer(json!({"parsed": {"b1": ev.clone()}})));
+        assert_eq!(parse_ics_blob(&c, "shared-7", "b1").unwrap(), vec![ev.clone()], "one object");
+        let c = Client::fake("https://example.test", "a", &[CAL], answer(json!({"parsed": {"b1": [ev.clone(), {"@type": "Group", "entries": [ev.clone()]}]}})));
+        assert_eq!(parse_ics_blob(&c, "shared-7", "b1").unwrap().len(), 2, "a list, groups flattened");
+        for missing in [json!({"notFound": ["b1"]}), json!({"notParsable": ["b1"]}), json!({"parsed": {}}), json!({"parsed": {"b1": null}})] {
+            let c = Client::fake("https://example.test", "a", &[CAL], answer(missing.clone()));
+            assert!(parse_ics_blob(&c, "shared-7", "b1").is_err(), "{missing}");
+        }
     }
 
     #[test]

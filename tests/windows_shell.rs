@@ -190,12 +190,13 @@ fn an_attachment_previews_over_the_reader_and_escape_closes_it() {
         let answer = command(io, "files preview state");
         if answer == "closed" { Value::Null } else { serde_json::from_str(&answer).unwrap() }
     };
+    // (no screenshot between polls: the window draws the changes itself, and a screenshot waits
+    // for WebView2's own capture of the page, which took over the 5 s answer limit on a GitHub
+    // runner, PR #140)
     let wait = |io: &mut BufReader<TcpStream>, what: &str, f: &dyn Fn(&mut BufReader<TcpStream>) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !f(io) {
             assert!(Instant::now() < deadline, "{what}: reader {} preview {}", reader(io), preview(io));
-            // a frame between polls
-            let _ = command(io, &format!("screenshot {}", scratch.0.join("frame.png").display()));
             std::thread::sleep(Duration::from_millis(30));
         }
     };
@@ -227,6 +228,68 @@ fn an_attachment_previews_over_the_reader_and_escape_closes_it() {
     wait(&mut io, "the picture shows again", &|io| preview(io)["kind"] == "image");
     assert!(command(&mut io, "open a0-inbox-m1").starts_with("ok "));
     wait(&mut io, "another message closes the preview", &|io| preview(io).is_null());
+}
+
+/// An attachment's preview over the reader (PR #140 review): Escape closes it even when the
+/// keyboard is still in the message's page (its key comes from that page); a link in a previewed
+/// page whose text names another address asks first, as the message's own do; and a message
+/// marked as phishing has its attachments' links off as well as its own.
+#[test]
+fn an_attachment_preview_takes_escape_from_the_page_and_keeps_the_messages_link_rules() {
+    let scratch = Scratch::new("att-links");
+    let (_demo, mut io) = start_demo_with_options(Some(&scratch.0), "1", &[("MDMAIL_WEBVIEW", "layers")]);
+    let reader = |io: &mut BufReader<TcpStream>| -> Value { serde_json::from_str(&command(io, "reader")).unwrap() };
+    let preview = |io: &mut BufReader<TcpStream>| -> Value {
+        let answer = command(io, "files preview state");
+        if answer == "closed" { Value::Null } else { serde_json::from_str(&answer).unwrap() }
+    };
+    let wait = |io: &mut BufReader<TcpStream>, what: &str, f: &dyn Fn(&mut BufReader<TcpStream>) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !f(io) {
+            assert!(Instant::now() < deadline, "{what}: reader {} preview {}", reader(io), preview(io));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let last_link = |io: &mut BufReader<TcpStream>| -> String {
+        reader(io)["links"].as_array().and_then(|l| l.last()).and_then(Value::as_str).unwrap_or("").to_string()
+    };
+
+    // Escape from the message's page (the keyboard left in it) closes the preview
+    assert!(command(&mut io, "open a0-inbox-m3").starts_with("ok "));
+    assert!(command(&mut io, "att preview 0").contains("preview lake-house.jpg"));
+    wait(&mut io, "the picture shows", &|io| preview(io)["kind"] == "image");
+    assert_eq!(command(&mut io, "web-key Escape"), "ok");
+    assert!(preview(&mut io).is_null(), "Escape from the message's page closes the preview");
+    assert_eq!(reader(&mut io)["id"], "a0-inbox-m3", "the message stays open");
+
+    // a page attachment's deceptive link asks first; a plain one goes (automation: no browser)
+    assert!(command(&mut io, "att preview-as notes.html").contains("preview notes.html"), "an .html attachment previews");
+    wait(&mut io, "the page shows", &|io| preview(io)["kind"] == "document");
+    assert_eq!(preview(&mut io)["attachment"], true);
+    assert_eq!(command(&mut io, "files preview web-link https://login.evil.example/ https://bank.example.com/"), "ok");
+    let r = reader(&mut io);
+    assert!(r["risky"].is_object(), "the deceptive link asks first: {r}");
+    assert_eq!(last_link(&mut io), "asked https://login.evil.example/");
+    assert_eq!(command(&mut io, "att cancel"), "ok");
+    assert!(reader(&mut io)["risky"].is_null());
+    assert!(preview(&mut io).is_object(), "the preview stays under the question");
+    assert_eq!(command(&mut io, "files preview web-link https://plain.example/"), "ok");
+    let r = reader(&mut io);
+    assert!(r["risky"].is_null() && r["status"].as_str().is_some_and(|s| s.contains("browser open requested for https://plain.example/")), "{r}");
+    assert_eq!(command(&mut io, "files preview close"), "ok");
+
+    // a message marked as phishing: its attachment's links are off, deceptive or not
+    assert!(command(&mut io, "open a0-inbox-m1").starts_with("ok "));
+    wait(&mut io, "the phishing message opens", &|io| reader(io)["id"] == "a0-inbox-m1");
+    assert!(command(&mut io, "att preview-as notes.html").contains("preview notes.html"));
+    wait(&mut io, "its page shows", &|io| preview(io)["kind"] == "document");
+    for (link, text) in [("https://phish.example/a", ""), ("https://phish.example/b", "https://bank.example.com/")] {
+        assert_eq!(command(&mut io, &format!("files preview web-link {link} {text}")), "ok");
+        let r = reader(&mut io);
+        assert!(r["risky"].is_null(), "no question: the link is off: {r}");
+        assert_eq!(last_link(&mut io), format!("refused {link}"), "{r}");
+        assert!(r["status"].as_str().is_some_and(|s| s.contains("links of this message are turned off")), "{r}");
+    }
 }
 
 struct Scratch(PathBuf);

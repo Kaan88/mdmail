@@ -399,7 +399,7 @@ pub const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_HTML_BYTES: u64 = 5 * 1024 * 1024;
 pub const MAX_EML_BYTES: u64 = 50 * 1024 * 1024;
-/// A .vcf or .ics file is read whole (contacts may carry photos); bigger ones open elsewhere.
+/// A .vcf file is read whole (contacts may carry photos); bigger ones open elsewhere.
 pub const MAX_CARD_BYTES: u64 = 5 * 1024 * 1024;
 /// The text shown of a text file; the rest is left to Download.
 pub const TEXT_SHOW_BYTES: usize = 256 * 1024;
@@ -433,8 +433,8 @@ pub fn plan(name: &str, mime: &str, size: u64) -> Plan {
         // file. Previewing it would need a sandboxed child process (a job object with a memory
         // cap, killed after a wall-clock limit), which is not built; it opens like a PDF.
         Kind::Svg => return Plan::External(k),
-        Kind::Text | Kind::Markdown | Kind::Csv => MAX_TEXT_BYTES,
-        Kind::Contacts | Kind::Calendar => MAX_CARD_BYTES,
+        Kind::Text | Kind::Markdown | Kind::Csv | Kind::Calendar => MAX_TEXT_BYTES,
+        Kind::Contacts => MAX_CARD_BYTES,
         Kind::Html => MAX_HTML_BYTES,
         Kind::Eml => MAX_EML_BYTES,
         Kind::Pdf => MAX_IMAGE_BYTES,
@@ -797,11 +797,18 @@ pub const CUT_NOTE: &str = "Only the beginning of the file is shown. Download it
 /// Load the preview of a file of kind `kind` (blocking). An .eml is parsed by the server
 /// (Email/parse); everything else is downloaded and decoded here.
 pub fn load_preview(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind) -> Shown {
+    load_preview_with(c, acc, blob, mime, kind, files_allow_remote())
+}
+
+/// [`load_preview`], with whether a document's page may load remote content: never for a mail
+/// attachment (`Remote::Never`), the reader's policy for a file in Files.
+pub fn load_preview_with(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind, allow_remote: bool) -> Shown {
     (|| -> Result<Shown, String> {
-        if kind == Kind::Eml { return Ok(eml_preview(&crate::reader::parse_eml_preview(c, acc, blob)?)); }
-        // the server reads the calendar; one it cannot read shows as its text
+        if kind == Kind::Eml { return Ok(eml_preview_with(&crate::reader::parse_eml_preview(c, acc, blob)?, allow_remote)); }
+        // the server reads the calendar (in the blob's own account); one it cannot read shows as
+        // its text
         if kind == Kind::Calendar {
-            if let Ok(events) = crate::cal_extra::parse_ics_blob(c, blob) { return Ok(calendar_preview(&events)); }
+            if let Ok(events) = crate::cal_extra::parse_ics_blob(c, acc, blob) { return Ok(calendar_preview(&events)); }
         }
         let bytes = match kind {
             Kind::Text | Kind::Markdown | Kind::Csv | Kind::Calendar => c.download_prefix(acc, blob, mime, TEXT_SHOW_BYTES)?,
@@ -810,11 +817,14 @@ pub fn load_preview(c: &Client, acc: &str, blob: &str, mime: &str, kind: Kind) -
             Kind::Html => c.download_capped(acc, blob, "text/html", MAX_HTML_BYTES as usize)?,
             _ => c.download_capped(acc, blob, mime, MAX_IMAGE_BYTES as usize)?,
         };
-        Ok(preview_bytes(&bytes, mime, kind))
+        Ok(preview_bytes_with(&bytes, mime, kind, allow_remote))
     })().unwrap_or_else(Shown::Error)
 }
 
-pub fn eml_preview(m: &Value) -> Shown {
+pub fn eml_preview(m: &Value) -> Shown { eml_preview_with(m, files_allow_remote()) }
+
+/// [`eml_preview`], with whether its page may load remote content.
+pub fn eml_preview_with(m: &Value, allow: bool) -> Shown {
     let atts = m["attachments"].as_array().map(|l| l.iter().map(|a|
         format!("{} ({})", no_bidi(a["name"].as_str().unwrap_or("attachment")), crate::human_size(a["size"].as_u64().unwrap_or(0)))
     ).collect::<Vec<_>>().join(", ")).unwrap_or_default();
@@ -831,9 +841,8 @@ pub fn eml_preview(m: &Value) -> Shown {
     header.push_str("</header><hr>");
     let cut = crate::reader::displayed_truncated(m);
     if cut { header.push_str(&format!("<p><strong>{}</strong></p>", crate::esc(CUT_NOTE))); }
-    // An imported message can claim any From address. Apply only the reader's global
-    // allow policy until the sender can be authenticated.
-    let allow = files_allow_remote();
+    // An imported message can claim any From address: at most the reader's global allow
+    // policy (`eml_preview`) until the sender can be authenticated, nothing for an attachment.
     let body = crate::body_html(m);
     Shown::Doc { page: doc_page_with_remote(&body, allow, &header), body, head: Some(head), cut }
 }
@@ -850,14 +859,17 @@ fn binary_text(bytes: &[u8], mime: &str) -> bool {
     sample.contains(&0) || sample.iter().filter(|b| matches!(**b, 1..=8 | 11..=12 | 14..=31)).count() * 8 > sample.len()
 }
 
-pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
+pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown { preview_bytes_with(bytes, mime, kind, files_allow_remote()) }
+
+/// [`preview_bytes`], with whether an HTML file's page may load remote content.
+pub fn preview_bytes_with(bytes: &[u8], mime: &str, kind: Kind, allow_remote: bool) -> Shown {
     match kind {
         Kind::Image => decode_image(bytes, SHOW_EDGE).map(Shown::Image).unwrap_or_else(Shown::Error),
         Kind::Pdf if bytes.starts_with(b"%PDF-") => Shown::Pdf(bytes.to_vec()),
         Kind::Pdf => Shown::Error("This file does not have a PDF header.".into()),
         Kind::Html => {
             let (body, _) = decode_text(bytes, mime, MAX_HTML_BYTES as usize);
-            Shown::Doc { page: doc_page_with_remote(&body, files_allow_remote(), ""), body, head: None, cut: false }
+            Shown::Doc { page: doc_page_with_remote(&body, allow_remote, ""), body, head: None, cut: false }
         }
         Kind::Eml => Shown::Error("The message preview requires the server's mail parser.".into()),
         _ if binary_text(bytes, mime) => Shown::Error("This file contains binary data. Download it to open it.".into()),
@@ -977,7 +989,7 @@ pub fn csv_markdown(text: &str, cut: bool) -> String {
     let line = |row: &[String]| {
         let mut l = String::from("|");
         for i in 0..shown {
-            let cell = row.get(i).map(|c| md_escape(&clip_chars(c, CSV_CELL_CHARS))).unwrap_or_default();
+            let cell = row.get(i).map(|c| md_escape(&clip_chars(&no_bidi(c), CSV_CELL_CHARS))).unwrap_or_default();
             l.push(' ');
             l.push_str(&cell);
             l.push_str(" |");
@@ -991,7 +1003,7 @@ pub fn csv_markdown(text: &str, cut: bool) -> String {
     md.push('\n');
     for row in &rows[1..] { md.push_str(&line(row)); }
     let mut notes = Vec::new();
-    if more || cut { notes.push(format!("Only the first {} rows are shown. Download the file to see all of it.", rows.len())); }
+    if more || cut { notes.push(format!("Only the first {} rows are shown. Download the file to see all of it.", rows.len() - 1)); }
     if cols > shown { notes.push(format!("Only the first {shown} of {cols} columns are shown.")); }
     for n in notes { md.push_str(&format!("\n{}\n", md_escape(&n))); }
     md
@@ -1248,6 +1260,18 @@ Attachments: a.pdf (1 KB)
     }
 
     #[test]
+    fn an_attachments_page_never_loads_remote_content_whatever_the_policy() {
+        let html = b"<p>Hi</p><img src=\"https://track.example/p.gif\">".as_slice();
+        let Shown::Doc { page, .. } = preview_bytes_with(html, "text/html", Kind::Html, false) else { panic!("no page") };
+        assert!(page.contains("img-src data:;") && !page.contains("http: https:"), "{page}");
+        let Shown::Doc { page, .. } = preview_bytes_with(html, "text/html", Kind::Html, true) else { panic!("no page") };
+        assert!(page.contains("img-src http: https: data:"), "the Files policy may allow it: {page}");
+        let m = json!({"htmlBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": "<img src=\"https://track.example/p.gif\">"}}});
+        let Shown::Doc { page, .. } = eml_preview_with(&m, false) else { panic!("no page") };
+        assert!(page.contains("img-src data:;") && !page.contains("http: https:"), "{page}");
+    }
+
+    #[test]
     fn attachment_kinds_add_tables_contacts_events_code_and_tiff() {
         assert_eq!(preview_kind("report.csv", "application/octet-stream"), Kind::Csv);
         assert_eq!(preview_kind("data", "text/csv; charset=utf-8"), Kind::Csv);
@@ -1260,7 +1284,7 @@ Attachments: a.pdf (1 KB)
         assert_eq!(plan("scan.tiff", "image/tiff", 10), Plan::Preview(Kind::Image, true));
         assert_eq!(plan("a.csv", "", MAX_TEXT_BYTES + 1), Plan::Preview(Kind::Csv, false));
         assert_eq!(plan("a.vcf", "", MAX_CARD_BYTES + 1), Plan::Preview(Kind::Contacts, false));
-        assert_eq!(plan("a.ics", "", MAX_CARD_BYTES), Plan::Preview(Kind::Calendar, true));
+        assert_eq!(plan("a.ics", "", MAX_TEXT_BYTES), Plan::Preview(Kind::Calendar, true));
         // office documents, archives and programs stay with another app
         for other in ["a.docx", "a.xlsx", "a.pptx", "a.odt", "a.zip", "a.exe", "a.hta"] {
             assert!(matches!(plan(other, "", 10), Plan::External(Kind::Unsupported)), "{other}");
@@ -1310,9 +1334,11 @@ Attachments: a.pdf (1 KB)
         let long: String = (0..CSV_MAX_ROWS + 5).map(|i| format!("{i},x\n")).collect();
         let md = csv_markdown(&long, false);
         assert_eq!(md.lines().filter(|l| l.starts_with('|')).count(), CSV_MAX_ROWS + 1);
-        assert!(md.contains("Only the first 1000 rows are shown"), "{md}");
+        assert!(md.contains("Only the first 999 rows are shown"), "{md}");
         let md = csv_markdown("a,b\n1,2\n3,4\n5,", true);
-        assert!(!md.contains("| 5 |") && md.contains("Only the first 3 rows"), "{md}");
+        assert!(!md.contains("| 5 |") && md.contains("Only the first 2 rows"), "{md}");
+        // a cell cannot turn the text round
+        assert!(!csv_markdown("a\nx\u{202E}gpj.exe\n", false).contains('\u{202E}'));
         let wide: String = (0..CSV_MAX_COLS + 3).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
         let md = csv_markdown(&wide, false);
         assert!(md.contains(&format!("Only the first {CSV_MAX_COLS} of {} columns", CSV_MAX_COLS + 3)), "{md}");
@@ -1323,10 +1349,11 @@ Attachments: a.pdf (1 KB)
 
     #[test]
     fn a_vcf_file_previews_its_contacts() {
-        let vcf = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann *Example*\r\nEMAIL:ann@example.test\r\nTEL:+1 555 0100\r\nORG:Example Co\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD\r\n";
+        let vcf = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann *Example*\r\nBDAY:19900504\r\nEMAIL:ann@example.test\r\nTEL:+1 555 0100\r\nORG:Example Co\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD\r\n";
         let Shown::Markdown(md, false) = preview_bytes(vcf, "text/vcard", Kind::Contacts) else { panic!("not a contacts page") };
         assert!(md.contains("## Ann \\*Example\\*") && md.contains("## Bob"), "{md}");
         assert!(md.contains("**Email:** ann\\@example\\.test") && md.contains("**Organization:** Example Co"), "{md}");
+        assert!(md.contains("**Birthday:** 1990\\-05\\-04"), "{md}");
         assert!(matches!(preview_bytes(b"not a card", "text/vcard", Kind::Contacts), Shown::Error(_)));
     }
 
@@ -1338,6 +1365,11 @@ Attachments: a.pdf (1 KB)
         assert!(md.starts_with("## Review \\[draft\\]"), "{md}");
         assert!(md.contains("**When:**") && md.contains("**Where:** Room 3") && md.contains("Bring \\<notes\\>"), "{md}");
         assert!(matches!(calendar_preview(&[]), Shown::Error(_)));
+        // a hostile duration does not overflow: the start alone
+        let huge = vec![json!({"@type": "Event", "title": "x", "start": "2026-12-17T10:00:00", "duration": "P999999999W"}),
+            json!({"@type": "Event", "title": "y", "start": "2026-12-17T10:00:00", "duration": "P999999999999999999W"})];
+        assert!(calendar_markdown(&huge, "").contains("**When:**"));
+        assert_eq!(crate::invite::duration_secs("P999999999999999999W"), None);
         // without the server's parser (a winmail.dat's file, the demo): the file's text
         assert!(matches!(preview_bytes(b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", "text/calendar", Kind::Calendar), Shown::Text(t, false) if t.starts_with("BEGIN:VCALENDAR")));
     }

@@ -1207,7 +1207,7 @@ impl Shell {
             let c = client.clone();
             let account = files::acc_of(&node);
             std::thread::spawn(move || {
-                let shown = model::load_preview(&c, &account, &blob, &mime, kind);
+                let shown = guarded_load(|| model::load_preview(&c, &account, &blob, &mime, kind));
                 post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_preview_landed(cx, seq, shown); } });
             });
         } else {
@@ -1292,8 +1292,10 @@ impl Shell {
         if self.files.preview_web_place != Place::Shown || !web.file_visible()
             || (!cx.focused() && !crate::automation::enabled()) { return; }
         preview.start_web = false;
+        // a mail attachment's page fetches nothing from the web, whatever its CSP says
+        let remote = preview.att.is_none();
         let Some((page, pdf)) = preview.start_input() else { return };
-        let result = web.show_file(seq, page, pdf);
+        let result = web.show_file(seq, page, pdf, remote);
         if let Err(error) = result {
             self.files_web_event(cx, webview::file_tag(seq), WebEvent::FileNavigationFailed(error));
         } else {
@@ -1306,7 +1308,19 @@ impl Shell {
         if self.page_event_in_switch(cx, &event) { return; }
         if self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag || p.home != self.view) { return; }
         if matches!(event, WebEvent::Input) && self.page_took_pointer(cx) { return; }
-        if matches!(event, WebEvent::Link(_)) && (self.popups().any() || (webview::layers_active() && self.modal_open())) { return; }
+        if matches!(event, WebEvent::Link(_) | WebEvent::RiskyLink(..)) && (self.popups().any() || (webview::layers_active() && self.modal_open())) { return; }
+        // a key from the page while a dialog or menu is over it (the "Open anyway?" question) is the
+        // dialog's: Escape closes the question, not the preview behind it
+        if let WebEvent::Key { name, mods, repeat } = &event {
+            let (name, mods, repeat) = (name.clone(), *mods, *repeat);
+            if self.popups().any() || self.modal_open() {
+                if let Some(web) = self.files.preview_web.as_ref() { web.focus(false); }
+                let press = crate::ui::window::reading::replay_web_key_press(name, mods, repeat);
+                self.run_with_web_key_replay(|sh| sh.event(cx, Event::Key(press)));
+                cx.request_redraw_all();
+                return;
+            }
+        }
         match event {
             WebEvent::Key { name, mods, repeat: false }
                 if webview::preview_undo_key(&name, mods) && self.preview_undo_is_latest(self.files_undo_at()) => { self.undo_last(cx); }
@@ -1320,6 +1334,12 @@ impl Shell {
             // loading it in the preview)
             WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. } | Shown::Pdf(_)))) => {
                 self.files_preview_link(cx, &url, "");
+            }
+            // a link whose text names another address: an attachment's asks first ("Open this
+            // link?"), as the reader's does; a file in Files keeps the plain way
+            WebEvent::RiskyLink(url, text) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. }))) => {
+                let text = if self.files.preview.as_ref().is_some_and(|p| p.att.is_some()) { text } else { String::new() };
+                self.files_preview_link(cx, &url, &text);
             }
             WebEvent::Preview(seq, result) => {
                 let Some(preview) = self.files.preview.as_mut() else { return; };
@@ -1362,10 +1382,25 @@ impl Shell {
         if let Some(p) = self.files.preview.as_mut() {
             if repeated_link(&mut p.last_link, url, std::time::Instant::now()) { return; }
         }
-        match webview::link_action(url, false) {
-            LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}").into(),
+        // an attachment's links are off when its message's are (marked as phishing, links
+        // turned off); a file in Files has no message
+        let off = self.files.preview.as_ref().and_then(|p| p.att.as_ref()).is_some_and(|a| self.att_links_off(&a.msg));
+        match webview::link_action(url, off) {
+            // (automation opens no browser; a link that asks first still asks)
+            LinkAct::Browser(u) if crate::automation::enabled() && webview::link_warning(url, text).is_none() => {
+                self.status = format!("Automation: browser open requested for {u}").into();
+            }
             LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, url, false); }
-            _ => self.follow_checked_link(cx, url, text, false),
+            _ => self.follow_checked_link(cx, url, text, off),
+        }
+        self.files_blur_for_question();
+    }
+
+    /// A question ("Open anyway?", "Open this link?") came up over the preview: its page lets go
+    /// of the keyboard, so the keys go to the question.
+    fn files_blur_for_question(&self) {
+        if self.rx.risky.is_some() {
+            if let Some(web) = self.files.preview_web.as_ref() { web.focus(false); }
         }
     }
 
@@ -1628,6 +1663,16 @@ impl Shell {
             self.files_web_event(cx, webview::file_tag(p.seq), WebEvent::Key { name, mods, repeat: false });
             return "ok".into();
         }
+        // `web-link URL [TEXT]`: a link clicked in the preview's page, as the page reports it (with
+        // the text it shows: one the page found worth a question)
+        if let Some(rest) = name.strip_prefix("web-link ").filter(|_| self.demo && crate::automation::enabled()) {
+            let Some(p) = self.files.preview.as_ref() else { return "error no preview".into(); };
+            let tag = webview::file_tag(p.seq);
+            let (url, text) = rest.trim().split_once(' ').map_or((rest.trim(), ""), |(u, t)| (u, t.trim()));
+            let event = if text.is_empty() { WebEvent::Link(url.into()) } else { WebEvent::RiskyLink(url.into(), text.into()) };
+            self.files_web_event(cx, tag, event);
+            return "ok".into();
+        }
         if matches!(name, "fixture-link" | "fixture-submit") && self.demo && crate::automation::enabled() {
             let Some(web) = self.files.preview_web.as_ref() else { return "error no WebView".into(); };
             if name == "fixture-link" {
@@ -1811,6 +1856,7 @@ impl Shell {
             Control::Open => {
                 let Some(att) = preview.att.clone() else { return };
                 self.open_att_value(cx, &att.msg, att.value);
+                self.files_blur_for_question();
             }
             Control::Download => {
                 if self.files.page.as_ref().is_some_and(|p| p.busy.is_some()) { return; }
@@ -1877,12 +1923,12 @@ impl Shell {
         match client {
             Some(c) => {
                 std::thread::spawn(move || {
-                    let shown = load_att_preview(Some(c.as_ref()), &a, &name, &mime, kind);
+                    let shown = guarded_load(|| load_att_preview(Some(c.as_ref()), &a, &name, &mime, kind));
                     post::hop(move |sh, cx| sh.files_preview_landed(cx, seq, shown));
                 });
             }
             None => {
-                let shown = load_att_preview(None, &a, &name, &mime, kind);
+                let shown = guarded_load(|| load_att_preview(None, &a, &name, &mime, kind));
                 self.files_preview_landed(cx, seq, shown);
             }
         }
@@ -1916,31 +1962,39 @@ fn att_preview_kind(name: &str, mime: &str, size: u64, a: &Value) -> Option<Kind
 /// Loads an attachment's preview (blocking: a worker). A file inside a winmail.dat is decoded
 /// from it again (`tnef::fetch`, the parent capped); anything else goes through the Files
 /// preview's capped download, or the server's parser for a message or a calendar. The demo
-/// (`c` None) shows its own made-up files.
+/// (`c` None) shows its own made-up files. Its page never loads remote content: an attachment is
+/// untrusted, whatever the reader's policy for message bodies.
 fn load_att_preview(c: Option<&jmap::Client>, a: &Value, name: &str, mime: &str, kind: Kind) -> Shown {
     let blob = a["blobId"].as_str().unwrap_or("");
     match c {
         Some(c) if a.get("tnef").is_some() => match crate::tnef::fetch(c, a) {
-            Ok(bytes) => model::preview_bytes(&bytes, mime, kind),
+            Ok(bytes) => model::preview_bytes_with(&bytes, mime, kind, false),
             Err(e) => Shown::Error(e),
         },
-        Some(c) => model::load_preview(c, &c.account, blob, mime, kind),
+        Some(c) => model::load_preview_with(c, &c.account, blob, mime, kind, false),
         None => match kind {
             Kind::Image => demo::files_picture(name).map(Shown::Image)
-                .unwrap_or_else(|| model::preview_bytes(&demo_file_bytes(blob, name), mime, kind)),
-            Kind::Eml => model::eml_preview(&json!({
+                .unwrap_or_else(|| model::preview_bytes_with(&demo_file_bytes(blob, name), mime, kind, false)),
+            Kind::Eml => model::eml_preview_with(&json!({
                 "subject": "Offsite travel arrangements",
                 "from": [{"name": "Robin Ashgrove", "email": "robin@example.com"}],
                 "to": [{"name": "Travel Team", "email": "travel@example.com"}],
                 "htmlBody": [{"partId": "1", "type": "text/html"}],
                 "bodyValues": {"1": {"value": "<p>The travel plan is attached.</p>"}}
-            })),
+            }), false),
             Kind::Calendar => model::calendar_preview(&[json!({
                 "@type": "Event", "title": "Design review", "start": "2026-12-17T10:00:00", "duration": "PT1H",
                 "locations": {"l1": {"name": "Room 3.14"}},
                 "description": "Let's go through the new reader together. Bring your notes."
             })]),
-            _ => model::preview_bytes(&demo_file_bytes(blob, name), mime, kind),
+            _ => model::preview_bytes_with(&demo_file_bytes(blob, name), mime, kind, false),
         },
     }
+}
+
+/// A preview's load on its worker, a panic in a decoder or parser (an untrusted file) included:
+/// that shows as an error instead of leaving the preview loading.
+fn guarded_load(load: impl FnOnce() -> Shown) -> Shown {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load))
+        .unwrap_or_else(|_| Shown::Error("This file could not be read for a preview. Download it to open it.".into()))
 }
