@@ -80,7 +80,7 @@ mod tests {
         write_png(&path, 2, 1, &bgra).unwrap();
         let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut r = dec.read_info().unwrap();
-        let mut buf = vec![0; r.output_buffer_size()];
+        let mut buf = vec![0; r.output_buffer_size().expect("frame size fits in memory")];
         let info = r.next_frame(&mut buf).unwrap();
         assert_eq!((info.width, info.height), (2, 1));
         assert_eq!(&buf[..8], &[0, 0, 255, 255, 30, 20, 10, 255]);
