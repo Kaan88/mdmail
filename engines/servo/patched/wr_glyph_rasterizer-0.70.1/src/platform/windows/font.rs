@@ -229,6 +229,8 @@ impl FontContext {
     }
 
     pub fn delete_font(&mut self, font_key: &FontKey) {
+        // mdmail patch: colour glyphs
+        super::color::forget(font_key);
         if let Some(face) = self.fonts.remove(font_key) {
             self.variations.retain(|k, _| k.0 != *font_key);
             // Check if this was a cached font.
@@ -576,8 +578,40 @@ impl FontContext {
     pub fn end_rasterize(_font: &FontInstance) {
     }
 
+    // mdmail patch: colour glyphs
+    fn rasterize_color_glyph(
+        &mut self,
+        font: &FontInstance,
+        key: &GlyphKey,
+        size: f32,
+        y_scale: f64,
+    ) -> Option<RasterizedGlyph> {
+        let face = self.fonts.get(&font.font_key)?;
+        let data = super::color::font_data(font.font_key, &face.file, face.index)?;
+        let padding = if font.use_texture_padding() { 1 } else { 0 };
+        let glyph = super::color::rasterize(&data, key.index(), size, font.color, padding)?;
+        Some(RasterizedGlyph {
+            left: glyph.left as f32,
+            top: glyph.top as f32,
+            width: glyph.width,
+            height: glyph.height,
+            scale: y_scale.recip() as f32,
+            format: GlyphFormat::ColorBitmap,
+            bytes: glyph.bgra,
+            is_packed_glyph: false,
+        })
+    }
+
     pub fn rasterize_glyph(&mut self, font: &FontInstance, key: &GlyphKey) -> GlyphRasterResult {
         let (size, x_scale, y_scale, bitmaps, transform) = Self::get_glyph_parameters(font, key);
+        // mdmail patch: colour glyphs. A colour font (EMBEDDED_BITMAPS, set by servo-fonts) draws
+        // glyphs that have a colour definition through `color.rs`; anything else, and any
+        // failure there, takes the DirectWrite path below as before.
+        if bitmaps {
+            if let Some(glyph) = self.rasterize_color_glyph(font, key, size, y_scale) {
+                return Ok(glyph);
+            }
+        }
         let (analysis, texture_type, bounds) = self.create_glyph_analysis(font, key, size, transform, bitmaps)
                                                    .or(Err(GlyphRasterError::LoadFailed))?;
         let mut width = (bounds.right - bounds.left) as i32;

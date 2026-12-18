@@ -8,6 +8,8 @@ description = "mdmail's opt-in message engine: Servo behind a small C interface 
 # Its own workspace and lockfile: Servo pins ICU versions that cannot share one lockfile with
 # mdmail's toolkit, so mdmail loads this library at run time instead of linking it.
 [workspace]
+# the patched Servo crates below are path dependencies, not members of this workspace
+exclude = ["patched"]
 
 [lib]
 name = "mdmail_servo"
@@ -28,6 +30,12 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 # draw through ANGLE (Direct3D) instead of WGL; ships libEGL.dll and libGLESv2.dll
 servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
 windows = { version = "0.62", features = ["Win32_Graphics_Dxgi", "Win32_System_LibraryLoader"] }
+
+# Colour emoji on Windows: two Servo crates carried with a small mdmail patch
+# (patched/README.md says what changed and how to re-apply it on a Servo upgrade).
+[patch.crates-io]
+servo-fonts = { path = "patched/servo-fonts-0.9.0" }
+wr_glyph_rasterizer = { path = "patched/wr_glyph_rasterizer-0.70.1" }
 
 [profile.release]
 debug = false

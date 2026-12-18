@@ -143,3 +143,13 @@ version = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies.dwrote]
 version = "0.11.5"
+
+# mdmail patch: colour glyphs (engines/servo/patched/README.md). Both are already in the engine
+# (Servo's canvas draws with vello_cpu); keep them at the versions Servo uses.
+[target.'cfg(target_os = "windows")'.dependencies.skrifa]
+version = "0.44.0"
+default-features = false
+features = ["std"]
+
+[target.'cfg(target_os = "windows")'.dependencies.vello_cpu]
+version = "0.2.0"

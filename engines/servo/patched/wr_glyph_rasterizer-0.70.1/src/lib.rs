@@ -56,6 +56,8 @@ pub mod platform {
     }
     #[cfg(target_os = "windows")]
     pub mod windows {
+        // mdmail patch: colour glyphs (engines/servo/patched/README.md)
+        pub mod color;
         pub mod font;
     }
 }
