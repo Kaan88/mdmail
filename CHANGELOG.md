@@ -7,8 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-Cells copied from a spreadsheet paste into a formatted message as a table.
-
+- Compose window: a menu opened in a popped-out compose window keeps the row you lit with the arrow keys when another window opens or closes under a resting pointer, so Enter chooses it. Windows reports a pointer move then without the pointer moving, and the compose window now ignores such repeats, as the main window already did.
 - Composer: cells copied in Excel paste as a table instead of one paragraph per cell, with their bold, italic and links; Excel's own styles are left out. With no formatted copy on the clipboard (some Google Sheets and LibreOffice copies), tab-separated rows of the same width paste as a table too. The formatted editor can't show tables yet, so, as with a template's table, the message moves to the text editor, where the paste is one step to undo. A table pasted inside a table cell goes in as text. In the plain-text part of the message a table's columns now line up.
 - Composer: the list of images that failed to upload, shown before sending, moves a row at a time as the mouse wheel turns over it, and only over it; Previous, Next and the arrow keys still move a page.
 
