@@ -437,13 +437,16 @@ fn step_label(name: &str) -> &str {
         "jmap_request" => "Read from the JMAP server",
         "create_masked_address" => "Created a masked address",
         "jmap_download" => "Downloaded from the JMAP server",
+        "list_files" => "Looked at your files",
+        "find_files" => "Searched your files",
+        "read_file" => "Read a file",
         name => name,
     }
 }
 
 fn visible_text(text: &str) -> String {
     static TOOL_TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let escaped = TOOL_TAGS.get_or_init(|| regex::Regex::new(r"(?i)(<\s*)\\(/\s*(?:attachment|all-headers))").unwrap());
+    let escaped = TOOL_TAGS.get_or_init(|| regex::Regex::new(r"(?i)(<\s*)\\(/\s*(?:attachment|all-headers|file))").unwrap());
     escaped.replace_all(&context::restore_tags(text), "$1$2").into_owned()
 }
 
