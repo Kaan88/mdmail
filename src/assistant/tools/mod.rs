@@ -702,7 +702,9 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 // the model's own text becomes a file: the user reads it first
                 || tool.name == "create_text_file"
                 // an outsider's bytes go into the user's Files
-                || tool.name == "save_attachment_to_files",
+                || tool.name == "save_attachment_to_files"
+                // a calendar change that emails other people (invitations, answers) or changes guests
+                || args["_alwaysAsk"] == true,
             name: tool.name,
             account: matches!(tool.name, "send_message" | "save_draft" | "open_compose" | "trust_sender" | "unsubscribe")
                 .then(|| args["_prepared"]["approvalAccount"].as_str())
