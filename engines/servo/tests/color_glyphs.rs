@@ -40,20 +40,123 @@ fn glyph(ctx: &mut FontContext, key: FontKey, ch: char) -> GlyphKey {
     GlyphKey::new(index, DevicePoint::zero(), SubpixelDirection::None)
 }
 
-/// Segoe UI Emoji's glyph id for the grinning face.
-fn grinning_face_id(bytes: &Arc<Vec<u8>>) -> u32 {
+/// The glyph id of `ch` in a font.
+fn glyph_id(bytes: &Arc<Vec<u8>>, ch: char) -> u32 {
     let mut ctx = FontContext::new();
     let key = FontKey::new(IdNamespace(900), 1);
     ctx.add_raw_font(&key, bytes.clone(), 0);
-    ctx.get_glyph_index(key, GRINNING_FACE).expect("glyph index")
+    ctx.get_glyph_index(key, ch).expect("glyph index")
+}
+
+/// Segoe UI Emoji's glyph id for the grinning face.
+fn grinning_face_id(bytes: &Arc<Vec<u8>>) -> u32 {
+    glyph_id(bytes, GRINNING_FACE)
+}
+
+fn be16(b: &[u8], at: usize) -> usize {
+    u16::from_be_bytes([b[at], b[at + 1]]) as usize
+}
+
+fn be32(b: &[u8], at: usize) -> usize {
+    u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize
+}
+
+/// Where the table `tag` starts in a font, if it has one.
+fn table(font: &[u8], tag: &[u8; 4]) -> Option<usize> {
+    (0..be16(font, 4)).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == tag).map(|r| be32(font, r + 8))
 }
 
 /// A big-endian u16 field of the table `tag` at `offset`.
 fn table_field<'a>(font: &'a mut [u8], tag: &[u8; 4], offset: usize) -> &'a mut [u8] {
-    let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
-    let record = (0..tables).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == tag).expect("table");
-    let start = u32::from_be_bytes(font[record + 8..record + 12].try_into().unwrap()) as usize;
+    let start = table(font, tag).expect("table");
     &mut font[start + offset..start + offset + 2]
+}
+
+/// The font with one more table (records sorted by tag, as readers binary-search them).
+fn with_table(font: &[u8], tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut tables: Vec<([u8; 4], &[u8])> = (0..be16(font, 4))
+        .map(|i| 12 + 16 * i)
+        .map(|r| (font[r..r + 4].try_into().unwrap(), &font[be32(font, r + 8)..][..be32(font, r + 12)]))
+        .collect();
+    tables.push((*tag, data));
+    tables.sort_by_key(|t| t.0);
+    let mut out = font[..4].to_vec();
+    out.extend((tables.len() as u16).to_be_bytes());
+    out.extend([0u8; 6]);
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        out.extend(tag);
+        out.extend([0u8; 4]);
+        out.extend((offset as u32).to_be_bytes());
+        out.extend((data.len() as u32).to_be_bytes());
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        out.extend(*data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xffff_ffffu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A well-formed PNG whose header claims `width` x `height` RGBA pixels (65535 x 65535: 17 GB to
+/// decode into), with one tiny data chunk.
+fn png_claiming(width: u32, height: u32) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let crc = crc32(&out[start..]);
+        out.extend(crc.to_be_bytes());
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend(width.to_be_bytes());
+    ihdr.extend(height.to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]);
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &[0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01]);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// An sbix table with one strike that gives each of `glyphs` the PNG `png`.
+fn sbix(num_glyphs: usize, glyphs: &[u32], png: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(1u16.to_be_bytes()); // version
+    out.extend(1u16.to_be_bytes()); // flags
+    out.extend(1u32.to_be_bytes()); // one strike
+    out.extend(12u32.to_be_bytes()); // at 12
+    let mut strike = Vec::new();
+    strike.extend(20u16.to_be_bytes()); // ppem
+    strike.extend(72u16.to_be_bytes()); // ppi
+    let mut record = Vec::new();
+    record.extend([0u8; 4]); // origin
+    record.extend(b"png ");
+    record.extend(png);
+    let mut at = 4 + 4 * (num_glyphs + 1);
+    let mut data: Vec<u8> = Vec::new();
+    for gid in 0..=num_glyphs {
+        strike.extend((at as u32).to_be_bytes());
+        if gid < num_glyphs && glyphs.contains(&(gid as u32)) {
+            data.extend(&record);
+            at += record.len();
+        }
+    }
+    strike.extend(data);
+    out.extend(strike);
+    out
 }
 
 #[test]
@@ -153,6 +256,73 @@ fn a_hostile_colour_font_is_drawn_small() {
             }
         }
     }
+}
+
+#[test]
+fn embedded_bitmaps_are_left_to_direct_write() {
+    let original = std::fs::read(segoe_emoji()).expect("Segoe UI Emoji");
+    // Segoe UI Emoji draws in COLR only, so no emoji is lost by leaving bitmaps out
+    assert!(table(&original, b"COLR").is_some());
+    for tag in [b"CBDT", b"CBLC", b"sbix", b"EBDT"] {
+        assert!(table(&original, tag).is_none(), "{}", String::from_utf8_lossy(tag));
+    }
+    let original = Arc::new(original);
+    let face = grinning_face_id(&original);
+    let one = glyph_id(&original, '1');
+    let mut plain = ColorFont::raw(original.clone(), 0);
+    assert!(color::rasterize(plain.data().unwrap(), one, 20.0, ColorU::new(0, 0, 0, 255), 0).is_none(), "'1' has no COLR");
+
+    // a hostile web font: sbix PNGs for '1' and the face that claim 65535 x 65535 pixels. Were
+    // either decoded, the 17 GB buffer would abort this test.
+    let maxp = table(&original, b"maxp").expect("maxp");
+    let num_glyphs = be16(&original, maxp + 4);
+    let hostile = with_table(&original, b"sbix", &sbix(num_glyphs, &[one, face], &png_claiming(65535, 65535)));
+    let mut font = ColorFont::raw(Arc::new(hostile), 0);
+    let data = font.data().expect("parses");
+    for size in [16.0f32, 20.0, 48.0] {
+        let black = ColorU::new(0, 0, 0, 255);
+        assert!(color::rasterize(data, one, size, black, 0).is_none(), "{size} px: '1' takes the DirectWrite path");
+        // COLR comes first: the face is drawn from it, and its bitmap is never decoded
+        let g = color::rasterize(data, face, size, black, 0).expect("the face is drawn from COLR");
+        assert!(g.width <= size as i32 * 2 && g.height <= size as i32 * 2, "{size} px: {}x{}", g.width, g.height);
+    }
+}
+
+#[test]
+fn a_text_colour_layer_takes_the_colour_but_not_its_alpha() {
+    // the paint COLR layers in the text colour use: opaque
+    for color in [ColorU::new(200, 30, 40, 128), ColorU::new(1, 2, 3, 0), ColorU::new(9, 8, 7, 255)] {
+        let paint = color::paint_color(color).to_rgba8();
+        assert_eq!((paint.r, paint.g, paint.b, paint.a), (color.r, color.g, color.b, 255));
+    }
+
+    // Segoe UI Emoji has no layer in the text colour (palette index 0xFFFF), so make one: its
+    // COLR as version 0 (only the v0 layer list) and every layer of the face in the text colour
+    let mut bytes = std::fs::read(segoe_emoji()).expect("Segoe UI Emoji");
+    let id = grinning_face_id(&Arc::new(bytes.clone()));
+    let colr = table(&bytes, b"COLR").expect("COLR");
+    bytes[colr..colr + 2].copy_from_slice(&0u16.to_be_bytes());
+    let (bases, base_records, layer_records) = (be16(&bytes, colr + 2), be32(&bytes, colr + 4), be32(&bytes, colr + 8));
+    let base = (0..bases).map(|i| colr + base_records + 6 * i).find(|&r| be16(&bytes, r) == id as usize).expect("v0 base glyph");
+    let (first, layers) = (be16(&bytes, base + 2), be16(&bytes, base + 4));
+    for layer in first..first + layers {
+        let at = colr + layer_records + 4 * layer + 2;
+        bytes[at..at + 2].copy_from_slice(&0xffffu16.to_be_bytes());
+    }
+    let mut font = ColorFont::raw(Arc::new(bytes), 0);
+    let data = font.data().expect("parses");
+    let draw = |c: ColorU| color::rasterize(data, id, 32.0, c, 0).expect("drawn");
+    let red = draw(ColorU::new(200, 30, 40, 255));
+    let faint_red = draw(ColorU::new(200, 30, 40, 128));
+    let blue = draw(ColorU::new(40, 30, 200, 255));
+    // the layers take the text colour, opaque (BGRA)
+    let near = |p: &[u8], q: [u8; 4]| p.iter().zip(q).all(|(&a, b)| a.abs_diff(b) <= 2);
+    let solid = red.bgra.chunks_exact(4).filter(|p| near(p, [40, 30, 200, 255])).count();
+    assert!(solid > 200, "{solid} pixels in the text colour");
+    assert_ne!(red.bgra, blue.bgra, "a different text colour draws differently");
+    // the text alpha is left to WebRender: the same pixels as an opaque text colour
+    assert_eq!((faint_red.width, faint_red.height), (red.width, red.height));
+    assert!(faint_red.bgra == red.bgra, "the text alpha is not applied here");
 }
 
 #[test]

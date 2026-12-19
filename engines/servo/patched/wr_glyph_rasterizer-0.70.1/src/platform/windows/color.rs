@@ -6,9 +6,15 @@
 //!
 //! DirectWrite's glyph run analysis, which `font.rs` rasterizes with, only gives coverage, so a
 //! COLR emoji (Segoe UI Emoji) came out in the text colour. For a font instance that servo-fonts
-//! marks `EMBEDDED_BITMAPS` (a font with COLR, CBDT or sbix tables), a glyph that has a colour
+//! marks `EMBEDDED_BITMAPS` (on Windows, a font with a COLR table), a glyph that has a COLR
 //! definition is drawn here instead with vello_cpu, which paints COLRv0 and COLRv1 (gradients,
-//! transforms, blend modes) and bitmap glyphs, into a premultiplied BGRA bitmap.
+//! transforms, blend modes), into a premultiplied BGRA bitmap.
+//!
+//! Embedded bitmaps (CBDT, sbix) are not drawn here: vello_cpu decodes their PNGs into a buffer of
+//! the size the PNG header claims (up to 65535 x 65535) before reading any pixels, and a failed
+//! allocation aborts the process, which a web font must not be able to do. Segoe UI Emoji has
+//! only COLR; such glyphs take the DirectWrite path. COLR comes first in vello_cpu, so a glyph
+//! with both is drawn from COLR and its bitmap never decoded.
 //!
 //! Every failure returns `None`, and `font.rs` then draws the glyph as before.
 
@@ -116,7 +122,7 @@ pub struct ColorGlyph {
     pub bgra: Vec<u8>,
 }
 
-/// Draws `glyph` at `size` pixels per em if the font defines it in colour. `color` is the text
+/// Draws `glyph` at `size` pixels per em if the font defines it in COLR. `color` is the text
 /// colour, used by layers that ask for the foreground colour; its alpha is not used here, as
 /// WebRender applies it to the drawn glyph. `padding` transparent pixels are added around it.
 pub fn rasterize(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> Option<ColorGlyph> {
@@ -161,9 +167,8 @@ fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> 
     }
     let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
     let gid = GlyphId::new(glyph);
-    let has_color = font_ref.color_glyphs().get(gid).is_some()
-        || font_ref.bitmap_strikes().glyph_for_size(Size::new(size), gid).is_some();
-    if !has_color {
+    // COLR only: an embedded bitmap is never handed to vello_cpu (see the top of this file)
+    if font_ref.color_glyphs().get(gid).is_none() {
         return None;
     }
 
@@ -181,8 +186,7 @@ fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> 
         },
     );
     let mut resources = vello_cpu::Resources::new();
-    // opaque: WebRender applies the text colour's alpha to the whole glyph
-    ctx.set_paint(vello_cpu::color::AlphaColor::<vello_cpu::color::Srgb>::from_rgba8(color.r, color.g, color.b, 255));
+    ctx.set_paint(paint_color(color));
     ctx.glyph_run(&mut resources, font)
         .font_size(size)
         .hint(false)
@@ -213,6 +217,12 @@ fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> 
         height: out_h as i32,
         bgra,
     })
+}
+
+/// The colour COLR layers drawn in the text colour (palette index 0xFFFF) take: the text colour,
+/// opaque, as WebRender applies its alpha to the whole glyph.
+pub fn paint_color(color: ColorU) -> vello_cpu::color::AlphaColor<vello_cpu::color::Srgb> {
+    vello_cpu::color::AlphaColor::from_rgba8(color.r, color.g, color.b, 255)
 }
 
 /// The inclusive bounds (x0, y0, x1, y1) of the pixels with any alpha in an RGBA image `width`

@@ -17,22 +17,33 @@ in the text colour, while WebView2 draws it in colour. Gecko draws COLR layers o
 Servo has nothing for it, and Servo 0.9.0 / WebRender 0.70.1 are the newest releases.
 
 - **servo-fonts** (`font.rs`, `Font::webrender_font_instance_flags`): on Windows, a font with a
-  COLR, CBDT or sbix table gets `FontInstanceFlags::EMBEDDED_BITMAPS`, as Servo already does on
-  macOS (`platform/macos/font.rs`). The check reuses the cached `has_color_bitmap_or_colr_table`.
-  WebRender then treats the run as a bitmap font (no subpixel position, transform applied by the
-  shader), the setup Gecko uses for colour fonts on Windows.
+  COLR table gets `FontInstanceFlags::EMBEDDED_BITMAPS`, as Servo already does for colour fonts
+  on macOS (`platform/macos/font.rs`). The cached `has_color_bitmap_or_colr_table` rules out
+  other fonts first. WebRender then treats the run as a bitmap font (no subpixel position,
+  transform applied by the shader), the setup Gecko uses for colour fonts on Windows. A font with
+  only embedded bitmaps (CBDT, sbix) is not marked and is drawn as before.
 - **wr_glyph_rasterizer**:
   - `src/platform/windows/color.rs` (new, mdmail's own): draws a glyph that has a COLR (v0 or
-    v1) or bitmap definition with `vello_cpu`, into a premultiplied BGRA bitmap trimmed to its
-    drawn pixels. The font's bytes: a system font file is read once per process, keyed by its
-    path (a FontKey is unique only within one WebRender, and every Servo WebView has its own),
-    and held weakly, so it is freed with the last font face that uses it; a web font uses the
-    bytes WebRender already holds. The font size (at most 512 px) and the metrics that size the
-    canvas are clamped, and a canvas above 1024 px a side is refused, so a hostile web font
-    (a mail's `data:` font) cannot force huge allocations.
+    v1) definition with `vello_cpu`, into a premultiplied BGRA bitmap trimmed to its drawn
+    pixels. The font's bytes: a system font file is read once per process, keyed by its path (a
+    FontKey is unique only within one WebRender, and every Servo WebView has its own), and held
+    weakly, so it is freed with the last font face that uses it; a web font uses the bytes
+    WebRender already holds.
+
+    What a hostile web font (a mail's `data:` font, which the mail CSP allows) can make it
+    allocate is bounded:
+    - The font size (at most 512 px) and the metrics that size the canvas are clamped, and a
+      canvas above 1024 px a side is refused, so a canvas and its copy take at most 4 MB each.
+    - Embedded bitmaps (CBDT, sbix) are never drawn here. vello_cpu would decode their PNGs into
+      a buffer of the size each PNG header claims (up to 65535 x 65535, 17 GB), and a failed
+      allocation aborts the process. Segoe UI Emoji has only COLR. vello_cpu draws COLR first,
+      so a glyph that has both never has its bitmap decoded. A glyph with only a bitmap takes the
+      DirectWrite path.
+    - What remains is what vello_cpu itself does with a COLR glyph's outlines and paint graph on
+      that canvas; it is not separately bounded.
   - `src/platform/windows/font.rs`: each `FontFace` holds its `color::ColorFont`.
     `rasterize_glyph` tries `color.rs` first for `EMBEDDED_BITMAPS` instances and returns
-    `GlyphFormat::ColorBitmap`; on `None` (no colour definition, unreadable font, a size or canvas
+    `GlyphFormat::ColorBitmap`; on `None` (no COLR definition, unreadable font, a size or canvas
     over the limits, a panic in vello_cpu) it carries on with the DirectWrite path unchanged.
     `prepare_font` leaves a bitmap font's text colour as it is (for COLR layers drawn in the
     foreground colour) and turns off its subpixel positions, as on macOS; the DirectWrite path

@@ -386,10 +386,12 @@ impl Font {
 
     pub(crate) fn webrender_font_instance_flags(&self) -> FontInstanceFlags {
         let flags = self.handle.webrender_font_instance_flags();
-        // mdmail patch: colour glyphs (engines/servo/patched/README.md). Mark colour fonts on
-        // Windows as macOS does, so WebRender draws their glyphs as colour bitmaps.
+        // mdmail patch: colour glyphs (engines/servo/patched/README.md). Mark COLR fonts on
+        // Windows as macOS marks colour fonts, so WebRender draws their glyphs as colour bitmaps.
+        // Fonts with only embedded bitmaps (CBDT, sbix) stay as they were: the rasterizer does
+        // not decode their PNGs, whose headers can claim any size.
         #[cfg(target_os = "windows")]
-        if self.has_color_bitmap_or_colr_table() {
+        if self.has_color_bitmap_or_colr_table() && self.table_for_tag(COLR).is_some() {
             return flags | FontInstanceFlags::EMBEDDED_BITMAPS;
         }
         flags
