@@ -107,7 +107,9 @@ impl Entry {
             local_images: Vec::new(),
             in_reply_to: o.in_reply_to.clone(), references: o.references.clone(), answering: o.answering.clone(), forwarding: o.forwarding,
             attachments: o.attachments.iter().map(|a| (a.blob_id.clone(), a.name.clone(), a.mime.clone(), a.size)).collect(),
-            draft_id: o.replaces_draft.clone(), draft_account: o.mail_account.clone(), priority: o.priority, classification: o.classification,
+            // an assistant revision's draft is the user's, never this entry's: a restored entry
+            // becomes a draft of its own and leaves that one alone
+            draft_id: o.replaces_draft.clone().filter(|_| !o.assistant_revision), draft_account: o.mail_account.clone(), priority: o.priority, classification: o.classification,
             at: chrono::Utc::now().timestamp_millis(),
             missing: o.missing_attachments.clone(), unavailable: Vec::new(), missing_files: o.missing_files.clone(),
         }

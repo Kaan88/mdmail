@@ -23,6 +23,8 @@ mod records;
 mod extras;
 mod writing;
 mod attachment;
+mod files;
+mod organise;
 pub(crate) use writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
 
 #[cfg(test)]
@@ -288,6 +290,11 @@ pub trait Host: Send + Sync + 'static {
     /// Publish a mail observation as soon as the read lands, before later work or approval.
     fn mail_prepared(&self, sources: MailSources) {}
     fn draft_origins(&self) -> Vec<mail::MessageId> { Vec::new() }
+    /// Whether this chat has read a message marked as phishing (a card warns then).
+    fn read_phishing(&self) -> bool { false }
+    /// Whether the open message is from `address` and its sender looks forged (the reader then
+    /// offers no Trust sender).
+    fn sender_forged(&self, _address: &str) -> bool { false }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.
@@ -400,11 +407,37 @@ pub struct Outcome {
     pub navigation: Option<(NavigationTarget, String)>,
     /// Completed mailbox changes and their user-only reversal.
     pub mail_change: Option<mail::MailChange>,
+    /// Done by the caller once it holds this answer (`run_limited`), never by a worker whose
+    /// caller gave up: a send's journal is cleared only when its confirmation reached someone.
+    pub(crate) settle: Option<Settle>,
+}
+
+/// Work that follows a tool's answer into the caller's hands (see [`Outcome::settle`]).
+#[derive(Clone)]
+pub(crate) struct Settle(Arc<Mutex<Option<SettleFn>>>);
+
+type SettleFn = Box<dyn FnOnce() + Send>;
+
+impl Settle {
+    pub(crate) fn new(f: impl FnOnce() + Send + 'static) -> Settle { Settle(Arc::new(Mutex::new(Some(Box::new(f))))) }
+
+    fn run(self) {
+        let f = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = f { f(); }
+    }
+}
+
+impl std::fmt::Debug for Settle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Settle") }
+}
+
+impl PartialEq for Settle {
+    fn eq(&self, other: &Settle) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new(), mail_sources: MailSources::default(), draft_target: None, navigation: None, mail_change: None }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), mail_sources: MailSources::default(), draft_target: None, navigation: None, mail_change: None, settle: None }
     }
 
     fn deferred(target: NavigationTarget, label: &str) -> Outcome {
@@ -554,6 +587,8 @@ pub fn all() -> &'static [Tool] {
         tools.extend(calendar::tools());
         tools.extend(jmap::tools());
         tools.extend(extras::tools());
+        tools.extend(files::tools());
+        tools.extend(organise::tools());
         tools
     })
 }
@@ -689,9 +724,16 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 // Trash, Junk and a replaced address list ask even in Automatic mode
                 || (matches!(tool.name, "move_messages" | "copy_messages") && args["_toTrashJunk"] == true)
                 || (tool.name == "mark_messages" && args["junk"] == true)
-                || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
+                || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some()))
+                // the model's own text becomes a file: the user reads it first
+                || tool.name == "create_text_file"
+                // an outsider's bytes go into the user's Files
+                || tool.name == "save_attachment_to_files"
+                // a calendar change that emails other people (invitations, answers) or changes guests
+                // a tool's `describe` can ask for this (removing contact entries, an import)
+                || args["_alwaysAsk"] == true,
             name: tool.name,
-            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose" | "unsubscribe")
+            account: matches!(tool.name, "send_message" | "save_draft" | "open_compose" | "trust_sender" | "unsubscribe")
                 .then(|| args["_prepared"]["approvalAccount"].as_str())
                 .flatten()
                 .filter(|s| !s.trim().is_empty())
@@ -703,7 +745,8 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
             html_link_count: args["_prepared"]["htmlLinkCount"].as_u64().map(|n| n as usize),
             confirm_label: tool.confirm_label.and_then(|f| f(&args)),
             danger: (risk == Risk::Confirm && tool.name != "send_message")
-                || (tool.name == "copy_messages" && args["_crossAccount"] == true),
+                || (tool.name == "copy_messages" && args["_crossAccount"] == true)
+                || (tool.name == "save_attachment_to_files" && (args["_crossLogin"] == true || args["_suspect"] == true)),
         };
         // The time the user takes to decide is not part of the tool execution budget.
         match wait_for_work(ctx, None, move |c| c.host.approve(&description, opts, &c.signal))? {
@@ -778,6 +821,8 @@ fn run_limited(tool: &Tool, risk: Risk, run: fn(&Value, &Ctx) -> Result<Outcome,
             }
         }
         Wait::Done(out, _) => out.map(|mut o| {
+            // the answer is in the caller's hands: what waited for that is done now
+            if let Some(settle) = o.settle.take() { settle.run(); }
             o.content = cap_publication(&o.content, MAX_RESULT, &ctx.settings.provider_redactor());
             o
         }),

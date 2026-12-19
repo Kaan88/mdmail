@@ -369,6 +369,30 @@ pub(crate) fn prepared(n: Value, acc: &str) -> Value { prepare(n, acc, false) }
 /// Forget every node (another account, a sign-out).
 pub(crate) fn reset() { ST.with(|s| *s.borrow_mut() = State::default()); }
 
+/// Run `f` with listing `l` as the nodes this thread holds, then put back what the thread held
+/// before (even when `f` panics). The assistant's file tools run on a worker thread of their own
+/// and plan with the same helpers as the view ([`move_plan`], [`delete_op`], [`restore_plan`]);
+/// this never touches the view's nodes on the UI thread.
+pub(crate) fn with_listing<R>(l: Listing, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<State>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(before) = self.0.take() { let _ = ST.try_with(|s| *s.borrow_mut() = before); }
+        }
+    }
+    let _restore = Restore(Some(ST.with(|s| std::mem::take(&mut *s.borrow_mut()))));
+    store(l);
+    f()
+}
+
+/// The trash folder and everything in it (keys): what no listing shows.
+pub(crate) fn trash_keys() -> HashSet<String> { ST.with(|s| trash_subtree(&s.borrow())) }
+
+/// What the trash holds: (item, deleted at ms, the folder key it came from).
+pub(crate) fn trash_entries() -> Vec<(Value, Option<i64>, Option<String>)> {
+    ST.with(|s| trashed_items(&s.borrow()).into_iter().map(|(n, _, ms, from)| (n, ms, from)).collect())
+}
+
 /// Apply FileNode deltas of each account to the nodes as the view holds them.
 fn apply_deltas(nodes: &mut Vec<Value>, primary: &str, ds: &[crate::livesync::Applied]) {
     for (_, acc, _, d) in ds {
@@ -730,8 +754,10 @@ fn restore_plan_in(s: &State, id: &str) -> Option<(String, Value)> {
     let hidden = trash_subtree(s);
     let target = from.filter(|f| s.nodes.iter().any(|x| !shared(x) && key(x) == *f && is_dir(x) && !hidden.contains(f)));
     let tk = target.clone().unwrap_or_default();
-    let used: HashSet<String> = s.nodes.iter().filter(|x| !shared(x) && parent_key(x) == tk && !hidden.contains(&key(x)))
+    let mut used: HashSet<String> = s.nodes.iter().filter(|x| !shared(x) && parent_key(x) == tk && !hidden.contains(&key(x)))
         .filter_map(|x| x["name"].as_str().map(String::from)).collect();
+    // the trash folder and the Device Sync file are hidden from listings but hold their names
+    if tk.is_empty() { used.extend([TRASH_NAME.to_string(), crate::device_sync::FILE_NAME.to_string()]); }
     let name = n["name"].as_str().unwrap_or("").to_string();
     let free = unique_name(&name, &used);
     let mut patch = json!({"parentId": target});
@@ -937,6 +963,21 @@ pub fn duplicate(c: &Client, op: &DuplicateOp) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_to_the_top_never_takes_the_trash_or_sync_name() {
+        let nodes = vec![
+            json!({"id": "tr", "parentId": null, "name": TRASH_NAME, "nodeType": "directory"}),
+            json!({"id": "b", "parentId": "tr", "name": "1765000000000~gone", "nodeType": "directory"}),
+            json!({"id": "x", "parentId": "b", "name": TRASH_NAME, "nodeType": "directory"}),
+            json!({"id": "y", "parentId": "b", "name": crate::device_sync::FILE_NAME, "nodeType": "file", "blobId": "q"}),
+        ];
+        let l = Listing { nodes: nodes.into_iter().map(|n| prepare(n, "A", false)).collect(), primary: "A".into(), ..Default::default() };
+        with_listing(l, || {
+            assert_eq!(restore_plan("x").unwrap().1["update"]["x"], json!({"parentId": null, "name": ".Trash (2)"}));
+            assert_eq!(restore_plan("y").unwrap().1["update"]["y"], json!({"parentId": null, "name": ".mdmail-sync (2).json"}));
+        });
+    }
 
     #[test]
     fn listings_refuse_a_delegated_primary_file_account() {

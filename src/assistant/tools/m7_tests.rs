@@ -100,7 +100,9 @@ fn draft_and_send_use_the_approved_body_recipients_and_identity() {
     assert_eq!(mail["bcc"][0]["email"], "blind@example.test");
     assert_eq!(mail["keywords"]["$draft"], true);
     let submission = &s.calls("EmailSubmission/set")[0]["create"]["s"];
-    assert_eq!(submission["emailId"], "#d");
+    // the composer's send pipeline: the send copy is created first, then submitted by its id
+    let copy = s.emails("a").into_iter().find(|e| e["subject"] == "Sample" && e["mailboxIds"]["sent"] == true).unwrap();
+    assert_eq!(submission["emailId"], copy["id"]);
     assert_eq!(submission["identityId"], "i2");
     assert!(submission["envelope"]["rcptTo"].as_array().unwrap().iter().any(|r| r["email"] == "archive@example.test"));
     let card = &h.asked()[1];

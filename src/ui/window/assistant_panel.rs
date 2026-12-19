@@ -427,6 +427,8 @@ fn step_label(name: &str) -> &str {
         "list_tags" => "Looked at your tags",
         "list_address_books" => "Looked at your address books",
         "get_contact" => "Read a contact",
+        "find_duplicate_contacts" => "Looked for duplicate contacts",
+        "export_contacts" => "Exported contacts as vCard",
         "list_mailing_lists" => "Looked at your mailing lists",
         "open_message" => "Opened a message",
         "show_folder" => "Showed a folder",
@@ -435,13 +437,19 @@ fn step_label(name: &str) -> &str {
         "jmap_request" => "Read from the JMAP server",
         "create_masked_address" => "Created a masked address",
         "jmap_download" => "Downloaded from the JMAP server",
+        "list_files" => "Looked at your files",
+        "find_files" => "Searched your files",
+        "read_file" => "Read a file",
+        "list_scheduled" => "Checked your scheduled mail",
+        "reschedule_message" => "Rescheduled a message",
+        "cancel_scheduled" => "Cancelled a scheduled send",
         name => name,
     }
 }
 
 fn visible_text(text: &str) -> String {
     static TOOL_TAGS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let escaped = TOOL_TAGS.get_or_init(|| regex::Regex::new(r"(?i)(<\s*)\\(/\s*(?:attachment|all-headers))").unwrap());
+    let escaped = TOOL_TAGS.get_or_init(|| regex::Regex::new(r"(?i)(<\s*)\\(/\s*(?:attachment|all-headers|file))").unwrap());
     escaped.replace_all(&context::restore_tags(text), "$1$2").into_owned()
 }
 
@@ -566,6 +574,151 @@ impl Mail for AppMail {
         });
         result
     }
+
+    fn edit_tags(&self, edit: &mut dyn FnMut(&mut Vec<crate::tags::TagDef>) -> Result<String, String>) -> Result<String, String> {
+        let login = self.memory_client()?.login_key().to_owned();
+        let mut result = Err(tools::LOGGED_OUT.into());
+        let mut deleted = Vec::new();
+        settings::with_live(|s| {
+            if self.memory_client().is_err() { return; }
+            let mut defs = crate::tags::parse(crate::tags::value_for(s.prefs.get(crate::tags::KEY), &login));
+            let before: Vec<String> = defs.iter().map(|d| d.id.clone()).collect();
+            result = edit(&mut defs);
+            if result.is_ok() {
+                crate::tags::store(&mut s.prefs, &login, crate::tags::to_value(&defs));
+                s.save();
+                deleted = before.into_iter().filter(|id| !defs.iter().any(|d| d.id == *id)).collect();
+            }
+        });
+        if result.is_ok() { self.refresh_window(Refresh::Tags(deleted)); }
+        result
+    }
+
+    fn saved_searches(&self) -> Result<Vec<crate::saved_searches::Saved>, String> {
+        Ok(crate::saved_searches::load(self.memory_client()?.login_key()))
+    }
+
+    fn add_saved_search(&self, name: &str, query: &str) -> Result<(), String> {
+        let done = crate::saved_searches::add(self.memory_client()?.login_key(), name, query);
+        if done.is_ok() { self.refresh_window(Refresh::Searches); }
+        done
+    }
+
+    fn remove_saved_search(&self, id: &str) -> Result<bool, String> {
+        let done = crate::saved_searches::remove(self.memory_client()?.login_key(), id);
+        if done.is_ok() { self.refresh_window(Refresh::Searches); }
+        done
+    }
+
+    fn trusted_senders(&self) -> Result<Vec<String>, String> {
+        self.memory_client()?;
+        Ok(crate::trustbook::view_list(&settings::snapshot()))
+    }
+
+    fn trust_sender(&self, address: &str) -> Result<String, String> {
+        let (key, _, _) = self.list.first().ok_or(tools::LOGGED_OUT)?;
+        self.memory_client()?;
+        let client = crate::unified::cached_client(key).ok_or(tools::LOGGED_OUT)?;
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let on = crate::trustbook::setting_on(&settings::snapshot());
+        crate::trustbook::trust_sender(Arc::new(move |m: Option<Result<String, String>>| { let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(m); }),
+            Some(client), address.to_owned(), on);
+        let answer = rx.recv_timeout(Duration::from_secs(15)).map_err(|_| tools::OUTCOME_UNKNOWN.to_string())?;
+        if matches!(answer, Some(Ok(_))) { self.refresh_window(Refresh::Trusted); }
+        match answer {
+            Some(Ok(text)) => Ok(text),
+            Some(Err(e)) => Err(e),
+            None => Err(tools::LOGGED_OUT.into()),
+        }
+    }
+
+    fn untrust_sender(&self, address: &str) -> Result<(), String> {
+        let (key, _, _) = self.list.first().ok_or(tools::LOGGED_OUT)?;
+        self.memory_client()?;
+        let client = crate::unified::cached_client(key).ok_or(tools::LOGGED_OUT)?;
+        let result = if crate::trustbook::setting_on(&settings::snapshot()) {
+            crate::trustbook::remove(&client, address, crate::trustbook::generation())
+        } else {
+            let addr = crate::trust::sender_key(address);
+            settings::trusted_local_update(|l| l.retain(|e| *e != addr));
+            Ok(())
+        };
+        if result.is_ok() { self.refresh_window(Refresh::Trusted); }
+        // the session ended or the account changed while this ran
+        result.map_err(|e| if e == "stale" { tools::LOGGED_OUT.to_string() } else { e })
+    }
+
+    fn mute_folder(&self, scope: &str, folder: &str, muted: bool) -> Result<(), String> {
+        if !self.active() { return Err(tools::LOGGED_OUT.into()); }
+        settings::update_pref(crate::folders::KEY_MUTES, |v| {
+            let mut m = crate::folders::Mutes::decode(v);
+            m.set_muted(scope, folder, muted);
+            m.encode()
+        });
+        self.refresh_window(Refresh::Folders);
+        Ok(())
+    }
+
+    fn hides_unsubscribed(&self) -> bool {
+        settings::Settings::load().bool(crate::folders::KEY_HIDE_UNSUBSCRIBED, false)
+    }
+
+    fn folder_subscribed(&self, login: &str, _account: &str, folder: &str, on: bool) {
+        let (generation, login, folder) = (self.generation, login.to_owned(), folder.to_owned());
+        // as the folder settings' switch does: the shown folder list takes the change at once
+        post::hop(move |sh, cx| {
+            if !app::is_current(generation) || mail::view_login() != login { return; }
+            mail::patch_mailboxes(|boxes| for m in boxes.iter_mut().filter(|m| m["id"] == folder.as_str()) { m["isSubscribed"] = json!(on); });
+            sh.folders_changed(cx);
+            cx.request_redraw_all();
+        });
+    }
+}
+
+/// What a local-settings change made by the assistant has to refresh in the window.
+enum Refresh {
+    /// Tags renamed, recoloured or deleted (the deleted keys).
+    Tags(Vec<String>),
+    Searches,
+    /// Who is trusted changed: the open message's pictures and banner are decided again.
+    Trusted,
+    Folders,
+}
+
+/// Whether an open Settings page may reload now: never under the user's typing, and never while
+/// the Trusted senders editor is open or saving (its Save compares with the list it showed).
+fn settings_may_reload(p: &crate::ui::settings_page::Page) -> bool {
+    !p.busy_typing() && p.trusted_save().is_none()
+}
+
+impl AppMail {
+    /// After a local-settings change, as the window's own menus refresh after theirs: the sidebar,
+    /// the message list's tag pills and the open message's header, the search box's saved
+    /// searches, the open message's pictures, and an open Settings page.
+    fn refresh_window(&self, what: Refresh) {
+        let generation = self.generation;
+        post::hop(move |sh, cx| {
+            if !app::is_current(generation) { return; }
+            sh.folders_changed(cx);
+            match &what {
+                Refresh::Tags(deleted) => {
+                    sh.mlist.rebuild(mail::list_rows());
+                    sh.refresh_retained_header();
+                    if let Some(p) = sh.settings_page.as_mut() { for id in deleted { p.forget_deleted_tag(id); } }
+                }
+                Refresh::Searches => sh.sx.stale(),
+                // as trustbook_done does: the reader's own rule (not junk, not forged) decides
+                Refresh::Trusted => {
+                    if crate::redecide_remote() { sh.show_page(); }
+                    sh.refresh_banners();
+                }
+                Refresh::Folders => {}
+            }
+            if let Some(p) = sh.settings_page.as_mut().filter(|p| settings_may_reload(p)) { p.load(); }
+            cx.request_redraw_all();
+        });
+    }
 }
 
 struct UiHost {
@@ -663,6 +816,19 @@ impl tools::Host for UiHost {
 
     fn mail_prepared(&self, sources: tools::MailSources) {
         post_chat_observations(self.chat_id.clone(), self.generation, sources);
+    }
+
+    fn read_phishing(&self) -> bool {
+        self.on_window(|shell, _| Ok(shell.ai.log.sources.blocked())).unwrap_or(true)
+    }
+
+    fn sender_forged(&self, address: &str) -> bool {
+        // as the reader, which hides Trust sender for a sender its server's checks do not back
+        let address = crate::trust::sender_key(address);
+        self.on_window(move |shell, _| Ok(shell.rx.msg.as_ref().is_some_and(|m| {
+            let from = m["from"][0]["email"].as_str().unwrap_or("");
+            crate::trust::sender_key(from) == address && crate::trust::forged(&crate::reader::open_trust(m), from)
+        }))).unwrap_or(true)
     }
 
     fn draft_origins(&self) -> Vec<MessageId> {

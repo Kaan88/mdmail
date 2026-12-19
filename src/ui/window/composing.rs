@@ -65,6 +65,32 @@ fn restore_draft_metadata(composer: &mut Composer, message: &Value) {
     composer.missing_files = compose::missing_files(message);
 }
 
+/// What the assistant's reviewed message (`outgoing_json`) carried over from the draft it revises:
+/// classification and the note about missing attachments.
+fn restore_reviewed_metadata(composer: &mut Composer, outgoing: &Value) {
+    composer.classification = outgoing["classification"].as_str().and_then(crate::classification::Label::from_name);
+    composer.missing = outgoing["missingAttachments"].as_str().map(str::to_owned);
+    composer.missing_files = serde_json::from_value(outgoing["missingFiles"].clone()).unwrap_or_default();
+}
+
+/// The composer's menus as the assistant set them: importance, receipts and tags. A receipt the
+/// call turned off explicitly is off; one it left out keeps the composer's default.
+fn assistant_menus(composer: &mut Composer, args: &Value) {
+    let p = &args["_prepared"];
+    composer.priority = p["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8;
+    match args["readReceipt"].as_bool() {
+        Some(on) => composer.read_receipt = on,
+        None => composer.read_receipt |= p["readReceipt"] == true,
+    }
+    match args["deliveryNotice"].as_bool() {
+        Some(on) => composer.request_dsn = on,
+        None => composer.request_dsn |= p["deliveryNotice"] == true,
+    }
+    for tag in p["keywords"].as_array().into_iter().flatten().filter_map(|t| t.as_str()) {
+        if !composer.recovered_keywords.iter().any(|known| known == tag) { composer.recovered_keywords.push(tag.to_owned()); }
+    }
+}
+
 #[test]
 fn rereview_editable_copy_keeps_priority_classification_and_missing_parts() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -89,6 +115,38 @@ fn rereview_editable_copy_keeps_priority_classification_and_missing_parts() {
     assert_eq!(outgoing.missing_files, files);
     assert!(outgoing.missing_attachments.unwrap().contains("budget.xlsx"));
     assert!(outgoing.replaces_draft.is_none());
+}
+
+#[test]
+fn an_assistant_revision_with_a_new_body_keeps_the_drafts_metadata_and_explicit_receipts() {
+    use crate::classification::Label;
+    let files = vec![("budget.xlsx".to_string(), 1000_usize)];
+    compose::start(compose::ComposeKind::New, None, "ann@example.test", &[]);
+    let mut composer = Composer::new("New message", "", &compose::Opening::default());
+    // the user's defaults: both receipts on
+    composer.read_receipt = true;
+    composer.request_dsn = true;
+    // the reviewed message of open_compose(draftId, body) (`writing::outgoing_json`)
+    let args = serde_json::json!({"draftId": "D1", "body": "New text", "readReceipt": false, "deliveryNotice": false,
+        "_prepared": {"replacesDraft": "D1", "priority": 1, "readReceipt": false, "deliveryNotice": false, "keywords": ["$label:work"],
+            "outgoing": {"classification": Label::Confidential.name(), "missingAttachments": "budget.xlsx", "missingFiles": files}}});
+    restore_reviewed_metadata(&mut composer, &args["_prepared"]["outgoing"]);
+    assistant_menus(&mut composer, &args);
+    assert_eq!(composer.classification, Some(Label::Confidential));
+    assert_eq!(composer.missing.as_deref(), Some("budget.xlsx"));
+    assert_eq!(composer.missing_files, files);
+    assert!(!composer.read_receipt && !composer.request_dsn, "an explicit false turns them off");
+    assert_eq!(composer.priority, 1);
+    assert_eq!(composer.recovered_keywords, ["$label:work"]);
+    let outgoing = compose::outgoing(&composer.saved_form());
+    assert_eq!(outgoing.classification, Some(Label::Confidential));
+    assert_eq!(outgoing.missing_files, files);
+    assert!(!outgoing.read_receipt && !outgoing.request_dsn);
+    // left out of the call: the composer's default stays
+    composer.read_receipt = true;
+    composer.request_dsn = true;
+    assistant_menus(&mut composer, &serde_json::json!({"_prepared": {"readReceipt": false, "deliveryNotice": false}}));
+    assert!(composer.read_receipt && composer.request_dsn);
 }
 
 /// What an inline reply says when the list, a folder or the search is used under it and the
@@ -439,6 +497,7 @@ impl Shell {
     pub(super) fn assistant_compose(&mut self, cx: &mut Cx<'_, Msg>, args: &serde_json::Value) -> Result<(), String> {
         if self.composer.is_some() { return Err("Close or park the current composer first.".into()); }
         let p = &args["_prepared"];
+        if let Some(refusal) = self.assistant_draft_parked(p) { return Err(refusal); }
         let Session::Live { client, .. } = &self.session else { return Err("The sending account is no longer connected.".into()); };
         let login = p["login"].as_str().unwrap_or_default();
         if login != client.login_key() || p["account"] != client.account { return Err("Switch to the sending account first.".into()); }
@@ -448,7 +507,19 @@ impl Shell {
         else { ComposeKind::New };
         let original = p.get("original").filter(|m| m.is_object());
         let (me, _) = self.compose_login();
-        let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), login);
+        // a body-less draft revision reopens the draft as Drafts does: formatting, quote, inline
+        // images and signature as they were; the draft is the one this composer replaces
+        let draft = p.get("draftMessage").filter(|m| m.is_object());
+        let mut opening = match draft {
+            Some(m) => {
+                let opening = compose::start_draft(m).0;
+                compose::assistant_take_over();
+                opening
+            }
+            None => compose::start_for_login(kind, original, &me, &crate::identity_addresses(), login),
+        };
+        // the revised draft's body is the user's: the identity's signature is not added again
+        if draft.is_none() && p["replacesDraft"].is_string() { compose::preserve_signature(); }
         let mut origins: Vec<_> = serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default();
         origins.extend(self.ai_current_origins());
         compose::assistant_origins(origins);
@@ -457,10 +528,15 @@ impl Shell {
         opening.cc = str_("cc");
         opening.bcc = str_("bcc");
         opening.subject = str_("subject");
-        let body = args["body"].as_str().unwrap_or_default();
-        if !body.is_empty() {
-            let mut doc = crate::rte::model::Doc::from_text(body);
+        let body = p["bodyText"].as_str().unwrap_or_default();
+        if draft.is_none() && (!body.is_empty() || p["bodyHtml"].is_string()) {
+            // a Markdown body, or a revised draft's formatted one, comes as the HTML reviewed
+            let mut doc = match p["bodyHtml"].as_str() {
+                Some(html) => crate::rte::model::Doc { blocks: crate::rte::html::import(html) },
+                None => crate::rte::model::Doc::from_text(body),
+            };
             if original.is_some() { doc.blocks.extend(crate::rte::doc().blocks); }
+            doc.fix();
             crate::rte::set_doc(doc);
         }
         if let Some(identity) = p["identity"].as_str() { compose::choose_identity(identity); }
@@ -475,10 +551,44 @@ impl Shell {
             .or_else(|| (!raw_of.is_empty()).then_some(raw_of))
             .map(str::to_owned);
         self.open_composer(cx, title, raw_of, opening, true);
+        // an account change or a busy dock can keep the composer from opening
+        if self.composer.is_none() { return Err("The composer could not be opened.".into()); }
         if let Some(k) = self.composer.as_mut() {
             k.source_row_id = source_row;
+            match draft {
+                Some(m) => restore_draft_metadata(k, m),
+                // a revision with a new body keeps the draft's classification and missing-file note
+                None if p["replacesDraft"].is_string() => restore_reviewed_metadata(k, &p["outgoing"]),
+                None => {}
+            }
+            assistant_menus(k, args);
         }
+        // a revised draft: this composer's saves and its send replace it; Discard leaves it
+        if let Some(id) = p["replacesDraft"].as_str() {
+            let list = |key: &str| serde_json::from_value::<Vec<String>>(p[key].clone()).unwrap_or_default();
+            compose::assistant_revision(id, list("inReplyTo"), list("references"));
+            self.protect_draft(id);
+        }
+        // one row each: a forward already carries the original's attachments
+        let have = compose::attachments_now();
+        let parts: Vec<jmap::Attachment> = p["parts"].as_array().into_iter().flatten().map(|part| jmap::Attachment {
+            blob_id: part["blobId"].as_str().unwrap_or_default().to_owned(),
+            name: part["name"].as_str().unwrap_or("attachment").to_owned(),
+            mime: part["type"].as_str().unwrap_or("application/octet-stream").to_owned(),
+            size: part["size"].as_u64().unwrap_or(0) as usize,
+        }).filter(|a| !a.blob_id.is_empty() && !have.iter().any(|h| h.blob_id == a.blob_id && h.name == a.name)).collect();
+        if !parts.is_empty() { compose::add_attachments(parts); }
+        // what the assistant set is where this composer starts: closing it untouched saves nothing
+        self.compose_baseline();
         Ok(())
+    }
+
+    /// A revision of a draft that is already in a parked composer: refused (a second composer on
+    /// the same draft would save over the parked one's work).
+    pub(super) fn assistant_draft_parked(&self, p: &Value) -> Option<String> {
+        let draft = p["replacesDraft"].as_str()?;
+        self.parked_with_draft(draft, p["account"].as_str())?;
+        Some("That draft is already open in a parked composer. Ask the user to resume it from the bar at the foot of the mail view, or to close it first.".into())
     }
 
     pub(super) fn assistant_draft_card(&mut self, cx: &mut Cx<'_, Msg>, text: &str,
@@ -801,7 +911,7 @@ impl Shell {
     pub(super) fn compose_draft_from(&mut self, cx: &mut Cx<'_, Msg>, row: Option<&str>, m: &serde_json::Value) {
         // already open in its own window: bring that window to the front (never open a second copy)
         if self.composer_popped_out()
-            && m["id"].as_str().is_some_and(|id| compose::snapshot().draft_id() == Some(id))
+            && m["id"].as_str().is_some_and(|id| compose::snapshot().draft_id() == Some(id) || compose::assistant_replaces().as_deref() == Some(id))
             && self.same_draft_account(compose::snapshot().draft_account(), m["__sharedAccount"].as_str())
         {
             self.raise_popout_window(cx);
@@ -819,7 +929,8 @@ impl Shell {
         }
         if let Some(id) = self.parked_draft_message(m) { return self.resume(cx, id); }
         let account = m["__draftAccount"].as_str();
-        if self.composer.is_some() && compose::snapshot().draft_id() == m["id"].as_str()
+        if self.composer.is_some() && (compose::snapshot().draft_id() == m["id"].as_str()
+            || (m["id"].is_string() && compose::assistant_replaces().as_deref() == m["id"].as_str()))
             && self.same_draft_account(compose::draft_account().as_deref(), account) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
         if let Some(id) = m["id"].as_str() { self.protect_draft(id); }

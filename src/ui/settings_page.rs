@@ -648,6 +648,30 @@ fn unify(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains('\r') { text.replace("\r\n", "\n").into() } else { text.into() }
 }
 
+/// The device's trusted list after its editor's Save, as the address book path does it: what was
+/// added and removed against the list the editor opened from (`opened`), applied to the list as it
+/// is now (`now`). An address trusted or removed elsewhere meanwhile keeps that change.
+fn rebase_trusted(opened: &str, typed: &str, now: &[String]) -> String {
+    let opened = crate::trust::parse_list(&unify(opened));
+    let (add, remove) = crate::trustbook::text_changes(&opened, typed);
+    let mut out: Vec<String> = now.iter().filter(|a| !remove.contains(a)).cloned().collect();
+    for a in add { if !out.contains(&a) { out.push(a); } }
+    crate::trust::list_text(&out)
+}
+
+#[cfg(test)]
+#[test]
+fn a_stale_trusted_senders_editor_keeps_changes_made_meanwhile() {
+    let now = vec!["ann@example.test".to_owned(), "agent@example.test".to_owned()];
+    // opened with ann and bob; the assistant then trusted agent@ and stopped trusting bob@
+    let saved = rebase_trusted("ann@example.test\r\nbob@example.test", "ann@example.test\nbob@example.test\ncarol@example.test", &now);
+    let saved = crate::trust::parse_list(&saved);
+    assert_eq!(saved, ["ann@example.test", "agent@example.test", "carol@example.test"]);
+    // a line the user deleted goes, even if the list changed meanwhile
+    let saved = crate::trust::parse_list(&rebase_trusted("ann@example.test\nbob@example.test", "bob@example.test", &now));
+    assert_eq!(saved, ["agent@example.test"]);
+}
+
 /// A save of every draft in progress: the page and search to come back to, the drafts left.
 /// `forms`: the server sections whose Save this run has already asked for.
 struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str>, inline: Vec<&'static str>,
@@ -3252,6 +3276,11 @@ impl Page {
             self.lines = Some(l);
             return Act::Button(crate::trustbook::SAVE_KEY.into());
         }
+        // the device's own list too: only what was typed against the list the editor opened from
+        // changes, so a sender trusted or removed meanwhile (by the assistant) stays that way
+        let t = if l.key == crate::trust::TRUSTED_KEY {
+            rebase_trusted(&l.original, &t, &crate::trust::trusted_list(&crate::settings::snapshot()))
+        } else { t };
         let a = self.apply(self.control_id(i), FormValue::Text(t));
         if matches!(a, Act::Say(_)) {
             // refused (the server data is not read yet, a wrong value): the editor stays

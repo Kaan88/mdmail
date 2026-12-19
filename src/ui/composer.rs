@@ -677,7 +677,10 @@ impl Composer {
             find: None,
             sending: None,
             recovery: String::new(),
-            keep_draft: compose::reopened(),
+            // a reopened draft is kept; an assistant's revision of one (opened with `start_draft`,
+            // its draft the one it replaces) is a new, unsaved composer until the user edits it:
+            // closing, parking or quitting it untouched writes nothing over that draft
+            keep_draft: compose::reopened() && compose::assistant_replaces().is_none(),
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
