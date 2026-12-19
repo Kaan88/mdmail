@@ -192,7 +192,8 @@ pub(crate) fn outgoing_links(html: &str) -> Vec<(String, String)> {
 
 fn style_prop(attrs: &[(String, String)], prop: &str) -> Option<String> {
     let st = attr(attrs, "style")?;
-    st.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case(prop))
+    // the last declaration wins, as in CSS
+    st.split(';').filter_map(|d| d.split_once(':')).filter(|(k, _)| k.trim().eq_ignore_ascii_case(prop)).last()
         .map(|(_, v)| v.trim().trim_end_matches("!important").trim().to_string())
 }
 
@@ -249,6 +250,10 @@ struct Builder {
     table: Option<(u32, i32, i32)>,
     table_depth: usize,
     next_table: u32,
+    /// The current row's next free column, and the places later rows' cells take from a
+    /// `rowspan` above them.
+    next_col: u32,
+    spanned: std::collections::HashSet<(i32, u32)>,
     heading: Option<u8>,
     pending_space: bool,
     verbatim_spans: Vec<bool>,
@@ -450,7 +455,7 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
     let rich = crate::compose::rich_editor_enabled();
     let mut b = Builder {
         blocks: vec![], cur: None, marks: vec![], lists: vec![], quote: 0, pre: 0, aligns: vec![], table: None,
-        table_depth: 0, next_table: 0, heading: None, pending_space: false,
+        table_depth: 0, next_table: 0, next_col: 0, spanned: Default::default(), heading: None, pending_space: false,
         verbatim_spans: Vec::new(), keep_trailing_space: false,
     };
     let mut para_start = None;
@@ -531,22 +536,48 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                             b.block_break(); b.flush();
                             b.table = Some((b.next_table, -1, 0));
                             b.next_table += 1;
+                            b.spanned.clear();
                         } else { b.block_break(); }
                     }
                     "tr" => {
-                        if b.table_depth == 1 { if let Some(t) = &mut b.table { t.1 += 1; t.2 = 0; } b.flush(); } else { b.block_break(); }
+                        if b.table_depth == 1 { if let Some(t) = &mut b.table { t.1 += 1; t.2 = 0; } b.next_col = 0; b.flush(); } else { b.block_break(); }
                     }
                     "td" | "th" => {
                         if b.table_depth == 1 {
                             b.flush();
+                            // an unclosed cell's marks end where the next cell starts
+                            b.pop_to("th");
                             if let Some(t) = &mut b.table {
-                                if t.1 < 0 { t.1 = 0; }
-                                t.2 += 1;
-                                let mut blk = Block::new(Kind::Cell { table: t.0, row: t.1 as u32, col: (t.2 - 1) as u32, header: n == "th" });
+                                if t.1 < 0 { t.1 = 0; b.next_col = 0; }
+                                // a merged cell (colspan, rowspan) keeps its place; the places
+                                // it covers stay empty cells, so later values stay in their column
+                                let span = |name| attr(&attrs, name).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, MAX_SPAN);
+                                let (cols, rows) = (span("colspan"), span("rowspan"));
+                                let mut col = b.next_col;
+                                while b.spanned.contains(&(t.1, col)) { col += 1; }
+                                for r in 1..rows as i32 {
+                                    for c in col..col + cols { b.spanned.insert((t.1 + r, c)); }
+                                }
+                                b.next_col = col + cols;
+                                t.2 = col as i32 + 1;
+                                let mut blk = Block::new(Kind::Cell { table: t.0, row: t.1 as u32, col, header: n == "th" });
                                 blk.align = align.unwrap_or_default();
                                 b.cur = Some(blk);
                             }
-                            if n == "th" { b.push_marks("th", |m| m.bold = true); }
+                            // bold and italic set on the cell itself (Google Sheets, Outlook)
+                            // (in the formatted editor a header cell is bold as a header, not by
+                            // marks on its text: its own weight is not read, so a saved table
+                            // reopens the same; the text editor keeps marking it bold)
+                            let weight = style_prop(&attrs, "font-weight").map(|w| w.to_ascii_lowercase()).filter(|_| !rich || n != "th");
+                            let slant = style_prop(&attrs, "font-style").map(|s| s.to_ascii_lowercase());
+                            let header_bold = !rich && n == "th";
+                            if !self_close && (header_bold || weight.is_some() || slant.is_some()) {
+                                b.push_marks("th", |m| {
+                                    m.bold |= header_bold;
+                                    if let Some(w) = weight { m.bold = w == "bold" || w == "bolder" || w.parse::<u32>().is_ok_and(|n| n >= 600); }
+                                    if let Some(s) = slant { m.italic = s == "italic" || s == "oblique"; }
+                                });
+                            }
                         } else {
                             let m = b.marks();
                             if let Some(c) = &mut b.cur { if !c.is_empty() { let l = c.len(); c.insert(l, " ", &m); } }
@@ -626,9 +657,9 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                     "td" | "th" => {
                         if b.table_depth == 1 { b.flush(); b.pop_to("th"); }
                     }
-                    "tr" => { if b.table_depth == 1 { b.flush(); } }
+                    "tr" => { if b.table_depth == 1 { b.flush(); b.pop_to("th"); } }
                     "table" => {
-                        if b.table_depth == 1 { b.flush(); b.table = None; }
+                        if b.table_depth == 1 { b.flush(); b.pop_to("th"); b.table = None; }
                         b.table_depth = b.table_depth.saturating_sub(1);
                     }
                     _ => b.pop_to(n),
@@ -676,6 +707,28 @@ fn pad_tables(blocks: &mut Vec<Block>) {
 /// Plain text → blocks (one paragraph per line).
 pub fn import_text(text: &str) -> Vec<Block> {
     text.replace("\r\n", "\n").split('\n').map(Block::para).collect()
+}
+
+/// The most columns or rows one HTML table cell spans.
+const MAX_SPAN: u32 = 64;
+
+/// The most cells a tab-separated paste becomes; a bigger one stays text.
+const MAX_TSV_CELLS: usize = 10_000;
+
+/// Tab-separated text copied from a spreadsheet (Google Sheets, LibreOffice) → one table. Only
+/// a grid counts: at least two rows, every row with the same number (two or more) of cells,
+/// and not every first cell empty (tab-indented text). Otherwise `None`.
+pub fn import_tsv(text: &str) -> Option<Vec<Block>> {
+    let text = text.replace("\r\n", "\n");
+    let rows: Vec<Vec<&str>> = text.trim_end_matches('\n').split('\n').map(|line| line.split('\t').collect()).collect();
+    let cols = rows.first()?.len();
+    if rows.len() < 2 || cols < 2 || rows.len().saturating_mul(cols) > MAX_TSV_CELLS
+        || rows.iter().any(|row| row.len() != cols) || rows.iter().all(|row| row[0].trim().is_empty()) {
+        return None;
+    }
+    Some(rows.into_iter().enumerate().flat_map(|(r, row)| row.into_iter().enumerate().map(move |(c, cell)| {
+        Block::with_text(Kind::Cell { table: 0, row: r as u32, col: c as u32, header: false }, cell.trim(), Marks::default())
+    })).collect())
 }
 
 // ---------------------------------------------------------------- export
@@ -881,10 +934,19 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                     for c in row {
                         let header = matches!(c.kind, Kind::Cell { header: true, .. });
                         let tag = if header { "th" } else { "td" };
-                        let al = align_style(c.align);
                         let bg = if header { "background-color:#f4f4f5;font-weight:700;" } else { "" };
-                        let inner = runs_html(&c.runs, false);
-                        h.push_str(&format!("<{tag} style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                        const CELL: &str = "border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;";
+                        if rich {
+                            // one text-align, and the cell's text exactly (a trailing break kept),
+                            // so a saved draft reopens with the same table
+                            let inner = block_html(c, true, exact_whitespace);
+                            h.push_str(&format!("<{tag} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
+                        } else {
+                            // the text editor's tables are sent as before
+                            let inner = runs_html(&c.runs, false);
+                            let al = align_style(c.align);
+                            h.push_str(&format!("<{tag} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                        }
                     }
                     h.push_str("</tr>");
                 }
@@ -1073,21 +1135,41 @@ pub(crate) fn partial_link_suffix(doc: &Doc, body: &str, edit: std::ops::Range<u
 
 fn table_text(doc: &Doc, start: usize, mut suffix: impl FnMut(usize, std::ops::Range<usize>)) -> (usize, String) {
     let range = doc.table_range(start).unwrap_or(start..start + 1);
+    let grid = doc.table_grid(&range);
+    let widths = column_widths(&grid, |cell| {
+        let mut width = 0;
+        visit_run_text(&cell.runs, |run, _, _| width += run.chars().count());
+        width
+    });
     let mut text = String::new();
-    for (row, cells) in doc.table_grid(&range).into_iter().enumerate() {
+    for (row, cells) in grid.into_iter().enumerate() {
         if row != 0 { text.push('\n'); }
+        let last = cells.len().saturating_sub(1);
         for (column, cell) in cells.into_iter().enumerate() {
             if column != 0 { text.push_str(" | "); }
             let mut link = 0;
+            let mut width = 0;
             visit_run_text(&cell.runs, |run, is_suffix, starts_link| {
                 let at = text.len();
                 if starts_link { link = at; }
                 if is_suffix { suffix(link, at..at + run.len()); }
+                width += run.chars().count();
                 text.push_str(&run.replace('\n', " "));
             });
+            if column < last { pad_to(&mut text, width, widths[column]); }
         }
     }
     (range.end, text)
+}
+
+/// The widest cell text of each column, so the text/plain table lines up in a monospace font.
+fn column_widths(grid: &[Vec<Block>], width: impl Fn(&Block) -> usize) -> Vec<usize> {
+    let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    (0..cols).map(|c| grid.iter().filter_map(|row| row.get(c)).map(&width).max().unwrap_or(0)).collect()
+}
+
+fn pad_to(text: &mut String, width: usize, column: usize) {
+    text.extend(std::iter::repeat_n(' ', column.saturating_sub(width)));
 }
 
 /// Text projected by each editable block or atomic group, indexed into the source document.
@@ -1144,8 +1226,15 @@ fn legacy_text_parts(doc: &Doc) -> Vec<(usize, String)> {
             }
             Kind::Cell { .. } => {
                 let r = doc.table_range(i).unwrap_or(i..i + 1);
-                let table = doc.table_grid(&r).into_iter().map(|row| {
-                    row.iter().map(|c| runs_text(&c.runs).replace('\n', " ")).collect::<Vec<_>>().join(" | ")
+                let grid = doc.table_grid(&r);
+                let widths = column_widths(&grid, |c| runs_text(&c.runs).chars().count());
+                let table = grid.iter().map(|row| {
+                    let last = row.len().saturating_sub(1);
+                    row.iter().enumerate().map(|(column, c)| {
+                        let mut cell = runs_text(&c.runs).replace('\n', " ");
+                        if column < last { let width = cell.chars().count(); pad_to(&mut cell, width, widths[column]); }
+                        cell
+                    }).collect::<Vec<_>>().join(" | ")
                 }).collect::<Vec<_>>().join("\n");
                 out.push((i, table));
                 i = r.end;
@@ -1186,6 +1275,115 @@ mod tests {
     }
 
     fn texts(b: &[Block]) -> Vec<String> { b.iter().map(|x| x.text()).collect() }
+
+    /// A whole Excel CF_HTML clipboard entry (made up, in Excel's shape): its header, stylesheet,
+    /// conditional comments, and a fragment that opens inside the first row.
+    const EXCEL_CF_HTML: &str = "Version:1.0\r\nStartHTML:0000000105\r\nEndHTML:0000001000\r\n\
+        StartFragment:0000000700\r\nEndFragment:0000000900\r\n\
+        <html xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\r\n\
+        <head><meta name=ProgId content=Excel.Sheet><style><!--table {mso-displayed-decimal-separator:\"\\.\";}\r\n\
+        .xl65 {font-weight:700; mso-number-format:General;}--></style>\r\n\
+        <!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ActiveSheet>0</x:ActiveSheet></x:ExcelWorkbook></xml><![endif]--></head>\r\n\
+        <body link=\"#0563C1\" vlink=\"#954F72\">\r\n<table border=0 cellpadding=0 cellspacing=0 width=208>\r\n\
+        <col width=64 span=2><col width=80>\r\n <tr height=20 style='height:15.0pt'>\r\n<!--StartFragment-->\r\n  \
+        <td height=20 class=xl65 width=64>Item</td>\r\n  <td class=xl65>Qty</td>\r\n  <td class=xl65>Note</td>\r\n </tr>\r\n \
+        <tr height=20>\r\n  <td height=20><b>Apples</b></td>\r\n  <td align=right>3</td>\r\n  <td class=xl66></td>\r\n </tr>\r\n\
+        <!--EndFragment-->\r\n</table>\r\n</body>\r\n</html>\r\n";
+
+    #[test]
+    fn excel_clipboard_fragment_imports_as_one_table() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let fragment = crate::rte::clipboard_fragment(EXCEL_CF_HTML);
+        let b = import(&fragment);
+        assert!(b.iter().all(|block| block.kind.is_cell()), "{b:?}");
+        assert_eq!(texts(&b), ["Item", "Qty", "Note", "Apples", "3", ""]);
+        assert!(matches!(b[5].kind, Kind::Cell { table: 0, row: 1, col: 2, header: false }));
+        assert!(b[3].runs[0].marks.bold && !b[0].runs[0].marks.bold, "the stylesheet is not read");
+        assert_eq!(b[4].align, Align::Right);
+        // Windows hands over only the fragment; a fragment of whole rows works too
+        let start = EXCEL_CF_HTML.find("<!--StartFragment-->").unwrap() + 20;
+        let windows = &EXCEL_CF_HTML[start..EXCEL_CF_HTML.find("<!--EndFragment-->").unwrap()];
+        assert_eq!(texts(&import(&crate::rte::clipboard_fragment(windows))), texts(&b));
+        let rows = "<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
+        assert_eq!(texts(&import(&crate::rte::clipboard_fragment(rows))), ["a", "b", "c", "d"]);
+        assert_eq!(crate::rte::clipboard_fragment("<p>Hi</p><table><tr><td>x</td></tr></table>"), "<p>Hi</p><table><tr><td>x</td></tr></table>");
+        // bold and italic set on a cell itself (Google Sheets) are kept
+        let sheets = import("<table><tr><td style=\"font-weight:bold\">Head</td><td style=\"font-style:italic\">note</td><td>plain</td></tr></table>");
+        assert!(sheets[0].runs[0].marks.bold && sheets[1].runs[0].marks.italic && sheets[2].runs[0].marks.is_plain());
+    }
+
+    #[test]
+    fn merged_cells_keep_later_values_under_their_headers() {
+        let rows = |html: &str| {
+            let doc = Doc { blocks: import(html) };
+            let range = doc.table_range(0).unwrap();
+            doc.table_grid(&range).into_iter().map(|row| row.iter().map(Block::text).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(rows("<table><tr><td colspan=2>Name</td><td>Qty</td></tr>\
+            <tr><td rowspan=2>Fruit</td><td>Apple</td><td>3</td></tr><tr><td>Pear</td><td>12</td></tr></table>"),
+            [["Name", "", "Qty"], ["Fruit", "Apple", "3"], ["", "Pear", "12"]]);
+        // a span is at most 64 wide
+        let wide = Doc { blocks: import("<table><tr><td colspan=100000 rowspan=0>x</td><td>y</td></tr><tr><td>a</td></tr></table>") };
+        assert_eq!(wide.table_dims(&wide.table_range(0).unwrap()), (2, 65));
+    }
+
+    #[test]
+    fn a_table_exports_and_imports_back_the_same() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let cell = |row, col, header, text: &str| Block::with_text(Kind::Cell { table: 0, row, col, header }, text, Marks::default());
+        let mut right = cell(1, 1, false, "3");
+        right.align = Align::Right;
+        let mut bold = cell(1, 0, false, "");
+        bold.insert(0, "Apples", &Marks { bold: true, ..Default::default() });
+        let mut doc = Doc { blocks: vec![Block::para("Order:"), cell(0, 0, true, "Item"), cell(0, 1, true, "Qty"), bold, right,
+            cell(2, 0, false, "two\nlines"), cell(2, 1, false, "ends in a break\n"), Block::para("")] };
+        doc.fix();
+        let html = export(&doc);
+        assert!(html.matches("text-align").count() == 6 && html.contains("text-align:right"), "{html}");
+        let mut back = Doc { blocks: import(&html) };
+        back.fix();
+        assert_eq!(back.blocks[1..7], doc.blocks[1..7], "{html}");
+        assert_eq!(export(&back), html);
+    }
+
+    #[test]
+    fn a_styled_empty_or_unclosed_cell_does_not_bold_what_follows() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        for html in [
+            "<table><tr><td style=\"font-weight:bold\"/><td>after</td></tr><tr><td>x</td><td>y</td></tr></table><p>Below</p>",
+            "<table><tr><td style=\"font-weight:BOLD\"></td><td>after</td></tr><tr><td>x</td><td>y</td></tr></table><p>Below</p>",
+            "<table><tr><td style=\"font-weight:700\">Head<td>after</tr><tr><td style=\"font-style:italic\">x<td>y</table><p>Below</p>",
+        ] {
+            let b = import(html);
+            for block in b.iter().filter(|block| ["after", "x", "y", "Below"].contains(&block.text().as_str())) {
+                let marks = &block.runs[0].marks;
+                if block.text() == "x" && html.contains("italic") { assert!(marks.italic && !marks.bold, "{html}: {b:?}"); continue; }
+                assert!(marks.is_plain(), "{html}: {:?} in {b:?}", block.text());
+            }
+            assert!(b.iter().any(|block| block.text() == "Below"), "{html}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn tab_separated_grids_import_as_a_table_and_other_text_does_not() {
+        let b = import_tsv("Item\tQty\r\nApples\t3\r\nPears\t\r\n").unwrap();
+        assert_eq!(texts(&b), ["Item", "Qty", "Apples", "3", "Pears", ""]);
+        assert!(matches!(b[5].kind, Kind::Cell { row: 2, col: 1, .. }));
+        for text in ["one\ttwo", "a\tb\nc", "plain\ntext", "\tindented\n\tcode", ""] {
+            assert!(import_tsv(text).is_none(), "{text:?}");
+        }
+        let wide = format!("{}\n{}", "x\t".repeat(MAX_TSV_CELLS / 2), "x\t".repeat(MAX_TSV_CELLS / 2));
+        assert!(import_tsv(&wide).is_none());
+    }
+
+    #[test]
+    fn plain_text_tables_line_up_their_columns() {
+        for rich in [true, false] {
+            let _mode = crate::compose::RichEditorScope::for_mode(rich);
+            let doc = Doc { blocks: import("<table><tr><td>Item</td><td>Qty</td><td>Note</td></tr><tr><td>Apples</td><td>3</td><td></td></tr><tr><td>Fig</td><td>12</td><td>ripe</td></tr></table>") };
+            assert_eq!(to_text(&doc), "Item   | Qty | Note\nApples | 3   | \nFig    | 12  | ripe", "rich {rich}");
+        }
+    }
 
     #[test]
     fn import_inline_marks() {

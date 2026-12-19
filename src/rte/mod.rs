@@ -612,9 +612,25 @@ pub fn copy(cut: bool) -> bool {
 
 /// Strip the CF_HTML header and keep the copied fragment.
 pub fn clipboard_fragment(h: &str) -> String {
-    if let (Some(a), Some(b)) = (h.find("<!--StartFragment-->"), h.find("<!--EndFragment-->")) {
-        if a < b { return h[a + 20..b].to_string(); }
+    let fragment = match (h.find("<!--StartFragment-->"), h.find("<!--EndFragment-->")) {
+        (Some(a), Some(b)) if a < b => &h[a + 20..b],
+        _ if h.starts_with("Version:") => h.find('<').map_or(h, |p| &h[p..]),
+        _ => h,
+    };
+    orphan_cells(fragment).unwrap_or_else(|| fragment.to_string())
+}
+
+/// Excel opens its fragment inside the first row, so the fragment (all Windows hands over)
+/// starts with cells whose `<table>` and first `<tr>` were left outside. Put them back.
+fn orphan_cells(fragment: &str) -> Option<String> {
+    // only a fragment whose first tag (past white space and comments) is a row or a cell
+    static FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(tr|td|th)[\s>/]").unwrap()
+    });
+    let first = FIRST.captures(fragment)?;
+    if first[1].eq_ignore_ascii_case("tr") {
+        Some(format!("<table>{fragment}</table>"))
+    } else {
+        Some(format!("<table><tr>{fragment}</table>"))
     }
-    if h.starts_with("Version:") { if let Some(p) = h.find('<') { return h[p..].to_string(); } }
-    h.to_string()
 }

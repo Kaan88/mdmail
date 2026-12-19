@@ -1142,8 +1142,10 @@ impl Composer {
                 compose::commit_rich_document(to.doc);
                 self.reload_body();
             }
-            let end = self.body.text().len();
-            let selection = to.selection.start.min(end)..to.selection.end.min(end);
+            // the saved selection, on character boundaries of the text shown now
+            let text = self.body.text();
+            let boundary = |at: usize| { let mut at = at.min(text.len()); while !text.is_char_boundary(at) { at -= 1; } at };
+            let selection = boundary(to.selection.start)..boundary(to.selection.end);
             self.body.select_range(selection.clone());
             if let Some(rich) = &mut self.rich_body { rich.select(selection); }
         }
@@ -1195,14 +1197,28 @@ impl Composer {
         crate::rte::embed_template_images(&mut blocks);
         if blocks.is_empty() { return content; }
         if let Some(rich_body) = &self.rich_body {
-            let shown = crate::rte::template_doc(&rich_body.editor.doc, crate::rte::model::Pos::new(0, 0), crate::rte::model::Pos::new(0, 0), blocks.clone());
+            let sel = rich_body.editor.sel;
+            let shown = crate::rte::template_doc(&rich_body.editor.doc, sel.start(), sel.end(), blocks.clone());
             if shown.as_ref().is_some_and(RichBody::supported) {
                 let has_images = blocks.iter().any(|b| matches!(b.kind, crate::rte::model::Kind::Image(_)));
                 if self.format_edit(|e| e.insert_template_blocks(blocks)) && has_images { self.sync_body(); }
                 return content;
             }
-            // blocks the opt-in editor cannot show (tables, images, rules, code) go out all the
-            // same: the text area takes over, with the caret and selection where they were
+            // blocks the opt-in editor cannot show (rules, some images) go out all the same: the
+            // text area takes over with them put in at the formatted editor's selection (its
+            // text can differ from the text area's, as around a table), one step to undo
+            let full = rich_body.full_doc();
+            if let Some(doc) = crate::rte::template_doc(&full, sel.start(), sel.end(), blocks.clone()) {
+                self.body_dirty = true;
+                self.sync_body();
+                self.reload_body_with_editor(false);
+                let before = crate::rte::doc();
+                self.retain_draft();
+                self.discard_armed = None;
+                self.template_html = true;
+                self.commit_text_area_doc(before, doc);
+                return content;
+            }
             let sel = self.body.selection();
             self.body_dirty = true;
             self.sync_body();
@@ -1213,6 +1229,26 @@ impl Composer {
         }
         self.insert_template_in_text_area(blocks, &content);
         content
+    }
+
+    /// Show `doc` (`before` with a template put in) in the text area as one undoable step, else
+    /// (past the undo memory) rebuilt with its history restarting. The caret goes after the
+    /// inserted part.
+    fn commit_text_area_doc(&mut self, before: crate::rte::model::Doc, doc: crate::rte::model::Doc) {
+        use crate::rte::quote::QuoteView;
+        let original = self.body.text().to_string();
+        let (new, _) = QuoteView::lift(&self.writing_projection(&doc, &original));
+        let prefix = original.char_indices().zip(new.chars()).take_while(|((_, a), b)| a == b)
+            .last().map_or(0, |((at, ch), _)| at + ch.len_utf8());
+        let suffix: usize = original[prefix..].chars().rev().zip(new[prefix..].chars().rev())
+            .take_while(|(a, b)| a == b).map(|(ch, _)| ch.len_utf8()).sum();
+        if !self.commit_doc_edit(before, doc.clone(), &original, prefix..original.len() - suffix) {
+            compose::commit_rich_document(doc);
+            self.reload_body_with_editor(false);
+        }
+        let mut at = self.body.text().len().saturating_sub(suffix);
+        while !self.body.text().is_char_boundary(at) { at -= 1; }
+        self.body.set_caret(at);
     }
 
     fn insert_template_in_text_area(&mut self, blocks: Vec<crate::rte::model::Block>, content: &crate::tplflow::Rendered) {
@@ -3424,17 +3460,40 @@ fn warning_part(part: Part) -> bool {
     matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend | Part::WarnImagePrevious | Part::WarnImageNext)
 }
 
+/// Height of one failed image's row in the send review.
+const IMAGE_REVIEW_ROW: f32 = 66.0;
+
+/// The failed-image review's page: `visible` rows from `first` of `count`. The buttons and keys
+/// move a page; the wheel over the rows (`list`) moves a row per row height it has turned.
 #[derive(Default)]
-struct ImageReviewPage { first: usize, visible: usize, count: usize }
+struct ImageReviewPage { first: usize, visible: usize, count: usize, list: Rect, pointer: Option<(f32, f32)>, wheel: f32 }
 
 impl ImageReviewPage {
     fn step(&mut self, forward: bool) -> bool {
+        self.wheel = 0.0;
         let next = if forward {
             (self.first + self.visible).min(self.count.saturating_sub(self.visible))
         } else {
             self.first.saturating_sub(self.visible)
         };
         std::mem::replace(&mut self.first, next) != next
+    }
+
+    /// A wheel turn (`dy` as the host gives it: negative moves on; a wheel's notch, not
+    /// `precise`, moves at least a row). None when the pointer is not over the rows.
+    fn wheel(&mut self, dy: f32, precise: bool) -> Option<bool> {
+        if !self.pointer.is_some_and(|(x, y)| self.list.contains(x, y)) { return None; }
+        let dy = if precise { dy } else { dy.signum() * dy.abs().max(IMAGE_REVIEW_ROW) };
+        let last = self.count.saturating_sub(self.visible);
+        // turning on at the last page, or back at the first, is not saved up for later
+        if (dy < 0.0 && self.first >= last) || (dy > 0.0 && self.first == 0) { self.wheel = 0.0; return Some(false); }
+        if self.wheel * dy > 0.0 { self.wheel = 0.0; }
+        self.wheel -= dy;
+        let rows = (self.wheel / IMAGE_REVIEW_ROW).trunc();
+        if rows == 0.0 { return Some(false); }
+        self.wheel -= rows * IMAGE_REVIEW_ROW;
+        let next = (self.first as f32 + rows).clamp(0.0, last as f32) as usize;
+        Some(std::mem::replace(&mut self.first, next) != next)
     }
 }
 
@@ -3569,6 +3628,12 @@ impl Composer {
     /// editing at first: only a Tab or a click reaches Send anyway; the arrows only return to Back to editing), Escape is Back to editing, and nothing else acts (Delete, `e`, the `g`
     /// chords, Ctrl+Enter). Every press and wheel turn is the dialog's; only a click on one of
     /// its own parts does anything.
+    /// Where the window last saw the pointer, for the failed-image list when no pointer move
+    /// reached the dialog since it opened.
+    pub fn seed_warn_pointer(&mut self, at: (f32, f32)) {
+        if self.image_review.pointer.is_none() { self.image_review.pointer = Some(at); }
+    }
+
     pub fn warn_event(&mut self, event: &mdshared_ui::host::Event) -> WarnDo {
         use mdshared_ui::host::{Button, Event};
         use mdshared_ui::keys::KeyName;
@@ -3577,6 +3642,11 @@ impl Composer {
                 self.part_at(x, y).filter(|&p| warning_part(p)),
             _ => None,
         };
+        match *event {
+            Event::PointerMove { x, y } => self.image_review.pointer = Some((x, y)),
+            Event::PointerLeave => self.image_review.pointer = None,
+            _ => {}
+        }
         let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
         if w.kind == WarnKind::Missing {
             if let Some(outcome) = self.missing_review.event(event) {
@@ -3639,8 +3709,8 @@ impl Composer {
                     _ => WarnDo::Take(false),
                 }
             }
-            Event::Wheel { dy, .. } if w.kind == WarnKind::InlineImages && dy != 0.0 =>
-                WarnDo::Take(self.image_review.step(dy < 0.0)),
+            Event::Wheel { dy, precise, .. } if w.kind == WarnKind::InlineImages && dy != 0.0 =>
+                WarnDo::Take(self.image_review.wheel(dy, precise).unwrap_or(false)),
             // typed text, the wheel, the other buttons, a native child (the reader's page) asking
             // for the keyboard: nothing behind the dialog gets them
             Event::Wheel { dy, .. } if w.scroll_max > 0.0 => w.scroll_by(-dy),
@@ -3762,7 +3832,7 @@ pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialo
 
 fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, w: &SendWarn, high_contrast: bool) {
     let Some(body) = c.rich_body.as_ref() else { return };
-    const ROW: f32 = 66.0;
+    const ROW: f32 = IMAGE_REVIEW_ROW;
     let (action, delivery) = w.image_omission_action();
     let schedule_space = if delivery.is_some() { 22.0 } else { 0.0 };
     let count = body.failed_image_review().count();
@@ -3771,7 +3841,9 @@ fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &m
     let visible = rows.min(count);
     let paging = visible < count;
     let first = c.image_review.first.min(count - visible);
-    c.image_review = ImageReviewPage { first, visible, count };
+    c.image_review.first = first;
+    c.image_review.visible = visible;
+    c.image_review.count = count;
     let height = 36.0 + schedule_space + ROW * visible as f32 + if paging { 36.0 } else { 0.0 };
     let dlg = super::confirm::dialog_with(w.heading(), "", "Back to editing", action, super::confirm::Tone::Careful).width(WARN_W).content(height);
     let button_index = |part| match part { Part::WarnBack => Some(0), Part::WarnSend => Some(1), _ => None };
@@ -3785,6 +3857,7 @@ fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &m
     p.text(Face::Ui, tk::TEXT, area.x, area.y + 12.0, &w.title, pal.danger, area.w);
     if let Some(delivery) = delivery { p.text(Face::Ui, tk::TEXT, area.x, area.y + 28.0, &delivery, pal.text, area.w); }
     let mut y = area.y + 32.0 + schedule_space;
+    c.image_review.list = Rect::new(area.x, y, area.w, ROW * visible as f32);
     for (position, image, error) in body.failed_image_review().skip(first).take(visible) {
         let tile = Rect::new(area.x, y + 4.0, 64.0, 52.0);
         p.rbox(tile, tk::RADIUS_SM, pal.hover);
@@ -5411,12 +5484,43 @@ mod tests {
         let next = c.rect(Part::WarnImageNext).unwrap();
         let send = c.rect(Part::WarnSend).unwrap();
         assert!(next.bottom() <= send.y && send.bottom() <= window.bottom(), "next {next:?}, send {send:?}");
-        let wheel = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: -48.0, precise: false };
+        // [PR69-20] the wheel moves the rows only over them, by the distance it turned
+        let wheel = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: -48.0, precise: true };
+        c.warn_event(&mdshared_ui::host::Event::PointerMove { x: send.x, y: send.cy() });
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(false));
+        assert_eq!(c.image_review.first, 0);
+        let list = c.image_review.list;
+        assert_eq!(c.image_review.visible, 3);
+        c.warn_event(&mdshared_ui::host::Event::PointerMove { x: list.cx(), y: list.cy() });
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(false), "less than a row");
         assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
-        assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
+        assert_eq!(c.image_review.first, 1);
+        let back = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: 30.0, precise: true };
+        assert_eq!(c.warn_event(&back), WarnDo::Take(false), "a turn back starts over");
+        assert_eq!(c.image_review.first, 1);
+        // the keys and buttons still move a page
+        let down = mdshared_ui::host::Event::Key(mdshared_ui::host::KeyPress { name: Some(mdshared_ui::keys::KeyName::Down), mods: Default::default(), text: None, repeat: false });
+        assert_eq!(c.warn_event(&down), WarnDo::Take(true));
         draw_warn(&mut painter, pal, window, &mut c, false);
         assert_eq!(c.image_review.first + c.image_review.visible, 7);
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(false), "nothing past the end");
+        assert_eq!(c.image_review.wheel, 0.0);
+        // one notch of a wheel moves a row even when it is shorter than one
+        assert!(c.warn_event(&mdshared_ui::host::Event::Key(mdshared_ui::host::KeyPress { name: Some(mdshared_ui::keys::KeyName::Up), mods: Default::default(), text: None, repeat: false })) == WarnDo::Take(true));
+        let first = c.image_review.first;
+        let notch = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: -48.0, precise: false };
+        assert_eq!(c.warn_event(&notch), WarnDo::Take(true));
+        assert_eq!(c.image_review.first, first + 1);
         assert!(c.rect(Part::WarnImagePrevious).is_some());
+        // a pointer that rested over the list as the dialog opened (no move since): the window's
+        // last pointer place is used; a move the dialog saw wins over it
+        let (at, first) = ((list.cx(), list.cy()), c.image_review.first);
+        c.image_review.pointer = None;
+        c.seed_warn_pointer(at);
+        assert_eq!(c.warn_event(&mdshared_ui::host::Event::Wheel { dx: 0.0, dy: 48.0, precise: false }), WarnDo::Take(true));
+        assert_eq!(c.image_review.first, first - 1);
+        c.seed_warn_pointer((send.x, send.cy()));
+        assert_eq!(c.image_review.pointer, Some(at));
     }
 
     #[test]
@@ -6563,11 +6667,142 @@ mod tests {
         let texts: Vec<String> = c.rich_body.as_ref().unwrap().editor.doc.blocks.iter().map(|b| b.text()).collect();
         assert_eq!(texts[..3], ["Hello", "Regards", "Draft"], "{texts:?}");
         assert!(c.rich_body_active());
-        // a table is not shown by the opt-in editor: the text area takes over, the table is kept
+        // the opt-in editor shows a table too
         c.rich_body.as_mut().unwrap().select(0..0);
         c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<table><tr><td>cell</td></tr></table>"}), &Default::default());
-        assert!(!c.rich_body_active());
+        assert!(c.rich_body_active());
+        c.sync_body();
         assert!(crate::rte::to_html().contains("cell"));
+        // a rule it cannot show: the text area takes over, the rule is kept
+        let end = c.rich_body.as_ref().unwrap().text().len();
+        c.rich_body.as_mut().unwrap().select(end..end);
+        c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<p>Above</p><hr><p>Below</p>"}), &Default::default());
+        assert!(!c.rich_body_active());
+        c.sync_body();
+        let html = crate::rte::to_html();
+        // the rule goes where the formatted editor's caret was, after the table and the draft
+        let (cell, draft, rule) = (html.find("cell").unwrap(), html.find("Draft").unwrap(), html.find("<hr").unwrap());
+        assert!(cell < draft && draft < rule, "{html}");
+        assert_eq!(html.matches("<hr").count(), 1, "{html}");
+        // one undo takes the rule out again
+        assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
+        c.body_dirty = true;
+        c.sync_body();
+        let html = crate::rte::to_html();
+        assert!(!html.contains("<hr") && html.contains("cell") && html.contains("Draft"), "{html}");
+    }
+
+    /// What Windows hands over for three rows copied in Excel: the CF_HTML fragment only,
+    /// which opens inside the first row (made up, in Excel's shape).
+    pub(super) const EXCEL_FRAGMENT: &str = "<td height=20 class=xl65 width=64 style='height:15.0pt;width:48pt'>Item</td>\r\n  \
+        <td class=xl65 width=64 style='width:48pt'>Qty</td>\r\n  <td class=xl65 width=80 style='width:60pt'>Note</td>\r\n </tr>\r\n \
+        <tr height=20 style='height:15.0pt'>\r\n  <td height=20 style='height:15.0pt'><b>Apples</b></td>\r\n  \
+        <td align=right>3</td>\r\n  <td class=xl66></td>\r\n </tr>\r\n <tr height=20 style='height:15.0pt'>\r\n  \
+        <td height=20 style='height:15.0pt'><a href=\"https://example.test/pears\">Pears</a></td>\r\n  \
+        <td align=right>12</td>\r\n  <td><i>ripe</i></td>\r\n </tr>\r\n";
+
+    #[test]
+    fn excel_paste_keeps_its_table_in_the_formatted_editor_the_sent_html_and_aligned_plain_text() {
+        let (_feature, _prefs) = rich_prefs();
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Order"));
+        type_at(&mut c, 0, "Order:");
+        let at = c.rich_body.as_ref().unwrap().text().len();
+        type_at(&mut c, at, "\n");
+        let before = c.rich_body.as_ref().unwrap().editor.doc.clone();
+        assert!(c.rich_body.as_mut().unwrap().paste_html(EXCEL_FRAGMENT));
+        c.sync_rich_preview();
+        c.body_dirty = true;
+        // the formatting editor keeps the draft and shows the table
+        assert!(c.rich_body_active());
+        c.sync_body();
+        let doc = crate::rte::doc();
+        let cells: Vec<_> = doc.blocks.iter().filter(|b| b.kind.is_cell()).collect();
+        assert_eq!(cells.iter().map(|b| b.text()).collect::<Vec<_>>(),
+            ["Item", "Qty", "Note", "Apples", "3", "", "Pears", "12", "ripe"]);
+        assert!(cells[3].runs[0].marks.bold && cells[8].runs[0].marks.italic);
+        assert_eq!(cells[6].runs[0].marks.link.as_deref(), Some("https://example.test/pears"));
+        assert_eq!(cells[4].align, crate::rte::model::Align::Right);
+        let compose::SendCheck::Go(out, _, _) = c.check_send(&prefs, None) else { panic!("draft failed validation") };
+        let html = out.html.unwrap();
+        assert_eq!(html.matches("<tr>").count(), 3, "{html}");
+        assert!(html.contains("<strong>Apples</strong>") && html.contains("href=\"https://example.test/pears\""), "{html}");
+        assert!(!html.contains("xl65") && !html.contains("15.0pt"), "{html}");
+        // the text/plain part lines the columns up
+        let pears = "Pears <https://example.test/pears>";
+        let w = pears.len();
+        let table = format!("{:w$} | Qty | Note\n{:w$} | 3   | \n{pears} | 12  | ripe", "Item", "Apples");
+        assert!(out.text.contains(&table), "{}", out.text);
+        // one undo takes the table out again, formatting and all
+        assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
+        assert!(c.note.is_empty(), "{}", c.note);
+        assert_eq!(c.rich_body.as_ref().unwrap().editor.doc, before);
+    }
+
+    #[test]
+    fn a_single_cell_or_a_one_column_layout_table_pastes_as_paragraphs() {
+        let (_feature, _prefs) = rich_prefs();
+        for html in [
+            "<td height=20 class=xl65 width=64 style='height:15.0pt;width:48pt'>Total</td>\r\n",
+            "<table width=600><tr><td><h2>Newsletter</h2></td></tr><tr><td>Read <b>this</b>.</td></tr></table>",
+            "<table><tr><td>One</td><td>row</td></tr></table>",
+        ] {
+            let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Order"));
+            assert!(c.rich_body.as_mut().unwrap().paste_html(html), "{html}");
+            let doc = &c.rich_body.as_ref().unwrap().editor.doc;
+            assert!(!doc.blocks.iter().any(|b| b.kind.is_cell()), "{html}: {doc:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_draft_with_a_pasted_table_reopens_in_the_formatted_editor_unchanged() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Order"));
+        type_at(&mut c, 0, "Order:");
+        let at = c.rich_body.as_ref().unwrap().text().len();
+        type_at(&mut c, at, "\n");
+        assert!(c.rich_body.as_mut().unwrap().paste_html(EXCEL_FRAGMENT));
+        // a header row, a cell of two lines, one ending in a break
+        let rich = c.rich_body.as_mut().unwrap();
+        let first = rich.editor.doc.blocks.iter().position(|b| b.kind.is_cell()).unwrap();
+        rich.editor.select(crate::rte::model::Pos::new(first, 0), crate::rte::model::Pos::new(first, 0));
+        assert!(rich.editor.table_op("header"));
+        rich.editor.select(crate::rte::model::Pos::new(first + 8, 4), crate::rte::model::Pos::new(first + 8, 4));
+        assert_eq!(rich.paste_plain("\nsoft\n"), mdshared_ui::textarea::Outcome::Edited);
+        c.sync_rich_preview();
+        c.body_dirty = true;
+        c.sync_body();
+        let saved = crate::rte::doc();
+        let cells = |doc: &crate::rte::model::Doc| doc.blocks.iter().filter(|b| b.kind.is_cell()).cloned().collect::<Vec<_>>();
+        // the table as it is sent (export leaves out where each piece of text came from)
+        let table = |doc: &crate::rte::model::Doc| crate::rte::html::export(&crate::rte::model::Doc { blocks: cells(doc) });
+        let before = cells(&saved);
+        assert!(matches!(before[0].kind, crate::rte::model::Kind::Cell { header: true, .. }), "{before:?}");
+        assert_eq!(before[4].align, crate::rte::model::Align::Right);
+        assert_eq!(before[8].text(), "ripe\nsoft\n");
+        let html = compose::outgoing(&c.saved_form()).html.unwrap();
+        let draft = serde_json::json!({"id":"saved","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":html}}});
+        // it opens directly in the formatted editor: no copy of the draft, no text editor
+        assert!(compose::composer_draft(&draft), "{html}");
+        let (opening, _) = compose::start_draft(&draft);
+        let reopened = Composer::new("Draft", "", &opening);
+        assert!(reopened.rich_body_active());
+        assert_eq!(table(&reopened.rich_body.as_ref().unwrap().editor.doc), table(&saved));
+        assert_eq!(compose::outgoing(&reopened.saved_form()).html.unwrap(), html);
+    }
+
+    #[test]
+    fn a_table_pasted_into_a_table_cell_goes_in_as_its_text() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("ada@example.com", "", "Order"));
+        let rich = c.rich_body.as_mut().unwrap();
+        assert!(rich.paste_html(EXCEL_FRAGMENT));
+        let first = rich.editor.doc.blocks.iter().position(|b| b.kind.is_cell()).unwrap();
+        rich.editor.select(crate::rte::model::Pos::new(first, 4), crate::rte::model::Pos::new(first, 4));
+        assert!(rich.paste_html("<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>"));
+        let doc = &rich.editor.doc;
+        assert_eq!(doc.blocks.iter().filter(|b| b.kind.is_cell()).count(), 9);
+        assert_eq!(doc.blocks[first].text(), "Itema\tb\nc\td");
     }
 
     #[test]
@@ -7119,7 +7354,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
         let source = html::export(&Doc { blocks: html::import(
-            r#"<h2>Title</h2><p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table>"#) });
+            r#"<h2>Title</h2><p><a href="cid:plan">Plan</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let draft = json!({
             "id":"saved", "htmlBody":[{"partId":"h","type":"text/html"}], "bodyValues":{"h":{"value":source}},
             "attachments":[{"cid":"plan","blobId":"plan-blob","name":"Plan.pdf","type":"application/pdf","size":5}]
@@ -7253,7 +7488,7 @@ mod tests {
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
-        let source = html::export(&Doc { blocks: html::import(r#"<p><a href="cid:outside">Outside</a></p><table><tr><td>Cell <a href="cid:inside">Inside</a></td><td>Other</td></tr></table>"#) });
+        let source = html::export(&Doc { blocks: html::import(r#"<p><a href="cid:outside">Outside</a></p><table><tr><td>Cell <a href="cid:inside">Inside</a></td><td>Other</td></tr></table><hr>"#) });
         let draft = json!({"id":"saved","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":source}},
             "attachments":[
                 {"cid":"outside","blobId":"outer-blob","name":"Outside.pdf","type":"application/pdf"},
@@ -7406,7 +7641,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
-        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let before = compose::outgoing(&c.form());
         let at = c.body.text().find("/report>").unwrap();
@@ -7430,7 +7665,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
-        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Read <a href="https://example.test/report">the report</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let before = compose::outgoing(&c.form());
         assert!(c.replace_body_range(0..0, "Now "));
@@ -7493,7 +7728,7 @@ mod tests {
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
-        rte::set_doc(Doc { blocks: html::import(r#"<p>Before</p><p><a href="https://example.test/report">Report</a></p><p>After</p><table><tr><td>Keep</td><td><a href="https://example.test/cell">Cell</a></td></tr></table>"#) });
+        rte::set_doc(Doc { blocks: html::import(r#"<p>Before</p><p><a href="https://example.test/report">Report</a></p><p>After</p><table><tr><td>Keep</td><td><a href="https://example.test/cell">Cell</a></td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let before = compose::outgoing(&c.form());
         let start = c.body.text().find(" <https://").unwrap();
@@ -7527,7 +7762,7 @@ mod tests {
         crate::settings::set_pref("plainTextMode", serde_json::json!(false));
         compose::reset();
         crate::rte::set_doc(crate::rte::model::Doc { blocks: crate::rte::html::import(
-            r#"<p><a href="https://example.test/report">Report</a></p><table><tr><td>Keep</td></tr></table>"#) });
+            r#"<p><a href="https://example.test/report">Report</a></p><table><tr><td>Keep</td></tr></table><hr>"#) });
         let mut c = Composer::new("Draft", "", &compose::Opening::default());
         let at = c.body.text().find(" <https://").unwrap();
         assert!(!c.replace_body_range(at + 1..at + 1, "X"));
