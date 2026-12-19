@@ -1986,7 +1986,8 @@ pub fn fold_text(text: &str) -> Option<usize> {
 /// follows it. A forward is left as it is, and so is a message with nothing before its quote.
 /// `html` is the sanitised body. Open, the toggle reads "Hide quoted text" (as the card pill,
 /// `quote_pill`, does) and a second click folds the quote again; its label follows the
-/// `details` element's `open` state through CSS, so it still needs no script, in either engine.
+/// `details` element's `open` state through `QUOTE_FOLD_CSS`, which the reader page carries in
+/// its head (main.rs `page`, the one page both engines show), so it still needs no script.
 pub fn fold_html(html: &str) -> String {
     match fold_range(html) {
         Some((a, b)) => format!("{}<details class=\"mdq-fold\" style=\"margin:10px 0\">{QUOTE_SUMMARY}{}</details>{}", &html[..a], &html[a..b], &html[b..]),
@@ -1994,15 +1995,21 @@ pub fn fold_html(html: &str) -> String {
     }
 }
 
-/// The fold's toggle: "•••  Show quoted text" closed, "•••  Hide quoted text" open. The hover
-/// fill stands in for the card pill's (a neutral tint, as the body's own background can be any
-/// colour). The hidden label is `display:none`, so the accessible name is the visible one, and
-/// `summary` reports its expanded state itself.
+/// The fold's toggle: "•••  Show quoted text" closed, "•••  Hide quoted text" open; the dots are
+/// hidden from screen readers. The hidden label is `display:none`, so the accessible name is the
+/// visible one, and `summary` reports its expanded state itself. Nothing here may name a colour,
+/// a background or a stylesheet: main.rs `html_uncolored` and `full_bleed` read the body, and a
+/// folded reply must be classed as the same reply unfolded.
 const QUOTE_SUMMARY: &str = "<summary style=\"display:inline-block;cursor:pointer;padding:0 10px;line-height:18px;border-radius:10px;opacity:.7;font-size:12px;user-select:none\">\
-<style>details.mdq-fold>summary::-webkit-details-marker{display:none}\
+<span class=\"mdq-show\"><span aria-hidden=\"true\">\u{2022}\u{2022}\u{2022}  </span>Show quoted text</span>\
+<span class=\"mdq-hide\"><span aria-hidden=\"true\">\u{2022}\u{2022}\u{2022}  </span>Hide quoted text</span></summary>";
+
+/// The fold toggle's page CSS (main.rs `page` puts it in the head, after the accessibility CSS):
+/// one label per state, no disclosure marker, and a hover fill standing in for the card pill's
+/// (a neutral tint, as the mail's own background can be any colour).
+pub const QUOTE_FOLD_CSS: &str = "details.mdq-fold>summary::-webkit-details-marker{display:none}\
 details.mdq-fold>summary:hover{opacity:1!important;background:rgba(128,128,128,.18)!important}\
-details.mdq-fold[open]>summary>.mdq-show,details.mdq-fold:not([open])>summary>.mdq-hide{display:none!important}</style>\
-<span class=\"mdq-show\">\u{2022}\u{2022}\u{2022}  Show quoted text</span><span class=\"mdq-hide\">\u{2022}\u{2022}\u{2022}  Hide quoted text</span></summary>";
+details.mdq-fold[open]>summary>.mdq-show,details.mdq-fold:not([open])>summary>.mdq-hide{display:none!important}";
 
 /// The byte range `fold_html` folds.
 fn fold_range(html: &str) -> Option<(usize, usize)> {
@@ -2120,7 +2127,8 @@ fn rule_start(lower: &str, mut s: usize) -> usize {
 /// Where a fold that starts at `s` of `lower` ends: at the close tag of the element `s` sits in
 /// (a `divRplyFwdMsg`, Word's `WordSection1`, the body), so the fold holds whole elements and
 /// its `details` is not closed early by the wrapper's close tag. A stray close tag of an inline
-/// element (`</font>`, `</b>`, `</p>` in Word's markup) does not end it; the raw text of a
+/// element (`</font>`, `</b>`, `</p>` in Word's markup) does not end it, nor does a misnested
+/// one (only containers are tracked); the raw text of a
 /// `style` or `script` is skipped whole.
 fn fold_end(lower: &str, s: usize) -> usize {
     const VOID: [&str; 15] = ["br", "hr", "img", "meta", "link", "input", "wbr", "col", "area", "base", "source", "track", "embed", "param", "frame"];
@@ -2138,12 +2146,13 @@ fn fold_end(lower: &str, s: usize) -> usize {
         let name = body.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
         if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) { continue; }
         if closing {
-            if VOID.contains(&name) { continue; }
+            // only containers are tracked: an inline close tag, stray or misnested
+            // (`<font><div>..</font>..</div>`), neither ends the fold nor drops a container
+            if !CONTAINER.contains(&name) { continue; }
             match open.iter().rposition(|&o| o == name) {
                 Some(k) => open.truncate(k),
                 // the close tag of the container the fold starts in
-                None if CONTAINER.contains(&name) => return at,
-                None => {}
+                None => return at,
             }
         } else if !VOID.contains(&name) && !tag.ends_with('/') {
             if matches!(name, "script" | "style") {
@@ -2155,7 +2164,7 @@ fn fold_end(lower: &str, s: usize) -> usize {
                 }
                 continue;
             }
-            open.push(name);
+            if CONTAINER.contains(&name) { open.push(name); }
         }
     }
     lower.len()
@@ -4422,12 +4431,17 @@ mod tests {
         assert!(f.contains("<details class=\"mdq-fold\""), "{f}");
         assert!(!f.contains("<details open") && !f.contains("aria-label=\"Show quoted text\""), "starts folded, no fixed name: {f}");
         let summary = &f[f.find("<summary").unwrap()..f.find("</summary>").unwrap()];
-        assert!(summary.contains("<span class=\"mdq-show\">\u{2022}\u{2022}\u{2022}  Show quoted text</span>"), "{summary}");
-        assert!(summary.contains("<span class=\"mdq-hide\">\u{2022}\u{2022}\u{2022}  Hide quoted text</span>"), "{summary}");
-        // closed shows only "Show", open only "Hide"
-        assert!(summary.contains("details.mdq-fold[open]>summary>.mdq-show"), "{summary}");
-        assert!(summary.contains("details.mdq-fold:not([open])>summary>.mdq-hide{display:none"), "{summary}");
-        assert!(summary.contains("summary:hover{"), "the toggle answers the pointer: {summary}");
+        // the dots are not read out; each state has its own label
+        let dots = "<span aria-hidden=\"true\">\u{2022}\u{2022}\u{2022}  </span>";
+        assert!(summary.contains(&format!("<span class=\"mdq-show\">{dots}Show quoted text</span>")), "{summary}");
+        assert!(summary.contains(&format!("<span class=\"mdq-hide\">{dots}Hide quoted text</span>")), "{summary}");
+        // closed shows only "Show", open only "Hide" (the page's CSS, main.rs `page`)
+        assert!(QUOTE_FOLD_CSS.contains("details.mdq-fold[open]>summary>.mdq-show"));
+        assert!(QUOTE_FOLD_CSS.contains("details.mdq-fold:not([open])>summary>.mdq-hide{display:none"));
+        assert!(QUOTE_FOLD_CSS.contains("summary:hover{"), "the toggle answers the pointer");
+        // the body gets no stylesheet, colour or background (main.rs classes the body by them)
+        let markup = f.to_ascii_lowercase();
+        assert!(["<style", "color", "background", "<font", "<svg", "<body"].iter().all(|k| !markup.contains(k)), "{markup}");
         assert_eq!(f.matches("<details").count(), 1);
     }
 
@@ -4495,6 +4509,13 @@ mod tests {
         assert!(folded.contains("q{color:red}") && folded.contains("after style") && folded.contains("last old"), "{f}");
         assert!(f.contains("last old</p></details></div></body>"), "{f}");
         assert_eq!(folded.matches("<div").count(), folded.matches("</div").count() - 1, "the script's text holds one: {f}");
+        // several style blocks (one upper case, one with a child selector), a comment holding a
+        // close tag and an inline tag closed inside a div: the fold still ends at the wrapper's close
+        let many = format!("{head}<body><div class=\"WordSection1\"><p>Thanks</p><div style=\"border:none;border-top:solid #E1E1E1 1.0pt\"><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me<br><b>Subject:</b> x</p></div><STYLE>div>p{{margin:0}}</STYLE><style>a>b{{}}</style><!-- </div> --><font><div>misnested</font> still old</div><p>tail old</p></div></body></html>");
+        let f = fold_html(&many);
+        let folded = &f[f.find("</summary>").expect(&f)..f.find("</details>").expect(&f)];
+        assert!(folded.contains("still old</div>") && folded.contains("tail old") && folded.contains("div>p{margin:0}"), "{f}");
+        assert!(f.contains("tail old</p></details></div></body>"), "{f}");
         // a sender line between the rule and the header stays out of the fold
         let line = format!("{head}<body><p>Thanks</p><hr>Sent from my desk<br><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me</p><p>old</p></body></html>");
         let f = fold_html(&line);
