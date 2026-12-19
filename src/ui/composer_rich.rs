@@ -195,6 +195,8 @@ struct Row {
     x: f32,
     y: f32,
     layout: Rc<RichBlock>,
+    /// A table cell's left and right edges: its text's marks stay inside them.
+    clip: Option<(f32, f32)>,
 }
 
 pub(super) struct Frame {
@@ -221,7 +223,7 @@ impl Frame {
             let end = ranges.partition_point(|range| range.start < row.range.end).max(first);
             let local: Vec<_> = ranges[first..end].iter().map(|range| local(range, &row.range)).collect();
             for (rects, output) in row.layout.range_rects(&local).into_iter().zip(&mut result[first..end]) {
-                output.extend(rects.into_iter().map(|r| translate(r.rect, row.x, row.y)));
+                output.extend(rects.into_iter().filter_map(|r| clip_x(translate(r.rect, row.x, row.y), row.clip)));
             }
         }
         result
@@ -234,6 +236,13 @@ fn local(range: &Range<usize>, row: &Range<usize>) -> Range<usize> {
 
 fn translate(r: Rect, x: f32, y: f32) -> Rect {
     Rect::new(r.x + x, r.y + y, r.w, r.h)
+}
+
+/// `r` cut to a cell's left and right edges (gone when nothing of it is inside).
+fn clip_x(r: Rect, clip: Option<(f32, f32)>) -> Option<Rect> {
+    let Some((left, right)) = clip else { return Some(r) };
+    let (x, end) = (r.x.max(left), r.right().min(right));
+    (end > x).then(|| Rect::new(x, r.y, end - x, r.h))
 }
 
 /// Selection rectangles include leading above and below the glyphs. Measure the shaped ghost's
@@ -1068,10 +1077,11 @@ impl RichBody {
             }
             let (layout, range) = self.layout_row(p.gfx, style, i);
             // a cell's text, its find and spelling marks stay inside the cell
-            let cell_clip = self.cell(i).map(|cell| {
+            let cell_rect = self.cell(i).map(|cell| {
                 let (left, width) = self.column(style, cell);
-                p.clip(Rect::new(view.x + left + 1.0, y, (width - 1.0).max(0.0), self.row_bottom(i) - self.tops[i]))
+                Rect::new(view.x + left + 1.0, y, (width - 1.0).max(0.0), self.row_bottom(i) - self.tops[i])
             });
+            let cell_clip = cell_rect.map(|rect| p.clip(rect));
             let y = y + self.row_pad_y(i);
             let x = view.x + self.row_left(style, i, &layout);
             let gutter = self.row_gutter(style, i);
@@ -1158,7 +1168,7 @@ impl RichBody {
             }
             block::draw(p, &layout, x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
             if let Some(clip) = cell_clip { p.restore(clip); }
-            rows.push(Row { range, x, y, layout });
+            rows.push(Row { range, x, y, layout, clip: cell_rect.map(|r| (r.x, r.right())) });
         }
         let pill_y = match self.quote_index() {
             Some(q) => {
@@ -1822,7 +1832,10 @@ fn copied_cells(mut doc: Doc) -> (Doc, bool) {
     while i < doc.blocks.len() {
         let Some(range) = doc.table_range(i) else { i += 1; continue; };
         if range.len() == 1 {
+            // one cell's text is text: it takes the alignment of the line it is pasted into
+            // (a right-aligned number would split a sentence into its own paragraph)
             doc.blocks[i].kind = Kind::Para;
+            doc.blocks[i].align = Align::Left;
         } else {
             tables = true;
             let at = |b: &Block| match b.kind { Kind::Cell { row, col, .. } => (row, col), _ => (0, 0) };
@@ -2476,6 +2489,27 @@ mod tests {
     }
 
     #[test]
+    fn spelling_marks_of_a_long_word_stay_inside_its_narrow_cell() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let sku = "SKU-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJ";
+        let mut body = RichBody::new(Doc::from_text(""));
+        assert!(body.paste_html(&format!("<table><tr><td>{sku}</td><td>next</td><td>last</td></tr></table>")));
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(260, 200);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let palette = &mdshared_ui::theme::LIGHT;
+        let area = Area::new(Rect::new(0.0, 0.0, 240.0, 200.0), Face::Ui, 14.0, 1.0);
+        let frame = body.draw(&mut painter, area, palette, false, true, false, false, &[]);
+        let text = body.text();
+        let (word, next) = (text.find(sku).unwrap(), text.find("next").unwrap());
+        // the misspelled word's marks (the wavy line and its right-click area) and "next"
+        let rects = frame.rects(&[word..word + sku.len(), next..next + 4]);
+        let next_left = rects[1].iter().map(|r| r.x).fold(f32::MAX, f32::min);
+        assert!(!rects[0].is_empty());
+        for r in &rects[0] { assert!(r.right() <= next_left, "{r:?} runs into the next column at {next_left}"); }
+    }
+
+    #[test]
     fn lines_pasted_into_a_cell_stay_in_that_cell_and_are_sent_as_breaks() {
         let _rich = crate::compose::RichEditorScope::enabled();
         let (mut body, _gfx, _style) = table_body();
@@ -2522,6 +2556,23 @@ mod tests {
         let pasted = crate::rte::html::import(&copied.html);
         assert_eq!(pasted.iter().filter(|b| b.kind.is_cell()).count(), 4, "{}", copied.html);
         assert_eq!(copied.html.matches("<tr>").count(), 2, "{}", copied.html);
+    }
+
+    #[test]
+    fn one_right_aligned_cell_pastes_into_a_sentence() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let mut body = RichBody::new(Doc::from_text(""));
+        assert!(body.paste_html("<table><tr><td>Total</td><td style=\"text-align:right\">1,234</td></tr></table>"));
+        let number = body.editor.doc.blocks.iter().position(|b| b.text() == "1,234").unwrap();
+        assert_eq!(body.editor.doc.blocks[number].align, Align::Right);
+        body.editor.select(Pos::new(number, 0), Pos::new(number, 5));
+        let copied = body.clipboard_selection().unwrap();
+        let mut body = RichBody::new(Doc::from_text("The total is  today."));
+        body.editor.select(Pos::new(0, 13), Pos::new(0, 13));
+        assert!(body.paste_html(&copied.html));
+        let texts: Vec<_> = body.editor.doc.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(texts, ["The total is 1,234 today."]);
+        assert_eq!(body.editor.doc.blocks[0].align, Align::Left);
     }
 
     #[test]

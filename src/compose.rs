@@ -3311,6 +3311,61 @@ mod gate_tests {
     }
 
     #[test]
+    fn a_signature_made_of_tables_stays_whole_when_inserted_swapped_and_reopened() {
+        // an Outlook-style signature (a table and a disclaimer) and one of two tables: no line to
+        // type on is put inside either, in both editors, so From still swaps them after a reopen
+        let ids = [
+            serde_json::json!({"id":"work","email":"me@example.org",
+                "htmlSignature":"<table><tr><td>Ada Lovelace</td><td>CEO</td></tr></table><p>Confidential notice</p>"}),
+            serde_json::json!({"id":"lab","email":"me@lab.example",
+                "htmlSignature":"<table><tr><td>Logo</td></tr></table><table><tr><td>Bea Lab</td></tr></table>"}),
+        ];
+        let contiguous = |doc: &Doc| {
+            let first = doc.blocks.iter().position(|b| b.signature).unwrap();
+            let last = doc.blocks.iter().rposition(|b| b.signature).unwrap();
+            doc.blocks[first..=last].iter().all(|b| b.signature)
+        };
+        for rich in [true, false] {
+            let _mode = RichEditorScope::for_mode(rich);
+            start(ComposeKind::New, None, "", &[]);
+            rte::set_doc(Doc { blocks: vec![Block::para("Hello")] });
+            set_identities("me@example.org", "", &ids, &ReplyFrom::default());
+            assert!(apply_signature(0), "rich {rich}");
+            let doc = rte::doc();
+            assert!(contiguous(&doc), "rich {rich}: {:?}", doc.blocks);
+            assert!(doc.blocks.iter().any(|b| b.text() == "Confidential notice"));
+            // From changes: the table signature is swapped for the two-table one, and back
+            assert!(apply_signature(1), "rich {rich}");
+            let doc = rte::doc();
+            assert!(contiguous(&doc), "rich {rich}: {:?}", doc.blocks);
+            assert!(doc.blocks.iter().any(|b| b.text() == "Bea Lab"));
+            assert!(!doc.blocks.iter().any(|b| b.text() == "Ada Lovelace" || b.text() == "Confidential notice"));
+            assert!(apply_signature(0), "rich {rich}");
+            let doc = rte::doc();
+            assert!(contiguous(&doc));
+            assert!(!doc.blocks.iter().any(|b| b.text() == "Bea Lab" || b.text() == "Logo"));
+            // saved as a draft and reopened, the signature is still the automatic one
+            let out = outgoing(&Fields::default());
+            let (start_line, end_line) = out.draft_signature.expect("signature lines");
+            let message = serde_json::json!({
+                "id":"draft", "from":[{"email":"me@example.org"}],
+                "header:X-Mdmail-Draft-Signature:asText": format!("{start_line}-{end_line}"),
+                "htmlBody":[{"partId":"h","type":"text/html"}],
+                "textBody":[{"partId":"t","type":"text/plain"}],
+                "bodyValues":{"h":{"value": out.html.clone().unwrap()}, "t":{"value": out.text.clone()}}
+            });
+            let (opening, _) = start_draft(&message);
+            set_ordered_identities(&ids, &opening.reply);
+            assert!(contiguous(&rte::doc()), "rich {rich}: {:?}", rte::doc().blocks);
+            assert!(apply_signature(1), "rich {rich}: a reopened table signature still follows From");
+            let doc = rte::doc();
+            assert!(doc.blocks.iter().any(|b| b.text() == "Bea Lab"));
+            assert!(!doc.blocks.iter().any(|b| b.text() == "Confidential notice"));
+            assert!(doc.blocks.iter().any(|b| b.text() == "Hello"));
+        }
+    }
+
+    #[test]
     fn automatic_signature_follows_identity_until_user_edits_it() {
         let opening = start(ComposeKind::New, None, "", &[]);
         assert!(opening.to.is_empty());

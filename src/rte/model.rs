@@ -341,17 +341,19 @@ impl Doc {
         if self.blocks.last().is_some_and(|b| b.kind.is_atomic() || b.kind.is_cell()) {
             self.blocks.push(Block::new(Kind::Para));
         }
-        // a line to type on above a table that starts the message or follows another table, and
-        // below one a signature follows
+        // in the formatted editor, a line to type on above a table that starts the message or
+        // follows another table, and below one a signature follows (never inside a signature:
+        // a signature made of tables stays exactly as saved)
         let mut i = 0;
-        while i < self.blocks.len() {
+        while crate::compose::rich_editor_enabled() && i < self.blocks.len() {
             let Some(t) = self.blocks[i].kind.table() else { i += 1; continue; };
-            if i == 0 || self.blocks[i - 1].kind.table().is_some_and(|other| other != t) {
+            let signature = self.blocks[i].signature;
+            if !signature && (i == 0 || self.blocks[i - 1].kind.table().is_some_and(|other| other != t)) {
                 self.blocks.insert(i, Block::new(Kind::Para));
                 i += 1;
             }
             while i < self.blocks.len() && self.blocks[i].kind.table() == Some(t) { i += 1; }
-            if self.blocks.get(i).is_some_and(|b| b.signature) {
+            if !signature && self.blocks.get(i).is_some_and(|b| b.signature) {
                 self.blocks.insert(i, Block::new(Kind::Para));
             }
         }
@@ -670,6 +672,36 @@ mod tests {
     use super::*;
 
     fn bold() -> Marks { Marks { bold: true, ..Default::default() } }
+
+    #[test]
+    fn lines_around_tables_only_in_the_formatted_editor_and_never_inside_a_signature() {
+        let cell = |table, col, signature| {
+            let mut b = Block::new(Kind::Cell { table, row: 0, col, header: false });
+            b.runs = vec![Run { text: format!("{table}{col}"), marks: Marks::default() }];
+            b.signature = signature;
+            b
+        };
+        let shape = |doc: &Doc| doc.blocks.iter().map(|b| (b.kind.table(), b.signature)).collect::<Vec<_>>();
+        // a user's table at the start, another right after it, then a signature of two tables
+        // and a disclaimer
+        let mut disclaimer = Block::para("Confidential");
+        disclaimer.signature = true;
+        let blocks = vec![cell(0, 0, false), cell(1, 0, false), cell(2, 0, true), cell(3, 0, true), disclaimer];
+        {
+            let _rich = crate::compose::RichEditorScope::for_mode(true);
+            let mut doc = Doc { blocks: blocks.clone() };
+            doc.fix();
+            assert_eq!(shape(&doc), [(None, false), (Some(0), false), (None, false), (Some(1), false), (None, false),
+                (Some(2), true), (Some(3), true), (None, true)]);
+        }
+        {
+            // the text editor's draft keeps no line above a table that starts it
+            let _plain = crate::compose::RichEditorScope::for_mode(false);
+            let mut doc = Doc { blocks: blocks.clone() };
+            doc.fix();
+            assert_eq!(shape(&doc), [(Some(0), false), (Some(1), false), (Some(2), true), (Some(3), true), (None, true)]);
+        }
+    }
 
     #[test]
     fn insert_and_merge_runs() {
