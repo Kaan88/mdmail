@@ -18,6 +18,7 @@ Attachments open in mdmail's own preview: PDFs, pictures, text and code, CSV tab
 - Compose window: a menu opened in a popped-out compose window keeps the row you lit with the arrow keys when another window opens or closes under a resting pointer, so Enter chooses it. Windows reports a pointer move then without the pointer moving, and the compose window now ignores such repeats, as the main window already did.
 - Reader: an Outlook message is no longer folded whole behind "Show quoted text". A message whose own text sits in Outlook's reply block with no From:/Sent: header, or that has only Outlook's style before it, shows all of it; a reply folds only its quoted history, from Outlook's rule or its line above the header block.
 - Reader: the "••• Show quoted text" toggle of an HTML message reads "Hide quoted text" once open, lights up under the pointer, and a second click folds the quote again, as the toggle in a conversation's cards already did.
+- Markdown: an empty list item in rendered Markdown, as in an AI Assistant reply (a "3." on its own, or a "-" with nothing after it), now takes the line its number or bullet sits on, so the marker is no longer cut off at the bottom of the reply.
 
 ## 0.18.1 — 2026-12-18
 
