@@ -427,6 +427,8 @@ fn step_label(name: &str) -> &str {
         "list_tags" => "Looked at your tags",
         "list_address_books" => "Looked at your address books",
         "get_contact" => "Read a contact",
+        "find_duplicate_contacts" => "Looked for duplicate contacts",
+        "export_contacts" => "Exported contacts as vCard",
         "list_mailing_lists" => "Looked at your mailing lists",
         "open_message" => "Opened a message",
         "show_folder" => "Showed a folder",
@@ -438,6 +440,9 @@ fn step_label(name: &str) -> &str {
         "list_files" => "Looked at your files",
         "find_files" => "Searched your files",
         "read_file" => "Read a file",
+        "list_scheduled" => "Checked your scheduled mail",
+        "reschedule_message" => "Rescheduled a message",
+        "cancel_scheduled" => "Cancelled a scheduled send",
         name => name,
     }
 }

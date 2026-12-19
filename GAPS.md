@@ -12,8 +12,6 @@ partial, 55 deferred and 59 wont-do.
 1. **Rich composer (L).** Formatting, links, inline images and pasted images in the composer on the
    toolkit, and an editing path for rich external drafts with CID parts [N-004, G-058]. Planned;
    waits for the toolkit IME part.
-   Failed-image review pages advance on any wheel movement, even outside the list. Accumulate
-   wheel distance over the list while keeping page-sized keyboard and button steps [PR69-20].
 2. **AI panel accessibility (S).** The transcript supports selection and copy within a message,
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
@@ -130,18 +128,6 @@ planned, or delete it:
   or how far it is panned. Check whether the pinned Servo paints overflow scrollbars at all; if not,
   mdmail could draw its own bar over the Servo layer from the page's scrollWidth and scrollLeft (the
   bridge already reads scrollLeft), matching `kit::scroll`, with drag and click-to-page.
-
-- **Rich paste into the rich text editor: a copied spreadsheet (Excel) loses its table.** Excel puts
-  the cells on the clipboard as HTML (CF_HTML, with its `<style>` and `mso` classes) plus a tab-separated
-  text copy. `rte::html::import` reads `<table>/<tr>/<td>` into `Kind::Cell` blocks, but
-  `paste_html` (`src/ui/composer_rich.rs` around 1370) turns every kind other than Para, Heading,
-  lists, Quote and Code into Para, so each cell lands as its own paragraph. Keep pasted cells as a
-  table (renumber the table id as `Doc` insertion already does, `rte/model.rs` around 486; a paste
-  inside an existing table cell needs a rule: plain text or a nested table refused), keep bold,
-  italic and links from the cells, ignore Excel's stylesheet and conditional comments, and when
-  there is no HTML build the table from tab-separated text (Google Sheets, LibreOffice). Test with a
-  made-up Excel CF_HTML fragment of a few rows, including a header row and an empty cell; check the
-  sent HTML keeps the table and the plain-text part stays tab- or space-aligned.
 
 ## Owner todos (2026-12-14)
 

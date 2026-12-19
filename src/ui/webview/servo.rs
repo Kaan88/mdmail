@@ -2187,6 +2187,7 @@ mod tests {
             .wait(Duration::from_secs(30))
             .expect("the engine starts");
         let token = token().unwrap();
+        let nonce = token.clone();
         let heard: Rc<RefCell<Vec<String>>> = Rc::default();
         let other: Rc<RefCell<Vec<String>>> = Rc::default();
         let (h, o, t) = (heard.clone(), other.clone(), token.clone());
@@ -2535,6 +2536,56 @@ mod tests {
             at.0 > 0.0
         });
         assert!(at.0 > 0.0, "a notch right scrolls right: {at:?}");
+        drop(tall);
+
+        // a message that grows after it showed (a late picture, table or font) says so at once,
+        // with no input (Servo checked the shell's own observer before the message laid out)
+        let (grew, posted) = grows_after_show(&crate::mailview::servo_shell_html(&nonce, false), &nonce);
+        assert!(grew, "the growth is reported with no input: {posted:?}");
+    }
+
+    /// A message that grows after it showed (a late picture, table or font), in a slot sized as
+    /// the reader sizes it: to the page's first height, then to the pane's room once the shell
+    /// reports the new one. The report comes with no input, and the page is drawn down the whole
+    /// slot. Returns whether the growth was reported, and what the shell posted.
+    fn grows_after_show(shell: &str, token: &str) -> (bool, Vec<String>) {
+        let heard: Rc<RefCell<Vec<String>>> = Rc::default();
+        let (h, t) = (heard.clone(), token.to_owned());
+        let view = View::new(800, 600, 1.0, move |ev| if let Event::Message(m) = ev {
+            if let Some(m) = m.strip_prefix(&t) { h.borrow_mut().push(m.to_owned()) }
+        }).unwrap();
+        view.load(shell);
+        assert!(spin_until(Duration::from_secs(30), || heard.borrow().iter().any(|m| m == "shell")));
+        let mail = "<!doctype html><html><body style=\"margin:0;background:#fff\"><div id=g style=\"height:100px;background:#000\"></div></body></html>";
+        let (shown, _) = page(mail);
+        view.script(&format!("window.__bb.show(1,{},{},{},[])", serde_json::Value::from(shown.as_ref()),
+            serde_json::Value::from("#ffffff"), serde_json::Value::from(crate::mailview::mail_sandbox(false))), 0);
+        assert!(spin_until(Duration::from_secs(30), || heard.borrow().iter().any(|m| m.starts_with("ready:1:"))), "{:?}", heard.borrow());
+        view.script("window.__bb.reveal(1,false)", 0);
+        assert!(spin_until(Duration::from_secs(30), || heard.borrow().iter().any(|m| m == "revealed:1")), "{:?}", heard.borrow());
+        let first: u32 = heard.borrow().iter().find_map(|m| m.strip_prefix("height:1:")?.split(':').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("a first height: {:?}", heard.borrow()));
+        assert!((100..110).contains(&first), "the page is 100 px high at first: {first}");
+        // the slot takes the first height; nothing else happens for a while
+        view.resize(800, first + 1, 1.0);
+        spin_until(Duration::from_secs(1), || false);
+        // the page grows on its own, as when a picture or a table lays out late: nothing asks for
+        // its layout (reading it would lay it out ahead of the observers and hide the fault)
+        view.script("window.__bb.cur().contentDocument.getElementById('g').style.height='1000px'", 0);
+        let grew = spin_until(Duration::from_secs(5), || heard.borrow().iter().any(|m| m.starts_with("resize:1:")));
+        if grew {
+            let h: u32 = heard.borrow().iter().find_map(|m| m.strip_prefix("resize:1:")?.split(':').next()?.parse().ok()).unwrap();
+            assert!(h >= 1000, "the new height is the grown page's: {h}");
+            // the slot takes the pane's room: the page is drawn down all of it
+            view.resize(800, 600, 1.0);
+            let dark_at = |y: u32| view.frame().is_some_and(|f| f.height == 600 && {
+                let p = &f.pixels[(y * f.stride + 400 * 4) as usize..][..4];
+                p[0] < 60 && p[1] < 60 && p[2] < 60
+            });
+            assert!(spin_until(Duration::from_secs(10), || dark_at(550) && dark_at(50)), "the grown page is drawn down the slot");
+        }
+        let posted = heard.borrow().clone();
+        (grew, posted)
     }
 
     /// Helper invoked in an isolated child process by [`servo_engine_exits_cleanly_in_child_process`].

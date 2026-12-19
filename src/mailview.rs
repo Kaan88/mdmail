@@ -23,7 +23,7 @@ pub const FILE_BG: &str = "#ffffff";
 /// a web URL to the browser and cancel the load), but `target=_top/_parent` reaches the view's
 /// own top-level navigation on every platform. New windows open in the browser or the composer.
 const SHELL_JS: &str = r#"(function(){
-var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false,reportSelection=false,warm={},keepIds=[];
+var cur=null,nxt=null,kept=null,seq=0,arrows=false,card=false,going=[],conv=false,atY=0,selOn=false,reportSelection=false,frameRO=false,warm={},keepIds=[];
 function post(m){try{window.ipc.postMessage(m)}catch(e){}}
 // the view owns the OS keyboard focus once it was clicked: pass the app's shortcuts back to the native side
 function kd(e,f){tipKey=true;try{if(e.defaultPrevented||e.isComposing)return;var t=e.target,n=t&&t.tagName;
@@ -244,7 +244,13 @@ function m(first){if(seq!==s||cur!==f)return;var h=height(f,last,conv),now=Date.
 // a settled height that grew again overflowed: not tried again
 if(hist.length===1&&hist[0].from&&h>last)bad[last]=1;
 hist.push({h:h,t:now});if(hist.length>4)hist.shift();last=h;post((first?'height:':'resize:')+s+':'+h+':'+wide(f))}
-m(true);try{if(f._ro)f._ro.disconnect();f._ro=new ResizeObserver(function(){m(false);checkW(f);if(cbox&&cur===f)requestAnimationFrame(codePlace)});f._ro.observe(gBody.call(f.contentDocument))}catch(e){}
+function ro(){m(false);checkW(f);if(cbox&&cur===f)requestAnimationFrame(codePlace)}
+// Servo (`frameRO`) checks an observer at its own document's rendering update, before the
+// message's frame has laid out, and not again after: a page that grows later (a picture, a table,
+// a font) went unreported until some input, its slot left at the first height and the message
+// cut there. There the observer is the frame's own window's, checked after the frame's layout.
+var RO=ResizeObserver;if(frameRO)try{RO=gView.call(f.contentDocument).ResizeObserver||RO}catch(e){}
+m(true);try{if(f._ro)f._ro.disconnect();f._ro=new RO(ro);f._ro.observe(gBody.call(f.contentDocument))}catch(e){}
 // the view itself resized (the slot took the new height or width): what overflows it now counts
 // (in a conversation the view is cut to what shows, every scroll: that is no new height). A frame
 // kept and shown again (`swap`) is watched again: its listener calls the newest watch only.
@@ -546,7 +552,7 @@ pub(crate) fn gtk_shell_html(nonce: &str) -> String {
 
 #[cfg(feature = "servo-reader")]
 pub(crate) fn servo_shell_html(nonce: &str, card: bool) -> String {
-    let html = gtk_shell_html(nonce);
+    let html = gtk_shell_html(nonce).replacen("frameRO=false", "frameRO=true", 1);
     if card { html.replacen("reportSelection=false", "reportSelection=true", 1) } else { html }
 }
 

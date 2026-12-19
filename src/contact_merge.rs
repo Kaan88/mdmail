@@ -202,7 +202,7 @@ const RECORD_PROPERTIES: &[&str] = &["id", "uid", "created", "updated", "version
 
 /// Compare complete dial strings. Without a region, a national trunk prefix or
 /// international access prefix cannot safely be translated to a country code.
-fn normalized_phone(number: &str) -> Option<String> {
+pub(crate) fn normalized_phone(number: &str) -> Option<String> {
     static PHONE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^(?:tel:)?(\+?[0-9().\s-]+?)(?:(?:;ext=|\s*(?:ext\.?|x)\s*)([0-9]+))?$").unwrap()
     });
