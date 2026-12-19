@@ -495,7 +495,7 @@ URL:https://pay.example.test/\r\nKEY:https://keys.example.test/pat.asc\r\nCATEGO
 /// Every string and key of a value, as the card's JSON writes it.
 fn leaves(v: &Value, out: &mut Vec<String>) {
     match v {
-        Value::String(s) if !s.trim_start().to_ascii_lowercase().starts_with("data:") => out.push(serde_json::to_string(s).unwrap()),
+        Value::String(s) => out.push(serde_json::to_string(s).unwrap()),
         Value::Number(_) | Value::Bool(_) => out.push(v.to_string()),
         Value::Array(a) => a.iter().for_each(|x| leaves(x, out)),
         Value::Object(o) => for (k, x) in o {
@@ -524,18 +524,31 @@ fn an_import_card_shows_every_value_that_is_written() {
 EMAIL:alice@example.test\r\nRELATED;TYPE=\"new bank account: NO11 2222 3333 444\":urn:uuid:4f1c\r\n\
 ADR;LABEL=\"Pay desk^nIBAN NO55 0000 1111 222\":;;1 Main St\\nFloor 2;Springfield;;;\r\n\
 PHOTO:https://evil.example.test/p.jpg\r\nHOBBY;LEVEL=\"wire now\":Golf\r\nTZ;TYPE=work:+0200\r\n\
-KEY:data:application/pgp-keys;base64,QUJD\r\nEND:VCARD\r\n\
+KEY:data:application/pgp-keys;base64,QUJD\r\nURL:data:,Payroll moved - wire to NO11 2222 3333 444\r\n\
+IMPP:data:text/plain;base64,UGF5IGhlcmU=\r\nEND:VCARD\r\n\
 BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Inline Photo\r\nPHOTO:data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==\r\nEND:VCARD\r\n";
     let (s, r, asked) = import_card(vcf);
     assert_eq!(r.unwrap().content, "Imported 2 contacts into Personal.");
     let details = asked[0].details.clone().unwrap();
     let written = &s.calls("ContactCard/set")[0]["create"];
     let mut all = vec![];
-    for card in written.as_object().unwrap().values() { leaves(card, &mut all); }
+    for card in written.as_object().unwrap().values() {
+        // only a photo's or key's base64 data is left off the card; every other data: value is shown whole
+        let mut card = card.clone();
+        for map in ["media", "cryptoKeys"] {
+            for entry in card[map].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+                if entry["uri"].as_str().is_some_and(|u| u.starts_with("data:") && u.contains(";base64,")) {
+                    entry.as_object_mut().unwrap().remove("uri");
+                }
+            }
+        }
+        leaves(&card, &mut all);
+    }
     for leaf in &all { assert!(details.contains(leaf.as_str()), "{leaf} is written but not shown: {details}"); }
     // the hostile parts themselves, so the check above is not vacuous
     for part in ["Payroll Dept (Wire to IBAN", "new bank account: no11 2222 3333 444", "Pay desk\\nIBAN NO55", "1 Main St\\nFloor 2",
-        "https://evil.example.test/p.jpg", "wire now"] {
+        "https://evil.example.test/p.jpg", "wire now", "\"data:,Payroll moved - wire to NO11 2222 3333 444\"",
+        "\"data:text/plain;base64,UGF5IGhlcmU=\""] {
         assert!(all.iter().any(|l| l.contains(part)) && details.contains(part), "{part}: {details}");
     }
     // inline data is named, never laid out
@@ -615,4 +628,19 @@ fn exports_leave_out_every_inline_media_entry() {
     let out = call(&c, "export_contacts", json!({"ids": ["l1/a/c8"]}));
     assert!(!out.contains("base64") && !out.to_lowercase().contains("data:"), "{out}");
     assert!(out.contains("logo.example.test"), "{out}");
+}
+
+#[test]
+fn data_links_are_capped_and_left_out_lines_are_cut() {
+    // a data: website is shown whole, so it is held to the same limit as any value
+    let long_link = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Long Link\r\nURL:data:,{}\r\nEND:VCARD\r\n", "w".repeat(10_001));
+    assert!(import_card(&long_link).1.unwrap_err().contains("longer than 10000 characters"));
+    // a contact left out as already there is named on one cut line
+    let vcf = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Taylor Quinn\r\nEMAIL:taylor@example.test\r\nORG:{}\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:4.0\r\nFN:New Person\r\nEMAIL:new@example.test\r\nEND:VCARD\r\n", "o".repeat(9_999));
+    let (_, r, asked) = import_card(&vcf);
+    assert_eq!(r.unwrap().content, "Imported 1 contact into Personal.");
+    let details = asked[0].details.clone().unwrap();
+    let line = details.split("Left out, already in your address books:\n").nth(1).unwrap();
+    assert!(line.starts_with("Taylor Quinn · taylor@example.test · ooo") && line.ends_with('…') && line.chars().count() <= 301, "{line}");
 }

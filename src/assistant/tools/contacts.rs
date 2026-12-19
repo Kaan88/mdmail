@@ -1027,8 +1027,18 @@ fn describe_import(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     }
     if skip && !dupes.is_empty() {
         details.push("Left out, already in your address books:".into());
-        details.extend(dupes.iter().take(MAX_LISTED).filter_map(|&i| cards.get(i)).map(import_line));
+        // a line names a contact that is not written: cut, never refused, and counted in the total
+        for line in dupes.iter().take(MAX_LISTED).filter_map(|&i| cards.get(i)).map(import_line) {
+            let line = if line.chars().count() > MAX_LEFT_OUT_LINE {
+                format!("{}…", super::super::redact::safe_prefix(&line, MAX_LEFT_OUT_LINE))
+            } else { line };
+            length += line.chars().count();
+            details.push(line);
+        }
         if dupes.len() > MAX_LISTED { details.push(format!("and {} more left out", dupes.len() - MAX_LISTED)); }
+        if length > MAX_IMPORT_DETAILS {
+            return Err(format!("The contacts in {name} are too long to show before importing (more than {MAX_IMPORT_DETAILS} characters together); nothing was imported. Use Import vCard in Contacts for this file."));
+        }
     }
     a["_details"] = json!(details.join("\n"));
     a["_cards"] = json!(batch);
@@ -1052,34 +1062,47 @@ fn import_line(card: &Value) -> String {
 const MAX_IMPORT_FIELD: usize = 10_000;
 /// The most text the import card shows for all its contacts together.
 const MAX_IMPORT_DETAILS: usize = 300_000;
+/// The longest line naming a contact left out as already there.
+const MAX_LEFT_OUT_LINE: usize = 300;
 
-fn data_uri(s: &str) -> bool {
-    s.trim_start().get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+/// The header of a base64 data: URI ("data:image/png;base64"), or `None` for any other text.
+fn base64_data_head(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    if !s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) { return None; }
+    let head = s.split(',').next().filter(|_| s.contains(','))?;
+    head.to_ascii_lowercase().ends_with(";base64").then_some(head)
 }
 
 /// An imported card as its approval card shows it: the JSContact that is written, whole, with only
-/// inline data (a photo or key as a data: URI) replaced by its type and size. Line breaks are
-/// escaped by the JSON (the Unicode separators as well), so no value can fake a line of the card.
-/// `Err` when one value is too long to lay out.
+/// a photo's or key's base64 data (media and cryptoKeys URIs, which no row shows as text) replaced
+/// by its type and size. Every other value, a data: website or account included, is shown in full.
+/// Line breaks are escaped by the JSON (the Unicode separators as well), so no value can fake a
+/// line of the card. `Err` when one value is too long to lay out.
 fn import_shown(card: &Value) -> Result<String, ()> {
-    fn walk(v: &mut Value, uri: bool) -> Result<(), ()> {
+    fn walk(v: &mut Value) -> Result<(), ()> {
         match v {
-            Value::String(s) if uri && data_uri(s) => {
-                let head: String = s.trim_start().split(',').next().unwrap_or("").chars().take(100).collect();
-                *s = format!("{head},… ({} characters of inline data, not shown)", s.chars().count());
-            }
             Value::String(s) if s.chars().count() > MAX_IMPORT_FIELD => return Err(()),
-            Value::Array(a) => for x in a { walk(x, false)?; },
+            Value::Array(a) => for x in a { walk(x)?; },
             Value::Object(o) => for (k, x) in o.iter_mut() {
                 if k.chars().count() > MAX_IMPORT_FIELD { return Err(()); }
-                walk(x, k == "uri")?;
+                walk(x)?;
             },
             _ => {}
         }
         Ok(())
     }
     let mut shown = card.clone();
-    walk(&mut shown, false)?;
+    for map in ["media", "cryptoKeys"] {
+        for entry in shown[map].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
+            let Some(uri) = entry.get_mut("uri") else { continue };
+            let Some(text) = uri.as_str() else { continue };
+            if let Some(head) = base64_data_head(text) {
+                let head: String = head.chars().take(100).collect();
+                *uri = json!(format!("{head},… ({} characters of inline data, not shown)", text.chars().count()));
+            }
+        }
+    }
+    walk(&mut shown)?;
     Ok(pretty(&shown).replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029"))
 }
 
