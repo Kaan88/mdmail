@@ -11,7 +11,7 @@ impl Shell {
     pub(super) fn page_scroll(&mut self, cx: &mut Cx<'_, Msg>, input: Input<'_>) -> bool {
         let modal_blocked = self.signed_out() || self.specimen || self.popups().any() || self.modal_open();
         let blocked = modal_blocked || self.cal_modal()
-            || (self.view == RailItem::Files && self.files_bar_blocked());
+            || (self.view == RailItem::Files && self.files_bar_blocked()) || self.files_has_preview();
         let obstructed = match input {
             Input::Event(event @ (Event::Press { .. } | Event::PointerMove { .. })) => {
                 popup::event_point(event, self.pointer).is_some_and(|(x, y)| {

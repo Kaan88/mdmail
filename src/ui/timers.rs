@@ -277,7 +277,11 @@ impl Timers {
         let t = Timer::from_name(name)?;
         let at = *self.due.get(&t)?;
         // An older host wake can already be queued when these timers are rearmed.
-        if matches!(t, Timer::SigninDiscovery | Timer::TaskTicks) && now < at {
+        #[cfg(windows)]
+        let rearmable = matches!(t, Timer::SigninDiscovery | Timer::TaskTicks | Timer::WebStart);
+        #[cfg(not(windows))]
+        let rearmable = matches!(t, Timer::SigninDiscovery | Timer::TaskTicks);
+        if rearmable && now < at {
             self.changes.push(Change::Set(t, at));
             return None;
         }

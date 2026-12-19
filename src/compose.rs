@@ -17,6 +17,9 @@ struct State {
     /// Prefix already in the opened or last confirmed draft. Only additions after it can
     /// satisfy a missing part, including when a draft has several files of the same name.
     saved_attachment_count: usize,
+    /// The draft an assistant revision opened here replaces: saves and the send replace it,
+    /// Discard leaves it alone. Cleared once a save of this composer stored its own draft.
+    assistant_replaces: Option<String>,
     draft_id: Option<String>,
     draft_account: Option<String>,
     answering: Option<String>,
@@ -1775,6 +1778,34 @@ pub fn bind_inline(doc: &mut Doc, inline: &[(String, Attachment)]) -> Vec<(Strin
 }
 
 /// The message the composer would send (or save) now.
+/// The assistant opened its revision of draft `id`: this composer's saves and its send replace
+/// that draft, Discard leaves it. A new message keeps the draft's threading.
+pub(crate) fn assistant_revision(id: &str, in_reply_to: Vec<String>, references: Vec<String>) {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.assistant_replaces = Some(id.to_owned());
+        if s.in_reply_to.is_empty() { s.in_reply_to = in_reply_to; s.references = references; }
+    });
+}
+
+/// The assistant reopened its revision of a draft with `start_draft`: the draft becomes the one
+/// this composer replaces, not its own (Discard leaves it).
+pub(crate) fn assistant_take_over() {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(id) = s.draft_id.take() { s.assistant_replaces = Some(id); }
+    });
+}
+
+/// Keep the body's signature as it is: the identity's signature is not added again.
+pub(crate) fn preserve_signature() { ST.with(|s| s.borrow_mut().signature = AutomaticSignature::Preserve); }
+
+/// The draft an open assistant revision replaces, until a save of this composer stored its own.
+pub(crate) fn assistant_replaces() -> Option<String> { ST.with(|s| s.borrow().assistant_replaces.clone()) }
+
+/// The attachments this composer has now (a forward's carried ones included).
+pub(crate) fn attachments_now() -> Vec<Attachment> { ST.with(|s| s.borrow().attachments.clone()) }
+
 pub(crate) fn assistant_origins(origins: Vec<crate::assistant::tools::mail::MessageId>) {
     ST.with(|s| s.borrow_mut().assistant_origins = origins);
 }
@@ -1813,11 +1844,13 @@ fn outgoing_for_body(f: &Fields, doc: &Doc) -> Outgoing {
             references: s.references.clone(),
             answering: s.answering.clone(),
             forwarding: s.forwarding,
-            replaces_draft: s.draft_id.clone(),
+            replaces_draft: s.draft_id.clone().or_else(|| s.assistant_replaces.clone()),
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
             missing_attachments,
             missing_files,
             draft_signature: rte::html::signature_lines(doc),
+            reviewed_blobs: false,
+            assistant_revision: s.draft_id.is_none() && s.assistant_replaces.is_some(),
             hold_seconds: 0,
             send_at: None,
             scheduled_filing: None,
@@ -2367,7 +2400,7 @@ pub fn settle_after_identities(saved_without_from: bool) -> Settle {
 /// meanwhile is not this composer's draft (false: ignored).
 pub fn set_draft_id(id: &str, gen: u64) -> bool {
     if crate::autosave::gen() != gen { return false; }
-    ST.with(|s| s.borrow_mut().draft_id = Some(id.to_string()));
+    ST.with(|s| { let mut s = s.borrow_mut(); s.draft_id = Some(id.to_string()); s.assistant_replaces = None; });
     true
 }
 
@@ -3311,6 +3344,88 @@ mod gate_tests {
     }
 
     #[test]
+    fn a_signature_made_of_tables_stays_whole_when_inserted_swapped_and_reopened() {
+        // an Outlook-style signature (a table and a disclaimer) and one of two tables: no line to
+        // type on is put inside either, in both editors, so From still swaps them after a reopen
+        let ids = [
+            serde_json::json!({"id":"work","email":"me@example.org",
+                "htmlSignature":"<table><tr><td>Ada Lovelace</td><td>CEO</td></tr></table><p>Confidential notice</p>"}),
+            serde_json::json!({"id":"lab","email":"me@lab.example",
+                "htmlSignature":"<table><tr><td>Logo</td></tr></table><table><tr><td>Bea Lab</td></tr></table>"}),
+        ];
+        let contiguous = |doc: &Doc| {
+            let first = doc.blocks.iter().position(|b| b.signature).unwrap();
+            let last = doc.blocks.iter().rposition(|b| b.signature).unwrap();
+            doc.blocks[first..=last].iter().all(|b| b.signature)
+        };
+        for rich in [true, false] {
+            let _mode = RichEditorScope::for_mode(rich);
+            start(ComposeKind::New, None, "", &[]);
+            rte::set_doc(Doc { blocks: vec![Block::para("Hello")] });
+            set_identities("me@example.org", "", &ids, &ReplyFrom::default());
+            assert!(apply_signature(0), "rich {rich}");
+            let doc = rte::doc();
+            assert!(contiguous(&doc), "rich {rich}: {:?}", doc.blocks);
+            assert!(doc.blocks.iter().any(|b| b.text() == "Confidential notice"));
+            // From changes: the table signature is swapped for the two-table one, and back
+            assert!(apply_signature(1), "rich {rich}");
+            let doc = rte::doc();
+            assert!(contiguous(&doc), "rich {rich}: {:?}", doc.blocks);
+            assert!(doc.blocks.iter().any(|b| b.text() == "Bea Lab"));
+            assert!(!doc.blocks.iter().any(|b| b.text() == "Ada Lovelace" || b.text() == "Confidential notice"));
+            assert!(apply_signature(0), "rich {rich}");
+            let doc = rte::doc();
+            assert!(contiguous(&doc));
+            assert!(!doc.blocks.iter().any(|b| b.text() == "Bea Lab" || b.text() == "Logo"));
+            // saved as a draft and reopened, the signature is still the automatic one (the text
+            // editor does not keep an HTML signature through a draft, tables or not)
+            if !rich {
+                let paragraphs = [
+                    serde_json::json!({"id":"work","email":"me@example.org","htmlSignature":"<p>Ada Lovelace CEO</p><p>Confidential notice</p>"}),
+                    serde_json::json!({"id":"lab","email":"me@lab.example","htmlSignature":"<p>Logo</p><p>Bea Lab</p>"}),
+                ];
+                let reopened_swaps = |ids: &[serde_json::Value]| {
+                    start(ComposeKind::New, None, "", &[]);
+                    rte::set_doc(Doc { blocks: vec![Block::para("Hello")] });
+                    set_identities("me@example.org", "", ids, &ReplyFrom::default());
+                    assert!(apply_signature(0));
+                    let out = outgoing(&Fields::default());
+                    let (start_line, end_line) = out.draft_signature.expect("signature lines");
+                    let message = serde_json::json!({
+                        "id":"draft", "from":[{"email":"me@example.org"}],
+                        "header:X-Mdmail-Draft-Signature:asText": format!("{start_line}-{end_line}"),
+                        "htmlBody":[{"partId":"h","type":"text/html"}],
+                        "textBody":[{"partId":"t","type":"text/plain"}],
+                        "bodyValues":{"h":{"value": out.html.clone().unwrap()}, "t":{"value": out.text.clone()}}
+                    });
+                    let (opening, _) = start_draft(&message);
+                    set_ordered_identities(ids, &opening.reply);
+                    apply_signature(1)
+                };
+                assert_eq!(reopened_swaps(&ids), reopened_swaps(&paragraphs));
+                continue;
+            }
+            let out = outgoing(&Fields::default());
+            let (start_line, end_line) = out.draft_signature.expect("signature lines");
+            let message = serde_json::json!({
+                "id":"draft", "from":[{"email":"me@example.org"}],
+                "header:X-Mdmail-Draft-Signature:asText": format!("{start_line}-{end_line}"),
+                "htmlBody":[{"partId":"h","type":"text/html"}],
+                "textBody":[{"partId":"t","type":"text/plain"}],
+                "bodyValues":{"h":{"value": out.html.clone().unwrap()}, "t":{"value": out.text.clone()}}
+            });
+            let (opening, _) = start_draft(&message);
+            set_ordered_identities(&ids, &opening.reply);
+            assert!(contiguous(&rte::doc()), "rich {rich}: {:?}", rte::doc().blocks);
+            assert!(apply_signature(1), "rich {rich}: a reopened table signature still follows From");
+            let doc = rte::doc();
+            assert!(doc.blocks.iter().any(|b| b.text() == "Bea Lab"));
+            assert!(!doc.blocks.iter().any(|b| b.text() == "Confidential notice"));
+            assert!(doc.blocks.iter().any(|b| b.text() == "Hello"));
+        }
+    }
+
+    #[test]
     fn automatic_signature_follows_identity_until_user_edits_it() {
         let opening = start(ComposeKind::New, None, "", &[]);
         assert!(opening.to.is_empty());
@@ -3406,7 +3521,9 @@ impl Snapshot {
     /// The server draft this state saves over (a parked draft's, `parked`).
     pub fn draft_id(&self) -> Option<&str> { self.0.draft_id.as_deref() }
     /// A save of the parked draft stored it as `id`: the next save replaces that one.
-    pub fn set_draft_id(&mut self, id: &str) { self.0.draft_id = Some(id.to_string()); }
+    pub fn set_draft_id(&mut self, id: &str) { self.0.draft_id = Some(id.to_string()); self.0.assistant_replaces = None; }
+    /// The draft a parked assistant revision replaces once it is saved.
+    pub(crate) fn assistant_replaces(&self) -> Option<&str> { self.0.assistant_replaces.as_deref() }
 
     pub(crate) fn clear_draft_id(&mut self) { self.0.draft_id = None; }
 

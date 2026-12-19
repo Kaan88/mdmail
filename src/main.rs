@@ -391,6 +391,36 @@ mod reader_page_tests {
         set_dark(true);
     }
 
+    /// A folded reply is classed as the same reply unfolded: the fold adds no colour, background
+    /// or stylesheet to the body (its toggle CSS is in the head), so an uncoloured reply keeps the
+    /// themed, scriptless dark page and a full-width one keeps its 16 px margin.
+    #[test]
+    fn a_folded_reply_keeps_the_page_it_had_unfolded() {
+        let prefs = settings::Snapshot::default();
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        set_dark(true);
+        for reply in [
+            "<div>Thanks</div><div class=\"gmail_quote\"><div class=\"gmail_attr\">On Mon, Ada wrote:</div><blockquote class=\"gmail_quote\" type=\"cite\"><div>old</div></blockquote></div>",
+            "<table width=\"100%\"><tr><td>Thanks</td></tr></table><div>On Mon, Ada wrote:</div><blockquote type=\"cite\"><p>old</p></blockquote>",
+        ] {
+            let folded = ui::reader_pane::fold_html(reply);
+            assert!(folded.contains("<details"), "{folded}");
+            let (plain, plain_script, plain_bg) = page(reply, false, true, &prefs, &a);
+            let (h, script, bg) = page(&folded, false, true, &prefs, &a);
+            assert!(!script && !plain_script, "themed pages run no script");
+            assert_eq!((bg.as_str(), plain_bg.as_str()), ("#202020", "#202020"));
+            assert!(h.contains("color:#d4d4d4") && plain.contains("color:#d4d4d4"), "the themed page: {h}");
+            assert!(h.contains("body{margin:16px") && plain.contains("body{margin:16px"), "the gutter stays: {h}");
+            let head = &h[..h.find("<body>").unwrap()];
+            assert!(head.contains(ui::reader_pane::QUOTE_FOLD_CSS), "the toggle CSS is in the head: {head}");
+            let body = &h[h.find("<body>").unwrap()..];
+            assert!(!body.contains("<style") && !body.to_ascii_lowercase().contains("background"), "{body}");
+        }
+        // messageSpacing auto: a full-width layout with a stylesheet still goes edge to edge, folded too
+        let bleed = "<style>p{margin:0}</style><table width=\"100%\"><tr><td>Thanks</td></tr></table><div>On Mon, Ada wrote:</div><blockquote type=\"cite\"><p>old</p></blockquote>";
+        assert!(page(&ui::reader_pane::fold_html(bleed), false, true, &prefs, &a).0.contains("body{margin:0px"));
+    }
+
     #[test]
     fn a_light_mail_in_the_dark_app_sits_on_the_light_page() {
         // dark app, "Always show emails in light mode", a mail with no background: dark text on
@@ -1186,7 +1216,10 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };
     let blocked_css = format!("{}{}", mailview::BLOCKED_IMG_CSS, mailview::BROKEN_IMG_CSS);
-    let extra = format!("<style>{}{off_css}{blocked_css}</style>{}", a.mail_css(dark), script.map(|s| format!("<script>{s}</script>")).unwrap_or_default());
+    // the quote fold's toggle CSS lives here, never in the body, so a folded reply is classed
+    // (themed, full bleed) exactly as it would be unfolded (reader_pane::fold_html)
+    let fold_css = ui::reader_pane::QUOTE_FOLD_CSS;
+    let extra = format!("<style>{}{off_css}{blocked_css}{fold_css}</style>{}", a.mail_css(dark), script.map(|s| format!("<script>{s}</script>")).unwrap_or_default());
     let csp = format!("{csp}{extra}");
     // Bulwark plainTextFont: sans (default) or mono for text/plain bodies
     let pre_font = if settings::get_str(prefs, "plainTextFont", "sans") == "mono" { "ui-monospace,Consolas,'Cascadia Mono',monospace" } else { "inherit" };

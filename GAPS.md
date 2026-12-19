@@ -12,8 +12,6 @@ partial, 55 deferred and 59 wont-do.
 1. **Rich composer (L).** Formatting, links, inline images and pasted images in the composer on the
    toolkit, and an editing path for rich external drafts with CID parts [N-004, G-058]. Planned;
    waits for the toolkit IME part.
-   Failed-image review pages advance on any wheel movement, even outside the list. Accumulate
-   wheel distance over the list while keeping page-sized keyboard and button steps [PR69-20].
 2. **AI panel accessibility (S).** The transcript supports selection and copy within a message,
    and the panel exposes messages, links and approval controls to AccessKit. High-contrast selection
    needs a toolkit opt-in. Screen-reader users focus an approval button and press Enter to use the
@@ -117,27 +115,11 @@ planned, or delete it:
 
 ## Owner todos (2026-12-18)
 
-- **One slow WebView2 start turns HTML mail off until restart (Astra, #137 review: fix in a follow-up
-  release).** `reader_web_start_timeout` sets `rx.web_error` after 15 s (`reading.rs` around 897-921)
-  and `web_ok` (around 809) never tries again, so after a slow cold boot every message shows as text
-  for the rest of the session. Allow a bounded retry on the next message open while keeping the
-  plain-text fallback, with a test for a timeout followed by a successful start.
 - Later (#137 review): the composer test accepts "Send later" already lit by the pointer without
   proving Down moved (require Down to move away first); `start_live_app` skips `warm_up_webview2`;
   a failure only at cold start is logged by the warm-up and not failed on its own; GAPS' wording that
   the runner's cold start takes "most of the 15 s" overstates the measured 6.5 s (concurrent starts
   are the likely cause, not proven).
-
-- **A single Outlook message is folded whole behind "Show quoted text".** Some Outlook messages put the
-  sender's own text, signature included, inside `<div id="divRplyFwdMsg">` as the body's first element,
-  with only Outlook's head `<style> P {margin-top:0;margin-bottom:0;} </style>` before it. `fold_range`
-  (`src/ui/reader_pane.rs`) means to leave a message with nothing before its quote unfolded, but its
-  "visible text before the quote" scan counts any text outside a tag, so the CSS inside `<style>` (and
-  `<title>`, comments, `<head>`) counts as visible and the whole message folds, leaving the reader
-  with only the toggle and the attachment. Fix: skip `<head>`, `<style>`, `<script>`, `<title>` and
-  comments in that scan, and also leave it unfolded when what is folded holds no Outlook header
-  (no From:/Sent: block inside `divRplyFwdMsg`), since then it is not a quote. Test with a synthetic
-  Outlook body (style in head, divRplyFwdMsg first, no From: block) in both layouts and engines.
 
 - **See whether the Servo reader can show a horizontal scrollbar.** A message wider than its view
   (a fixed-width newsletter, #131) pans sideways with the wheel and keys, but only the system webview
@@ -146,18 +128,6 @@ planned, or delete it:
   or how far it is panned. Check whether the pinned Servo paints overflow scrollbars at all; if not,
   mdmail could draw its own bar over the Servo layer from the page's scrollWidth and scrollLeft (the
   bridge already reads scrollLeft), matching `kit::scroll`, with drag and click-to-page.
-
-- **Rich paste into the rich text editor: a copied spreadsheet (Excel) loses its table.** Excel puts
-  the cells on the clipboard as HTML (CF_HTML, with its `<style>` and `mso` classes) plus a tab-separated
-  text copy. `rte::html::import` reads `<table>/<tr>/<td>` into `Kind::Cell` blocks, but
-  `paste_html` (`src/ui/composer_rich.rs` around 1370) turns every kind other than Para, Heading,
-  lists, Quote and Code into Para, so each cell lands as its own paragraph. Keep pasted cells as a
-  table (renumber the table id as `Doc` insertion already does, `rte/model.rs` around 486; a paste
-  inside an existing table cell needs a rule: plain text or a nested table refused), keep bold,
-  italic and links from the cells, ignore Excel's stylesheet and conditional comments, and when
-  there is no HTML build the table from tab-separated text (Google Sheets, LibreOffice). Test with a
-  made-up Excel CF_HTML fragment of a few rows, including a header row and an empty cell; check the
-  sent HTML keeps the table and the plain-text part stays tab- or space-aligned.
 
 ## Owner todos (2026-12-14)
 
@@ -377,7 +347,7 @@ planned, or delete it:
 ## Later (0.18.0 release run, 2026-12-17)
 
 - `tests/windows_shell.rs` (found and fixed in #137): in main CI 50127492216 and release run 50127497774, four switching tests (`a_waiting_open_*` and `a_waiting_unread_message_is_not_marked_by_go_to_keys_nor_after_u`) stopped at "WebView2 did not finish starting" (the 15 s `Timer::WebStart`). Those were the binary's first four tests by name, started together on a fresh runner, where WebView2's first start takes most of the 15 s. The same four took 15 to 20 s in the main and PR runs that passed, against 5.7 s locally (also with the process tree held to 4 CPUs). Each test had its own WebView2 folder (its own `LOCALAPPDATA` and profile), and `MDMAIL_DEMO_PREP_DELAY_MS` was not the cause (`reader_j_and_k_count_from_the_waiting_message` sets it and passed later in both runs). The binary now starts one page alone before any test's demo (`warm_up_webview2`, its time in the test output). `detached_compact_composer_at_minimum_size_keeps_send_note_and_more` (dialog null in the release run only) is still unexplained, since its menu path is synchronous; it now reads the row Down lit (`menu_lit`), steps on from a row the screen's real pointer lit, and waits for the dialog, so a failure shows which row was lit.
-- **A cold start can leave a whole session without HTML mail (Windows).** The same slow first start can happen to a user after a boot (slow disk, antivirus scanning the runtime): when the controller is not ready in 15 s, `reader_web_start_failed` sets `rx.web_error`, and `web_ok` never tries again, so every message shows as text until mdmail restarts. Try again on the next open (or once after a longer wait) instead of giving up for the session; the 15 s itself can stay.
+- **A cold start can leave a whole session without HTML mail (Windows)** (fixed in fx-webview-slow-start): a start slower than `Timer::WebStart` is now waited for (8 waits of 15 s) while the message shows as text, then dropped and tried again with the next open; only the third dropped start sets `rx.web_error` (`slow_web_start` in `reading.rs`).
 - Settings window tests look for drawn text by colour with a 40-level tolerance. On Windows and Linux the RGB subpixel (ClearType) fringes of black text include pixels that close to the accent, so a band that misses its target can still pass there and fail only on macOS, which draws greyscale (how `a_filter_warning_wraps_with_its_fix_under_it` failed on macOS from #129 until it was fixed). Checks that look for accent ink should keep their band inside the control or banner that holds it.
 
 ## Later (0.18, WebView dark fix #127 follow-ups, 2026-12-17)

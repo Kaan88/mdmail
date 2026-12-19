@@ -1903,7 +1903,118 @@ Empty: `No tasks.`
 
 **Item shape** (`aiCalendar convertItem`): `{id, calendarId, calendarName, title, location?,
 description? (2000 chars), kind: "task" | "event", start, due?, completed (tasks), end, allDay
-(events), recurring?}`. Dates: all-day → `YYYY-MM-DD`; else ISO UTC.
+(events), recurring?, reminders?, otherReminders?}`. Dates: all-day → `YYYY-MM-DD`; else ISO UTC.
+
+mdmail addition (not in Bulwark): `reminders` is a list of whole minutes before an event's start
+or a task's due time (display alerts at an offset; an event using its calendar's defaults shows
+those); `otherReminders` counts alerts in another form (a set time, email, after the anchor, from a
+task's start). `create_event`, `create_task` and `update_calendar_item` take `reminders` (minutes;
+`[]` none); on an update it sets the item's minute reminders, keeps the id of one that stays, and keeps alerts in another form (`otherReminders`) under their ids, as the editors keep what their rows can't show.
+Task reminders are relative to `due` (`relativeTo: end`, `-PT{n}M`, as the task editor writes
+them), so a task without a due date refuses one, and clearing `due` removes the due-relative ones (classified on the task before the change; others stay).
+
+mdmail additions for tasks (the task editor's fields): rows also carry `status` (not started, in
+progress, completed, cancelled), `priority` (high/normal/low; absent for none), `repeat` (the
+simple frequency or the rule's summary), `steps` (`[{title, done}]`) and `parent` (the parent
+task's id). `list_tasks` filters by `calendar`, `from`/`to` (due), `text` (title, notes, steps) and
+`parent`. `create_task` takes `start`, `priority`, `status`, `repeat` + `repeatInterval`, `steps`
+and `parent` (the subtask goes in the parent's list, `relatedTo` parent). `update_calendar_item`
+takes the same plus `parent: ""` (top level) and `moveTo` (another calendar or list in the same
+account; `calendar` only finds the item). Fields of the other kind (`end`, `allDay`, `location` on a
+task; `due`, `completed`, `status`, `priority`, `repeat`, `repeatInterval`, `steps`, `parent` on an
+event) are refused, not dropped. Completing a repeating task goes through `series_progress_patch`
+(its next open occurrence), as the Tasks list does.
+
+mdmail additions for events (the event editor's fields, `src/cal_editor.rs`, `src/ui/repeat_dialog.rs`):
+
+- **Repeat.** `create_event` and `update_calendar_item` take `repeat` (never, daily, weekly, monthly,
+  yearly) and `repeatInterval` for events too, plus the Custom repeat dialog's options, events only:
+  `repeatOn` (weekdays of a weekly rule; default the start's), `repeatMonthlyBy` (`day`: the start's
+  day of the month, the default; `weekday`: its nth weekday, -1 for the last), `repeatUntil` (a date;
+  the rule's `until` is that date at the start's clock time) or `repeatCount` (1–9999), not both.
+  `repeat` alone writes the editor's preset (`{frequency, interval: 1}`). `never` removes the rule and
+  the series' overrides and exclusion rules. Card: `repeats: ${Rule.summary()}` / `repeat → …`.
+- **Occurrences.** `list_events` rows of a repeating event carry `occurrence` (the recurrence id,
+  `YYYY-MM-DDTHH:MM:SS` on the event's clock) and `repeat` (the rule's summary). `update_calendar_item`
+  takes `occurrence` + `scope`: `this` writes an override (`occurrence_override` +
+  `override_patch`; fields that are series-only — calendar, repeat, privacy, time zone — are refused
+  with `ONE_OCCURRENCE`), `all` the series update the editor's "All events" writes
+  (`scoped_series_update`: a moved occurrence moves the series by as much). `following` is refused
+  (`FOLLOWING_EDIT`): the editor's split needs its crash journal and review, which the assistant does
+  not drive. Without `occurrence` the whole series changes, as before. `delete_calendar_item` of a
+  repeating event requires `scope`: `this` (excluded override), `following` (the series ends a second
+  before: `truncate_patch`; from the first occurrence it is the whole series) or `all` (destroy), as
+  `plan_deletion`. An occurrence must be one the series has (a rule start or an override, not
+  excluded). A repeating task is still deleted whole.
+- **Guests.** `create_event` takes `guests` (`"a@b.c"` or `"Name <a@b.c>"`); the user (the login,
+  then its identities) organises: `participant_fields(None, …)`. `update_calendar_item` takes
+  `addGuests` and `removeGuests` on events the user organises (`user_organizes`); others are refused.
+  A save follows `build_data`: a meeting that moves (start, duration, zone, all-day, rule) asks its
+  attendees again; `sendSchedulingMessages` is true whenever the user organises it and guests remain,
+  unless `notifyGuests: false` (the editor's "Send invitations to participants"). Removing the last
+  guest drops `participants` and sends nothing, as the editor. Every guest address is on the card,
+  with who is emailed, or `the guests are NOT told: …`; on an invitation the user received the card
+  says only their calendar changes. Addresses or names with control, bidi or zero-width characters
+  (`code_preview::invisible`), a name holding `@`, `<` or `>`, the user's own address and more than
+  50 guests are refused. `delete_calendar_item` sends a cancellation when `delete_sends` (the user
+  organises it and it has guests), and the card lists them.
+- **Always asked.** Any call that emails other people (`_send`) or adds or removes guests sets
+  `_alwaysAsk`, so `approve` gets `always: true` even in Automatic mode (5.2's `always` adds
+  `args._alwaysAsk == true`). The model can't set it: arguments starting with `_` are dropped.
+- **Other fields.** `timeZone` (IANA; the given times are read in it; on an update without new times
+  the event keeps its clock time in the new zone, as the editor's field; refused for all-day events),
+  `meetingLink` (http/https, `virtualLocations.vl1`; `""` removes), `showAs` (busy/free →
+  `freeBusyStatus`), `privacy` (public/private/secret) and `color` (the editor's eight colours by name,
+  `calendar` for none). `list_events` rows show `timeZone`, `meetingLink`, `showAs: free`, `privacy`
+  (when not public), `color`, `cancelled`, and for a meeting `organizer`, `guests: [{guest,
+  response}]` and `youOrganize` or `yourResponse`. `list_calendars` rows add `color` and `isDefault`.
+- **What the card shows.** Titles, places, descriptions, calendar names and guest names on a
+  card go through `shown()` (control, bidi, zero-width and line-break characters as `U+XXXX`);
+  titles and places over 200 characters and guest names over 100 are refused. A new description
+  is in the details box whole (`New description[ (as emailed to the guests)]:`). The guests a
+  change emails are worked out from what is written (`written_guests`): for a series (no
+  occurrence, or scope `all`, which writes the series) the series' guests and those of its
+  occurrences with their own guests; an `addGuests`/`removeGuests` the write would not apply is
+  refused. A rule given with an occurrence and scope `all` starts from the series' start. A change
+  that would write nothing (one occurrence already as asked) is refused before any card. Deleting:
+  `this` names the occurrence's own guests; `following` and `all` the series' and those of the
+  occurrences that go. `respond_to_invitation` names where the reply goes (`replyTo.imip`, else the
+  organiser's `sendTo.imip`), saying so when that is not the organiser's shown address; it refuses
+  read-only accounts, calendars with `isSubscribed: false` and web calendar subscriptions. Hiding a
+  calendar (`visible: false`) is always asked. A detached occurrence on its own (a `recurrenceId`
+  without rules) is one event.
+- **Stale cards.** Before any event write the event is read again; if it is not exactly the one the
+  card was made from: `“${title}” changed after the card was shown, so nothing was changed. Look it
+  up again before trying again.` (gone: `“${title}” is gone, so nothing was changed.`). The write also
+  carries `ifInState`.
+
+```js
+  {
+    name: "respond_to_invitation",
+    risk: "change",            // always asked: it emails the organiser
+    parameters: obj({ id: str(), occurrence: str(), response: enum("accept", "decline", "maybe"), note: str() }, ["id", "response"]),
+```
+
+As the reader's and calendar's RSVP: `rsvp_in` (the user is a guest, not the organiser, and the
+calendar allows answering), `rsvp_patch_for` (scope 0 with `occurrence`, else the whole series), with
+`sendSchedulingMessages: true`. Card `Answer “${Accept|Decline|Maybe}” to “${title}” in ${calendar}
+[ on ${start} | for the whole series | for the occurrence of ${date} only]. The organiser ${who} is
+emailed the answer[ with the note below].`; the note (at most 1000 characters) is the details box;
+label Accept / Decline / Answer maybe. The same answer again: `That is the user's answer already.`
+
+```js
+  { name: "create_calendar", risk: "change", parameters: obj({ name: str(), color: str(), account: str() }, ["name"]) },
+  { name: "update_calendar", risk: "change", parameters: obj({ id: str(), name: str(), color: str(), visible: bool() }, ["id"]) },
+  { name: "delete_calendar", risk: "confirm", parameters: obj({ id: str() }, ["id"]) },
+```
+
+As Settings › Calendars (`server_settings.rs`): a new calendar is `{name, color, isVisible: true}`,
+its colour the next of `CAL_COLORS` unless one is given (a palette name or `#rgb`/`#rrggbb`);
+`account` is needed only with more than one calendar account. `update_calendar` writes the changed
+`name`, `color`, `isVisible` with `ifInState`. `delete_calendar` refuses the default calendar, writes
+`{destroy, onDestroyRemoveEvents: true, ifInState}`, label `Delete calendar`; its card counts the
+events and tasks that go and the meetings with guests among them. Both re-read the calendar before
+writing and refuse when it changed; a delete also refuses when the calendar's items changed.
 
 ```js
   {

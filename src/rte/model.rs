@@ -306,7 +306,9 @@ pub(crate) fn rich_surface_supported(doc: &Doc) -> bool {
 fn rich_blocks_supported(doc: &Doc, signatures: bool) -> bool {
     !doc.blocks.is_empty() && doc.blocks.iter().all(|block| {
         (matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote | Kind::Code | Kind::Quoted { .. })
-            || matches!(&block.kind, Kind::Image(image) if image.cid.is_some()))
+            || matches!(&block.kind, Kind::Image(image) if image.cid.is_some())
+            // a table's cells (the formatted editor draws and edits them), never in a signature
+            || (block.kind.is_cell() && !block.signature))
             && (signatures || !block.signature)
             && block.runs.iter().all(|run| !run.text.chars().any(|ch| {
                 matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_control() && !matches!(ch, '\n' | '\t'))
@@ -338,6 +340,22 @@ impl Doc {
         if self.blocks.is_empty() { self.blocks.push(Block::new(Kind::Para)); }
         if self.blocks.last().is_some_and(|b| b.kind.is_atomic() || b.kind.is_cell()) {
             self.blocks.push(Block::new(Kind::Para));
+        }
+        // in the formatted editor, a line to type on above a table that starts the message or
+        // follows another table, and below one a signature follows (never inside a signature:
+        // a signature made of tables stays exactly as saved)
+        let mut i = 0;
+        while crate::compose::rich_editor_enabled() && i < self.blocks.len() {
+            let Some(t) = self.blocks[i].kind.table() else { i += 1; continue; };
+            let signature = self.blocks[i].signature;
+            if !signature && (i == 0 || self.blocks[i - 1].kind.table().is_some_and(|other| other != t)) {
+                self.blocks.insert(i, Block::new(Kind::Para));
+                i += 1;
+            }
+            while i < self.blocks.len() && self.blocks[i].kind.table() == Some(t) { i += 1; }
+            if !signature && self.blocks.get(i).is_some_and(|b| b.signature) {
+                self.blocks.insert(i, Block::new(Kind::Para));
+            }
         }
         for b in &mut self.blocks {
             if b.kind.is_atomic() { b.runs.clear(); }
@@ -403,6 +421,22 @@ impl Doc {
     pub fn delete(&mut self, a: Pos, b: Pos) -> Pos {
         let (a, b) = (a.min(b), a.max(b));
         if a == b { return a; }
+        // a table the range covers whole goes (a partly covered one keeps its shape below)
+        let mut i = a.b;
+        while i <= b.b.min(self.blocks.len() - 1) {
+            let Some(r) = self.table_range(i) else { i += 1; continue; };
+            let last = r.end - 1;
+            // (the text of a one-cell table alone is that cell's text, not the table)
+            if a.b != b.b && a <= Pos::new(r.start, 0) && b >= Pos::new(last, self.blocks[last].len()) {
+                let n = r.len();
+                self.blocks.drain(r.clone());
+                let moved = |p: Pos| if p.b >= r.end { Pos::new(p.b - n, p.o) } else if p.b >= r.start { Pos::new(r.start, 0) } else { p };
+                let (a, b) = (moved(a), moved(b));
+                self.fix();
+                return self.delete(self.clamp(a), self.clamp(b));
+            }
+            i = r.end;
+        }
         if a.b == b.b {
             if self.blocks[a.b].kind.is_atomic() { return a; }
             self.blocks[a.b].cut(a.o, b.o);
@@ -487,7 +521,6 @@ impl Doc {
         for b in &mut frag {
             if let Kind::Cell { table, .. } = &mut b.kind { *table += tables_base; }
         }
-        let n = frag.len();
         let blk = &self.blocks[p.b];
         let at = if blk.is_empty() && !blk.kind.is_atomic() && !blk.signature {
             self.blocks.remove(p.b);
@@ -495,6 +528,9 @@ impl Doc {
         } else if blk.kind.is_atomic() || p.o >= blk.len() { p.b + 1 }
         else if p.o == 0 { p.b }
         else { self.split(p).b };
+        // a table that would start the message or follow a table keeps a line above it (see `fix`)
+        if frag[0].kind.is_cell() && (at == 0 || self.blocks[at - 1].kind.is_cell()) { frag.insert(0, Block::new(Kind::Para)); }
+        let n = frag.len();
         self.blocks.splice(at..at, frag);
         let last = at + n - 1;
         let end = if self.blocks[last].kind.is_atomic() || self.blocks[last].kind.is_cell() { Pos::new(last + 1, 0) } else { Pos::new(last, self.blocks[last].len()) };
@@ -515,9 +551,17 @@ impl Doc {
         }
         let in_cell = self.blocks[p.b].kind.is_cell();
         if in_cell {
-            // paste text into the cell, as lines
-            let text: Vec<String> = frag.iter().map(|b| b.text()).collect();
-            let s = text.join("\n");
+            // paste text into the cell, as lines: no table goes inside a table, so a pasted
+            // table's rows become lines with their cells separated by tabs
+            let mut s = String::new();
+            for (k, b) in frag.iter().enumerate() {
+                if k > 0 {
+                    let same_row = matches!((&frag[k - 1].kind, &b.kind),
+                        (Kind::Cell { table: t0, row: r0, .. }, Kind::Cell { table: t1, row: r1, .. }) if t0 == t1 && r0 == r1);
+                    s.push(if same_row { '\t' } else { '\n' });
+                }
+                s.push_str(&b.text());
+            }
             let m = self.blocks[p.b].marks_at(p.o);
             return self.insert_text(p, &s, &m);
         }
@@ -630,6 +674,36 @@ mod tests {
     fn bold() -> Marks { Marks { bold: true, ..Default::default() } }
 
     #[test]
+    fn lines_around_tables_only_in_the_formatted_editor_and_never_inside_a_signature() {
+        let cell = |table, col, signature| {
+            let mut b = Block::new(Kind::Cell { table, row: 0, col, header: false });
+            b.runs = vec![Run { text: format!("{table}{col}"), marks: Marks::default() }];
+            b.signature = signature;
+            b
+        };
+        let shape = |doc: &Doc| doc.blocks.iter().map(|b| (b.kind.table(), b.signature)).collect::<Vec<_>>();
+        // a user's table at the start, another right after it, then a signature of two tables
+        // and a disclaimer
+        let mut disclaimer = Block::para("Confidential");
+        disclaimer.signature = true;
+        let blocks = vec![cell(0, 0, false), cell(1, 0, false), cell(2, 0, true), cell(3, 0, true), disclaimer];
+        {
+            let _rich = crate::compose::RichEditorScope::for_mode(true);
+            let mut doc = Doc { blocks: blocks.clone() };
+            doc.fix();
+            assert_eq!(shape(&doc), [(None, false), (Some(0), false), (None, false), (Some(1), false), (None, false),
+                (Some(2), true), (Some(3), true), (None, true)]);
+        }
+        {
+            // the text editor's draft keeps no line above a table that starts it
+            let _plain = crate::compose::RichEditorScope::for_mode(false);
+            let mut doc = Doc { blocks: blocks.clone() };
+            doc.fix();
+            assert_eq!(shape(&doc), [(Some(0), false), (Some(1), false), (Some(2), true), (Some(3), true), (None, true)]);
+        }
+    }
+
+    #[test]
     fn insert_and_merge_runs() {
         let mut b = Block::para("hello world");
         b.map_marks(0, 5, &|m| m.bold = true);
@@ -680,6 +754,16 @@ mod tests {
         let texts: Vec<String> = d.blocks.iter().map(|b| b.text()).collect();
         assert_eq!(texts, vec!["helloA", "B", "Cworld"]);
         assert_eq!(p, Pos::new(2, 1));
+    }
+
+    #[test]
+    fn a_table_pasted_into_a_cell_goes_in_as_text() {
+        let cell = |row, col, text| Block::with_text(Kind::Cell { table: 0, row, col, header: false }, text, Marks::default());
+        let mut d = Doc { blocks: vec![cell(0, 0, "in"), Block::para("after")] };
+        let p = d.insert_blocks(Pos::new(0, 2), vec![cell(0, 0, "a"), cell(0, 1, "b"), cell(1, 0, "c"), cell(1, 1, "d")]);
+        assert_eq!(d.blocks.iter().filter(|b| b.kind.is_cell()).count(), 1);
+        assert_eq!(d.blocks[0].text(), "ina\tb\nc\td");
+        assert_eq!(p, Pos::new(0, 9));
     }
 
     #[test]
