@@ -617,7 +617,7 @@ impl Mail for AppMail {
         crate::trustbook::trust_sender(Arc::new(move |m: Option<Result<String, String>>| { let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(m); }),
             Some(client), address.to_owned(), on);
         let answer = rx.recv_timeout(Duration::from_secs(15)).map_err(|_| tools::OUTCOME_UNKNOWN.to_string())?;
-        self.refresh_window(Refresh::Trusted(crate::trust::sender_key(address)));
+        if matches!(answer, Some(Ok(_))) { self.refresh_window(Refresh::Trusted); }
         match answer {
             Some(Ok(text)) => Ok(text),
             Some(Err(e)) => Err(e),
@@ -636,7 +636,7 @@ impl Mail for AppMail {
             settings::trusted_local_update(|l| l.retain(|e| *e != addr));
             Ok(())
         };
-        self.refresh_window(Refresh::Folders);
+        if result.is_ok() { self.refresh_window(Refresh::Trusted); }
         // the session ended or the account changed while this ran
         result.map_err(|e| if e == "stale" { tools::LOGGED_OUT.to_string() } else { e })
     }
@@ -673,8 +673,8 @@ enum Refresh {
     /// Tags renamed, recoloured or deleted (the deleted keys).
     Tags(Vec<String>),
     Searches,
-    /// A sender now trusted (their address as `trust::sender_key` writes it).
-    Trusted(String),
+    /// Who is trusted changed: the open message's pictures and banner are decided again.
+    Trusted,
     Folders,
 }
 
@@ -700,12 +700,10 @@ impl AppMail {
                     if let Some(p) = sh.settings_page.as_mut() { for id in deleted { p.forget_deleted_tag(id); } }
                 }
                 Refresh::Searches => sh.sx.stale(),
-                Refresh::Trusted(address) => {
-                    let from = sh.rx.msg.as_ref().and_then(|m| m["from"][0]["email"].as_str().map(crate::trust::sender_key));
-                    if from.as_deref() == Some(address.as_str()) {
-                        if crate::allow_images_now() { sh.show_page(); }
-                        sh.rx.closed.insert("images".into());
-                    }
+                // as trustbook_done does: the reader's own rule (not junk, not forged) decides
+                Refresh::Trusted => {
+                    if crate::redecide_remote() { sh.show_page(); }
+                    sh.refresh_banners();
                 }
                 Refresh::Folders => {}
             }
@@ -813,7 +811,16 @@ impl tools::Host for UiHost {
     }
 
     fn read_phishing(&self) -> bool {
-        self.on_window(|shell, _| Ok(!shell.ai.log.sources.flagged.is_empty())).unwrap_or(true)
+        self.on_window(|shell, _| Ok(shell.ai.log.sources.blocked())).unwrap_or(true)
+    }
+
+    fn sender_forged(&self, address: &str) -> bool {
+        // as the reader, which hides Trust sender for a sender its server's checks do not back
+        let address = crate::trust::sender_key(address);
+        self.on_window(move |shell, _| Ok(shell.rx.msg.as_ref().is_some_and(|m| {
+            let from = m["from"][0]["email"].as_str().unwrap_or("");
+            crate::trust::sender_key(from) == address && crate::trust::forged(&crate::reader::open_trust(m), from)
+        }))).unwrap_or(true)
     }
 
     fn draft_origins(&self) -> Vec<MessageId> {

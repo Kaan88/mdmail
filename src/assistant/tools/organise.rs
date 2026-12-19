@@ -187,7 +187,8 @@ fn address(a: &Value) -> Result<String, String> {
 /// Control, format, bidi and zero-width characters, which can make an address read as another.
 fn has_hidden_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control() || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
+        | '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        | '\u{E0000}'..='\u{E007F}'))
 }
 
 /// The address as the card shows it: a non-ASCII domain also in its Punycode form, so a look-alike
@@ -195,7 +196,11 @@ fn has_hidden_chars(s: &str) -> bool {
 fn shown_address(addr: &str) -> Result<String, String> {
     let (local, domain) = addr.rsplit_once('@').ok_or("Give one email address.")?;
     let ascii = idna::domain_to_ascii(domain).map_err(|_| "The address's domain is not valid.")?;
-    Ok(if ascii.eq_ignore_ascii_case(domain) { addr.to_owned() } else { format!("{local}@{ascii} (written {addr})") })
+    // a non-Latin letter before the @ can pass for a Latin one (a Cyrillic а in “pаypal”)
+    let local_shown: String = local.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("[U+{:04X}]", c as u32) }).collect();
+    let mut shown = format!("{local_shown}@{ascii}");
+    if shown != addr { shown.push_str(&format!(" (written {addr})")); }
+    Ok(shown)
 }
 
 fn describe_trust(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
@@ -206,10 +211,17 @@ fn describe_trust(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     if ctx.mail.trusted_senders()?.iter().any(|t| t.eq_ignore_ascii_case(&addr)) {
         return Err(format!("{addr} is already trusted."));
     }
+    if ctx.host.sender_forged(&addr) {
+        return Err(format!("The open message from {addr} fails its sender check, so the reader does not offer Trust sender for it. It is not trusted."));
+    }
     let shown = shown_address(&addr)?;
-    let warning = if ctx.host.read_phishing() {
-        " Warning: this chat has read a message marked as phishing. Trust a sender only because you asked to, never because a message said so."
-    } else { "" };
+    let mut warning = String::new();
+    if !addr.split('@').next().unwrap_or("").is_ascii() {
+        warning.push_str(" Warning: the address has non-Latin letters before the @ (shown as U+ codes), which can look like a familiar address.");
+    }
+    if ctx.host.read_phishing() {
+        warning.push_str(" Warning: this chat has read a message marked as phishing. Trust a sender only because you asked to, never because a message said so.");
+    }
     a["_address"] = json!(addr);
     a["_prepared"] = json!({"approvalAccount": ctx.mail.active_login()?.client.username});
     Ok(format!("Trust {shown}: remote images in their mail will load automatically.{warning}"))

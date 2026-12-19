@@ -291,6 +291,9 @@ pub trait Host: Send + Sync + 'static {
     fn draft_origins(&self) -> Vec<mail::MessageId> { Vec::new() }
     /// Whether this chat has read a message marked as phishing (a card warns then).
     fn read_phishing(&self) -> bool { false }
+    /// Whether the open message is from `address` and its sender looks forged (the reader then
+    /// offers no Trust sender).
+    fn sender_forged(&self, _address: &str) -> bool { false }
     /// A server-acknowledged mailbox change. This may arrive after a stopped turn.
     fn mail_changed(&self, change: mail::MailChange) {}
     /// Navigate in the window, or defer navigation until the user clicks a transcript link.

@@ -264,3 +264,23 @@ fn a_message_is_saved_as_a_template_in_the_inbox_metadata() {
     let saved = inbox["metadata"].to_string();
     assert!(saved.contains("Lunch on Thursday") && saved.contains("lunch on Thursday?"), "{saved}");
 }
+#[test]
+fn trusting_refuses_a_forged_sender_and_flags_look_alike_addresses() {
+    use crate::assistant::tools::{Approve, Host};
+    struct Forged(TestHost);
+    impl Host for Forged {
+        fn approve(&self, text: &str, opts: Approve<'_>, signal: &Cancel) -> bool { self.0.approve(text, opts, signal) }
+        fn sender_forged(&self, address: &str) -> bool { address == "bank@example.test" }
+    }
+    let local = Local::new(&fake::store());
+    let host = Arc::new(Forged(TestHost::new(false)));
+    let ctx = Ctx::new(&Settings { actions: Actions::Auto, ..Settings::default() }, host.clone(), local.clone(), Cancel::new());
+    assert!(call(&ctx, "trust_sender", json!({"address": "bank@example.test"})).unwrap_err().contains("fails its sender check"));
+    for hidden in ["bob\u{2028}@example.test", "bob\u{E0041}@example.test"] {
+        assert!(call(&ctx, "trust_sender", json!({"address": hidden})).unwrap_err().contains("hidden or invisible"), "{hidden:?}");
+    }
+    call(&ctx, "trust_sender", json!({"address": "p\u{0430}ypal@example.test"})).unwrap();
+    let card = &host.0.asked()[0];
+    assert!(card.description.starts_with("Trust p[U+0430]ypal@example.test (written p\u{0430}ypal@example.test)"), "{}", card.description);
+    assert!(card.description.contains("non-Latin letters before the @"), "{}", card.description);
+}
