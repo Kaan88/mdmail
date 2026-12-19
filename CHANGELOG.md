@@ -19,6 +19,7 @@ Attachments open in mdmail's own preview: PDFs, pictures, text and code, CSV tab
 - Reader: an Outlook message is no longer folded whole behind "Show quoted text". A message whose own text sits in Outlook's reply block with no From:/Sent: header, or that has only Outlook's style before it, shows all of it; a reply folds only its quoted history, from Outlook's rule or its line above the header block.
 - Reader: the "••• Show quoted text" toggle of an HTML message reads "Hide quoted text" once open, lights up under the pointer, and a second click folds the quote again, as the toggle in a conversation's cards already did.
 - Markdown: an empty list item in rendered Markdown, as in an AI Assistant reply (a "3." on its own, or a "-" with nothing after it), now takes the line its number or bullet sits on, so the marker is no longer cut off at the bottom of the reply.
+- AI assistant: it can list masked addresses, switch them on or off, change their description and delete them; edit a filter, switch it on or off and move it in the order; list, add and edit your sending addresses and their signatures; and unsubscribe from a newsletter through its List-Unsubscribe header, as the reader's Unsubscribe does. Each of these changes asks first; the unsubscribe card names the exact address or site it goes to, the assistant never follows links in the message text, and it does not unsubscribe from mail marked as phishing. The out-of-office and filter tools now work on any signed-in account you name, not only the active one.
 
 ## 0.18.1 — 2026-12-18
 
