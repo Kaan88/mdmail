@@ -1277,7 +1277,7 @@ mod tests {
     fn texts(b: &[Block]) -> Vec<String> { b.iter().map(|x| x.text()).collect() }
 
     /// A whole Excel CF_HTML clipboard entry (made up, in Excel's shape): its header, stylesheet,
-    /// conditional comments, and a fragment that opens inside the first row.
+    /// conditional comments, and a fragment that opens inside the table, at its columns.
     const EXCEL_CF_HTML: &str = "Version:1.0\r\nStartHTML:0000000105\r\nEndHTML:0000001000\r\n\
         StartFragment:0000000700\r\nEndFragment:0000000900\r\n\
         <html xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\r\n\
@@ -1285,7 +1285,8 @@ mod tests {
         .xl65 {font-weight:700; mso-number-format:General;}--></style>\r\n\
         <!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ActiveSheet>0</x:ActiveSheet></x:ExcelWorkbook></xml><![endif]--></head>\r\n\
         <body link=\"#0563C1\" vlink=\"#954F72\">\r\n<table border=0 cellpadding=0 cellspacing=0 width=208>\r\n\
-        <col width=64 span=2><col width=80>\r\n <tr height=20 style='height:15.0pt'>\r\n<!--StartFragment-->\r\n  \
+        <!--StartFragment-->\r\n <col width=64 span=2 style='width:48pt'>\r\n <col width=80 style='width:60pt'>\r\n \
+        <tr height=20 style='height:15.0pt'>\r\n  \
         <td height=20 class=xl65 width=64>Item</td>\r\n  <td class=xl65>Qty</td>\r\n  <td class=xl65>Note</td>\r\n </tr>\r\n \
         <tr height=20>\r\n  <td height=20><b>Apples</b></td>\r\n  <td align=right>3</td>\r\n  <td class=xl66></td>\r\n </tr>\r\n\
         <!--EndFragment-->\r\n</table>\r\n</body>\r\n</html>\r\n";
@@ -1300,12 +1301,17 @@ mod tests {
         assert!(matches!(b[5].kind, Kind::Cell { table: 0, row: 1, col: 2, header: false }));
         assert!(b[3].runs[0].marks.bold && !b[0].runs[0].marks.bold, "the stylesheet is not read");
         assert_eq!(b[4].align, Align::Right);
-        // Windows hands over only the fragment; a fragment of whole rows works too
+        // Windows hands over only the fragment; one that starts at any part of a table works too
         let start = EXCEL_CF_HTML.find("<!--StartFragment-->").unwrap() + 20;
         let windows = &EXCEL_CF_HTML[start..EXCEL_CF_HTML.find("<!--EndFragment-->").unwrap()];
         assert_eq!(texts(&import(&crate::rte::clipboard_fragment(windows))), texts(&b));
+        assert!(windows.trim_start().starts_with("<col "));
         let rows = "<tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr>";
-        assert_eq!(texts(&import(&crate::rte::clipboard_fragment(rows))), ["a", "b", "c", "d"]);
+        for part in [rows.to_string(), format!("<colgroup><col><col></colgroup><tbody>{rows}</tbody>"), format!("<TBODY>{rows}</TBODY>"), rows[4..].to_string()] {
+            let b = import(&crate::rte::clipboard_fragment(&part));
+            assert_eq!(texts(&b), ["a", "b", "c", "d"], "{part}");
+            assert!(matches!(b[3].kind, Kind::Cell { table: 0, row: 1, col: 1, .. }), "{part}");
+        }
         assert_eq!(crate::rte::clipboard_fragment("<p>Hi</p><table><tr><td>x</td></tr></table>"), "<p>Hi</p><table><tr><td>x</td></tr></table>");
         // bold and italic set on a cell itself (Google Sheets) are kept
         let sheets = import("<table><tr><td style=\"font-weight:bold\">Head</td><td style=\"font-style:italic\">note</td><td>plain</td></tr></table>");

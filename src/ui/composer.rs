@@ -6693,8 +6693,9 @@ mod tests {
     }
 
     /// What Windows hands over for three rows copied in Excel: the CF_HTML fragment only,
-    /// which opens inside the first row (made up, in Excel's shape).
-    pub(super) const EXCEL_FRAGMENT: &str = "<td height=20 class=xl65 width=64 style='height:15.0pt;width:48pt'>Item</td>\r\n  \
+    /// which opens inside the table, at its columns (made up, in the shape Excel 2016 and 365 write).
+    pub(super) const EXCEL_FRAGMENT: &str = "\r\n <col width=64 span=2 style='width:48pt'>\r\n <col width=80 style='width:60pt'>\r\n \
+        <tr height=20 style='height:15.0pt'>\r\n  <td height=20 class=xl65 width=64 style='height:15.0pt;width:48pt'>Item</td>\r\n  \
         <td class=xl65 width=64 style='width:48pt'>Qty</td>\r\n  <td class=xl65 width=80 style='width:60pt'>Note</td>\r\n </tr>\r\n \
         <tr height=20 style='height:15.0pt'>\r\n  <td height=20 style='height:15.0pt'><b>Apples</b></td>\r\n  \
         <td align=right>3</td>\r\n  <td class=xl66></td>\r\n </tr>\r\n <tr height=20 style='height:15.0pt'>\r\n  \

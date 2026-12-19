@@ -611,26 +611,37 @@ pub fn copy(cut: bool) -> bool {
 }
 
 /// Strip the CF_HTML header and keep the copied fragment.
-pub fn clipboard_fragment(h: &str) -> String {
+#[cfg(test)]
+pub fn clipboard_fragment(h: &str) -> String { clipboard_source(h).0 }
+
+/// The copied fragment without its CF_HTML header, and whether it is a range of spreadsheet cells
+/// (`orphan_cells`: no web page's or Word's copy starts inside a table).
+pub fn clipboard_source(h: &str) -> (String, bool) {
     let fragment = match (h.find("<!--StartFragment-->"), h.find("<!--EndFragment-->")) {
         (Some(a), Some(b)) if a < b => &h[a + 20..b],
         _ if h.starts_with("Version:") => h.find('<').map_or(h, |p| &h[p..]),
         _ => h,
     };
-    orphan_cells(fragment).unwrap_or_else(|| fragment.to_string())
+    orphan_cells(fragment).map_or_else(|| (fragment.to_string(), false), |table| (table, true))
 }
 
-/// Excel opens its fragment inside the first row, so the fragment (all Windows hands over)
-/// starts with cells whose `<table>` and first `<tr>` were left outside. Put them back.
+/// Excel opens its fragment inside the table, so the fragment (all Windows hands over) starts
+/// with the table's `<col>`s and rows (a copied range) or with a cell (one cell) whose `<table>`
+/// and `<tr>` were left outside. Put them back.
 fn orphan_cells(fragment: &str) -> Option<String> {
-    // only a fragment whose first tag (past white space and comments) is a row or a cell
+    // only a fragment whose first tag (past white space and comments) is a part of a table
     static FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(tr|td|th)[\s>/]").unwrap()
+        regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(colgroup|col|thead|tbody|tfoot|tr|td|th)[\s>/]").unwrap()
+    });
+    // the row of no height Excel may add at the end to carry the column widths: not a copied row
+    static WIDTHS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<!\[if supportMisalignedColumns\]>.*?<!\[endif\]>").unwrap()
     });
     let first = FIRST.captures(fragment)?;
-    if first[1].eq_ignore_ascii_case("tr") {
-        Some(format!("<table>{fragment}</table>"))
-    } else {
+    let fragment = WIDTHS.replace_all(fragment, "");
+    if matches!(first[1].to_ascii_lowercase().as_str(), "td" | "th") {
         Some(format!("<table><tr>{fragment}</table>"))
+    } else {
+        Some(format!("<table>{fragment}</table>"))
     }
 }

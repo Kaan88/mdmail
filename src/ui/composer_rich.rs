@@ -1779,11 +1779,12 @@ fn editing_shortcut(key: &KeyPress) -> Option<MenuAction> {
 /// Clipboard HTML as blocks a draft may take: an image only with its own bytes (never the
 /// original CID or a resource the HTML refers to), no quote or rule objects, the other blocks
 /// as text, lists, code or table cells, with unsafe links dropped. Also whether an image came.
-/// Only a grid stays a table (two rows and two columns or more, as a spreadsheet's copy): a
-/// single cell, or a web page's one-column layout table, comes as paragraphs.
+/// Only a grid stays a table (two rows and two columns or more; from Excel also one row or one
+/// column): a single cell, or a web page's one-column layout table, comes as paragraphs.
 fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
-    use crate::rte::{clipboard_fragment, html::safe_html_link};
-    let mut blocks = crate::rte::html::import(&clipboard_fragment(html));
+    use crate::rte::{clipboard_source, html::safe_html_link};
+    let (fragment, excel) = clipboard_source(html);
+    let mut blocks = crate::rte::html::import(&fragment);
     let mut i = 0;
     while i < blocks.len() {
         let Some(table) = blocks[i].kind.table() else { i += 1; continue; };
@@ -1794,7 +1795,14 @@ fn clipboard_blocks(html: &str) -> (Vec<Block>, bool) {
             (rows, cols) = (rows.max(row + 1), cols.max(col + 1));
             i += 1;
         }
-        if rows < 2 || cols < 2 {
+        let filled = blocks[start..i].iter().filter(|b| !b.is_empty()).count();
+        if (rows < 2 || cols < 2) && !(excel && filled > 1) {
+            // one merged cell: its value without the empty places it covers
+            if excel && filled == 1 {
+                let value = blocks[start..i].iter().find(|b| !b.is_empty()).cloned();
+                blocks.splice(start..i, value);
+                i = start + 1;
+            }
             // one cell (a number copied from a spreadsheet) is text for the line it goes into,
             // whatever its alignment
             let single = i - start == 1;
@@ -2562,6 +2570,42 @@ mod tests {
         let pasted = crate::rte::html::import(&copied.html);
         assert_eq!(pasted.iter().filter(|b| b.kind.is_cell()).count(), 4, "{}", copied.html);
         assert_eq!(copied.html.matches("<tr>").count(), 2, "{}", copied.html);
+    }
+
+    #[test]
+    fn one_row_or_column_copied_in_excel_is_a_table_and_one_value_is_text() {
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let paste = |html: &str| {
+            let mut body = RichBody::new(Doc::from_text("The total is  today."));
+            body.editor.select(Pos::new(0, 13), Pos::new(0, 13));
+            assert!(body.paste_html(html), "{html}");
+            body.editor.doc.clone()
+        };
+        let grid = |doc: &Doc| {
+            let first = doc.blocks.iter().position(|b| b.kind.is_cell())?;
+            let range = doc.table_range(first)?;
+            Some((doc.table_dims(&range), doc.blocks[range].iter().map(|b| b.text()).collect::<Vec<_>>()))
+        };
+        let texts = |list: &[&str]| list.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        // the row Excel may add for its column widths is not one of the copied rows
+        let widths = "<![if supportMisalignedColumns]>\r\n <tr height=0 style='display:none'>\r\n  <td width=64></td>\r\n  <td width=64></td>\r\n  \
+            <td width=64></td>\r\n </tr>\r\n <![endif]>\r\n";
+        let row = "\r\n <col width=64 span=3 style='width:48pt'>\r\n <tr height=20>\r\n  <td height=20 align=right>1</td>\r\n  <td>Qty</td>\r\n  <td>Note</td>\r\n </tr>\r\n";
+        let column = "\r\n <col width=64 style='width:48pt'>\r\n <tr height=20>\r\n  <td height=20>Item</td>\r\n </tr>\r\n <tr height=20>\r\n  <td height=20>Pears</td>\r\n </tr>\r\n";
+        for html in [row.to_string(), format!("{row}{widths}")] {
+            assert_eq!(grid(&paste(&html)), Some(((1, 3), texts(&["1", "Qty", "Note"]))), "{html}");
+        }
+        assert_eq!(grid(&paste(column)), Some(((2, 1), texts(&["Item", "Pears"]))));
+        // one value, its cell merged over three columns or not, goes into the sentence
+        for html in ["<td height=20 align=right>1,234</td>\r\n".to_string(),
+            format!("\r\n <col width=64 span=3>\r\n <tr height=20>\r\n  <td colspan=3 height=20>1,234</td>\r\n </tr>\r\n{widths}")] {
+            let doc = paste(&html);
+            assert_eq!(doc.blocks.iter().map(|b| b.text()).collect::<Vec<_>>(), ["The total is 1,234 today."], "{html}");
+        }
+        // a web page's layout table of one row or column stays paragraphs
+        for html in ["<table><tr><td>One</td><td>row</td></tr></table>", "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>"] {
+            assert_eq!(grid(&paste(html)), None, "{html}");
+        }
     }
 
     #[test]
