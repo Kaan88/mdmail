@@ -23,6 +23,7 @@ mod records;
 mod extras;
 mod writing;
 mod attachment;
+mod files;
 pub(crate) use writing::{OUTGOING_KEY, UNREADABLE_ATTACHMENT};
 
 #[cfg(test)]
@@ -554,6 +555,7 @@ pub fn all() -> &'static [Tool] {
         tools.extend(calendar::tools());
         tools.extend(jmap::tools());
         tools.extend(extras::tools());
+        tools.extend(files::tools());
         tools
     })
 }
@@ -689,7 +691,9 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 // Trash, Junk and a replaced address list ask even in Automatic mode
                 || (matches!(tool.name, "move_messages" | "copy_messages") && args["_toTrashJunk"] == true)
                 || (tool.name == "mark_messages" && args["junk"] == true)
-                || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
+                || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some()))
+                // the model's own text becomes a file: the user reads it first
+                || tool.name == "create_text_file",
             name: tool.name,
             account: matches!(tool.name, "send_message" | "save_draft" | "open_compose")
                 .then(|| args["_prepared"]["approvalAccount"].as_str())

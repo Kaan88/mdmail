@@ -369,6 +369,30 @@ pub(crate) fn prepared(n: Value, acc: &str) -> Value { prepare(n, acc, false) }
 /// Forget every node (another account, a sign-out).
 pub(crate) fn reset() { ST.with(|s| *s.borrow_mut() = State::default()); }
 
+/// Run `f` with listing `l` as the nodes this thread holds, then put back what the thread held
+/// before (even when `f` panics). The assistant's file tools run on a worker thread of their own
+/// and plan with the same helpers as the view ([`move_plan`], [`delete_op`], [`restore_plan`]);
+/// this never touches the view's nodes on the UI thread.
+pub(crate) fn with_listing<R>(l: Listing, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<State>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(before) = self.0.take() { let _ = ST.try_with(|s| *s.borrow_mut() = before); }
+        }
+    }
+    let _restore = Restore(Some(ST.with(|s| std::mem::take(&mut *s.borrow_mut()))));
+    store(l);
+    f()
+}
+
+/// The trash folder and everything in it (keys): what no listing shows.
+pub(crate) fn trash_keys() -> HashSet<String> { ST.with(|s| trash_subtree(&s.borrow())) }
+
+/// What the trash holds: (item, deleted at ms, the folder key it came from).
+pub(crate) fn trash_entries() -> Vec<(Value, Option<i64>, Option<String>)> {
+    ST.with(|s| trashed_items(&s.borrow()).into_iter().map(|(n, _, ms, from)| (n, ms, from)).collect())
+}
+
 /// Apply FileNode deltas of each account to the nodes as the view holds them.
 fn apply_deltas(nodes: &mut Vec<Value>, primary: &str, ds: &[crate::livesync::Applied]) {
     for (_, acc, _, d) in ds {

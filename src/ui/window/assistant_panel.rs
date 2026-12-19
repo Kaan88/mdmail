@@ -435,6 +435,9 @@ fn step_label(name: &str) -> &str {
         "jmap_request" => "Read from the JMAP server",
         "create_masked_address" => "Created a masked address",
         "jmap_download" => "Downloaded from the JMAP server",
+        "list_files" => "Looked at your files",
+        "find_files" => "Searched your files",
+        "read_file" => "Read a file",
         name => name,
     }
 }
