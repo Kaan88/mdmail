@@ -844,7 +844,12 @@ impl Editor {
         self.delete_selection();
         let p = self.sel.focus;
         if self.doc.blocks[p.b].kind.is_cell() { return; }
-        let at = if self.doc.blocks[p.b].is_empty() && !self.doc.blocks[p.b].kind.is_atomic() { self.doc.blocks.remove(p.b); p.b } else { self.doc.split(p).b };
+        let mut at = if self.doc.blocks[p.b].is_empty() && !self.doc.blocks[p.b].kind.is_atomic() { self.doc.blocks.remove(p.b); p.b } else { self.doc.split(p).b };
+        // a table that would start the message or follow a table keeps a line above it (`Doc::fix`)
+        if at == 0 || self.doc.blocks[at - 1].kind.is_cell() {
+            self.doc.blocks.insert(at, Block::new(Kind::Para));
+            at += 1;
+        }
         let t = self.doc.new_table_id();
         let mut cells = vec![];
         for r in 0..rows { for c in 0..cols { cells.push(Block::new(Kind::Cell { table: t, row: r, col: c, header: r == 0 })); } }

@@ -565,12 +565,15 @@ fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec
                                 b.cur = Some(blk);
                             }
                             // bold and italic set on the cell itself (Google Sheets, Outlook)
-                            // (a header cell is bold as a header, not by marks on its text: its
-                            // own weight is not read, so a saved table reopens the same)
-                            let weight = style_prop(&attrs, "font-weight").map(|w| w.to_ascii_lowercase()).filter(|_| n != "th");
+                            // (in the formatted editor a header cell is bold as a header, not by
+                            // marks on its text: its own weight is not read, so a saved table
+                            // reopens the same; the text editor keeps marking it bold)
+                            let weight = style_prop(&attrs, "font-weight").map(|w| w.to_ascii_lowercase()).filter(|_| !rich || n != "th");
                             let slant = style_prop(&attrs, "font-style").map(|s| s.to_ascii_lowercase());
-                            if !self_close && (weight.is_some() || slant.is_some()) {
+                            let header_bold = !rich && n == "th";
+                            if !self_close && (header_bold || weight.is_some() || slant.is_some()) {
                                 b.push_marks("th", |m| {
+                                    m.bold |= header_bold;
                                     if let Some(w) = weight { m.bold = w == "bold" || w == "bolder" || w.parse::<u32>().is_ok_and(|n| n >= 600); }
                                     if let Some(s) = slant { m.italic = s == "italic" || s == "oblique"; }
                                 });
@@ -932,13 +935,18 @@ fn export_with_whitespace(doc: &Doc, exact_whitespace: bool) -> String {
                         let header = matches!(c.kind, Kind::Cell { header: true, .. });
                         let tag = if header { "th" } else { "td" };
                         let bg = if header { "background-color:#f4f4f5;font-weight:700;" } else { "" };
-                        // one text-align, and the cell's text exactly (a trailing break kept), so a
-                        // saved draft reopens with the same table
-                        let inner = if rich { block_html(c, true, exact_whitespace) } else {
+                        const CELL: &str = "border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;";
+                        if rich {
+                            // one text-align, and the cell's text exactly (a trailing break kept),
+                            // so a saved draft reopens with the same table
+                            let inner = block_html(c, true, exact_whitespace);
+                            h.push_str(&format!("<{tag} style=\"{CELL}{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
+                        } else {
+                            // the text editor's tables are sent as before
                             let inner = runs_html(&c.runs, false);
-                            if inner.is_empty() { "<br>".into() } else { inner }
-                        };
-                        h.push_str(&format!("<{tag} style=\"border:1px solid #d4d4d8;padding:6px 10px;vertical-align:top;{bg}text-align:{}\">{inner}</{tag}>", c.align.css()));
+                            let al = align_style(c.align);
+                            h.push_str(&format!("<{tag} style=\"{CELL}text-align:left;{bg}{al}\">{}</{tag}>", if inner.is_empty() { "<br>".into() } else { inner }));
+                        }
                     }
                     h.push_str("</tr>");
                 }
