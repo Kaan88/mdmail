@@ -792,6 +792,10 @@ impl Flow<'_, '_> {
         } else { (pal.page, pal.line) };
         let label = if automatic { format!("Did: {}", card.description) } else { card.description.clone() };
         self.text(page, 10.0, 8.0, w - 20.0, &label, self.font(self.size, if automatic { pal.muted } else { pal.text }));
+        // the account it acts on, as the compact card shows it
+        if let Some(account) = card.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.text(page, 10.0, page.height + 4.0, w - 20.0, &format!("Account: {account}"), self.font(self.size - 1.0, pal.muted));
+        }
         if let Some(details) = &card.details {
             let mut content = Page::new();
             self.text(&mut content, 6.0, 5.0, w - 34.0, details, self.font(self.size - 1.0, pal.text));
