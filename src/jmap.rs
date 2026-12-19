@@ -3618,6 +3618,9 @@ pub struct Outgoing {
     /// The assistant's reviewed message: its blob ids are the ones the user approved, so
     /// `build_email` never swaps an inline image for a saved draft's part.
     pub(crate) reviewed_blobs: bool,
+    /// `replaces_draft` is a draft an assistant revision replaces, not this composer's own
+    /// draft: crash recovery does not adopt it (`recovery::Entry::from_outgoing`).
+    pub(crate) assistant_revision: bool,
 }
 
 /// One MIME part per CID, even if multiple body images refer to it.

@@ -484,3 +484,160 @@ fn send_times_take_offsets_without_seconds_and_refuse_a_daylight_saving_gap() {
     assert!(super::parse_when_in("2030-03-31T02:30", &berlin).unwrap_err().contains("daylight-saving"));
     assert!(super::parse_when_in("2030-03-31T03:30", &berlin).is_ok());
 }
+
+/// A formatted draft with an inline picture (cid), an attachment, high importance and a
+/// signature marker, as mdmail saves one.
+fn cid_store() -> fake::Store {
+    let html = r#"<p>Hello Bob</p><p><img src="cid:logo@example.test" alt="logo"></p><p>-- <br>Ann</p>"#;
+    let draft = json!({
+        "id": "cid-draft", "threadId": "tcid", "mailboxIds": {"drafts": true}, "keywords": {"$draft": true, "$seen": true},
+        "receivedAt": "2026-12-01T00:00:00Z", "sentAt": "2026-12-01T00:00:00Z", "size": 100,
+        "from": [{"name": "Ann Example", "email": "ann@example.test"}], "to": [{"name": "Bob, Jr.", "email": "bob@example.test"}],
+        "subject": "Logo", "messageId": ["cid-draft@example.test"],
+        "bodyStructure": {"type": "multipart/mixed", "subParts": [
+            {"type": "multipart/alternative", "subParts": [
+                {"partId": "t", "type": "text/plain"},
+                {"type": "multipart/related", "subParts": [
+                    {"partId": "h", "type": "text/html"},
+                    {"blobId": "img1", "type": "image/png", "name": "logo.png", "size": 3, "disposition": "inline", "cid": "logo@example.test"}]}]},
+            {"blobId": "doc1", "type": "text/plain", "name": "plan.txt", "size": 4, "disposition": "attachment"}]},
+        "bodyValues": {"t": {"value": "Hello Bob\n\n-- \nAnn"}, "h": {"value": html}},
+        "headers": [{"name": "Importance", "value": "high"}, {"name": "X-Priority", "value": "1 (Highest)"}],
+    });
+    store().email("a", draft).blob("img1", "png").blob("doc1", "plan")
+}
+
+fn inline_parts(email: &Value) -> Vec<Value> { parts(email).into_iter().filter(|p| p["cid"].is_string()).collect() }
+
+#[test]
+fn a_body_less_revision_keeps_the_drafts_inline_picture_attachment_and_importance() {
+    let s = cid_store();
+    let h = host(true);
+    let c = context(&s, Actions::Ask, h.clone(), false, vec![]);
+    run(&c, "save_draft", json!({"draftId": draft_ref("cid-draft"), "attachFromFiles": ["f1"]})).unwrap();
+    let now = drafts_in(&s);
+    assert_eq!(now.len(), 1, "the original was replaced, not duplicated");
+    let saved = &now[0];
+    let html = saved["bodyValues"]["h"]["value"].as_str().unwrap();
+    assert!(html.contains("cid:logo@example.test"), "{html}");
+    let inline = inline_parts(saved);
+    assert!(inline.iter().any(|p| p["blobId"] == "img1" && p["cid"] == "logo@example.test"), "{inline:?}");
+    let blobs: Vec<_> = parts(saved).iter().map(|p| p["blobId"].clone()).collect();
+    assert!(blobs.contains(&json!("doc1")) && blobs.contains(&json!("fb1")), "{blobs:?}");
+    assert_eq!(saved["header:Importance:asText"], "high");
+    assert_eq!(saved["to"][0]["email"], "bob@example.test");
+    let details = h.asked()[0].details.clone().unwrap();
+    assert!(details.contains("Inline image: logo.png") && details.contains("plan.txt: kept from the draft"), "{details}");
+    assert!(details.contains("priority"), "{details}");
+
+    // sending the revision as it is keeps the picture too
+    let id = saved["id"].as_str().unwrap().to_owned();
+    run(&c, "send_message", json!({"draftId": draft_ref(&id)})).unwrap();
+    let sent = s.calls("Email/set").into_iter().filter(|a| a["create"].is_object()).last().unwrap();
+    assert!(inline_parts(&sent["create"]["d"]).iter().any(|p| p["blobId"] == "img1"));
+    assert!(drafts_in(&s).is_empty());
+}
+
+#[test]
+fn open_compose_of_a_formatted_draft_hands_over_the_draft_itself() {
+    struct Composer(Mutex<Vec<Value>>);
+    impl Host for Composer {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { true }
+        fn compose(&self, args: &Value) -> Result<(), String> { self.0.lock().unwrap().push(args.clone()); Ok(()) }
+    }
+    let s = cid_store();
+    let composer = Arc::new(Composer(Mutex::new(Vec::new())));
+    let c = context(&s, Actions::Ask, composer.clone(), false, vec![]);
+    run(&c, "open_compose", json!({"draftId": draft_ref("cid-draft")})).unwrap();
+    let opened = composer.0.lock().unwrap().remove(0);
+    let p = &opened["_prepared"];
+    assert_eq!(p["draftMessage"]["id"], "cid-draft", "the composer reopens the draft as Drafts does");
+    assert_eq!(p["priority"], 1);
+    // what the composer then does with it: the draft is the one it replaces, Discard leaves it
+    let (opening, _) = crate::compose::start_draft(&p["draftMessage"]);
+    crate::compose::assistant_take_over();
+    assert_eq!(crate::compose::take_draft_id(), None);
+    assert_eq!(crate::compose::assistant_replaces().as_deref(), Some("cid-draft"));
+    let fields = crate::compose::Fields { to: opening.to, subject: opening.subject, ..Default::default() };
+    let o = crate::compose::outgoing(&fields);
+    assert_eq!(o.replaces_draft.as_deref(), Some("cid-draft"));
+    assert!(o.inline.iter().any(|(cid, a)| cid == "logo@example.test" && a.blob_id == "img1"), "{:?}", o.inline.iter().map(|(c, _)| c).collect::<Vec<_>>());
+    assert!(o.assistant_revision);
+}
+
+#[test]
+fn crash_recovery_never_adopts_the_draft_a_revision_replaces() {
+    crate::compose::start(crate::compose::ComposeKind::New, None, "ann@example.test", &[]);
+    crate::compose::assistant_revision("D1", vec![], vec![]);
+    let o = crate::compose::outgoing(&crate::compose::Fields { to: "b@example.test".into(), plain: true, ..Default::default() });
+    assert!(o.assistant_revision && o.replaces_draft.as_deref() == Some("D1"));
+    let entry = crate::recovery::Entry::from_outgoing("rec", "login", "New message", "", 0, &o);
+    assert_eq!(entry.draft_id, None, "a restored entry is a draft of its own");
+    // the composer's own draft is still recovered as before
+    assert!(crate::compose::set_draft_id("D2", crate::autosave::gen()));
+    let o = crate::compose::outgoing(&crate::compose::Fields { to: "b@example.test".into(), plain: true, ..Default::default() });
+    let entry = crate::recovery::Entry::from_outgoing("rec", "login", "New message", "", 0, &o);
+    assert_eq!(entry.draft_id.as_deref(), Some("D2"));
+}
+
+#[test]
+fn a_revision_opened_with_a_new_body_keeps_the_body_without_a_second_signature() {
+    crate::compose::start(crate::compose::ComposeKind::New, None, "", &[]);
+    crate::compose::preserve_signature();
+    crate::rte::set_doc(crate::rte::model::Doc { blocks: vec![crate::rte::model::Block::para("Revised text")] });
+    let identities = [json!({"id": "personal", "email": "me@example.org", "textSignature": "Personal"})];
+    crate::compose::set_identities("me@example.org", "", &identities, &Default::default());
+    assert!(!crate::compose::apply_signature(0), "no signature is added to the revised draft");
+    assert!(!crate::rte::doc().blocks.iter().any(|b| b.text() == "Personal"));
+}
+
+#[test]
+fn a_send_whose_caller_gave_up_keeps_its_record_and_the_next_one_asks_first() {
+    let s = store();
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = slow.clone();
+    s.on_request(move |calls| {
+        if calls[0][0] == "EmailSubmission/set" && flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    });
+    let h = host(true);
+    let c = context(&s, Actions::Ask, h.clone(), false, vec![]);
+    let args = json!({"to": ["to@example.test"], "subject": "Slow", "body": "Late answer"});
+    let send = super::super::find("send_message").unwrap();
+    let quick = super::super::Tool { name: send.name, description: send.description, parameters: send.parameters.clone(),
+        risk: send.risk, describe: send.describe, details: send.details, confirm_label: send.confirm_label, run: send.run,
+        timeout_ms: Some(700) };
+    let out = super::super::run_registered(&quick, args.clone(), &c).unwrap();
+    assert!(out.is_error, "{}", out.content);
+    // the worker finishes after the caller gave up: its "sent" record stays
+    let mut prepared = args.clone();
+    (send.describe.unwrap())(&mut prepared, &c).unwrap();
+    let scope = prepared["_prepared"]["scope"].as_str().unwrap().to_owned();
+    let probe = crate::jmap::Outgoing { operation_scope: Some(scope), ..Default::default() };
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(op) = crate::mail_operations::Operation::open(&s.client("a"), "send", &probe, None) {
+            if matches!(op.phase, Some(crate::mail_operations::Phase::Sent(_))) { break; }
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the late send left no record");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(s.calls("EmailSubmission/set").len(), 1);
+    // the next send of it says so, and nothing goes out unless the user approves a second copy
+    let skip = context(&s, Actions::Ask, host(false), false, vec![]);
+    let asked = run(&skip, "send_message", args.clone()).unwrap();
+    assert!(asked.content.contains("skipped"), "{}", asked.content);
+    assert_eq!(s.calls("EmailSubmission/set").len(), 1);
+    run(&c, "send_message", args).unwrap();
+    assert!(h.asked().last().unwrap().details.as_deref().unwrap().contains("already sent. Approving sends it a second time"));
+    assert_eq!(s.calls("EmailSubmission/set").len(), 2, "a second copy only after approval");
+}
+
+#[test]
+fn copies_are_keyed_by_account_and_names_with_commas_are_quoted() {
+    let draft = json!({"to": [{"name": "Bob, Jr.", "email": "bob@example.test"}, {"name": "", "email": "c@example.test"}]});
+    let to = super::draft_recipients(&draft, "to");
+    assert_eq!(to, "\"Bob, Jr.\" <bob@example.test>, c@example.test");
+    assert_eq!(crate::recipients::parse_list(&to).len(), 2);
+}

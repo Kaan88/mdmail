@@ -278,7 +278,7 @@ fn message_arg(a: &Value, key: &str) -> Result<Option<mail::MessageId>, String> 
 fn read_draft(t: &Target, ctx: &Ctx, id: &str) -> Result<Value, String> {
     let list = t.mail_content(ctx, json!({"ids": [id], "fetchTextBodyValues": true, "fetchHTMLBodyValues": true,
         "properties": ["id", "keywords", "subject", "from", "to", "cc", "bcc", "inReplyTo", "references",
-            "attachments", "textBody", "htmlBody", "bodyValues"]}))?;
+            "attachments", "textBody", "htmlBody", "bodyValues", "headers"]}))?;
     let draft = list.into_iter().find(|m| m["id"] == id)
         .ok_or_else(|| format!("No draft {id} in account {}. Use search_mail to find it again.", t.account))?;
     if draft["keywords"]["$draft"] != true { return Err("That message is not a draft. Give a message from Drafts.".into()); }
@@ -296,8 +296,7 @@ fn body_of(m: &Value, key: &str) -> Option<String> {
 fn draft_recipients(m: &Value, key: &str) -> String {
     m[key].as_array().into_iter().flatten().filter_map(|a| {
         let email = a["email"].as_str()?.trim();
-        let name = a["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
-        Some(match name { Some(name) => format!("{name} <{email}>"), None => email.to_owned() })
+        Some(compose::format_recipient(a["name"].as_str().unwrap_or("").trim(), email))
     }).collect::<Vec<_>>().join(", ")
 }
 
@@ -465,10 +464,11 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         "markdown" => true,
         _ => return Err("Give bodyFormat as text or markdown.".into()),
     };
-    let priority: i8 = match str_arg(a, "priority") {
-        "" | "normal" => 0,
-        "high" => 1,
-        "low" => -1,
+    let priority: Option<i8> = match str_arg(a, "priority") {
+        "" => None,
+        "normal" => Some(0),
+        "high" => Some(1),
+        "low" => Some(-1),
         _ => return Err("Give priority as high, normal or low.".into()),
     };
     let (kind, thread, label) = if !a["replyTo"].is_null() {
@@ -510,13 +510,30 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     }
     let original = thread.as_ref().map(|m| t.email_body(ctx, &m.id)).transpose()?;
     let mine: Vec<String> = ids.iter().filter_map(|i| i["email"].as_str().map(str::to_owned)).collect();
+    let body = str_arg(a, "body");
+    let given_body = a["body"].is_string() && !body.is_empty();
+    // A revision without a new body reopens the draft the way the composer does (`start_draft`):
+    // its formatting, quote, inline images, signature and attachments come back as they were.
+    let draft_full = match &draft_id {
+        Some(id) if !given_body => {
+            let mut m = t.send(ctx, false, || t.client.email_full(&id.id, false))?;
+            m["__draftAccount"] = json!(t.account);
+            compose::require_complete_body(&m)?;
+            if !compose::composer_draft(&m) {
+                return Err("This draft has content the composer cannot edit as it is. Give the whole new body, or ask the user to open the draft.".into());
+            }
+            Some(m)
+        }
+        _ => None,
+    };
 
     // These editor states are thread-local. The tool's prepare worker starts with a fresh
     // editor, so this reuses normal quoting, reply-all and attachment handling without
     // changing whatever the user has open on the UI thread.
-    let defaults = compose::start_for_login(kind, original.as_ref(), &t.client.username, &mine, t.client.login_key());
-    let body = str_arg(a, "body");
-    let given_body = a["body"].is_string() && !body.is_empty();
+    let defaults = match &draft_full {
+        Some(m) => compose::start_draft(m).0,
+        None => compose::start_for_login(kind, original.as_ref(), &t.client.username, &mine, t.client.login_key()),
+    };
     let mut body_html = None;
     let mut draft_rich = false;
     let mut kept = Vec::new();
@@ -536,24 +553,14 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         }
         rte::set_doc(rte::model::Doc { blocks });
         if old_draft.is_some() { changed.push("body"); }
-    } else if let Some(old) = &old_draft {
-        // the draft's own body, its quote included: nothing is quoted a second time
-        let html = old["htmlBody"].as_array().into_iter().flatten().any(|p| p["type"] == "text/html")
-            .then(|| body_of(old, "htmlBody")).flatten();
-        let blocks = match &html {
-            Some(html) => rte::html::import(html),
-            None => rte::html::import_text(&body_of(old, "textBody").unwrap_or_default()),
-        };
-        draft_rich = html.is_some();
-        body_html = html;
-        let mut doc = rte::model::Doc { blocks };
-        doc.fix();
-        rte::set_doc(doc);
+    } else if let Some(m) = &draft_full {
+        // `start_draft` put the draft's own body in the editor, its quote included
+        draft_rich = m["htmlBody"].as_array().into_iter().flatten().any(|p| p["type"] == "text/html");
         kept.push("body");
     }
     let recipient = |key: &str, default: String| -> Result<String, String> {
         if a.get(key).is_none() || (key == "to" && thread.is_some() && a[key].as_array().is_some_and(Vec::is_empty)) {
-            return Ok(match &old_draft { Some(old) => draft_recipients(old, key), None => default });
+            return Ok(match (&old_draft, &draft_full) { (Some(_), Some(_)) | (None, _) => default, (Some(old), None) => draft_recipients(old, key) });
         }
         let entries = a[key].as_array().ok_or_else(|| format!("Give {key} as an array of email addresses."))?;
         if entries.iter().any(|v| !v.is_string()) {
@@ -576,7 +583,11 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         subject: a["subject"].as_str()
             .or_else(|| old_draft.as_ref().and_then(|d| d["subject"].as_str()))
             .unwrap_or(&defaults.subject).to_owned(),
-        plain: original.is_none() && !markdown && !draft_rich,
+        plain: if draft_full.is_some() { !draft_rich } else { original.is_none() && !markdown },
+        // a revised draft keeps its classification and its note about missing attachments
+        classification: old_draft.as_ref().and_then(crate::classification::Label::from_draft),
+        missing_attachments: old_draft.as_ref().and_then(compose::missing_mark),
+        missing_files: old_draft.as_ref().map(compose::missing_files).unwrap_or_default(),
         ..Default::default()
     };
     if a["from"].as_str().is_none_or(|v| v.trim().is_empty()) && thread.is_some() && old_draft.is_none() {
@@ -591,26 +602,62 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     // the assistant's message goes out with the blobs it showed, never swapped afterwards
     message.reviewed_blobs = true;
 
-    // What the composer's menus set: importance, receipts and tags.
-    let tags = tag_keywords(a, &t, ctx)?;
-    message.priority = priority;
-    message.read_receipt = a["readReceipt"] == true;
+    // What the composer's menus set: importance, receipts and tags. A revised draft keeps its own
+    // unless the call sets them.
+    let mut tags = tag_keywords(a, &t, ctx)?;
+    let draft_headers = old_draft.as_ref().map(|old| old["headers"].as_array().cloned().unwrap_or_default());
+    message.priority = priority.unwrap_or_else(|| old_draft.as_ref().map_or(0, compose::draft_priority));
+    message.read_receipt = match a["readReceipt"].as_bool() {
+        Some(on) => on,
+        None => draft_headers.as_ref().is_some_and(|h| crate::reader::header(h, "Disposition-Notification-To").is_some()),
+    };
     message.request_dsn = a["deliveryNotice"] == true;
+    if a["tags"].is_null() {
+        if let Some(old) = &old_draft {
+            let defs = ctx.mail.tags_for(&t.login);
+            for key in old["keywords"].as_object().into_iter().flat_map(|k| k.keys()).filter_map(|k| k.strip_prefix("$label:")) {
+                let label = defs.iter().find(|d| d.id == key).map_or_else(|| key.to_owned(), |d| d.label.clone());
+                tags.push((format!("$label:{key}"), label));
+            }
+        }
+    }
     for (keyword, _) in &tags {
         if !message.keywords.contains(keyword) { message.keywords.push(keyword.clone()); }
     }
+    if old_draft.is_some() {
+        if priority.is_none() && message.priority != 0 { kept.push("priority"); }
+        if a["tags"].is_null() && !tags.is_empty() { kept.push("tags"); }
+    }
     // The revised draft: replaced on save, removed by the send; its attachments stay.
     let mut parts: Vec<Value> = Vec::new();
+    let mut kept_parts: Vec<Value> = Vec::new();
     if let (Some(id), Some(old)) = (&draft_id, &old_draft) {
         message.replaces_draft = Some(id.id.clone());
         if message.in_reply_to.is_empty() {
             message.in_reply_to = serde_json::from_value(old["inReplyTo"].clone()).unwrap_or_default();
             message.references = serde_json::from_value(old["references"].clone()).unwrap_or_default();
         }
-        for part in old["attachments"].as_array().into_iter().flatten() {
-            if part["blobId"].is_string() && (part["cid"].is_null() || part["disposition"] == "attachment") {
-                parts.push(part_json(&attachment_of(part), &t.account, part["charset"].as_str(), "kept from the draft"));
+        if draft_full.is_some() {
+            // reopened as the composer does: its attachments and inline images are in `message`
+            if let Some(thread) = &thread {
+                message.answering = Some(thread.id.clone());
+                message.forwarding = matches!(kind, Kind::Forward);
             }
+            for attachment in &message.attachments {
+                kept_parts.push(part_json(attachment, &t.account, None, "kept from the draft"));
+            }
+        } else {
+            for part in old["attachments"].as_array().into_iter().flatten() {
+                if part["blobId"].is_string() && (part["cid"].is_null() || part["disposition"] == "attachment") {
+                    parts.push(part_json(&attachment_of(part), &t.account, part["charset"].as_str(), "kept from the draft"));
+                }
+            }
+        }
+    }
+    for part in parts.iter_mut().chain(kept_parts.iter_mut()) {
+        if let Some(source) = old_draft.as_ref().and_then(|old| old["attachments"].as_array())
+            .and_then(|list| list.iter().find(|p| p["blobId"] == part["blobId"])) {
+            part["charset"] = source["charset"].clone();
         }
     }
     parts.extend(named_attachments(a, &t, ctx)?);
@@ -668,6 +715,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     let mut email = Value::Null;
     let mut scope = None;
     let mut resend = None;
+    let mut send_again = false;
     if intent == Intent::Open {
         if let Some(old) = &draft_subject { description.push_str(&format!(", replacing the draft “{old}” once you save or send it")); }
         description.push_str(" in the composer (not sent)");
@@ -695,7 +743,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         if !tags.is_empty() {
             options.push(format!("Tags: {}", tags.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>().join(", ")));
         }
-        for part in &parts {
+        for part in kept_parts.iter().chain(&parts) {
             options.push(format!("{}: {}", str_arg(part, "name"), str_arg(part, "origin")));
         }
         if let Some(at) = send_at { options.push(format!("Send at: {}", when_label(at))); }
@@ -708,6 +756,10 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
             match earlier_send(&t, &key)? {
                 Earlier::None => {}
                 Earlier::Checking => options.push("An earlier send of this message is still being checked: it is looked up first, and nothing is sent twice.".into()),
+                Earlier::Sent => {
+                    options.push("This exact message was already sent. Approving sends it a second time.".into());
+                    send_again = true;
+                }
                 Earlier::Unconfirmed(id) => {
                     options.push("An earlier send of this message was not confirmed. mdmail looks for it first and sends again only if it did not go out.".into());
                     resend = Some(id);
@@ -723,6 +775,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
             }
         }
         let mut sources = parts.clone();
+        sources.extend(kept_parts.iter().cloned());
         sources.extend(original.as_ref().and_then(|m| m["attachments"].as_array()).into_iter().flatten().cloned());
         check_outgoing(ctx, &t, &email, &extra, &sources, details.as_deref(), links.as_deref())?;
     }
@@ -737,9 +790,10 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         "sendAt": send_at, "hold": hold, "bodyHtml": body_html, "replacesDraft": message.replaces_draft,
         "inReplyTo": message.in_reply_to, "references": message.references,
         "priority": message.priority, "readReceipt": message.read_receipt, "deliveryNotice": message.request_dsn,
-        "keywords": message.keywords, "scope": scope, "resend": resend,
+        "keywords": message.keywords, "scope": scope, "resend": resend, "sendAgain": send_again,
         "bodyText": if given_body { body.to_owned() } else { old_draft.as_ref().and_then(|d| body_of(d, "textBody")).unwrap_or_default() },
         "bodyFromDraft": !given_body && old_draft.is_some(),
+        "draftMessage": draft_full, "keptParts": kept_parts,
     });
     Ok(description)
 }
@@ -753,7 +807,7 @@ fn send_scope(t: &Target, outgoing: &Value, hold: u64, send_at: Option<i64>, ext
     format!("assistant-{}", crate::hex_lower(sha2::Sha256::digest(key)))
 }
 
-enum Earlier { None, Checking, Unconfirmed(String) }
+enum Earlier { None, Checking, Unconfirmed(String), Sent }
 
 /// What the send journal knows about an earlier send of this exact message.
 fn earlier_send(t: &Target, scope: &str) -> Result<Earlier, String> {
@@ -764,6 +818,8 @@ fn earlier_send(t: &Target, scope: &str) -> Result<Earlier, String> {
     Ok(match op.phase {
         Some(Phase::Submit(_)) if op.unconfirmed => Earlier::Unconfirmed(op.message_id.clone()),
         Some(Phase::Submit(_) | Phase::Create) => Earlier::Checking,
+        // a send whose answer reached no one (Stop, a timeout) keeps its record
+        Some(Phase::Sent(_)) => Earlier::Sent,
         _ => Earlier::None,
     })
 }
@@ -780,6 +836,7 @@ fn outgoing_json(o: &jmap::Outgoing) -> Value {
         "replacesDraft": o.replaces_draft, "readReceipt": o.read_receipt, "dsn": o.request_dsn, "priority": o.priority,
         "keywords": o.keywords, "identity": o.identity_id, "subAddress": o.sub_address,
         "missingAttachments": o.missing_attachments, "missingFiles": o.missing_files, "signature": o.draft_signature,
+        "classification": o.classification.map(crate::classification::Label::name),
     })
 }
 
@@ -804,6 +861,7 @@ fn outgoing_from(v: &Value) -> Result<jmap::Outgoing, String> {
         keywords: field(v, "keywords")?, identity_id: field(v, "identity")?, sub_address: field(v, "subAddress")?,
         missing_attachments: field(v, "missingAttachments")?, missing_files: field(v, "missingFiles")?,
         draft_signature: field(v, "signature")?,
+        classification: v["classification"].as_str().and_then(crate::classification::Label::from_name),
         ..Default::default()
     })
 }
@@ -895,13 +953,14 @@ fn carry_parts(t: &Target, ctx: &Ctx, parts: &[Value], copied: &mut HashMap<Stri
         let account = str_arg(&part, "account").to_owned();
         let blob = str_arg(&part, "blobId").to_owned();
         if let Some(request) = crate::reader::blob_copy_request(&account, &t.account, &blob) {
-            let new = match copied.get(&blob) {
+            let key = format!("{account}|{blob}");
+            let new = match copied.get(&key) {
                 Some(new) => new.clone(),
                 None => {
                     let new = t.send(ctx, true, || t.client.call(request)
                         .and_then(|replies| crate::reader::copied_blob(&Value::from(replies), &blob)))
                         .map_err(|e| if e == super::STOPPED || e == super::LOGGED_OUT { e } else { format!("Could not attach {}: {e}", part["name"].as_str().unwrap_or("a file")) })?;
-                    copied.insert(blob.clone(), new.clone());
+                    copied.insert(key, new.clone());
                     new
                 }
             };
@@ -967,7 +1026,8 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
         return Err("The sending identity's automatic Bcc changed after review. Ask again.".into());
     }
     let reviewed: Vec<Value> = p["parts"].as_array().cloned().unwrap_or_default();
-    let original_parts = p["original"]["attachments"].as_array().cloned().unwrap_or_default();
+    let mut original_parts = p["original"]["attachments"].as_array().cloned().unwrap_or_default();
+    original_parts.extend(p["keptParts"].as_array().into_iter().flatten().cloned());
     let mut sources = reviewed.clone();
     sources.extend(original_parts.iter().cloned());
     // Check what was reviewed before anything is written, then the copies that go out.
@@ -1023,6 +1083,13 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
     let scope = scope.ok_or("Missing the reviewed message.")?;
     o.operation_scope = Some(scope.clone());
     let approved = p["resend"].as_str();
+    if p["sendAgain"] == true {
+        // the user approved a second copy of a message the journal shows as sent
+        let probe = jmap::Outgoing { operation_scope: Some(scope.clone()), ..Default::default() };
+        if let Ok(mut op) = crate::mail_operations::Operation::open(&t.client, "send", &probe, None) {
+            if matches!(op.phase, Some(crate::mail_operations::Phase::Sent(_))) { op.clear(); }
+        }
+    }
     let mut adopted = None;
     let result = t.send(ctx, true, || {
         let sent = t.client.send_message_reviewed(&o, &mut adopted, approved, &mut None);
@@ -1035,13 +1102,21 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
         Err(e) if e == super::STOPPED || e == super::LOGGED_OUT => return Err(e),
         Err(e) if e == SEND_UNKNOWN || e == SEND_UNCONFIRMED || e == jmap::SEND_RECHECK_FAILED => return Err(unconfirmed(&e)),
         Err(e) => {
-            let kept = if adopted.is_some() { " The message is in Drafts." } else { "" };
+            let kept = if adopted.is_some() { " The message is in Drafts." } else {
+                // nothing of it is left: a later send of it makes fresh copies
+                let _ = std::fs::remove_file(copies_path(&t, &scope));
+                ""
+            };
             return Err(format!("Sending failed: {e}{kept}"));
         }
     };
-    // Confirmed: the journal is done with. A later identical message is a new send.
-    t.client.acknowledge_mail_operation("send", &scope);
-    let _ = std::fs::remove_file(copies_path(&t, &scope));
+    // Confirmed to a caller that still waits: the journal is done with, and a later identical
+    // message is a new send. A worker whose caller gave up (Stop, a timeout) keeps the "sent"
+    // record, so the next send of this message finds it instead of sending it again.
+    if ctx.checkpoint().is_ok() {
+        t.client.acknowledge_mail_operation("send", &scope);
+        let _ = std::fs::remove_file(copies_path(&t, &scope));
+    }
     if let Some(id) = &copy { remember(id); }
     let mut text = match (o.send_at, &held) {
         (Some(at), _) => format!("Scheduled to send at {}. list_scheduled shows it; cancel_scheduled stops it.", when_label(at)),

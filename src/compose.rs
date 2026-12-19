@@ -1788,6 +1788,18 @@ pub(crate) fn assistant_revision(id: &str, in_reply_to: Vec<String>, references:
     });
 }
 
+/// The assistant reopened its revision of a draft with `start_draft`: the draft becomes the one
+/// this composer replaces, not its own (Discard leaves it).
+pub(crate) fn assistant_take_over() {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(id) = s.draft_id.take() { s.assistant_replaces = Some(id); }
+    });
+}
+
+/// Keep the body's signature as it is: the identity's signature is not added again.
+pub(crate) fn preserve_signature() { ST.with(|s| s.borrow_mut().signature = AutomaticSignature::Preserve); }
+
 /// The draft an open assistant revision replaces, until a save of this composer stored its own.
 pub(crate) fn assistant_replaces() -> Option<String> { ST.with(|s| s.borrow().assistant_replaces.clone()) }
 
@@ -1838,6 +1850,7 @@ fn outgoing_for_body(f: &Fields, doc: &Doc) -> Outgoing {
             missing_files,
             draft_signature: rte::html::signature_lines(doc),
             reviewed_blobs: false,
+            assistant_revision: s.draft_id.is_none() && s.assistant_replaces.is_some(),
             hold_seconds: 0,
             send_at: None,
             scheduled_filing: None,

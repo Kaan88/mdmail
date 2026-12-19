@@ -380,6 +380,14 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                     }
                     entry["attachments"] = json!(found);
                 }
+                // headers the tools set as `header:Name:asText` read back as raw headers
+                for entry in list.iter_mut().filter(|e| kind == "Email" && e["headers"].is_null()) {
+                    let headers: Vec<Value> = entry.as_object().unwrap().iter().filter_map(|(key, value)| {
+                        let name = key.strip_prefix("header:")?.split(':').next()?;
+                        Some(json!({"name": name, "value": value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())}))
+                    }).collect();
+                    entry["headers"] = json!(headers);
+                }
                 for entry in list.iter_mut().filter(|e| kind == "Email" && e["textBody"].is_null() && e["bodyStructure"].is_object()) {
                     let mut text = Vec::new();
                     let mut html = Vec::new();

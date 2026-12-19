@@ -448,7 +448,19 @@ impl Shell {
         else { ComposeKind::New };
         let original = p.get("original").filter(|m| m.is_object());
         let (me, _) = self.compose_login();
-        let mut opening = compose::start_for_login(kind, original, &me, &crate::identity_addresses(), login);
+        // a body-less draft revision reopens the draft as Drafts does: formatting, quote, inline
+        // images and signature as they were; the draft is the one this composer replaces
+        let draft = p.get("draftMessage").filter(|m| m.is_object());
+        let mut opening = match draft {
+            Some(m) => {
+                let opening = compose::start_draft(m).0;
+                compose::assistant_take_over();
+                opening
+            }
+            None => compose::start_for_login(kind, original, &me, &crate::identity_addresses(), login),
+        };
+        // the revised draft's body is the user's: the identity's signature is not added again
+        if draft.is_none() && p["replacesDraft"].is_string() { compose::preserve_signature(); }
         let mut origins: Vec<_> = serde_json::from_value(p["assistantOrigins"].clone()).unwrap_or_default();
         origins.extend(self.ai_current_origins());
         compose::assistant_origins(origins);
@@ -458,14 +470,13 @@ impl Shell {
         opening.bcc = str_("bcc");
         opening.subject = str_("subject");
         let body = p["bodyText"].as_str().unwrap_or_default();
-        if !body.is_empty() || p["bodyHtml"].is_string() {
+        if draft.is_none() && (!body.is_empty() || p["bodyHtml"].is_string()) {
             // a Markdown body, or a revised draft's formatted one, comes as the HTML reviewed
             let mut doc = match p["bodyHtml"].as_str() {
                 Some(html) => crate::rte::model::Doc { blocks: crate::rte::html::import(html) },
                 None => crate::rte::model::Doc::from_text(body),
             };
-            // a revised draft's body holds its own quote
-            if original.is_some() && p["bodyFromDraft"] != true { doc.blocks.extend(crate::rte::doc().blocks); }
+            if original.is_some() { doc.blocks.extend(crate::rte::doc().blocks); }
             doc.fix();
             crate::rte::set_doc(doc);
         }
@@ -485,6 +496,7 @@ impl Shell {
         if self.composer.is_none() { return Err("The composer could not be opened.".into()); }
         if let Some(k) = self.composer.as_mut() {
             k.source_row_id = source_row;
+            if let Some(m) = draft { restore_draft_metadata(k, m); }
             // the composer's menus as the assistant set them: importance, receipts and tags
             k.priority = p["priority"].as_i64().unwrap_or(0).clamp(-1, 1) as i8;
             k.read_receipt |= p["readReceipt"] == true;
@@ -833,7 +845,7 @@ impl Shell {
     pub(super) fn compose_draft_from(&mut self, cx: &mut Cx<'_, Msg>, row: Option<&str>, m: &serde_json::Value) {
         // already open in its own window: bring that window to the front (never open a second copy)
         if self.composer_popped_out()
-            && m["id"].as_str().is_some_and(|id| compose::snapshot().draft_id() == Some(id))
+            && m["id"].as_str().is_some_and(|id| compose::snapshot().draft_id() == Some(id) || compose::assistant_replaces().as_deref() == Some(id))
             && self.same_draft_account(compose::snapshot().draft_account(), m["__sharedAccount"].as_str())
         {
             self.raise_popout_window(cx);
@@ -851,7 +863,8 @@ impl Shell {
         }
         if let Some(id) = self.parked_draft_message(m) { return self.resume(cx, id); }
         let account = m["__draftAccount"].as_str();
-        if self.composer.is_some() && compose::snapshot().draft_id() == m["id"].as_str()
+        if self.composer.is_some() && (compose::snapshot().draft_id() == m["id"].as_str()
+            || (m["id"].is_string() && compose::assistant_replaces().as_deref() == m["id"].as_str()))
             && self.same_draft_account(compose::draft_account().as_deref(), account) { return cx.request_redraw_all(); }
         if self.composer_busy(cx) { return; }
         if let Some(id) = m["id"].as_str() { self.protect_draft(id); }

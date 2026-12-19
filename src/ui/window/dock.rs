@@ -255,7 +255,7 @@ impl Shell {
         if offline { s.save = Save::Failed("Not connected".into()); s.then = Then::Stay; return cx.request_redraw_all(); }
         let mut o = s.out.clone();
         s.comp.saved_without_from = o.from.is_empty();
-        o.replaces_draft = s.state.draft_id().map(String::from);
+        o.replaces_draft = s.state.draft_id().or(s.state.assistant_replaces()).map(String::from);
         let key = s.key;
         s.save = Save::Saving;
         match &self.session {
@@ -1077,7 +1077,7 @@ impl Shell {
     /// The parked draft whose server draft is `draft` (a draft opened from Drafts that is
     /// already parked comes back from its slot instead of a second composer on it).
     pub(super) fn parked_with_draft(&self, draft: &str, account: Option<&str>) -> Option<u64> {
-        self.dock.slots.iter().find(|s| s.state.draft_id() == Some(draft)
+        self.dock.slots.iter().find(|s| (s.state.draft_id() == Some(draft) || s.state.assistant_replaces() == Some(draft))
             && self.same_draft_account(s.state.draft_account(), account)).map(|s| s.id)
     }
 
@@ -1996,5 +1996,24 @@ mod tests {
         assert_eq!(toast_bottom(800.0, Some(760.0), None, 120.0), 760.0);
         // a tiny window still leaves the toasts a place under the title row
         assert_eq!(toast_bottom(200.0, None, Some(90.0), 120.0), 120.0);
+    }
+}
+
+#[cfg(test)]
+mod assistant_revision_tests {
+    use super::*;
+
+    #[test]
+    fn a_parked_assistant_revision_is_found_by_its_draft_and_saved_over_it() {
+        let mut shell = Shell::new(true);
+        compose::start(compose::ComposeKind::New, None, "ann@example.test", &[]);
+        compose::assistant_revision("D1", vec![], vec![]);
+        let comp = Composer::new("New message", "", &compose::Opening::default());
+        shell.dock.slots.push(Slot { id: 7, comp, state: compose::snapshot(), doc: crate::rte::doc(), key: 0,
+            out: Default::default(), save: Save::Unsaved, then: Then::Stay, reply: None });
+        assert_eq!(shell.parked_with_draft("D1", None), Some(7), "clicking the draft in Drafts resumes this composer");
+        let slot = &shell.dock.slots[0];
+        assert_eq!(slot.state.draft_id().or(slot.state.assistant_replaces()), Some("D1"), "the parked save replaces it");
+        assert_eq!(slot.state.draft_id(), None, "Discard has no draft of its own to delete");
     }
 }
