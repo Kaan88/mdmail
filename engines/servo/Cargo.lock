@@ -3063,7 +3063,9 @@ dependencies = [
  "rustls",
  "servo",
  "url",
+ "webrender_api",
  "windows",
+ "wr_glyph_rasterizer",
 ]
 
 [[package]]
@@ -5207,8 +5209,6 @@ dependencies = [
 [[package]]
 name = "servo-fonts"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f04078b19855639a8226ebf47d02966f39e240f6c765941f68391872794763"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -8055,8 +8055,6 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "wr_glyph_rasterizer"
 version = "0.70.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2dca02e2202d7472f6aa3ea67ef55bacd1aabdb71e2b0cd642b053a99545a9"
 dependencies = [
  "core-foundation 0.9.4",
  "core-graphics",
@@ -8071,8 +8069,10 @@ dependencies = [
  "objc",
  "rayon",
  "rustc-hash",
+ "skrifa 0.44.0",
  "smallvec",
  "tracy-rs",
+ "vello_cpu",
  "webrender_api",
  "wr_malloc_size_of",
 ]
