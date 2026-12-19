@@ -23,8 +23,8 @@ const MAX_REMINDER_MINUTES: i64 = 366 * 1440;
 
 const EVENT_REMINDERS: &str = "Reminders as whole minutes before the start, for example [15] or [0, 1440] (0 = at the start, 60 = an hour before, 1440 = a day before). Give [] for none.";
 const TASK_REMINDERS: &str = "Reminders as whole minutes before the due time, for example [15] or [0, 1440] (0 = when due, 60 = an hour before, 1440 = a day before). Needs due. Give [] for none.";
-const UPDATE_REMINDERS: &str = "Replace all reminders of the item with these, as whole minutes before an event's start or a task's due time (0 = at that time, 1440 = a day before); [] removes them all; leave out to keep them. A task needs a due date to have a reminder.";
-const UPDATE_EVENT_REMINDERS: &str = "Replace all reminders of the event with these, as whole minutes before its start (0 = at the start, 1440 = a day before); [] removes them all; leave out to keep them.";
+const UPDATE_REMINDERS: &str = "Set the item's reminders to these, as whole minutes before an event's start or a task's due time (0 = at that time, 1440 = a day before); [] removes them; leave out to keep them. Reminders listed under otherReminders (a set time, email) stay. A task needs a due date to have a reminder.";
+const UPDATE_EVENT_REMINDERS: &str = "Set the event's reminders to these, as whole minutes before its start (0 = at the start, 1440 = a day before); [] removes them; leave out to keep them. Reminders listed under otherReminders (a set time, email) stay.";
 
 const LOOKUP_CALENDAR: &str = "Only to find the item: the calendar or task list it is in now. This never moves it; use moveTo for that.";
 const MOVE_TO: &str = "Move the item to this calendar or task list (name or id from list_calendars), in the same account.";
@@ -193,9 +193,15 @@ fn date_value(t: NaiveDateTime, all_day: bool, zone: Tz) -> Value {
 }
 
 fn recurring(e: &Value) -> bool {
-    e["recurrenceRules"].as_array().is_some_and(|v| !v.is_empty())
+    !recur::rules(e).is_empty()
         || e["recurrenceOverrides"].as_object().is_some_and(|v| !v.is_empty())
         || e["recurrenceId"].is_string()
+}
+
+/// A task as the Tasks list shows it: a repeating one as its next open occurrence (that due date
+/// and start, the occurrence's own changes), under the series' id. Others as they are.
+fn listed(e: &Value) -> Value {
+    if cal::is_task(e) { crate::cal_extra::listed_task(e).0 } else { e.clone() }
 }
 
 fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occurrence>, user: Tz,
@@ -233,7 +239,7 @@ fn item(t: &Target, e: &Value, calendar: &Value, occurrence: Option<&recur::Occu
         row["status"] = json!(status_name(e));
         let level = crate::cal_extra::priority_level(e["priority"].as_i64().unwrap_or(0));
         if level > 0 { row["priority"] = json!(["none", "high", "normal", "low"][level as usize]); }
-        if let Some(rule) = e["recurrenceRules"].as_array().and_then(|r| r.first()).map(recur::Rule::parse) {
+        if let Some(rule) = recur::rules(e).first().map(recur::Rule::parse) {
             row["repeat"] = json!(if rule.is_simple() { rule.freq.clone() } else { rule.summary() });
         }
         let steps = crate::cal_extra::task_steps(e);
@@ -318,7 +324,8 @@ fn requested_steps(a: &Value) -> Result<Option<Value>, String> {
 /// The task fields `a` asks for (status, priority, steps, repeat) onto `patch`, for task `old`
 /// (None: a new one) that will have the dates of `after`. A repeating task repeats from its start
 /// or due date, as in the task editor: one that starts repeating gets its due date as start.
-fn task_extras(a: &Value, old: Option<&Value>, after: &Value, patch: &mut Map<String, Value>) -> Result<(), String> {
+/// Returns what a status change does to one occurrence of a repeating task, for the card.
+fn task_extras(a: &Value, old: Option<&Value>, after: &Value, patch: &mut Map<String, Value>) -> Result<Option<String>, String> {
     if let Some(p) = choice(a, "priority", &PRIORITIES.iter().map(|(n, _)| *n).collect::<Vec<_>>())? {
         patch.insert("priority".into(), json!(PRIORITIES.iter().find(|(n, _)| n.eq_ignore_ascii_case(p)).unwrap().1));
     }
@@ -333,10 +340,15 @@ fn task_extras(a: &Value, old: Option<&Value>, after: &Value, patch: &mut Map<St
     if interval.is_some() && repeat.as_deref().is_none_or(|r| r == "never") {
         return Err("Give repeat (daily, weekly, monthly or yearly) with repeatInterval.".into());
     }
-    let had_rules = old.is_some_and(|e| e["recurrenceRules"].as_array().is_some_and(|r| !r.is_empty()));
+    let had_rules = old.is_some_and(|e| !recur::rules(e).is_empty());
+    // the item's own rule key: the singular one only when that is what it has (cal_editor's rule_key)
+    let key = match old {
+        Some(e) if e.get("recurrenceRule").is_some_and(|r| !r.is_null()) && e["recurrenceRules"].as_array().is_none_or(Vec::is_empty) => "recurrenceRule",
+        _ => "recurrenceRules",
+    };
     match repeat.as_deref() {
         Some("never") => if had_rules {
-            patch.insert("recurrenceRules".into(), Value::Null);
+            patch.insert(key.into(), Value::Null);
             patch.insert("recurrenceOverrides".into(), Value::Null);
         },
         Some(freq) => {
@@ -345,19 +357,34 @@ fn task_extras(a: &Value, old: Option<&Value>, after: &Value, patch: &mut Map<St
             }
             let mut rule = recur::Rule::simple(freq);
             rule.interval = interval.unwrap_or(1);
-            patch.insert("recurrenceRules".into(), json!([rule.to_json()]));
+            patch.insert(key.into(), if key == "recurrenceRule" { rule.to_json() } else { json!([rule.to_json()]) });
             if !after["start"].is_string() { patch.insert("start".into(), after["due"].clone()); }
         }
         None => {}
     }
+    let mut note = None;
     if let Some(progress) = requested_progress(a)? {
         let mut p = Map::new();
         p.insert("progress".into(), json!(progress));
         // a repeating task: ticking it off completes its next open occurrence, as the Tasks list
-        // does, and the series only when none is left; reopening reopens the one ticked off last
-        let series = old.filter(|e| !recur::rules(e).is_empty() && !patch.contains_key("recurrenceRules"));
-        match series {
-            Some(e) if matches!(progress, "completed" | "needs-action") => p = crate::cal_extra::series_progress_patch(e, p),
+        // does, and the series only when none is left; "not started" on a finished series reopens
+        // the occurrence ticked off last. Other status changes are the series' own.
+        let series = old.filter(|e| !recur::rules(e).is_empty() && !patch.contains_key(key));
+        let next = series.filter(|_| progress == "completed").and_then(crate::cal_extra::next_open_occurrence);
+        let reopen = series.filter(|e| progress == "needs-action" && e["progress"] == "completed")
+            .and_then(crate::cal_extra::last_completed_occurrence);
+        match (series, next, reopen) {
+            (Some(e), Some(o), _) => {
+                let mut done = e.clone();
+                cal::apply_event_patch(&mut done, &crate::cal_extra::series_progress_patch(e, p.clone()));
+                let all = if crate::cal_extra::next_open_occurrence(&done).is_none() { ", the last one, so the series is done" } else { "; the series goes on" };
+                note = Some(format!("ticks off the occurrence due {}{all}", occurrence_date(e, o.due)));
+                p = crate::cal_extra::series_progress_patch(e, p);
+            }
+            (Some(e), None, Some(rid)) => {
+                note = Some(format!("reopens the series and its occurrence of {}", rid.split('T').next().unwrap_or(&rid)));
+                p = crate::cal_extra::series_progress_patch(e, p);
+            }
             _ => {
                 p.insert("percentComplete".into(), json!(if progress == "completed" { 100 } else { 0 }));
                 p.insert("progressUpdated".into(), if progress == "completed" { json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)) } else { Value::Null });
@@ -365,7 +392,20 @@ fn task_extras(a: &Value, old: Option<&Value>, after: &Value, patch: &mut Map<St
         }
         patch.extend(p);
     }
-    Ok(())
+    Ok(note)
+}
+
+fn occurrence_date(e: &Value, t: NaiveDateTime) -> String {
+    t.format(if e["showWithoutTime"] == true { "%Y-%m-%d" } else { "%Y-%m-%d %H:%M" }).to_string()
+}
+
+/// Steps as the card shows them: "Draft; Send (done)".
+fn steps_text(steps: &Value) -> String {
+    let list: Vec<String> = steps.as_array().into_iter().flatten().filter_map(|s| {
+        let (title, done) = match s { Value::String(t) => (t.as_str(), false), _ => (s["title"].as_str()?, s["done"] == true) };
+        Some(if done { format!("{title} (done)") } else { title.to_owned() })
+    }).collect();
+    if list.is_empty() { "none".into() } else { list.join("; ") }
 }
 
 /// How a new task's priority, status, repeat and steps read on the card the user approves.
@@ -377,9 +417,8 @@ fn task_summary(a: &Value) -> Vec<String> {
     if let Some(r) = given(a, "repeat").and_then(Value::as_str).filter(|r| !r.eq_ignore_ascii_case("never")) {
         out.push(match a["repeatInterval"].as_i64().filter(|n| *n > 1) { Some(n) => format!("repeats {r} (every {n})"), None => format!("repeats {r}") });
     }
-    if let Some(steps) = given(a, "steps").and_then(Value::as_array).filter(|s| !s.is_empty()) {
-        let titles: Vec<&str> = steps.iter().filter_map(|s| s.as_str().or_else(|| s["title"].as_str())).collect();
-        out.push(format!("steps: {}", titles.join("; ")));
+    if let Some(steps) = given(a, "steps").filter(|s| s.as_array().is_some_and(|s| !s.is_empty())) {
+        out.push(format!("steps: {}", steps_text(steps)));
     }
     out
 }
@@ -458,13 +497,17 @@ fn new_alert(minutes: i64, task: bool) -> Value {
 }
 
 /// The fields that give item `e` (as it will be after the change; None for a new one) exactly the
-/// reminders `minutes`. A reminder it already has keeps its alert and id; new ones get ids that are
-/// not the calendar's default-alert ids (Stalwart drops alerts under those), and an item that used
-/// its calendar's defaults leaves them, as in the editors.
-fn alerts_patch(e: Option<&Value>, minutes: &[i64], task: bool, calendar: &Value) -> Map<String, Value> {
+/// minute reminders `minutes`, and how many other reminders it keeps. A reminder it already has
+/// keeps its alert and id; one the minutes can't express (a set time, an email, after the start,
+/// from a task's start) stays as it is, as the editors keep what their rows can't show. New ones
+/// get ids that are not in `reserved` (the default-alert ids of its calendars: Stalwart drops
+/// alerts under those), and an item that used its calendar's defaults leaves them, as in the editors.
+fn alerts_patch(e: Option<&Value>, minutes: &[i64], task: bool, reserved: &[String]) -> (Map<String, Value>, usize) {
     let own = e.and_then(|e| e["alerts"].as_object()).cloned().unwrap_or_default();
     let uses_defaults = e.is_some_and(|e| e["useDefaultAlerts"] == true);
-    let mut kept = Map::new();
+    let mut kept: Map<String, Value> = own.iter().filter(|(_, a)| e.is_some_and(|e| reminder_minutes(a, e).is_none()))
+        .map(|(id, a)| (id.clone(), a.clone())).collect();
+    let others = kept.len();
     let mut added = vec![];
     for &m in minutes {
         let same = own.iter().find(|(id, a)| !kept.contains_key(id.as_str()) && e.is_some_and(|e| reminder_minutes(a, e) == Some(m)));
@@ -474,7 +517,7 @@ fn alerts_patch(e: Option<&Value>, minutes: &[i64], task: bool, calendar: &Value
         }
     }
     let mut taken: Vec<String> = own.keys().cloned().collect();
-    taken.extend(crate::cal_editor::reserved_alert_ids(std::slice::from_ref(calendar), str_arg(calendar, "id"), None));
+    taken.extend(reserved.iter().cloned());
     let alerts = if uses_defaults {
         crate::reminders::with_own_ids(kept.into_iter().map(|(_, a)| a).chain(added).collect(), &taken)
     } else {
@@ -486,7 +529,17 @@ fn alerts_patch(e: Option<&Value>, minutes: &[i64], task: bool, calendar: &Value
     if e.is_none() || uses_defaults { patch.insert("useDefaultAlerts".into(), json!(false)); }
     if !alerts.is_empty() { patch.insert("alerts".into(), Value::Object(alerts)); }
     else if e.is_some() { patch.insert("alerts".into(), Value::Null); }
-    patch
+    (patch, others)
+}
+
+/// What a `reminders` change does, for the card: the minute reminders it sets, and the others kept.
+fn reminders_change(minutes: &[i64], task: bool, others: usize) -> String {
+    let kept = match others {
+        0 => String::new(),
+        1 => " (keeps 1 other reminder, at a set time, by email or in another form)".into(),
+        n => format!(" (keeps {n} other reminders, at a set time, by email or in another form)"),
+    };
+    format!("reminders → {}{kept}", reminders_text(minutes, task))
 }
 
 fn in_calendar(e: &Value, c: &Value) -> bool { e["calendarIds"][str_arg(c, "id")] == true }
@@ -570,6 +623,7 @@ fn tasks(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
         };
         for e in &all {
             let Some(c) = cals.iter().find(|c| !disabled(c) && in_calendar(e, c)) else { continue; };
+            let e = &listed(e);
             if !matches(&t, c, spec) { continue; }
             let up = crate::cal_extra::task_parent_uid(e);
             if parent_uid.as_ref().is_some_and(|p| p.is_empty() || *p != up) { continue; }
@@ -621,7 +675,11 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
     let user = crate::vacation::user_tz();
     let title = str_arg(a, "title").trim();
     if title.is_empty() { return Err("Give it a title.".into()); }
+    check_types(a)?;
     refuse_other_kind(a, task)?;
+    if task && given(a, "completed").is_some() {
+        return Err("create_task takes status, not completed: give status (for example \"completed\") instead.".into());
+    }
     let spec = str_arg(a, "calendar").trim();
     let parent_spec = if task { str_arg(a, "parent").trim() } else { "" };
     // a subtask goes in its parent's list, linked by relatedTo (the task editor's Add subtask)
@@ -658,7 +716,8 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         let due = str_arg(a, "due").trim();
         for (key, text) in [("due", due), ("start", str_arg(a, "start").trim())] {
             if text.is_empty() { continue; }
-            let all_day = NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok();
+            // the task's times show as its due date's do: the start follows that form
+            let all_day = if due.is_empty() { is_date(text) } else { is_date(due) };
             e[key] = json!(recur::fmt_local(requested_time(text, user, user, all_day)?));
             if key == "due" || due.is_empty() {
                 e["showWithoutTime"] = json!(all_day);
@@ -668,8 +727,10 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         }
         let mut extra = Map::new();
         task_extras(a, None, &e, &mut extra)?;
+        let follows = extra.contains_key("start") && !e["start"].is_string();
         if let Some(fields) = e.as_object_mut() { fields.extend(extra); }
         parts.extend(task_summary(a));
+        if follows { parts.push(format!("starts {due} (repeats from its due date)")); }
         parts.join(", ")
     } else {
         let all_day = a["allDay"] == true;
@@ -687,7 +748,8 @@ fn describe_new(a: &mut Value, ctx: &Ctx, task: bool) -> Result<String, String> 
         format!("Add event “{title}” in {label} on {start} – {end}{place}")
     };
     if let Some(minutes) = reminders {
-        if let Some(fields) = e.as_object_mut() { fields.extend(alerts_patch(None, &minutes, task, &c)); }
+        let reserved = crate::cal_editor::reserved_alert_ids(std::slice::from_ref(&c), str_arg(&c, "id"), None);
+        if let Some(fields) = e.as_object_mut() { fields.extend(alerts_patch(None, &minutes, task, &reserved).0); }
         desc.push_str(&format!(", reminders: {}", reminders_text(&minutes, task)));
     }
     if let Some(fields) = e.as_object_mut() { fields.retain(|_, v| !v.is_null()); }
@@ -711,10 +773,35 @@ fn lookup(ctx: &Ctx, id: &str, spec: &str) -> Result<(Target, Value, Value, Valu
     found.ok_or_else(|| format!("No event or task with id {id}."))
 }
 
-fn edit_fields(a: &Value, e: &Value, calendar: &Value, user: Tz) -> Result<Map<String, Value>, String> {
+/// An update's fields, and what the card must say beyond the arguments given.
+struct Edit {
+    patch: Map<String, Value>,
+    /// Changes the arguments don't name: a start that follows the due date, a ticked occurrence.
+    notes: Vec<String>,
+    /// A status change that ticks off or reopens one occurrence of a repeating task.
+    tick: bool,
+    /// Reminders in another form that a `reminders` change keeps.
+    others: usize,
+}
+
+/// Refuse values of the wrong type, so the card never shows a value the write would skip.
+fn check_types(a: &Value) -> Result<(), String> {
+    for key in ["title", "start", "end", "due", "location", "description", "calendar", "moveTo", "parent", "status", "priority", "repeat"] {
+        if given(a, key).is_some_and(|v| !v.is_string()) { return Err(format!("Give {key} as text.")); }
+    }
+    for key in ["allDay", "completed"] {
+        if given(a, key).is_some_and(|v| !v.is_boolean()) { return Err(format!("Give {key} as true or false.")); }
+    }
+    Ok(())
+}
+
+fn is_date(s: &str) -> bool { NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok() }
+
+fn edit_fields(a: &Value, e: &Value, reserved: &[String], user: Tz) -> Result<Edit, String> {
     let mut patch = Map::new();
+    let mut notes = vec![];
     for key in ["title", "description"] {
-        if let Some(text) = a.get(key) {
+        if let Some(text) = given(a, key) {
             let text = text.as_str().ok_or_else(|| format!("Give {key} as text."))?;
             if key == "title" && text.trim().is_empty() { return Err("Give it a title.".into()); }
             patch.insert(key.into(), json!(text));
@@ -722,17 +809,38 @@ fn edit_fields(a: &Value, e: &Value, calendar: &Value, user: Tz) -> Result<Map<S
     }
     let zone = item_tz(e, user);
     if cal::is_task(e) {
-        for key in ["start", "due"] {
-            if let Some(s) = a[key].as_str() {
-                if s.is_empty() {
-                    patch.insert(key.into(), Value::Null);
-                } else {
-                    let all_day = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok();
-                    patch.insert(key.into(), json!(recur::fmt_local(requested_time(s, user, zone, all_day)?)));
-                    if key == "due" || a.get("due").is_none() {
-                        patch.insert("showWithoutTime".into(), json!(all_day));
-                        patch.insert("timeZone".into(), if all_day { Value::Null } else { json!(zone.name()) });
-                    }
+        let due_arg = given(a, "due").and_then(Value::as_str);
+        let start_arg = given(a, "start").and_then(Value::as_str);
+        let mut keeps_due = e["due"].is_string();
+        if let Some(s) = due_arg {
+            if s.trim().is_empty() {
+                patch.insert("due".into(), Value::Null);
+                keeps_due = false;
+            } else {
+                let all_day = is_date(s);
+                let due = json!(recur::fmt_local(requested_time(s, user, zone, all_day)?));
+                patch.insert("due".into(), due.clone());
+                patch.insert("showWithoutTime".into(), json!(all_day));
+                patch.insert("timeZone".into(), if all_day { Value::Null } else { json!(zone.name()) });
+                keeps_due = true;
+                // a repeating task whose start is its due date moves its start along (task editor)
+                if start_arg.is_none() && !recur::rules(e).is_empty() && e["start"].is_string() && e["start"] == e["due"] {
+                    patch.insert("start".into(), due);
+                    notes.push(format!("start moves with it to {}", s.trim()));
+                }
+            }
+        }
+        if let Some(s) = start_arg {
+            if s.trim().is_empty() {
+                patch.insert("start".into(), Value::Null);
+            } else {
+                // a task shows its times as its due date does: only one without a due date takes
+                // the all-day or timed form (and zone) from its start
+                let all_day = if keeps_due { patch.get("showWithoutTime").unwrap_or(&e["showWithoutTime"]) == &json!(true) } else { is_date(s) };
+                patch.insert("start".into(), json!(recur::fmt_local(requested_time(s, user, zone, all_day)?)));
+                if !keeps_due {
+                    patch.insert("showWithoutTime".into(), json!(all_day));
+                    patch.insert("timeZone".into(), if all_day { Value::Null } else { json!(zone.name()) });
                 }
             }
         }
@@ -760,17 +868,25 @@ fn edit_fields(a: &Value, e: &Value, calendar: &Value, user: Tz) -> Result<Map<S
     }
     let task = cal::is_task(e);
     let mut after = e.clone();
-    for (key, v) in &patch { after[key] = v.clone(); }
+    cal::apply_event_patch(&mut after, &patch);
+    let mut tick = false;
     if task {
         let mut extra = Map::new();
-        task_extras(a, Some(e), &after, &mut extra)?;
-        for (key, v) in &extra { if !key.contains('/') { after[key] = v.clone(); } }
+        let note = task_extras(a, Some(e), &after, &mut extra)?;
+        if extra.contains_key("start") && !patch.contains_key("start") {
+            notes.push(format!("starts with its due date ({}) so it can repeat", str_arg(&after, "due").trim_end_matches("T00:00:00")));
+        }
+        if let Some(note) = note { notes.push(note); tick = true; }
+        cal::apply_event_patch(&mut after, &extra);
         patch.extend(extra);
     }
+    let mut others = 0;
     match requested_reminders(a)? {
         Some(minutes) => {
             if task && !minutes.is_empty() && !after["due"].is_string() { return Err(TASK_NEEDS_DUE.into()); }
-            patch.extend(alerts_patch(Some(&after), &minutes, task, calendar));
+            let (alerts, kept) = alerts_patch(Some(&after), &minutes, task, reserved);
+            others = kept;
+            patch.extend(alerts);
         }
         // the task editor takes a task's reminders off with its due date: nothing to fire from
         None if task && patch.get("due").is_some_and(Value::is_null) && has_own_alerts(e) => {
@@ -779,7 +895,7 @@ fn edit_fields(a: &Value, e: &Value, calendar: &Value, user: Tz) -> Result<Map<S
         }
         None => {}
     }
-    Ok(patch)
+    Ok(Edit { patch, notes, tick, others })
 }
 
 fn has_own_alerts(e: &Value) -> bool { e["alerts"].as_object().is_some_and(|m| !m.is_empty()) }
@@ -789,20 +905,36 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let task = cal::is_task(&e);
     require_tasks(ctx, task)?;
     if !writable(&t, &c) { return Err("This calendar does not take changes.".into()); }
+    check_types(a)?;
     refuse_other_kind(a, task)?;
-    let mut patch = edit_fields(a, &e, &c, crate::vacation::user_tz())?;
+    // moving is its own argument: `calendar` only finds the item. It is resolved first, so new
+    // reminders avoid the default-alert ids of the target as well as of the item's calendars.
+    let cals = calendars(&t, ctx)?;
+    let to = match given(a, "moveTo").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => {
+            let to = move_target(&t, &cals, spec, task)?;
+            if to["id"] == c["id"] { return Err(format!("It is already in {}.", str_arg(&c, "name"))); }
+            Some(to)
+        }
+        None => None,
+    };
+    let list = to.clone().unwrap_or_else(|| c.clone());
+    let reserved = crate::cal_editor::reserved_alert_ids(&cals, str_arg(&list, "id"), Some(&e));
+    let Edit { mut patch, notes, tick, others } = edit_fields(a, &e, &reserved, crate::vacation::user_tz())?;
     let redactor = ctx.settings.provider_redactor();
-    let shown = |v: &Value| super::cap_publication(&v.to_string(), 200, &redactor);
+    let shown = |k: &str, v: &Value| match (k, v) {
+        ("steps", _) => steps_text(v),
+        (_, Value::String(s)) => super::cap_publication(s, 200, &redactor),
+        _ => super::cap_publication(&v.to_string(), 200, &redactor),
+    };
     let mut changes: Vec<_> = ["title", "start", "end", "allDay", "due", "location", "description", "completed", "status", "priority", "repeat", "repeatInterval", "steps"].into_iter()
-        .filter_map(|k| given(a, k).map(|v| format!("{k} → {}", shown(v)))).collect();
-    // moving is its own argument: `calendar` only finds the item
-    let mut list = c.clone();
-    if let Some(spec) = given(a, "moveTo").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        let to = move_target(&t, ctx, spec, task)?;
-        if to["id"] == c["id"] { return Err(format!("It is already in {}.", str_arg(&c, "name"))); }
-        patch.insert("calendarIds".into(), json!({str_arg(&to, "id"): true}));
-        changes.push(format!("move to {}", str_arg(&to, "name")));
-        list = to;
+        // a ticked occurrence is said in its own words, below
+        .filter(|k| !(tick && matches!(*k, "completed" | "status")))
+        .filter_map(|k| given(a, k).map(|v| format!("{k} → {}", shown(k, v)))).collect();
+    changes.extend(notes);
+    if let Some(to) = &to {
+        patch.extend(crate::cal_editor::calendar_move_patch(str_arg(&c, "id"), str_arg(to, "id")));
+        changes.push(format!("move to {}", str_arg(to, "name")));
     }
     if let Some(spec) = given(a, "parent") {
         let spec = spec.as_str().ok_or("Give parent as a task id, or \"\" for none.")?.trim();
@@ -815,12 +947,14 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
         changes.push(format!("subtask of → {text}"));
     }
     if let Some(minutes) = requested_reminders(a)? {
-        changes.push(format!("reminders → {}", reminders_text(&minutes, task)));
+        changes.push(reminders_change(&minutes, task, others));
     } else if task && patch.contains_key("alerts") {
-        changes.push("reminders → none (they need a due date)".into());
+        changes.push("reminders → none, all of them (they need a due date)".into());
     }
     if patch.is_empty() { return Err("Give at least one field to change.".into()); }
-    let series = if recurring(&e) { " (the whole series)" } else { "" };
+    let series_wide = ["title", "start", "end", "allDay", "due", "location", "description", "priority", "repeat", "repeatInterval",
+        "steps", "parent", "moveTo", "reminders"].iter().any(|k| given(a, k).is_some()) || !tick;
+    let series = if recurring(&e) && series_wide { " (the whole series)" } else { "" };
     let desc = format!("Change “{}” in {}{series}: {}", str_arg(&e, "title"), str_arg(&c, "name"), changes.join(", "));
     let mut set = json!({"update": {str_arg(&e, "id"): patch}});
     if !state.is_null() { set["ifInState"] = state; }
@@ -832,8 +966,8 @@ fn describe_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
 }
 
 /// The calendar or task list `spec` names in the item's own account, that takes this kind.
-fn move_target(t: &Target, ctx: &Ctx, spec: &str, task: bool) -> Result<Value, String> {
-    let mut found: Vec<Value> = calendars(t, ctx)?.into_iter().filter(|c| matches(t, c, spec)).collect();
+fn move_target(t: &Target, cals: &[Value], spec: &str, task: bool) -> Result<Value, String> {
+    let mut found: Vec<Value> = cals.iter().filter(|c| matches(t, c, spec)).cloned().collect();
     let what = if task { "task list" } else { "calendar" };
     match found.len() {
         0 => Err(format!("No {what} called {spec} in this item's account (items can't move between accounts).")),
@@ -855,6 +989,7 @@ fn parent_task(t: &Target, ctx: &Ctx, e: &Value, spec: &str, list: &Value) -> Re
     let all: Vec<Value> = items(t, ctx)?.into_iter().filter(cal::is_task).collect();
     let p = all.iter().find(|x| x["id"] == local).ok_or_else(|| format!("No task with id {spec} in this task's account."))?;
     if p["id"] == e["id"] { return Err("A task can't be its own subtask.".into()); }
+    if str_arg(p, "uid").is_empty() { return Err("That task has no uid to link a subtask to.".into()); }
     if !in_calendar(p, list) {
         return Err(format!("A subtask goes in its parent's list: “{}” is not in {}. Move the task there with moveTo too.", str_arg(p, "title"), str_arg(list, "name")));
     }
@@ -907,8 +1042,9 @@ fn update(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let mut e = a["_item"].clone();
     let id = str_arg(&e, "id").to_owned();
     check_set(&r, std::slice::from_ref(&id), false)?;
-    for (key, v) in a["_set"]["update"][&id].as_object().into_iter().flatten() { e[key] = v.clone(); }
-    let item = item(&t, &e, &a["_calendar"], None, crate::vacation::user_tz(), &ctx.settings.provider_redactor());
+    // the patch's keys are JSON Pointer paths (recurrenceOverrides/<date>, calendarIds/<id>)
+    if let Some(patch) = a["_set"]["update"][&id].as_object() { cal::apply_event_patch(&mut e, patch); }
+    let item = item(&t, &listed(&e), &a["_calendar"], None, crate::vacation::user_tz(), &ctx.settings.provider_redactor());
     Ok(Outcome::ok(format!("Updated: {}", pretty(&item))))
 }
 

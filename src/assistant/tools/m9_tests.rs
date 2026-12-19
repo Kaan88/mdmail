@@ -107,24 +107,55 @@ fn task_reminders_read_set_change_and_remove() {
     assert_eq!(alerts, [json!({"@type": "OffsetTrigger", "offset": "PT0S", "relativeTo": "end"}),
         json!({"@type": "OffsetTrigger", "offset": "-PT1440M", "relativeTo": "end"})]);
     assert_eq!(created["useDefaultAlerts"], false);
-    // change: an unchanged reminder keeps its alert and id, the rest is replaced
+    // change: an unchanged reminder keeps its alert and id, a new one is added, and the reminder at
+    // a set time (which minutes can't express) stays under its id, as in the editors
     let out = call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "reminders": [15, 60]}));
     assert!(out.starts_with("Updated:"), "{out}");
-    assert!(h.asked().last().unwrap().description.contains("reminders → 15 minutes before, 1 hour before"));
-    let patch = &s.calls("CalendarEvent/set")[1]["update"]["rent"];
+    assert!(h.asked().last().unwrap().description.ends_with(
+        "reminders → 15 minutes before, 1 hour before (keeps 1 other reminder, at a set time, by email or in another form)"));
+    let patch = s.calls("CalendarEvent/set")[1]["update"]["rent"].clone();
     let alerts = patch["alerts"].as_object().unwrap();
-    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts.len(), 3);
     assert_eq!(alerts["alert1"]["trigger"]["offset"], "-PT60M");
-    assert!(alerts.values().any(|a| a["trigger"] == json!({"@type": "OffsetTrigger", "offset": "-PT15M", "relativeTo": "end"})));
-    assert!(alerts.keys().all(|k| k != "set"));
-    assert_eq!(task_row(&c, "rent")["reminders"], json!([15, 60]));
-    assert!(out.contains("\"reminders\""));
-    // remove
-    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "reminders": []})).starts_with("Updated:"));
-    assert!(h.asked().last().unwrap().description.contains("reminders → none"));
-    assert!(s.calls("CalendarEvent/set")[2]["update"]["rent"]["alerts"].is_null());
+    assert_eq!(alerts["set"]["trigger"]["@type"], "AbsoluteTrigger");
+    assert_eq!(alerts["alert2"]["trigger"], json!({"@type": "OffsetTrigger", "offset": "-PT15M", "relativeTo": "end"}));
     let rent = task_row(&c, "rent");
-    assert!(rent.get("reminders").is_none() && rent.get("otherReminders").is_none());
+    assert_eq!((rent["reminders"].clone(), rent["otherReminders"].clone()), (json!([15, 60]), json!(1)));
+    assert!(out.contains("\"reminders\""));
+    // remove: the minute reminders go, the other one stays, and the card says so
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "reminders": []})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.ends_with("reminders → none (keeps 1 other reminder, at a set time, by email or in another form)"));
+    let alerts = s.calls("CalendarEvent/set")[2]["update"]["rent"]["alerts"].clone();
+    assert_eq!(alerts.as_object().unwrap().keys().collect::<Vec<_>>(), ["set"]);
+    let rent = task_row(&c, "rent");
+    assert!(rent.get("reminders").is_none());
+    assert_eq!(rent["otherReminders"], 1);
+}
+
+#[test]
+fn reminder_updates_keep_email_and_start_relative_alerts() {
+    let s = store()
+        .object("a", "CalendarEvent", json!({"id": "call", "@type": "Event", "calendarIds": {"personal": true}, "title": "Call",
+            "timeZone": "UTC", "start": "2026-11-26T09:00:00", "duration": "PT30M",
+            "alerts": {"mail": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT1H"}, "action": "email"},
+                "after": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "PT5M", "relativeTo": "end"}, "action": "display"},
+                "a10": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT10M"}, "action": "display"}}}))
+        .object("a", "CalendarEvent", json!({"id": "essay", "@type": "Task", "calendarIds": {"tasks": true}, "title": "Essay",
+            "progress": "needs-action", "start": "2026-12-01T09:00:00", "due": "2026-12-05T09:00:00", "timeZone": "UTC",
+            "alerts": {"s": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT30M", "relativeTo": "start"}, "action": "display"}}}));
+    let (c, h) = context(&s, Actions::Ask, true);
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/call", "reminders": [5]})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.contains("(keeps 2 other reminders"));
+    let alerts = s.calls("CalendarEvent/set")[0]["update"]["call"]["alerts"].clone();
+    let mut keys: Vec<_> = alerts.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["after", "alert1", "mail"]);
+    assert_eq!(alerts["alert1"]["trigger"]["offset"], "-PT5M");
+    // a task's reminder from its start is not one the minutes before the due time can say: kept
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/essay", "reminders": [60]})).starts_with("Updated:"));
+    let alerts = s.calls("CalendarEvent/set")[1]["update"]["essay"]["alerts"].clone();
+    assert_eq!(alerts["s"]["trigger"]["relativeTo"], "start");
+    assert_eq!(alerts.as_object().unwrap().len(), 2);
 }
 
 #[test]
@@ -147,7 +178,7 @@ fn task_reminders_need_a_due_date() {
     assert_eq!(task_row(&c, "someday")["reminders"], json!([30]));
     // clearing the due date takes the reminders off, as the task editor does
     assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "due": ""})).starts_with("Updated:"));
-    assert!(h.asked().last().unwrap().description.contains("reminders → none (they need a due date)"));
+    assert!(h.asked().last().unwrap().description.contains("reminders → none, all of them (they need a due date)"));
     let patch = s.calls("CalendarEvent/set").last().unwrap()["update"]["rent"].clone();
     assert!(patch["due"].is_null() && patch["alerts"].is_null());
 }
@@ -281,7 +312,8 @@ fn update_changes_task_fields_and_moves_only_with_move_to() {
     assert!(s.calls("CalendarEvent/set")[1]["update"]["someday"].get("calendarIds").is_none());
     assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/someday", "moveTo": "Errands"})).starts_with("Updated:"));
     assert!(h.asked().last().unwrap().description.ends_with("move to Errands"));
-    assert_eq!(s.calls("CalendarEvent/set")[2]["update"]["someday"]["calendarIds"], json!({"errands": true}));
+    // only the membership moves (the editor's calendar_move_patch), other links stay
+    assert_eq!(s.calls("CalendarEvent/set")[2]["update"]["someday"], json!({"calendarIds/tasks": null, "calendarIds/errands": true}));
     assert_eq!(task_row(&c, "someday")["calendarName"], "Errands");
     assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/timed", "moveTo": "Personal"})), "It is already in Personal.");
     assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/timed", "moveTo": "Errands"})), "Errands can't take this event.");
@@ -302,11 +334,125 @@ fn update_changes_task_fields_and_moves_only_with_move_to() {
 #[test]
 fn completing_a_repeating_task_ticks_off_one_occurrence() {
     let s = task_store();
-    let (c, _) = context(&s, Actions::Ask, true);
-    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "completed": true})).starts_with("Updated:"));
-    let p = &s.calls("CalendarEvent/set")[0]["update"]["milk"];
+    let (c, h) = context(&s, Actions::Ask, true);
+    // listed as the Tasks list shows it: the next open occurrence
+    assert_eq!(task_row(&c, "milk")["due"], "2026-12-02");
+    let out = call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "completed": true}));
+    assert!(out.starts_with("Updated:"), "{out}");
+    assert_eq!(h.asked().last().unwrap().description, "Change “Buy milk” in Errands: ticks off the occurrence due 2026-12-02; the series goes on");
+    let p = s.calls("CalendarEvent/set")[0]["update"]["milk"].clone();
     assert!(p.get("progress").is_none(), "{p}");
     assert_eq!(p["recurrenceOverrides"]["2026-12-02T00:00:00"]["progress"], "completed");
+    // the returned task is the next occurrence, still open: nothing invites a second tick
+    let back: Value = serde_json::from_str(out.trim_start_matches("Updated: ")).unwrap();
+    assert_eq!((back["due"].clone(), back["completed"].clone()), (json!("2026-12-09"), json!(false)));
+    assert_eq!(task_row(&c, "milk")["due"], "2026-12-09");
+    assert_eq!(titles(&tasks_of(&c, json!({"from": "2026-12-08", "to": "2026-12-11"}))), ["Buy milk"]);
+    // a second tick goes to the next occurrence, under its own override path
+    call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "status": "completed"}));
+    assert!(h.asked().last().unwrap().description.contains("ticks off the occurrence due 2026-12-09"));
+    let p = s.calls("CalendarEvent/set")[1]["update"]["milk"].clone();
+    assert_eq!(p, json!({"recurrenceOverrides/2026-12-09T00:00:00": {"progress": "completed"}}));
+    assert_eq!(task_row(&c, "milk")["due"], "2026-12-16");
+    // "not started" on an open series is the series' own status, not a reopen
+    call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "status": "not started"}));
+    let p = s.calls("CalendarEvent/set")[2]["update"]["milk"].clone();
+    assert_eq!(p["progress"], "needs-action");
+    assert!(p.as_object().unwrap().keys().all(|k| !k.starts_with("recurrenceOverrides")));
+    assert!(h.asked().last().unwrap().description.contains("(the whole series)"));
+}
+
+#[test]
+fn reopening_a_finished_series_reopens_its_last_occurrence() {
+    let s = fake::store()
+        .object("a", "Calendar", json!({"id": "tasks", "name": "Tasks", "isTasksOnly": true}))
+        .object("a", "CalendarEvent", json!({"id": "pills", "@type": "Task", "uid": "u-p", "calendarIds": {"tasks": true}, "title": "Pills",
+            "progress": "completed", "due": "2026-12-01T00:00:00", "start": "2026-12-01T00:00:00", "showWithoutTime": true,
+            "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "daily", "count": 2},
+            "recurrenceOverrides": {"2026-12-01T00:00:00": {"progress": "completed"}, "2026-12-02T00:00:00": {"progress": "completed"}}}));
+    let (c, h) = context(&s, Actions::Ask, true);
+    // the singular recurrenceRule counts as a rule
+    let row = tasks_of(&c, json!({"includeCompleted": true}))[0].clone();
+    assert_eq!((row["repeat"].clone(), row["recurring"].clone()), (json!("Daily · 2 occurrences"), json!(true)));
+    assert!(call(&c, "update_calendar_item", json!({"id": "l1/a/pills", "completed": false})).starts_with("Updated:"));
+    assert!(h.asked().last().unwrap().description.contains("reopens the series and its occurrence of 2026-12-02"));
+    let p = s.calls("CalendarEvent/set")[0]["update"]["pills"].clone();
+    assert_eq!(p["progress"], "needs-action");
+    assert_eq!(p["recurrenceOverrides/2026-12-02T00:00:00"]["progress"], "needs-action");
+    // repeat writes the key the task uses
+    call(&c, "update_calendar_item", json!({"id": "l1/a/pills", "repeat": "weekly"}));
+    let p = s.calls("CalendarEvent/set")[1]["update"]["pills"].clone();
+    assert_eq!(p["recurrenceRule"]["frequency"], "weekly");
+    assert!(p.get("recurrenceRules").is_none());
+    call(&c, "update_calendar_item", json!({"id": "l1/a/pills", "repeat": "never"}));
+    let p = s.calls("CalendarEvent/set")[2]["update"]["pills"].clone();
+    assert!(p["recurrenceRule"].is_null() && p.as_object().unwrap().contains_key("recurrenceRule"));
+}
+
+#[test]
+fn task_dates_keep_the_due_dates_form_and_a_series_start_follows_its_due() {
+    let s = task_store()
+        .object("a", "CalendarEvent", json!({"id": "call", "@type": "Task", "uid": "u-c", "calendarIds": {"tasks": true}, "title": "Call bank",
+            "progress": "needs-action", "due": "2026-12-04T15:00:00", "showWithoutTime": false}));
+    let (c, h) = context(&s, Actions::Ask, true);
+    // a date-only start on a timed task leaves its due time (showWithoutTime, timeZone) alone
+    call(&c, "update_calendar_item", json!({"id": "l1/a/call", "start": "2026-12-02"}));
+    let p = s.calls("CalendarEvent/set")[0]["update"]["call"].clone();
+    assert_eq!(p, json!({"start": "2026-12-02T00:00:00"}));
+    assert!(task_row(&c, "call")["due"].as_str().unwrap().contains('T'));
+    // a timed start on an all-day task stays a date
+    call(&c, "update_calendar_item", json!({"id": "l1/a/trip", "start": "2026-12-11T09:30"}));
+    assert_eq!(s.calls("CalendarEvent/set")[1]["update"]["trip"], json!({"start": "2026-12-11T00:00:00"}));
+    // a repeating task whose start is its due date moves both
+    call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "start": "2026-12-02"}));
+    let out = call(&c, "update_calendar_item", json!({"id": "l1/a/milk", "due": "2026-12-03"}));
+    assert!(out.starts_with("Updated:"), "{out}");
+    assert!(h.asked().last().unwrap().description.contains("start moves with it to 2026-12-03"));
+    let p = s.calls("CalendarEvent/set")[3]["update"]["milk"].clone();
+    assert_eq!((p["due"].clone(), p["start"].clone()), (json!("2026-12-03T00:00:00"), json!("2026-12-03T00:00:00")));
+    // a task that starts repeating gets its due date as start, and the card says so
+    call(&c, "update_calendar_item", json!({"id": "l1/a/rent", "repeat": "monthly"}));
+    assert!(h.asked().last().unwrap().description.contains("starts with its due date (2026-12-01T09:00:00) so it can repeat"));
+    // wrong types are refused rather than printed and skipped; completed is not a create_task field
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/call", "due": 5})), "Give due as text.");
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/call", "completed": "yes"})), "Give completed as true or false.");
+    assert!(fail(&c, "create_task", json!({"title": "Done already", "completed": true})).starts_with("create_task takes status"));
+    // steps read as steps on the card
+    call(&c, "update_calendar_item", json!({"id": "l1/a/call", "steps": [{"title": "Find card", "done": true}, "Dial"]}));
+    assert!(h.asked().last().unwrap().description.ends_with("steps → Find card (done); Dial"));
+}
+
+#[test]
+fn move_to_keeps_other_calendars_and_new_reminders_avoid_both_calendars_default_ids() {
+    let s = store()
+        .object("a", "Calendar", json!({"id": "work", "name": "Work", "sortOrder": 9,
+            "defaultAlertsWithTime": {"alert1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT10M"}, "action": "display"}}}))
+        .object("a", "Calendar", json!({"id": "club", "name": "Club", "sortOrder": 10,
+            "defaultAlertsWithTime": {"alert2": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT20M"}, "action": "display"}}}))
+        .object("a", "CalendarEvent", json!({"id": "both", "@type": "Event", "calendarIds": {"personal": true, "work": true}, "title": "Shared",
+            "timeZone": "UTC", "start": "2026-11-26T09:00:00", "duration": "PT1H"}));
+    let (c, h) = context(&s, Actions::Ask, true);
+    let out = call(&c, "update_calendar_item", json!({"id": "l1/a/both", "calendar": "Personal", "moveTo": "Club", "reminders": [30]}));
+    assert!(out.starts_with("Updated:"), "{out}");
+    assert!(h.asked().last().unwrap().description.contains("move to Club"));
+    let p = s.calls("CalendarEvent/set")[0]["update"]["both"].clone();
+    assert!(p["calendarIds/personal"].is_null() && p.as_object().unwrap().contains_key("calendarIds/personal"));
+    assert_eq!(p["calendarIds/club"], true);
+    assert!(p.get("calendarIds").is_none());
+    // alert1 (Work's default, a calendar it stays in) and alert2 (Club's) are both taken
+    assert_eq!(p["alerts"].as_object().unwrap().keys().collect::<Vec<_>>(), ["alert3"]);
+    let back: Value = serde_json::from_str(out.trim_start_matches("Updated: ")).unwrap();
+    assert_eq!(back["calendarName"], "Club");
+}
+
+#[test]
+fn a_parent_without_a_uid_is_refused() {
+    let s = task_store()
+        .object("a", "CalendarEvent", json!({"id": "nouid", "@type": "Task", "calendarIds": {"tasks": true}, "title": "No uid", "progress": "needs-action"}));
+    let (c, h) = context(&s, Actions::Ask, true);
+    assert_eq!(fail(&c, "update_calendar_item", json!({"id": "l1/a/pack", "parent": "l1/a/nouid"})), "That task has no uid to link a subtask to.");
+    assert_eq!(fail(&c, "create_task", json!({"title": "Sub", "parent": "l1/a/nouid"})), "That task has no uid to link a subtask to.");
+    assert!(h.asked().is_empty());
 }
 
 #[test]

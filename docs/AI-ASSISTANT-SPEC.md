@@ -1909,7 +1909,7 @@ mdmail addition (not in Bulwark): `reminders` is a list of whole minutes before 
 or a task's due time (display alerts at an offset; an event using its calendar's defaults shows
 those); `otherReminders` counts alerts in another form (a set time, email, after the anchor, from a
 task's start). `create_event`, `create_task` and `update_calendar_item` take `reminders` (minutes;
-`[]` none); on an update it replaces all of the item's reminders and keeps the id of one that stays.
+`[]` none); on an update it sets the item's minute reminders, keeps the id of one that stays, and keeps alerts in another form (`otherReminders`) under their ids, as the editors keep what their rows can't show.
 Task reminders are relative to `due` (`relativeTo: end`, `-PT{n}M`, as the task editor writes
 them), so a task without a due date refuses one, and clearing `due` removes them.
 
