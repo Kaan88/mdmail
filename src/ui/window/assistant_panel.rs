@@ -440,6 +440,9 @@ fn step_label(name: &str) -> &str {
         "list_files" => "Looked at your files",
         "find_files" => "Searched your files",
         "read_file" => "Read a file",
+        "list_scheduled" => "Checked your scheduled mail",
+        "reschedule_message" => "Rescheduled a message",
+        "cancel_scheduled" => "Cancelled a scheduled send",
         name => name,
     }
 }

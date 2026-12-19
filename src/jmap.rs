@@ -12,6 +12,23 @@ const MULTIPLE_OPERATION_EMAILS: &str = "The server returned multiple copies of 
 type RetiredDrafts = HashMap<String, HashMap<String, (Instant, Value)>>;
 pub(crate) type ProtectedDrafts = std::sync::Mutex<HashSet<String>>;
 
+/// Every live window's protected drafts (the drafts open in a composer), so a save that does
+/// not come from a window (the assistant's) does not retire one of them either.
+static PROTECTED_SETS: std::sync::Mutex<Vec<std::sync::Weak<ProtectedDrafts>>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn watch_protected(set: &Arc<ProtectedDrafts>) {
+    let mut sets = PROTECTED_SETS.lock().unwrap_or_else(|e| e.into_inner());
+    sets.retain(|weak| weak.strong_count() > 0);
+    if !sets.iter().any(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(set))) { sets.push(Arc::downgrade(set)); }
+}
+
+/// The drafts every live window protects now.
+pub(crate) fn protected_now() -> ProtectedDrafts {
+    let sets = PROTECTED_SETS.lock().unwrap_or_else(|e| e.into_inner());
+    std::sync::Mutex::new(sets.iter().filter_map(std::sync::Weak::upgrade)
+        .flat_map(|set| set.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect::<Vec<_>>()).collect())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeleteReason {
     Empty(String),
@@ -2110,7 +2127,7 @@ impl Client {
 
     /// Build the Email/set create object for a message.
     fn build_email(&self, o: &Outgoing, ident: &Value, mailbox: &str, draft: bool) -> R<Value> {
-        let Some(id) = o.replaces_draft.as_deref().filter(|_| !o.inline.is_empty()) else {
+        let Some(id) = o.replaces_draft.as_deref().filter(|_| !o.inline.is_empty() && !o.reviewed_blobs) else {
             return build_email_object(o, ident, mailbox, draft, &self.username);
         };
         // An extracted MIME blob can be tied to the email that held it. The
@@ -3598,6 +3615,12 @@ pub struct Outgoing {
     pub missing_files: Vec<(String, usize)>,
     /// Signature lines in a saved draft, carried only in the draft header.
     pub draft_signature: Option<(usize, usize)>,
+    /// The assistant's reviewed message: its blob ids are the ones the user approved, so
+    /// `build_email` never swaps an inline image for a saved draft's part.
+    pub(crate) reviewed_blobs: bool,
+    /// `replaces_draft` is a draft an assistant revision replaces, not this composer's own
+    /// draft: crash recovery does not adopt it (`recovery::Entry::from_outgoing`).
+    pub(crate) assistant_revision: bool,
 }
 
 /// One MIME part per CID, even if multiple body images refer to it.
