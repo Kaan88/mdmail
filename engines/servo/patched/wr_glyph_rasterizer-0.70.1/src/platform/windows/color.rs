@@ -12,18 +12,98 @@
 //!
 //! Every failure returns `None`, and `font.rs` then draws the glyph as before.
 
-use api::{ColorU, FontKey};
+use api::ColorU;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use vello_cpu::peniko::{Blob, FontData};
+use vello_cpu::peniko::{Blob, FontData, WeakBlob};
 
 lazy_static! {
-    /// The font file of each colour font key, read once and shared by the rasterizer threads
-    /// (`None`: it could not be read or parsed).
-    static ref FONT_DATA: Mutex<HashMap<FontKey, Option<FontData>>> = Mutex::new(HashMap::new());
+    /// The bytes of each system font file read for colour glyphs, by path, for every font
+    /// context of every WebRender in the process. A FontKey is only unique within one WebRender,
+    /// and each Servo WebView has its own, so the path is the key. The map holds the bytes
+    /// weakly: the `ColorFont`s of the font faces that use a file hold them, and they are freed
+    /// when the last of those faces is dropped.
+    static ref FONT_FILES: Mutex<HashMap<PathBuf, WeakBlob<u8>>> = Mutex::new(HashMap::new());
+}
+
+/// Largest font size, in device pixels, drawn here; a larger one takes the DirectWrite path.
+/// WebRender rasterizes at most at `FONT_SIZE_LIMIT` (320) and scales above that.
+pub const MAX_SIZE: f32 = 512.0;
+/// Largest canvas side, in pixels (4 MB of RGBA at most).
+pub const MAX_CANVAS: u16 = 1024;
+
+/// Where a font face's colour glyphs come from, and their font data once a glyph has asked for
+/// it. Each `FontFace` in `font.rs` holds one.
+pub struct ColorFont {
+    source: Source,
+    index: u32,
+    /// `None`: not loaded yet; `Some(None)`: the font could not be read or parsed.
+    data: Option<Option<FontData>>,
+}
+
+enum Source {
+    /// A system font file, shared through `FONT_FILES`.
+    Native(PathBuf),
+    /// A web font: the bytes WebRender already holds for it (no copy).
+    Raw(Arc<Vec<u8>>),
+    /// Nothing to draw colour glyphs from (the Arial stand-in for a font that failed to load).
+    Nothing,
+}
+
+impl ColorFont {
+    pub fn native(path: &Path, index: u32) -> Self {
+        ColorFont { source: Source::Native(path.to_path_buf()), index, data: None }
+    }
+
+    pub fn raw(bytes: Arc<Vec<u8>>, index: u32) -> Self {
+        ColorFont { source: Source::Raw(bytes), index, data: None }
+    }
+
+    pub fn nothing() -> Self {
+        ColorFont { source: Source::Nothing, index: 0, data: None }
+    }
+
+    /// The font data, read the first time a glyph asks for it.
+    pub fn data(&mut self) -> Option<&FontData> {
+        if self.data.is_none() {
+            let blob = match &self.source {
+                Source::Native(path) => native_file(path),
+                Source::Raw(bytes) => Some(Blob::new(bytes.clone())),
+                Source::Nothing => None,
+            };
+            let index = self.index;
+            let parsed = blob.filter(|b| FontRef::from_index(b.data(), index).is_ok());
+            self.data = Some(parsed.map(|b| FontData::new(b, index)));
+        }
+        self.data.as_ref().and_then(Option::as_ref)
+    }
+}
+
+/// The bytes of a system font file: shared if any font face still holds them, read otherwise.
+fn native_file(path: &Path) -> Option<Blob<u8>> {
+    if let Some(blob) = FONT_FILES.lock().ok()?.get(path).and_then(WeakBlob::upgrade) {
+        return Some(blob);
+    }
+    // read without the lock, so other rasterizer threads are not held up by the disk
+    let blob = Blob::new(Arc::new(std::fs::read(path).ok()?));
+    let mut files = FONT_FILES.lock().ok()?;
+    if let Some(other) = files.get(path).and_then(WeakBlob::upgrade) {
+        // another thread read it meanwhile: share that copy and drop this one
+        return Some(other);
+    }
+    files.retain(|_, weak| weak.upgrade().is_some());
+    files.insert(path.to_path_buf(), blob.downgrade());
+    Some(blob)
+}
+
+/// How many system font files are held for colour glyphs: one per file however many font
+/// contexts and WebRenders use it, none once all their font faces are dropped.
+pub fn font_files_held() -> usize {
+    FONT_FILES.lock().map(|files| files.values().filter(|weak| weak.upgrade().is_some()).count()).unwrap_or(0)
 }
 
 /// A colour glyph: `left`/`top` place its top-left pixel relative to the pen position (x to the
@@ -36,35 +116,47 @@ pub struct ColorGlyph {
     pub bgra: Vec<u8>,
 }
 
-/// The font data of `key`, read from `file` the first time.
-pub fn font_data(key: FontKey, file: &dwrote::FontFile, index: u32) -> Option<FontData> {
-    let mut fonts = FONT_DATA.lock().ok()?;
-    fonts
-        .entry(key)
-        .or_insert_with(|| {
-            let bytes = file.font_file_bytes().ok()?;
-            FontRef::from_index(&bytes, index).ok()?;
-            Some(FontData::new(Blob::new(Arc::new(bytes)), index))
-        })
-        .clone()
-}
-
-/// Drops the font data of a deleted font key.
-pub fn forget(key: &FontKey) {
-    if let Ok(mut fonts) = FONT_DATA.lock() {
-        fonts.remove(key);
-    }
-}
-
 /// Draws `glyph` at `size` pixels per em if the font defines it in colour. `color` is the text
-/// colour, used by layers that ask for the foreground colour. `padding` transparent pixels are
-/// added around it.
+/// colour, used by layers that ask for the foreground colour; its alpha is not used here, as
+/// WebRender applies it to the drawn glyph. `padding` transparent pixels are added around it.
 pub fn rasterize(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> Option<ColorGlyph> {
     catch_unwind(AssertUnwindSafe(|| draw(font, glyph, size, color, padding))).ok().flatten()
 }
 
+/// The canvas a colour glyph is drawn on: `width` x `height` pixels, the pen at (`pen_x`,
+/// `pen_y`) from the top left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Canvas {
+    pub width: u16,
+    pub height: u16,
+    pub pen_x: f32,
+    pub pen_y: f32,
+}
+
+/// A generous canvas around the pen for a glyph at `size` pixels per em, from the font's ascent
+/// and descent (negative below the baseline) and the glyph's advance, all in pixels. These come
+/// from the font, which may be a hostile web font (a tiny unitsPerEm with huge metrics), so each
+/// is clamped to a modest multiple of `size`, and a size or canvas over the limits gives `None`
+/// (the glyph then takes the DirectWrite path).
+pub fn canvas(size: f32, ascent: f32, descent: f32, advance: Option<f32>) -> Option<Canvas> {
+    if !(size >= 1.0 && size <= MAX_SIZE) {
+        return None;
+    }
+    let or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let advance = or(advance.unwrap_or(size), size).clamp(size, 3.0 * size);
+    let ascent = or(ascent, size).clamp(size, 2.0 * size).ceil();
+    let descent = or(-descent, 0.0).clamp(size * 0.3, size).ceil();
+    let margin = (size * 0.5).ceil();
+    let width = (advance + 2.0 * margin).ceil();
+    let height = ascent + descent + 2.0 * margin;
+    if !(width <= MAX_CANVAS as f32 && height <= MAX_CANVAS as f32) {
+        return None;
+    }
+    Some(Canvas { width: width as u16, height: height as u16, pen_x: margin, pen_y: ascent + margin })
+}
+
 fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> Option<ColorGlyph> {
-    if !(size >= 1.0 && size <= 2048.0) {
+    if !(size >= 1.0 && size <= MAX_SIZE) {
         return None;
     }
     let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
@@ -77,21 +169,8 @@ fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> 
 
     // a generous canvas around the pen, trimmed to the drawn pixels below
     let metrics = font_ref.metrics(Size::new(size), LocationRef::default());
-    let advance = font_ref
-        .glyph_metrics(Size::new(size), LocationRef::default())
-        .advance_width(gid)
-        .unwrap_or(size)
-        .max(size);
-    let margin = (size * 0.5).ceil();
-    let ascent = metrics.ascent.max(size).ceil();
-    let descent = (-metrics.descent).max(size * 0.3).ceil();
-    let (pen_x, pen_y) = (margin, ascent + margin);
-    let width = (advance + 2.0 * margin).ceil();
-    let height = (ascent + descent + 2.0 * margin).ceil();
-    if width > 8192.0 || height > 8192.0 {
-        return None;
-    }
-    let (width, height) = (width as u16, height as u16);
+    let advance = font_ref.glyph_metrics(Size::new(size), LocationRef::default()).advance_width(gid);
+    let Canvas { width, height, pen_x, pen_y } = canvas(size, metrics.ascent, metrics.descent, advance)?;
 
     let mut ctx = vello_cpu::RenderContext::new_with(
         width,
@@ -102,7 +181,8 @@ fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> 
         },
     );
     let mut resources = vello_cpu::Resources::new();
-    ctx.set_paint(vello_cpu::color::AlphaColor::<vello_cpu::color::Srgb>::from_rgba8(color.r, color.g, color.b, color.a));
+    // opaque: WebRender applies the text colour's alpha to the whole glyph
+    ctx.set_paint(vello_cpu::color::AlphaColor::<vello_cpu::color::Srgb>::from_rgba8(color.r, color.g, color.b, 255));
     ctx.glyph_run(&mut resources, font)
         .font_size(size)
         .hint(false)
@@ -113,12 +193,8 @@ fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> 
 
     // trim to the drawn pixels
     let rgba = pixmap.data_as_u8_slice();
-    let (w, h) = (width as usize, height as usize);
-    let alpha = |x: usize, y: usize| rgba[(y * w + x) * 4 + 3];
-    let rows: Vec<usize> = (0..h).filter(|&y| (0..w).any(|x| alpha(x, y) != 0)).collect();
-    let (&y0, &y1) = (rows.first()?, rows.last()?);
-    let x0 = (0..w).find(|&x| (y0..=y1).any(|y| alpha(x, y) != 0))?;
-    let x1 = (0..w).rev().find(|&x| (y0..=y1).any(|y| alpha(x, y) != 0))?;
+    let w = width as usize;
+    let (x0, y0, x1, y1) = drawn_bounds(rgba, w)?;
 
     let pad = padding.max(0) as usize;
     let (out_w, out_h) = (x1 - x0 + 1 + 2 * pad, y1 - y0 + 1 + 2 * pad);
@@ -137,4 +213,20 @@ fn draw(font: &FontData, glyph: u32, size: f32, color: ColorU, padding: i32) -> 
         height: out_h as i32,
         bgra,
     })
+}
+
+/// The inclusive bounds (x0, y0, x1, y1) of the pixels with any alpha in an RGBA image `width`
+/// pixels wide, found in one pass; `None` if nothing is drawn.
+fn drawn_bounds(rgba: &[u8], width: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    for (i, px) in rgba.chunks_exact(4).enumerate() {
+        if px[3] != 0 {
+            let (x, y) = (i % width, i / width);
+            bounds = Some(match bounds {
+                None => (x, y, x, y),
+                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            });
+        }
+    }
+    bounds
 }

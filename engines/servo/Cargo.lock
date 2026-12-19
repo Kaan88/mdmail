@@ -3063,7 +3063,9 @@ dependencies = [
  "rustls",
  "servo",
  "url",
+ "webrender_api",
  "windows",
+ "wr_glyph_rasterizer",
 ]
 
 [[package]]

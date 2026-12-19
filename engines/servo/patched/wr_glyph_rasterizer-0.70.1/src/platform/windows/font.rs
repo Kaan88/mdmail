@@ -69,6 +69,8 @@ struct FontFace {
     file: dwrote::FontFile,
     index: u32,
     face: dwrote::FontFace,
+    // mdmail patch: colour glyphs (the font's bytes, loaded on first use)
+    color: super::color::ColorFont,
 }
 
 pub struct FontContext {
@@ -161,7 +163,8 @@ impl FontContext {
                 if let Ok(mut files) = face.files() {
                     if let Some(file) = files.pop() {
                         let index = face.get_index();
-                        self.fonts.insert(*font_key, FontFace { cached: None, file, index, face });
+                        let color = super::color::ColorFont::nothing();
+                        self.fonts.insert(*font_key, FontFace { cached: None, file, index, face, color });
                     }
                 }
             }
@@ -173,9 +176,11 @@ impl FontContext {
             return;
         }
 
+        // mdmail patch: colour glyphs (shares the bytes DirectWrite holds)
+        let color = super::color::ColorFont::raw(data.clone(), index);
         if let Some(file) = dwrote::FontFile::new_from_buffer(data) {
             if let Ok(face) = file.create_face(index, dwrote::DWRITE_FONT_SIMULATIONS_NONE) {
-                self.fonts.insert(*font_key, FontFace { cached: None, file, index, face });
+                self.fonts.insert(*font_key, FontFace { cached: None, file, index, face, color });
                 return;
             }
         }
@@ -199,13 +204,15 @@ impl FontContext {
         }
 
         let index = font_handle.index;
+        // mdmail patch: colour glyphs (the file is read once per process, see color.rs)
+        let color = super::color::ColorFont::native(&font_handle.path, index);
         let mut cache = FONT_CACHE.lock().unwrap();
         // Check to see if the font is already in the cache. If so, reuse it.
         if let Some(font) = cache.get(font_handle.path.as_path()) {
             if let Ok(face) = font.file.create_face(index, dwrote::DWRITE_FONT_SIMULATIONS_NONE) {
                 self.fonts.insert(
                     *font_key,
-                    FontFace { cached: Some(font.key.clone()), file: font.file.clone(), index, face },
+                    FontFace { cached: Some(font.key.clone()), file: font.file.clone(), index, face, color },
                 );
                 return;
             }
@@ -216,7 +223,7 @@ impl FontContext {
                 let key: CachedFontKey = font_handle.path.into();
                 self.fonts.insert(
                     *font_key,
-                    FontFace { cached: Some(key.clone()), file: file.clone(), index, face },
+                    FontFace { cached: Some(key.clone()), file: file.clone(), index, face, color },
                 );
                 cache.insert(CachedFont { key, file });
                 return;
@@ -229,8 +236,6 @@ impl FontContext {
     }
 
     pub fn delete_font(&mut self, font_key: &FontKey) {
-        // mdmail patch: colour glyphs
-        super::color::forget(font_key);
         if let Some(face) = self.fonts.remove(font_key) {
             self.variations.retain(|k, _| k.0 != *font_key);
             // Check if this was a cached font.
@@ -513,6 +518,14 @@ impl FontContext {
     }
 
     pub fn prepare_font(font: &mut FontInstance) {
+        // mdmail patch: colour glyphs. As on macOS, a bitmap (colour) font keeps the text colour
+        // as it is, for COLR layers drawn in the foreground colour, and has no subpixel
+        // positions. Its render mode stays, so it stays a bitmap font and its DirectWrite path
+        // stays antialiased.
+        if is_bitmap_font(font) {
+            font.disable_subpixel_position();
+            return;
+        }
         match font.render_mode {
             FontRenderMode::Mono => {
                 // In mono mode the color of the font is irrelevant.
@@ -526,6 +539,16 @@ impl FontContext {
             FontRenderMode::Subpixel => {
                 font.color = font.color.quantize();
             }
+        }
+    }
+
+    // mdmail patch: colour glyphs. The colour `prepare_font` gives a font that is not a bitmap
+    // font, which the DirectWrite path of a bitmap font still blends its coverage with.
+    fn coverage_color(font: &FontInstance) -> ColorU {
+        match font.render_mode {
+            FontRenderMode::Mono => ColorU::new(255, 255, 255, 255),
+            FontRenderMode::Alpha => font.color.luminance_color().quantize(),
+            FontRenderMode::Subpixel => font.color.quantize(),
         }
     }
 
@@ -586,10 +609,9 @@ impl FontContext {
         size: f32,
         y_scale: f64,
     ) -> Option<RasterizedGlyph> {
-        let face = self.fonts.get(&font.font_key)?;
-        let data = super::color::font_data(font.font_key, &face.file, face.index)?;
+        let data = self.fonts.get_mut(&font.font_key)?.color.data()?;
         let padding = if font.use_texture_padding() { 1 } else { 0 };
-        let glyph = super::color::rasterize(&data, key.index(), size, font.color, padding)?;
+        let glyph = super::color::rasterize(data, key.index(), size, font.color, padding)?;
         Some(RasterizedGlyph {
             left: glyph.left as f32,
             top: glyph.top as f32,
@@ -665,10 +687,12 @@ impl FontContext {
                     gamma as f32 / 100.0,
                     gamma as f32 / 100.0,
                 ));
+        // mdmail patch: colour glyphs. `prepare_font` leaves a bitmap font's colour as it is.
+        let color = if bitmaps { Self::coverage_color(font) } else { font.color };
         if is_subpixel {
-            gamma_lut.preblend_scaled(&mut bgra_pixels, font.color, cleartype_level);
+            gamma_lut.preblend_scaled(&mut bgra_pixels, color, cleartype_level);
         } else {
-            gamma_lut.preblend(&mut bgra_pixels, font.color);
+            gamma_lut.preblend(&mut bgra_pixels, color);
         }
 
         let format = if bitmaps {

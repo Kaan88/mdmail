@@ -77,11 +77,7 @@ html,body{margin:0;background:#fff;color:#000;font:48px/100px sans-serif}div{hei
         "the page loads and paints"
     );
     // let any later frame (fonts loaded on first use) land
-    let settle = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < settle {
-        unsafe { (api.spin)() };
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    settle(api, 500);
 
     let mut frame = abi::Frame::EMPTY;
     assert!(unsafe { (api.frame)(view, &mut frame) });
@@ -93,18 +89,68 @@ html,body{margin:0;background:#fff;color:#000;font:48px/100px sans-serif}div{hei
 
     let emoji = colour_areas(&px, frame.stride, (0, 0, w, 100));
     let text = colour_areas(&px, frame.stride, (0, 100, w, 200));
-    let dark = (0..100u32).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| px[(y * frame.stride + x * 4) as usize + 1] < 200).count();
-    eprintln!("emoji row: {emoji} pixels in colour areas, {dark} drawn pixels; text row: {text} pixels in colour areas");
+    let row = (0..100u32).flat_map(|y| (0..w).map(move |x| (x, y)));
+    let at = |(x, y): (u32, u32)| &px[(y * frame.stride + x * 4) as usize..][..4];
+    let dark = row.clone().filter(|&p| at(p)[1] < 200).count();
+    // BGRA: yellow faces, skin tone and the red heart are warm (red well above blue); a swapped
+    // channel order would draw them blue
+    let warm = row.clone().filter(|&p| at(p)[2] as i32 > at(p)[0] as i32 + 60).count();
+    let cool = row.filter(|&p| at(p)[0] as i32 > at(p)[2] as i32 + 60).count();
+    eprintln!(
+        "emoji row: {emoji} pixels in colour areas, {dark} drawn pixels, {warm} warm, {cool} cool; text row: {text} pixels in colour areas"
+    );
     assert!(dark > 2000, "the emoji row is drawn at all ({dark} drawn pixels)");
     // the colour emoji font is part of Windows; Linux and macOS depend on the installed fonts
     #[cfg(windows)]
     {
         assert!(emoji > 1000, "Segoe UI Emoji is drawn in colour ({emoji} pixels in colour areas)");
         assert!(text < 100, "plain text stays one colour ({text} pixels in colour areas)");
+        assert!(warm > 1000 && cool < warm / 4, "the emoji are warm colours ({warm} warm, {cool} cool pixels)");
     }
 
+    // Each load makes a new WebView, with its own WebRender, and the reader opens and drops views
+    // as cards scroll: Segoe UI Emoji is read once for all of them, and freed with the last.
+    #[cfg(windows)]
+    {
+        use wr_glyph_rasterizer::platform::windows::color::font_files_held;
+        assert_eq!(font_files_held(), 1, "Segoe UI Emoji is held once");
+        for round in 0..6 {
+            EVENTS.with(|e| e.borrow_mut().clear());
+            let other = unsafe { (api.view_new)(w, h, 1.0) };
+            assert_ne!(other, 0);
+            unsafe { (api.load)(view, page.as_ptr(), page.len()) };
+            unsafe { (api.load)(other, page.as_ptr(), page.len()) };
+            assert!(
+                spin(api, Duration::from_secs(60), |e| e.iter().filter(|&&k| k == abi::EV_LOADED).count() >= 2
+                    && e.contains(&abi::EV_FRAME)),
+                "both pages load (round {round})"
+            );
+            settle(api, 300);
+            let held = font_files_held();
+            unsafe { (api.view_drop)(other) };
+            eprintln!("round {round}: {held} font files held with two views");
+            assert_eq!(held, 1, "still one copy (round {round})");
+        }
+        unsafe { (api.view_drop)(view) };
+        let start = Instant::now();
+        while font_files_held() != 0 && start.elapsed() < Duration::from_secs(10) {
+            settle(api, 50);
+        }
+        eprintln!("after the last view: {} font files held", font_files_held());
+        assert_eq!(font_files_held(), 0, "freed with the last view");
+    }
+    #[cfg(not(windows))]
     unsafe { (api.view_drop)(view) };
     unsafe { (api.stop)() };
+}
+
+/// Spins Servo for `ms` milliseconds.
+fn settle(api: &abi::Api, ms: u64) {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        unsafe { (api.spin)() };
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A BGRA frame as an RGB PNG with stored (uncompressed) deflate blocks.
