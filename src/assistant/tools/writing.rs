@@ -759,8 +759,8 @@ enum Earlier { None, Checking, Unconfirmed(String) }
 fn earlier_send(t: &Target, scope: &str) -> Result<Earlier, String> {
     use crate::mail_operations::{Operation, Phase};
     let probe = jmap::Outgoing { operation_scope: Some(scope.to_owned()), ..Default::default() };
-    let op = Operation::open(&t.client, "send", &probe, None)
-        .map_err(|_| "This message is being sent right now. Wait for that send to finish.".to_string())?;
+    // a send of it in progress right now (or an unreadable entry): the send looks it up first
+    let Ok(op) = Operation::open(&t.client, "send", &probe, None) else { return Ok(Earlier::Checking) };
     Ok(match op.phase {
         Some(Phase::Submit(_)) if op.unconfirmed => Earlier::Unconfirmed(op.message_id.clone()),
         Some(Phase::Submit(_) | Phase::Create) => Earlier::Checking,
