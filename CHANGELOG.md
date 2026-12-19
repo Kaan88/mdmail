@@ -9,7 +9,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 Cells copied from Excel paste as a table in the composer.
 
-- Composer: cells copied from Excel now paste as a table in the formatted editor, as cells from other spreadsheets do. Excel's copy starts at the table's column widths, which mdmail didn't recognise, so every cell became a paragraph of its own.
+- Composer: cells copied from Excel now paste as a table in the formatted editor, as cells from other spreadsheets do. Excel's copy starts at the table's column widths, which mdmail didn't recognise, so each row became a line of text. One row or one column copied from Excel becomes a table too; a single value still goes into the line you are writing.
 
 ## 0.19.0 — 2026-12-20
 

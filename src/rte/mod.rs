@@ -611,13 +611,18 @@ pub fn copy(cut: bool) -> bool {
 }
 
 /// Strip the CF_HTML header and keep the copied fragment.
-pub fn clipboard_fragment(h: &str) -> String {
+#[cfg(test)]
+pub fn clipboard_fragment(h: &str) -> String { clipboard_source(h).0 }
+
+/// The copied fragment without its CF_HTML header, and whether it is a range of spreadsheet cells
+/// (`orphan_cells`: no web page's or Word's copy starts inside a table).
+pub fn clipboard_source(h: &str) -> (String, bool) {
     let fragment = match (h.find("<!--StartFragment-->"), h.find("<!--EndFragment-->")) {
         (Some(a), Some(b)) if a < b => &h[a + 20..b],
         _ if h.starts_with("Version:") => h.find('<').map_or(h, |p| &h[p..]),
         _ => h,
     };
-    orphan_cells(fragment).unwrap_or_else(|| fragment.to_string())
+    orphan_cells(fragment).map_or_else(|| (fragment.to_string(), false), |table| (table, true))
 }
 
 /// Excel opens its fragment inside the table, so the fragment (all Windows hands over) starts
@@ -628,7 +633,12 @@ fn orphan_cells(fragment: &str) -> Option<String> {
     static FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(colgroup|col|thead|tbody|tfoot|tr|td|th)[\s>/]").unwrap()
     });
+    // the row of no height Excel may add at the end to carry the column widths: not a copied row
+    static WIDTHS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<!\[if supportMisalignedColumns\]>.*?<!\[endif\]>").unwrap()
+    });
     let first = FIRST.captures(fragment)?;
+    let fragment = WIDTHS.replace_all(fragment, "");
     if matches!(first[1].to_ascii_lowercase().as_str(), "td" | "th") {
         Some(format!("<table><tr>{fragment}</table>"))
     } else {
