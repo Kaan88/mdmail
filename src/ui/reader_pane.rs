@@ -1984,15 +1984,32 @@ pub fn fold_text(text: &str) -> Option<usize> {
 /// element, so it needs no script): Gmail's `gmail_quote`, a `blockquote type="cite"` (Apple,
 /// Thunderbird, with its attribution above it) and Outlook's `divRplyFwdMsg` block with what
 /// follows it. A forward is left as it is, and so is a message with nothing before its quote.
-/// `html` is the sanitised body.
+/// `html` is the sanitised body. Open, the toggle reads "Hide quoted text" (as the card pill,
+/// `quote_pill`, does) and a second click folds the quote again; its label follows the
+/// `details` element's `open` state through `QUOTE_FOLD_CSS`, which the reader page carries in
+/// its head (main.rs `page`, the one page both engines show), so it still needs no script.
 pub fn fold_html(html: &str) -> String {
     match fold_range(html) {
-        Some((a, b)) => format!(
-            "{}<details style=\"margin:10px 0\"><summary aria-label=\"Show quoted text\" title=\"Show quoted text\" style=\"display:inline-block;cursor:pointer;padding:0 10px;line-height:18px;border-radius:10px;opacity:.7;font-size:12px;user-select:none\">\u{2022}\u{2022}\u{2022}  Show quoted text</summary>{}</details>{}",
-            &html[..a], &html[a..b], &html[b..]),
+        Some((a, b)) => format!("{}<details class=\"mdq-fold\" style=\"margin:10px 0\">{QUOTE_SUMMARY}{}</details>{}", &html[..a], &html[a..b], &html[b..]),
         None => html.to_string(),
     }
 }
+
+/// The fold's toggle: "•••  Show quoted text" closed, "•••  Hide quoted text" open; the dots are
+/// hidden from screen readers. The hidden label is `display:none`, so the accessible name is the
+/// visible one, and `summary` reports its expanded state itself. Nothing here may name a colour,
+/// a background or a stylesheet: main.rs `html_uncolored` and `full_bleed` read the body, and a
+/// folded reply must be classed as the same reply unfolded.
+const QUOTE_SUMMARY: &str = "<summary style=\"display:inline-block;cursor:pointer;padding:0 10px;line-height:18px;border-radius:10px;opacity:.7;font-size:12px;user-select:none\">\
+<span class=\"mdq-show\"><span aria-hidden=\"true\">\u{2022}\u{2022}\u{2022}  </span>Show quoted text</span>\
+<span class=\"mdq-hide\"><span aria-hidden=\"true\">\u{2022}\u{2022}\u{2022}  </span>Hide quoted text</span></summary>";
+
+/// The fold toggle's page CSS (main.rs `page` puts it in the head, after the accessibility CSS):
+/// one label per state, no disclosure marker, and a hover fill standing in for the card pill's
+/// (a neutral tint, as the mail's own background can be any colour).
+pub const QUOTE_FOLD_CSS: &str = "details.mdq-fold>summary::-webkit-details-marker{display:none}\
+details.mdq-fold>summary:hover{opacity:1!important;background:rgba(128,128,128,.18)!important}\
+details.mdq-fold[open]>summary>.mdq-show,details.mdq-fold:not([open])>summary>.mdq-hide{display:none!important}";
 
 /// The byte range `fold_html` folds.
 fn fold_range(html: &str) -> Option<(usize, usize)> {
@@ -2019,21 +2036,23 @@ fn fold_range(html: &str) -> Option<(usize, usize)> {
             }
         }
     }
-    // Outlook: the header block and everything after it (the rule above it goes too)
-    if let Some(a) = lower.find("<div id=\"divrplyfwdmsg\"") {
-        let mut s = a;
-        let before = lower[..a].trim_end();
-        if let Some(h) = before.rfind("<hr") { if before.len() - h < 240 && !before[h..].contains("</") { s = h; } }
-        let e = lower[a..].find("</body").map_or(html.len(), |x| a + x);
-        consider(s, e);
+    // Outlook: the header block and everything after it (the rule above it and an empty
+    // `appendonsend` div go too). A divRplyFwdMsg that does not open with a header block holds
+    // the sender's own text, not a quote, and is left alone (a header further in is found below).
+    if let Some((a, _)) = lower.match_indices("<div id=\"divrplyfwdmsg\"").find(|&(a, _)| opens_with_header(&lower, a)) {
+        let s = rule_start(&lower, a);
+        consider(s, fold_end(&lower, s));
     }
-    // Outlook without the id: a "From: ... Sent: ..." block in bold, and the rest after it
+    // Outlook without the id: a "From: ... Sent: ..." block in bold, and the rest after it, from
+    // the rule or the bordered div (Outlook's `border-top` separator) the block opens
     if let Some(f) = ["<b>from:</b>", "<b>from: </b>", "<strong>from:</strong>", "<b>from:"].iter().filter_map(|k| lower.find(k)).min() {
-        let near = &lower[f..(f + 900).min(lower.len())];
+        let mut near_end = (f + 900).min(lower.len());
+        while !lower.is_char_boundary(near_end) { near_end -= 1; }
+        let near = &lower[f..near_end];
         if near.contains("sent:") && (near.contains("subject:") || near.contains("to:")) {
             let s = lower[..f].rfind("<p").into_iter().chain(lower[..f].rfind("<div")).max().filter(|&o| f - o < 300).unwrap_or(f);
-            let s = lower[..s].trim_end().strip_suffix("<hr").map_or(s, |x| x.len());
-            consider(s, lower[f..].find("</body").map_or(html.len(), |x| f + x));
+            let s = rule_start(&lower, wrapper_start(&lower, s));
+            consider(s, fold_end(&lower, s));
         }
     }
     let (a, b) = best?;
@@ -2042,12 +2061,126 @@ fn fold_range(html: &str) -> Option<(usize, usize)> {
     while !lower.is_char_boundary(cut) { cut -= 1; }
     let head = &lower[a..cut];
     if head.contains("forwarded message") || head.contains("begin forwarded") { return None; }
-    let mut visible = false;
-    let mut in_tag = false;
-    for c in lower[..a].chars() {
-        match c { '<' => in_tag = true, '>' => in_tag = false, c if !in_tag && !c.is_whitespace() => { visible = true; break; } _ => {} }
+    visible_at(&lower, 0, a).is_some().then_some((a, b))
+}
+
+/// Where the first thing a reader sees between `from` and `to` of `lower` (lower-case HTML)
+/// starts: text outside tags, comments and the `head`, `style`, `script` and `title` elements
+/// (whitespace, `&nbsp;` and zero-width characters do not count), or an image.
+fn visible_at(lower: &str, from: usize, to: usize) -> Option<usize> {
+    let mut i = from;
+    'scan: while i < to {
+        let rest = &lower[i..to];
+        if rest.starts_with("<!--") { i += rest.find("-->").map_or(rest.len(), |x| x + 3); continue; }
+        if let Some(tag) = rest.strip_prefix('<') {
+            let named = |t: &str| tag.starts_with(t) && tag[t.len()..].starts_with(['>', ' ', '\t', '\n', '\r', '/']);
+            if named("img") { return Some(i); }
+            if let Some(t) = ["head", "style", "script", "title"].into_iter().find(|t| named(t)) {
+                let close = format!("</{t}");
+                // a head left open ends where the body starts
+                let to_close = rest.find(&close).map(|x| x + close.len());
+                let body = if t == "head" { rest.find("<body") } else { None };
+                i += match (to_close, body) { (Some(c), Some(b)) if b < c => b, (Some(c), _) => c, (None, Some(b)) => b, (None, None) => rest.len() };
+                if body.is_some_and(|b| to_close.is_none_or(|c| b < c)) { continue; }
+            }
+            let rest = &lower[i..to];
+            i += rest.find('>').map_or(rest.len(), |x| x + 1);
+            continue;
+        }
+        for e in ["&nbsp;", "&#160;", "&#xa0;", "&zwnj;", "&zwj;", "&#8203;", "&#x200b;", "&#65279;", "&#xfeff;"] {
+            if rest.starts_with(e) { i += e.len(); continue 'scan; }
+        }
+        let c = rest.chars().next()?;
+        if !c.is_whitespace() && !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}') { return Some(i); }
+        i += c.len_utf8();
     }
-    (visible || lower[..a].contains("<img")).then_some((a, b))
+    None
+}
+
+/// Whether the element opening at `a` of `lower` starts with a mail header block: its first
+/// visible text "From:", or a short label in bold followed by more of them (a translated
+/// "Von: ... Gesendet: ...").
+fn opens_with_header(lower: &str, a: usize) -> bool {
+    let Some(open_end) = lower[a..].find('>').map(|x| a + x + 1) else { return false };
+    let end = element_end(lower, a, "div").unwrap_or(lower.len());
+    let Some(v) = visible_at(lower, open_end, end) else { return false };
+    let text = &lower[v..];
+    if text.starts_with("from:") { return true; }
+    let label = text[..text.find('<').unwrap_or(text.len())].trim_end();
+    let tags = &lower[open_end..v];
+    let bold = tags.contains("<b>") || tags.contains("<b ") || tags.contains("<strong") || tags.contains("font-weight:bold") || tags.contains("font-weight:700") || tags.contains("font-weight: bold") || tags.contains("font-weight: 700");
+    // a translated header has more than one label ("Von:", "Gesendet:", ...)
+    let mut head_end = (v + 1200).min(end);
+    while !lower.is_char_boundary(head_end) { head_end -= 1; }
+    let labels = [":</b>", ": </b>", ":</strong>", ": </strong>", ":</span>", ": </span>"].iter().map(|k| lower[v..head_end].matches(k).count()).sum::<usize>();
+    bold && label.ends_with(':') && label.chars().count() <= 24 && labels >= 2
+}
+
+/// `s`, or the start of the rule (`<hr>`) right above it and of an empty `appendonsend` div above that.
+fn rule_start(lower: &str, mut s: usize) -> usize {
+    let before = lower[..s].trim_end();
+    if let Some(h) = before.rfind("<hr") { if before.len() - h < 240 && !before[h..].contains("</") && visible_at(lower, h, s).is_none() { s = h; } }
+    if let Some(x) = lower[..s].trim_end().strip_suffix("<div id=\"appendonsend\"></div>") { s = x.len(); }
+    s
+}
+
+/// Where a fold that starts at `s` of `lower` ends: at the close tag of the element `s` sits in
+/// (a `divRplyFwdMsg`, Word's `WordSection1`, the body), so the fold holds whole elements and
+/// its `details` is not closed early by the wrapper's close tag. A stray close tag of an inline
+/// element (`</font>`, `</b>`, `</p>` in Word's markup) does not end it, nor does a misnested
+/// one (only containers are tracked); the raw text of a
+/// `style` or `script` is skipped whole.
+fn fold_end(lower: &str, s: usize) -> usize {
+    const VOID: [&str; 15] = ["br", "hr", "img", "meta", "link", "input", "wbr", "col", "area", "base", "source", "track", "embed", "param", "frame"];
+    const CONTAINER: [&str; 23] = ["body", "html", "div", "td", "th", "tr", "tbody", "thead", "tfoot", "table", "blockquote", "section", "article", "main", "center", "li", "ul", "ol", "header", "footer", "aside", "nav", "figure"];
+    let mut open: Vec<&str> = Vec::new();
+    let mut i = s;
+    while let Some(x) = lower[i..].find('<') {
+        let at = i + x;
+        let rest = &lower[at..];
+        if rest.starts_with("<!--") { i = at + rest.find("-->").map_or(rest.len(), |y| y + 3); continue; }
+        let Some(gt) = rest.find('>') else { break };
+        let tag = &rest[1..gt];
+        i = at + gt + 1;
+        let (closing, body) = match tag.strip_prefix('/') { Some(b) => (true, b), None => (false, tag) };
+        let name = body.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+        if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) { continue; }
+        if closing {
+            // only containers are tracked: an inline close tag, stray or misnested
+            // (`<font><div>..</font>..</div>`), neither ends the fold nor drops a container
+            if !CONTAINER.contains(&name) { continue; }
+            match open.iter().rposition(|&o| o == name) {
+                Some(k) => open.truncate(k),
+                // the close tag of the container the fold starts in
+                None => return at,
+            }
+        } else if !VOID.contains(&name) && !tag.ends_with('/') {
+            if matches!(name, "script" | "style") {
+                // past its close tag; one left open runs to the end
+                let close = format!("</{name}");
+                match lower[i..].find(&close).and_then(|y| lower[i + y..].find('>').map(|z| i + y + z + 1)) {
+                    Some(e) => i = e,
+                    None => break,
+                }
+                continue;
+            }
+            if CONTAINER.contains(&name) { open.push(name); }
+        }
+    }
+    lower.len()
+}
+
+/// `s`, or the start of the `div`s that open right before it with nothing between (Outlook's
+/// `border-top` separator around its header block), so a fold from there is balanced.
+fn wrapper_start(lower: &str, mut s: usize) -> usize {
+    for _ in 0..4 {
+        let before = lower[..s].trim_end();
+        let Some(o) = before.strip_suffix('>').and_then(|b| b.rfind('<')) else { break };
+        let tag = &before[o..];
+        if !(tag.starts_with("<div") && tag[4..].starts_with(['>', ' ', '\t', '\n', '\r'])) { break; }
+        s = o;
+    }
+    s
 }
 
 /// The end of the element that opens at `start` (a `tag`), after its matching close tag.
@@ -4287,6 +4420,115 @@ mod tests {
         let only = "<div class=\"gmail_quote\"><blockquote type=\"cite\">q</blockquote></div>";
         assert_eq!(fold_html(only), only);
         assert_eq!(fold_html("<p>plain</p>"), "<p>plain</p>");
+    }
+
+    /// The HTML fold's toggle shows its state: "Show quoted text" closed, "Hide quoted text" open
+    /// (the card pill's wording), switched by the `details` element's own `open`, so a second
+    /// click folds the quote again; the static label no longer names it whatever its state.
+    #[test]
+    fn the_html_fold_toggle_reads_hide_when_open() {
+        let f = fold_html("<p>Yes</p><div>On Mon, Ada wrote:</div><blockquote type=\"cite\"><p>q</p></blockquote>");
+        assert!(f.contains("<details class=\"mdq-fold\""), "{f}");
+        assert!(!f.contains("<details open") && !f.contains("aria-label=\"Show quoted text\""), "starts folded, no fixed name: {f}");
+        let summary = &f[f.find("<summary").unwrap()..f.find("</summary>").unwrap()];
+        // the dots are not read out; each state has its own label
+        let dots = "<span aria-hidden=\"true\">\u{2022}\u{2022}\u{2022}  </span>";
+        assert!(summary.contains(&format!("<span class=\"mdq-show\">{dots}Show quoted text</span>")), "{summary}");
+        assert!(summary.contains(&format!("<span class=\"mdq-hide\">{dots}Hide quoted text</span>")), "{summary}");
+        // closed shows only "Show", open only "Hide" (the page's CSS, main.rs `page`)
+        assert!(QUOTE_FOLD_CSS.contains("details.mdq-fold[open]>summary>.mdq-show"));
+        assert!(QUOTE_FOLD_CSS.contains("details.mdq-fold:not([open])>summary>.mdq-hide{display:none"));
+        assert!(QUOTE_FOLD_CSS.contains("summary:hover{"), "the toggle answers the pointer");
+        // the body gets no stylesheet, colour or background (main.rs classes the body by them)
+        let markup = f.to_ascii_lowercase();
+        assert!(["<style", "color", "background", "<font", "<svg", "<body"].iter().all(|k| !markup.contains(k)), "{markup}");
+        assert_eq!(f.matches("<details").count(), 1);
+    }
+
+    /// Outlook's own markup (made-up bodies): its head style is not text, a divRplyFwdMsg that holds
+    /// the sender's text is not a quote, and a reply folds only its history, from the rule, the
+    /// `appendonsend` div or the `border-top` separator.
+    #[test]
+    fn outlook_new_text_never_folds() {
+        // the folded part holds whole elements: no wrapper's close tag ends the details early
+        let balanced = |f: &str| {
+            let folded = &f[f.find("</summary>").expect(f)..f.find("</details>").expect(f)];
+            assert_eq!(folded.matches("<div").count(), folded.matches("</div").count(), "{f}");
+            assert_eq!(folded.matches("<p").count() - folded.matches("<pre").count(), folded.matches("</p>").count(), "{f}");
+        };
+        let head = "<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"><style type=\"text/css\" style=\"display:none;\"> P {margin-top:0;margin-bottom:0;} </style><title>x</title></head>";
+        // the whole message inside divRplyFwdMsg, no header block: nothing folds
+        let own = format!("{head}<body dir=\"ltr\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><div style=\"font-family:Calibri\">Hello both, the figures are attached.</div><div>&nbsp;</div><div><b>Robin Ashgrove:</b> Finance</div></div></body></html>");
+        assert_eq!(fold_html(&own), own);
+        let clean = crate::mailview::sanitize_mail_html_opts(&own, false);
+        assert_eq!(fold_html(&clean), clean, "sanitised: {clean}");
+        assert!(clean.contains("figures are attached"));
+        // only a header block before the quote, the style in the head: nothing folds either
+        let only = format!("{head}<body><!-- note --><div>&nbsp;</div><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri\"><b>From:</b> Ada &lt;ada@example.com&gt;<br><b>Sent:</b> Monday<br><b>Subject:</b> x</font></div><div>old</div></body></html>");
+        assert_eq!(fold_html(&only), only);
+        // Outlook on the web: the reply stays, the rule, appendonsend and history fold
+        let web = format!("{head}<body dir=\"ltr\"><div class=\"elementToProof\">Sounds good.</div><div id=\"appendonsend\"></div><hr style=\"display:inline-block;width:98%\" tabindex=\"-1\"><div id=\"divRplyFwdMsg\" dir=\"ltr\"><font face=\"Calibri, sans-serif\"><b>From:</b> Ada &lt;ada@example.com&gt;<br><b>Sent:</b> Monday, March 2, 2026 3:00 PM<br><b>To:</b> Gus<br><b>Subject:</b> Plan</font><div>&nbsp;</div></div><div>old text</div></body></html>");
+        let f = fold_html(&web);
+        assert!(f.contains("Sounds good.</div><details") && f.contains("</summary><div id=\"appendonsend\">") && f.contains("old text</div></details></body>"), "{f}");
+        let clean = crate::mailview::sanitize_mail_html_opts(&web, false);
+        let f = fold_html(&clean);
+        let (kept, folded) = f.split_once("<details").expect(&f);
+        assert!(kept.contains("Sounds good.") && folded.contains("old text") && folded.contains("From:"), "{f}");
+        // the sender's text in divRplyFwdMsg, a real header further in: only the header on folds
+        let nested = format!("{head}<body><div id=\"divRplyFwdMsg\"><div>See below.</div><div><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> Gus<br><b>Subject:</b> Plan</div><div>old</div></div></body></html>");
+        let f = fold_html(&nested);
+        assert!(f.contains("See below.</div><details") && f.contains("</summary><div><b>From:") && f.contains("old</div></details></div></body>"), "{f}");
+        balanced(&f);
+        // Outlook desktop: the header in a border-top div; the fold opens at that div
+        let desk = format!("{head}<body lang=\"EN-GB\"><div class=\"WordSection1\"><p class=\"MsoNormal\">Will do.<o:p></o:p></p><p class=\"MsoNormal\"><o:p>&nbsp;</o:p></p><div><div style=\"border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm\"><p class=\"MsoNormal\"><b>From:</b> Ada &lt;ada@example.com&gt;<br><b>Sent:</b> 02 March 2026 15:00<br><b>To:</b> Gus<br><b>Subject:</b> Plan<o:p></o:p></p></div></div><p class=\"MsoNormal\">old<o:p></o:p></p></div></body></html>");
+        let f = fold_html(&desk);
+        assert!(f.contains("&nbsp;</o:p></p><details") && f.contains("</summary><div><div style=\"border:none;border-top"), "{f}");
+        assert!(f.contains("old<o:p></o:p></p></details></div></body>"), "{f}");
+        balanced(&f);
+        // a translated header block is a header too
+        let de = format!("{head}<body><div>Passt.</div><hr><div id=\"divRplyFwdMsg\"><b>Von:</b> Ada<br><b>Gesendet:</b> Montag<br><b>Betreff:</b> Plan</div><div>alt</div></body></html>");
+        assert!(fold_html(&de).contains("Passt.</div><details"));
+        // Word's header labels in spans, and a head left open, count too
+        let word = "<html><head><style>p{}</style><body><div>Passt.</div><hr><div id=\"divRplyFwdMsg\"><b><span lang=\"de\">Von:</span></b><span lang=\"de\"> Ada<br><b>Gesendet:</b> Montag</span></div><div>alt</div></body></html>";
+        assert!(fold_html(word).contains("Passt.</div><details"), "{}", fold_html(word));
+        assert_eq!(fold_html("<html><head><style>p{}</style><body><div id=\"divRplyFwdMsg\"><b>From:</b> Ada<br><b>Sent:</b> x</div><div>old</div></body></html>").matches("<details").count(), 0);
+        // the rule above a bold From: block folds with it
+        let rule = format!("{head}<body><p>Thanks</p><hr><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me<br><b>Subject:</b> x</p><p>old</p></body></html>");
+        let f = fold_html(&rule);
+        assert!(f.contains("Thanks</p><details") && f.contains("</summary><hr><p><b>From:") && f.contains("old</p></details></body>"), "{f}");
+        balanced(&f);
+        // a first divRplyFwdMsg with the sender's text, a second with the header
+        let two = format!("{head}<body><div id=\"divRplyFwdMsg\"><div>My text</div></div><hr><div id=\"divRplyFwdMsg\"><b>From:</b> Ada<br><b>Sent:</b> Monday</div><div>old</div></body></html>");
+        let f = fold_html(&two);
+        assert!(f.contains("My text</div></div><details") && f.contains("</summary><hr>"), "{f}");
+        balanced(&f);
+        // a newsletter's style and misnested inline tags in the history stay inside the fold
+        let news = format!("{head}<body><div class=\"WordSection1\"><p>Thanks</p><div style=\"border:none;border-top:solid #E1E1E1 1.0pt\"><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me<br><b>Subject:</b> x</p></div><style>q{{color:red}} div{{}}</style><p><font><b>bold</font></b> text</span></p><p>after style</p><script>if (a</div>) {{}}</script><p>last old</p></div></body></html>");
+        let f = fold_html(&news);
+        let folded = &f[f.find("</summary>").expect(&f)..f.find("</details>").expect(&f)];
+        assert!(folded.contains("q{color:red}") && folded.contains("after style") && folded.contains("last old"), "{f}");
+        assert!(f.contains("last old</p></details></div></body>"), "{f}");
+        assert_eq!(folded.matches("<div").count(), folded.matches("</div").count() - 1, "the script's text holds one: {f}");
+        // several style blocks (one upper case, one with a child selector), a comment holding a
+        // close tag and an inline tag closed inside a div: the fold still ends at the wrapper's close
+        let many = format!("{head}<body><div class=\"WordSection1\"><p>Thanks</p><div style=\"border:none;border-top:solid #E1E1E1 1.0pt\"><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me<br><b>Subject:</b> x</p></div><STYLE>div>p{{margin:0}}</STYLE><style>a>b{{}}</style><!-- </div> --><font><div>misnested</font> still old</div><p>tail old</p></div></body></html>");
+        let f = fold_html(&many);
+        let folded = &f[f.find("</summary>").expect(&f)..f.find("</details>").expect(&f)];
+        assert!(folded.contains("still old</div>") && folded.contains("tail old") && folded.contains("div>p{margin:0}"), "{f}");
+        assert!(f.contains("tail old</p></details></div></body>"), "{f}");
+        // a sender line between the rule and the header stays out of the fold
+        let line = format!("{head}<body><p>Thanks</p><hr>Sent from my desk<br><p><b>From:</b> Ada<br><b>Sent:</b> Monday<br><b>To:</b> me</p><p>old</p></body></html>");
+        let f = fold_html(&line);
+        assert!(f.contains("Sent from my desk<br><details"), "{f}");
+        // a character of more than one byte across the header's look-ahead window: no panic
+        let pre = "<p>Thanks</p><p>";
+        let hdr = "<b>From:</b> Ada<br><b>Sent:</b> Monday<br>";
+        let wide = format!("{pre}{hdr}{}\u{e9}<b>To:</b> me</p><p>old</p>", "a".repeat(899 - hdr.len()));
+        assert!(!wide.is_char_boundary(pre.len() + 900));
+        let _ = fold_html(&wide);
+        let wide = format!("{pre}{hdr}<b>To:</b> me{}\u{e9}</p><p>old</p>", "a".repeat(899 - hdr.len() - 13));
+        assert!(!wide.is_char_boundary(pre.len() + 900));
+        assert!(fold_html(&wide).contains("Thanks</p><details"));
     }
 
     /// A typography change (text size, face, scale, width) is another layout: a selection never

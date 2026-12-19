@@ -377,6 +377,9 @@ pub enum Cmd {
     EditAsNew,
     /// "Create event…": a new calendar event filled in from the open message.
     CreateEvent,
+    /// An attachment in the app's preview (the Files preview, over the reader).
+    PreviewAtt(usize),
+    /// An attachment in the system's app.
     OpenAtt(usize),
     SaveAtt(usize),
     /// The list's Select all (the list head's menu).
@@ -997,7 +1000,7 @@ impl Shell {
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..))
-            && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()
+            && (self.rx.covered || self.popups().any() || self.files_has_preview() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()
                 // layers: the page is never covered, so a dialog over it refuses its links itself
                 || (webview::layers_active() && self.modal_open())) { return; }
         if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
@@ -1179,7 +1182,7 @@ impl Shell {
         self.rx.links.push(format!("asked {url}"));
         self.rx.last = format!("asked: link {host}");
         let msg = self.reader.guard.current().unwrap_or("").to_string();
-        self.rx.risky = Some(RiskyAsk { msg, index: 0, name: host, at: cx.now(), on_open: false, link: Some((url.to_string(), why)) });
+        self.rx.risky = Some(RiskyAsk { msg, att: None, name: host, at: cx.now(), on_open: false, link: Some((url.to_string(), why)) });
         self.timers.arm(Timer::Risky, cx.now());
         cx.request_redraw_all();
     }
@@ -1771,7 +1774,7 @@ impl Shell {
     /// way after one was shown: the layer keeps working at its place instead of being hidden, so
     /// the next message lays out at once when its body lands.
     pub(super) fn page_hold_now(&self) -> bool {
-        let shown = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
+        let shown = self.reader_pages_on();
         shown && self.page_layered() && (self.page_held() || (self.reader.shown == rp::Shown::Loading && self.rx.page_on.is_some()))
     }
 
@@ -1809,7 +1812,7 @@ impl Shell {
         let any_card_non_layered = self.has_non_layered_visible_card();
         if !overlays_needed_for_visible_backends(
             webview::layers_active(),
-            self.view == RailItem::Files,
+            self.view == RailItem::Files || self.files_has_preview(),
             files_non_layered,
             self.view == RailItem::Mail,
             reader_non_layered,
@@ -2012,9 +2015,16 @@ impl Shell {
         { Value::Null }
     }
 
+    /// The open message's page and its conversation's card pages are on screen: Mail with its
+    /// reader, not signing out, and no attachment's preview over them (it covers the reader whole:
+    /// a native page would show through it).
+    pub(super) fn reader_pages_on(&self) -> bool {
+        !self.signing_out && self.reader_shown() && self.view == RailItem::Mail && !self.files_has_preview()
+    }
+
     /// Where the open message's page goes in this frame: None while it is not on screen.
     pub(super) fn reader_page_slot(&self, f: &Frame) -> Option<Rect> {
-        let shown = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
+        let shown = self.reader_pages_on();
         // not on screen before its shell page loaded: until then the reader's own colour shows
         // in the slot, not a native view that has drawn nothing yet (R4)
         let on = shown && self.reader.html && self.reader.is_ready() && self.rx.shell_ready;
@@ -2034,7 +2044,7 @@ impl Shell {
         let covered = !self.rx.web_cover.is_empty();
         if covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
-        let shown = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
+        let shown = self.reader_pages_on();
         self.place_card_webs(cx, shown);
         // Delays scheduled from the rendered viewport need to wake even on idle frames.
         self.apply_timers(cx);
@@ -3745,6 +3755,7 @@ impl Shell {
             Cmd::SaveTemplate => self.save_message_as_template_of(cx, reader_id),
             Cmd::EditAsNew => if live.is_some() || self.card_is_here(reader_id) { self.edit_as_new(cx, reader_id) },
             Cmd::CreateEvent => { if let Some(m) = self.scope_message(reader_id) { self.create_event_from(m); } cx.request_redraw_all(); }
+            Cmd::PreviewAtt(i) => self.preview_att(cx, i),
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),
@@ -3968,7 +3979,7 @@ impl Shell {
             RiskyPress::Open => {
                 self.risky_close();
                 if let Some((url, _)) = &q.link { self.follow_link_with(cx, url, false); }
-                else if self.reader.guard.is_open(&q.msg) { self.open_att_confirmed(cx, q.index); }
+                else if let Some(a) = q.att.filter(|_| self.reader.guard.is_open(&q.msg) || self.card_is_here(&q.msg)) { self.open_att_confirmed(cx, a); }
             }
         }
         cx.request_redraw_all();
@@ -4053,9 +4064,10 @@ impl Shell {
                 cx.request_redraw_all();
             }
             Part::VerifiedBrand | Part::CardVerifiedBrand(_) => {}
-            // Settings > Reading > Attachment click action: a click saves it, or opens it
+            // Settings > Reading > Attachment click action: a click saves it, or previews it in the
+            // app when it can ("Preview when possible"), else opens it in the system's app
             Part::Att(i) if settings::str_pref("mailAttachmentAction", "preview") == "download" => self.save_att(cx, i as usize),
-            Part::Att(i) => self.open_att(cx, i as usize),
+            Part::Att(i) => self.preview_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
             // the star in the open message's own header: that message, whatever the toolbar's scope
             Part::Star => { let scope = self.command_reader_id().map(|id| ReaderScope::Card(id.to_string())); self.reader_tool_in(cx, Tool::Star, scope) }
@@ -4082,10 +4094,12 @@ impl Shell {
                 // read through the open message's own login and account: nothing to offer when
                 // that login is not connected here
                 if !self.demo && self.reader_client().is_none() { return; }
-                let mut items = vec![
-                    Item::new(Pick::Do(Cmd::OpenAtt(i)), "&Open").icon(icons::MORE),
-                    Item::new(Pick::Do(Cmd::SaveAtt(i)), "&Save as...").icon(mdshared_ui::glyph::DOWNLOAD),
-                ];
+                let mut items = Vec::new();
+                if self.att_value(i).is_some_and(|a| super::files_view::att_can_preview(&a)) {
+                    items.push(Item::new(Pick::Do(Cmd::PreviewAtt(i)), "Pre&view").icon(icons::EYE));
+                }
+                items.push(Item::new(Pick::Do(Cmd::OpenAtt(i)), "&Open in another app").icon(icons::EXTERNAL));
+                items.push(Item::new(Pick::Do(Cmd::SaveAtt(i)), "&Save as...").icon(mdshared_ui::glyph::DOWNLOAD));
                 if self.can_reader_files() {
                     items.push(Item::new(Pick::Do(Cmd::Files(Some(i))), "Save to Files…").icon(icons::FOLDER));
                 }
@@ -4125,23 +4139,36 @@ impl Shell {
         }
     }
 
-    /// Opens an attachment. A type that can run a program (`risky_attachment`) is asked about
-    /// first ("Open anyway?").
+    /// Attachment `i` of the open message in the app's preview (the Files preview, over the
+    /// reader) when it has one; else it opens in the system's app (`open_att`).
+    pub(super) fn preview_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        let Some(a) = self.att_value(i) else { return };
+        let msg = self.reader.guard.current().unwrap_or("").to_string();
+        if !self.preview_att_value(cx, &msg, a) { self.open_att(cx, i); }
+    }
+
+    /// Opens an attachment in the system's app. A type that can run a program
+    /// (`risky_attachment`) is asked about first ("Open anyway?").
     pub(super) fn open_att(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
         let Some(a) = self.att_value(i) else { return };
-        let name = crate::attachments::save_name(&a);
-        if !crate::platform::risky_attachment(&name) { return self.open_att_confirmed(cx, i); }
-        self.rx.last = format!("asked: open {name}");
         let msg = self.reader.guard.current().unwrap_or("").to_string();
-        self.rx.risky = Some(RiskyAsk { msg, index: i, name, at: cx.now(), on_open: false, link: None });
+        self.open_att_value(cx, &msg, a);
+    }
+
+    /// Opens message `msg`'s attachment `a` (the open message's, or a conversation card's) in the
+    /// system's app, asking first about one that can run a program.
+    pub(super) fn open_att_value(&mut self, cx: &mut Cx<'_, Msg>, msg: &str, a: Value) {
+        let name = crate::attachments::save_name(&a);
+        if !crate::platform::risky_attachment(&name) { return self.open_att_confirmed(cx, a); }
+        self.rx.last = format!("asked: open {name}");
+        self.rx.risky = Some(RiskyAsk { msg: msg.to_string(), att: Some(a), name, at: cx.now(), on_open: false, link: None });
         self.timers.arm(Timer::Risky, cx.now());
         cx.request_redraw_all();
     }
 
     /// Into its own new folder under the mail temp folder, marked as coming from the internet,
     /// then the system's app. The demo writes the file and says so; it starts no program.
-    fn open_att_confirmed(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
-        let Some(a) = self.att_value(i) else { return };
+    fn open_att_confirmed(&mut self, cx: &mut Cx<'_, Msg>, a: Value) {
         let name = crate::attachments::save_name(&a);
         let risky = crate::platform::risky_attachment(&name);
         let write = move |bytes: Vec<u8>, name: &str| -> Result<std::path::PathBuf, String> {
@@ -4645,13 +4672,22 @@ impl Shell {
             }
             "att" if rest == "confirm" => { self.risky_answer(cx, 1); format!("ok {} asked={}", self.rx.last, self.rx.risky.is_some()) }
             "att" if rest == "cancel" => { self.risky_close(); cx.request_redraw_all(); "ok".into() }
+            // `att preview-as NAME`: a made-up attachment NAME of the open message previewed (the
+            // demo's own files: an .html one is a page)
+            "att" if rest.starts_with("preview-as ") && self.demo => {
+                let name = rest["preview-as ".len()..].trim();
+                let msg = self.reader.guard.current().unwrap_or("").to_string();
+                let a = json!({"name": name, "type": "", "size": 64, "disposition": "attachment", "blobId": format!("demo-as-{name}")});
+                if self.preview_att_value(cx, &msg, a) { format!("ok {}", self.rx.last) } else { "not previewed".into() }
+            }
             "att" => {
                 let (what, n) = (args.next().unwrap_or(""), args.next().and_then(|s| s.parse::<usize>().ok()));
                 match (what, n) {
                     ("open", Some(i)) => { self.open_att(cx, i); format!("ok {}", self.rx.last) }
+                    ("preview", Some(i)) => { self.preview_att(cx, i); format!("ok {}", self.rx.last) }
                     ("save", Some(i)) => { self.save_att(cx, i); "ok (the answer is in reader.last when written)".into() }
                     ("all", _) => { if let Some(id) = self.rx.shown_row.clone() { self.download_all(cx, &id); } format!("ok {}", self.rx.last) }
-                    _ => "usage: att open|save N | att all|confirm|cancel".into(),
+                    _ => "usage: att open|preview|save N | att all|confirm|cancel".into(),
                 }
             }
             "thread" => self.conv_command(cx, rest.trim()),
