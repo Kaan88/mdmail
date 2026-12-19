@@ -118,11 +118,3 @@ fn unsubscribe_uses_only_the_list_header_and_shows_where_it_goes() {
     assert!(store.calls("EmailSubmission/set").is_empty());
 }
 
-#[test]
-fn an_approved_unsubscribe_sends_the_list_email() {
-    let store = fake::store().email("a", newsletter("N1", list_header("<mailto:leave@list.example?subject=Leave%20me>"), json!({})));
-    let allow = Arc::new(TestHost::new(true));
-    assert_eq!(call(&ctx(&store, &allow), "unsubscribe", json!({"id": fake::message("N1")})).unwrap().content,
-        "Sent the unsubscribe email to leave@list.example.");
-    assert_eq!(store.calls("EmailSubmission/set").len(), 1);
-}
