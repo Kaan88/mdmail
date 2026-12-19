@@ -43,12 +43,13 @@ fn books_search_vcard_and_contact_patches_use_jscontact() {
     assert_eq!(call(&c, "create_contact", json!({"name": "Second"})), "Added to Personal.");
     let writes = s.calls("ContactCard/set");
     assert_eq!(writes[0]["create"]["c"]["addressBookIds"]["work"], true);
-    assert_eq!(writes[0]["create"]["c"]["emails"]["v0"]["pref"], 1);
+    assert_eq!(writes[0]["create"]["c"]["emails"]["e0"]["address"], "jane@example.test");
     assert_eq!(writes[0]["create"]["c"]["name"]["components"][1]["value"], "Smith");
     assert_eq!(call(&c, "update_contact", json!({"id": "l1/a/c1", "title": "", "emails": ["new@example.test"]})), "Contact updated.");
     let text = call(&c, "get_contact", json!({"id": "l1/a/c1"}));
     assert!(text.contains("Norway") && text.contains("new@example.test") && text.contains("ROLE:Maintainer"));
-    assert!(!text.contains("taylor@example.test") && !text.contains("TITLE:Lead"));
+    // adding an address keeps the one already there
+    assert!(text.contains("taylor@example.test") && !text.contains("TITLE:Lead"));
     assert_eq!(call(&c, "delete_contact", json!({"id": "l1/a/c1"})), "Contact deleted.");
     assert_eq!(h.asked().last().unwrap().confirm_label.as_deref(), Some("Delete contact"));
 }
@@ -98,4 +99,228 @@ fn explicit_contact_destinations_never_fall_back_and_approvals_name_the_account(
     let approval = h.asked().pop().unwrap();
     assert!(approval.description.contains("Work on account Ann Example"));
     assert_eq!(s.calls("ContactCard/set")[0]["create"]["c"]["addressBookIds"], json!({"work":true}));
+}
+
+// ---------------------------------------------------------------- entries, labels, move, merge, vCard
+
+const VCF: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Nora Berg\r\nN:Berg;Nora;;;\r\nEMAIL;TYPE=work:nora@example.test\r\nIMPP:xmpp:nora@chat.example.test\r\nLANG:nb\r\nEND:VCARD\r\n\
+BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Taylor Quinn\r\nEMAIL:taylor@example.test\r\nEND:VCARD\r\n";
+
+fn png() -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([200, 80, 60])))
+        .write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+fn fuller() -> fake::Store {
+    store()
+        .object("a", "ContactCard", json!({"@type": "Card", "id": "c3", "kind": "individual", "uid": "urn:uuid:test-3",
+            "addressBookIds": {"personal": true},
+            "name": {"@type": "Name", "full": "Robin Hale", "isOrdered": true,
+                "components": [{"@type": "NameComponent", "kind": "given", "value": "Robin"}, {"@type": "NameComponent", "kind": "surname", "value": "Hale"}]},
+            "emails": {"e0": {"@type": "EmailAddress", "address": "robin@work.test", "contexts": {"work": true}, "pref": 1},
+                "e1": {"@type": "EmailAddress", "address": "robin@home.test", "label": "Cabin", "x-custom": 7}},
+            "phones": {"p0": {"@type": "Phone", "number": "+47 555 01 234", "features": {"mobile": true}, "contexts": {"private": true}}},
+            "anniversaries": {"a0": {"@type": "Anniversary", "kind": "birth", "date": {"@type": "PartialDate", "year": 1980, "month": 2, "day": 3}}},
+            "cryptoKeys": {"k1": {"@type": "CryptoKey", "uri": "https://keys.example.test/robin.asc"}},
+            "example.com:shoe": {"size": 44},
+            "vCardProps": [["x-pet", {}, "text", "Rex"]]}))
+        .object("a", "ContactCard", json!({"id": "c4", "kind": "individual", "uid": "urn:uuid:test-4", "addressBookIds": {"personal": true},
+            "name": {"full": "Sam Lee"}, "emails": {"e0": {"address": "sam@example.test"}}}))
+        .object("a", "ContactCard", json!({"id": "c5", "kind": "individual", "uid": "urn:uuid:test-5", "addressBookIds": {"personal": true},
+            "name": {"full": "Sam Lee"}, "emails": {"e0": {"address": "sam@example.test"}, "e1": {"address": "sam@other.test", "contexts": {"work": true}}},
+            "phones": {"p0": {"number": "+47 555 77 777", "features": {"voice": true}}}}))
+        .email("a", fake::email("M9", "inbox", "Nora <nora@example.test>", "me@example.test", "Cards", "2026-11-26T09:00:00Z", "Here.",
+            &[json!({"partId": "5", "blobId": "vcf1", "name": "people.vcf", "type": "text/vcard", "size": 300}),
+              json!({"partId": "6", "blobId": "png1", "name": "face.png", "type": "image/png", "size": 100}),
+              json!({"partId": "7", "blobId": "txt1", "name": "readme.txt", "type": "text/plain", "size": 5})]))
+        .blob("vcf1", VCF)
+        .blob_bytes("png1", &png())
+        .blob("txt1", "hello")
+}
+
+fn card(s: &fake::Store, id: &str) -> Value {
+    s.objects("a", "ContactCard").into_iter().find(|c| c["id"] == id).unwrap_or(Value::Null)
+}
+
+#[test]
+fn updates_keep_other_entries_their_labels_and_unknown_properties() {
+    let s = fuller();
+    let (c, _) = context(&s, Actions::Ask, true);
+    let before = card(&s, "c3");
+    assert_eq!(call(&c, "update_contact", json!({"id": "l1/a/c3",
+        "emails": [{"address": "robin@new.test", "type": "personal"}], "phones": [{"key": "p0", "context": "work"}]})), "Contact updated.");
+    // only the new row and the one changed property are sent, never a whole list
+    let patch = &s.calls("ContactCard/set")[0]["update"]["c3"];
+    let paths: Vec<&String> = patch.as_object().unwrap().keys().collect();
+    assert!(paths.iter().all(|p| p.starts_with("emails/") || p.starts_with("phones/p0/")), "{paths:?}");
+    let after = card(&s, "c3");
+    assert_eq!(after["emails"]["e0"], before["emails"]["e0"]);
+    assert_eq!(after["emails"]["e1"], json!({"@type": "EmailAddress", "address": "robin@home.test", "label": "Cabin", "x-custom": 7}));
+    assert_eq!(after["emails"]["e2"], json!({"@type": "EmailAddress", "address": "robin@new.test", "contexts": {"private": true}}));
+    assert_eq!(after["phones"]["p0"], json!({"@type": "Phone", "number": "+47 555 01 234", "features": {"mobile": true}, "contexts": {"work": true}}));
+    for key in ["name", "anniversaries", "cryptoKeys", "example.com:shoe", "vCardProps", "uid", "addressBookIds"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    // the same address again changes its type in place instead of adding a second row
+    call(&c, "update_contact", json!({"id": "l1/a/c3", "emails": [{"address": "ROBIN@home.test", "type": "work"}]}));
+    let after = card(&s, "c3");
+    assert_eq!(after["emails"]["e1"], json!({"@type": "EmailAddress", "address": "robin@home.test", "contexts": {"work": true}, "x-custom": 7}));
+    assert_eq!(after["emails"].as_object().unwrap().len(), 3);
+    // removing one entry leaves the others, and the vCard still carries the unknown property
+    call(&c, "update_contact", json!({"id": "l1/a/c3", "emails": [{"key": "e2", "remove": true}], "birthday": ""}));
+    let after = card(&s, "c3");
+    assert_eq!(after["emails"].as_object().unwrap().keys().collect::<Vec<_>>(), ["e0", "e1"]);
+    assert!(after["anniversaries"].is_null() || after["anniversaries"] == json!({}));
+    let text = call(&c, "get_contact", json!({"id": "l1/a/c3"}));
+    assert!(text.contains("\"type\": \"work\"") && text.contains("\"key\": \"e1\""), "{text}");
+}
+
+#[test]
+fn get_contact_lists_entry_keys_and_custom_labels() {
+    let s = fuller();
+    let (c, _) = context(&s, Actions::Ask, true);
+    let text = call(&c, "get_contact", json!({"id": "l1/a/c3"}));
+    let json_part: Value = serde_json::from_str(text.split("\n\nvCard:").next().unwrap()).unwrap();
+    assert_eq!(json_part["entries"]["emails"][1], json!({"key": "e1", "address": "robin@home.test", "type": "Cabin"}));
+    assert_eq!(json_part["entries"]["phones"][0]["type"], "mobile");
+    assert_eq!(json_part["entries"]["phones"][0]["context"], "personal");
+    assert_eq!(json_part["entries"]["dates"][0], json!({"key": "a0", "date": "1980-02-03", "kind": "birthday"}));
+    assert_eq!(json_part["firstName"], "Robin");
+}
+
+#[test]
+fn removing_entries_asks_even_in_automatic_mode() {
+    for (args, asks) in [
+        (json!({"id": "l1/a/c3", "websites": ["robin.example.test"]}), false),
+        (json!({"id": "l1/a/c3", "dates": [{"key": "a0", "remove": true}]}), true),
+        (json!({"id": "l1/a/c3", "addresses": [{"street": "Storgata 1", "locality": "Oslo"}]}), false),
+    ] {
+        let s = fuller();
+        let (c, h) = context(&s, Actions::Auto, true);
+        assert_eq!(call(&c, "update_contact", args.clone()), "Contact updated.", "{args}");
+        assert_eq!(h.asked()[0].always, asks, "{args}");
+    }
+    let s = fuller();
+    let (c, _) = context(&s, Actions::Ask, true);
+    let check = |args: Value| run_tool(&ToolCall { id: "t".into(), name: "update_contact".into(), args, invalid: false }, &c);
+    assert!(check(json!({"id": "l1/a/c3", "emails": [{"key": "nope", "remove": true}]})).unwrap_err().contains("no email address with key nope"));
+    assert!(check(json!({"id": "l1/a/c3", "emails": [{"address": "robin@work.test"}]})).unwrap_err().contains("Nothing would change"));
+    assert!(check(json!({"id": "l1/a/c3", "phones": [{"number": "1", "type": "satellite"}]})).unwrap_err().contains("Unknown phone type"));
+    assert!(s.calls("ContactCard/set").is_empty());
+}
+
+#[test]
+fn create_contact_takes_typed_lists_and_every_editor_field() {
+    let s = fuller();
+    let (c, _) = context(&s, Actions::Ask, true);
+    assert_eq!(call(&c, "create_contact", json!({"prefix": "Dr.", "firstName": "Kari", "lastName": "Nordmann", "nickname": "KN",
+        "organization": "Acme", "department": "R&D", "title": "Engineer", "role": "Lead", "note": "Met in Oslo",
+        "emails": [{"address": "kari@work.test", "type": "work"}, "kari@home.test"],
+        "phones": [{"number": "+47 22 00 00 00", "type": "mobile", "context": "personal"}],
+        "addresses": [{"street": "Storgata 1", "locality": "Oslo", "postcode": "0155", "country": "Norway", "type": "work"}],
+        "websites": ["kari.example.test"], "birthday": "1990-04-12", "dates": [{"date": "--06-01", "kind": "anniversary"}],
+        "addCategories": ["Friends"], "favourite": true})), "Added to Personal.");
+    let new = &s.calls("ContactCard/set")[0]["create"]["c"];
+    assert_eq!(new["name"]["full"], "Dr. Kari Nordmann");
+    assert_eq!(new["name"]["components"][0], json!({"@type": "NameComponent", "kind": "title", "value": "Dr."}));
+    assert_eq!(new["emails"]["e0"]["contexts"], json!({"work": true}));
+    assert!(new["emails"]["e1"]["contexts"].is_null());
+    assert_eq!(new["phones"]["p0"]["features"], json!({"mobile": true}));
+    assert_eq!(new["phones"]["p0"]["contexts"], json!({"private": true}));
+    assert_eq!(new["addresses"]["a0"]["contexts"], json!({"work": true}));
+    assert_eq!(new["links"]["l0"]["uri"], "https://kari.example.test");
+    assert_eq!(new["anniversaries"]["a0"]["kind"], "birth", "the birthday comes first");
+    assert_eq!(new["anniversaries"]["a1"]["kind"], "wedding");
+    assert_eq!(new["keywords"], json!({"Friends": true, "$favorite": true}));
+    assert_eq!(new["organizations"]["o0"]["units"][0]["name"], "R&D");
+    let id = s.objects("a", "ContactCard").last().unwrap()["id"].as_str().unwrap().to_owned();
+    let text = call(&c, "get_contact", json!({"id": format!("l1/a/{id}")}));
+    for line in ["BDAY:19900412", "Storgata 1", "kari.example.test", "NICKNAME:KN", "CATEGORIES:Friends"] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let check = ToolCall { id: "t".into(), name: "create_contact".into(), args: json!({"note": "nobody"}), invalid: false };
+    assert!(run_tool(&check, &c).unwrap_err().contains("name, an organization or an email"));
+}
+
+#[test]
+fn photo_comes_from_a_message_attachment_and_is_kept_inline_when_no_blob_is_taken() {
+    let s = fuller();
+    let (c, h) = context(&s, Actions::Ask, true);
+    assert_eq!(call(&c, "update_contact", json!({"id": "l1/a/c2", "photo": {"message": fake::message("M9"), "attachment": "face.png"}})), "Contact updated.");
+    assert!(h.asked()[0].description.contains("photo"));
+    let photo = &card(&s, "c2")["media"]["m0"];
+    assert_eq!(photo["kind"], "photo");
+    assert!(photo["uri"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+    let check = ToolCall { id: "t".into(), name: "update_contact".into(),
+        args: json!({"id": "l1/a/c2", "photo": {"message": fake::message("M9"), "attachment": "readme.txt"}}), invalid: false };
+    assert!(run_tool(&check, &c).unwrap_err().contains("not a picture"));
+    assert_eq!(call(&c, "update_contact", json!({"id": "l1/a/c2", "removePhoto": true})), "Contact updated.");
+    assert!(card(&s, "c2")["media"].as_object().is_none_or(|m| m.is_empty()));
+}
+
+#[test]
+fn move_contact_changes_only_the_book() {
+    let s = fuller();
+    let (c, h) = context(&s, Actions::Ask, true);
+    assert_eq!(call(&c, "move_contact", json!({"id": "l1/a/c3", "addressBook": "Work"})), "Moved to Work.");
+    assert_eq!(h.asked()[0].description, "Move contact Robin Hale from Personal to Work");
+    assert_eq!(s.calls("ContactCard/set")[0]["update"]["c3"], json!({"addressBookIds/work": true, "addressBookIds/personal": null}));
+    assert_eq!(card(&s, "c3")["addressBookIds"], json!({"work": true}));
+    assert_eq!(card(&s, "c3")["vCardProps"], json!([["x-pet", {}, "text", "Rex"]]));
+    for (book, error) in [("Work", "already in Work"), ("Directory", "read-only")] {
+        let check = ToolCall { id: "t".into(), name: "move_contact".into(), args: json!({"id": "l1/a/c3", "addressBook": book}), invalid: false };
+        assert!(run_tool(&check, &c).unwrap_err().contains(error), "{book}");
+    }
+}
+
+#[test]
+fn duplicates_are_found_and_merged_after_the_user_sees_the_kept_card() {
+    let s = fuller();
+    let (c, h) = context(&s, Actions::Auto, true);
+    let found: Value = serde_json::from_str(&call(&c, "find_duplicate_contacts", json!({}))).unwrap();
+    let group = found.as_array().unwrap().iter().find(|g| g["contacts"][0]["name"] == "Sam Lee").unwrap();
+    let ids: Vec<&str> = group["contacts"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["l1/a/c4", "l1/a/c5"]);
+    assert!(call(&c, "merge_contacts", json!({"ids": ids})).starts_with("Merged; 1 duplicate card deleted."));
+    let asked = h.asked().pop().unwrap();
+    assert!(asked.always && asked.danger);
+    assert_eq!(asked.confirm_label.as_deref(), Some("Merge contacts"));
+    let details = asked.details.unwrap();
+    assert!(details.contains("The merged card:") && details.contains("sam@other.test") && details.contains("+47 555 77 777"), "{details}");
+    let sams: Vec<Value> = s.objects("a", "ContactCard").into_iter().filter(|c| c["name"]["full"] == "Sam Lee").collect();
+    assert_eq!(sams.len(), 1);
+    let emails: Vec<&str> = sams[0]["emails"].as_object().unwrap().values().filter_map(|e| e["address"].as_str()).collect();
+    assert!(emails.contains(&"sam@example.test") && emails.contains(&"sam@other.test"), "{emails:?}");
+    // a user who skips it changes nothing
+    let s = fuller();
+    let (c, _) = context(&s, Actions::Auto, false);
+    call(&c, "merge_contacts", json!({"ids": ["l1/a/c4", "l1/a/c5"]}));
+    assert!(s.calls("ContactCard/set").is_empty());
+}
+
+#[test]
+fn vcard_import_from_an_attachment_asks_with_the_count_and_export_round_trips_unknown_properties() {
+    let s = fuller();
+    let (c, h) = context(&s, Actions::Auto, true);
+    assert_eq!(call(&c, "import_vcard", json!({"message": fake::message("M9"), "attachment": "people.vcf", "addressBook": "Work"})),
+        "Imported 1 contact into Work.");
+    let asked = h.asked().pop().unwrap();
+    assert!(asked.always, "an import asks even in automatic mode");
+    assert_eq!(asked.description, "Import 1 contact from people.vcf into Work (1 already there, left out)");
+    assert_eq!(asked.details.as_deref(), Some("Nora Berg"));
+    let nora = s.objects("a", "ContactCard").into_iter().find(|c| c["name"]["full"] == "Nora Berg").unwrap();
+    assert_eq!(nora["addressBookIds"], json!({"work": true}));
+    let exported = call(&c, "export_contacts", json!({"ids": [format!("l1/a/{}", nora["id"].as_str().unwrap())]}));
+    assert!(exported.starts_with("1 contact as vCard:"), "{exported}");
+    // properties the contact editor does not show come back out of the card
+    for line in ["IMPP:xmpp:nora@chat.example.test", "LANG:nb", "EMAIL;TYPE=WORK:nora@example.test"] {
+        assert!(exported.contains(line), "{line}: {exported}");
+    }
+    let book = call(&c, "export_contacts", json!({"addressBook": "Personal"}));
+    assert!(book.contains("Robin Hale") && book.contains("keys.example.test") && !book.contains("Nora Berg"), "{book}");
+    let check = ToolCall { id: "t".into(), name: "import_vcard".into(),
+        args: json!({"message": fake::message("M9"), "attachment": "readme.txt"}), invalid: false };
+    assert!(run_tool(&check, &c).unwrap_err().contains("No contacts found in readme.txt"));
 }

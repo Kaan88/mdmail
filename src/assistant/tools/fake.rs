@@ -115,25 +115,18 @@ fn pointer(path: &str) -> Vec<String> {
 
 fn patch(e: &mut Value, path: &str, value: &Value) {
     let parts = pointer(path);
-    match parts.as_slice() {
-        [a] => {
-            if value.is_null() {
-                e.as_object_mut().unwrap().remove(a);
-            } else {
-                e[a] = value.clone();
-            }
+    let (last, parents) = parts.split_last().expect("fake: an empty patch path");
+    let mut at = e;
+    for part in parents {
+        if at[part.as_str()].is_null() {
+            at[part.as_str()] = Value::Object(Map::new());
         }
-        [a, b] => {
-            if e[a].is_null() {
-                e[a] = Value::Object(Map::new());
-            }
-            if value.is_null() {
-                e[a].as_object_mut().unwrap().remove(b);
-            } else {
-                e[a][b] = value.clone();
-            }
-        }
-        other => panic!("fake: a patch path of {} parts", other.len()),
+        at = &mut at[part.as_str()];
+    }
+    if value.is_null() {
+        at.as_object_mut().unwrap().remove(last);
+    } else {
+        at[last.as_str()] = value.clone();
     }
 }
 
@@ -274,6 +267,12 @@ impl Store {
 
     pub fn email_of(&self, account: &str, id: &str) -> Value {
         self.emails(account).into_iter().find(|e| e["id"] == id).unwrap_or(Value::Null)
+    }
+
+    /// The stored objects of one kind (`ContactCard`, `CalendarEvent`, ...).
+    pub fn objects(&self, account: &str, kind: &str) -> Vec<Value> {
+        self.inner.lock().unwrap().accounts.iter().find(|a| a.id == account)
+            .and_then(|a| a.objects.get(kind).cloned()).unwrap_or_default()
     }
 
     pub fn mailboxes(&self, account: &str) -> Vec<Value> {

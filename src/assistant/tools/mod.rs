@@ -689,7 +689,9 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
                 // Trash, Junk and a replaced address list ask even in Automatic mode
                 || (matches!(tool.name, "move_messages" | "copy_messages") && args["_toTrashJunk"] == true)
                 || (tool.name == "mark_messages" && args["junk"] == true)
-                || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
+                || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some()))
+                // a tool's `describe` can ask for this (removing contact entries, an import)
+                || args["_alwaysAsk"] == true,
             name: tool.name,
             account: matches!(tool.name, "send_message" | "save_draft" | "open_compose")
                 .then(|| args["_prepared"]["approvalAccount"].as_str())
