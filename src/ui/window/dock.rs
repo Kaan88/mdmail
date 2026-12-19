@@ -74,6 +74,14 @@ impl Slot {
         entry
     }
 
+    /// A save of this parked composer stored `draft`: that is its own draft from now on (an
+    /// assistant revision's earlier draft was replaced by it), and a recovery entry keeps it.
+    fn saved_as(&mut self, draft: String) {
+        self.state.set_draft_id(&draft);
+        self.out.replaces_draft = Some(draft);
+        self.out.assistant_revision = false;
+    }
+
     fn land_attachments(&mut self, atts: Vec<jmap::Attachment>) {
         let _mode = self.out.rich_compose.map(compose::RichEditorScope::for_mode);
         let blobs: Vec<_> = atts.iter().map(|a| a.blob_id.clone()).collect();
@@ -331,8 +339,7 @@ impl Shell {
         let Some(s) = self.dock.slot(id) else { return };
         let res = match r {
             Ok((draft, saved)) => {
-                s.state.set_draft_id(&draft);
-                s.out.replaces_draft = Some(draft);
+                s.saved_as(draft);
                 Ok(saved)
             }
             Err(e) => Err(e),
@@ -2015,5 +2022,89 @@ mod assistant_revision_tests {
         let slot = &shell.dock.slots[0];
         assert_eq!(slot.state.draft_id().or(slot.state.assistant_replaces()), Some("D1"), "the parked save replaces it");
         assert_eq!(slot.state.draft_id(), None, "Discard has no draft of its own to delete");
+    }
+
+    fn draft_d1() -> serde_json::Value {
+        serde_json::json!({"id": "D1", "keywords": {"$draft": true}, "subject": "Plan", "to": [{"email": "bob@example.test"}],
+            "htmlBody": [{"partId": "h", "type": "text/html"}], "bodyValues": {"h": {"value": "<p>Agent's revision</p>"}}})
+    }
+
+    /// The body-less revision `assistant_compose` opens: the draft reopened with `start_draft`,
+    /// then handed over as the draft this composer replaces.
+    fn assistant_revision_of_d1() -> Composer {
+        let (opening, _) = compose::start_draft(&draft_d1());
+        compose::assistant_take_over();
+        let comp = Composer::new("New message", "", &opening);
+        compose::assistant_revision("D1", vec![], vec![]);
+        comp
+    }
+
+    #[test]
+    fn an_untouched_assistant_revision_closes_parks_and_quits_without_writing_over_its_draft() {
+        let comp = assistant_revision_of_d1();
+        let has_draft = compose::snapshot().draft_id().is_some();
+        assert!(!has_draft, "the composer has no draft of its own");
+        // Close, park, quit, the autosave tick and the recovery store all decide by this: an
+        // untouched revision is blank, so it is discarded and nothing is saved over D1
+        assert!(!comp.should_keep_draft(has_draft, false), "an untouched revision is a new, unsaved composer");
+        let mut shell = Shell::new(true);
+        shell.composer = Some(comp);
+        // the autosave tick's local copy and the quit's: none is written for it
+        let fields = shell.composer.as_mut().map(|k| { k.sync_body(); k.saved_form() }).unwrap();
+        shell.recovery_tick(compose::content_key(&fields), &fields);
+        assert!(shell.persist_quit_drafts());
+        assert!(shell.composer.as_ref().unwrap().recovery.is_empty(), "no recovery entry that could restore over D1");
+        assert_eq!(shell.dock.rec_written, None);
+        // the discard that follows deletes no draft: D1 is the user's
+        assert_eq!(compose::take_draft_id(), None);
+        assert_eq!(compose::assistant_replaces().as_deref(), Some("D1"));
+
+        // a real edit makes it a draft like the normal composer's: its saves replace D1, and its
+        // crash-recovery entry is a draft of its own that never restores over D1
+        let mut comp = shell.composer.take().unwrap();
+        comp.retain_draft();
+        assert!(comp.should_keep_draft(false, false));
+        let o = compose::outgoing(&comp.saved_form());
+        assert_eq!(o.replaces_draft.as_deref(), Some("D1"));
+        let entry = crate::recovery::Entry::from_outgoing("rec", "login", "New message", "", 0, &o);
+        assert_eq!(entry.draft_id, None);
+        // once a save (autosave or Save) stored its own draft, it is kept like any reopened draft
+        assert!(compose::set_draft_id("D2", crate::autosave::gen()));
+        assert!(comp.should_keep_draft(compose::snapshot().draft_id().is_some(), false));
+        assert_eq!(compose::assistant_replaces(), None);
+
+        // a draft the user reopens from Drafts is still kept as before
+        let (opening, _) = compose::start_draft(&draft_d1());
+        let reopened = Composer::new("Draft", "", &opening);
+        assert!(reopened.should_keep_draft(compose::snapshot().draft_id().is_some(), false));
+    }
+
+    #[test]
+    fn the_assistant_cannot_open_a_second_composer_on_a_parked_draft() {
+        let mut shell = Shell::new(true);
+        let (opening, _) = compose::start_draft(&draft_d1());
+        let comp = Composer::new("Draft", "", &opening);
+        shell.dock.slots.push(Slot { id: 3, comp, state: compose::snapshot(), doc: crate::rte::doc(), key: 0,
+            out: Default::default(), save: Save::Saved, then: Then::Stay, reply: None });
+        let refusal = shell.assistant_draft_parked(&serde_json::json!({"replacesDraft": "D1"}));
+        assert!(refusal.is_some_and(|r| r.contains("parked composer")));
+        assert_eq!(shell.assistant_draft_parked(&serde_json::json!({"replacesDraft": "D9"})), None);
+        assert_eq!(shell.assistant_draft_parked(&serde_json::json!({})), None, "a new message is not a revision");
+    }
+
+    #[test]
+    fn a_saved_parked_revision_is_recovered_as_its_own_draft() {
+        compose::start(compose::ComposeKind::New, None, "ann@example.test", &[]);
+        compose::assistant_revision("D1", vec![], vec![]);
+        let comp = Composer::new("New message", "", &compose::Opening::default());
+        let out = compose::outgoing(&compose::Fields { to: "bob@example.test".into(), plain: true, ..Default::default() });
+        assert!(out.assistant_revision);
+        let mut slot = Slot { id: 7, comp, state: compose::snapshot(), doc: crate::rte::doc(), key: 0,
+            out, save: Save::Saving, then: Then::Stay, reply: None };
+        assert_eq!(slot.recovery_entry("a").draft_id, None, "before the save: D1 is not the entry's");
+        slot.saved_as("D2".into());
+        assert!(!slot.out.assistant_revision);
+        assert_eq!(slot.recovery_entry("a").draft_id.as_deref(), Some("D2"), "after it: the saved draft is");
+        assert_eq!(slot.state.draft_id(), Some("D2"));
     }
 }

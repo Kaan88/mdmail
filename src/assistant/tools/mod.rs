@@ -406,11 +406,37 @@ pub struct Outcome {
     pub navigation: Option<(NavigationTarget, String)>,
     /// Completed mailbox changes and their user-only reversal.
     pub mail_change: Option<mail::MailChange>,
+    /// Done by the caller once it holds this answer (`run_limited`), never by a worker whose
+    /// caller gave up: a send's journal is cleared only when its confirmation reached someone.
+    pub(crate) settle: Option<Settle>,
+}
+
+/// Work that follows a tool's answer into the caller's hands (see [`Outcome::settle`]).
+#[derive(Clone)]
+pub(crate) struct Settle(Arc<Mutex<Option<SettleFn>>>);
+
+type SettleFn = Box<dyn FnOnce() + Send>;
+
+impl Settle {
+    pub(crate) fn new(f: impl FnOnce() + Send + 'static) -> Settle { Settle(Arc::new(Mutex::new(Some(Box::new(f))))) }
+
+    fn run(self) {
+        let f = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(f) = f { f(); }
+    }
+}
+
+impl std::fmt::Debug for Settle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Settle") }
+}
+
+impl PartialEq for Settle {
+    fn eq(&self, other: &Settle) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
 
 impl Outcome {
     pub fn ok(text: impl Into<String>) -> Outcome {
-        Outcome { content: text.into(), is_error: false, found: Vec::new(), mail_sources: MailSources::default(), draft_target: None, navigation: None, mail_change: None }
+        Outcome { content: text.into(), is_error: false, found: Vec::new(), mail_sources: MailSources::default(), draft_target: None, navigation: None, mail_change: None, settle: None }
     }
 
     fn deferred(target: NavigationTarget, label: &str) -> Outcome {
@@ -785,6 +811,8 @@ fn run_limited(tool: &Tool, risk: Risk, run: fn(&Value, &Ctx) -> Result<Outcome,
             }
         }
         Wait::Done(out, _) => out.map(|mut o| {
+            // the answer is in the caller's hands: what waited for that is done now
+            if let Some(settle) = o.settle.take() { settle.run(); }
             o.content = cap_publication(&o.content, MAX_RESULT, &ctx.settings.provider_redactor());
             o
         }),

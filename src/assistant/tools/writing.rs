@@ -457,6 +457,12 @@ fn undo_delay() -> u64 {
     crate::settings::int_pref("sendDelaySeconds", 5).max(0) as u64
 }
 
+/// Whether a draft has an HTML body (MIME types are case-insensitive).
+fn html_draft(m: &Value) -> bool {
+    m["htmlBody"].as_array().into_iter().flatten()
+        .any(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/html")))
+}
+
 fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     use compose::ComposeKind as Kind;
     let markdown = match str_arg(a, "bodyFormat") {
@@ -555,7 +561,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         if old_draft.is_some() { changed.push("body"); }
     } else if let Some(m) = &draft_full {
         // `start_draft` put the draft's own body in the editor, its quote included
-        draft_rich = m["htmlBody"].as_array().into_iter().flatten().any(|p| p["type"] == "text/html");
+        draft_rich = html_draft(m);
         kept.push("body");
     }
     let recipient = |key: &str, default: String| -> Result<String, String> {
@@ -583,7 +589,9 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         subject: a["subject"].as_str()
             .or_else(|| old_draft.as_ref().and_then(|d| d["subject"].as_str()))
             .unwrap_or(&defaults.subject).to_owned(),
-        plain: if draft_full.is_some() { !draft_rich } else { original.is_none() && !markdown },
+        // a reopened draft goes out as the composer would send it: "Plain text only" (pinned by
+        // `start_draft`) makes it plain text, its inline pictures ordinary attachments
+        plain: if draft_full.is_some() { !draft_rich || compose::plain_text_only() } else { original.is_none() && !markdown },
         // a revised draft keeps its classification and its note about missing attachments
         classification: old_draft.as_ref().and_then(crate::classification::Label::from_draft),
         missing_attachments: old_draft.as_ref().and_then(compose::missing_mark),
@@ -1110,13 +1118,16 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
             return Err(format!("Sending failed: {e}{kept}"));
         }
     };
-    // Confirmed to a caller that still waits: the journal is done with, and a later identical
-    // message is a new send. A worker whose caller gave up (Stop, a timeout) keeps the "sent"
-    // record, so the next send of this message finds it instead of sending it again.
-    if ctx.checkpoint().is_ok() {
-        t.client.acknowledge_mail_operation("send", &scope);
-        let _ = std::fs::remove_file(copies_path(&t, &scope));
-    }
+    // Once the caller holds this confirmation, the journal is done with and a later identical
+    // message is a new send. A worker whose caller gave up (Stop, a timeout), even one that
+    // finishes just as it gives up, never clears it: the "sent" record stays, so the next send of
+    // this message finds it instead of sending it again.
+    let journal = t.client.scoped(&t.client.account);
+    let copies = copies_path(&t, &scope);
+    let settle = super::Settle::new(move || {
+        journal.acknowledge_mail_operation("send", &scope);
+        let _ = std::fs::remove_file(copies);
+    });
     if let Some(id) = &copy { remember(id); }
     let mut text = match (o.send_at, &held) {
         (Some(at), _) => format!("Scheduled to send at {}. list_scheduled shows it; cancel_scheduled stops it.", when_label(at)),
@@ -1124,7 +1135,9 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
         _ => "Sent.".into(),
     };
     if let Some(warning) = warning { text.push(' '); text.push_str(&warning); }
-    Ok(with_draft_target(Outcome::ok(text), a, &t))
+    let mut outcome = with_draft_target(Outcome::ok(text), a, &t);
+    outcome.settle = Some(settle);
+    Ok(outcome)
 }
 
 fn save(a: &Value, ctx: &Ctx) -> Result<Outcome, String> { execute(a, ctx, false) }

@@ -641,3 +641,88 @@ fn copies_are_keyed_by_account_and_names_with_commas_are_quoted() {
     assert_eq!(to, "\"Bob, Jr.\" <bob@example.test>, c@example.test");
     assert_eq!(crate::recipients::parse_list(&to).len(), 2);
 }
+
+#[test]
+fn a_body_less_revision_in_plain_text_only_mode_goes_out_as_the_composer_sends_it() {
+    let _prefs = crate::settings::CacheScope::new();
+    crate::settings::set_pref("plainTextMode", json!(true));
+    let s = cid_store();
+    let c = context(&s, Actions::Ask, host(true), false, vec![]);
+    let save = super::super::find("save_draft").unwrap();
+    // prepared and saved on this thread, where "Plain text only" is on
+    let mut prepared = json!({"draftId": draft_ref("cid-draft")});
+    (save.describe.unwrap())(&mut prepared, &c).unwrap();
+    let out = &prepared["_prepared"]["outgoing"];
+    // as the composer reopening the draft in this mode: plain text, the picture an ordinary attachment
+    assert!(out["html"].is_null(), "{out}");
+    assert_eq!(out["inline"], json!([]));
+    let names: Vec<_> = out["attachments"].as_array().unwrap().iter().map(|a| a["blobId"].clone()).collect();
+    assert!(names.contains(&json!("img1")) && names.contains(&json!("doc1")), "{names:?}");
+    let email = prepared["_prepared"]["email"].to_string();
+    assert!(!email.contains("text/html") && !email.contains("<img"), "no empty picture in an HTML part: {email}");
+    (save.run.unwrap())(&prepared, &c).unwrap();
+    let now = drafts_in(&s);
+    assert_eq!(now.len(), 1, "the original was replaced");
+    assert!(inline_parts(&now[0]).is_empty());
+    assert!(parts(&now[0]).iter().any(|p| p["blobId"] == "img1" && p["disposition"] == "attachment"), "{:?}", parts(&now[0]));
+    crate::settings::set_pref("plainTextMode", json!(false));
+
+    // a draft's HTML body is found whatever the case of its type
+    assert!(super::html_draft(&json!({"htmlBody": [{"partId": "h", "type": "TEXT/HTML"}]})));
+    assert!(!super::html_draft(&json!({"htmlBody": [{"partId": "t", "type": "text/plain"}]})));
+}
+
+#[test]
+fn a_send_journal_is_cleared_only_once_the_caller_holds_the_confirmation() {
+    use crate::mail_operations::{Operation, Phase};
+    let s = store();
+    let h = host(true);
+    let c = context(&s, Actions::Ask, h.clone(), false, vec![]);
+    let args = json!({"to": ["to@example.test"], "subject": "Race", "body": "Who hears the answer?"});
+    let send = super::super::find("send_message").unwrap();
+    let mut prepared = args.clone();
+    (send.describe.unwrap())(&mut prepared, &c).unwrap();
+    let probe = crate::jmap::Outgoing { operation_scope: prepared["_prepared"]["scope"].as_str().map(str::to_owned), ..Default::default() };
+    let phase = || Operation::open(&s.client("a"), "send", &probe, None).ok().and_then(|op| op.phase.clone());
+    // a worker finished the send, but its answer has reached no caller (Stop or the deadline
+    // landed first): the "sent" record stays, so a retry asks before sending a second copy
+    let mut out = (send.run.unwrap())(&prepared, &c).unwrap();
+    assert!(out.content.starts_with("Sent"), "{}", out.content);
+    assert!(matches!(phase(), Some(Phase::Sent(_))), "cleared before anyone had the answer");
+    // the caller that receives the answer clears it
+    out.settle.take().unwrap().run();
+    assert!(phase().is_none());
+    // the whole call: the answer comes back and the journal is done with
+    let out = run(&c, "send_message", args).unwrap();
+    assert!(out.content.starts_with("Sent") && out.settle.is_none(), "{}", out.content);
+    assert!(!h.asked().last().unwrap().details.as_deref().unwrap().contains("already sent"));
+    assert!(phase().is_none());
+    assert_eq!(s.calls("EmailSubmission/set").len(), 2);
+}
+
+#[test]
+fn open_compose_of_a_draft_with_a_new_body_hands_over_its_classification_and_missing_files() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    struct Composer(Mutex<Vec<Value>>);
+    impl Host for Composer {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { true }
+        fn compose(&self, args: &Value) -> Result<(), String> { self.0.lock().unwrap().push(args.clone()); Ok(()) }
+    }
+    let files = vec![("budget.xlsx".to_string(), 1000_usize)];
+    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&files).unwrap());
+    let mut draft = fake::email("old-draft", "drafts", "ann@example.test", "bob@example.test", "Budget", "2026-11-30T00:00:00Z", "Draft text", &[]);
+    draft["keywords"] = json!({"$draft": true});
+    draft["headers"] = json!([{"name": "SIO-Label", "value": "marking=\"Confidential\""},
+        {"name": crate::jmap::MISSING_HEADER, "value": format!("v1:{encoded}")}]);
+    let s = store().email("a", draft);
+    let composer = Arc::new(Composer(Mutex::new(Vec::new())));
+    let c = context(&s, Actions::Ask, composer.clone(), false, vec![]);
+    run(&c, "open_compose", json!({"draftId": draft_ref("old-draft"), "body": "New text", "readReceipt": false})).unwrap();
+    let opened = composer.0.lock().unwrap().remove(0);
+    let out = &opened["_prepared"]["outgoing"];
+    assert_eq!(out["classification"], crate::classification::Label::Confidential.name());
+    assert_eq!(out["missingFiles"], json!([["budget.xlsx", 1000]]));
+    assert!(out["missingAttachments"].as_str().is_some_and(|m| m.contains("budget.xlsx")), "{out}");
+    // the composer sees the call's own receipt choice, not only the merged one
+    assert_eq!(opened["readReceipt"], false);
+}
