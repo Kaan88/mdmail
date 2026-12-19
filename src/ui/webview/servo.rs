@@ -1562,6 +1562,28 @@ pub struct View {
     handle: u64,
     client: EngineClient,
     serial: Cell<u64>,
+    /// The view's width, height (device px) and scale.
+    size: Cell<(f32, f32, f32)>,
+    /// Where the button held in the page went down ([`held_point`]).
+    down: Cell<Option<(f32, f32)>>,
+}
+
+/// Where a pointer event of a button held in the page goes when the pointer has left the view
+/// (a scrollbar or a selection dragged past the edge): Servo drops a point outside the page, the
+/// button-up included, so it goes to the nearest point inside. A button-up there stays further
+/// from the press than Servo's click distance (10 CSS px), so it is no click, as outside the
+/// view. One far outside every page ([`super::layer_input::AWAY`], a press called off) stays
+/// there.
+fn held_point(at: (f32, f32), down: (f32, f32), (w, h, scale): (f32, f32, f32), up: bool) -> (f32, f32) {
+    let away = super::layer_input::AWAY;
+    let inside = at.0 >= 0.0 && at.1 >= 0.0 && at.0 < w && at.1 < h;
+    if inside || at == (away.0 as f32, away.1 as f32) { return at; }
+    let (x, y) = (at.0.min(w - 1.0).max(0.0), at.1.min(h - 1.0).max(0.0));
+    let clear = 12.0 * scale;
+    if up && (x - down.0).hypot(y - down.1) < clear {
+        return (if down.0 + clear < w { down.0 + clear } else { (down.0 - clear).max(0.0) }, y);
+    }
+    (x, y)
 }
 
 impl View {
@@ -1602,6 +1624,8 @@ impl View {
             handle,
             client,
             serial: Cell::new(0),
+            size: Cell::new((width as f32, height as f32, scale)),
+            down: Cell::new(None),
         }
     }
 
@@ -1638,6 +1662,7 @@ impl View {
     }
 
     pub fn resize(&self, width: u32, height: u32, scale: f32) {
+        self.size.set((width as f32, height as f32, scale));
         self.client.worker.send(Cmd::Resize {
             handle: self.handle,
             width,
@@ -1654,7 +1679,16 @@ impl View {
     /// One of the window's mouse events ([`mouse`]) at device px from the page's corner.
     pub fn mouse(&self, m: Mouse, at: (f32, f32), mods: u32) {
         match m {
-            Mouse::Pointer { kind, button } => self.pointer(kind, at, button, mods),
+            Mouse::Pointer { kind, button } => {
+                let up = kind == abi::POINTER_UP;
+                if kind == abi::POINTER_DOWN { self.down.set(Some(at)); }
+                let held = if up { self.down.take() } else { self.down.get() };
+                let to = match held {
+                    Some(down) if kind != abi::POINTER_LEAVE => held_point(at, down, self.size.get(), up),
+                    _ => at,
+                };
+                self.pointer(kind, to, button, mods)
+            }
             Mouse::Wheel { dx, dy } => self.wheel((dx, dy), abi::WHEEL_PIXELS, at, mods),
         }
     }
@@ -2542,6 +2576,144 @@ mod tests {
         // with no input (Servo checked the shell's own observer before the message laid out)
         let (grew, posted) = grows_after_show(&crate::mailview::servo_shell_html(&nonce, false), &nonce);
         assert!(grew, "the growth is reported with no input: {posted:?}");
+
+        // a message wider than its view has the shell's own horizontal scrollbar
+        wide_message_has_a_bar(&crate::mailview::servo_shell_html(&nonce, false), &nonce);
+    }
+
+    /// A message wider than its view shows a horizontal scrollbar at the bottom of the view, as the
+    /// system engines draw one (Servo paints none): it follows the wheel, its thumb drags (past the
+    /// view's edge too), its track pages, it covers none of the message, and a message that fits
+    /// has none.
+    fn wide_message_has_a_bar(shell: &str, token: &str) {
+        use crate::ui::webview::layer_input::{Btn, MouseKind};
+        const THUMB: [u8; 3] = [0x8a; 3];
+        let heard: Rc<RefCell<Vec<String>>> = Rc::default();
+        let results: Rc<RefCell<HashMap<u64, String>>> = Rc::default();
+        let (h, r, t) = (heard.clone(), results.clone(), token.to_owned());
+        let view = View::new(800, 300, 1.0, move |ev| match ev {
+            Event::Message(m) => if let Some(m) = m.strip_prefix(&t) { h.borrow_mut().push(m.to_owned()) },
+            Event::Script(n, v) => { r.borrow_mut().insert(n, v.to_owned()); }
+            _ => {}
+        }).unwrap();
+        view.load(shell);
+        let wait = |what: &str| assert!(spin_until(Duration::from_secs(30), || heard.borrow().iter().any(|m| m.starts_with(what))), "{what}: {:?}", heard.borrow());
+        wait("shell");
+        let show = |n: u32, body: &str| {
+            let html = format!("<!doctype html><html><body style=\"margin:0;background:#fff\">{body}</body></html>");
+            let (shown, _) = page(&html);
+            view.script(&format!("window.__bb.show({n},{},\"#ffffff\",{},[])", serde_json::Value::from(shown.as_ref()),
+                serde_json::Value::from(crate::mailview::mail_sandbox(false))), 0);
+            wait(&format!("ready:{n}:"));
+            view.script(&format!("window.__bb.reveal({n},false)"), 0);
+            wait(&format!("revealed:{n}"));
+        };
+        let token = Cell::new(0u64);
+        let pan = || -> f64 {
+            token.set(token.get() + 1);
+            let n = token.get();
+            view.script("window.__bb.cur().contentWindow.scrollX", n);
+            assert!(spin_until(Duration::from_secs(10), || results.borrow().contains_key(&n)));
+            results.borrow()[&n].parse().unwrap()
+        };
+        // the thumb's run of pixels on row `y`: where it starts and ends
+        let thumb = |y: u32| -> Option<(u32, u32)> {
+            let f = view.frame()?;
+            if y >= f.height { return None; }
+            // the palette's thumb at .55 (at rest) or .85 (under the pointer) over the white page
+            let on = |x: &u32| { let p = &f.pixels[(y * f.stride + x * 4) as usize..][..3]; p.iter().zip(THUMB).all(|(p, c)| (i32::from(c) - 4..235).contains(&i32::from(*p))) };
+            let first = (0..f.width).find(on)?;
+            (first..f.width).take_while(on).last().map(|last| (first, last))
+        };
+        let near = |a: f64, b: f64, by: f64| (a - b).abs() <= by;
+
+        // 2000 px wide and 400 high in a view of 800 by 300: the bar is the 12 px under the page
+        show(1, "<div style=\"width:2000px;height:395px;background:#fff\"></div><div style=\"width:2000px;height:5px;background:#00f\"></div>");
+        assert!(heard.borrow().iter().any(|m| m == "height:1:413:1"), "the page's height counts the bar: {:?}", heard.borrow());
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_some()), "a wide message shows a bar");
+        let rest = thumb(295).unwrap();
+        assert!(rest.0 <= 3 && near(f64::from(rest.1), 320.0, 4.0), "the thumb says how much shows: {rest:?}");
+        assert!(thumb(290).is_none(), "3 px thin at rest");
+
+        // the wheel pans the page, and the thumb follows
+        view.mouse(mouse(MouseKind::Move, 0, 1.0), (400.0, 100.0), 0);
+        view.mouse(mouse(MouseKind::HWheel, 120, 1.0), (400.0, 100.0), 0);
+        assert!(spin_until(Duration::from_secs(10), || pan() > 0.0 && thumb(295).is_some_and(|t| t.0 > rest.0 + 5)), "the thumb follows the wheel");
+        view.script("window.__bb.cur().contentWindow.scrollTo(0,0)", 0);
+        assert!(spin_until(Duration::from_secs(10), || thumb(295) == Some(rest)), "and a pan by script or key: {:?}", thumb(295));
+
+        // under the pointer the thumb is 8 px; a drag pans, also once the pointer left the view
+        view.mouse(mouse(MouseKind::Move, 0, 1.0), (100.0, 294.0), 0);
+        assert!(spin_until(Duration::from_secs(10), || thumb(290).is_some()), "wider under the pointer");
+        view.mouse(mouse(MouseKind::Down(Btn::Left), 0, 1.0), (100.0, 294.0), 0);
+        // (a drag is many moves: the first may come before the page is ready for them)
+        let wobble = Cell::new(0.0);
+        let dragged = |x: f32, y: f32, to: f64| spin_until(Duration::from_secs(10), || {
+            wobble.set(1.0 - wobble.get());
+            view.mouse(mouse(MouseKind::Move, 0, 1.0), (x, y + wobble.get()), 0);
+            near(pan(), to, 4.0)
+        });
+        assert!(dragged(150.0, 200.0, 125.0), "the thumb drags over the message: {}", pan());
+        assert!(dragged(340.0, 350.0, 600.0), "and under the view: {}", pan());
+        view.mouse(mouse(MouseKind::Up(Btn::Left), 0, 1.0), (340.0, 350.0), 0);
+        view.mouse(mouse(MouseKind::Move, 0, 1.0), (500.0, 200.0), 0);
+        spin_until(Duration::from_millis(500), || false);
+        assert!(near(pan(), 600.0, 4.0), "let go there, the drag is over: {}", pan());
+        assert!(spin_until(Duration::from_secs(10), || thumb(290).is_none()), "and the thumb is thin again");
+
+        // a press on the track pages towards it; at the end it goes no further
+        for _ in 0..3 {
+            view.mouse(mouse(MouseKind::Move, 0, 1.0), (790.0, 294.0), 0);
+            view.mouse(mouse(MouseKind::Down(Btn::Left), 0, 1.0), (790.0, 294.0), 0);
+            view.mouse(mouse(MouseKind::Up(Btn::Left), 0, 1.0), (790.0, 294.0), 0);
+        }
+        assert!(spin_until(Duration::from_secs(10), || near(pan(), 1200.0, 1.0)), "the track pages to the end: {}", pan());
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_some_and(|t| t.1 >= 796)), "the thumb is at its end: {:?}", thumb(295));
+
+        // in a conversation the reader scrolls the page: its last lines stand over the bar
+        view.script("window.__bb.conv(true);window.__bb.at(113)", 0);
+        let blue = |y: u32| view.frame().is_some_and(|f| { let p = &f.pixels[(y * f.stride + 400 * 4) as usize..][..3]; p[0] > 200 && p[2] < 60 });
+        assert!(spin_until(Duration::from_secs(10), || (282..287).all(blue)), "the message's end is above the bar");
+        assert!(thumb(295).is_some() && near(pan(), 1200.0, 1.0), "the bar stays, and the pan");
+        view.script("window.__bb.conv(false)", 0);
+
+        // a right-to-left page starts at its right end
+        show(2, "<style>html{direction:rtl}</style><div style=\"width:1600px;height:100px\"></div>");
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_some_and(|t| near(f64::from(t.0), 400.0, 4.0) && t.1 >= 796)), "{:?}", thumb(295));
+
+        // a page that fits, or one that hides what is wider, has none; one that widens later gets one
+        show(3, "<div id=g style=\"width:300px;height:100px\"></div>");
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_none()), "no bar where the page fits");
+        assert!(heard.borrow().iter().any(|m| m == "height:3:101:0"), "nor room for one: {:?}", heard.borrow());
+        view.script("window.__bb.cur().contentDocument.getElementById('g').style.cssText='width:1600px;height:140px'", 0);
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_some()), "the page grew wider");
+        assert!(spin_until(Duration::from_secs(10), || heard.borrow().iter().any(|m| m == "resize:3:153:1")), "{:?}", heard.borrow());
+        // the view as wide as the page: the bar goes
+        view.resize(1700, 300, 1.0);
+        assert!(spin_until(Duration::from_secs(10), || view.frame().is_some_and(|f| f.width == 1700) && thumb(295).is_none()), "the page fits again");
+        view.resize(800, 300, 1.0);
+        show(4, "<style>html{overflow-x:hidden}</style><div style=\"width:1600px;height:100px\"></div>");
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_none()), "a page that hides its overflow does not pan");
+
+        // the next message's ground has no bar on it while it lays out
+        show(5, "<div style=\"width:1600px;height:100px\"></div>");
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_some()));
+        view.script("window.__bb.away(\"#ffffff\")", 0);
+        assert!(spin_until(Duration::from_secs(10), || thumb(295).is_none()), "the bar goes with its message");
+    }
+
+    #[test]
+    fn a_held_press_outside_the_view_goes_to_its_edge_and_is_no_click() {
+        let size = (800.0, 300.0, 1.0);
+        assert_eq!(held_point((10.0, 20.0), (5.0, 5.0), size, true), (10.0, 20.0), "inside: as it is");
+        assert_eq!(held_point((400.0, 350.0), (100.0, 294.0), size, false), (400.0, 299.0));
+        assert_eq!(held_point((-5.0, 900.0), (100.0, 294.0), size, false), (0.0, 299.0));
+        // let go just past a link at the edge: away from the link, so it is not followed
+        assert_eq!(held_point((100.0, 310.0), (100.0, 294.0), size, true), (112.0, 299.0));
+        assert_eq!(held_point((820.0, 294.0), (795.0, 294.0), size, true), (783.0, 294.0));
+        let away = crate::ui::webview::layer_input::AWAY;
+        let away = (away.0 as f32, away.1 as f32);
+        assert_eq!(held_point(away, (100.0, 294.0), size, true), away, "a press called off stays outside");
     }
 
     /// A message that grows after it showed (a late picture, table or font), in a slot sized as

@@ -5,6 +5,10 @@ GitHub release, its first line is the note Hub shows, and a release is refused w
 has no section here. Before tagging, rename "Unreleased" to the version and the date, for
 example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
+## Unreleased
+
+- Reader (Servo): a message wider than its view (a fixed-width newsletter) now shows a horizontal scrollbar at the bottom of the view, as with WebView2, in a conversation too. Drag its thumb, click beside it to move by a page, or turn the wheel over it; it follows the wheel and the keys, and it covers none of the message.
+
 ## 0.19.0 — 2026-12-20
 
 The AI assistant can do much more of what you can: write and revise mail, plan repeating events with guests, and manage contacts, Files, filters and calendars, always asking before it emails anyone or deletes mail, events, contacts or files; attachments open in mdmail's own preview; cells copied from a spreadsheet paste as a table; and on Windows, notifications no longer fill up memory and the Servo reader shows emoji in colour.
