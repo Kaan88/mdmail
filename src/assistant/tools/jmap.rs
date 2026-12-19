@@ -38,7 +38,116 @@ pub(super) fn tools() -> Vec<Tool> {
         },
         read("jmap_download", "Preview a whole mail message by blob ID, with attachment placeholders. Use read_attachment to read attachment text.",
             obj(json!({"account": account(), "blobId": p(), "accountId": p(), "type": p()}), &["blobId"]), download),
+        read("list_masked_addresses", "List the account's masked addresses (Settings > Password & sign-in): id, address, website, description and whether each is on.",
+            obj(json!({"account": account(), "accountId": p()}), &[]), list_masked),
+        Tool {
+            risk: Risk::Confirm, describe: Some(describe_masked_update), details: Some(|a| a["_details"].as_str().map(str::to_owned)),
+            confirm_label: Some(|_| Some("Save".into())),
+            ..read("update_masked_address", "Turn a masked address on or off (off rejects new mail sent to it) or change its description. Give only what changes. The user always approves.",
+                obj(json!({"account": account(), "accountId": p(), "address": str_("The masked address or its id from list_masked_addresses."),
+                    "enabled": super::bool_("true = on, false = off (new mail to it is rejected)."), "description": str_("A new description; empty clears it.")}), &["address"]),
+                update_masked)
+        },
+        Tool {
+            risk: Risk::Confirm, describe: Some(describe_masked_delete), details: Some(|a| a["_details"].as_str().map(str::to_owned)),
+            confirm_label: Some(|_| Some("Delete address".into())),
+            ..read("delete_masked_address", "Delete a masked address for good. The user always approves.",
+                obj(json!({"account": account(), "accountId": p(), "address": str_("The masked address or its id from list_masked_addresses.")}), &["address"]),
+                delete_masked)
+        },
     ]
+}
+
+fn masked_target(a: &Value, ctx: &Ctx) -> Result<Target, String> {
+    let t = select(a, ctx)?;
+    crate::masked::context(&t.client).ok_or("This account does not offer masked addresses.")?;
+    Ok(t)
+}
+
+fn masked_list(ctx: &Ctx, t: &Target) -> Result<Vec<crate::masked::Masked>, String> {
+    t.send(ctx, false, || crate::masked::list(&t.client).map_err(|e| if e.unavailable() {
+        "Masked addresses aren't available for this account or server.".to_owned()
+    } else {
+        format!("Could not read the masked addresses ({}).", e.kind)
+    }))
+}
+
+fn masked_json(m: &crate::masked::Masked) -> Value {
+    json!({"id": m.id, "email": m.email, "website": m.for_domain, "description": m.description, "enabled": m.enabled})
+}
+
+fn list_masked(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = masked_target(a, ctx)?;
+    Ok(Outcome::ok(pretty(&json!(masked_list(ctx, &t)?.iter().map(masked_json).collect::<Vec<_>>()))))
+}
+
+/// The one address `address` names, by id or address, pinned for the run.
+fn pin_masked(a: &mut Value, ctx: &Ctx) -> Result<(Target, crate::masked::Masked), String> {
+    let t = masked_target(a, ctx)?;
+    let spec = str_arg(a, "address");
+    let list = masked_list(ctx, &t)?;
+    let m = list.iter().find(|m| m.id == spec).or_else(|| list.iter().find(|m| m.email.eq_ignore_ascii_case(spec)))
+        .ok_or_else(|| format!("No masked address \"{spec}\". Use list_masked_addresses."))?.clone();
+    a["_maskedTarget"] = super::records::pin(&t);
+    a["_reviewed"] = masked_json(&m);
+    Ok((t, m))
+}
+
+/// The pinned account, and the address as it was reviewed (changed since: refused).
+fn reviewed_masked(a: &Value, ctx: &Ctx) -> Result<(Target, String), String> {
+    let target = &a["_maskedTarget"];
+    let t = mail::target_of(ctx.mail.as_ref(), str_arg(target, "login"), str_arg(target, "account"))?;
+    if target["generation"].as_u64() != Some(t.generation()) { return Err(super::LOGGED_OUT.into()); }
+    let id = str_arg(&a["_reviewed"], "id").to_owned();
+    let now = masked_list(ctx, &t)?;
+    if now.iter().find(|m| m.id == id).map(masked_json).as_ref() != Some(&a["_reviewed"]) {
+        return Err("The masked address changed after review. Look at it again before changing it.".into());
+    }
+    Ok((t, id))
+}
+
+fn describe_masked_update(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let enabled = match a.get("enabled").filter(|v| !v.is_null()) { Some(v) => Some(v.as_bool().ok_or("Give enabled as true or false.")?), None => None };
+    let description = match a.get("description").filter(|v| !v.is_null()) { Some(v) => Some(v.as_str().ok_or("Give the description as text.")?.trim().to_owned()), None => None };
+    let (t, m) = pin_masked(a, ctx)?;
+    let enabled = enabled.filter(|on| *on != m.enabled);
+    let description = description.filter(|d| m.description.as_deref().unwrap_or("") != d.as_str());
+    if enabled.is_none() && description.is_none() { return Err("That would not change the masked address.".into()); }
+    let line = super::super::context::one_line;
+    let mut details = format!("Address: {}\nWebsite: {}", m.email, line(m.for_domain.as_deref().unwrap_or("(none)")));
+    if let Some(d) = &description {
+        details.push_str(&format!("\nDescription: {} → {}", line(m.description.as_deref().unwrap_or("(none)")), if d.is_empty() { "(none)".into() } else { line(d) }));
+    }
+    a["_change"] = json!({"enabled": enabled, "description": description});
+    a["_details"] = json!(details);
+    Ok(match enabled {
+        Some(false) => format!("Turn off masked address {} on {}. New mail sent to it will be rejected.", m.email, login_label(&t)),
+        Some(true) => format!("Turn on masked address {} on {}.", m.email, login_label(&t)),
+        None => format!("Change the description of masked address {} on {}.", m.email, login_label(&t)),
+    })
+}
+
+fn update_masked(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let (t, id) = reviewed_masked(a, ctx)?;
+    let change = &a["_change"];
+    let (description, enabled) = (change["description"].as_str(), change["enabled"].as_bool());
+    t.send(ctx, true, || crate::masked::update(&t.client, &id, description, enabled)
+        .map_err(|e| crate::masked::notice("update", &e).to_owned()))?;
+    Ok(Outcome::ok("Saved the masked address."))
+}
+
+fn describe_masked_delete(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let (t, m) = pin_masked(a, ctx)?;
+    let line = super::super::context::one_line;
+    a["_details"] = json!(format!("Address: {}\nWebsite: {}\nDescription: {}", m.email,
+        line(m.for_domain.as_deref().unwrap_or("(none)")), line(m.description.as_deref().unwrap_or("(none)"))));
+    Ok(format!("Delete masked address {} on {}. Mail sent to it will be rejected. This cannot be undone.", m.email, login_label(&t)))
+}
+
+fn delete_masked(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let (t, id) = reviewed_masked(a, ctx)?;
+    t.send(ctx, true, || crate::masked::destroy(&t.client, &id).map_err(|e| crate::masked::notice("destroy", &e).to_owned()))?;
+    Ok(Outcome::ok("Deleted the masked address."))
 }
 
 fn open_message(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -483,6 +592,84 @@ mod tests {
     use crate::assistant::config::{Actions, Settings};
     use crate::assistant::tools::fake;
     use crate::assistant::Cancel;
+
+    /// A Stalwart masked address list of one, answered as the server does; changes go to the fake.
+    fn masked_store() -> fake::Store { masked_store_changing(Default::default()) }
+
+    /// With `changed` set, the server shows the address with another description.
+    fn masked_store_changing(changed: Arc<std::sync::atomic::AtomicBool>) -> fake::Store {
+        let record = json!({"id": "m1", "accountId": "a", "email": "x1@example.test", "forDomain": "shop.test", "description": "Shop", "enable": true});
+        let store = fake::store().object("a", "x:MaskedEmail", record);
+        store.override_call(move |calls| {
+            let (name, id) = (calls[0][0].as_str().unwrap_or(""), &calls[0][2]);
+            match name {
+                "x:MaskedEmail/query" => Some(Ok(vec![json!([name, {"accountId": "a", "ids": ["m1"], "total": 1, "queryState": "q"}, id])])),
+                "x:MaskedEmail/get" => {
+                    let ids = calls[0][1]["ids"].as_array().cloned().unwrap_or_default();
+                    let list: Vec<Value> = if ids.is_empty() { vec![] } else {
+                        let description = if changed.load(std::sync::atomic::Ordering::SeqCst) { "Edited elsewhere" } else { "Shop" };
+                        vec![json!({"id": "m1", "accountId": "a", "email": "x1@example.test", "forDomain": "shop.test", "description": description, "enable": true})]
+                    };
+                    Some(Ok(vec![json!([name, {"accountId": "a", "list": list}, id])]))
+                }
+                _ => None,
+            }
+        });
+        store
+    }
+
+    fn masked_call(store: &fake::Store, host: &Arc<fake::TestHost>, name: &str, args: Value) -> Result<Outcome, String> {
+        let mut settings = Settings::default();
+        settings.actions = Actions::Auto;
+        let ctx = Ctx::new(&settings, host.clone(), Arc::new(fake::mail(store, vec![])), Cancel::new());
+        super::super::run_tool(&crate::assistant::history::ToolCall { id: "c".into(), name: name.into(), args, invalid: false }, &ctx)
+    }
+
+    #[test]
+    fn masked_addresses_are_listed_switched_and_deleted_after_the_card() {
+        let store = masked_store();
+        let skip = Arc::new(fake::TestHost::new(false));
+        let listed = masked_call(&store, &skip, "list_masked_addresses", json!({})).unwrap().content;
+        assert!(listed.contains("x1@example.test") && listed.contains("\"enabled\": true") && listed.contains("shop.test"), "{listed}");
+
+        assert!(masked_call(&store, &skip, "update_masked_address", json!({"address": "x1@example.test", "enabled": false})).unwrap().content.contains("skipped"));
+        let card = &skip.asked()[0];
+        assert!(card.always && card.description.starts_with("Turn off masked address x1@example.test"), "{}", card.description);
+        assert!(masked_call(&store, &skip, "update_masked_address", json!({"address": "m1", "enabled": true})).unwrap_err().contains("would not change"));
+        assert!(masked_call(&store, &skip, "delete_masked_address", json!({"address": "nope@example.test"})).unwrap_err().contains("No masked address"));
+        assert!(store.calls("x:MaskedEmail/set").is_empty());
+
+        let allow = Arc::new(fake::TestHost::new(true));
+        assert_eq!(masked_call(&store, &allow, "update_masked_address", json!({"address": "X1@example.test", "enabled": false, "description": ""})).unwrap().content,
+            "Saved the masked address.");
+        assert!(allow.asked()[0].details.as_deref().unwrap().contains("Description: Shop → (none)"));
+        assert_eq!(store.calls("x:MaskedEmail/set")[0]["update"]["m1"], json!({"enable": false, "description": null}));
+        assert_eq!(masked_call(&store, &allow, "delete_masked_address", json!({"address": "m1"})).unwrap().content, "Deleted the masked address.");
+        let card = &allow.asked()[1];
+        assert!(card.always && card.danger && card.description.contains("cannot be undone"));
+        assert_eq!(store.calls("x:MaskedEmail/set")[1]["destroy"], json!(["m1"]));
+    }
+
+    #[test]
+    fn a_masked_address_changed_after_the_card_is_left_alone() {
+        struct ThenChange(fake::TestHost, Arc<std::sync::atomic::AtomicBool>);
+        impl super::super::Host for ThenChange {
+            fn approve(&self, text: &str, opts: super::super::Approve<'_>, signal: &Cancel) -> bool {
+                let yes = self.0.approve(text, opts, signal);
+                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                yes
+            }
+        }
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = masked_store_changing(changed.clone());
+        let mut settings = Settings::default();
+        settings.actions = Actions::Auto;
+        let ctx = Ctx::new(&settings, Arc::new(ThenChange(fake::TestHost::new(true), changed)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let err = super::super::run_tool(&crate::assistant::history::ToolCall { id: "c".into(), name: "delete_masked_address".into(),
+            args: json!({"address": "m1"}), invalid: false }, &ctx).unwrap_err();
+        assert!(err.contains("changed after review"), "{err}");
+        assert!(store.calls("x:MaskedEmail/set").is_empty());
+    }
 
     #[test]
     fn raw_jmap_selects_only_by_login_id_when_two_logins_share_a_principal() {
