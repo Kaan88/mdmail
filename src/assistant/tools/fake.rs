@@ -197,6 +197,12 @@ impl Store {
         self
     }
 
+    /// The user edits identity `id` (its name, its Bcc) while the store is in use.
+    pub fn edit_identity(&self, account: &str, id: &str, edit: impl FnOnce(&mut Value)) {
+        let mut state = self.inner.lock().unwrap();
+        if let Some(identity) = state.account_mut(account).identities.iter_mut().find(|i| i["id"] == id) { edit(identity); }
+    }
+
     pub fn object(self, account: &str, kind: &str, value: Value) -> Store {
         self.inner.lock().unwrap().account_mut(account).objects.entry(kind.into()).or_default().push(value);
         self
@@ -373,6 +379,19 @@ fn answer(store: &Arc<Mutex<State>>, calls: &Value) -> Result<Vec<Value>, String
                         if part["blobId"].is_string() { found.push(part); }
                     }
                     entry["attachments"] = json!(found);
+                }
+                for entry in list.iter_mut().filter(|e| kind == "Email" && e["textBody"].is_null() && e["bodyStructure"].is_object()) {
+                    let mut text = Vec::new();
+                    let mut html = Vec::new();
+                    let mut queue = vec![entry["bodyStructure"].clone()];
+                    while let Some(part) = queue.pop() {
+                        if let Some(children) = part["subParts"].as_array() { queue.extend(children.iter().rev().cloned()); }
+                        if part["partId"].is_string() {
+                            if part["type"] == "text/html" { html.push(part) } else { text.push(part) }
+                        }
+                    }
+                    entry["htmlBody"] = json!(if html.is_empty() { text.clone() } else { html });
+                    entry["textBody"] = json!(text);
                 }
                 if let Some(properties) = args["properties"].as_array() {
                     for entry in &mut list {

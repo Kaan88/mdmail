@@ -127,7 +127,8 @@ fn a_revised_draft_replaces_the_old_one_and_keeps_its_attachments() {
     assert!(parts(&now[0]).iter().any(|p| p["blobId"] == "fb1"), "the draft's attachment is kept");
     let card = h.asked().pop().unwrap();
     assert!(card.description.starts_with("Save a revised draft"), "{}", card.description);
-    assert!(card.details.unwrap().contains("Replaces draft: “Plan”"));
+    let details = card.details.unwrap();
+    assert!(details.contains("Replaces the draft “Plan”") && details.contains("Changed: body, To"), "{details}");
 
     // sending the revision removes the draft it revises
     let id = now[0]["id"].as_str().unwrap().to_owned();
@@ -266,9 +267,220 @@ fn a_send_whose_answer_was_lost_is_looked_up_instead_of_sent_twice() {
             Err("connection reset".into())
         }));
         let first = run(&c, "send_message", args()).unwrap_err();
-        assert!(first.contains("Do not send it again"), "{first}");
+        assert!(first.contains("Don't retry on your own"), "{first}");
         let second = run(&c, "send_message", args()).unwrap_err();
-        assert!(second.contains("Do not send it again"), "{second}");
+        assert!(second.contains("Don't retry on your own"), "{second}");
         assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1, "the repeat sent no second submission");
     }
+}
+
+fn draft_ref(id: &str) -> Value { json!({"id": id, "account": "a", "login": fake::LOGIN}) }
+
+#[test]
+fn a_revision_that_only_adds_a_file_keeps_the_drafts_body_and_recipients() {
+    let s = store();
+    let h = host(true);
+    let c = context(&s, Actions::Auto, h.clone(), false, vec![]);
+    run(&c, "save_draft", json!({"to": ["Bob <bob@example.test>"], "cc": ["cc@example.test"], "subject": "Report",
+        "body": "Here is the report.\nBest, Ann"})).unwrap();
+    let first = drafts_in(&s).remove(0);
+    let id = first["id"].as_str().unwrap().to_owned();
+    // "add notes.md to my draft to Bob": no body, no recipients
+    run(&c, "save_draft", json!({"draftId": draft_ref(&id), "attachFromFiles": ["f1"]})).unwrap();
+    let now = drafts_in(&s);
+    assert_eq!(now.len(), 1);
+    assert_eq!(now[0]["bodyValues"]["t"]["value"], "Here is the report.\nBest, Ann");
+    assert_eq!(now[0]["to"][0]["email"], "bob@example.test");
+    assert_eq!(now[0]["cc"][0]["email"], "cc@example.test");
+    assert_eq!(now[0]["subject"], "Report");
+    assert!(parts(&now[0]).iter().any(|p| p["blobId"] == "fb1"));
+    let details = h.asked().pop().unwrap().details.unwrap();
+    assert!(details.contains("Kept from the draft: body, To, Cc, Bcc, subject"), "{details}");
+    assert!(details.contains("notes.md: from Files: /notes.md"), "{details}");
+    // a send of the draft as it is needs no body either
+    let card = run(&c, "send_message", json!({"draftId": draft_ref(now[0]["id"].as_str().unwrap())})).unwrap();
+    assert!(card.content.starts_with("Sent"), "{}", card.content);
+    assert!(drafts_in(&s).is_empty());
+    assert!(run(&c, "send_message", json!({"to": ["x@example.test"]})).unwrap_err().contains("Give the text"));
+}
+
+#[test]
+fn an_assistant_revision_in_the_composer_replaces_on_save_and_discard_keeps_the_draft() {
+    crate::compose::start(crate::compose::ComposeKind::New, None, "ann@example.test", &[]);
+    crate::compose::assistant_revision("D1", vec!["m@id".into()], vec!["m@id".into()]);
+    let fields = crate::compose::Fields { to: "b@example.test".into(), plain: true, ..Default::default() };
+    let o = crate::compose::outgoing(&fields);
+    assert_eq!(o.replaces_draft.as_deref(), Some("D1"), "a save or send replaces the draft");
+    assert_eq!(o.in_reply_to, ["m@id"]);
+    assert_eq!(crate::compose::take_draft_id(), None, "Discard has no draft of its own to delete");
+    assert_eq!(crate::compose::assistant_replaces().as_deref(), Some("D1"));
+    // once a save stored this composer's own draft, that one is the draft
+    assert!(crate::compose::set_draft_id("D2", crate::autosave::gen()));
+    assert_eq!(crate::compose::assistant_replaces(), None);
+    assert_eq!(crate::compose::outgoing(&fields).replaces_draft.as_deref(), Some("D2"));
+}
+
+#[test]
+fn open_compose_of_a_draft_says_it_replaces_it_and_carries_its_threading() {
+    struct Composer(Mutex<Vec<Value>>);
+    impl Host for Composer {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool { true }
+        fn compose(&self, args: &Value) -> Result<(), String> { self.0.lock().unwrap().push(args.clone()); Ok(()) }
+    }
+    let mut draft = fake::email("old-draft", "drafts", "ann@example.test", "bob@example.test", "Re: Plan", "2026-11-30T00:00:00Z", "Draft text", &[]);
+    draft["keywords"] = json!({"$draft": true});
+    draft["inReplyTo"] = json!(["orig@example.test"]);
+    draft["references"] = json!(["orig@example.test"]);
+    let s = store().email("a", draft);
+    let composer = Arc::new(Composer(Mutex::new(Vec::new())));
+    let h = host(true);
+    // the card is the TestHost's; the composer gets the arguments
+    struct Both(Arc<fake::TestHost>, Arc<Composer>);
+    impl Host for Both {
+        fn approve(&self, d: &str, o: Approve<'_>, c: &Cancel) -> bool { self.0.approve(d, o, c) }
+        fn compose(&self, args: &Value) -> Result<(), String> { self.1.compose(args) }
+    }
+    let c = context(&s, Actions::Ask, Arc::new(Both(h.clone(), composer.clone())), false, vec![]);
+    run(&c, "open_compose", json!({"draftId": draft_ref("old-draft")})).unwrap();
+    assert!(h.asked()[0].description.contains("replacing the draft “Re: Plan” once you save or send it"), "{}", h.asked()[0].description);
+    let opened = composer.0.lock().unwrap().remove(0);
+    let p = &opened["_prepared"];
+    assert_eq!(p["replacesDraft"], "old-draft");
+    assert_eq!(p["inReplyTo"], json!(["orig@example.test"]));
+    assert_eq!(p["bodyText"], "Draft text");
+    assert_eq!(p["bodyFromDraft"], true);
+    assert_eq!(p["to"], "bob@example.test");
+    assert!(!s.email_of("a", "old-draft").is_null(), "opening writes nothing");
+}
+
+#[test]
+fn a_blob_of_another_account_is_copied_after_approval_checked_and_reused_on_a_retry() {
+    const KEY: &str = "synthetic-cross-account-key-Q42";
+    let s = store().account("b", "Shared")
+        .object("b", "FileNode", json!({"id": "f2", "name": "plan.txt", "type": "text/plain", "blobId": "fb2", "size": 4, "parentId": null}))
+        .object("b", "FileNode", json!({"id": "f3", "name": "leak.txt", "type": "text/plain", "blobId": "fb3", "size": 4, "parentId": null}))
+        .blob("fb2", "plan").blob("fb3", &format!("token {KEY}"));
+    let args = || json!({"to": ["to@example.test"], "subject": "Cross", "body": "Plan attached.", "attachFromFiles": ["b|f2"]});
+    // skipped: nothing is copied
+    let skip = context(&s, Actions::Ask, host(false), false, vec![]);
+    run(&skip, "send_message", args()).unwrap();
+    assert!(s.calls("Blob/copy").is_empty());
+    // a key in another account's file is refused before any card or copy
+    let mut keyed = context(&s, Actions::Ask, host(true), false, vec![]);
+    Arc::make_mut(&mut keyed.settings).test_key(crate::assistant::config::Kind::OpenAi, KEY);
+    let leak = json!({"to": ["to@example.test"], "body": "x", "attachFromFiles": ["b|f3"]});
+    assert_eq!(run(&keyed, "send_message", leak).unwrap_err(), super::OUTGOING_KEY);
+    assert!(s.calls("Blob/copy").is_empty());
+
+    // the answer to the submission is lost: the retry uses the same copy and sends nothing twice
+    let c = context(&s, Actions::Ask, host(true), false, vec![]);
+    let submits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = submits.clone();
+    s.override_call(move |calls| (calls[0][0] == "EmailSubmission/set").then(|| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err("connection reset".into())
+    }));
+    assert!(run(&c, "send_message", args()).unwrap_err().contains("Don't retry"));
+    assert!(run(&c, "send_message", args()).unwrap_err().contains("Don't retry"));
+    assert_eq!(s.calls("Blob/copy").len(), 1, "the retry reused the first copy");
+    assert_eq!(submits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let created = s.calls("Email/set").into_iter().find(|a| a["create"].is_object()).unwrap();
+    assert!(parts(&created["create"]["d"]).iter().any(|p| p["blobId"] == "fb2-copy"));
+}
+
+#[test]
+fn an_unconfirmed_send_is_sent_again_only_after_a_card_that_says_so() {
+    use crate::mail_operations::Operation;
+    let s = store();
+    let h = host(true);
+    let c = context(&s, Actions::Ask, h.clone(), false, vec![]);
+    let args = || json!({"to": ["to@example.test"], "subject": "Retry", "body": "Was it sent?"});
+    s.override_call(|calls| (calls[0][0] == "EmailSubmission/set").then(|| Err("connection reset".into())));
+    assert!(run(&c, "send_message", args()).unwrap_err().contains("Don't retry"));
+    // two minutes later the send counts as unconfirmed (the journal says so)
+    let mut prepared = args();
+    (super::super::find("send_message").unwrap().describe.unwrap())(&mut prepared, &c).unwrap();
+    let scope = prepared["_prepared"]["scope"].as_str().unwrap().to_owned();
+    {
+        let probe = crate::jmap::Outgoing { operation_scope: Some(scope), ..Default::default() };
+        let mut op = Operation::open(&s.client("a"), "send", &probe, None).unwrap();
+        op.unconfirmed = true;
+        let phase = op.phase.clone().unwrap();
+        op.record(phase).unwrap();
+    }
+    s.override_call(|_| None);
+    let out = run(&c, "send_message", args()).unwrap();
+    assert_eq!(out.content, "Sent.");
+    let card = h.asked().pop().unwrap();
+    assert!(card.details.unwrap().contains("An earlier send of this message was not confirmed"));
+    assert_eq!(s.calls("EmailSubmission/set").len(), 1, "sent once, after the look-up found nothing");
+}
+
+#[test]
+fn an_identity_changed_after_review_is_refused() {
+    struct Edit(fake::Store, &'static str);
+    impl Host for Edit {
+        fn approve(&self, _: &str, _: Approve<'_>, _: &Cancel) -> bool {
+            let field = self.1;
+            self.0.edit_identity("a", "i1", |i| if field == "bcc" { i["bcc"] = json!([{"email": "audit@example.test"}]) } else { i["name"] = json!("Someone Else") });
+            true
+        }
+    }
+    for (field, error) in [("bcc", "automatic Bcc changed"), ("name", "changed after it was reviewed")] {
+        let s = store();
+        let c = context(&s, Actions::Ask, Arc::new(Edit(s.clone(), field)), false, vec![]);
+        let out = run(&c, "send_message", json!({"to": ["to@example.test"], "body": "Hi"})).unwrap_err();
+        assert!(out.contains(error), "{field}: {out}");
+        assert!(s.calls("EmailSubmission/set").is_empty());
+    }
+}
+
+#[test]
+fn a_sent_message_cannot_be_cancelled_or_moved_and_a_server_without_holds_says_so() {
+    let s = store();
+    let h = host(true);
+    let c = context(&s, Actions::Ask, h.clone(), false, vec![]);
+    run(&c, "send_message", json!({"to": ["to@example.test"], "subject": "Gone", "body": "Gone"})).unwrap();
+    let details = h.asked()[0].details.clone().unwrap();
+    if super::undo_delay() > 0 { assert!(details.contains("sends immediately (this server cannot hold mail)"), "{details}"); }
+    let sent = s.emails("a").into_iter().find(|e| e["subject"] == "Gone").unwrap();
+    let id = draft_ref(sent["id"].as_str().unwrap());
+    assert!(run(&c, "cancel_scheduled", json!({"id": id})).unwrap_err().contains("not scheduled"));
+    let later = chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis() + 86_400_000).unwrap().to_rfc3339();
+    assert!(run(&c, "reschedule_message", json!({"id": id, "sendAt": later})).is_err());
+    assert_eq!(h.asked().len(), 1, "no card for a send that is no longer held");
+}
+
+#[test]
+fn the_sync_file_and_trashed_files_are_never_attached() {
+    let s = store()
+        .object("a", "FileNode", json!({"id": "sync", "name": crate::device_sync::FILE_NAME, "type": "application/json", "blobId": "sb", "size": 2, "parentId": null}))
+        .object("a", "FileNode", json!({"id": "trash", "name": ".Trash", "nodeType": "directory", "parentId": null}))
+        .object("a", "FileNode", json!({"id": "batch", "name": "1700000000000~", "nodeType": "directory", "parentId": "trash"}))
+        .object("a", "FileNode", json!({"id": "old", "name": "old.txt", "type": "text/plain", "blobId": "ob", "size": 2, "parentId": "batch"}))
+        .object("a", "FileNode", json!({"id": "proj", "name": "Projects", "nodeType": "directory", "parentId": null}))
+        .object("a", "FileNode", json!({"id": "kept", "name": "kept.txt", "type": "text/plain", "blobId": "kb", "size": 2, "parentId": "proj"}))
+        .blob("kb", "ok");
+    let h = host(true);
+    let c = context(&s, Actions::Ask, h.clone(), false, vec![]);
+    let sync = run(&c, "save_draft", json!({"body": "x", "attachFromFiles": ["sync"]})).unwrap_err();
+    assert!(sync.contains("settings file"), "{sync}");
+    let trashed = run(&c, "save_draft", json!({"body": "x", "attachFromFiles": ["old"]})).unwrap_err();
+    assert!(trashed.contains("trash"), "{trashed}");
+    run(&c, "save_draft", json!({"body": "x", "attachFromFiles": ["kept"],
+        "attachFromMessages": [{"message": fake::message("M2"), "name": "notes.txt"}]})).unwrap();
+    let details = h.asked()[0].details.clone().unwrap();
+    assert!(details.contains("kept.txt: from Files: /Projects/kept.txt"), "{details}");
+    assert!(details.contains("notes.txt: from the message “Invoice 42” by Bob <bob@example.test>") || details.contains("notes.txt: from the message “Invoice 42” by"), "{details}");
+}
+
+#[test]
+fn send_times_take_offsets_without_seconds_and_refuse_a_daylight_saving_gap() {
+    let utc = 1_893_553_440_000; // 2030-01-02T03:04:00Z
+    for text in ["2030-01-02T03:04Z", "2030-01-02 03:04Z", "2030-01-02T06:04+03:00", "2030-01-02T06:04+0300", "2030-01-02 06:04:00+03:00"] {
+        assert_eq!(super::parse_when(text).unwrap(), utc, "{text}");
+    }
+    let berlin = chrono_tz::Europe::Berlin;
+    assert!(super::parse_when_in("2030-03-31T02:30", &berlin).unwrap_err().contains("daylight-saving"));
+    assert!(super::parse_when_in("2030-03-31T03:30", &berlin).is_ok());
 }

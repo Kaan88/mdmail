@@ -457,14 +457,15 @@ impl Shell {
         opening.cc = str_("cc");
         opening.bcc = str_("bcc");
         opening.subject = str_("subject");
-        let body = args["body"].as_str().unwrap_or_default();
-        if !body.is_empty() {
-            // a Markdown body comes as the HTML the tool showed for review
+        let body = p["bodyText"].as_str().unwrap_or_default();
+        if !body.is_empty() || p["bodyHtml"].is_string() {
+            // a Markdown body, or a revised draft's formatted one, comes as the HTML reviewed
             let mut doc = match p["bodyHtml"].as_str() {
                 Some(html) => crate::rte::model::Doc { blocks: crate::rte::html::import(html) },
                 None => crate::rte::model::Doc::from_text(body),
             };
-            if original.is_some() { doc.blocks.extend(crate::rte::doc().blocks); }
+            // a revised draft's body holds its own quote
+            if original.is_some() && p["bodyFromDraft"] != true { doc.blocks.extend(crate::rte::doc().blocks); }
             doc.fix();
             crate::rte::set_doc(doc);
         }
@@ -480,6 +481,8 @@ impl Shell {
             .or_else(|| (!raw_of.is_empty()).then_some(raw_of))
             .map(str::to_owned);
         self.open_composer(cx, title, raw_of, opening, true);
+        // an account change or a busy dock can keep the composer from opening
+        if self.composer.is_none() { return Err("The composer could not be opened.".into()); }
         if let Some(k) = self.composer.as_mut() {
             k.source_row_id = source_row;
             // the composer's menus as the assistant set them: importance, receipts and tags
@@ -490,15 +493,23 @@ impl Shell {
                 if !k.recovered_keywords.iter().any(|known| known == tag) { k.recovered_keywords.push(tag.to_owned()); }
             }
         }
-        // a revised draft: this composer's saves and its send replace it
-        if let Some(id) = p["replacesDraft"].as_str() { compose::set_draft_id(id, crate::autosave::gen()); }
+        // a revised draft: this composer's saves and its send replace it; Discard leaves it
+        if let Some(id) = p["replacesDraft"].as_str() {
+            let list = |key: &str| serde_json::from_value::<Vec<String>>(p[key].clone()).unwrap_or_default();
+            compose::assistant_revision(id, list("inReplyTo"), list("references"));
+            self.protect_draft(id);
+        }
+        // one row each: a forward already carries the original's attachments
+        let have = compose::attachments_now();
         let parts: Vec<jmap::Attachment> = p["parts"].as_array().into_iter().flatten().map(|part| jmap::Attachment {
             blob_id: part["blobId"].as_str().unwrap_or_default().to_owned(),
             name: part["name"].as_str().unwrap_or("attachment").to_owned(),
             mime: part["type"].as_str().unwrap_or("application/octet-stream").to_owned(),
             size: part["size"].as_u64().unwrap_or(0) as usize,
-        }).filter(|a| !a.blob_id.is_empty()).collect();
+        }).filter(|a| !a.blob_id.is_empty() && !have.iter().any(|h| h.blob_id == a.blob_id && h.name == a.name)).collect();
         if !parts.is_empty() { compose::add_attachments(parts); }
+        // what the assistant set is where this composer starts: closing it untouched saves nothing
+        self.compose_baseline();
         Ok(())
     }
 

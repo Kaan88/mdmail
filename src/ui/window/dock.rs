@@ -225,13 +225,17 @@ impl Shell {
     }
 
     pub(super) fn protect_draft(&self, id: &str) {
+        crate::jmap::watch_protected(&self.dock.protected_drafts);
         self.dock.protected_drafts.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
     }
 
     pub(super) fn refresh_protected_drafts(&self) {
+        crate::jmap::watch_protected(&self.dock.protected_drafts);
         let active = self.composer.as_ref().and_then(|_| compose::snapshot().draft_id().map(String::from));
+        // the draft an assistant revision replaces stays too, until the composer saves over it
+        let revised = self.composer.as_ref().and_then(|_| compose::assistant_replaces());
         let mut protected = self.dock.protected_drafts.lock().unwrap_or_else(|e| e.into_inner());
-        *protected = active.into_iter().chain(self.dock.slots.iter().filter_map(|s| s.state.draft_id().map(String::from))).collect();
+        *protected = active.into_iter().chain(revised).chain(self.dock.slots.iter().flat_map(|s| [s.state.draft_id(), s.state.assistant_replaces()]).flatten().map(String::from)).collect();
     }
 
     /// Saves parked draft `id` to the server (over its earlier draft, if it has one).
