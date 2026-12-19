@@ -86,7 +86,7 @@ fn the_notification_icon_is_a_small_square_png() {
     assert!((32..=256).contains(&w), "the icon is {w} px");
     // and it decodes, to that size
     let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().unwrap_or_else(|e| panic!("{} does not decode: {e}", path.display()));
-    let mut pixels = vec![0; reader.output_buffer_size()];
+    let mut pixels = vec![0; reader.output_buffer_size().expect("frame size fits in memory")];
     let frame = reader.next_frame(&mut pixels).unwrap_or_else(|e| panic!("{} does not decode: {e}", path.display()));
     assert_eq!((frame.width, frame.height), (w, h));
 }
