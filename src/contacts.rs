@@ -572,7 +572,21 @@ pub fn detail_of(c: &Value) -> ContactDetail {
         }).unwrap_or_default(),
         notes: c["notes"].as_object().and_then(|o| o.values().next()).and_then(|n| n["note"].as_str()).unwrap_or("").into(),
         birthday: c["anniversaries"].as_object().and_then(|o| o.values().find(|a| a["kind"] == "birth"))
-            .and_then(|a| a["date"]["utc"].as_str().or(a["date"].as_str()).map(|d| d[..10.min(d.len())].to_string())).unwrap_or_default(),
+            .map(|a| birthday_text(&a["date"])).unwrap_or_default(),
+    }
+}
+
+/// An anniversary's date as text: a Timestamp's or a string's first ten characters (YYYY-MM-DD),
+/// or a PartialDate (as a .vcf file's BDAY reads) as YYYY-MM-DD, --MM-DD, YYYY-MM or YYYY.
+fn birthday_text(date: &Value) -> String {
+    if let Some(d) = date["utc"].as_str().or(date.as_str()) { return d.chars().take(10).collect(); }
+    let part = |k: &str| date[k].as_i64();
+    match (part("year"), part("month"), part("day")) {
+        (Some(y), Some(m), Some(d)) => format!("{y:04}-{m:02}-{d:02}"),
+        (None, Some(m), Some(d)) => format!("--{m:02}-{d:02}"),
+        (Some(y), Some(m), None) => format!("{y:04}-{m:02}"),
+        (Some(y), None, None) => format!("{y:04}"),
+        _ => String::new(),
     }
 }
 
