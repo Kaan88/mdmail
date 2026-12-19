@@ -620,17 +620,18 @@ pub fn clipboard_fragment(h: &str) -> String {
     orphan_cells(fragment).unwrap_or_else(|| fragment.to_string())
 }
 
-/// Excel opens its fragment inside the first row, so the fragment (all Windows hands over)
-/// starts with cells whose `<table>` and first `<tr>` were left outside. Put them back.
+/// Excel opens its fragment inside the table, so the fragment (all Windows hands over) starts
+/// with the table's `<col>`s and rows (a copied range) or with a cell (one cell) whose `<table>`
+/// and `<tr>` were left outside. Put them back.
 fn orphan_cells(fragment: &str) -> Option<String> {
-    // only a fragment whose first tag (past white space and comments) is a row or a cell
+    // only a fragment whose first tag (past white space and comments) is a part of a table
     static FIRST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(tr|td|th)[\s>/]").unwrap()
+        regex::Regex::new(r"(?is)\A(?:\s|<!--.*?-->)*<(colgroup|col|thead|tbody|tfoot|tr|td|th)[\s>/]").unwrap()
     });
     let first = FIRST.captures(fragment)?;
-    if first[1].eq_ignore_ascii_case("tr") {
-        Some(format!("<table>{fragment}</table>"))
-    } else {
+    if matches!(first[1].to_ascii_lowercase().as_str(), "td" | "th") {
         Some(format!("<table><tr>{fragment}</table>"))
+    } else {
+        Some(format!("<table>{fragment}</table>"))
     }
 }
