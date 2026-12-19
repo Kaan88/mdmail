@@ -1,7 +1,7 @@
 //! Folder management over JMAP Mailbox and Email methods (5.6).
 use super::mail::{self, check_set, folder_or_throw, str_arg, Folder, Target};
-use super::{obj, str_, Ctx, Outcome, Risk, Tool};
-use crate::jmap::DeleteConfirmation;
+use super::{bool_, obj, str_, Ctx, Outcome, Risk, Tool};
+use crate::jmap::{DeleteConfirmation, DeleteReason};
 use serde_json::{json, Value};
 
 pub(super) fn tools() -> Vec<Tool> {
@@ -23,10 +23,145 @@ pub(super) fn tools() -> Vec<Tool> {
             obj(json!({"folder": folder()}), &["folder"]),
             Risk::Change, describe_read, None, mark_read),
     ];
-    entries.into_iter().map(|(name, description, parameters, risk, describe, confirm_label, run)| Tool {
+    let mut tools: Vec<Tool> = entries.into_iter().map(|(name, description, parameters, risk, describe, confirm_label, run)| Tool {
         name, description, parameters, risk, describe: Some(describe),
         details: (name == "delete_folder").then_some(delete_details as fn(&Value) -> Option<String>), confirm_label, run: Some(run), timeout_ms: None,
-    }).collect()
+    }).collect();
+    tools.extend([
+        Tool {
+            name: "empty_folder",
+            description: "Empty a Trash or Junk folder in one step: permanently delete the messages in it, as the folder's Empty Trash / Empty Spam menu does. Messages also filed in another folder are kept. Only for Trash or Junk, and only when the user asked. The user is always asked first.",
+            parameters: obj(json!({"folder": str_("The Trash or Junk folder: name, path or id from list_folders. With several accounts give the id or Account/path.")}), &["folder"]),
+            risk: Risk::Confirm, describe: Some(describe_empty), details: Some(|a| a["_details"].as_str().map(str::to_owned)),
+            confirm_label: Some(|_| Some("Delete for good".into())), run: Some(empty), timeout_ms: Some(120_000),
+        },
+        Tool {
+            name: "mute_folder",
+            description: "Mute or unmute new-mail notifications for one folder on this computer, as the folder menu's Mute notifications does. Mail still arrives.",
+            parameters: obj(json!({"folder": folder(), "muted": bool_("true = no new-mail notifications from this folder, false = notify again.")}), &["folder", "muted"]),
+            risk: Risk::Change, describe: Some(describe_mute), details: None, confirm_label: None, run: Some(mute), timeout_ms: None,
+        },
+        Tool {
+            name: "subscribe_folder",
+            description: "Subscribe to a folder (show it in the sidebar) or unsubscribe (hide it from the sidebar; its mail is kept), as the folder settings' Subscribed switch does.",
+            parameters: obj(json!({"folder": folder(), "subscribed": bool_("true = show in the sidebar, false = hide.")}), &["folder", "subscribed"]),
+            risk: Risk::Change, describe: Some(describe_subscribe), details: None, confirm_label: None, run: Some(subscribe), timeout_ms: None,
+        },
+    ]);
+    tools
+}
+
+/// The messages the empty_folder card lists by subject; the count covers the rest.
+const EMPTY_REVIEW_LINES: usize = 50;
+
+fn describe_empty(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let f = pin(a, ctx)?;
+    if !matches!(f.role.as_str(), "trash" | "junk") {
+        return Err("Only a Trash or Junk folder can be emptied in one step. Use delete_messages for mail in other folders.".into());
+    }
+    let t = target(ctx, &a["_folder"])?;
+    let snapshot = t.send(ctx, false, || t.client.empty_mailbox_snapshot(&f.id))?;
+    if snapshot.is_empty() { return Err(format!("{} is already empty.", label(&f))); }
+    // as the server-side check will: only mail that is in Trash or Junk alone goes for good
+    let boxes = t.send(ctx, false, || t.client.mailboxes())?;
+    let disposable = |folder: &String| crate::folders::role_of(&boxes, folder).is_some_and(|r| matches!(r, "trash" | "junk"));
+    let (snapshot, filed): (Vec<_>, Vec<_>) = snapshot.into_iter().partition(|(_, c)| c.mailboxes().iter().all(disposable));
+    let kept = filed.len();
+    if snapshot.is_empty() {
+        return Err(format!("Every message in {} is also filed in another folder, so emptying it would delete nothing.", label(&f)));
+    }
+    let ids: Vec<String> = snapshot.iter().map(|(id, _)| id.clone()).collect();
+    let shown = &ids[..ids.len().min(EMPTY_REVIEW_LINES)];
+    let rows = t.get(ctx, "Email/get", json!({"ids": shown, "properties": ["id", "subject"]}))?;
+    let lines: Vec<String> = shown.iter().filter_map(|id| rows.iter().find(|row| row["id"] == id.as_str())).map(|row| {
+        let subject = super::super::context::one_line(str_arg(row, "subject"));
+        if subject.is_empty() { "(no subject)".to_owned() } else { subject }
+    }).collect();
+    let count = snapshot.len();
+    let noun = if count == 1 { "message" } else { "messages" };
+    let more = if count > lines.len() { format!("\n… and {} more", count - lines.len()) } else { String::new() };
+    a["_details"] = json!(format!("Messages to delete\n{}{more}", lines.join("\n")));
+    a["_messages"] = json!(snapshot.iter().map(|(id, c)| (id, c.mailboxes())).collect::<Vec<_>>());
+    a["_kept"] = json!(kept);
+    let also = match kept {
+        0 => String::new(),
+        1 => " 1 message also filed in another folder is kept.".into(),
+        n => format!(" {n} messages also filed in another folder are kept."),
+    };
+    Ok(format!("Empty {}: permanently delete {count} {noun}. This cannot be undone.{also}", label(&f)))
+}
+
+fn empty(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let t = target(ctx, &a["_folder"])?;
+    let folder = str_arg(&a["_folder"], "id").to_owned();
+    let messages: Vec<(String, Vec<String>)> = serde_json::from_value(a["_messages"].clone()).map_err(|_| "Missing approved messages.")?;
+    let confirmed: Vec<_> = messages.into_iter().filter_map(|(id, boxes)| {
+        Some((id, DeleteConfirmation::from_mailboxes(boxes, DeleteReason::Empty(folder.clone()))?))
+    }).collect();
+    if confirmed.is_empty() { return Err("Missing approved messages.".into()); }
+    let mut failures = Vec::new();
+    t.guarded(ctx, |before| {
+        for batch in confirmed.chunks(t.client.max_get().min(t.client.max_set())) {
+            failures.extend(t.client.destroy_confirmed_batch(batch, before)?);
+        }
+        Ok(())
+    })?;
+    let path = str_arg(&a["_folder"], "path").trim_start_matches('/');
+    let deleted = confirmed.len() - failures.len();
+    let mut out = format!("Deleted {deleted} messages from {path} for good.");
+    if let Some(filed) = a["_kept"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(" {filed} kept because they are also filed in another folder."));
+    }
+    if let Some((_, reason)) = failures.first() {
+        out.push_str(&format!(" {} kept because they changed after you approved: {reason}", failures.len()));
+    }
+    Ok(Outcome::ok(out))
+}
+
+fn describe_mute(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let muted = a["muted"].as_bool().ok_or("Give muted as true or false.")?;
+    let f = pin(a, ctx)?;
+    if crate::folders::mute_hidden(&f.role) {
+        return Err(format!("{} never shows new-mail notifications, so there is nothing to mute.", label(&f)));
+    }
+    let t = target(ctx, &a["_folder"])?;
+    a["_scope"] = json!(t.client.account_scope());
+    Ok(if muted { format!("Mute new-mail notifications for {}", label(&f)) } else { format!("Notify again about new mail in {}", label(&f)) })
+}
+
+fn mute(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let muted = a["muted"].as_bool().ok_or("Give muted as true or false.")?;
+    let scope = a["_scope"].as_str().filter(|s| !s.is_empty()).ok_or("Missing approved folder.")?;
+    target(ctx, &a["_folder"])?;
+    ctx.begin(true)?;
+    ctx.mail.mute_folder(scope, str_arg(&a["_folder"], "id"), muted)?;
+    Ok(Outcome::ok(if muted { "Muted. New mail in this folder stays quiet." } else { "Notifications are back on for this folder." }))
+}
+
+fn describe_subscribe(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
+    let on = a["subscribed"].as_bool().ok_or("Give subscribed as true or false.")?;
+    let f = pin(a, ctx)?;
+    if on { return Ok(format!("Subscribe to {}", label(&f))); }
+    // the sidebar leaves it out only with Hide unsubscribed folders on, for a folder without a
+    // role and with no subscribed folder under it
+    let t = target(ctx, &a["_folder"])?;
+    let mut boxes = t.send(ctx, false, || t.client.mailboxes())?;
+    for b in boxes.iter_mut().filter(|b| b["id"] == f.id.as_str()) { b["isSubscribed"] = json!(false); }
+    let hidden = ctx.mail.hides_unsubscribed() && crate::folders::hidden_unsubscribed(&boxes).contains(&f.id);
+    Ok(if hidden { format!("Unsubscribe from {} (it leaves the sidebar; its mail is kept)", label(&f)) }
+        else { format!("Unsubscribe from {} (it stays in the sidebar; its mail is kept)", label(&f)) })
+}
+
+fn subscribe(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
+    let on = a["subscribed"].as_bool().ok_or("Give subscribed as true or false.")?;
+    let key = &a["_folder"];
+    let t = target(ctx, key)?;
+    let id = str_arg(key, "id");
+    let r = t.request(ctx, "Mailbox/set", json!({"update": {id: {"isSubscribed": on}}}));
+    ctx.folders.clear();
+    check_set(&r?, &[id.to_owned()], false)?;
+    ctx.mail.folder_subscribed(&t.login, &t.account, id, on);
+    Ok(Outcome::ok(if on { "Subscribed to the folder." } else { "Unsubscribed from the folder." }))
 }
 
 fn folder_key(f: &Folder) -> Value {
