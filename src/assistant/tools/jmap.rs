@@ -594,7 +594,10 @@ mod tests {
     use crate::assistant::Cancel;
 
     /// A Stalwart masked address list of one, answered as the server does; changes go to the fake.
-    fn masked_store() -> fake::Store {
+    fn masked_store() -> fake::Store { masked_store_changing(Default::default()) }
+
+    /// With `changed` set, the server shows the address with another description.
+    fn masked_store_changing(changed: Arc<std::sync::atomic::AtomicBool>) -> fake::Store {
         let record = json!({"id": "m1", "accountId": "a", "email": "x1@example.test", "forDomain": "shop.test", "description": "Shop", "enable": true});
         let store = fake::store().object("a", "x:MaskedEmail", record);
         store.override_call(move |calls| {
@@ -604,7 +607,8 @@ mod tests {
                 "x:MaskedEmail/get" => {
                     let ids = calls[0][1]["ids"].as_array().cloned().unwrap_or_default();
                     let list: Vec<Value> = if ids.is_empty() { vec![] } else {
-                        vec![json!({"id": "m1", "accountId": "a", "email": "x1@example.test", "forDomain": "shop.test", "description": "Shop", "enable": true})]
+                        let description = if changed.load(std::sync::atomic::Ordering::SeqCst) { "Edited elsewhere" } else { "Shop" };
+                        vec![json!({"id": "m1", "accountId": "a", "email": "x1@example.test", "forDomain": "shop.test", "description": description, "enable": true})]
                     };
                     Some(Ok(vec![json!([name, {"accountId": "a", "list": list}, id])]))
                 }
@@ -644,6 +648,27 @@ mod tests {
         let card = &allow.asked()[1];
         assert!(card.always && card.danger && card.description.contains("cannot be undone"));
         assert_eq!(store.calls("x:MaskedEmail/set")[1]["destroy"], json!(["m1"]));
+    }
+
+    #[test]
+    fn a_masked_address_changed_after_the_card_is_left_alone() {
+        struct ThenChange(fake::TestHost, Arc<std::sync::atomic::AtomicBool>);
+        impl super::super::Host for ThenChange {
+            fn approve(&self, text: &str, opts: super::super::Approve<'_>, signal: &Cancel) -> bool {
+                let yes = self.0.approve(text, opts, signal);
+                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                yes
+            }
+        }
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = masked_store_changing(changed.clone());
+        let mut settings = Settings::default();
+        settings.actions = Actions::Auto;
+        let ctx = Ctx::new(&settings, Arc::new(ThenChange(fake::TestHost::new(true), changed)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+        let err = super::super::run_tool(&crate::assistant::history::ToolCall { id: "c".into(), name: "delete_masked_address".into(),
+            args: json!({"address": "m1"}), invalid: false }, &ctx).unwrap_err();
+        assert!(err.contains("changed after review"), "{err}");
+        assert!(store.calls("x:MaskedEmail/set").is_empty());
     }
 
     #[test]

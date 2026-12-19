@@ -141,7 +141,8 @@ fn action_folders(acts: &mut [rules::Act], ctx: &Ctx, t: &Target, keep: bool) ->
         let local: Vec<_> = all.iter().filter(|f| f.login == t.login && f.account == t.client.account_for("urn:ietf:params:jmap:mail")).cloned().collect();
         let selected = mail::folder_or_throw(&local, &act.value)?;
         act.mailbox = selected.id.clone();
-        let path = selected.path.strip_prefix('/').unwrap_or(&selected.path).to_owned();
+        // Sieve names the inbox INBOX, as filters_x::folder_paths does
+        let path = if selected.role == "inbox" { "INBOX".to_owned() } else { selected.path.strip_prefix('/').unwrap_or(&selected.path).to_owned() };
         if !folders.iter().any(|f: &(String, String)| f.0 == act.mailbox) { folders.push((act.mailbox.clone(), path)); }
     }
     Ok(folders)
@@ -150,35 +151,51 @@ fn action_folders(acts: &mut [rules::Act], ctx: &Ctx, t: &Target, keep: bool) ->
 /// The one rule `spec` (an id, else a name, any case) names.
 fn rule_index(list: &[Value], id: &str, name: &str) -> Result<usize, String> {
     let matches: Vec<_> = list.iter().enumerate().filter_map(|(i, r)| {
-        let found = if id.is_empty() { !name.is_empty() && str_arg(r, "name").eq_ignore_ascii_case(name) } else { r["id"] == id };
+        let found = if id.trim().is_empty() { !name.trim().is_empty() && str_arg(r, "name").eq_ignore_ascii_case(name.trim()) } else { r["id"] == id.trim() };
         found.then_some(i)
     }).collect();
     let [index] = matches.as_slice() else { return Err("Give a unique filter id or name from list_filters.".into()); };
     Ok(*index)
 }
 
-/// `edit_filter_rule`: the rule with what the call gives replaced and everything else kept.
+/// `edit_filter_rule`: the rule with what the call gives replaced and everything else kept. Rows
+/// the call does not give are kept verbatim (a value with a comma, a comparator the editor would
+/// reset), as the Settings editor keeps rows it did not touch.
 fn edited_rule(a: &Value, old: &Value, ctx: &Ctx, t: &Target, ext: &[String]) -> Result<Value, String> {
-    let conds = if rows_given(a, "conditions", &COND_KEYS) { parse_conds(a)? } else { rules::conds_of(old) };
-    let replace = rows_given(a, "actions", &ACT_KEYS);
-    let mut acts = if replace { parse_acts(a, ext)? } else { rules::acts_of(old) };
-    let folders = action_folders(&mut acts, ctx, t, !replace)?;
+    let (new_conds, new_acts) = (rows_given(a, "conditions", &COND_KEYS), rows_given(a, "actions", &ACT_KEYS));
+    let conds = if new_conds { parse_conds(a)? } else { vec![rules::Cond { field: "all".into(), cmp: "any".into(), ..Default::default() }] };
+    let mut acts = if new_acts { parse_acts(a, ext)? } else { vec![rules::Act { kind: "mark_read".into(), ..Default::default() }] };
+    let folders = action_folders(&mut acts, ctx, t, false)?;
     let any = match &a["match"] { Value::Null => old["matchType"] == "any", _ => parse_match(a)? };
     let name = match str_arg(a, "name") { "" => str_arg(old, "name"), new => new };
     let flag = |arg: &str, field: &str| a[arg].as_bool().unwrap_or(old[field] == true);
     let day = |arg: &str| a[arg].as_str().map(str::to_owned);
     let mut rule = rules::build_rule(old, None, name, any, &conds, &acts, &folders, flag("stop", "stopProcessing"),
         flag("includeSpam", "includeSpam"), day("from_date").as_deref().unwrap_or(""), day("to_date").as_deref().unwrap_or(""))?;
+    if !new_conds { rule["conditions"] = old["conditions"].clone(); }
+    if !new_acts { rule["actions"] = old["actions"].clone(); }
     // a period the call does not mention stays exactly as it was, to the minute
     for (arg, field) in [("from_date", "activeFrom"), ("to_date", "activeUntil")] {
         if day(arg).is_none() {
             if let Some(kept) = old.get(field) { rule[field] = kept.clone(); }
         }
     }
+    let bound = |field: &str| rule[field].as_str().and_then(sieve::period_instant);
+    if bound("activeFrom").zip(bound("activeUntil")).is_some_and(|(from, until)| until <= from) {
+        return Err("The period ends before it starts.".into());
+    }
     if rule == *old { return Err("That would not change the filter.".into()); }
     Ok(rule)
 }
 
+/// The existing filters `rule` at `at` would become the first to block, for the card.
+fn blocked_text(others: &[Value], rule: &Value, at: usize) -> String {
+    let blocked = rules::blocked_by_insertion(others, rule, at);
+    if blocked.is_empty() { return String::new(); }
+    let mut out = "\n\nFilters this will block".to_owned();
+    for filter in blocked { out.push_str(&format!("\n- {}", rules::rule_name(filter))); }
+    out
+}
 fn prepare_filter(a: &mut Value, ctx: &Ctx, change: FilterChange) -> Result<String, String> {
     use FilterChange::*;
     let t = active(ctx, a, SIEVE)?;
@@ -210,6 +227,8 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, change: FilterChange) -> Result<Stri
             match change {
                 Edit => {
                     let rule = edited_rule(a, &old, ctx, &t, &script.extensions)?;
+                    let rest: Vec<Value> = list.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, r)| r.clone()).collect();
+                    placement = blocked_text(&rest, &rule, index);
                     list[index] = rule.clone();
                     ("Change", rule)
                 }
@@ -217,6 +236,10 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, change: FilterChange) -> Result<Stri
                     let on = a["enabled"].as_bool().ok_or("Give enabled as true or false.")?;
                     if (old["enabled"] != false) == on { return Err(format!("That filter is already {}.", if on { "on" } else { "off" })); }
                     list[index]["enabled"] = json!(on);
+                    if on {
+                        let rest: Vec<Value> = list.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, r)| r.clone()).collect();
+                        placement = blocked_text(&rest, &list[index], index);
+                    }
                     (if on { "Switch on" } else { "Switch off" }, list[index].clone())
                 }
                 _ => {
@@ -226,12 +249,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, change: FilterChange) -> Result<Stri
                     let rest: Vec<Value> = list.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, r)| r.clone()).collect();
                     let id = str_arg(&old, "id").to_owned();
                     list = rules::move_to_gap(&list, &id, if to > index { to + 1 } else { to });
-                    placement = format!("\n\nNew position: {} of {}.", to + 1, list.len());
-                    let blocked = rules::blocked_by_insertion(&rest, &old, to);
-                    if !blocked.is_empty() {
-                        placement.push_str("\n\nFilters this will block");
-                        for filter in blocked { placement.push_str(&format!("\n- {}", rules::rule_name(filter))); }
-                    }
+                    placement = format!("\n\nNew position: {} of {}.{}", to + 1, list.len(), blocked_text(&rest, &old, to));
                     ("Move", old)
                 }
             }
@@ -625,6 +643,62 @@ mod combined_filter_tests {
         assert!(get_vacation(&json!({"account": "nope"}), &ctx).unwrap_err().contains("No account called \"nope\""));
         assert!(list_filters(&json!({"account": fake::LOGIN}), &ctx).unwrap_err().contains("does not support"));
         assert!(store.requests().is_empty());
+    }
+
+    /// A login whose Sieve script holds `rules`, read as the server answers SieveScript/get.
+    fn sieve_ctx(rules: Vec<Value>) -> Ctx {
+        use crate::assistant::tools::fake;
+        let text = sieve::generate_meta(&json!({"version": 1, "rules": rules}), "", &ext());
+        let store = fake::store().blob("sv", &text);
+        store.override_call(|calls| (calls[0][0] == "SieveScript/get").then(|| Ok(vec![json!(["SieveScript/get",
+            {"accountId": "a", "state": "st1", "list": [{"id": "s1", "name": "mdmail", "blobId": "sv", "isActive": true}]}, calls[0][2]])])));
+        let mut client = store.client("a");
+        client.caps.push(SIEVE.into());
+        client.session["accounts"]["a"]["accountCapabilities"][SIEVE] = json!({"sieveExtensions": ext()});
+        let mail = fake::TestMail::new(vec![mail::Login::with_id(fake::LOGIN, client)], vec![]);
+        Ctx::new(&Default::default(), std::sync::Arc::new(fake::TestHost::new(true)), std::sync::Arc::new(mail), crate::assistant::Cancel::new())
+    }
+
+    fn rule(id: &str, name: &str, value: Value, stop: bool) -> Value {
+        json!({"id": id, "name": name, "enabled": true, "matchType": "all", "stopProcessing": stop,
+            "conditions": [{"field": "subject", "comparator": "contains", "value": value}], "actions": [{"type": "mark_read"}]})
+    }
+
+    #[test]
+    fn edit_enable_and_move_go_through_the_reviewed_script() {
+        let rules = vec![rule("r1", "Reports", json!("report, weekly"), false), rule("r2", "Disk", json!("disk full"), false),
+            json!({"id": "r3", "name": "Off", "enabled": false, "matchType": "all", "stopProcessing": true,
+                "conditions": [{"field": "subject", "comparator": "contains", "value": "disk"}], "actions": [{"type": "star"}]})];
+        let ctx = sieve_ctx(rules);
+        // a rename keeps the untouched condition verbatim, comma and all
+        let mut a = json!({"filter": " reports ", "name": "Weekly reports"});
+        assert_eq!(prepare_filter(&mut a, &ctx, FilterChange::Edit).unwrap(), "Change filter “Weekly reports” on Ann Example.");
+        let after = sieve::parse(a["_script"]["after"].as_str().unwrap());
+        assert_eq!(after.metadata["rules"][0]["conditions"][0]["value"], "report, weekly");
+        assert_eq!(after.metadata["rules"][0]["name"], "Weekly reports");
+        assert!(a["_details"].as_str().unwrap().contains("+++ Proposed Sieve"));
+        // switching on a stopping rule lists the later filter it would now block
+        let mut a = json!({"filter": "r3", "enabled": true});
+        assert_eq!(prepare_filter(&mut a, &ctx, FilterChange::Enable).unwrap(), "Switch on filter “Off” on Ann Example.");
+        assert!(!a["_details"].as_str().unwrap().contains("Filters this will block"), "nothing comes after it");
+        let mut a = json!({"filter": "Off", "enabled": false});
+        assert!(prepare_filter(&mut a, &ctx, FilterChange::Enable).unwrap_err().contains("already off"));
+        // moving it to the top would block “Disk”, and the card says so
+        let mut a = json!({"filter": "r3", "position": 1});
+        assert!(prepare_filter(&mut a, &ctx, FilterChange::Move).unwrap().starts_with("Move filter “Off”"));
+        let details = a["_details"].as_str().unwrap();
+        assert!(details.contains("New position: 1 of 3.") && !details.contains("Filters this will block"), "{details}");
+        let order: Vec<_> = sieve::parse(a["_script"]["after"].as_str().unwrap()).metadata["rules"].as_array().unwrap()
+            .iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(order, ["r3", "r1", "r2"]);
+        // an edit that turns a filter into a stopping one names the later filter it would block
+        let mut a = json!({"filter": "Reports", "conditions": [{"field": "subject", "comparator": "contains", "value": "disk"}], "stop": true});
+        prepare_filter(&mut a, &ctx, FilterChange::Edit).unwrap();
+        assert!(a["_details"].as_str().unwrap().contains("Filters this will block\n- Disk"), "{}", a["_details"]);
+        let mut a = json!({"filter": "Reports", "from_date": "2027-02-01", "to_date": "2027-01-01"});
+        assert!(prepare_filter(&mut a, &ctx, FilterChange::Edit).unwrap_err().contains("ends before it starts"));
+        let mut a = json!({"filter": "Reports", "name": "Reports"});
+        assert!(prepare_filter(&mut a, &ctx, FilterChange::Edit).unwrap_err().contains("would not change"));
     }
 
     #[test]

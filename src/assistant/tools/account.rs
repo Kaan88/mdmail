@@ -67,21 +67,29 @@ fn list_identities(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     Ok(Outcome::ok(show(&json!({"login": t.login, "identities": list}))))
 }
 
-/// The form after the call's fields: each given one replaces the form's.
+/// The form after the call's fields: each given one replaces the form's. A signature given
+/// without `html` is plain text; `html: true` alone turns the current signature into HTML.
 fn apply_fields(a: &Value, f: &mut Form, plain: bool) -> Result<(), String> {
     for (key, field) in [("name", &mut f.name), ("replyTo", &mut f.reply_to), ("bcc", &mut f.bcc)] {
         if let Some(v) = a.get(key).filter(|v| !v.is_null()) { *field = v.as_str().ok_or(format!("Give {key} as text."))?.to_owned(); }
     }
-    let html = match a.get("html").filter(|v| !v.is_null()) {
-        Some(v) => v.as_bool().ok_or("Give html as true or false.")? && !plain,
-        None => f.html,
+    let asked = match a.get("html").filter(|v| !v.is_null()) {
+        Some(v) => Some(v.as_bool().ok_or("Give html as true or false.")?),
+        None => None,
     };
-    match a.get("signature").filter(|v| !v.is_null()) {
-        Some(v) => f.signature = v.as_str().ok_or("Give the signature as text.")?.to_owned(),
-        None if html != f.html => f.signature = ids::switch_format(&f.signature, html),
-        None => {}
+    if plain && asked == Some(true) {
+        return Err("Composing > Plain text only is on, so signatures are plain text. Give the signature without html.".into());
     }
-    f.html = html;
+    match a.get("signature").filter(|v| !v.is_null()) {
+        Some(v) => {
+            f.signature = v.as_str().ok_or("Give the signature as text.")?.to_owned();
+            f.html = asked.unwrap_or(false);
+        }
+        None => if let Some(html) = asked.filter(|html| *html != f.html) {
+            f.signature = ids::switch_format(&f.signature, html);
+            f.html = html;
+        },
+    }
     Ok(())
 }
 
@@ -94,11 +102,44 @@ fn form_from(v: &Value) -> Form {
         bcc: str_arg(v, "bcc").into(), signature: v["signature"].as_str().unwrap_or("").into(), html: v["html"] == true }
 }
 
+fn line(text: &str) -> String { super::super::super::context::one_line(text) }
+
+fn signature_text(f: &Form) -> String {
+    (if f.html { ids::text_from_html(&f.signature) } else { f.signature.clone() }).trim().to_owned()
+}
+
+/// Every link target and image source a formatted signature keeps once it is cleaned for saving.
+fn signature_targets(f: &Form) -> Vec<String> {
+    if !f.html { return Vec::new(); }
+    static IMG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let clean = ids::clean_signature_html(&f.signature);
+    let mut out: Vec<String> = crate::rte::html::outgoing_links(&clean).into_iter().map(|(_, url)| format!("Link: {}", line(&url))).collect();
+    let img = IMG.get_or_init(|| regex::Regex::new(r#"(?i)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    out.extend(img.captures_iter(&clean).filter_map(|c| c.get(1).or(c.get(2))).map(|m| format!("Image: {}", line(m.as_str()))));
+    out
+}
+
+fn targets_text(f: &Form) -> String {
+    let targets = signature_targets(f);
+    if targets.is_empty() { String::new() } else { format!("\n\nSignature links and images\n{}", targets.join("\n")) }
+}
+
 fn form_lines(f: &Form) -> String {
-    let line = super::super::super::context::one_line;
-    let signature = if f.html { ids::text_from_html(&f.signature) } else { f.signature.clone() };
-    format!("Name: {}\nEmail: {}\nReply-to: {}\nBcc: {}\nSignature{}:\n{}", line(&f.name), line(&f.email),
-        line(&f.reply_to), line(&f.bcc), if f.html { " (formatted)" } else { "" }, signature.trim())
+    format!("Bcc: {}\nReply-to: {}\nName: {}\nEmail: {}\nSignature{}:\n{}{}", line(&f.bcc), line(&f.reply_to), line(&f.name),
+        line(&f.email), if f.html { " (formatted)" } else { "" }, signature_text(f), targets_text(f))
+}
+
+/// The plain words for an automatic Bcc and a Reply-to, which change where mail goes.
+fn routing_notes(f: &Form, before: Option<&Form>) -> String {
+    let mut out = String::new();
+    let changed = |now: &str, was: Option<&str>| !now.trim().is_empty() && was.is_none_or(|was| was.trim() != now.trim());
+    if changed(&f.bcc, before.map(|b| b.bcc.as_str())) {
+        out.push_str(&format!(" Every message sent from {} will also be blind-copied to {}.", line(f.email.trim()), line(f.bcc.trim())));
+    }
+    if changed(&f.reply_to, before.map(|b| b.reply_to.as_str())) {
+        out.push_str(&format!(" Replies will go to {}.", line(f.reply_to.trim())));
+    }
+    out
 }
 
 fn describe_add(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
@@ -110,7 +151,7 @@ fn describe_add(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_target"] = super::super::records::pin(&t);
     a["_form"] = form_json(&f);
     a["_details"] = json!(form_lines(&f));
-    Ok(format!("Add sending address {} to {}", f.email.trim(), mail::account_name(&t.client, &t.account)))
+    Ok(format!("Add sending address {} to {}.{}", line(f.email.trim()), mail::account_name(&t.client, &t.account), routing_notes(&f, None)))
 }
 
 fn add_identity(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -121,13 +162,33 @@ fn add_identity(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 }
 
 fn find_identity<'a>(list: &'a [Value], spec: &str) -> Result<&'a Value, String> {
+    let spec = spec.trim();
     if let Some(i) = list.iter().find(|i| i["id"] == spec) { return Ok(i); }
-    let named: Vec<_> = list.iter().filter(|i| i["email"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(spec.trim()))).collect();
+    let named: Vec<_> = list.iter().filter(|i| i["email"].as_str().is_some_and(|e| e.trim().eq_ignore_ascii_case(spec))).collect();
     match named.as_slice() {
         [one] => Ok(*one),
         [] => Err(format!("No sending address \"{spec}\". Use list_identities.")),
         _ => Err(format!("Several identities send as \"{spec}\". Give its id from list_identities.")),
     }
+}
+
+/// The edit card: what changes first (routing at the top), then the signature as it will be saved.
+fn edit_details(before: &Form, f: &Form) -> String {
+    let mut rows = Vec::new();
+    for (label, was, now) in [("Bcc", &before.bcc, &f.bcc), ("Reply-to", &before.reply_to, &f.reply_to), ("Name", &before.name, &f.name)] {
+        if was.trim() != now.trim() {
+            let show = |s: &str| if s.trim().is_empty() { "(none)".to_owned() } else { line(s) };
+            rows.push(format!("{label}: {} → {}", show(was), show(now)));
+        }
+    }
+    let signature_changed = before.signature != f.signature || before.html != f.html;
+    if signature_changed {
+        rows.push(format!("Signature{}:\n{}", if f.html { " (formatted)" } else { "" }, signature_text(f)));
+    }
+    let mut out = format!("Changes\n{}", rows.join("\n"));
+    if signature_changed { out.push_str(&targets_text(f)); }
+    out.push_str(&format!("\n\nUnchanged\nEmail: {}", line(&f.email)));
+    out
 }
 
 fn describe_edit(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
@@ -144,8 +205,8 @@ fn describe_edit(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     a["_target"] = super::super::records::pin(&t);
     a["_identity"] = old.clone();
     a["_patch"] = patch;
-    a["_details"] = json!(format!("Before\n{}\n\nAfter\n{}", form_lines(&before), form_lines(&f)));
-    Ok(format!("Change sending address {} on {}", str_arg(&old, "email"), mail::account_name(&t.client, &t.account)))
+    a["_details"] = json!(edit_details(&before, &f));
+    Ok(format!("Change sending address {} on {}.{}", line(str_arg(&old, "email")), mail::account_name(&t.client, &t.account), routing_notes(&f, Some(&before))))
 }
 
 fn edit_identity(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
@@ -162,30 +223,73 @@ fn edit_identity(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 
 // ---------------------------------------------------------------- unsubscribe
 
+/// Control, format, bidi and zero-width characters, which can make an address read as another.
+pub(super) fn has_hidden_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
+}
+
+/// The reviewed plan of an unsubscribe and what the card says about it.
+struct Unsubscribe { plan: Value, message: Value, warning: String }
+
 /// How a reviewed unsubscribe goes: the reader's two automatic ways, never a link from the body.
-fn unsubscribe_plan(ctx: &Ctx, t: &Target, id: &mail::MessageId) -> Result<(Value, Value), String> {
+/// The plan pins the login, the account and, for an email, the identity it goes out from.
+fn unsubscribe_plan(ctx: &Ctx, t: &Target, id: &mail::MessageId) -> Result<Unsubscribe, String> {
     let rows = t.mail_content(ctx, json!({"ids": [id.id], "properties": ["id", "subject", "from", "to", "cc", "keywords", "mailboxIds", "headers"]}))?;
     let m = rows.into_iter().find(|r| r["id"] == id.id.as_str()).ok_or_else(|| mail::gone(id.message()))?;
     if m["keywords"]["$phishing"] == true {
         return Err("This message is marked as phishing, so it is not unsubscribed from. Suggest deleting it or marking it as junk instead.".into());
     }
+    let boxes = t.send(ctx, false, || t.client.mailboxes())?;
+    let roles: Vec<String> = m["mailboxIds"].as_object().into_iter().flatten().filter(|(_, on)| **on == true)
+        .map(|(folder, _)| boxes.iter().find(|b| b["id"] == folder.as_str()).and_then(|b| b["role"].as_str()).unwrap_or("").to_owned()).collect();
+    if m["keywords"]["$junk"] == true || roles.iter().any(|r| r == "junk") {
+        return Err("This message is in Junk. Unsubscribing would tell a spammer the address works, so it is not done; suggest deleting it instead.".into());
+    }
+    if let Some(role) = roles.iter().find(|r| matches!(r.as_str(), "sent" | "drafts" | "trash")) {
+        return Err(format!("This message is in {}, so it is not unsubscribed from. Use a newsletter in your Inbox or another folder.",
+            match role.as_str() { "sent" => "Sent", "drafts" => "Drafts", _ => "Trash" }));
+    }
     let headers = m["headers"].as_array().cloned().unwrap_or_default();
     let list = crate::reader::header(&headers, "List-Unsubscribe")
         .and_then(|h| crate::reader::parse_unsubscribe(&h, crate::reader::header(&headers, "List-Unsubscribe-Post").as_deref()))
         .ok_or("This message has no usable List-Unsubscribe header, so it cannot be unsubscribed here. Don't follow unsubscribe links from the message text.")?;
-    let boxes = t.send(ctx, false, || t.client.mailboxes())?;
-    let roles: Vec<String> = m["mailboxIds"].as_object().into_iter().flatten().filter(|(_, on)| **on == true)
-        .map(|(folder, _)| boxes.iter().find(|b| b["id"] == folder.as_str()).and_then(|b| b["role"].as_str()).unwrap_or("").to_owned()).collect();
     let host = crate::avatars::host_of(&t.client.base);
     let trust = crate::auth::assess(&headers, &crate::auth::Origin::of(&m, &host, &roles));
-    let from = m["from"][0]["email"].as_str().unwrap_or("");
-    let plan = match (&list.http, list.mailto.as_deref().and_then(crate::reader::unsubscribe_mailto)) {
-        (Some(url), _) if list.one_click && crate::reader::dkim_pass(&trust, from) => json!({"how": "post", "url": url}),
-        (_, Some((to, subject, body))) => json!({"how": "mail", "to": to, "subject": subject, "body": body}),
-        (Some(url), None) => return Err(format!("This list only offers an unsubscribe web page on {}, which the assistant does not open. Tell the user to open the message and use Unsubscribe in the reader.", url_host(url))),
-        (None, None) => return Err("The unsubscribe address is not valid.".into()),
+    let sender = m["from"][0]["email"].as_str().unwrap_or("");
+    let target = super::super::records::pin(t);
+    if let (Some(url), true) = (&list.http, list.one_click && crate::reader::dkim_pass(&trust, sender)) {
+        let plan = json!({"how": "post", "url": url, "sender": sender, "target": target});
+        return Ok(Unsubscribe { plan, message: m, warning: String::new() });
+    }
+    let Some((to, subject, body)) = list.mailto.as_deref().and_then(crate::reader::unsubscribe_mailto) else {
+        return Err(match &list.http {
+            Some(url) => format!("This list only offers an unsubscribe web page on {}, which the assistant does not open. Tell the user to open the message and use Unsubscribe in the reader.", url_host(url)),
+            None => "The unsubscribe address is not valid.".into(),
+        });
     };
-    Ok((plan, m))
+    if has_hidden_chars(&to) || line(&to) != to {
+        return Err("The unsubscribe address contains hidden or invisible characters, so no email is sent to it.".into());
+    }
+    let warning = match crate::auth::sender_check(&trust, sender).map(|check| check.status) {
+        Some(crate::auth::CheckStatus::Failed) => return Err(format!(
+            "The sender check failed for {}: the message may not be from who it claims, so no unsubscribe email is sent from your account.", line(sender))),
+        Some(_) => format!(" Warning: the sender {} could not be verified.", line(sender)),
+        None => String::new(),
+    };
+    // send from the address the newsletter reached, as the reader does, and only from there
+    if !t.client.has(SUBMISSION) || t.client.account_for(SUBMISSION) != t.account || super::super::records::is_read_only(t) {
+        return Err("This message's account cannot send mail, so the list's unsubscribe email cannot go out from it.".into());
+    }
+    let identities = ids::ordered_for_client(&identities_of(ctx, t)?, &t.client);
+    let reached: Vec<String> = ["to", "cc"].iter().flat_map(|k| m[*k].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a["email"].as_str().map(str::to_lowercase)).collect();
+    let identity = crate::mdn::pick_identity(&identities, &m)
+        .filter(|i| i["email"].as_str().is_some_and(|e| reached.contains(&e.to_lowercase())))
+        .ok_or("This newsletter did not reach one of your sending addresses (it may have come to a masked address or as a Bcc), so an unsubscribe email would reveal another of your addresses. Use Unsubscribe in the reader instead.")?;
+    let plan = json!({"how": "mail", "to": to, "subject": subject, "body": body, "sender": sender, "target": target,
+        "identity": identity["id"], "from": identity["email"], "bcc": ids::list_text(&identity["bcc"])});
+    Ok(Unsubscribe { plan, message: m, warning })
 }
 
 fn url_host(url: &str) -> String {
@@ -195,37 +299,61 @@ fn url_host(url: &str) -> String {
 fn describe_unsubscribe(a: &mut Value, ctx: &Ctx) -> Result<String, String> {
     let id = mail::one_message(a, "id")?;
     let t = mail::resolve(ctx.mail.as_ref(), id.message())?;
-    let (plan, m) = unsubscribe_plan(ctx, &t, &id)?;
-    let line = super::super::super::context::one_line;
+    let Unsubscribe { plan, message: m, warning } = unsubscribe_plan(ctx, &t, &id)?;
     let subject = line(str_arg(&m, "subject"));
-    let (text, details) = if plan["how"] == "post" {
+    let sender = line(str_arg(&plan, "sender"));
+    let account = mail::account_name(&t.client, &t.account);
+    let (text, details, approval) = if plan["how"] == "post" {
         let url = str_arg(&plan, "url");
-        (format!("Unsubscribe from “{subject}” with one click: a request to {}.", url_host(url)),
-            format!("One-click unsubscribe (RFC 8058), vouched for by the sender's signature\nURL: {}", line(url)))
+        (format!("Unsubscribe from “{subject}” (from {sender}) with one click: a request to {}.", url_host(url)),
+            format!("Message from: {sender}\nAccount: {account}\nOne-click unsubscribe (RFC 8058), vouched for by the sender's signature\nURL: {}", line(url)),
+            account.clone())
     } else {
-        let to = str_arg(&plan, "to");
-        (format!("Unsubscribe from “{subject}”: send an unsubscribe email to {to} from your account."),
-            format!("To: {to}\nSubject: {}\nBody: {}", line(plan["subject"].as_str().unwrap_or("Unsubscribe")), line(plan["body"].as_str().unwrap_or(""))))
+        let (to, from, bcc) = (str_arg(&plan, "to"), line(str_arg(&plan, "from")), line(str_arg(&plan, "bcc")));
+        let copy = if bcc.is_empty() { String::new() } else { format!(" It is also blind-copied to {bcc} (this address's automatic Bcc).") };
+        (format!("Unsubscribe from “{subject}” (from {sender}): send an unsubscribe email to {to} from {from}.{copy}{warning}"),
+            format!("Message from: {sender}\nAccount: {account}\nFrom: {from}\nTo: {to}{}\nSubject: {}\nBody: {}",
+                if bcc.is_empty() { String::new() } else { format!("\nBcc: {bcc}") },
+                line(plan["subject"].as_str().unwrap_or("Unsubscribe")), line(plan["body"].as_str().unwrap_or(""))),
+            from)
     };
     a["_plan"] = plan;
     a["_details"] = json!(details);
+    a["_prepared"] = json!({"approvalAccount": approval});
     Ok(text)
 }
 
 fn unsubscribe(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     let id = mail::one_message(a, "id")?;
     let t = mail::resolve(ctx.mail.as_ref(), id.message())?;
-    let (plan, m) = unsubscribe_plan(ctx, &t, &id)?;
+    let Unsubscribe { plan, .. } = unsubscribe_plan(ctx, &t, &id)?;
     if plan != a["_plan"] { return Err("The message's unsubscribe details changed after review. Ask again.".into()); }
     if plan["how"] == "post" {
         let url = str_arg(&plan, "url").to_owned();
         t.send(ctx, true, || crate::reader::one_click_post(&url))?;
         return Ok(Outcome::ok(format!("Unsubscribed with one click at {}.", url_host(&url))));
     }
-    let to = str_arg(&plan, "to").to_owned();
-    let (subject, body) = (plan["subject"].as_str().map(str::to_owned), plan["body"].as_str().map(str::to_owned));
-    t.send(ctx, true, || crate::reader::send_unsubscribe(&t.client, &m, to.clone(), subject, body))?;
-    Ok(Outcome::ok(format!("Sent the unsubscribe email to {to}.")))
+    let o = crate::jmap::Outgoing {
+        from: str_arg(&plan, "from").to_owned(), to: str_arg(&plan, "to").to_owned(),
+        subject: plan["subject"].as_str().unwrap_or("Unsubscribe").to_owned(), text: plan["body"].as_str().unwrap_or("").to_owned(),
+        ..Default::default()
+    };
+    t.send(ctx, true, || send_mail(&t.client, &o))?;
+    Ok(Outcome::ok(format!("Sent the unsubscribe email to {} from {}.", o.to, o.from)))
+}
+
+#[cfg(not(test))]
+fn send_mail(c: &crate::jmap::Client, o: &crate::jmap::Outgoing) -> Result<(), String> { c.send_message(o).map(|_| ()) }
+
+/// Tests: the unsubscribe emails the tool handed over (From, To, Subject). The journaled send
+/// itself is the composer's, tested with it.
+#[cfg(test)]
+static SENT: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn send_mail(_: &crate::jmap::Client, o: &crate::jmap::Outgoing) -> Result<(), String> {
+    SENT.lock().unwrap().push((o.from.clone(), o.to.clone(), o.subject.clone()));
+    Ok(())
 }
 
 #[cfg(test)]
